@@ -186,6 +186,59 @@ it("refuses an overlapping in-process box call before changing the environment",
   expect(process.env.HOME).toBe(hubHome);
 });
 
+it("records a sanitized cause when destination store synchronization fails", async () => {
+  const f = await contextRelocateFixture();
+  f.hooks(async (input, run) => {
+    if (input.kind === "data" && input.move && input.operation.kind === "cursor")
+      throw Object.assign(new Error("Could not open /fixture/private"), { code: "invalid-cli-deadline" });
+    return run();
+  });
+  const result = await f.relocate();
+  expect(result).toMatchObject({ ok: false, step: "push-destination", home: { state: "moving" }, refusal: { code: "transfer-failed" } });
+  if (result.ok || !result.moveId) throw new Error("Expected a persisted move refusal");
+  expect(f.runtime.options.journal.read(result.moveId)).toContainEqual({ action: "relocate-push-error", result: {
+    name: "Error", code: 3, message: "Peer operation is pending reconciliation",
+    cause: { name: "Error", code: "invalid-cli-deadline", message: "[private error message omitted]" },
+  } });
+});
+
+it("journals the agent cause code when a scoped store refuses import", async () => {
+  const f = await contextRelocateFixture();
+  f.hooks(async (input, run) => {
+    if (input.kind !== "data" || !input.move || input.operation.kind !== "import") return run();
+    return { ok: true, value: { version: 1, outcome: { code: 1, operationId: input.operation.id,
+      reason: "Agent operation failed", causeCode: "SQLITE_READONLY" } } };
+  });
+  const result = await f.relocate();
+  expect(result).toMatchObject({ ok: false, step: "push-destination", home: { state: "moving" }, refusal: { code: "transfer-failed" } });
+  if (result.ok || !result.moveId) throw new Error("Expected a persisted move refusal");
+  expect(f.runtime.options.journal.read(result.moveId)).toContainEqual({ action: "relocate-push-error", result: {
+    name: "Error", code: 1, message: "agent-operation-failed", causeCode: "SQLITE_READONLY",
+  } });
+  expect(f.launches).toEqual([]);
+});
+
+it.each(["push-destination", "pull-source", "stage-batch"] as const)("keeps a box store refusal at %s", async phase => {
+  const f = await contextRelocateFixture();
+  const pulling = phase === "pull-source";
+  if (pulling) expect(await f.relocate()).toMatchObject({ ok: true });
+  const boxFailure = { code: "store-link-conflict", message: "The move store link no longer matches.", nextStep: "Retry relocate." };
+  f.hooks(async (input, run) => {
+    const denied = phase === "stage-batch" ? input.kind === "artifact" && !!input.move?.storeKey
+      : input.kind === "data" && !!input.move && input.operation.kind === (pulling ? "inventory" : "cursor");
+    return denied ? { ok: false, refusal: boxFailure } : run();
+  });
+  const result = await f.relocate(pulling ? origin : receiver);
+  expect(result).toMatchObject({ ok: false, step: pulling ? "pull-source" : "push-destination", home: { state: "moving" },
+    refusal: { code: boxFailure.code, message: boxFailure.message, nextStep: expect.stringMatching(/^Resolve the refusal/) } });
+  if (result.ok || !result.moveId) throw new Error("Expected a persisted move refusal");
+  expect(f.runtime.options.journal.read(result.moveId)).toContainEqual({
+    action: pulling ? "relocate-pull-error" : "relocate-push-error",
+    result: { name: "Error", code: boxFailure.code, message: boxFailure.message },
+  });
+  expect(f.launches).toEqual(pulling ? [receiver] : []);
+});
+
 it("does not commit or start while the linked store lacks the session row", async () => {
   const f = await contextRelocateFixture();
   const required = deferred(), release = deferred();

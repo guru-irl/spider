@@ -15,7 +15,7 @@ import { appendMirror, type MirrorSource } from "./mirrors";
 import { isRevoked, syncHandshake, type SyncHandshake } from "./revocation";
 import { assignInitialHomeIfAbsent, markInitialConflict } from "./homes";
 import { readOnlyOperation, releaseJournalArtifact, type ArtifactJournal } from "./journal";
-import { agentFailureCode, isPeerConnectivityError, isPeerFailureReason, isSyncConnectivityFailure, peerFailureReason, RecoveryArtifactError, RecoveryResponseError, syncArtifactFailureReason } from "./peer-errors";
+import { agentFailureCode, isPeerConnectivityError, isPeerFailureReason, isSyncConnectivityFailure, MovePeerRefusal, peerFailureReason, RecoveryArtifactError, RecoveryResponseError, syncArtifactFailureReason } from "./peer-errors";
 import { loadPeerState, receiptMatches, sizedBytes, type PeerState, type PendingBatch } from "./peer-state";
 import { acquireTransferLease, defaultStagingRoot, openOutgoingStaging, openStaging } from "./staging";
 import { removeOutgoing, type StoreAdapter } from "./stores";
@@ -50,8 +50,8 @@ class SyncFailure extends Error {
   readonly operationId: string | null;
   readonly causeCode?: string;
   readonly operationKind?: AgentOperationKind;
-  constructor(code: 1 | 2 | 3, message: string, operationId: string | null = null, causeCode?: string, operationKind?: AgentOperationKind) {
-    super(message); this.code = code; this.operationId = operationId; this.causeCode = causeCode; this.operationKind = operationKind;
+  constructor(code: 1 | 2 | 3, message: string, operationId: string | null = null, causeCode?: string, operationKind?: AgentOperationKind, cause?: unknown) {
+    super(message, { cause }); this.code = code; this.operationId = operationId; this.causeCode = causeCode; this.operationKind = operationKind;
   }
 }
 class QuarantinedStore extends SyncFailure {
@@ -140,10 +140,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         return value;
       });
     } catch (error) {
-      if (error instanceof SyncFailure) throw error;
+      if (error instanceof SyncFailure || error instanceof MovePeerRefusal) throw error;
       const peerFailure = peerFailureReason(error);
-      if (peerFailure) throw new SyncFailure(1, peerFailure, id);
-      throw new SyncFailure(3, "Peer operation is pending reconciliation", id);
+      if (peerFailure) throw new SyncFailure(1, peerFailure, id, undefined, undefined, error);
+      throw new SyncFailure(3, "Peer operation is pending reconciliation", id, undefined, undefined, error);
     }
     assertNotRevoked(peer);
     if (!object(decoded) || ![0, 1, 2, 3].includes(decoded.code as number) || decoded.operationId !== id) throw new SyncFailure(1, "Invalid peer outcome");

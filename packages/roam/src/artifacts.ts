@@ -5,7 +5,7 @@ import { performance } from "node:perf_hooks";
 import type { ArtifactManifest, Journal, Limits, Operation, Outcome, Peer, Transport } from "./contracts";
 import { isMachineId } from "./machine-id";
 import { artifactLayout, parseArtifactLayout, storedManifestLimits, withArtifactLayout } from "./artifact-layout";
-import { peerFailureReason } from "./peer-errors";
+import { MovePeerRefusal, peerFailureReason } from "./peer-errors";
 import type { StagingHeader, StagingStore } from "./staging";
 import {
   acquireTransferLease, artifactId, defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
@@ -523,7 +523,8 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
         for (let attempt = 0;; attempt++) {
           try { reply = await send("chunk", { index }, bytes); break; }
           catch (error) {
-            if (error instanceof TransferRefused || peerFailureReason(error) || inFlight.busy() || attempt >= ports.limits.retryDelaysMs.length) throw error;
+            if (error instanceof TransferRefused || error instanceof MovePeerRefusal || peerFailureReason(error) || inFlight.busy() ||
+                attempt >= ports.limits.retryDelaysMs.length) throw error;
             const delay = ports.limits.retryDelaysMs[attempt];
             if (!Number.isSafeInteger(delay) || delay < 0 || delay >= remaining()) throw new TransferPending("Artifact transfer deadline expired");
             await bounded(new Promise<void>(resolve => setTimeout(resolve, delay)), remaining());
@@ -539,6 +540,7 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
     if (!result) throw new TransferPending("Artifact completion is unconfirmed");
     return result;
   } catch (error) {
+    if (error instanceof MovePeerRefusal) throw error;
     if (error instanceof TransferRefused) return outcome(error.code, error.message, id);
     if (error instanceof TransferPending) return outcome(3, error.message, id);
     const peerFailure = phase === "remote" ? peerFailureReason(error) : null;

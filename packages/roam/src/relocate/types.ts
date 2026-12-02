@@ -37,27 +37,25 @@ export type RelocateStep =
   | "push-destination" | "install-destination" | "commit-home"
   | "start-destination" | "confirm";
 
-export type V0RefusalCode =
-  | "invalid-arguments" | "mac-required" | "replication-disabled"
-  | "session-not-found" | "ambiguous-session" | "machine-not-found"
-  | "home-unavailable" | "home-conflict" | "move-in-progress"
-  | "source-unreachable" | "destination-unreachable"
-  | "destination-not-provisioned" | "repo-unmapped"
-  | "source-upgrade-required" | "destination-upgrade-required"
-  | "source-binding-unproved" | "source-outside-home" | "return-folder-missing"
-  | "legacy-record-unconverted" | "store-link-conflict"
-  | "destination-parent-missing" | "destination-parent-foreign" | "destination-parent-setgid"
-  | "destination-folder-exists" | "destination-folder-similar" | "destination-folder-create-failed"
-  | "destination-override-required" | "destination-name-unsafe" | "destination-policy-missing"
-  | "destination-install-locked" | "destination-window-blocked" | "destination-space-low" | "source-space-low"
-  | "unsupported-workspace" | "destination-dirty"
-  | "confirmation-required" | "destination-copy-missing"
-  | "stop-timeout" | "stop-check-failed" | "stop-pending" | "sync-failed" | "transfer-failed"
-  | "install-failed" | "start-pending" | "journal-unavailable"
-  // lane 3: entry-C1
-  | "machine-revoked"
-  // lane 1: adapters-C1; lane 3: move-9
-  | "session-busy";
+export const v0RefusalCodes = [
+  "invalid-arguments", "mac-required", "replication-disabled",
+  "session-not-found", "ambiguous-session", "machine-not-found",
+  "home-unavailable", "home-conflict", "move-in-progress",
+  "source-unreachable", "destination-unreachable",
+  "destination-not-provisioned", "repo-unmapped",
+  "source-upgrade-required", "destination-upgrade-required",
+  "source-binding-unproved", "source-outside-home", "return-folder-missing",
+  "legacy-record-unconverted", "store-link-conflict",
+  "destination-parent-missing", "destination-parent-foreign", "destination-parent-setgid",
+  "destination-folder-exists", "destination-folder-similar", "destination-folder-create-failed",
+  "destination-override-required", "destination-name-unsafe", "destination-policy-missing",
+  "destination-install-locked", "destination-window-blocked", "destination-space-low", "source-space-low",
+  "unsupported-workspace", "destination-dirty",
+  "confirmation-required", "destination-copy-missing",
+  "stop-timeout", "stop-check-failed", "stop-pending", "sync-failed", "transfer-failed",
+  "install-failed", "start-pending", "journal-unavailable", "machine-revoked", "session-busy",
+] as const;
+export type V0RefusalCode = typeof v0RefusalCodes[number];
 
 export interface V0Refusal {
   code: V0RefusalCode;

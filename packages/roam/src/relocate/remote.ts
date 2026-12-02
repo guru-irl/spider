@@ -13,7 +13,8 @@ import { captureContextSession, installContextArrival, stageContextArrival, stag
 import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStoreCuts, sessionArtifactForMove } from "./journal";
 import type { Operation, Outcome, Peer, Transport } from "../contracts";
 import { artifactId } from "../staging";
-import { object, text } from "./journal";
+import { errorDiagnostic, object, text } from "./journal";
+import { MovePeerRefusal } from "../peer-errors";
 import { isMachineId } from "../machine-id";
 import { withV0HomeLifecycle } from "./home-lifecycle";
 import { clearCheckoutConfigReview, isConfigReviewGeneration } from "./project-config";
@@ -24,6 +25,8 @@ import type { MoveTargetRequest } from "./folder-registry";
 import { noteBoxDeparture } from "./box-departure";
 import type { DeparturePriorityIssue } from "./box-departure-priority";
 import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0RefusalCode, V0Result, RelocateAdapterOptions, SessionId, SessionPlacement, RunningHome, SettledHome, StoppedHome } from "./types";
+
+import { v0RefusalCodes } from "./types";
 
 export const dataKinds: ReadonlySet<string> = new Set(["stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
 export function refusal<T = never>(code: V0RefusalCode, message: string, nextStep = "Retry spider roam relocate with the same session and target."): Extract<V0Result<T>, { ok: false }> {
@@ -390,11 +393,21 @@ export function guardV0PeerTransport(transport: Transport, authorize: (machineId
   };
 }
 
+function rejectMoveReply(value: unknown): never {
+  const row = object(value);
+  const code = v0RefusalCodes.find(code => code === row.code);
+  if (!code) throw new Error("Invalid move refusal code");
+  text(row.message);
+  const { message } = errorDiagnostic(new Error(row.message));
+  throw new MovePeerRefusal(code, message);
+}
+
 export function createV0ArtifactTransport(transport:Transport,sourceMachine:string):Transport {
   return {...transport,async exec(peer,argv,options){
     if(argv.length!==4 || argv[0]!=="roam" || argv[1]!=="artifact" || argv[2]!=="receive")return transport.exec(peer,argv,options);
     const bytes=await transport.exec(peer,["roam","agent","--v0"],{...options,stdin:Buffer.from(JSON.stringify({version:1,kind:"artifact",sourceMachine,...(options.move && {move:options.move}),input:JSON.parse(argv[3]),bytes:options.stdin?.toString("base64")??null}))});
     const reply=object(JSON.parse(new TextDecoder("utf8",{fatal:true}).decode(bytes)));
+    if (reply.ok === false && options.move) rejectMoveReply(reply.refusal);
     if(reply.ok!==true)throw new Error("Private artifact operation refused");const value=object(reply.value);
     if(value.version!==1)throw new Error("Unsupported private artifact reply");return Buffer.from(JSON.stringify(value.wire));
   }};
@@ -406,6 +419,7 @@ export function createV0SyncTransport(transport: Transport): Transport {
     const bytes = await transport.exec(peer,["roam","agent","--v0"],{...options,stdin:Buffer.from(JSON.stringify({version:1,kind:"data",operation,...(options.move && {move:options.move})}))});
     if (!Buffer.isBuffer(bytes) || bytes.length > options.maxBytes) throw new Error("Invalid v0 data reply size");
     const reply = object(JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)));
+    if (reply.ok === false && options.move) rejectMoveReply(reply.refusal);
     if (reply.ok !== true) throw new Error("V0 data operation refused");
     const value = object(reply.value);
     if (value.version !== 1) throw new Error("Unsupported v0 data reply");

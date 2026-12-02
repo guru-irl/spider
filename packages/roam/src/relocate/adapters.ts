@@ -8,9 +8,11 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
+import { safeCauseCode } from "../cause-codes";
+import { MovePeerRefusal } from "../peer-errors";
 import type { CallOptions, Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
-import { createRelocateJournal, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePlacement, parsePlacementV1, text, object } from "./journal";
+import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePlacement, parsePlacementV1, text, object } from "./journal";
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
 import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
@@ -104,6 +106,14 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     "Run spider roam doctor and finish or undo an old move using the old release.");
   const moveFailure = (error: unknown, fallback: ReturnType<typeof refusal>) => error instanceof MoveRefusal
     ? refusal(error.code as V0RefusalCode, error.message) : fallback;
+  function transferFailure(moveId: RelocateId, direction: "pull" | "push", error: unknown, fallback: string) {
+    const causeCode = error && typeof error === "object" && "causeCode" in error ? safeCauseCode(error.causeCode) : undefined;
+    try { options.journal.record(moveId, `relocate-${direction}-error`, { ...errorDiagnostic(error), ...(causeCode && { causeCode }) }); }
+    catch { /* A diagnostic cannot replace the original refusal. */ }
+    if (error instanceof MovePeerRefusal)
+      return refusal(error.code, error.message, "Resolve the refusal on the box before resuming the move.");
+    return moveFailure(error, refusal("transfer-failed", fallback));
+  }
   async function check(request: Parameters<RelocatePorts["check"]>[0], source: SettledHome, moveId: RelocateId,
     verifyStopped?: (home: StoppedHome) => Promise<V0Result<void>>): Promise<V0Result<ContextRelocatePlan>> {
     if (!hub || moveMachineRole(options) !== "hub") return refusal("mac-required", "Relocation must run on the enrolled hub.", "Run spider roam relocate on the Mac.");
@@ -341,7 +351,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (pulled.code !== 0 || !pulled.value) return refusal("transfer-failed", "The exact source transcript could not be pulled.");
         await stageArtifact(pulled.value.file, "session", storedManifestLimits(manifest, options.limits), { root: stagingRoot(options), artifactId: manifest.id });
         return { ok: true, value: captured };
-      } catch (error) { return moveFailure(error, refusal("transfer-failed", "The stopped source transcript and required rows could not be pulled.")); }
+      } catch (error) {
+        return transferFailure(plan.moveId, "pull", error, "The stopped source transcript and required rows could not be pulled.");
+      }
     },
     async pushDestination(plan, captured, cuts) {
       if (plan.version !== 1 || !("sourceCuts" in captured) || !cuts) return cannotMoveLegacy();
@@ -371,7 +383,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         // Repo first: the project batch may be the last thing arrival needs.
         await options.sync.syncMoveCuts(p, "push", [...cuts].reverse(), { fence: move });
         return { ok: true, value: undefined };
-      } catch (error) { return moveFailure(error, refusal("transfer-failed", "The destination transcript and required rows could not be pushed.")); }
+      } catch (error) {
+        return transferFailure(plan.moveId, "push", error, "The destination transcript and required rows could not be pushed.");
+      }
     },
     async installDestination(plan, captured, home, cuts) {
       if (plan.version !== 1 || !("sourceCuts" in captured) || !cuts) return cannotMoveLegacy();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -7,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { expect } from 'vitest';
 import { openDbReadOnly } from '@spider/db-core';
 import type { main as roamMain } from '../../../roam/src/cli.js';
+import type { MovePolicyV1 } from '../../../roam/src/relocate/move-policy.js';
 import type { V0ServiceOptions } from '../../../roam/src/production-controls.js';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
@@ -19,8 +21,7 @@ import { enterHostingEnvironment, packOfflineRelease, parseV0SupervisorUnit, sta
 export interface FixtureCommand { side: Side; node: string; cli: string; env: Record<string, string> }
 export interface RoamingFixtureMachine extends FixtureCommand { id: string; root: string; agent: string }
 export interface RoamSetupInputs {
-  hub: FixtureCommand; hubCore: string; alias: string; release: string; operationId: string; repoKey: string;
-  source: string; destination: string;
+  hub: FixtureCommand; hubCore: string; alias: string; release: string; operationId: string;
   box: { node: string; core: string; coreUnit: string; root: string; prefix: string; agent: string; env: Record<string, string> };
 }
 interface CommandResult { code: number; reason: string; value: unknown; message?: string }
@@ -35,9 +36,8 @@ const field = (value: unknown, key: string): unknown => value && typeof value ==
 export type RoamBoxInput = RoamSetupInputs['box'] & {
   alias: string;
   operationId: string;
-  destination: string;
 };
-export interface RoamRosterInputs extends Pick<RoamSetupInputs, 'hub' | 'hubCore' | 'release' | 'repoKey' | 'source'> {
+export interface RoamRosterInputs extends Pick<RoamSetupInputs, 'hub' | 'hubCore' | 'release'> {
   boxes: readonly RoamBoxInput[];
 }
 export interface RosterCommandPorts<HubObservation = unknown> {
@@ -57,11 +57,11 @@ function checkedRoamCommand(run: RosterCommandPorts['run']) {
   };
 }
 
-/** Enroll one box against a running hub, optionally mapping the source before the first destination. */
-export async function enrollRoamBox<T>(input: Pick<RoamRosterInputs, 'hub' | 'release' | 'repoKey'>, box: RoamBoxInput,
-  hubId: string, before: T, ports: RosterCommandPorts<T>, existingIds: ReadonlySet<string>, source?: string): Promise<RoamingFixtureMachine> {
+/** Enroll one box against a running hub. */
+export async function enrollRoamBox<T>(input: Pick<RoamRosterInputs, 'hub' | 'release'>, box: RoamBoxInput,
+  hubId: string, before: T, ports: RosterCommandPorts<T>, existingIds: ReadonlySet<string>): Promise<RoamingFixtureMachine> {
   const run = checkedRoamCommand(ports.run);
-  const { hub, release, repoKey } = input;
+  const { hub, release } = input;
   const provision = await run(hub, ['provision', box.alias, '--enroll', '--node', box.node, '--hc', box.core,
     '--box-root', box.root, '--npm-prefix', box.prefix, '--agent-dir', box.agent, '--core-unit', box.coreUnit,
     '--release', release, '--operation-id', box.operationId, '--use-destination-auth', '--yes'], ['installed', 'installed-hosting-disabled']);
@@ -72,15 +72,13 @@ export async function enrollRoamBox<T>(input: Pick<RoamRosterInputs, 'hub' | 're
   const id = await ports.afterProvision(hubId, installed, before, box);
   if (!machineId(id) || id === hubId || existingIds.has(id)) throw new Error('provision did not publish a distinct box identity');
   await run(installed, ['enable'], ['roaming-enabled']);
-  if (source !== undefined) await run(hub, ['repo', 'map', repoKey, source], ['repository-mapped']);
-  await run(installed, ['repo', 'map', repoKey, box.destination], ['repository-mapped']);
   return { ...installed, id, root: box.root, agent: box.agent };
 }
 
 /** Ports observe the product files between commands. This driver never writes them. */
 export async function runRoamEnrollmentCommands<T>(input: RoamRosterInputs, ports: RosterCommandPorts<T>):
   Promise<{ hubId: string; boxes: ReadonlyMap<string, RoamingFixtureMachine> }> {
-  const { hub, hubCore, source } = input;
+  const { hub, hubCore } = input;
   if (input.boxes.length === 0 || new Set(input.boxes.map(box => box.alias.toLowerCase())).size !== input.boxes.length ||
       new Set(input.boxes.map(box => box.operationId)).size !== input.boxes.length) throw new Error('expected distinct roster aliases and operation IDs');
   const run = checkedRoamCommand(ports.run);
@@ -90,7 +88,7 @@ export async function runRoamEnrollmentCommands<T>(input: RoamRosterInputs, port
   const before = await ports.beforeProvision(hubId);
   const boxes = new Map<string, RoamingFixtureMachine>(), ids = new Set<string>();
   for (const box of input.boxes) {
-    const installed = await enrollRoamBox(input, box, hubId, before, ports, ids, boxes.size === 0 ? source : undefined);
+    const installed = await enrollRoamBox(input, box, hubId, before, ports, ids);
     boxes.set(box.alias, installed);
     ids.add(installed.id);
   }
@@ -98,8 +96,8 @@ export async function runRoamEnrollmentCommands<T>(input: RoamRosterInputs, port
 }
 
 export async function runRoamSetupCommands<T>(input: RoamSetupInputs, ports: CommandPorts<T>): Promise<{ hubId: string; boxId: string; box: FixtureCommand }> {
-  const { alias, operationId, destination } = input;
-  const { hubId, boxes } = await runRoamEnrollmentCommands({ ...input, boxes: [{ ...input.box, alias, operationId, destination }] }, {
+  const { alias, operationId } = input;
+  const { hubId, boxes } = await runRoamEnrollmentCommands({ ...input, boxes: [{ ...input.box, alias, operationId }] }, {
     ...ports, afterProvision: (id, host, before) => ports.afterProvision(id, host, before),
   });
   const { id: boxId, side, node, cli, env } = boxes.get(alias)!;
@@ -107,7 +105,6 @@ export async function runRoamSetupCommands<T>(input: RoamSetupInputs, ports: Com
 }
 
 const INSTALL = 'setup-provision';
-const REPO = 'fixture-roam-repo';
 const CORE_UNIT = 'herdr-core.service';
 const V0_UNIT = 'spider-roam-supervisor-v0.service';
 const readJson = async (file: string): Promise<unknown> => JSON.parse(await readFile(file, 'utf8'));
@@ -148,7 +145,7 @@ export function managedPlist(text: string): { command: string; args: string[]; e
 
 /** Stage sign-in and the offline installer dependencies. The box root is left for the CLI. */
 export async function stageRoamBox(suite: Suite, core: V0FixtureCore, coreBinary: string, hubAgent: string, sha256: string,
-  binding: Pick<RoamBoxInput, 'alias' | 'operationId' | 'destination'>):
+  binding: Pick<RoamBoxInput, 'alias' | 'operationId'>):
   Promise<{ box: RoamBoxInput; expectedRelease: string; unitDir: string; pi: string; auth: string }> {
   const boxHome = core.env.HOME, boxRoot = suite.ownPath(join(boxHome, 'g')), boxAgent = suite.ownPath(join(boxHome, 'roam-agent'));
   const prefix = suite.ownPath(join(boxHome, '.local')), bin = suite.ownPath(join(boxHome, 'bin')), node = join(bin, 'node'), pi = join(prefix, 'bin/pi');
@@ -183,7 +180,7 @@ else process.exitCode = 1;
 }
 
 /** Prepare only the external inputs. Both package commands and the installed runtimes are real. */
-export async function prepareRoamingFixture(suite: Suite, input: { source: string; destination: string; hubCoreWrapper?: string }): Promise<{
+export async function prepareRoamingFixture(suite: Suite, input: { hubCoreWrapper?: string }): Promise<{
   hub: RoamingFixtureMachine; box: RoamingFixtureMachine; close(): Promise<void>;
 }> {
   const cores = suite.cores;
@@ -197,7 +194,7 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
   await mkdir(join(hubAgent, 'sessions'), { recursive: true, mode: 0o700 });
   const { tarball, sha256 } = await packOfflineRelease(suite);
   const { box, unitDir, expectedRelease, pi, auth } = await stageRoamBox(suite, cores.dest, cores.wrapper, hubAgent, sha256,
-    { alias: cores.machine, operationId: INSTALL, destination: input.destination });
+    { alias: cores.machine, operationId: INSTALL });
   const { env: boxEnv, root: boxRoot, agent: boxAgent, node } = box;
 
   const logs = [join(suite.root, 'v0-hub.log'), join(suite.root, 'v0-supervisor.log')];
@@ -246,7 +243,7 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
     } },
   };
   const run = async (host: FixtureCommand, argv: readonly string[]) => {
-    const name = `${host.side}-${argv.slice(1).filter(word => word === 'repo' || word === 'map' || word === argv[1]).join('-')}`;
+    const name = `${host.side}-${argv[1]}`;
     if (argv[1] !== 'enable') {
       const result = await suite.invoke(host.node, [host.cli, ...argv], host.env);
       return commandResult(suite, name, result.exitCode, result.stdout, result.stderr);
@@ -264,7 +261,6 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
   };
   try {
     const result = await runRoamSetupCommands({ hub, hubCore, alias: cores.machine, release: tarball, operationId: INSTALL,
-      repoKey: REPO, source: input.source, destination: input.destination,
       box }, {
       run,
       async beforeProvision(hubId) {
@@ -328,4 +324,19 @@ export async function prepareRoamingFixture(suite: Suite, input: { source: strin
     return { hub: { ...hub, id: result.hubId, root: hubRoot, agent: hubAgent },
       box: { ...result.box, id: result.boxId, root: boxRoot, agent: boxAgent }, close };
   } catch (error) { await close(); throw error; }
+}
+
+/** Approve only the empty fixture's parent. Do not create the arrival leaf. */
+export async function approveFixtureParent(suite: Suite, box: RoamingFixtureMachine): Promise<string> {
+  const parent = suite.ownPath(join(box.env.HOME, 'src'));
+  await mkdir(parent, { mode: 0o700 });
+  const { dev, ino } = await stat(parent, { bigint: true });
+  const policy: MovePolicyV1 = { version: 1,
+    approvedParents: [{ path: parent, dev: String(dev), ino: String(ino), namePattern: '[a-z][a-z0-9-]*' }],
+    protectedEntries: [], overrides: [], requireOverride: [], freeBytesFloor: 0, blockedWindows: [] };
+  const bytes = JSON.stringify(policy);
+  await writeFile(join(box.root, 'roam', 'move-policy.json'), bytes, { mode: 0o600, flag: 'wx' });
+  await writeFile(join(box.root, 'roam', 'move-policy.sha256'), createHash('sha256').update(bytes).digest('hex') + '\n',
+    { mode: 0o600, flag: 'wx' });
+  return parent;
 }

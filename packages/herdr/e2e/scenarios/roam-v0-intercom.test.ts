@@ -79,7 +79,7 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
   for (const machine of machines) await configureMachine(suite, machine, machine === hub ? 'hub' : 'box', hub.machineId);
 
   const sessionMachines = [hub, first, second, first];
-  const { ids, homes, files, cwds, placements } = await stageV0Homes(suite, 'direct', hub, machines, sessionMachines);
+  const { ids, homes, files, cwds, placements, stores } = await stageV0Homes(suite, 'direct', hub, machines, sessionMachines);
   const [senderId, firstId, secondId, scopedId] = ids;
   const route = await viaRoute(suite, remoteCore, 2);
   const addRoute = async () => checkHc(await suite.hc(['machine', 'add', '--via', route, '--name', first.alias, '--session', remoteCore.namespace, '--json']));
@@ -140,7 +140,7 @@ async function direct(suite: Suite, logs: Set<string>): Promise<void> {
       const label = `R22-direct-pi-${index}`;
       logs.add(join(suite.root, 'logs', `${label}.err`));
       const env = index === 3 ? { ...machine.env, PI_INTERCOM_SCOPE_ID: scope } : machine.env;
-      const pi = await launchFixturePi(suite, env, cwds[index], files[index], names[index], ids[index], label, sessions);
+      const pi = await launchFixturePi(suite, env, cwds[index], files[index], names[index], ids[index], label, sessions, stores[index]);
       endpoints.push({ id: ids[index], machineId: machine.machineId, alias: machine.alias, pi, root: machine.root, agent: machine.agent, file: files[index] });
     }
     const live = await observeV0Endpoints(endpoints, homes, [null, null, null, scope]);

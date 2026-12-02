@@ -8,6 +8,8 @@ import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { readFolderAssociation, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
+import { runLocalDoctor } from "../local-diagnostics";
+import { sessionStatusText } from "../relocate/cli";
 import * as roamReads from "@spider/db-core/roam/reads";
 import { assertBoxWritersQuiescent, cutoverBeforePiResolution, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
 import { readLocalRecord } from "../relocate/local-records";
@@ -313,17 +315,34 @@ it("keeps a config hold on its old worktree without clearing its row", async () 
   const key = JSON.stringify([hub, worktree]);
   const hold = { generation: moveId, hold: { reason: "workspace-config-changed", paths: [".pi/settings.json"] } };
   writeLocal(f.db, "relocate-workspace-config-hold", key, hold);
-  expect((await cutoverContextRecords(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  const result = await cutoverContextRecords(f.root);
+  expect(result.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(result.sessionCauses?.[stopped]).toBe("config-hold");
   expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
   expect(readLocal(f.db, "relocate-workspace-config-hold", key)).toEqual(hold);
+  const doctor = await runLocalDoctor({ root: f.root, inspectUpgrade: true });
+  expect(doctor.diagnostics).toContainEqual(expect.objectContaining({ severity: "block",
+    reason: expect.stringMatching(/legacy-record-unconverted: session stopped-legacy \(config-hold\).*#resolve-old-holds/),
+  }));
+});
+
+it("points status for an old config hold at the upgrade guide", () => {
+  const text = sessionStatusText({ sessionId: stopped, machineId: hub, homeEpoch: 7, homeState: "stopped", status: "stopped", observedAt: null,
+    workspaceConfigHold: { reason: "workspace-config-changed", paths: [".pi/settings.json"] } });
+  expect(text).toContain(".pi/settings.json");
+  expect(text).toContain("docs/guide/roaming-upgrade.md#resolve-old-holds");
 });
 
 it("does not create a replacement DB for a stale map needed by a home", async () => {
   const f = fixture("hub"), old = f.seed(stopped, "stopped");
   const moved = join(f.root, "missing-project.db");
   writeLocal(f.db, "mapping-redirect", worktree, moved);
-  expect((await inspectContextCutover(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
-  expect((await cutoverContextRecords(f.root)).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  const before = await inspectContextCutover(f.root);
+  expect(before.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(before.sessionCauses?.[stopped]).toBe("store-unproved");
+  const after = await cutoverContextRecords(f.root);
+  expect(after.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(after.sessionCauses?.[stopped]).toBe("store-unproved");
   expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
   expect(lstatSync(moved, { throwIfNoEntry: false })).toBeUndefined();
 });

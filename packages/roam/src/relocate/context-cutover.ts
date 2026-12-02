@@ -20,7 +20,7 @@ import { parseConfig, withoutWorkspaceLimit } from "../config";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { parseMoveStores } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
-import { object, parseLegacyPlacement, parseNativeOrigin, parsePlacementV1, readCutoverJournal } from "./journal";
+import { object, parseLegacyPlacement, parseNativeOrigin, parsePlacementV1, readCutoverJournal, type JournalCutoverCause } from "./journal";
 import { nativeLogicalPath, type LogicalPath } from "./logical-path";
 import { hasLocalRecord, localRecordRows, readLocalRecord, writeLocalRecord } from "./local-records";
 import { nativeOriginRecord } from "./ordinary-source";
@@ -29,9 +29,23 @@ import type { LegacySessionPlacement, PlacementV1, SessionId, SettledHome } from
 
 const unconverted = "legacy-record-unconverted" as const;
 const managed = "relocate-managed", legacyReceipt = "context-cutover-placement";
+export type CutoverCause = JournalCutoverCause | "config-hold" | "placement-unproved" | "home-unproved" |
+  "writers-unproved" | "transcript-unproved" | "store-unproved" | "inventory-unproved";
+export const oldHoldsGuide = "docs/guide/roaming-upgrade.md#resolve-old-holds";
+
+class CutoverFailure extends Error {
+  constructor(readonly code: CutoverCause, message: string, cause?: unknown) { super(message, { cause }); }
+}
+function proof<T>(code: CutoverCause, read: () => T): T {
+  try { return read(); }
+  catch (cause) { throw new CutoverFailure(code, cause instanceof Error ? cause.message : "Proof unavailable", cause); }
+}
+const refusalCause = (cause: unknown, fallback: CutoverCause) => cause instanceof CutoverFailure ? cause.code : fallback;
+
 export interface CutoverInventory {
   globalBlockers: string[];
   sessionBlockers: Record<string, typeof unconverted>;
+  sessionCauses: Record<string, CutoverCause>;
   converted: string[];
   archivalCandidates: string[];
   workspaceArtifacts: string[];
@@ -45,7 +59,7 @@ export interface CutoverOptions {
   onConversionRefused?(sessionId: string, cause: unknown): void;
 }
 
-const empty = (): CutoverInventory => ({ globalBlockers: [], sessionBlockers: Object.create(null), converted: [], archivalCandidates: [],
+const empty = (): CutoverInventory => ({ globalBlockers: [], sessionBlockers: Object.create(null), sessionCauses: Object.create(null), converted: [], archivalCandidates: [],
   workspaceArtifacts: [], pendingArrivals: [], blockedStores: [], staleNativeLinks: [], policy: null });
 const hasTable = (db: Db, name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
 const filePresent = (file: string) => lstatSync(file, { throwIfNoEntry: false }) !== undefined;
@@ -210,7 +224,8 @@ type PendingMaps = ReadonlyMap<StoreKey, NonNullable<Parameters<typeof legacyCut
 
 type BoxStoreCopy = { key: StoreKey; file: string; cwd: string };
 
-function assertBoxCopiesQuiescent(root: string, db: Db, copies: readonly BoxStoreCopy[], pending: PendingMaps, blocked: Readonly<Record<string, string>>): void {
+function assertBoxCopiesQuiescent(root: string, db: Db, copies: readonly BoxStoreCopy[], pending: PendingMaps, blocked: Readonly<Record<string, string>>,
+  open: typeof openRoamPathReadOnly = openRoamPathReadOnly): void {
   const folders = new Set<string>(), projects = new Map<string, boolean>();
   const addWorkspace = (key: StoreKey, cwd: string) => {
     folders.add(cwd);
@@ -236,7 +251,7 @@ function assertBoxCopiesQuiescent(root: string, db: Db, copies: readonly BoxStor
     }
   }
   for (const [file, required] of projects) {
-    const project = openRoamPathReadOnly(file);
+    const project = open(file);
     if (!project) {
       if (required) throw new Error("The mapped worktree store is unavailable");
       continue;
@@ -252,48 +267,58 @@ function assertBoxCopiesQuiescent(root: string, db: Db, copies: readonly BoxStor
 
 function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome | null, old: LegacySessionPlacement, pending: PendingMaps,
   source: RoamCatalogSource = db, open: typeof openRoamPathReadOnly = openRoamPathReadOnly) {
-  const stores = legacyPlacementStores(old);
-  if (ownerNotQuiescent(root, old.sessionId) || leaseNotQuiescent(root, old.file) || resolve(old.file) !== old.file || realpathSync(old.file) !== old.file ||
-      inspectSessionSync(old.file, old.sessionId, config.limits).cwd !== old.cwd) throw new Error("The exact old transcript is not quiescent or cannot be proved");
-  const folder = folderIdentity(old.cwd);
-  if (home) {
-    const location = db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(old.sessionId) as { file: string | null; cwd: string | null } | undefined;
-    if (location && (location.file !== null && location.file !== old.file || location.cwd !== null && location.cwd !== old.cwd)) throw new Error("The old local location differs");
-  }
-  const locator = (key: StoreKey) => {
-    const link = readStoreLink(source, key);
-    if (!link) return legacyCutoverLocator(db, key, pending.get(key), source);
-    openLinkedStore(source, link, open).close();
-    return link.file;
-  };
-  const projectPath = locator(stores[0]), repoPath = locator(stores[1]);
-  const binding = getBinding(db, old.sessionId);
-  // The actual binding must agree before publication. Doctor never opens it live.
-  if (binding && source === db) {
-    const effective = resolveProjectReadOnlyIn(db, binding);
-    if (effective.dbPath !== projectPath || effective.repoDbPath !== repoPath) throw new Error("The old binding selects different stores");
-  }
-  const repo = open(repoPath);
-  if (!repo) throw new Error("Old repo store is missing");
-  repo.close();
-  const project = open(projectPath);
-  if (!project) throw new Error("Old project store is missing");
-  try {
-    const row = project.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(old.sessionId);
-    const member = project.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(old.sessionId) as { state: string; epoch: number } | undefined;
-    if (row !== old.historyMachine || home && (member?.epoch !== home.epoch || member.state !== (home.state === "running" ? "active" : "frozen")))
-      throw new Error("Old store does not prove this session generation and origin");
-  } finally { project.close(); }
-  return { stores, folder, projectPath, repoPath };
+  const stores = proof("store-unproved", () => legacyPlacementStores(old));
+  proof("writers-unproved", () => {
+    if (ownerNotQuiescent(root, old.sessionId) || leaseNotQuiescent(root, old.file)) throw new Error("The exact old transcript is still locked");
+  });
+  const folder = proof("transcript-unproved", () => {
+    if (resolve(old.file) !== old.file || realpathSync(old.file) !== old.file || inspectSessionSync(old.file, old.sessionId, config.limits).cwd !== old.cwd)
+      throw new Error("The exact old transcript cannot be proved");
+    if (home) {
+      const location = db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(old.sessionId) as { file: string | null; cwd: string | null } | undefined;
+      if (location && (location.file !== null && location.file !== old.file || location.cwd !== null && location.cwd !== old.cwd)) throw new Error("The old local location differs");
+    }
+    return folderIdentity(old.cwd);
+  });
+  return proof("store-unproved", () => {
+    const locator = (key: StoreKey) => {
+      const link = readStoreLink(source, key);
+      if (!link) return legacyCutoverLocator(db, key, pending.get(key), source);
+      openLinkedStore(source, link, open).close();
+      return link.file;
+    };
+    const projectPath = locator(stores[0]), repoPath = locator(stores[1]);
+    const binding = getBinding(db, old.sessionId);
+    // The actual binding must agree before publication. Doctor never opens it live.
+    if (binding && source === db) {
+      const effective = resolveProjectReadOnlyIn(db, binding);
+      if (effective.dbPath !== projectPath || effective.repoDbPath !== repoPath) throw new Error("The old binding selects different stores");
+    }
+    const repo = open(repoPath);
+    if (!repo) throw new Error("Old repo store is missing");
+    repo.close();
+    const project = open(projectPath);
+    if (!project) throw new Error("Old project store is missing");
+    try {
+      const row = project.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(old.sessionId);
+      const member = project.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(old.sessionId) as { state: string; epoch: number } | undefined;
+      if (row !== old.historyMachine || home && (member?.epoch !== home.epoch || member.state !== (home.state === "running" ? "active" : "frozen")))
+        throw new Error("Old store does not prove this session generation and origin");
+    } finally { project.close(); }
+    return { stores, folder, projectPath, repoPath };
+  });
+}
+
+function proveBoxCopies(root: string, db: Db, old: LegacySessionPlacement, paths: ReturnType<typeof proveLegacyPlacement>, pending: PendingMaps,
+  blocked: Readonly<Record<string, string>>, open?: typeof openRoamPathReadOnly): void {
+  const copies = [paths.projectPath, paths.repoPath].flatMap((file, i) => readStoreLink(db, paths.stores[i]) ? [] : [{ key: paths.stores[i], file, cwd: old.cwd }]);
+  if (copies.length) proof("writers-unproved", () => assertBoxCopiesQuiescent(root, db, copies, pending, blocked, open));
 }
 
 function convertPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement,
   role: "hub" | "box", pending: PendingMaps, blocked: Readonly<Record<string, string>>, native: LegacySessionPlacement | null | undefined, options?: CutoverOptions): void {
-  const { stores, folder, projectPath, repoPath } = proveLegacyPlacement(root, db, config, home, old, pending);
-  if (role === "box") {
-    const copies = [projectPath, repoPath].flatMap((file, i) => readStoreLink(db, stores[i]) ? [] : [{ key: stores[i], file, cwd: old.cwd }]);
-    if (copies.length) assertBoxCopiesQuiescent(root, db, copies, pending, blocked);
-  }
+  const paths = proveLegacyPlacement(root, db, config, home, old, pending), { stores, folder } = paths;
+  if (role === "box") proveBoxCopies(root, db, old, paths, pending, blocked);
   const repo = linkLegacyCutoverStore(db, stores[1], role, pending.get(stores[1]), options?.afterPrivateCopy);
   const worktree = linkLegacyCutoverStore(db, stores[0], role, pending.get(stores[0]), options?.afterPrivateCopy);
   if (!repo || !worktree || repo.storage !== (role === "hub" ? "native" : "private") || worktree.storage !== repo.storage) throw new Error("Required mapped stores are unavailable");
@@ -332,7 +357,10 @@ function parkLegacyNativeReturn(db: Db, root: string, config: RoamConfig, home: 
 /** Run the local cutover with writers quiescent, before opening project stores. */
 export function runContextCutover(root: string, db: Db, config: RoamConfig, write: boolean, options?: CutoverOptions): CutoverInventory {
   const result = empty();
-  const block = (id: string) => { result.sessionBlockers[id] = unconverted; };
+  const block = (id: string, cause: CutoverCause) => {
+    result.sessionBlockers[id] = unconverted;
+    result.sessionCauses[id] ??= cause;
+  };
   try {
     localIdentity(root, db, config);
     let role: "hub" | "box" = "box";
@@ -344,7 +372,7 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
     try {
       const evidence = readCutoverJournal(db, journal, config.machineId);
       result.globalBlockers.push(...evidence.globalBlockers);
-      for (const id of evidence.blocked) block(id);
+      for (const [id, cause] of evidence.blocked) block(id, cause);
       result.pendingArrivals.push(...evidence.pendingArrivals);
       result.archivalCandidates.push(...evidence.archivalCandidates);
       if (!write) result.workspaceArtifacts.push(...inspectOldWorkspaceArtifacts(join(root, "roam", "staging"), open));
@@ -387,33 +415,40 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           const row = object(value), id = key as SessionId;
           if (row.version === 1) {
             const placement = parsePlacementV1(row);
-            if (placement.sessionId !== id || placement.machineId !== config.machineId || holds.has(placement.stores[0])) throw new Error("Unverified placement or unresolved config hold");
+            if (placement.sessionId !== id || placement.machineId !== config.machineId) throw new Error("Unverified placement");
+            if (holds.has(placement.stores[0])) block(id, "config-hold");
             continue;
           }
           const old = parseLegacyPlacement(row);
           keys = [`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`];
-          const home = readManagedHome(db, id);
+          const home = proof("home-unproved", () => readManagedHome(db, id));
           if (home && home.machineId !== config.machineId && old.sessionId === key && old.machineId === config.machineId && (
               config.role === "hub" && home.state !== "moving" && isSettledAway(home) ||
               config.role === "box" && evidence.supersededLegacy.get(id)?.some(placement => isDeepStrictEqual(placement, old))))
             continue; // A parked local copy does not control the authoritative home.
-          if (holds.has(keys[0]) || result.sessionBlockers[key] || old.sessionId !== key || old.machineId !== config.machineId ||
+          if (holds.has(keys[0])) throw new CutoverFailure("config-hold", "Unresolved old config hold");
+          if (result.sessionBlockers[key] || old.sessionId !== key || old.machineId !== config.machineId ||
               !home || home.state === "moving" || home.machineId !== old.machineId ||
-              home.moveId && !isDeepStrictEqual(evidence.settledLegacy.get(home.moveId), old)) throw new Error("Unsettled or ambiguous legacy home");
-          if (!write) { proveLegacyPlacement(root, db, config, home, old, pending, source, open); continue; }
-          if (result.globalBlockers.length || role !== config.role) throw new Error("Local authority or inventory is incomplete");
+              home.moveId && !isDeepStrictEqual(evidence.settledLegacy.get(home.moveId), old))
+            throw new CutoverFailure("home-unproved", "Unsettled or ambiguous legacy home");
+          if (!write) {
+            const paths = proveLegacyPlacement(root, db, config, home, old, pending, source, open);
+            if (config.role === "box") proveBoxCopies(root, db, old, paths, pending, result.sessionBlockers, open);
+            continue;
+          }
+          if (result.globalBlockers.length || role !== config.role) throw new CutoverFailure("inventory-unproved", "Local authority or inventory is incomplete");
           eligible.push({ id, home, old, keys });
-        } catch { block(key); for (const store of keys) blockedKeys.add(store); }
+        } catch (cause) { block(key, refusalCause(cause, "placement-unproved")); for (const store of keys) blockedKeys.add(store); }
       }
       for (const { id, home, old, keys } of eligible) try {
         db.raw.transaction(() => {
           if (!isDeepStrictEqual(readManagedHome(db, id), home) || !isDeepStrictEqual(readLocalRecord(db, managed, id).value, old))
-            throw new Error("Old home or placement changed during cutover");
+            throw new CutoverFailure("home-unproved", "Old home or placement changed during cutover");
           convertPlacement(root, db, config, home, old, role, pending, result.sessionBlockers, evidence.nativeSources.get(id)?.placement, options);
         }).immediate();
         result.converted.push(id);
       } catch (cause) {
-        block(id);
+        block(id, refusalCause(cause, "store-unproved"));
         for (const store of keys) blockedKeys.add(store);
         options?.onConversionRefused?.(id, cause);
       }

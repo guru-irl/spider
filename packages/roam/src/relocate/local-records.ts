@@ -10,6 +10,8 @@ import type { LocalDurableTerminal } from "./local";
 import type { HostedRunBinding } from "./local-stop-work";
 import type { SessionId, SessionPlacement, StoppedHome } from "./types";
 
+export const nativeOriginRecord = "relocate-native-origin";
+
 interface LocalRow { key: string | null; value: unknown; valid: boolean; stream: string }
 
 const sessionKey = (value: unknown): string | null =>

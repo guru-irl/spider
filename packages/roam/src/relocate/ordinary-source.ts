@@ -8,6 +8,7 @@ import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { inspectSession } from "../session-file";
 import { parseLegacyPlacement, parseNativeOrigin, parsePlacementV1 } from "./journal";
+import { nativeOriginRecord } from "./local-records";
 import { refusal } from "./remote";
 import { readAvailableProjectDb, skippedProjectDbNotice } from "./session-catalog";
 import type { LocalSource } from "./local";
@@ -70,7 +71,7 @@ async function nativeTranscripts(id: SessionId): Promise<string[]> {
   return files;
 }
 
-export const nativeOriginRecord = "relocate-native-origin";
+export { nativeOriginRecord };
 
 export function nativeReturnLogicalPath(id: SessionId, options: RelocateAdapterOptions): NativeMoveSource["logicalPath"] | undefined {
   const saved = readLocal(options.globalDb, nativeOriginRecord, id);

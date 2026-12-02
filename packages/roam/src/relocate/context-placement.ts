@@ -16,9 +16,8 @@ import { readManagedHome, sameManagedHome } from "./home";
 import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity, type LogicalPath } from "./logical-path";
 import { readMovePolicy, policyMissing, withPolicyWrite } from "./move-policy";
-import { nativeOriginRecord } from "./ordinary-source";
 import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLogicalPath } from "./context-cutover";
-import { readManagedPlacementValue } from "./local-records";
+import { nativeOriginRecord, readManagedPlacementValue } from "./local-records";
 import { assertBoxDepartureSpace } from "./box-departure";
 import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
 

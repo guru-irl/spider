@@ -22,8 +22,7 @@ import { parseMoveStores } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
 import { object, parseLegacyPlacement, parseNativeOrigin, parsePlacementV1, readCutoverJournal, type JournalCutoverCause } from "./journal";
 import { nativeLogicalPath, type LogicalPath } from "./logical-path";
-import { hasLocalRecord, localRecordRows, readLocalRecord, writeLocalRecord } from "./local-records";
-import { nativeOriginRecord } from "./ordinary-source";
+import { hasLocalRecord, localRecordRows, nativeOriginRecord, readLocalRecord, writeLocalRecord } from "./local-records";
 import { readMovePolicy } from "./move-policy";
 import type { LegacySessionPlacement, PlacementV1, SessionId, SettledHome } from "./types";
 

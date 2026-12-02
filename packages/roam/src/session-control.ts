@@ -121,8 +121,10 @@ export async function controlSession(operation: Operation, ports: SessionControl
         for (;;) {
           if (exit && exit.now() > exit.deadline) return result(3, "process-exit-unproven");
           const gone = !exit || await exit.exited(identity);
+          // Apply the exit deadline to the exact process proof, not the later ownership read.
+          const provedExit = gone && (!exit || exit.now() <= exit.deadline);
           owner = await ports.probe(sessionId);
-          if (gone && validProbe(owner) && owner.kind === "absent" && (!exit || exit.now() <= exit.deadline)) break;
+          if (provedExit && validProbe(owner) && owner.kind === "absent") break;
           const remaining = exit ? exit.deadline - exit.now() : 0;
           if (remaining <= 0) return result(3, "process-exit-unproven");
           await new Promise(resolve => setTimeout(resolve, Math.min(50, remaining)));

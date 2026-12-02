@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
 import { relocateFixture } from '../fixtures/roam-relocate.js';
@@ -23,15 +23,18 @@ async function roundTrip(suite: Suite): Promise<void> {
     const before = await readFile(source.file);
     await suite.evidence('R18-before.jsonl', before);
 
+    const leaf = join(box.env.HOME, 'src', 'relocate-source');
+    await expect(lstat(leaf)).rejects.toMatchObject({ code: 'ENOENT' });
     const outward = await fixture.relocate(id, suite.cores!.machine);
     const awayHome = { session_id: id, machine_id: box.id, epoch: 3, state: 'running', destination: null };
     expect(fixture.home()).toMatchObject(awayHome);
     expect(fixture.home(box)).toMatchObject(awayHome);
     const away = await fixture.owner(box, outward.terminal, id, outward);
     expect(away).toMatchObject({ sessionId: id, file: outward.file, cwd: outward.cwd });
-    assertRelocatedCopy(source, away, join(box.root, 'roam', 'checkouts', 'v0'), box.agent);
+    expect(away.cwd).toBe(leaf);
+    expect(await readdir(away.cwd)).toEqual([]);
+    assertRelocatedCopy(source, away, leaf, box.agent);
     assertDistinctInodes(source, away);
-    expect(await fixture.gitState(away.cwd)).toEqual(git);
     const arrived = await readFile(away.file);
     await suite.evidence('R18-away.jsonl', arrived);
     const outwardTranscript = verifyRelocatedTranscript(before, arrived, id, source.cwd, away.cwd);

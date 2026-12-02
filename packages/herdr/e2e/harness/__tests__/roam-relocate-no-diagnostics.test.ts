@@ -18,7 +18,6 @@ vi.mock('@spider/db-core', () => ({ migrate: () => { throw new Error('fixture mu
   close: () => {}, prepare: (sql: string) => ({ get: () => sql.includes('SELECT origin_machine')
     ? { origin_machine: state.hub } : undefined }),
 }) }));
-vi.mock('@spider/db-core/roam/repo-map', () => ({ mapRepository: async () => { throw new Error('fixture must use the repo map command'); } }));
 vi.mock('@spider/db-core/roam/seed', () => ({ enableMemoryCapture: () => { throw new Error('fixture must use the enable command'); } }));
 vi.mock('../wait.js', () => ({ deadline: () => 0, waitFor: async (_name: string, observe: () => unknown) => observe() }));
 vi.mock('../processes.js', () => ({ spawnOwned: () => ({ child: { exitCode: null, signalCode: null }, stop: async () => {} }) }));
@@ -37,7 +36,7 @@ describe('relocation fixture without diagnostics', () => {
   it('still invokes relocate when source process-tree observation is unavailable', async () => {
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/relocate-nodiag-'));
     const agent = join(root, 'agent'), global = join(root, 'global');
-    state.source = join(root, 'source'); state.file = join(agent, 'sessions', 'session.jsonl'); state.ready = false;
+    state.source = join(root, 'home', 'src', 'relocate-source'); state.file = join(agent, 'sessions', 'session.jsonl'); state.ready = false;
     const previousPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     try {
       Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
@@ -48,7 +47,7 @@ describe('relocation fixture without diagnostics', () => {
       const ledgerState = { terminals: [], processes: [] };
       const invoke = vi.fn(async (_command: string, args: readonly string[]) => ({ exitCode: 0, stderr: '', stdout:
         args.includes('relocate') ? JSON.stringify({ ok: true, value: { terminal: 't2', placement: {
-          sessionId: state.session, file: join(root, 'ba', 'sessions', 'session.jsonl'), cwd: join(root, 'p', 'relocate-repository'),
+          sessionId: state.session, file: join(root, 'ba', 'sessions', 'session.jsonl'), cwd: join(root, 'box-home', 'src', 'relocate-source'),
         } } }) : '' }));
       const suite = {
         root, ledger: { update: (fn: (value: object) => void) => fn(ledgerState) }, env: {},

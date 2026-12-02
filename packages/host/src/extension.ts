@@ -247,7 +247,8 @@ export const SPIDER_PARAMETERS = {
     query: { type: "string", description: "Search matches any sanitized term. Repo recall ranks all-word matches first (AND), then fills from any-word matches (OR); FTS operators are ignored, and common words are removed unless all terms are common. Global recall matches the whole query as a substring." },
     category: { type: "string", description: "Memory category (remember) or filter (recall); optional skill category for action='skill' op=add." },
     limit: { type: "number", description: "Max results (search/recall)." },
-    kinds: { type: "array", items: { type: "string", enum: ["memory", "content", "session", "todo", "run"] }, description: "search: restrict results to these kinds; run is available for session-scoped search." },
+    kinds: { type: "array", items: { type: "string", enum: ["memory", "content", "session", "todo", "run", "conversation"] }, description: "search: restrict results to these kinds; run is available for session-scoped search; conversation searches earlier messages in this repository." },
+    around: { type: "string", description: "search: a conversation hit ID; returns the messages around it. limit sets how many (11 by default, 41 at most)." },
     // remember
     content: { type: "string", description: "Text proposed for action 'remember' (or index/fetch body). Remember is reviewed for durability, overlap and scope before storage; on review failure it stores as requested." },
     justification: { type: "string", description: "Required for remember: state why the fact is durable (still true and useful after the current task ends), how it helps other agents in this project (repo) or in any repo (global), and why the chosen scope is right (global only if true in every repo; otherwise repo)." },

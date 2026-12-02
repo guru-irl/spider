@@ -46,6 +46,10 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 		{ key: "memory.reviewer.thinking", label: "Reviewer thinking", type: "enum", default: "medium", enum: [], scope: "global", description: "Reasoning level for this reviewer, independent of learner and session thinking." },
 		{ key: "memory.reviewer.timeoutMs", label: "Reviewer timeout (ms)", type: "number", default: 45000, min: 1000, max: 120000, scope: "global", description: "Maximum wait before the proposed memory is stored as requested." },
 	]},
+	{ id: "conversations", label: "Conversations", fields: [
+		{ key: "conversations.enabled", label: "Store conversations", type: "boolean", default: true, scope: "global",
+		  description: "Store what was said in top-level sessions in the repository's database so spider search can find it. Stored rows stay when this is off." },
+	] },
 	{ id: "embeddings", label: "Embeddings", fields: [
 		{ key: "embeddings.drain", label: "Background drain", type: "boolean", default: true, description: "Drain repo and content embeddings in parent sessions using an off-thread model worker." },
 	] },

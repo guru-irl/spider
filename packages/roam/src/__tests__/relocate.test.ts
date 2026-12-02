@@ -207,7 +207,7 @@ describe("relocate", () => {
     expect(protocol(s.effects)).toEqual([
       "check", "cas-moving", "publish-source-moving", "lock-free", "stop-source",
       "pull-source", "push-destination", "install-destination", "cas-running",
-      "publish-destination-running", "start-destination", "confirm-destination",
+      "publish-destination-running", "activate-destination", "start-destination", "confirm-destination",
     ]);
     expect(s.homesWritten[0]).toMatchObject({ machineId: source, epoch: 2, state: "moving", destination, moveId: "v0-move-1" });
     expect(s.homesWritten[1]).toMatchObject({ machineId: destination, epoch: 3, state: "running", moveId: "v0-move-1" });
@@ -236,8 +236,8 @@ describe("relocate", () => {
         home: { machineId: source, state: "running", epoch: 3, moveId: "v0-move-1" } },
     });
     expect(protocol(s.effects.slice(before))).toEqual([
-      "lock-free", "stop-source", "activate-source", "cas-running",
-      "publish-source-running", "start-source", "confirm-source",
+      "lock-free", "stop-source", "cas-running", "publish-source-running",
+      "activate-source", "start-source", "confirm-source",
     ]);
     expect(s.processes).toEqual(new Set([source]));
     expect(s.backups.has(source)).toBe(true);

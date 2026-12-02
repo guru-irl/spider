@@ -3,34 +3,30 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { openDbAt } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
 import { join } from "node:path";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { MessageStore } from "../message-store";
 
 describe("MessageStore", () => {
-  let db: Db;
+  let db: Db | undefined;
   let store: MessageStore;
-  const testDbPath = join(process.cwd(), ".spider/scratch/test-message-store.db");
+  let dir: string | undefined;
 
   beforeEach(() => {
-    // Clean up any previous test DB
-    try {
-      rmSync(testDbPath, { force: true });
-    } catch {}
-    mkdirSync(join(testDbPath, ".."), { recursive: true });
-    
+    // Each case gets its own folder: the store writes route files next to its DB.
+    const scratch = join(process.cwd(), ".spider/scratch");
+    mkdirSync(scratch, { recursive: true });
+    dir = mkdtempSync(join(scratch, "message-store-"));
+
     // Open a global-scope DB
-    db = openDbAt(testDbPath, "global");
+    db = openDbAt(join(dir, "messages.db"), "global");
     store = new MessageStore(db);
   });
 
   afterEach(() => {
-    db.close();
-    try {
-      rmSync(testDbPath, { force: true });
-      // Clean up WAL files
-      rmSync(testDbPath + "-shm", { force: true });
-      rmSync(testDbPath + "-wal", { force: true });
-    } catch {}
+    db?.close();
+    db = undefined;
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = undefined;
   });
 
   it("enqueue → pending round-trip returns the row with the right fields", () => {
@@ -104,48 +100,40 @@ describe("MessageStore", () => {
     // Mutation: remove the `AND delivered_at IS NULL` guard → must fail
     const id = store.enqueue({ toSession: "sess-y", body: "test" });
 
-    const firstMark = store.markDelivered(id);
+    const firstMark = store.markDelivered(id, 1_000);
     expect(firstMark).toBe(true);
 
     // Read the timestamp directly from DB
     const row1 = db.prepare("SELECT delivered_at FROM message_mirror WHERE id = ?").get(id) as any;
-    expect(row1.delivered_at).not.toBeNull();
-    const firstTimestamp = row1.delivered_at;
+    expect(row1.delivered_at).toBe(1_000);
 
-    // Wait a bit to ensure timestamp would differ if updated
-    const wait = Date.now();
-    while (Date.now() - wait < 5) {}
-
-    const secondMark = store.markDelivered(id, Date.now());
+    // A later, different timestamp: an unguarded update would overwrite the first one.
+    const secondMark = store.markDelivered(id, 2_000);
     expect(secondMark).toBe(false);
 
     // Verify timestamp unchanged
     const row2 = db.prepare("SELECT delivered_at FROM message_mirror WHERE id = ?").get(id) as any;
-    expect(row2.delivered_at).toBe(firstTimestamp);
+    expect(row2.delivered_at).toBe(1_000);
   });
 
   it("markRead returns true first time and false second time, timestamp unchanged on second call", () => {
     // Mutation: remove the `AND read_at IS NULL` guard → must fail
     const id = store.enqueue({ toSession: "sess-z", body: "test" });
 
-    const firstMark = store.markRead(id);
+    const firstMark = store.markRead(id, 1_000);
     expect(firstMark).toBe(true);
 
     // Read the timestamp directly from DB
     const row1 = db.prepare("SELECT read_at FROM message_mirror WHERE id = ?").get(id) as any;
-    expect(row1.read_at).not.toBeNull();
-    const firstTimestamp = row1.read_at;
+    expect(row1.read_at).toBe(1_000);
 
-    // Wait a bit
-    const wait = Date.now();
-    while (Date.now() - wait < 5) {}
-
-    const secondMark = store.markRead(id, Date.now());
+    // A later, different timestamp: an unguarded update would overwrite the first one.
+    const secondMark = store.markRead(id, 2_000);
     expect(secondMark).toBe(false);
 
     // Verify timestamp unchanged
     const row2 = db.prepare("SELECT read_at FROM message_mirror WHERE id = ?").get(id) as any;
-    expect(row2.read_at).toBe(firstTimestamp);
+    expect(row2.read_at).toBe(1_000);
   });
 
   // Fixed 2026-11-25: a delayed test could assign equal enqueue timestamps.

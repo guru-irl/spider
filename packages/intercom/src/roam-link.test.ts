@@ -231,14 +231,14 @@ describe("negotiated intercom wire contract", () => {
   it("carries grouped partial rosters without adding fields to rows", () => {
     const listed = { kind: "result", ...responseHeader, for: "roster", outcome: { kind: "roster",
       groups: [{ machineId: "machine-b", label: "Box B", rows: [row] }],
-      issues: [{ machine: "Box C", reason: "unreachable" }], partial: true } } satisfies LinkResult;
+      issues: [{ machine: "box-c.invalid", reason: "unreachable" }], partial: true } } satisfies LinkResult;
     expect(decodeHubToBoxLinkOperation(listed)).toEqual(listed);
     for (const invalid of [
       { ...listed, outcome: { ...listed.outcome, groups: [{ machineId: "machine-b", label: "Box B", rows: [{ ...row, machineId: "machine-b" }] }] } },
       { ...listed, outcome: { ...listed.outcome, groups: [{ machineId: "machine-b", label: "Box B", rows: [row], extra: true }] } },
-      { ...listed, outcome: { ...listed.outcome, issues: [{ machine: "Box C", reason: "unreachable", extra: true }] } },
+      { ...listed, outcome: { ...listed.outcome, issues: [{ machine: "box-c.invalid", reason: "unreachable", extra: true }] } },
       { ...listed, outcome: { ...listed.outcome, groups: [{ machineId: "machine-b", label: " Box B ", rows: [row] }] } },
-      { ...listed, outcome: { ...listed.outcome, issues: [{ machine: "Box C", reason: "invented" }] } },
+      { ...listed, outcome: { ...listed.outcome, issues: [{ machine: "box-c.invalid", reason: "invented" }] } },
       { ...listed, outcome: { ...listed.outcome, partial: false } },
       { ...listed, outcome: { ...listed.outcome, partial: "yes" } },
     ]) expect(decodeHubToBoxLinkOperation(invalid)).toBeNull();

@@ -406,6 +406,7 @@
       "packages/intercom/src/broker/receipt-queue.test.ts",
       "packages/intercom/src/broker/receipt-replay.test.ts",
       "packages/intercom/src/broker/relay-links.test.ts",
+      "packages/intercom/src/broker/roam-link-pins.test.ts",
       "packages/intercom/src/broker/roam-relay-ask.test.ts",
       "packages/intercom/src/broker/roam-v0.test.ts",
       "packages/intercom/src/broker/spawn.test.ts",

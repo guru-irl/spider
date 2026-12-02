@@ -7,6 +7,7 @@ import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
+import * as roamReads from "@spider/db-core/roam/reads";
 import { assertBoxWritersQuiescent, cutoverBeforePiResolution, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
 import { readLocalRecord } from "../relocate/local-records";
 import { inspectContextSource } from "../relocate/context-placement";
@@ -70,6 +71,19 @@ function fixture(role: "hub" | "box") {
   }
   return { root, db, cwd, config, projectFile, repoFile, journal, seed };
 }
+
+it("reuses a placement check only until the catalog changes", () => {
+  const f = fixture("hub");
+  const open = vi.spyOn(roamReads, "openRoamPathReadOnly");
+  onTestFinished(() => open.mockRestore());
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(true);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(true);
+  expect(open).toHaveBeenCalledTimes(1);
+  f.seed(stopped, "stopped");
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+  expect(open).toHaveBeenCalledTimes(2);
+});
 
 it("does not gate ordinary Pi sessions on the roaming configuration", () => {
   const f = fixture("hub");

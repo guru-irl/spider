@@ -375,20 +375,46 @@ function useRoot(root: string, write: boolean, options?: CutoverOptions): Cutove
 export async function inspectContextCutover(root: string): Promise<CutoverInventory> { return useRoot(root, false); }
 export async function cutoverContextRecords(root: string, options?: CutoverOptions): Promise<CutoverInventory> { return useRoot(root, true, options); }
 
+type PiPlacementCheck = { ready: boolean; enrollment?: string };
+let piCatalogCache: { file: string; version: string; sessions: Map<string, PiPlacementCheck> } | undefined;
+
+function fileVersions(...files: string[]): string {
+  return files.map(file => {
+    const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    return stat ? [stat.dev, stat.ino, stat.uid, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(":") : "missing";
+  }).join("|");
+}
+
 /** Pi may already own the ID lock and file lease. Leave conversion to the CLI. */
 export function cutoverBeforePiResolution(root: string, sessionId: string): boolean {
   if (!sessionId) return true;
   let own = false;
   try {
-    const db = openRoamPathReadOnly(join(root, "spider.db"));
-    if (!db) return true;
+    const file = join(root, "spider.db"), version = fileVersions(file, `${file}-wal`, `${file}-journal`);
+    if (piCatalogCache?.file !== file || piCatalogCache.version !== version) piCatalogCache = { file, version, sessions: new Map() };
+    const { sessions } = piCatalogCache;
+    const directory = join(root, "roam");
+    const enrollmentVersion = () => fileVersions(root, directory, join(directory, "config.json"), join(directory, "machine.json"));
+    const saved = sessions.get(sessionId);
+    if (saved) {
+      if (saved.enrollment === undefined) return saved.ready;
+      own = true;
+      if (saved.enrollment === enrollmentVersion()) return saved.ready;
+    }
+    const db = openRoamPathReadOnly(file);
+    if (!db) return !own;
     try {
       own = hasTable(db, "roam_cursors") && hasLocalRecord(db, managed, sessionId);
-      if (!own) return true;
+      if (!own) { sessions.set(sessionId, { ready: true }); return true; }
+      const enrollment = enrollmentVersion();
       const config = readLocalRoamIdentity(root, assertTestConfigPath);
-      const placement = parsePlacementV1(readLocalRecord(db, managed, sessionId).value);
-      return placement.sessionId === sessionId && placement.machineId === config.machineId &&
+      const row = readLocalRecord(db, managed, sessionId);
+      const value = row.value as { version?: unknown } | undefined;
+      const placement = value?.version === 1 ? parsePlacementV1(value) : undefined;
+      const ready = !!placement && placement.sessionId === sessionId && placement.machineId === config.machineId &&
         !hasLocalRecord(db, "relocate-workspace-config-hold", JSON.stringify([config.machineId, placement.stores[0]]));
+      sessions.set(sessionId, { ready, enrollment });
+      return ready;
     } finally { db.close(); }
   } catch {
     // Admission and store resolution still enforce their own catalog and home checks.

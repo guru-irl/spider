@@ -6,6 +6,7 @@ import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { openLinkedStore, withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import type { StoreCut } from "../move-store-cuts";
 import { claimIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import { HerdrError } from "@spider/herdr/client/parse";
 import { canonicalSessionFile, withProcessLock } from "@spider/herdr/sessions/registry";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
@@ -223,7 +224,10 @@ export async function installLocalSession(plan:LegacyRelocatePlan,captured:Captu
 const readOnlyStore = (file: string) => openDbReadOnly(file, { busyTimeoutMs: 1_000 });
 const contextWillRetry = "Retry spider roam relocate with the same session and target.";
 function contextFailure<T>(error: unknown, fallback: "transfer-failed" | "install-failed", message: string): V0Result<T> {
-  return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message, contextWillRetry) : refusal(fallback, message);
+  if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message, contextWillRetry);
+  if (fallback === "install-failed" && error instanceof HerdrError && error.code === "session-id-owner")
+    return refusal(fallback, "The destination ID lock is occupied or uncertain.");
+  return refusal(fallback, message);
 }
 
 /** Stop still uses the shared ID and native-owner checks. No checkout snapshot follows it. */
@@ -383,6 +387,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
         // This is the placement Pi will consume. Roll its publication back if either store cannot be proved.
         writeLocal(options.globalDb, "relocate-managed", placement.sessionId, placement);
         const proof = verifyArrivalStores(plan, cuts, options);
+        recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file, cwd: placement.cwd, home });
         if (home.state === "stopped") {
           const stores = createStorePort(options.config, options.globalDb);
           try {
@@ -392,7 +397,6 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
               .run(home.sessionId, home.epoch).changes !== 1) throw new Error("Receiving membership has a newer epoch");
           } finally { stores.close(); }
         }
-        recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file, cwd: placement.cwd, home });
         return { placement, session, proof };
       });
       recordInstalledSession(options.journal, plan.moveId, installed);

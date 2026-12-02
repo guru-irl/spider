@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { openDbReadOnly } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { recordLocation } from "@spider/db-core/roam/catalog";
+import { readLocal } from "@spider/db-core/roam/local-state";
 import { DEFAULT_LIMITS, disabledIntercom, type Transport } from "../contracts";
 import * as sessionSocket from "../session-socket";
 import { openJournal } from "../journal";
@@ -412,7 +413,9 @@ describe("v0 real transfer",()=>{
     expect(readdirSync(f.arrival)).toEqual([]);
     return;
    }
-   expect(installed).toMatchObject({ ok: false, step: "push-destination", home: { state: "moving" }, refusal: { code: "install-failed" } });
+   expect(installed).toMatchObject({ ok: false, step: "push-destination", home: { state: "moving" }, refusal: {
+    code: "install-failed", message: "The destination ID lock is occupied or uncertain.",
+   } });
    expect((await inspectIdLock(lockRoot, movingSession))?.identity.pid).toBe(process.pid);
    expect(existsSync(f.boxTranscript)).toBe(false);
    expect(readdirSync(f.arrival)).toEqual([]);
@@ -420,6 +423,24 @@ describe("v0 real transfer",()=>{
   } finally { await release(); }
   f.hooks(undefined);
   expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
+ });
+ it("does not publish stopped arrival membership if the location write fails", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  let before: unknown;
+  f.hooks(async (input, run) => {
+   if (input.kind === "install") {
+    before = f.membership(true);
+    f.box.db.exec(`CREATE TEMP TRIGGER fail_location BEFORE INSERT ON roam_locations
+      BEGIN SELECT RAISE(ABORT, 'Location write refused'); END;`);
+   }
+   return run();
+  });
+  const result = await f.relocate();
+  expect(result).toMatchObject({ ok: false, step: "install-destination", home: { state: "moving", epoch: 3 },
+   refusal: { code: "install-failed", message: "The receiving stores or exact transcript could not be proved before home commit." } });
+  expect(before).toEqual({ epoch: 1, state: "retired" });
+  expect(f.membership(true)).toEqual(before);
+  expect(readLocal(f.box.db, "relocate-managed", movingSession)).toBeUndefined();
  });
  it("does not install when a local transcript is catalogued without its checkout", async () => {
   const f=transferFixture();

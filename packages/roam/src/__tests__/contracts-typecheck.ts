@@ -31,7 +31,8 @@ type _Outcome = Assert<Equal<Outcome<{ ok: boolean }>, {
   failure?: { step: import("../cause-codes").MoveFailureStep; code: string };
 }>>;
 type _CallOptions = Assert<Equal<CallOptions, { timeoutMs: number; maxBytes: number; stdin?: Buffer; remoteTimeoutMs?: number;
-  postReserveMs?: number; signal?: AbortSignal; stdinForTimeout?: (remoteTimeoutMs: number) => Buffer; onConnected?: (connected: boolean) => void }>>;
+  postReserveMs?: number; signal?: AbortSignal; stdinForTimeout?: (remoteTimeoutMs: number) => Buffer;
+  onStdinHandoff?: () => void; onConnected?: (connected: boolean) => void }>>;
 type _Transport = Assert<Equal<Transport, {
   resolve(peer: Peer, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Peer>;
   bootstrapProbe(peer: BootstrapPeer, kind: "inventory", options?: BootstrapOptions): Promise<Inventory>;

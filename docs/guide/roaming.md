@@ -45,6 +45,12 @@ Set `remoteInbound` in `intercom/config.json` under the receiving machine's Pi a
 
 To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's Herdr core. This also removes the route used for other roaming access to that box. Work that was not handed off is refused. Work handed off without a confirmed result may report `unknown`; it may already have arrived. Keep local intercom available and leave session homes unchanged. Do not restore the old direct path, which called the box's legacy intercom helper without negotiating a link. Do not replay unconfirmed messages.
 
+## Move a session off a box
+
+A departure does not need an approved arrival policy and does not wait for the install lock. Roam still verifies the saved folder and transcript and requires at least 2 GiB free on the filesystem that holds the box's roaming root. Moves onto the box still use its arrival policy, including blocked times, the free-space floor, and the install lock.
+
+Linux departure agents use nice 19 and idle I/O priority. If the configured install lock is held, Roam adds one line per departure step to `<box root>/roam/leave-events.log`. Each line contains the time, session ID, move ID, and lock path. If `ionice` is missing, Roam continues and records that in the same log. Only the box account can read the log.
+
 ## Forget and remove a box
 
 1. Before you retire the box, move every session home off it, including stopped homes. Use `spider roam status` on the hub to check those homes and any unfinished work. Wait for any sync with the box to finish before forgetting it. Wait for in-flight relocations to finish before removal.

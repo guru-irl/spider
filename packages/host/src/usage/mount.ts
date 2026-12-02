@@ -3,6 +3,7 @@ import { paths } from "@spider/db-core";
 import { watchFile, unwatchFile } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { controlConfig } from "../control.js";
+import { resolveSessionRunProject, sessionStateProject } from "../session-run-db.js";
 import { makeConfigReloader } from "../config-reload.js";
 import { readUsageConfig } from "./config.js";
 import { billingPeriod, computePace } from "./billing-pace.js";
@@ -219,11 +220,15 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
     if (strict) await previous?.quiesce(); else await previous?.stop();
   }
   function start(ctx: ExtensionContext): void {
-    config = readUsageConfig(controlConfig("get", ctx.cwd) as Record<string, unknown>, {}).value;
+    const project = () => {
+      const resolved = resolveSessionRunProject(ctx.cwd, ctx.sessionManager?.getSessionId?.() ?? "", "read-only");
+      return sessionStateProject(ctx.cwd, ctx.sessionManager?.getSessionId?.() ?? "", resolved);
+    };
+    config = readUsageConfig(controlConfig("get", project()) as Record<string, unknown>, {}).value;
     runtime = new UsageRuntime({ bundleUrl, child: false, admitted, sessionId: ctx.sessionManager?.getSessionId?.() ?? null, roots: resolveUsageRoots(), onSnapshot: () => { if (admitted()) mounted?.refresh(); } });
     runtime.start(config.counterPoll, config.calibration);
     mounted = mountUsage(pi, ctx, runtime, config, admitted);
-    reloader = makeConfigReloader(ctx.cwd, merged => {
+    reloader = makeConfigReloader(project, merged => {
       if (!admitted()) return;
       const next = readUsageConfig(merged as Record<string, unknown>, {}).value;
       if (isDeepStrictEqual(config, next)) return;

@@ -22,7 +22,7 @@ import {
   readFileSync,
   statSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
   detectRuntimes,
@@ -30,7 +30,7 @@ import {
   type RuntimeMap,
   type Language,
 } from "./runtime";
-import { paths, commandEnv, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory } from "@spider/db-core";
+import { paths, commandEnv, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory, privateStateAnchor, resolveProject, type ProjectInfo } from "@spider/db-core";
 import { tailLogs, type LogTail } from "./log-tail";
 import {
   newJobId,
@@ -46,14 +46,14 @@ import {
   type BackgroundJobRef,
 } from "./background-job";
 
-type LocalBackgroundJob = BackgroundJobPaths & { worktree: string };
+type LocalBackgroundJob = BackgroundJobPaths & { storageRoot: string };
 
 class BackgroundStorageError extends Error {
   constructor(cause: unknown) { super(String(cause), { cause }); }
 }
 
 function checkJobDirectory(job: LocalBackgroundJob): void {
-  try { assertOwnedDirectoryChain(job.worktree, job.tmpDir); }
+  try { assertOwnedDirectoryChain(job.storageRoot, job.tmpDir); }
   catch (error) { throw new BackgroundStorageError(error); }
 }
 
@@ -525,6 +525,7 @@ export class PolyglotExecutor {
    * to preserve constructor backward compatibility.
    */
   #projectRootResolver: () => string;
+  #project?: ProjectInfo;
   #runtimeMap: RuntimeMap | undefined;
   #remote?: RemoteExecutionPort;
   #remoteUnavailableReason?: string;
@@ -538,6 +539,7 @@ export class PolyglotExecutor {
   constructor(opts?: {
     hardCapBytes?: number;
     projectRoot?: string | (() => string);
+    project?: ProjectInfo;
     runtimes?: RuntimeMap;
     spawn?: typeof spawn;
     remote?: RemoteExecutionPort;
@@ -555,6 +557,7 @@ export class PolyglotExecutor {
     } else {
       this.#projectRootResolver = () => process.cwd();
     }
+    this.#project = opts?.project;
     this.#runtimeMap = opts?.runtimes;
     this.#remote = opts?.remote;
     this.#remoteUnavailableReason = opts?.remoteUnavailableReason;
@@ -576,7 +579,9 @@ export class PolyglotExecutor {
     if (opts.on !== undefined) return this.#executeRemote({ kind: "code", language: opts.language, code: opts.code }, opts);
     const { language, code, timeout, cwd: cwdOverride } = opts;
     const projectRoot = this.#projectRoot;
-    const scratchBase = paths.scratch("project", projectRoot);
+    const project = this.#project ?? resolveProject(projectRoot, { mode: "read-only" });
+    const scratchBase = paths.scratch("project", project);
+    const scratchLeaf = basename(scratchBase);
 
     // R1 (background-brief): a background run gets a STABLE, caller-owned job
     // directory under `<scratch>/bg/<id>` — never the throwaway `mkdtemp(".ctx-")`
@@ -605,8 +610,9 @@ export class PolyglotExecutor {
     };
     if (opts.background && language !== "rust") {
       try {
-        ensurePrivateWorktreeDirectory(projectRoot, "scratch", "bg");
-        const candidate = { ...backgroundJobPaths(scratchBase, newJobId()), worktree: dirname(paths.projectRoot(projectRoot)) };
+        ensurePrivateWorktreeDirectory(project, scratchLeaf, "bg");
+        const storageRoot = project.storage === "private" ? privateStateAnchor(project) : dirname(project.stateRoot);
+        const candidate = { ...backgroundJobPaths(scratchBase, newJobId()), storageRoot };
         // Exclusive mkdir: never reuse an existing job directory.
         mkdirSync(candidate.dir, { mode: 0o700 });
         try {
@@ -621,7 +627,8 @@ export class PolyglotExecutor {
         tmpDir = foregroundFallback(error);
       }
     } else {
-      mkdirSync(scratchBase, { recursive: true });
+      if (project.storage === "private") ensurePrivateWorktreeDirectory(project, scratchLeaf);
+      else mkdirSync(scratchBase, { recursive: true });
       tmpDir = mkdtempSync(join(scratchBase, ".ctx-"));
     }
 
@@ -904,7 +911,7 @@ export class PolyglotExecutor {
           delete backgroundEnv.HC_SCOPE;
           delete backgroundEnv.HC_TERMINAL_ID;
           delete backgroundEnv.HC_TERMINAL_SOCKET;
-          proc = this.#spawnProcess(process.execPath, [job!.supervisorScript, job!.dir, job!.worktree], { ...commonOpts, env: backgroundEnv });
+          proc = this.#spawnProcess(process.execPath, [job!.supervisorScript, job!.dir, job!.storageRoot], { ...commonOpts, env: backgroundEnv });
         } else if (needsShell) {
           proc = this.#spawnProcess(buildFullShellCommand(), [], { ...commonOpts, shell: true });
         } else {

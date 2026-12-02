@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, renameSync, symlinkSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { paths, repoRoot, worktreeRoot, resetProjectResolutionCacheForTests } from '../paths';
-import { openGlobal, openProject, resolveProject, setGlobalDbPathForTests } from '../registry';
+import { openGlobal, openProject, openRepo, resolveProject, setGlobalDbPathForTests } from '../registry';
 import { scratchDbPath, cleanupScratch } from '../testutil';
 import { registerLinkedFolder } from './fixtures/store-links';
 
@@ -78,6 +78,15 @@ it('discovers Git once when repeatedly resolving an unlinked Git common director
   expect(firstDiscovery).not.toHaveLength(0);
   for (let i = 0; i < 3; i++) expect(resolveProject(common, { mode: 'read-only' })).toEqual(project);
   expect(discoveryCalls()).toHaveLength(firstDiscovery.length);
+});
+it('reuses discovery when a native repo is reopened by its common directory', () => {
+  const dir = directory('cached-common-reopen'); git(dir, 'init', '-q');
+  const project = resolveProject(dir);
+  expect(project.repoKey).toBeTruthy();
+  openRepo(project.repoKey!).close();
+  const initial = vi.mocked(execFileSync).mock.calls.length;
+  for (let i = 0; i < 5; i++) openRepo(project.repoKey!).close();
+  expect(vi.mocked(execFileSync).mock.calls.length).toBe(initial);
 });
 it('uses a published association without waiting for the Git cache or the projects row', () => {
   const dir = directory('catalog-cache'); git(dir, 'init', '-q');

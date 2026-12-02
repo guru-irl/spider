@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join, sep } from "node:path";
-import type { Db } from "@spider/db-core";
+import { ensurePrivateWorktreeDirectory, type Db, type ProjectInfo } from "@spider/db-core";
 
 /** Lifecycle state — ported from `hermes-agent/tools/skill_usage.py` states. */
 export type SkillState = "active" | "stale" | "archived";
@@ -335,15 +335,14 @@ export class SkillStore {
 
   /**
    * Approve a staged candidate: validate the name, require staged content,
-   * materialize `<projectRoot>/.spider/skills/<name>/SKILL.md` with a
-   * no-clobber write, verify the write landed inside the project root (guards
-   * a symlinked `.spider`/`skills` directory), and only then flip the DB row
+   * materialize `skills/<name>/SKILL.md` in the project or private state
+   * with a no-clobber write and appropriate containment checks, then flip the DB row
    * to `active` and record its `path`. Never touches an existing `pinned`,
    * `protected`, or already-`active` row. On any failure the row is left
    * exactly as it was (still `staged`, `candidate_body` intact) and an
    * actionable error is returned — never a silent partial activation.
    */
-  approveCandidate(name: string, projectRoot: string): ApproveResult {
+  approveCandidate(name: string, project: ProjectInfo | string): ApproveResult {
     const nameErrors = skillNameErrors(name);
     if (nameErrors.length > 0) {
       return { ok: false, error: `invalid skill name "${name}": ${nameErrors.join("; ")}` };
@@ -369,33 +368,38 @@ export class SkillStore {
       return { ok: false, error: `skill "${name}" has no staged content to approve` };
     }
 
-    const skillDir = join(projectRoot, ".spider", "skills", name);
-    const skillFile = join(skillDir, "SKILL.md");
-    let realProjectRoot: string;
-    try {
-      realProjectRoot = realpathSync(projectRoot);
-    } catch (err) {
-      return { ok: false, error: `failed to resolve project root: ${(err as Error).message}` };
-    }
-    const prefix = realProjectRoot.endsWith(sep) ? realProjectRoot : `${realProjectRoot}${sep}`;
-    // Walk one path segment at a time rather than a single recursive mkdir:
-    // if `.spider` or `.spider/skills` is already a symlink pointing outside
-    // the project root, this catches it at that segment — BEFORE ever
-    // creating anything on the far side of the symlink.
-    let current = projectRoot;
-    for (const segment of [".spider", "skills", name]) {
-      current = join(current, segment);
+    let skillFile: string;
+    if (typeof project !== "string" && project.storage === "private") {
       try {
-        if (existsSync(current)) {
-          const real = realpathSync(current);
-          if (real !== realProjectRoot && !real.startsWith(prefix)) {
-            return { ok: false, error: `refusing to write outside project root: ${real}` };
-          }
-        } else {
-          mkdirSync(current);
-        }
+        skillFile = join(ensurePrivateWorktreeDirectory(project, "skills", name), "SKILL.md");
+      } catch (error) {
+        return { ok: false, error: `refusing to write outside project root or to an unsafe skill directory: ${(error as Error).message}` };
+      }
+    } else {
+      const projectRoot = typeof project === "string" ? project : project.realPath;
+      skillFile = join(projectRoot, ".spider", "skills", name, "SKILL.md");
+      let realProjectRoot: string;
+      try {
+        realProjectRoot = realpathSync(projectRoot);
       } catch (err) {
-        return { ok: false, error: `failed to prepare skill directory: ${(err as Error).message}` };
+        return { ok: false, error: `failed to resolve project root: ${(err as Error).message}` };
+      }
+      const prefix = realProjectRoot.endsWith(sep) ? realProjectRoot : `${realProjectRoot}${sep}`;
+      let current = projectRoot;
+      for (const segment of [".spider", "skills", name]) {
+        current = join(current, segment);
+        try {
+          if (existsSync(current)) {
+            const real = realpathSync(current);
+            if (real !== realProjectRoot && !real.startsWith(prefix)) {
+              return { ok: false, error: `refusing to write outside project root: ${real}` };
+            }
+          } else {
+            mkdirSync(current);
+          }
+        } catch (err) {
+          return { ok: false, error: `failed to prepare skill directory: ${(err as Error).message}` };
+        }
       }
     }
 

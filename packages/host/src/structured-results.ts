@@ -93,7 +93,7 @@ export function registerStructuredTools(
 ): void {
   const properties = (spider.parameters as { properties: Record<string, unknown> }).properties;
   for (const action of ADAPTER_ACTIONS) {
-    const keys = action === "search" ? ["query", "limit", "kinds", "session", "cwd"]
+    const keys = action === "search" ? ["query", "limit", "kinds", "session", "around", "cwd"]
       : action === "recall" ? ["query", "category", "scope", "limit", "cwd"]
       : ["language", "code", "timeout", "background", "cwd"];
     pi.registerTool({

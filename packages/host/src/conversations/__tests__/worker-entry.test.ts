@@ -39,6 +39,10 @@ function fixtureFile(): string {
 
 function start(open: () => Db = () => openDbAt(dbPath, "repo")): Promise<ConversationEvent[]> {
   bootConversationWorker(channel.port1, { resolveTarget: () => ({ open, directories: [root] }) });
+  return untilIdle();
+}
+
+function untilIdle(): Promise<ConversationEvent[]> {
   return new Promise(resolve => {
     const events: ConversationEvent[] = [];
     function receive(event: ConversationEvent) {
@@ -55,7 +59,7 @@ function start(open: () => Db = () => openDbAt(dbPath, "repo")): Promise<Convers
 it("catches up a session file, then reports idle", async () => {
   const events = start();
   channel.port2.postMessage(catchUp(fixtureFile()));
-  expect(await events).toEqual([{ type: "idle" }]);
+  expect(await events).toEqual([{ type: "idle", received: 1 }]);
   const db = openDbReadOnly(dbPath)!;
   try {
     expect(db.prepare("SELECT text FROM conversation_messages ORDER BY seq").all()).toEqual([
@@ -78,7 +82,7 @@ it("runs a repeated job once more, not once per message", async () => {
   });
   try {
     channel.port2.postMessage(job);
-    expect(await events).toEqual([{ type: "idle" }]);
+    expect(await events).toEqual([{ type: "idle", received: 5 }]);
     expect(handles).toHaveLength(2);
     expect(handles.every(db => !db.raw.open)).toBe(true);
   } finally {
@@ -91,8 +95,15 @@ it("reports an unreadable file without its path", async () => {
   const events = start();
   channel.port2.postMessage(catchUp(file));
   const received = await events;
-  expect(received).toEqual([{ type: "warning", reason: "unreadable session file" }, { type: "idle" }]);
+  expect(received).toEqual([{ type: "warning", reason: "unreadable session file" }, { type: "idle", received: 1 }]);
   expect(JSON.stringify(received)).not.toContain(file);
+});
+
+it("skips a job in an unknown repository without warning", async () => {
+  bootConversationWorker(channel.port1, { resolveTarget: () => undefined });
+  const events = untilIdle();
+  channel.port2.postMessage(catchUp(fixtureFile()));
+  expect((await events).filter(event => event.type === "warning")).toEqual([]);
 });
 
 it("stops on a read-only database", async () => {
@@ -101,6 +112,6 @@ it("stops on a read-only database", async () => {
   channel.port2.postMessage(catchUp(fixtureFile()));
   expect(await events).toEqual([
     { type: "warning", reason: "database is read-only", stop: true },
-    { type: "idle" },
+    { type: "idle", received: 1 },
   ]);
 });

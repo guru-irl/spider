@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeContentDb } from "./helpers/tmpdb";
 import { seedConversation } from "./helpers/conversations";
+import { ContentStore } from "../content-store";
 import { conversationHits, readAround } from "../conversations/search";
 import { unifiedSearch } from "../search";
 import { runSearch, runSessionSearch } from "../actions/search";
@@ -34,6 +35,28 @@ describe("conversation search", () => {
     const hits = await unifiedSearch(ctx, { query: "needle", kinds: ["conversation"], limit: 4 });
     expect(hits).toHaveLength(4);
     expect(hits.every(row => row.kind === "conversation")).toBe(true);
+  });
+
+  it.each([[-1, 10], [1e9, 31], [2.5, 10], [NaN, 10], [0, 10]])(
+    "returns up to the safe conversation search limit for %s",
+    async (limit, expected) => {
+      const ctx = setup(31);
+      expect(await unifiedSearch(ctx, { query: "needle", kinds: ["conversation"], limit })).toHaveLength(expected);
+    },
+  );
+
+  it("caps a large conversation search limit at 100 hits", async () => {
+    const ctx = setup(131);
+    expect(await unifiedSearch(ctx, { query: "needle", kinds: ["conversation"], limit: 1e9 })).toHaveLength(100);
+  });
+
+  it("keeps other results when the conversation index cannot be queried", async () => {
+    const ctx = setup();
+    ctx.repoDb.raw.exec("DROP TABLE conversation_fts; CREATE TABLE conversation_fts (text TEXT)");
+    new ContentStore(ctx.worktreeDb).indexContent({ content: "needle content", source: "note:fixture" });
+    expect(await unifiedSearch(ctx, { query: "needle", kinds: ["conversation", "content"] })).toMatchObject([
+      { kind: "content", snippet: "needle content" },
+    ]);
   });
 
   it("uses the requested limit for an explicit mixed-kind search", async () => {

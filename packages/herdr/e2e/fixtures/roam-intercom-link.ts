@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished } from 'vitest';
+import type { JsonObject } from '@earendil-works/pi-ai';
 import { requestLinkBroker } from '@spider/intercom/broker/roam-link-client';
 import { createMessageReader, writeMessage } from '@spider/intercom/broker/framing';
 import { INTERCOM_LINK_FEATURE, type LinkDelivery, type PinnedEndpoint } from '@spider/intercom/roam-link';
@@ -18,6 +19,7 @@ import { mark, parentTurns } from './child-scripts.js';
 import { configureMachine, launchFixturePi, previousIntercomBuild, stageMachine, stageV0Homes, startFixtureBroker,
   type RelayEndpoint, type V0FixtureMachine } from './roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
+import type { HcResult } from '../harness/hc.js';
 import type { PackedBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
@@ -30,6 +32,32 @@ type ToolResult = { content: { text: string }[]; details: Record<string, unknown
 export type LinkReceipt = { id: string; content: { text: string }; brokerDeliveredAt?: number; linkAsk?: true };
 type SessionEntry = { type: string; customType?: string; content?: string; details?: { message?: LinkReceipt; from?: SessionInfo } };
 export type LinkEndpoint = RelayEndpoint & { name: string; cwd: string };
+interface SocketPeer {
+  id: string;
+  agent: string;
+  machineId: string;
+  registeredPin(sessionId: string): Promise<PinnedEndpoint>;
+  close(): void;
+}
+type PollFault = { kind: 'wrong-origin'; messageId: string; machineId: string }
+  | { kind: 'hold-picked-up'; messageId: string; socket: string; story: string };
+export interface LinkFixture {
+  hub: V0FixtureMachine;
+  box: V0FixtureMachine;
+  peer: Peer;
+  broker: Record<Side, OwnedProcess>;
+  timingFile: string;
+  launch(machine: V0FixtureMachine, session: Pick<LinkEndpoint, 'id' | 'file' | 'cwd'>, name: string): Promise<LinkEndpoint>;
+  resident(side: Side, name: string): Promise<LinkEndpoint>;
+  homed(): Promise<{ hub: LinkEndpoint; box: LinkEndpoint }>;
+  startHub(): Promise<OwnedProcess>;
+  startBroker(side: Side): Promise<OwnedProcess>;
+  negotiate(source: PinnedEndpoint, target: PinnedEndpoint, retired?: string): Promise<string>;
+  configuredBoxRoutesToHub(): Promise<{ id: string }[]>;
+  boxHelper(side: Side, operation: string[], input: unknown): Promise<HcResult>;
+  changeRoute(connected: boolean): Promise<void>;
+  armPollFault(fault: PollFault): Promise<void>;
+}
 
 export async function transcript(file: string): Promise<SessionEntry[]> {
   return (await readFile(file, 'utf8')).split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line) as SessionEntry);
@@ -46,9 +74,11 @@ export async function waitForMessage(endpoint: LinkEndpoint, predicate: (message
   });
 }
 
-export const waitForReceipt = (endpoint: LinkEndpoint, id: string) => waitForMessage(endpoint, message => message.id === id);
+export function waitForReceipt(endpoint: LinkEndpoint, id: string): Promise<SessionEntry[]> {
+  return waitForMessage(endpoint, message => message.id === id);
+}
 
-export async function runLinkTool(suite: Suite, pi: RpcDriver, marker: string, args: Record<string, unknown>): Promise<ToolResult> {
+export async function runLinkTool(suite: Suite, pi: RpcDriver, marker: string, args: JsonObject): Promise<ToolResult> {
   const script = JSON.parse(await readFile(suite.pi.scriptPath, 'utf8')) as Parameters<typeof writeScript>[1];
   script.scripts[marker] = parentTurns({ steps: [{ tool: { id: marker, name: 'intercom', arguments: args } }] });
   await writeScript(suite.pi.scriptPath, script);
@@ -74,7 +104,7 @@ export function linkSend(generation: string, from: PinnedEndpoint, target: Pinne
 }
 
 /** A bounded recipient bucket at the real broker socket, without another Pi process. */
-export async function socketPeer(machine: V0FixtureMachine) {
+export async function socketPeer(machine: V0FixtureMachine): Promise<SocketPeer> {
   const id = randomUUID(), socket = createConnection(join(machine.agent, 'intercom', 'broker.sock'));
   onTestFinished(() => { socket.destroy(); });
   const frames: Record<string, unknown>[] = [];
@@ -128,7 +158,7 @@ const timingPreload = fileURLToPath(new URL('./roam-intercom-timing.mjs', import
 const pollHook = fileURLToPath(new URL('./roam-intercom-poll-hook.mjs', import.meta.url));
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
-export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true; pollFault?: true } = {}) {
+export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true; pollFault?: true } = {}): Promise<LinkFixture> {
   if (process.platform !== 'linux' || !suite.cores) throw new HarnessError('missing-prerequisite', 'The intercom link story needs two owned Linux cores');
   const { local, dest, machine: boxAlias, wrapper, hc } = suite.cores;
   const dir = suite.ownPath(mkdtempSync(join(suite.root, 'i')));
@@ -153,8 +183,7 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
   await configureMachine(suite, hub, 'hub', hub.machineId);
   await configureMachine(suite, box, 'box', hub.machineId);
   const faultFile = join(dir, 'poll-fault.json');
-  async function armPollFault(fault: { kind: 'wrong-origin'; messageId: string; machineId: string } |
-    { kind: 'hold-picked-up'; messageId: string; socket: string; story: string }): Promise<void> {
+  async function armPollFault(fault: PollFault): Promise<void> {
     await writeFile(`${faultFile}.next`, JSON.stringify(fault), { mode: 0o600 });
     await rename(`${faultFile}.next`, faultFile);
   }
@@ -206,12 +235,12 @@ exec ${quote(process.execPath)} "$@"
     return launch(machine, { id, cwd, file }, name);
   }
   async function homed() {
-    const { ids, files, cwds, homes } = await stageV0Homes(suite, 'link', hub, [hub, box], [hub, box]);
+    const { ids, files, cwds } = await stageV0Homes(suite, 'link', hub, [hub, box], [hub, box]);
     const endpoints = await Promise.all([hub, box].map((machine, i) => {
       sessionControlPath(join(machine.root, 'roam', 's'), ids[i]);
       return launch(machine, { id: ids[i], file: files[i], cwd: cwds[i] }, i === 0 ? 'hub-home' : 'box-home');
     }));
-    return { hub: endpoints[0], box: endpoints[1], homes };
+    return { hub: endpoints[0], box: endpoints[1] };
   }
   async function startHub(): Promise<OwnedProcess> {
     const log = suite.ownPath(join(suite.root, 'hub-service.log'));
@@ -225,7 +254,7 @@ exec ${quote(process.execPath)} "$@"
     }, Boolean, deadline(30_000));
     return processHandle;
   }
-  async function configuredBoxRoutesToHub(): Promise<unknown[]> {
+  async function configuredBoxRoutesToHub(): Promise<{ id: string }[]> {
     const result = await suite.hc(['machine', 'ls', '--json'], 'dest');
     expect(result.exitCode, result.stderr).toBe(0);
     const rows = (result.json as { machines: { id: string }[] }).machines;
@@ -258,6 +287,6 @@ exec ${quote(process.execPath)} "$@"
     expect(await currentHubLinkGeneration(hub.root, box.machineId)).toBe(generation);
     return generation!;
   }
-  return { hub, box, peer, dir, launch, resident, homed, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub,
+  return { hub, box, peer, launch, resident, homed, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub,
     timingFile, armPollFault, boxHelper, changeRoute };
 }

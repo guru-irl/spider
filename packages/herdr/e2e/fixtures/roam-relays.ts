@@ -109,7 +109,7 @@ export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 
 }
 
 export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId: string, alias: string, name: string,
-  packed = suite.packed): Promise<V0FixtureMachine> {
+  packed: PackedBuild = suite.packed): Promise<V0FixtureMachine> {
   const base = suite.ownPath(join(suite.root, name)), root = suite.ownPath(join(base, 'g'));
   await mkdir(base, { recursive: true, mode: 0o700 });
   const staged = await stageRoamDestination({ root: base, sourceAgent: suite.directories.PI_CODING_AGENT_DIR,
@@ -225,7 +225,7 @@ export async function observeV0Homes(hub: V0FixtureMachine, machines: readonly V
 }
 
 export async function startFixtureBroker(suite: Suite, env: Record<string, string>, agent: string, label: string, brokers: OwnedProcess[],
-  entry = suite.packed.intercomBroker, nodeOptions: readonly string[] = []): Promise<OwnedProcess> {
+  entry: string = suite.packed.intercomBroker, nodeOptions: readonly string[] = []): Promise<OwnedProcess> {
   const log = suite.ownPath(join(suite.root, `${label}.log`));
   const broker = spawnOwned(suite.ledger, { label, command: process.execPath, args: [...nodeOptions, entry], env,
     cwd: suite.root, stdio: { log } });

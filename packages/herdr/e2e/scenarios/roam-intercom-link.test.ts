@@ -12,7 +12,7 @@ import { relocate } from '@spider/roam/relocate/relocate';
 import { createV0Runtime } from '@spider/roam/relocate/runtime';
 import type { RelocatePorts, SessionId } from '@spider/roam/relocate/types';
 import { deliveryEvents, linkFixture, linkSend, pin, receiptsById, runLinkTool, socketPeer, transcript, waitForMessage, waitForReceipt,
-  type DeliveryEvent, type LinkEndpoint } from '../fixtures/roam-intercom-link.js';
+  type DeliveryEvent, type LinkEndpoint, type LinkFixture } from '../fixtures/roam-intercom-link.js';
 import { storyId, type ScenarioDefinition } from '../harness/scenario.js';
 import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
@@ -154,7 +154,7 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
   }
 }
 
-function hubRuntime(fixture: Awaited<ReturnType<typeof linkFixture>>) {
+function hubRuntime(fixture: LinkFixture) {
   onTestFinished(() => { vi.unstubAllEnvs(); });
   for (const key of ['HC_SESSION', 'HC_SOCKET', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI', 'SPIDER_GLOBAL_ROOT'])
     vi.stubEnv(key, fixture.hub.env[key]);
@@ -181,6 +181,12 @@ function exactHome(root: string, id: string): unknown {
   finally { db.close(); }
 }
 
+function barrier() {
+  let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  return { ready, release };
+}
+
 async function residentFence(suite: Suite): Promise<void> {
   const fixture = await linkFixture(suite);
   const hub = await fixture.resident('hub', 'fence-origin');
@@ -197,7 +203,7 @@ async function residentFence(suite: Suite): Promise<void> {
   expect(await waitForReceipt(target, allowed.id)).toHaveLength(1);
 
   const runtime = hubRuntime(fixture), ports = firstHomePorts(runtime.adapters.ports, target);
-  const enteringWrite = Promise.withResolvers<void>(), finishRace = Promise.withResolvers<void>();
+  const enteringWrite = barrier(), finishRace = barrier();
   const checkpoint: string[] = [];
   const move = relocate({ sessionId: target.id as SessionId, destinationMachine: target.machineId }, {
     ...ports,
@@ -207,8 +213,8 @@ async function residentFence(suite: Suite): Promise<void> {
       return acknowledgement;
     },
     homes: { ...ports.homes, async initialize(id, source) {
-      enteringWrite.resolve();
-      await finishRace.promise;
+      enteringWrite.release();
+      await finishRace.ready;
       const home = await ports.homes.initialize(id, source);
       checkpoint.push('hub committed first home');
       return home;
@@ -239,14 +245,14 @@ async function residentFence(suite: Suite): Promise<void> {
     } finally { observer.close(); }
   }
   try {
-    await Promise.race([enteringWrite.promise, move.then(result => { throw new Error(`First home writer was not reached: ${JSON.stringify(result)}`); })]);
+    await Promise.race([enteringWrite.ready, move.then(result => { throw new Error(`First home writer was not reached: ${JSON.stringify(result)}`); })]);
     expect(checkpoint).toEqual(['box helper acknowledged fence']);
     expect(exactHome(hub.root, target.id)).toBeUndefined();
     await refused('fenced before first home');
     await restart();
     expect(exactHome(hub.root, target.id)).toBeUndefined();
     await refused('fenced after restart before first home');
-  } finally { finishRace.resolve(); await move; }
+  } finally { finishRace.release(); await move; }
   expect(await move).toMatchObject({ ok: false, refusal: { code: 'sync-failed' } });
   expect(exactHome(hub.root, target.id)).toEqual({ machine_id: target.machineId, epoch: 1, state: 'running' });
   await restart();

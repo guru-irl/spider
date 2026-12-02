@@ -27,11 +27,15 @@ export function registerDockItems(pi: Pick<ExtensionAPI, "on"> & Partial<Pick<Ex
   const events = pi.events;
   if (!events) return;
   const items = processState[DOCK_ITEMS] ??= new DockItems();
-  const listen = () => events.on("spider:dock-item", payload => { items.update(payload); });
-  let off: (() => void) | undefined = listen();
+  // The dock bridge is optional: an event bus that throws must not stop spider.
+  const listen = (): (() => void) | undefined => {
+    try { return events.on("spider:dock-item", payload => { items.update(payload); }); }
+    catch { return undefined; }
+  };
+  let off = listen();
   pi.on("session_start", () => {
     off ??= listen();
-    events.emit("spider:dock-sync", undefined);
+    try { events.emit("spider:dock-sync", undefined); } catch { /* A publisher's failure stays its own. */ }
   });
   pi.on("session_shutdown", event => {
     off?.(); off = undefined;

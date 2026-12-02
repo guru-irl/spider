@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync } from "node:fs";
+import { copyFileSync, chmodSync, existsSync, mkdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
@@ -9,7 +9,8 @@ import { paths } from "../paths";
 import * as migration from "../migrate";
 import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
-import { readStoreLink, verifyStoreLink } from "../roam/store-links";
+import { linkVerifiedStore, readStoreLink, verifyStoreLink } from "../roam/store-links";
+import { repoKey as fixtureRepoKey, storeFixture } from "./fixtures/store-links";
 import { repoRoot } from "../paths";
 import { catalogReplica, replicaPath, resolveSessionReplica } from "../roam/catalog";
 import { mappingRedirect, roamStorePath } from "../roam/reads";
@@ -902,6 +903,37 @@ it("links existing native files and rejects a conflicting writable locator", asy
     try { expect(read?.raw.name).toBe(first.repoDbPath); }
     finally { read?.close(); }
   } finally { original.close(); }
+});
+
+it.skipIf(process.platform === "win32").each([
+  ["directory", 0o775], ["directory", 0o757], ["file", 0o664], ["file", 0o646],
+  ["-wal", 0o664], ["-wal", 0o646], ["-shm", 0o664], ["-shm", 0o646],
+  ["-journal", 0o664], ["-journal", 0o646],
+] as const)("refuses a linked store with a writable %s (mode %i)", (part, mode) => {
+  const global = locatorFixture(), directory = join(global.root, "native-store"), file = join(directory, "repo.db");
+  const link = storeFixture(global.db, fixtureRepoKey, file);
+  chmodSync(directory, 0o755); chmodSync(file, 0o644);
+  const target = part === "directory" ? directory : part === "file" ? file : file + part;
+  if (part.startsWith("-")) writeFileSync(target, "");
+  chmodSync(target, mode);
+  expect(() => linkVerifiedStore(global.db, link)).toThrow(/restrict.*permissions.*retry/i);
+  expect(readStoreLink(global.db, fixtureRepoKey)).toBeUndefined();
+});
+
+it.skipIf(process.platform === "win32")("links a store with a 0755 parent and 0644 file", () => {
+  const global = locatorFixture(), directory = join(global.root, "native-store"), file = join(directory, "repo.db");
+  const link = storeFixture(global.db, fixtureRepoKey, file);
+  chmodSync(directory, 0o755); chmodSync(file, 0o644);
+  linkVerifiedStore(global.db, link);
+  expect(verifyStoreLink(global.db, fixtureRepoKey)).toEqual(link);
+});
+
+it.skipIf(process.platform === "win32")("refuses an existing link after its file becomes writable by others", () => {
+  const global = locatorFixture(), file = join(global.root, "native-store", "repo.db");
+  const link = storeFixture(global.db, fixtureRepoKey, file);
+  linkVerifiedStore(global.db, link);
+  chmodSync(file, 0o666);
+  expect(() => openRoamStoreReadOnly(global.db, fixtureRepoKey)?.close()).toThrow(/restrict.*permissions.*retry/i);
 });
 
 it("refuses to publish native links on a box", async () => {

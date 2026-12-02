@@ -60,7 +60,8 @@ export function parsePublicControl(input: readonly string[]): PublicControl | nu
   if (command === "forget" && args.length === 5 && plain(a) && b === "--confirm" && /^destroyed [A-Za-z0-9._-]+$/.test(c)) return { kind: command, machine: a, confirmation: c };
   if (command === "remove") return parseRemoval(a, args.slice(3));
   if (command === "stores" && a === "prune" && (args.length === 3 || args.length === 4 && b === "--confirm")) return { kind: "stores-prune", confirm: b === "--confirm" };
-  if (command === "repo" && a === "map" && args.length === 5 && plain(b) && plain(c) && isAbsolute(c)) return { kind: "repo-map", repoKey: b, path: c };
+  if (command === "repo" && a === "map" && args.length === 5 && plain(b) && typeof c === "string" && c.length <= 1024 &&
+      !c.startsWith("-") && !/[\u0000-\u001f\u007f]/.test(c) && isAbsolute(c)) return { kind: "repo-map", repoKey: b, path: c };
   if (command === "memory" && a === "tag" && plain(b) && plain(c)) {
     const machine = args.length === 6 && plain(d) ? d
       : args.length === 7 && d === "--" && args[6] && args[6].length <= 1024 && !/[\u0000-\u0020\u007f]/.test(args[6]) ? args[6] : null;

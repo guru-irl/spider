@@ -1,10 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { seedSession } from "@spider/db-core/roam/seed";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { mapRepository } from "@spider/db-core/roam/repo-map";
+import { readStoreLink } from "@spider/db-core/roam/store-links";
 import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
 import { openJournal } from "../journal";
 import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
@@ -16,6 +18,7 @@ import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import * as diagnostics from "../diagnostics";
 import { main } from "../cli";
 import { sourceCleanupStatusText } from "../commands";
+import { runLocalDoctor } from "../local-diagnostics";
 import { writeEnabledConfig } from "./fixtures/enabled-config";
 
 const HUB = "00000000-0000-4000-8000-000000000001";
@@ -378,6 +381,43 @@ it("local doctor reports a registered duplicate store when enabled without touch
     expect(hashes()).toEqual(before);
   } finally { project.close(); global.close(); }
 }, 5000);
+
+it("doctor gives a runnable command for a pending box snapshot", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("roam-snapshot-doctor")), "roam-snapshot-doctor-"));
+  roots.push(root);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("HOME", root);
+  const box = { role: "box" as const, machineId: BOX, hubMachineId: HUB, peers: [] };
+  writeEnabledConfig(root, { ...box, enabled: false });
+  const global = openDb(join(root, "spider.db")), file = join(root, "approved file's;$(echo bad).db");
+  try {
+    migrate(global, "global", { machineId: BOX, globalRoot: root });
+    const source = openDb(file);
+    try { migrate(source, "repo", { machineId: BOX, globalRoot: root }); }
+    finally { source.close(); }
+    const prepare = global.prepare.bind(global);
+    const fail = vi.spyOn(global, "prepare").mockImplementation(sql => {
+      if (sql.startsWith("INSERT INTO roam_store_links")) throw new Error("publication interrupted");
+      return prepare(sql);
+    });
+    try { await expect(mapRepository(global, { repoKey: "quoted-repo", dbFile: file, role: "box" })).rejects.toThrow("publication interrupted"); }
+    finally { fail.mockRestore(); }
+    renameSync(file, file + ".original");
+    const command = `spider roam repo map 'quoted-repo' '${join(root, "approved file")}'\\''s;$(echo bad).db'`;
+    const out: string[] = [], err: string[] = [];
+    await main(["roam", "doctor"], { out: text => out.push(text), err: text => err.push(text) });
+    expect(out.join("")).toContain(command);
+    expect(err).toEqual([]);
+
+    writeEnabledConfig(root, box);
+    const enabled = await runLocalDoctor({ root, supervisorAutostart: async () => "enabled" });
+    expect(enabled.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringContaining(command), repairCommand: command }));
+    const retryOut: string[] = [], retryErr: string[] = [];
+    expect(await main(["roam", "repo", "map", "quoted-repo", file], { out: text => retryOut.push(text), err: text => retryErr.push(text) })).toBe(0);
+    expect(retryOut.join("")).toContain("Repository mapped");
+    expect(retryErr).toEqual([]);
+    expect(readStoreLink(global, "repo:quoted-repo")).toMatchObject({ storage: "private" });
+  } finally { global.close(); }
+});
 
 it("local doctor reports the sqlite3 CLI floor when roaming is enabled", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-cli-sqlite")), "roam-cli-sqlite-"));

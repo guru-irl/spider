@@ -19,6 +19,8 @@ import { isPrivateBrokerHealth, privateBroker, samePrivateBroker } from "./roam-
 export type { RelayLinkView } from "../relay-protocol.js";
 
 const HEALTH_MS = 2000;
+// The endpoint-discovery feature alone does not prove a running broker has the poll dispatcher.
+export const INTERCOM_LINK_POLL_FEATURE = "intercom-link-poll-v1";
 const WAITER_RESULT_RESERVE_MS = 250;
 type LegacyRequest = RelayBrokerRequest | V0RelayAskBrokerRequest;
 type Request = LegacyRequest | { type: "roam_link_poll"; requestId: string; poll: NegotiatedPoll };
@@ -30,7 +32,7 @@ const invalid = () => new Error("Invalid private relay broker reply");
 /** An operation owns its socket. A failed exchange never starts a broker or retries. */
 async function exchange<T>(agentDir: string, budgetMs: number, signal: AbortSignal | undefined,
   request: (requestId: string, remainingMs: number) => Request, read: (frame: Frame) => T | undefined,
-  expectedBrokerInstanceId?: string): Promise<Exchange<T>> {
+  negotiated?: { expectedBrokerInstanceId?: string; readHealth?(brokerInstanceId: string): T }): Promise<Exchange<T>> {
   const deadline = performance.now() + budgetMs;
   if (signal?.aborted) return { ok: false, code: "unreachable", sent: false };
   let broker: ReturnType<typeof privateBroker>;
@@ -70,13 +72,20 @@ async function exchange<T>(agentDir: string, budgetMs: number, signal: AbortSign
     socket.on("data", createMessageReader(value => {
       if (settled) return;
       if (!sent) {
-        if (!isPrivateBrokerHealth(value, healthId, expectedBrokerInstanceId ? INTERCOM_LINK_FEATURE : RELAY_BROKER_FEATURE)) {
+        if (!isPrivateBrokerHealth(value, healthId, negotiated ? INTERCOM_LINK_FEATURE : RELAY_BROKER_FEATURE)) {
           finish({ ok: false, code: "unsupported", sent }); return;
         }
-        if (expectedBrokerInstanceId && (!value || typeof value !== "object" || !("brokerInstanceId" in value) ||
-            value.brokerInstanceId !== expectedBrokerInstanceId)) { finish({ ok: false, code: "changed", sent }); return; }
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) { fail(); return; }
+        if (negotiated) {
+          if (!isPrivateBrokerHealth(value, healthId, INTERCOM_LINK_POLL_FEATURE) || !record(value) || !identifier(value.brokerInstanceId)) {
+            finish({ ok: false, code: "unsupported", sent }); return;
+          }
+          if (negotiated.expectedBrokerInstanceId !== undefined && value.brokerInstanceId !== negotiated.expectedBrokerInstanceId) {
+            finish({ ok: false, code: "changed", sent }); return;
+          }
+          if (negotiated.readHealth) { finish({ ok: true, value: negotiated.readHealth(value.brokerInstanceId) }); return; }
+        }
         const outbound = request(requestId, remainingMs);
         if (!(outbound.type === "roam_link_poll" ? parseNegotiatedBrokerPoll(outbound) :
           outbound.type === "roam_v0_relay_ask" ? parseV0RelayAskBrokerRequest(outbound) : parseRelayBrokerRequest(outbound))) {
@@ -287,7 +296,14 @@ export async function pollNegotiatedBroker(agentDir: string, poll: NegotiatedPol
     requestId => ({ type: "roam_link_poll", requestId, poll }), frame => {
       const submissions = read(frame);
       if (submissions) return readReply(poll, status, submissions);
-    }, poll.brokerInstanceId);
+    }, { expectedBrokerInstanceId: poll.brokerInstanceId });
   return response.ok ? response.value : { ok: false, submissions: [],
     code: response.code === "unsupported" ? "upgrade-required" : response.code === "unauthorized" || response.code === "changed" ? response.code : "unreachable" };
+}
+
+
+export type PollBrokerReadiness = { ok: true; brokerInstanceId: string } | { ok: false; code: "upgrade-required" | "unreachable" };
+export async function probePollBroker(agentDir: string, signal?: AbortSignal): Promise<PollBrokerReadiness> {
+  const response = await exchange<string>(agentDir, HEALTH_MS, signal, () => { throw invalid(); }, () => undefined, { readHealth: id => id });
+  return response.ok ? { ok: true, brokerInstanceId: response.value } : { ok: false, code: response.code === "unsupported" ? "upgrade-required" : "unreachable" };
 }

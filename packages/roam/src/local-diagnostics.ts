@@ -24,7 +24,7 @@ import { createProcessPresence, type PresenceBuild, type PresenceRecord } from "
 import { inspectRoamPlacement } from "@spider/herdr/roam-placement";
 import { bootIdChanged, inspectIdLock, listPendingIdLocks, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
-import { readRelayObservation } from "@spider/intercom/broker/relay-observations";
+import { readManagedLinkObservation, readRelayObservation } from "@spider/intercom/broker/relay-observations";
 import type { ProcessProbe } from "@spider/herdr/sessions/lease";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { loadConfig } from "./config";
@@ -45,6 +45,7 @@ import { formatRevocationGates } from "./cause-codes";
 import { inspectIntercomReadiness, intercomReadinessDiagnostics, validIntercomReadiness, type IntercomReadiness } from "./intercom-readiness";
 import { readPrivateBytes } from "./selected-files";
 import { PeerRouteJournalError, readWithheldManagedRouteAliases } from "./peer-publication";
+import { linkManagerStartFailed } from "./relocate/relay-service";
 import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
 import { readManagedHome } from "./relocate/home";
 import { invalidStopRecordRows } from "./relocate/local-records";
@@ -556,12 +557,27 @@ export function localPendingMoveDiagnostics(root: string): Diagnostic[] {
 /** Relay diagnostics use only local, private observations. They never dial a peer. */
 export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: number): Diagnostic[] {
   if (!config.enabled || config.intercom.enabled) return [];
+  if (config.role === "hub" && linkManagerStartFailed(root, config.machineId, atMs ?? Date.now()))
+    return [{ severity: "warning", repairCommand: null,
+      reason: "intercom-links-unavailable: The hub could not start the intercom link manager. Check the hub's core selection and restart the roaming hub." }];
   let routes: V0Routes;
+  const managed: Diagnostic[] = [], reported = new Set<string>();
   try {
     routes = readV0Routes(root, config);
+    if (config.role === "hub") for (const peer of routes.sendTo) {
+      const state = readManagedLinkObservation(root, peer, atMs ?? Date.now());
+      if (!state) continue;
+      reported.add(peer.machineId);
+      managed.push({ severity: state.state === "down" ? "warning" : "info", repairCommand: null,
+        reason: `intercom-link: ${peer.alias} ${state.failure ?? state.state}` });
+      if (state.topologyRefusal) managed.push({ severity: "block", repairCommand: null,
+        reason: `intercom-topology: ${peer.alias} ${state.topologyRefusal}` });
+      for (const warning of state.warnings) managed.push({ severity: "warning", repairCommand: null,
+        reason: `intercom-topology: ${peer.alias} ${warning.code} (${warning.coreId})` });
+    }
     if (routes.version === 1 && config.role === "hub") {
-      return readWithheldManagedRouteAliases(root).map(alias => ({ severity: "warning", repairCommand: null,
-        reason: `managed-route-withheld:${alias}` }));
+      return [...managed, ...readWithheldManagedRouteAliases(root).map(alias => ({ severity: "warning" as const, repairCommand: null,
+        reason: `managed-route-withheld:${alias}` }))];
     }
   } catch (error) {
     if (error instanceof PeerRouteJournalError) return [{ severity: "warning", repairCommand: null,
@@ -571,7 +587,7 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
       ? "intercom-relay-config-missing: No local roam/intercom-v0.json."
       : "intercom-relay-config-invalid: Inspect roam/intercom-v0.json, its configured sendTo routes, and the local agent directory." }];
   }
-  if (routes.version !== 2) return [];
+  if (routes.version !== 2) return managed;
   const known = [...routes.sendTo, ...routes.acceptFrom, ...config.peers];
   function link(direction: "in" | "out", id: string): Diagnostic {
     const observed = readRelayObservation(root, direction, id);
@@ -588,7 +604,8 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
     return { severity: state === "down" && (direction === "out" || observed !== null) ? "warning" : "info", repairCommand: null,
       reason: `intercom-link: ${alias} ${state}; state age ${age(since)}; last call age ${lastCall}; last error ${error}; messages carried ${observed?.messagesCarried ?? 0}` };
   }
-  return [...routes.relays.filter(id => id !== config.machineId).map(id => link("in", id)), ...routes.linkTo.map(id => link("out", id))];
+  return [...managed, ...routes.relays.filter(id => id !== config.machineId).map(id => link("in", id)),
+    ...routes.linkTo.filter(id => !reported.has(id)).map(id => link("out", id))];
 }
 
 /** Inspect registered local stores without modifying them. */

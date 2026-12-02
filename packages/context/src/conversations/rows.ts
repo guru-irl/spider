@@ -1,5 +1,5 @@
-import { ASSIGNMENT_MARKER, isCredentialName, redactCredentials } from "./redact.js";
-import { cutText } from "./text.js";
+import { isCredentialName, redactCredentials, redactToolCredential, redactToolString } from "./redact.js";
+import { cutText, scanWindow } from "./text.js";
 
 export type ConversationKind = "user" | "assistant" | "tool" | "message";
 
@@ -23,7 +23,7 @@ const MAX_LABEL = 200;
 const SCAN_MARGIN = 16_384;
 
 function redactPreview(text: string, max: number): string {
-  return redactCredentials(cutText(text, max + SCAN_MARGIN));
+  return redactCredentials(scanWindow(text, max + SCAN_MARGIN));
 }
 
 function redactLabel(text: string): string {
@@ -36,15 +36,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function redactToolArgs(value: unknown): unknown {
   if (typeof value === "string") {
-    const text = cutText(value, MAX_TOOL_LINE + SCAN_MARGIN);
+    const prefix = cutText(value, MAX_TOOL_LINE + SCAN_MARGIN);
     // If the entire preview window looks like base64, don't store its prefix.
-    if (text.startsWith("data:") || (text.length >= 256 && !/[^A-Za-z0-9+/=]/.test(text))) return "[binary data]";
-    return redactCredentials(text);
+    if (/^data:[\w.+-]+\/[\w.+-]+;base64,/.test(prefix) || (prefix.length >= 256 && !/[^A-Za-z0-9+/=]/.test(prefix))) return "[binary data]";
+    return redactToolString(redactPreview(value, MAX_TOOL_LINE));
   }
   if (Array.isArray(value)) return value.map(redactToolArgs);
   if (isRecord(value)) {
-    return Object.fromEntries(Object.entries(value).map(([name, arg]) =>
-      [name, isCredentialName(name) ? ASSIGNMENT_MARKER : redactToolArgs(arg)]));
+    return Object.fromEntries(Object.entries(value).map(([name, arg]) => {
+      const safeName = redactToolString(redactPreview(name, MAX_TOOL_LINE));
+      return [safeName, isCredentialName(name) ? redactToolCredential(name, arg) : redactToolArgs(arg)];
+    }));
   }
   return value;
 }

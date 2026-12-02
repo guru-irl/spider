@@ -1,22 +1,28 @@
-const CREDENTIAL_WORDS = new Set([
-  "password", "passwd", "passphrase", "pwd", "pass", "secret", "token", "credential", "credentials", "auth", "cookie", "sig",
-]);
+const CREDENTIAL_WORD = /^(?:pg|my|db|admin|root)?(?:password|passwd|passphrase|pwd|pass|secret|token|credential|credentials|auth|authorization|cookie|sig)s?\d*$/i;
 const KEY_QUALIFIERS = new Set([
-  "api", "access", "secret", "private", "signing", "client", "auth", "account", "master", "encryption", "subscription", "storage", "shared",
+  "api", "access", "secret", "private", "signing", "client", "auth", "account", "master", "encryption", "subscription", "storage", "shared", "app", "hmac",
 ]);
+const HARMLESS_SUFFIXES = new Set([
+  "name", "id", "ids", "file", "path", "dir", "hash", "type", "kind", "url", "uri", "length", "count", "ref", "arn", "mode", "method",
+  "scheme", "provider", "endpoint", "host", "domain", "realm", "flow", "strategy", "version", "enabled", "required", "timeout", "ttl",
+  "expiry", "expires", "policy", "format", "field", "prefix", "header", "limit",
+]);
+const COUNTING_PREFIXES = new Set(["max", "min", "num", "total", "input", "output", "prompt", "completion", "cached", "reasoning"]);
 
 export const ASSIGNMENT_MARKER = "[REDACTED:assignment]";
+const PRIVATE_KEY_MARKER = "[REDACTED:private_key_block]";
 
 export function isCredentialName(name: string): boolean {
   const lower = name.toLowerCase();
   // DATABASE_URL may contain an entire connection string, not just a password.
   if (lower === "apikey" || lower === "accountkey" || lower === "database_url") return true;
-  const words = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().split(/[_.-]/);
+  const words = name.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().split(/[_.-]|(?<!\d)(?=\d)/);
   const last = words.at(-1)!;
   const previous = words.at(-2) ?? "";
-  return CREDENTIAL_WORDS.has(last) ||
-    (last === "key" && KEY_QUALIFIERS.has(previous)) ||
-    (last === "header" && (previous === "auth" || previous === "authorization"));
+  if (words.some((word, i) => /^tokens?$/.test(word) && COUNTING_PREFIXES.has(words[i - 1] ?? ""))) return false;
+  if (last === "key" && KEY_QUALIFIERS.has(previous)) return true;
+  if (last === "header" && (previous === "auth" || previous === "authorization")) return true;
+  return !HARMLESS_SUFFIXES.has(last) && words.some(word => CREDENTIAL_WORD.test(word));
 }
 
 // Keep the shared scanner's established kinds for the standalone shapes it
@@ -40,37 +46,57 @@ const TOKEN_RULES = [
   ["hf_", "[A-Za-z0-9]{30,}", "huggingface_token"],
 ] as const;
 
-const CREDENTIAL_TRIGGER = new RegExp(`[=:]|-----BEGIN |--|-p|-u|login|bearer|eyJ|${TOKEN_RULES.map(([prefix]) => prefix).join("|")}`, "i");
+const CREDENTIAL_TRIGGER = new RegExp(`[=:]|-----BEGIN |--|-p|-u|machine|basic|bearer|token|eyJ|${TOKEN_RULES.map(([prefix]) => prefix).join("|")}`, "i");
 const PREFIXED_TOKEN = new RegExp(String.raw`(?<![\w$-])(?:${TOKEN_RULES.map(([prefix, body, kind]) =>
   `(?<${kind}>${prefix}${body})`).join("|")})(?![\w-])`, "g");
 const JWT = /(?<![\w$-])eyJ[\w-]+\.[\w-]+\.[\w-]*(?![\w-])/g;
 const BARE_BEARER = /(?<![\w-])(bearer[\t ]+)([A-Za-z0-9._~+/=\-]+)/gi;
-const URL_PASSWORD = /(?<![\w+.-])([a-z][\w+.-]*:\/\/[^:\s/@?#"'<>\\]*:)[^\s/@?#"'<>\\]+@/gi;
+const TOOL_AUTH = /^(Basic|Bearer|Token)([\t ]+)(\S{8,})$/i;
+const URL_USERINFO = /(?<![\w+.-])([a-z][\w+.-]*:\/\/)([^\s/@?#"'<>\\]+)@/gi;
 const PEM_MARKER = /-----(BEGIN|END) ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----/g;
-const BLANK_LINE = /(?:\r?\n|\\n)[\t ]*(?=\r?\n|\\n)/g;
 const END_OF_PEM_LINE = /[\t ]*(?=\r?\n|\\(?:r\\)?n|["']|$)/y;
-const HEADER = /(?<![\w.-])((?:proxy-)?authorization|x-api-key|api-key|x-auth-token|set-cookie|cookie):[\t ]*/gi;
-const AUTH_SCHEME = /(?:Basic|Bearer|Token)(?=[\s"']|$)[\t ]*/iy;
-const HEADER_VALUE = /[^\r\n]*/y;
-const PAIR = /(?<![\w.-])(?:"([\w.-]+)"|'([\w.-]+)'|([\w.-]+))[\t ]*[=:][\t ]*/g;
-const COMMAND = /(?<separator>[;&|\r\n])|(?<!\\)(?<quote>["'])|(?<![\w.-])(?<client>mysql(?:dump|admin)?|mariadb|curl)(?![\w.-])|(?<![\w-])(?:--(?<flag>[\w-]+)(?:=|[\t ]+)[\t ]*|(?<mysql>-p)|(?<curl>-u)[\t ]+)|\blogin[\t ]+\S+[\t ]+password[\t ]+/gi;
-const SECRET_FLAG = /(?:password|passwd|secret|token|api-key|apikey)$/i;
+const PUTTY_BEGIN = /PuTTY-User-Key-File-\d+:/g;
+const PUTTY_MAC = /(?:\n|\\n)Private-MAC:[^\r\n\\"]*/g;
+const HEADER_NAME = String.raw`(?:proxy-)?authorization|x-api-key|api-key|x-auth-token|set-cookie|cookie`;
+const HEADER = new RegExp(String.raw`(?<![\w.-])(${HEADER_NAME}):[\t ]*`, "gi");
+const IS_HEADER = new RegExp(`^(?:${HEADER_NAME})$`, "i");
+const AUTH_SCHEME = /^(?:Basic|Bearer|Token)[\t ]+/i;
+const AUTHORIZATION_NAME = /^(?:proxy-)?authorization$/i;
+const PAIR = /(?<![\w.-])(?<wrapper>\\"|["'])?(?<name>[\w.-]+)(?:\k<wrapper>)[\t ]*(?<separator>[=:])(?<space>[\t ]*)/g;
+const COMMAND = /(?<separator>[;&|\r\n])|(?<!\\)(?<quote>["'])|(?<![\w.-])(?<client>mysql(?:dump|admin)?|mariadb|sshpass|curl|(?:docker|az)[\t ]+login)(?![\w.-])|(?<![\w-])(?:--(?<flag>[\w-]+)(?:=|[\t ]+)[\t ]*|(?<shortPassword>-p)[\t ]*|(?<curl>-u)[\t ]+)/g;
+const SECRET_FLAG_SUFFIX = new RegExp(`(?:apikey|(?:${[...KEY_QUALIFIERS].join("|")})-key)$`, "i");
+const NETRC_MACHINE = /^[\t ]*machine\s+\S+/gm;
+const NETRC_FIELD = /\s+(login|account|password)\s+/y;
+const WHITE_SPACE = /\s+/y;
+const LINE_END = /[^\r\n]*/y;
+const INDENT = /[\t ]*/y;
+const INLINE_YAML_PAIR = /,[\t ]*[\w.-]+[\t ]*:[\t ]+/y;
+const NEXT_SHELL_ASSIGNMENT = /[\t ]+[A-Za-z_]\w*=/y;
 const UNQUOTED_VALUE = /[^\s"',;&}\])]+/y;
+const BRACED_REFERENCE = /\$\{[A-Za-z_]\w*\}/y;
 const EXISTING_MARKER = /\[REDACTED:[a-z_]+\](?![^\s"',;&}\])])/y;
+const ORDINARY_VALUE = /^(?:true|false|null|none|off|on|yes|no|required|optional|string|number|boolean|undefined|unknown|any|never|void|bigint|symbol|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+|[*_]+)$/;
+// Unbraced references must look like variable names: UPPER_SNAKE, lower_snake or camelCase without digits.
+// A mixed-case run with digits after `$` is more likely a value than a variable.
+const VARIABLE_REFERENCE = /^(?:\$\{[A-Za-z_]\w*\}|\$(?:[A-Z_][A-Z0-9_]*|[a-z_][a-z0-9_]*|[a-z]+(?:[A-Z][a-z]+)*)|process\.env\.[A-Za-z_]\w*)$/;
+// `key` and `code` mean credentials only in a query string, and only for token-like values.
+const QUERY_CREDENTIAL = /([?&](?:key|code)=)([A-Za-z0-9_-]{16,})(?![A-Za-z0-9_.~%+/=-])/gi;
+const MAX_BRACKET_SCAN = 4096;
 
 interface Span { start: number; end: number }
 interface Replacement extends Span { value: string }
+interface ValueSpan extends Span { next: number }
 
-function replaceSpans(text: string, pattern: RegExp, matchSpan: (match: RegExpExecArray, end: number) => Replacement | undefined): string {
+function replaceSpans(text: string, pattern: RegExp, matchSpan: (match: RegExpExecArray, matches: RegExp) => Replacement | undefined): string {
   const matches = new RegExp(pattern);
   const parts: string[] = [];
   let kept = 0;
   for (let match = matches.exec(text); match; match = matches.exec(text)) {
-    const replacement = matchSpan(match, matches.lastIndex);
+    const replacement = matchSpan(match, matches);
     if (!replacement) continue;
     parts.push(text.slice(kept, replacement.start), replacement.value);
     kept = replacement.end;
-    matches.lastIndex = kept;
+    matches.lastIndex = Math.max(matches.lastIndex, kept);
   }
   if (parts.length === 0) return text;
   parts.push(text.slice(kept));
@@ -82,22 +108,32 @@ function stickyEnd(text: string, pattern: RegExp, start: number): number {
   return pattern.test(text) ? pattern.lastIndex : start;
 }
 
-function closingQuote(text: string, start: number, quote: string, singleLine = false): number {
-  let i = start;
-  for (; i < text.length && text[i] !== quote; i++) {
-    if (singleLine && (text[i] === "\r" || text[i] === "\n")) break;
-    if (text[i] === "\\" && i + 1 < text.length) i++;
-  }
-  return i;
+function quoteAt(text: string, start: number): string {
+  const char = text[start];
+  if (char === '"' || char === "'") return char;
+  return char === "\\" && text[start + 1] === '"' ? '\\"' : "";
 }
 
-function valueSpan(text: string, start: number): Span {
-  const quote = text[start];
-  if (quote === '"' || quote === "'") {
-    return { start: start + 1, end: closingQuote(text, start + 1, quote) };
+function quotedSpan(text: string, start: number, quote: string, limit = text.length): ValueSpan {
+  let end = start;
+  for (; end < limit && text[end] !== "\r" && text[end] !== "\n"; end++) {
+    if (end + quote.length <= limit && text.startsWith(quote, end) && (quote.length === 1 || text[end - 1] !== "\\")) {
+      return { start, end, next: end + quote.length };
+    }
+    if (text[end] === "\\" && end + 1 < limit && text[end + 1] !== "\r" && text[end + 1] !== "\n") end++;
   }
+  return { start, end, next: end };
+}
+
+function valueSpan(text: string, start: number, wholeLine = false): ValueSpan {
+  const quote = quoteAt(text, start);
+  if (quote) return quotedSpan(text, start + quote.length, quote);
   const markerEnd = stickyEnd(text, EXISTING_MARKER, start);
-  return { start, end: markerEnd > start ? markerEnd : stickyEnd(text, UNQUOTED_VALUE, start) };
+  const referenceEnd = !wholeLine && text.startsWith("${", start) ? stickyEnd(text, BRACED_REFERENCE, start) : start;
+  let end = markerEnd > start ? markerEnd : stickyEnd(text, wholeLine ? LINE_END : UNQUOTED_VALUE, referenceEnd);
+  const next = end;
+  if (wholeLine) while (end > start && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+  return { start, end, next };
 }
 
 function hideValue(text: string, span: Span, value: string): Replacement | undefined {
@@ -106,29 +142,34 @@ function hideValue(text: string, span: Span, value: string): Replacement | undef
 }
 
 function redactPrivateKeys(text: string): string {
+  if (text.includes("PuTTY-User-Key-File-")) {
+    const mac = new RegExp(PUTTY_MAC);
+    text = replaceSpans(text, PUTTY_BEGIN, (match, matches) => {
+      mac.lastIndex = matches.lastIndex;
+      const end = mac.exec(text);
+      return { start: match.index, end: end ? mac.lastIndex : text.length, value: PRIVATE_KEY_MARKER };
+    });
+  }
   if (!text.includes("-----BEGIN ")) return text;
-  // Index the last END of each type so absent ENDs never cause a tail search
-  // per BEGIN. Successful searches consume disjoint spans.
+  // Index valid END lines so a missing one never costs a tail search per BEGIN.
   const lastEnds = new Map<string, number>();
   const endLines = new Set<number>();
-  if (text.includes("-----END ")) {
-    for (const match of text.matchAll(PEM_MARKER)) {
-      if (match[1] !== "END") continue;
-      let start = match.index;
-      while (text[start - 1] === " " || text[start - 1] === "\t") start--;
-      if (start > 0 && text[start - 1] !== "\n" && text.slice(start - 2, start) !== "\\n") continue;
-      END_OF_PEM_LINE.lastIndex = match.index + match[0].length;
-      if (!END_OF_PEM_LINE.test(text)) continue;
-      lastEnds.set(match[2]!, match.index);
-      endLines.add(match.index);
-    }
+  for (const match of text.matchAll(PEM_MARKER)) {
+    if (match[1] !== "END") continue;
+    let start = match.index;
+    while (text[start - 1] === " " || text[start - 1] === "\t") start--;
+    if (start > 0 && text[start - 1] !== "\n" && text.slice(start - 2, start) !== "\\n") continue;
+    END_OF_PEM_LINE.lastIndex = match.index + match[0].length;
+    if (!END_OF_PEM_LINE.test(text)) continue;
+    lastEnds.set(match[2]!, match.index);
+    endLines.add(match.index);
   }
-  const blankLines = new RegExp(BLANK_LINE);
-  return replaceSpans(text, PEM_MARKER, (match, after) => {
+  return replaceSpans(text, PEM_MARKER, (match, matches) => {
     if (match[1] !== "BEGIN") return undefined;
     const type = match[2]!;
     const endMarker = `-----END ${type}-----`;
-    let end: number;
+    let end = text.length;
+    const after = matches.lastIndex;
     if ((lastEnds.get(type) ?? -1) >= after) {
       let next = after;
       do {
@@ -137,74 +178,211 @@ function redactPrivateKeys(text: string): string {
         if (endLines.has(next)) break;
         next = end;
       } while (true);
-    } else {
-      blankLines.lastIndex = after;
-      end = blankLines.exec(text)?.index ?? text.length;
     }
-    return { start: match.index, end, value: "[REDACTED:private_key_block]" };
+    return { start: match.index, end, value: PRIVATE_KEY_MARKER };
   });
 }
 
+function headerReplacement(text: string, name: string, span: Span): Replacement | undefined {
+  const raw = text.slice(span.start, span.end).trimEnd();
+  if (name.endsWith("authorization")) {
+    const scheme = AUTH_SCHEME.exec(raw)?.[0];
+    if (!scheme && (!/^\S{8,}$/.test(raw) || !/[^a-z]/i.test(raw))) return undefined;
+    return hideValue(text, { start: span.start + (scheme?.length ?? 0), end: span.start + raw.length }, "[REDACTED:authorization]");
+  }
+  if (name.endsWith("cookie") && !raw.includes("=")) return undefined;
+  return hideValue(text, { start: span.start, end: span.start + raw.length }, name.endsWith("cookie") ? "[REDACTED:cookie_header]" : "[REDACTED:key_header]");
+}
+
 function redactHeaders(text: string): string {
-  return replaceSpans(text, HEADER, (match, after) => {
-    const name = match[1]!.toLowerCase();
-    const isAuth = name.endsWith("authorization");
-    const start = isAuth ? stickyEnd(text, AUTH_SCHEME, after) : after;
-    const quote = text[match.index - 1];
-    const end = quote === '"' || quote === "'" ? closingQuote(text, start, quote, true) : stickyEnd(text, HEADER_VALUE, start);
-    if (start === end) return undefined;
-    const kind = isAuth ? "authorization" : name.endsWith("cookie") ? "cookie_header" : "key_header";
-    return { start, end, value: `[REDACTED:${kind}]` };
+  return replaceSpans(text, HEADER, (match, matches) => {
+    const after = matches.lastIndex;
+    const outerQuote = text[match.index - 1];
+    const span = outerQuote === '"' || outerQuote === "'" ? quotedSpan(text, after, outerQuote) : valueSpan(text, after, true);
+    matches.lastIndex = span.next;
+    return headerReplacement(text, match[1]!.toLowerCase(), span);
+  });
+}
+
+function redactNetrc(text: string): string {
+  return replaceSpans(text, NETRC_MACHINE, (_match, matches) => {
+    const after = matches.lastIndex;
+    let next = after;
+    const parts: string[] = [];
+    let kept = after;
+    while (next < text.length) {
+      NETRC_FIELD.lastIndex = next;
+      const field = NETRC_FIELD.exec(text);
+      if (!field) break;
+      const span = valueSpan(text, NETRC_FIELD.lastIndex);
+      if (span.next === NETRC_FIELD.lastIndex) break;
+      next = span.next;
+      if (field[1] === "login") continue;
+      const replacement = hideValue(text, span, "[REDACTED:cli_secret_value]");
+      if (!replacement) continue;
+      parts.push(text.slice(kept, replacement.start), replacement.value);
+      kept = replacement.end;
+    }
+    matches.lastIndex = next;
+    if (!parts.length) return undefined;
+    parts.push(text.slice(kept, next));
+    return { start: after, end: next, value: parts.join("") };
   });
 }
 
 function redactCommandValues(text: string): string {
   let client = "";
   let quote = "";
-  return replaceSpans(text, COMMAND, (match, after) => {
-    const { separator, quote: delimiter, client: executable, flag, mysql, curl } = match.groups!;
+  return replaceSpans(text, COMMAND, (match, matches) => {
+    const { separator, quote: delimiter, client: executable, flag, shortPassword, curl } = match.groups!;
     if (delimiter) {
       if (client && (!quote || quote === delimiter)) quote = quote ? "" : delimiter;
       return undefined;
     }
     if (separator || executable) {
-      if (!quote) client = executable?.toLowerCase() ?? "";
+      if (!quote) client = executable ?? "";
       return undefined;
     }
-    const isUser = (curl && client === "curl") || flag?.toLowerCase() === "user";
-    if (!isUser && ((mysql && (!client || client === "curl")) || curl || (flag && !SECRET_FLAG.test(flag)))) return undefined;
-    const span = valueSpan(text, after);
+    const flagName = flag?.toLowerCase();
+    const isUser = (curl && client === "curl") || flagName === "user";
+    if (!isUser && ((shortPassword && (!client || client === "curl")) || curl ||
+      (flag && (flagName!.startsWith("no-") || !(isCredentialName(flag) || SECRET_FLAG_SUFFIX.test(flag)))))) return undefined;
+    const span = valueSpan(text, matches.lastIndex);
+    // A following option isn't the password of a flag with a missing argument.
+    const followingFlag = /[\t ]$/.test(match[0]) && !match[0].includes("=");
+    if (followingFlag && span.start === matches.lastIndex && /^-[\w-]/.test(text.slice(span.start, span.start + 2))) return undefined;
+    matches.lastIndex = span.next;
     if (isUser) {
       const colon = text.slice(span.start, span.end).indexOf(":");
       if (colon < 0) return undefined;
       span.start += colon + 1;
     }
-    const redaction = hideValue(text, span, isUser ? "[REDACTED:cli_password]" : "[REDACTED:cli_secret_value]");
-    // Skip both quotes of a replaced value so neither changes command context.
-    const wrapper = text[after];
-    if (redaction && (wrapper === '"' || wrapper === "'") && text[span.end] === wrapper) {
-      return { ...redaction, end: span.end + 1, value: redaction.value + wrapper };
-    }
-    return redaction;
+    return hideValue(text, span, isUser ? "[REDACTED:cli_password]" : "[REDACTED:cli_secret_value]");
   });
+}
+
+function lineIndent(text: string, at: number, allowExport: boolean): number {
+  let start = at;
+  while (text[start - 1] === " " || text[start - 1] === "\t") start--;
+  if (allowExport && start < at && text.slice(start - 6, start) === "export") {
+    at = start -= 6;
+    while (text[start - 1] === " " || text[start - 1] === "\t") start--;
+  }
+  return start === 0 || text[start - 1] === "\n" || text[start - 1] === "\r" ? at - start : -1;
+}
+
+function yamlBlock(text: string, start: number, indent: number): Replacement | undefined {
+  const headerEnd = stickyEnd(text, LINE_END, start);
+  if (!/^[|>][-+]?[\t ]*$/.test(text.slice(start, headerEnd))) return undefined;
+  let end = headerEnd;
+  let next = end;
+  while (text[next] === "\r" || text[next] === "\n") {
+    const line = next + (text.startsWith("\r\n", next) ? 2 : 1);
+    const content = stickyEnd(text, INDENT, line);
+    next = stickyEnd(text, LINE_END, content);
+    if (content === next) continue;
+    if (content - line <= indent) break;
+    end = next;
+  }
+  return { start, end, value: ASSIGNMENT_MARKER };
+}
+
+function redactBracket(text: string, start: number): Replacement | undefined {
+  const limit = Math.min(start + MAX_BRACKET_SCAN, text.length);
+  const closing: string[] = [];
+  const parts: string[] = [];
+  let kept = start;
+  let end = start;
+  while (end < limit) {
+    const char = text[end]!;
+    const quote = quoteAt(text, end);
+    if (quote) {
+      const span = quotedSpan(text, end + quote.length, quote, limit);
+      const replacement = hideValue(text, span, ASSIGNMENT_MARKER);
+      if (replacement) {
+        parts.push(text.slice(kept, span.start), replacement.value);
+        kept = span.end;
+      }
+      end = span.next;
+    } else {
+      end++;
+      if (char === "{" || char === "[") closing.push(char === "{" ? "}" : "]");
+      else if (char === closing.at(-1)) {
+        closing.pop();
+        if (!closing.length) break;
+      }
+    }
+  }
+  // The unscanned tail might still be inside the credential. Don't store it.
+  if (closing.length) return { start, end: text.length, value: ASSIGNMENT_MARKER };
+  if (!parts.length) return undefined;
+  parts.push(text.slice(kept, end));
+  return { start, end, value: parts.join("") };
+}
+
+function redactPairs(text: string): string {
+  return replaceSpans(text, PAIR, (match, matches) => {
+    const { name, wrapper, separator, space } = match.groups!;
+    if (!name || name.startsWith("--")) return undefined;
+    const header = separator === ":" && IS_HEADER.test(name);
+    if ((!wrapper && header) || !isCredentialName(name)) return undefined;
+    const indent = wrapper ? -1 : lineIndent(text, match.index, separator === "=");
+    let after = matches.lastIndex;
+    const yaml = indent >= 0 && separator === ":" && (!!space || /[\r\n]/.test(text[after] ?? ""));
+    if (yaml && (text[after] === "|" || text[after] === ">")) {
+      const block = yamlBlock(text, after, indent);
+      if (block) return block;
+    }
+    if (separator === ":" && (wrapper || yaml) && /[\r\n]/.test(text[after] ?? "")) {
+      after = stickyEnd(text, WHITE_SPACE, after);
+      // A following property is not this property's value.
+      if (!quoteAt(text, after) && text[after] !== "{" && text[after] !== "[") return undefined;
+    }
+    if ((text[after] === "{" || text[after] === "[") && stickyEnd(text, EXISTING_MARKER, after) === after) {
+      return redactBracket(text, after);
+    }
+    // Inline scalar lists are not YAML lines. Leave their delimiters intact.
+    const inline = valueSpan(text, after);
+    const yamlList = yaml && stickyEnd(text, INLINE_YAML_PAIR, inline.next) > inline.next;
+    // A shell environment prefix can contain multiple separate assignments.
+    // A reference followed by another assignment is a complete shell value.
+    const shellReference = indent >= 0 && separator === "=" && stickyEnd(text, NEXT_SHELL_ASSIGNMENT, inline.next) > inline.next &&
+      VARIABLE_REFERENCE.test(text.slice(inline.start, inline.end));
+    const span = indent >= 0 && !shellReference && (separator === "=" || (yaml && !yamlList)) ? valueSpan(text, after, true) : inline;
+    matches.lastIndex = span.next;
+    if (header && AUTHORIZATION_NAME.test(name)) return headerReplacement(text, name.toLowerCase(), span);
+    const value = text.slice(span.start, span.end);
+    if (ORDINARY_VALUE.test(value) || VARIABLE_REFERENCE.test(value) || /\((?:\))?$/.test(value)) return undefined;
+    return hideValue(text, span, ASSIGNMENT_MARKER);
+  });
+}
+
+export function redactToolString(text: string): string {
+  return text.replace(TOOL_AUTH, "$1$2[REDACTED:authorization]");
+}
+
+export function redactToolCredential(name: string, value: unknown): string {
+  const scheme = AUTHORIZATION_NAME.test(name) && typeof value === "string" ? AUTH_SCHEME.exec(value)?.[0] : undefined;
+  return scheme ? `${scheme}[REDACTED:authorization]` : ASSIGNMENT_MARKER;
 }
 
 export function redactCredentials(text: string): string {
   if (!CREDENTIAL_TRIGGER.test(text)) return text;
   let out = redactPrivateKeys(text);
   out = redactHeaders(out);
-  out = out.replace(URL_PASSWORD, "$1[REDACTED:url_password]@");
-  out = redactCommandValues(out);
-  out = replaceSpans(out, PAIR, (match, after) => {
-    const name = match[1] ?? match[2] ?? match[3]!;
-    if (!isCredentialName(name)) return undefined;
-    const span = valueSpan(out, after);
-    if (/^(?:true|false|null|\$.*|process\.env\..*)$/s.test(out.slice(span.start, span.end))) return undefined;
-    return hideValue(out, span, ASSIGNMENT_MARKER);
+  out = out.replace(URL_USERINFO, (full, scheme: string, userinfo: string) => {
+    const colon = userinfo.indexOf(":");
+    if (colon >= 0) return colon === userinfo.length - 1 ? full : `${scheme}${userinfo.slice(0, colon + 1)}[REDACTED:url_password]@`;
+    return userinfo.length >= 20 && /[a-z]/i.test(userinfo) && /\d/.test(userinfo) ? `${scheme}[REDACTED:url_token]@` : full;
   });
+  out = out.replace(QUERY_CREDENTIAL, (full, name: string, value: string) =>
+    /[a-z]/i.test(value) && /\d/.test(value) ? `${name}[REDACTED:url_query_credential]` : full);
+  if (out.includes("machine")) out = redactNetrc(out);
+  out = redactCommandValues(out);
+  out = redactPairs(out);
   return out
     .replace(BARE_BEARER, (full, prefix: string, value: string) =>
-      value.length >= 32 || (value.length >= 16 && /[0-9._~+/=\-]/.test(value))
+      !/^[a-z]+(?:-[a-z]+)+$/.test(value) && (value.length >= 32 || (value.length >= 16 && /[0-9._~+/=\-]/.test(value)))
         ? `${prefix}[REDACTED:bearer_auth_token]` : full)
     .replace(JWT, "[REDACTED:jwt]")
     .replace(PREFIXED_TOKEN, (...args: unknown[]) => {

@@ -3,7 +3,7 @@
 import { readFile, readlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
-import { openDb, resolveProjectReadOnlyIn } from '@spider/db-core';
+import { openDb, paths, resolveProjectReadOnlyIn } from '@spider/db-core';
 import { processStartIdentity } from '../../src/jobs/handoff.js';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
@@ -28,7 +28,7 @@ export interface RelocateFixture {
   relocate(sessionId: string, target: string): Promise<{ terminal: string; file: string; cwd: string }>;
   reopen(machine: Machine): Promise<{ terminal: string; file: string; cwd: string }>;
   stores(machine: Machine): FixtureStores;
-  stateRoot(machine: Machine): string;
+  agentScratch(machine: Machine): string;
   nativeStores: FixtureStores;
   arrival: string;
   turn(machine: Machine, owner: RelocateOwner, marker: string, answer: string): Promise<ObservedEvent[]>;
@@ -195,12 +195,12 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
       return readPlacement(machine, (_db, { file, cwd }) => ({ terminal, file, cwd }));
     };
     const stores = (machine: Machine): FixtureStores => readPlacement(machine, (db, placement) => linkedFixtureStores(db, placement.stores));
-    const stateRoot = (machine: Machine): string => readPlacement(machine, (db, placement) =>
-      resolveProjectReadOnlyIn(db, placement.cwd, placement.sessionId).stateRoot);
+    const agentScratch = (machine: Machine): string => readPlacement(machine, (db, placement) =>
+      paths.scratch('project', resolveProjectReadOnlyIn(db, placement.cwd, placement.sessionId)));
     const gitState: RelocateFixture['gitState'] = async cwd => ({ index: await readFile(join(cwd, '.git', 'index')),
       branch: await git(cwd, ['symbolic-ref', 'HEAD']), head: await git(cwd, ['rev-parse', 'HEAD']),
       status: await git(cwd, ['status', '--porcelain=v1', '-uall']), staged: await git(cwd, ['show', ':tracked.txt']),
       working: await readFile(join(cwd, 'tracked.txt'), 'utf8'), untracked: await readFile(join(cwd, 'untracked.txt'), 'utf8') });
-    return { hub, box, original, home, owner, relocate, reopen, turn, gitState, close, arrival, nativeStores, stores, stateRoot };
+    return { hub, box, original, home, owner, relocate, reopen, turn, gitState, close, arrival, nativeStores, stores, agentScratch };
   } catch (error) { await close(); throw error; }
 }

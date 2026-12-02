@@ -1,8 +1,13 @@
 // packages/db-core/src/__tests__/paths.test.ts
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { paths } from "../paths";
+import { dirname, join, relative, resolve } from "node:path";
+import { paths, projectRoot, repoRoot, worktreeRoot } from "../paths";
+import { cleanupScratch, scratchDbPath } from "../testutil";
+
+afterEach(() => { vi.unstubAllEnvs(); cleanupScratch(); });
 
 describe("paths (zero temp-dir)", () => {
   it("roots the global tree under the explicit override when configured", () => {
@@ -26,6 +31,30 @@ describe("paths (zero temp-dir)", () => {
     }
     expect(g).toBe(join(paths.globalRoot, "scratch"));
     expect(p).toBe(join("/repo/x", ".spider", "scratch"));
+  });
+
+  it("leaves missing relative paths relative and has no repo root outside Git", () => {
+    const missing = relative(process.cwd(), join(dirname(scratchDbPath("missing")), "not present"));
+    expect(worktreeRoot(missing)).toBe(missing);
+    expect(projectRoot(missing)).toBe(join(missing, ".spider"));
+    expect(repoRoot(missing)).toBeUndefined();
+    expect(paths.logs("repo", missing)).toBe(join(missing, ".spider", "logs"));
+  });
+
+  it("keeps a native project's state at the Git root and repo state at its separate common dir", () => {
+    const parent = realpathSync(dirname(scratchDbPath("native")));
+    const root = join(parent, "checkout"), common = join(parent, "separate-git-dir");
+    const child = join(root, "nested"), alias = join(parent, "checkout alias");
+    mkdirSync(child, { recursive: true });
+    execFileSync("git", ["init", "-q", "--separate-git-dir", common], { cwd: root });
+    symlinkSync(child, alias, "dir");
+    for (const cwd of [child, alias, relative(process.cwd(), child)]) {
+      expect(worktreeRoot(cwd)).toBe(root);
+      expect(projectRoot(cwd)).toBe(join(root, ".spider"));
+      expect(repoRoot(cwd)).toBe(join(common, "spider"));
+      expect(paths.logs("worktree", cwd)).toBe(join(root, ".spider", "logs"));
+      expect(paths.scratch("repo", cwd)).toBe(join(common, "spider", "scratch"));
+    }
   });
 
   it("logs dirs live under the matching root", () => {

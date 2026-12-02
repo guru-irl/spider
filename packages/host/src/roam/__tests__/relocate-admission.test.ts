@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { openDb, migrate, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
@@ -20,11 +20,13 @@ import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { writeFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, existsSync } from "node:fs";
 import * as admissionLookup from "../relocate-admission";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { LegacySessionPlacement as SessionPlacement } from "@spider/roam/relocate/types";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
-import { createHostSessionFixture } from "../../__tests__/fixtures/pi-events";
+import { createHostSessionFixture, hostUnitPorts } from "../../__tests__/fixtures/pi-events";
+import spiderExtension from "../../extension";
+import { readLocal } from "@spider/db-core/roam/local-state";
 import { protectAdmissionApi, registerAdmission, createAdmissionPorts, type AdmissionGate, type AdmissionPorts } from "../admission";
 
 const id = "session-v0" as SessionId;
@@ -51,6 +53,42 @@ function fixture(initial: LocalHomeAdmission) {
   async function emit(name: string, event = {}) { let result; for (const fn of host.hooks.get(name) ?? []) result = await fn(event, host.ctx); return result; }
   return { gate, ports, release, close, emit, host, setHome(value: LocalHomeAdmission) { current = value; } };
 }
+it("Pi startup converts the old running placement before admission resolves its stores", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath()), "pi-cutover-"));
+  const dbPath = join(root, "spider.db"), cwd = join(root, "project"), file = join(root, "session.jsonl");
+  const db = openDb(dbPath);
+  onTestFinished(() => { db.close(); rmSync(root, { force: true, recursive: true }); });
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  paths.globalRoot = root; setGlobalDbPathForTests(dbPath);
+  migrate(db, "global", { machineId: local, globalRoot: root });
+  mkdirSync(join(root, "roam"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: false, role: "hub", machineId: local, hubMachineId: local, coreUnit: "fixture" }), { mode: 0o600 });
+  writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: local }), { mode: 0o600 });
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: "2026-01-01T00:00:00Z" }) + "\n", { mode: 0o600 });
+  mkdirSync(join(cwd, ".spider"), { recursive: true });
+  const keys = ["worktree:fixture:old", "repo:fixture"] as const;
+  for (const [scope, name, key] of [["worktree", "project", keys[0]], ["repo", "repo", keys[1]]] as const) {
+    const dbFile = join(cwd, ".spider", `${name}.db`), store = openDb(dbFile);
+    try {
+      migrate(store, scope, { machineId: local, globalRoot: root });
+      store.prepare("UPDATE roam_meta SET store_key=?").run(key);
+      if (scope === "worktree") {
+        store.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, local);
+        store.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,3,'active')").run(id);
+      }
+    } finally { store.close(); }
+    writeLocal(db, "mapping-redirect", key, dbFile);
+  }
+  db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES ('fixture',?)").run(cwd);
+  db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES ('fixture','old',?)").run(cwd);
+  db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,3,1,'running')").run(id, local);
+  writeLocal(db, "relocate-managed", id, { sessionId: id, machineId: local, historyMachine: local, file, cwd, repository: cwd, repoKey: "fixture", workspaceId: "old", stores: ["global", ...keys] });
+  const host = createHostSessionFixture({ cwd, sessionId: id, sessionFile: file, hasUI: false });
+  spiderExtension(host.pi as never, hostUnitPorts);
+  await host.hooks.get("session_start")![0]({}, host.ctx);
+  expect(readLocal(db, "relocate-managed", id)).toMatchObject({ version: 1, file, cwd });
+  expect(db.prepare("SELECT state,epoch FROM session_homes WHERE session_id=?").get(id)).toEqual({ state: "running", epoch: 3 });
+});
 it("a missing global DB admits an unmanaged session without creating the DB", async () => {
   const f = createReplica("global", local);
   const dbPath = join(f.root, "spider.db");

@@ -501,6 +501,12 @@ it("discovers skills approved in a native Git subfolder", async () => {
   const sub = join(repo, "sub");
   mkdirSync(sub, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: repo });
+  // Pi only consults the session decision when it finds Pi-owned resources.
+  // Pin the fallback policy too, without reading the user's agent settings.
+  const agentDir = join(root, "pi-agent");
+  mkdirSync(agentDir);
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   const organism = new HostOrganismRuntime(async () => null);
   try {
     const actions = organism.resolve({ cwd: sub, sessionId: "native-skill-session" });

@@ -1,9 +1,10 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { Theme } from "@earendil-works/pi-coding-agent";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { parseColor, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { colorToHex, parseColor, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { registerIntercomOnce } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "../intercom-cards.js";
+import { renderIntercomPill } from "../intercom-pill.js";
 import { accentFixtureTheme } from "./fixtures/accent-theme.js";
 
 const plain = { bg: (_: string, value: string) => value, fg: (_: string, value: string) => value, bold: (value: string) => value };
@@ -11,7 +12,7 @@ const marked = { bg: plain.bg, fg: (name: string, value: string) => `<${name}>${
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); vi.unstubAllEnvs(); });
 
-async function fixture(initialStyle: "text" | "nerd") {
+async function fixture(initialStyle: "text" | "nerd", accentOf?: (peer: { id?: string; name?: string; remote?: boolean }) => string | undefined) {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.stubEnv("PI_SUBAGENT_ORCHESTRATOR_TARGET", "planner");
   vi.stubEnv("PI_SUBAGENT_RUN_ID", "run");
@@ -33,7 +34,7 @@ async function fixture(initialStyle: "text" | "nerd") {
   const context: any = { cwd: process.cwd(), mode: "rpc", hasUI: false, model: { id: "fixture" },
     sessionManager: { getSessionId: () => "fixture-session", getEntries: () => [] }, isIdle: () => true,
     ui: { notify() {}, setStatus() {} }, abort() {}, shutdown() {} };
-  const presentation = withIntercomCards(pi, () => style, "Desk-Mac");
+  const presentation = withIntercomCards(pi, () => style, "Desk-Mac", id => id === "planner-id" ? "planner" : undefined, accentOf);
   const observed = new Proxy(presentation, { get(target, key, receiver) {
     if (key === "registerTool") return (tool: any) => { upstream.push(tool); target.registerTool(tool); };
     return Reflect.get(target, key, receiver);
@@ -332,6 +333,141 @@ describe.each(["text", "nerd"] as const)("registered intercom cards in %s style"
       expect(details).toEqual(before);
     }
   });
+});
+
+// Give each shell a different background so a renderer that uses the wrong token fails.
+const baseColors = Object.fromEntries(Object.entries(accentFixtureTheme().colors).map(([key, color]) => [key, colorToHex(color)]));
+const pillTheme = new Theme({ ...baseColors, text: "#eeeeee", error: "#ff5555" } as ConstructorParameters<typeof Theme>[0], {
+  toolPendingBg: "#101018", toolSuccessBg: "#091a14", toolErrorBg: "#201014", customMessageBg: "#131824",
+} as ConstructorParameters<typeof Theme>[1], "truecolor");
+const pink = "#ff79c6";
+const plannerAccent = ({ id, name }: { id?: string; name?: string }) => id === "planner-id" || name === "planner" ? pink : undefined;
+const unstyled = (row: string) => stripTerminalSequences(row);
+const paintedName = (name: string, tint: string, ink = pink) =>
+  pillTheme.style(` ${name} `, { fg: parseColor(tint), bg: parseColor(ink), italic: true, inverse: true });
+
+it.each(["intercom", "contact_supervisor"])("paints the %s call target on the pending background", async command => {
+  const h = await fixture("text", plannerAccent);
+  const tool = h.tools.find(tool => tool.name === command);
+  const args = command === "intercom" ? { action: "send", to: "planner-id" } : { reason: "need_decision" };
+  const row = tool.renderCall(args, pillTheme, {}).render(80)[0];
+  expect(row).toContain(paintedName("planner", "#45273e"));
+  const before = unstyled(tool.renderCall(args, plain, {}).render(80)[0]).replace(" · ", "  ");
+  expect(unstyled(row)).toBe(before.replace("planner", " planner "));
+});
+
+it.each([
+  { name: "builder", tint: "#242c40", ink: "#eeeeee", machine: "Desk-Mac", remote: false },
+  { name: "tester", tint: "#472d48", ink: pink, machine: "peer", remote: true },
+])("paints the incoming name $name on the custom message background", async item => {
+  const h = await fixture("text", peer => !peer.remote && peer.id === local.id ? "#6272a4" : undefined);
+  const render = h.renderers.get("intercom_message")!;
+  const details = { from: { ...(item.remote ? remote : local), id: local.id, name: item.name }, message };
+  for (const expanded of [false, true]) {
+    const row = render({ details }, { expanded }, pillTheme).render(80)[1];
+    const expected = paintedName(item.name, item.tint, item.ink);
+    // Pi restores the enclosing card background immediately after the pill.
+    expect(row).toContain(expected.slice(0, expected.indexOf(` ${item.name} `) + item.name.length + 2));
+    expect(unstyled(row).trimEnd()).toBe(`▌ ◆  intercom  from  ${item.name}  · ${item.machine}`);
+  }
+});
+
+it.each([
+  { action: "send", text: "Message sent to planner-id", display: "Message sent to  planner ", to: "planner-id" },
+  { action: "send", text: "Sent to planner-id (broker accepted the message).", display: "Sent to  planner  (broker accepted the message).", to: "planner-id" },
+  { action: "send", text: "Reply sent to planner-id (inferred from pending ask)", display: "Reply sent to  planner  (inferred from pending ask)", to: "planner-id" },
+  { action: "reply", text: "Reply sent to planner", display: "Reply sent to  planner " },
+  { action: "reply", text: "Reply sent to planner-id", name: "planner-id", display: "Reply sent to  planner-id ", to: "planner-id" },
+  { action: "ask", text: "**Reply from planner-id:**\nMessage sent to planner-id\nplanner", display: "Reply from  planner :", to: "planner-id" },
+  { action: "send", text: 'Message to "planner-id" was not delivered: busy', display: "Message to  planner  was not delivered: busy", to: "planner-id", isError: true },
+  { action: "send", text: 'Message to "planner-id" was not delivered: busy', display: "Message to  planner  was not delivered: busy", to: "planner-id", delivered: false },
+  { action: "ask", text: 'Message to "planner-id" was not delivered: busy', name: "planner-id", display: "Message to  planner-id  was not delivered: busy", to: "planner-id", isError: true },
+])("paints only the $action receipt heading for $text", async ({ action, text, display, to, name = "planner", isError = false, delivered }) => {
+  const h = await fixture("text", plannerAccent);
+  const tool = h.tools.find(tool => tool.name === "intercom");
+  const value = { content: [{ type: "text", text }], details: { delivered } };
+  const before = structuredClone(value);
+  const failed = isError || delivered === false;
+  const options = { isPartial: false, expanded: true };
+  const component = tool.renderResult(value, options, pillTheme, { args: { action, to }, isError, expanded: true });
+  const [heading, ...body] = component.render(160);
+  expect(heading).toContain(paintedName(name, isError ? "#51273b" : "#3f2f3b"));
+  expect(unstyled(heading)).toBe(`${failed ? "×" : "✓"}  ${display}`);
+  if (failed) {
+    expect(heading).toContain(pillTheme.fg("error", "Message to "));
+    expect(heading).toContain(pillTheme.fg("error", " was not delivered: busy"));
+  }
+  expect(body.map(unstyled)).toEqual(text.split("\n").slice(1).map(line => `   ${line}`));
+  expect(body.join("")).not.toContain("\x1b[3m");
+  expect(value).toEqual(before);
+  for (const width of [40, 80]) {
+    expect(component.render(width).every((line: string) => visibleWidth(line) <= width)).toBe(true);
+  }
+});
+
+it.each(["list", "list-cwd"])("paints %s rows using the self accent and preserving the visible labels", async action => {
+  const h = await fixture("text", ({ id }) => id === "feedface" ? "#50fa7b" : id === "planner-id" ? pink : undefined);
+  const tool = h.tools.find(tool => tool.name === "intercom");
+  const value = { content: [{ type: "text", text: "Current session:\n• reviewer (feedface) — /project (m) [self, working]\nOther sessions:\n• planner (planner-id) — /project (m) [same cwd]" }] };
+  const before = structuredClone(value);
+  for (const expanded of [false, true]) {
+    const options = { isPartial: false, expanded };
+    const context = { args: { action }, isError: false, expanded };
+    const component = tool.renderResult(value, options, pillTheme, context);
+    const rows = component.render(80);
+    expect(rows[1]).toContain(paintedName("reviewer", "#194b2b", "#50fa7b"));
+    expect(rows[3]).toContain(paintedName("planner", "#3f2f3b"));
+    const baseline = tool.renderResult(value, options, plain, context).render(80);
+    expect(rows.map(unstyled)).toEqual(baseline.map((line: string) => line.replace(/(?<=• )(reviewer|planner)/, " $1 ")));
+    for (const width of [40, 80]) expect(component.render(width).every((line: string) => visibleWidth(line) <= width)).toBe(true);
+  }
+  expect(value).toEqual(before);
+});
+
+it("pills only the name of a machine/name address, in the colour the incoming card uses", async () => {
+  const h = await fixture("text", peer => peer.remote ? undefined : pink);
+  const tool = h.tools.find(tool => tool.name === "intercom");
+  const render = h.renderers.get("intercom_message")!;
+  const bare = (background: Parameters<typeof renderIntercomPill>[1], name: string) =>
+    renderIntercomPill(pillTheme, background, name, { name, remote: true });
+  // The incoming card already shows the bare name and the machine separately.
+  const incoming = render({ details: { from: { ...remote, machineAlias: "build-box", name: "tester" }, message } }, { expanded: false }, pillTheme).render(80)[1];
+  const sender = bare("customMessageBg", "tester");
+  expect(incoming).toContain(sender.slice(0, sender.indexOf(" tester ") + 8));
+
+  const callRow = tool.renderCall({ action: "send", to: "build-box/tester" }, pillTheme, {}).render(80)[0];
+  expect(callRow).toContain(pillTheme.fg("muted", "build-box/") + bare("toolPendingBg", "tester"));
+
+  const context = (action: string, isError = false) => ({ args: { action, to: "build-box/tester" }, isError, expanded: false });
+  const receipt = (text: string, isError = false) => tool.renderResult({ content: [{ type: "text", text }] },
+    { isPartial: false, expanded: false }, pillTheme, context("send", isError)).render(80)[0];
+  const sent = receipt("Message sent to build-box/tester");
+  expect(sent).toContain(pillTheme.fg("text", "build-box/") + bare("toolSuccessBg", "tester"));
+  const failed = receipt('Message to "build-box/tester" was not delivered: busy', true);
+  expect(failed).toContain(pillTheme.fg("error", "build-box/") + bare("toolErrorBg", "tester"));
+  expect(unstyled(failed).trimEnd()).toBe("×  Message to build-box/ tester  was not delivered: busy");
+
+  const value = { content: [{ type: "text", text: "Other sessions:\n• build-box/tester (t1) — /checks (m)\n• build-box/my%20agent (a1) — /checks (m)" }] };
+  const before = structuredClone(value);
+  const rows = tool.renderResult(value, { isPartial: false, expanded: false }, pillTheme, context("list")).render(80);
+  expect(rows[1]).toContain(pillTheme.fg("text", "build-box/") + bare("toolSuccessBg", "tester"));
+  // Intercom URI-encodes remote names; the pill shows and hashes the decoded name.
+  expect(rows[2]).toContain(bare("toolSuccessBg", "my agent"));
+  expect(rows.slice(1, 3).map(unstyled).map((row: string) => row.trimEnd()))
+    .toEqual(["   • build-box/ tester  — /checks (m)", "   • build-box/ my agent  — /checks (m)"]);
+  expect(value).toEqual(before);
+});
+
+it("fits styled calls and incoming messages with wide names at 40 and 80 columns", async () => {
+  const h = await fixture("text", () => pink);
+  const tool = h.tools.find(tool => tool.name === "intercom");
+  const render = h.renderers.get("intercom_message")!;
+  const name = "計画".repeat(16);
+  const call = tool.renderCall({ action: "send", to: name, message: "A longer message that needs room to wrap in the card." }, pillTheme, {});
+  const incoming = render({ details: { from: { ...local, name }, message } }, { expanded: true }, pillTheme);
+  for (const width of [40, 80]) {
+    expect([...call.render(width), ...incoming.render(width)].every((line: string) => visibleWidth(line) <= width)).toBe(true);
+  }
 });
 
 const cleanBody = "First line\nSecond\tline";

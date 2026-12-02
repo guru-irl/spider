@@ -137,7 +137,7 @@ for (const style of ["text", "nerd"] as const) {
         const rows = card.render(width);
         const title = rows.find(row => row.includes(name))!;
         expect.soft(titleColumns(title, name, intercomGlyph, "dim")).toEqual(grid);
-        expect.soft(stripTerminalSequences(title)).toContain(`${name}  ${name === "intercom" ? "send → review" : "contact"}`);
+        expect.soft(stripTerminalSequences(title)).toContain(`${name}  ${name === "intercom" ? "send →  review " : "contact"}`);
         const status = rows.find(row => row.includes("Message sent"));
         expect.soft([column(status, success), column(status, "Message sent"), column(rows.find(row => row.includes("Additional line")), "Additional line")]).toEqual([2, 5, 5]);
       }
@@ -145,7 +145,7 @@ for (const style of ["text", "nerd"] as const) {
         { expanded: true, outputPad: 1, keyText: () => "", keyHint: () => "" }, theme)!.render(width);
       const title = rows.find(row => row.includes("intercom"))!;
       expect.soft(titleColumns(title, "intercom", intercomGlyph, "dim")).toEqual(grid);
-      expect.soft(stripTerminalSequences(title)).toContain("intercom  from review · laptop");
+      expect.soft(stripTerminalSequences(title)).toContain("intercom  from  review  · laptop");
       expect.soft([column(rows.find(row => row.includes("Manifest ready")), "Manifest ready"), column(rows.find(row => row.includes("Tests passed")), "Tests passed")]).toEqual([5, 5]);
     });
 
@@ -161,8 +161,8 @@ for (const style of ["text", "nerd"] as const) {
         const text = action === "send" ? `Message sent to ${target}` : `**Reply from ${target}:**\nI recorded ${target}.`;
         card.updateResult({ content: [{ type: "text", text }], details: { delivered: true }, isError: false }, false);
         const rows = card.render(80).map(stripTerminalSequences).join("\n");
-        expect.soft(rows).toContain(`intercom  ${action} → ${expected}`);
-        expect.soft(rows).toContain(action === "send" ? `Message sent to ${expected}` : `Reply from ${expected}:`);
+        expect.soft(rows).toContain(`intercom  ${action} →  ${expected} `);
+        expect.soft(rows).toContain(action === "send" ? `Message sent to  ${expected} ` : `Reply from  ${expected} :`);
         if (action === "ask") expect.soft(rows).toContain(`I recorded ${target}.`);
       }
     });

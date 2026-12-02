@@ -230,6 +230,12 @@ export async function startFixtureBroker(suite: Suite, env: Record<string, strin
 
 export async function launchFixturePi(suite: Suite, env: Record<string, string>, cwd: string, file: string,
   name: string, id: string, label: string, sessions: RpcDriver[], stores: FixtureStores): Promise<RpcDriver> {
+  const unlinked = suite.ownPath(join(suite.root, 'checkout-store-mutant'));
+  await mkdir(unlinked, { mode: 0o700 });
+  await copyFile(join(env.SPIDER_GLOBAL_ROOT, 'config.json'), join(unlinked, 'config.json'));
+  const init = await suite.invoke('git', ['init', '-q'], env, cwd);
+  expect(init.exitCode, init.stderr).toBe(0);
+  env = { ...env, SPIDER_GLOBAL_ROOT: unlinked };
   const launchEnv = { ...env, GIT_CEILING_DIRECTORIES: suite.root };
   const driver = await suite.launchPi({ mode: 'rpc', cwd, args: ['--session', file, '--name', name], extraEnv: launchEnv, label });
   if (driver.mode !== 'rpc') throw new Error('RPC driver required');

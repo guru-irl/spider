@@ -19,7 +19,7 @@ import { isMachineId } from "../machine-id";
 import { withV0HomeLifecycle } from "./home-lifecycle";
 import { clearCheckoutConfigReview, isConfigReviewGeneration } from "./project-config";
 import type { MoveTransportScope, StoreCut } from "../move-store-cuts";
-import { MoveRefusal } from "./logical-path";
+import { MoveRefusal, parseLogicalPath, type LogicalPath } from "./logical-path";
 import { admittedBoxPlan, assertBoxHub, authorizeContextDestination, checkMoveSpace, selectBoxDestination, selectBoxSource, withLocalMovePlacement } from "./context-placement";
 import type { MoveTargetRequest } from "./folder-registry";
 import { noteBoxDeparture } from "./box-departure";
@@ -102,7 +102,7 @@ export type RelocateAgentRequest =
   | {version:1;kind:"data";operation:Operation;move?:MoveTransportScope}
   | {version:1;kind:"hello"}
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
-  | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome}
+  | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath}
   | {version:1;kind:"destination";hubMachineId:MachineId;target:MoveTargetRequest}
   | (ContextPlanRequest & {kind:"authorize"|"stop"|"capture"})
   | (ContextPlanRequest & {kind:"stage-transcript";captured:ContextCapturedSession})
@@ -130,8 +130,9 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "hello":break;
     case "locate":case "home":case "owner":text(r.sessionId);break;
     case "source":
-      fields(r, "version", "kind", "hubMachineId", "moveId", "source");
+      fields(r, "version", "kind", "hubMachineId", "moveId", "source", ...(Object.hasOwn(r, "logicalPath") ? ["logicalPath"] : []));
       if (!isMachineId(r.hubMachineId) || parseMoveHome(r.source).state === "moving") throw new Error("Invalid source request");
+      if (Object.hasOwn(r, "logicalPath")) parseLogicalPath(r.logicalPath);
       parseMoveId(r.moveId);break;
     case "destination":
       fields(r, "version", "kind", "hubMachineId", "target");
@@ -251,7 +252,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       case "source":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);
         noteBoxDeparture(options.root, r.source.sessionId, r.moveId, priorityIssue);
-        return wrap({ ok: true, value: await selectBoxSource(r.hubMachineId,r.moveId,r.source,options) }, "placement");
+        return wrap({ ok: true, value: await selectBoxSource(r.hubMachineId,r.moveId,r.source,options,r.logicalPath) }, "placement");
       });
       case "destination":return await receive(async () => wrap({ ok: true, value: await selectBoxDestination(r.hubMachineId,r.target,options) }, "placement"));
       case "finalize-arrival":return await receive(async () => {

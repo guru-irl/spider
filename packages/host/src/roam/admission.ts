@@ -28,6 +28,7 @@ import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
 import type { OwnerGeneration } from "@spider/roam/relocate/session-stop-types";
 import { consumeManagedLaunch, type ManagedLaunch } from "@spider/roam/relocate/launch-environment";
 import { createV0Runtime } from "@spider/roam/relocate/runtime";
+import { cutoverBeforePiResolution } from "@spider/roam/relocate/context-cutover";
 import { createLocalSessionMachinePorts } from "@spider/roam/relocate/local";
 import { loadRelocateAdmission, prepareRelocateAdmission, RelocateLaunchRefused, type LocalHomeAdmission } from "./relocate-admission";
 import { serveRelocateShutdown } from "./relocate-control";
@@ -220,6 +221,12 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           if (ticket !== generation) return;
           const away = lookup.kind === "unavailable" && lookup.awayMachine;
           const arg = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(id) ? id : "<session>";
+          if (lookup.kind === "legacy-record-unconverted") {
+            v0Managed = true;
+            observedV0.add(id);
+            publishResult("blocked", null, `legacy-record-unconverted: Close this Pi session so its locks are released. On the hub, run spider roam start ${arg} to convert the saved records before launch. If Start refuses, run spider roam doctor.`);
+            return;
+          }
           const v0Message = away
             ? `The last recorded away home is ${away}. Restore spider.db or re-sync it from a peer if it is missing or stale. Then run spider roam set-home ${arg} mac --force on the Mac to recover the local copy.`
             : "Cannot verify a local running home. Restore the local home before starting this session.";
@@ -652,6 +659,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
   return {
     ...productionParticipantAdmission(() => context?.cwd),
     async v0Lookup(id) {
+      if (!cutoverBeforePiResolution(paths.globalRoot, id)) return { kind: "legacy-record-unconverted" };
       const result = await loadRelocateAdmission(id, paths.globalRoot);
       if (result.kind === "unavailable" && context?.cwd) {
         // Global failure must not erase accessible legacy participation evidence.

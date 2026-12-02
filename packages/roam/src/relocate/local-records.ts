@@ -10,6 +10,8 @@ import type { LocalDurableTerminal } from "./local";
 import type { HostedRunBinding } from "./local-stop-work";
 import type { SessionId, SessionPlacement, StoppedHome } from "./types";
 
+export const nativeOriginRecord = "relocate-native-origin";
+
 interface LocalRow { key: string | null; value: unknown; valid: boolean; stream: string }
 
 const sessionKey = (value: unknown): string | null =>
@@ -34,6 +36,14 @@ export function localRecordRows(db: Db, kind: string): LocalRow[] {
     }
     return { key, value: undefined, valid: false, stream };
   });
+}
+
+/** Local writers encode [key,value]. Match the exact key even if its value is truncated. */
+export function hasLocalRecord(db: Db, kind: string, key: string): boolean {
+  const prefix = `spider-local:${kind}:[${JSON.stringify(key)}`;
+  // The next byte after ',' is '-'. This bounds the primary-key index scan.
+  return !!db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream>=? AND peer_stream<? LIMIT 1")
+    .get(`${prefix},`, `${prefix}-`);
 }
 
 type LocalRecordRead = { own: boolean; value: unknown; ownCorrupt: boolean; unattributable: boolean };

@@ -9,6 +9,7 @@ import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomMachineId, sup
 import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
 import { parsePrivateLinkRequest, samePinnedEndpoint, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
 import { openResidentFences } from "./resident-fences.js";
+import { createRemoteInbound, hasOriginCapacity, openRemoteAttemptLog, type RemoteAttempt } from "./remote-inbound.js";
 import { createRelayLinks } from "./relay-links.js";
 import { MOVE_FENCE_FEATURE, type IntercomIntakeAction, type IntercomIntakeFence } from "../protocol.js";
 import { isIntercomIntakeAction, isIntercomIntakeFence } from "./protocol.js";
@@ -34,7 +35,7 @@ import {
   restrictIntercomRuntimeFile,
   type BrokerConnectTarget,
 } from "./paths.js";
-import { getAskTimeoutMs } from "../config.js";
+import { getAskTimeoutMs, loadRemoteInboundPolicy } from "../config.js";
 import { sameCwd } from "../cwd.js";
 import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE } from "../types.js";
 import type { DeliveryState, SessionInfo, Message, MessageReceipt, BrokerMessage, ExtensionCapability, MessageControl } from "../types.js";
@@ -153,6 +154,8 @@ type V0AskRoute = {
 );
 
 interface LinkAskWaiter {
+  /** The remote peer the waiting broker has reserved this slot for. */
+  originMachineId: string;
   asker: PinnedEndpoint;
   recipient: PinnedEndpoint;
   local: ConnectedSession;
@@ -163,6 +166,7 @@ interface LinkAskWaiter {
 }
 
 interface PinnedReplyGrant {
+  originMachineId: string;
   asker: PinnedEndpoint;
   recipient: PinnedEndpoint;
   local: ConnectedSession;
@@ -351,6 +355,11 @@ class IntercomBroker {
   private readonly linkAskWaiters = new Map<string, LinkAskWaiter>();
   private readonly linkReplyGrants = new Map<string, PinnedReplyGrant>();
   private readonly residentFences = openResidentFences(INTERCOM_DIR);
+  private readonly remoteInbound = createRemoteInbound({
+    now: () => performance.now(),
+    policy: () => loadRemoteInboundPolicy(INTERCOM_DIR),
+    record: openRemoteAttemptLog(INTERCOM_DIR),
+  });
   private v0RelayAskWaiters = new Map<string, V0RelayAskWaiter>();
   private v0RelayReplyGrants = new Map<string, V0RelayReplyGrant>();
   private helpers = new Set<net.Socket>();
@@ -1039,21 +1048,26 @@ class IntercomBroker {
     const machineId = INTERCOM_GLOBAL_ROOT && readIntercomMachineId(INTERCOM_GLOBAL_ROOT);
     const result = machineId ? await this.withCheckedLinkEndpoint(asker, machineId,
       () => signal.aborted || performance.now() >= deadline, local => {
+        const now = performance.now();
+        for (const [id, waiter] of this.linkAskWaiters) {
+          if (now >= waiter.deadline) this.finishLinkAsk(id, { kind: "no_reply", id });
+        }
         if (this.linkAskWaiters.has(askId)) return { kind: "refused", code: "invalid" } as const;
-        if (this.linkAskWaiters.size >= MAX_UNREGISTERED_CONNECTIONS ||
+        if (!hasOriginCapacity("waiter", this.linkAskWaiters.values(), recipient.machineId) ||
             [...this.linkAskWaiters.values()].some(waiter => waiter.local === local))
           return { kind: "refused", code: "rate-limited" } as const;
         const deadline = performance.now() + timeoutMs;
         const timer = setTimeout(() => this.finishLinkAsk(askId, { kind: "no_reply", id: askId }), timeoutMs);
         timer.unref();
-        this.linkAskWaiters.set(askId, { asker, recipient, local, socket, requestId, deadline, timer });
+        this.linkAskWaiters.set(askId, { originMachineId: recipient.machineId, asker, recipient, local, socket, requestId, deadline, timer });
         writeMessage(socket, { type: "roam_link_result", requestId, kind: "waiting", id: askId });
         return null;
       }) : { kind: "refused", code: "home-unreadable" };
     if (result) await writeRelayFrames(socket, signal, [{ type: "roam_link_result", requestId, ...result }]);
   }
 
-  private acceptLinkDelivery(target: ConnectedSession, delivery: HubLinkDelivery): LinkOutcome {
+  private acceptLinkDelivery(target: ConnectedSession, delivery: HubLinkDelivery, bytes: number,
+    record: (outcome: RemoteAttempt["outcome"]) => boolean): LinkOutcome {
     const { message, from, fromName, originLabel } = delivery;
     const id = message.id;
     const now = performance.now();
@@ -1073,8 +1087,11 @@ class IntercomBroker {
     if (delivery.delivery === "ask") {
       for (const [priorId, grant] of this.linkReplyGrants) if (now >= grant.deadline) this.linkReplyGrants.delete(priorId);
       if (this.linkReplyGrants.has(id)) return { kind: "refused", code: "invalid", id };
-      if (this.linkReplyGrants.size >= MAX_DELIVERY_RECORDS) return { kind: "refused", code: "rate-limited", id };
+      if (!hasOriginCapacity("grant", this.linkReplyGrants.values(), from.machineId))
+        return { kind: "refused", code: "rate-limited", id };
     }
+    const decision = this.remoteInbound.admit(from.machineId, delivery.target.sessionId, bytes, () => record("accepted"));
+    if (decision !== "accepted") return { kind: "refused", code: decision, id };
     const sender: RemoteSessionInfo = { remote: true, id: from.sessionId,
       address: { scopeId: from.scopeId, sessionId: from.sessionId }, machineId: from.machineId, machineAlias: originLabel,
       activationEpoch: from.endpointEpoch, endpointEpoch: from.endpointEpoch,
@@ -1087,10 +1104,28 @@ class IntercomBroker {
         brokerReceivedAt: Date.now(), brokerDeliveredAt: Date.now(),
       } });
       if (delivery.delivery === "ask") this.linkReplyGrants.set(id, {
-        asker: from, recipient: delivery.target, local: target, deadline: now + delivery.timeoutMs,
+        originMachineId: from.machineId, asker: from, recipient: delivery.target, local: target, deadline: now + delivery.timeoutMs,
       });
       return { kind: "socket_delivered", id };
     } catch { return { kind: "unknown", id }; }
+  }
+
+  private async receiveLinkDelivery(delivery: HubLinkDelivery, machineId: string | null, expired: () => boolean): Promise<LinkOutcome> {
+    const { message, from, target } = delivery;
+    const bytes = Buffer.byteLength(message.text, "utf8");
+    const record = (outcome: RemoteAttempt["outcome"]): boolean => {
+      try {
+        this.remoteInbound.recordAttempt({ time: Date.now(), originMachineId: from.machineId,
+          senderId: from.sessionId, recipientId: target.sessionId, bytes, outcome });
+        return true;
+      } catch { return false; }
+    };
+    const outcome: LinkOutcome | LinkRefusal = !machineId ? { kind: "refused", code: "home-unreadable" }
+      : from.machineId === machineId ? { kind: "refused", code: "unauthorized" }
+      : await this.withCheckedLinkEndpoint(target, machineId, expired,
+        local => this.acceptLinkDelivery(local, delivery, bytes, record));
+    if (outcome.kind === "refused") record(outcome.code);
+    return { ...outcome, id: message.id };
   }
 
   private async resolveLinkRequest(request: Exclude<LinkBrokerFrame, { kind: "waitAsk" }>, signal: AbortSignal): Promise<LinkBrokerReply> {
@@ -1114,13 +1149,7 @@ class IntercomBroker {
     const root = INTERCOM_GLOBAL_ROOT;
     const machineId = root && readIntercomMachineId(root);
     if (request.kind === "deliver") {
-      const { delivery } = request;
-      const id = delivery.message.id;
-      if (!machineId) return { kind: "delivery", outcome: { kind: "refused", code: "home-unreadable", id } };
-      if (delivery.from.machineId === machineId) return { kind: "delivery", outcome: { kind: "refused", code: "unauthorized", id } };
-      const outcome = await this.withCheckedLinkEndpoint(delivery.target, machineId, expired,
-        target => this.acceptLinkDelivery(target, delivery));
-      return { kind: "delivery", outcome: { ...outcome, id } };
+      return { kind: "delivery", outcome: await this.receiveLinkDelivery(request.delivery, machineId, expired) };
     }
     if (!machineId) return { kind: "refused", code: "home-unreadable" };
     if (request.kind === "getReplyGrant") {
@@ -1133,6 +1162,7 @@ class IntercomBroker {
           this.linkReplyGrants.delete(request.askId);
           return { kind: "refused", code: "changed" };
         }
+        if (request.consume) this.linkReplyGrants.delete(request.askId);
         return { kind: "replyGrant", asker: grant.asker, recipient: grant.recipient, remainingMs };
       });
     }

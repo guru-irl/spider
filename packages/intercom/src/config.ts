@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, readFileSync } from "fs";
 import { join } from "path";
 import { getIntercomDirPath } from "./broker/paths.js";
 
@@ -24,6 +24,7 @@ export function getIntercomScopeId(env: NodeJS.ProcessEnv = process.env): string
 }
 
 export type InboundTriggerPolicy = "always" | "replies" | "never";
+export type RemoteInboundPolicy = "all" | "replies";
 
 export interface IntercomConfig {
   /** Broker command used to spawn the broker process (e.g. "npx" or "bun") */
@@ -37,6 +38,9 @@ export interface IntercomConfig {
 
   /** Controls whether inbound broker messages may automatically trigger a model turn */
   inboundTrigger: InboundTriggerPolicy;
+
+  /** Which negotiated cross-machine messages the broker may accept */
+  remoteInbound: RemoteInboundPolicy;
 
   /** Optional custom status suffix shown after automatic lifecycle status */
   status?: string;
@@ -60,9 +64,53 @@ const defaults: IntercomConfig = {
   brokerArgs: ["--no-install", "tsx"],
   confirmSend: false,
   inboundTrigger: "always",
+  remoteInbound: "all",
   enabled: true,
   replyHint: true,
 };
+
+function configObject(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("Config must be a JSON object");
+  return parsed as Record<string, unknown>;
+}
+
+function parseRemoteInbound(config: Record<string, unknown>): RemoteInboundPolicy {
+  if (!Object.hasOwn(config, "remoteInbound")) return defaults.remoteInbound;
+  if (config.remoteInbound !== "all" && config.remoteInbound !== "replies")
+    throw new Error(`"remoteInbound" must be "all" or "replies"`);
+  return config.remoteInbound;
+}
+
+/** The receiver distinguishes a missing config from one it cannot read safely. */
+export function loadRemoteInboundPolicy(intercomDir: string): RemoteInboundPolicy {
+  const path = getConfigPath(intercomDir);
+  try {
+    try { lstatSync(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return defaults.remoteInbound;
+      throw error;
+    }
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0 || info.size > 64 * 1024)
+        throw new Error("Unsafe intercom config");
+      const bytes = Buffer.alloc(info.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const read = readSync(fd, bytes, offset, bytes.length - offset, null);
+        if (read === 0) break;
+        offset += read;
+      }
+      if (offset !== info.size) throw new Error("Intercom config changed while reading");
+      return parseRemoteInbound(configObject(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, offset))));
+    } finally { closeSync(fd); }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to load intercom config at ${path}: ${message}`, { cause: error });
+  }
+}
 
 export function loadConfig(): IntercomConfig {
   const configPath = getConfigPath();
@@ -71,14 +119,8 @@ export function loadConfig(): IntercomConfig {
   }
 
   try {
-    const raw = readFileSync(configPath, "utf-8");
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error("Config must be a JSON object");
-    }
-
-    const parsedConfig = parsed as Record<string, unknown>;
-    const config: IntercomConfig = { ...defaults };
+    const parsedConfig = configObject(readFileSync(configPath, "utf-8"));
+    const config: IntercomConfig = { ...defaults, remoteInbound: parseRemoteInbound(parsedConfig) };
 
     if (Object.hasOwn(parsedConfig, "brokerCommand")) {
       if (typeof parsedConfig.brokerCommand !== "string") {

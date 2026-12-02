@@ -4,7 +4,7 @@ import net from "node:net";
 import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
-import { linkDelivery, machineId, remoteEndpoint, scopeId, useLinkBroker } from "./roam-link-fixture.js";
+import { linkDelivery, machineId, remoteEndpoint, scopeId, useLinkBroker, waitingSignal } from "./roam-link-fixture.js";
 
 import { createMessageReader, writeMessage } from "./framing.js";
 import { waitForLinkReply } from "./roam-link-client.js";
@@ -97,10 +97,10 @@ it("settles a resident asker before acknowledging its fence and does not restore
   await fx.register(sessionId);
   const asker = await fx.lookup(sessionId);
   const recipient = remoteEndpoint("recipient");
-  const waiting = Promise.withResolvers<void>();
+  const waiting = waitingSignal();
   expect(waitForLinkReply).toBeTypeOf("function");
-  const pending = waitForLinkReply(fx.agentDir, { askId: "pending", asker, recipient, timeoutMs: 2000 }, waiting.resolve);
-  expect(await Promise.race([waiting.promise.then(() => "waiting"), pending])).toBe("waiting");
+  const pending = waitForLinkReply(fx.agentDir, { askId: "pending", asker, recipient, timeoutMs: 2000 }, waiting.ready);
+  expect(await Promise.race([waiting.promise, pending])).toBe("waiting");
   expect(await fence()).toEqual(ack());
   expect(await pending).toEqual({ kind: "askResult", outcome: { kind: "unknown", id: "pending" } });
   expect(await unfence()).toEqual(ack());

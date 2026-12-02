@@ -1,19 +1,17 @@
 import test, { testTmpDir } from "./test-support.js";
 import assert from "node:assert/strict";
+import { afterEach, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { getConfigPath, loadConfig, loadRemoteInboundPolicy } from "./config.js";
 
+afterEach(() => { vi.unstubAllEnvs(); });
+
 async function withAgentDir<T>(agentDir: string, fn: () => T | Promise<T>): Promise<T> {
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  try {
-    return await fn();
-  } finally {
-    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-  }
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  try { return await fn(); }
+  finally { vi.unstubAllEnvs(); }
 }
 
 test("remoteInbound defaults to all and is independent of inboundTrigger", async () => {

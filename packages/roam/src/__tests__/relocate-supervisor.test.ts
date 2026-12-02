@@ -3,6 +3,8 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import type { Clock } from "../contracts";
 import type { RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SupervisorEntry } from "../relocate/types";
 import { createHomeSupervisor, type StopSupervisorPorts } from "../relocate/supervisor";
+import { arrivalNotes, contextRelocateFixture, destination, id as movedSession } from "./fixtures/stopped-relocate";
+import { readFileSync } from "node:fs";
 
 const local = "box-a" as MachineId;
 const foreign = "box-b" as MachineId;
@@ -28,6 +30,27 @@ function fixture() {
 }
 afterEach(() => vi.useRealTimers());
 describe("v0 home supervisor", () => {
+  it.each([false, true])("restarts the supervisor with a pending arrival (stopped=%s)", async stopped => {
+    const f = await contextRelocateFixture({ stopped });
+    f.faultAtCommit("after");
+    const result = await f.relocate();
+    const epoch = stopped ? 4 : 3;
+    expect(result).toMatchObject({ ok: false, home: { machineId: destination, epoch, state: stopped ? "stopped" : "running" } });
+    if (result.ok || !result.home || result.home.state === "moving") throw new Error("Expected a settled arrival");
+    expect(await f.runtime.adapters.ports.publishHome(result.home, destination)).toMatchObject({ ok: true });
+    expect(arrivalNotes(f.boxTranscript)).toEqual([]);
+    expect(f.launches).toEqual([]);
+    await f.onBox(async () => {
+      const loop = createHomeSupervisor(f.target.adapters.supervisor, () => {});
+      try { await loop.tick(); } finally { await loop.stop(); }
+    });
+    expect(arrivalNotes(f.boxTranscript)).toMatchObject([{ details: { sessionId: movedSession, epoch } }]);
+    expect(f.launches).toEqual(stopped ? [] : [destination]);
+    const transcript = readFileSync(f.boxTranscript);
+    expect(await f.relocate()).toMatchObject({ ok: true, value: { home: result.home } });
+    expect(readFileSync(f.boxTranscript)).toEqual(transcript);
+  });
+
   it("local running home starts one missing session", async () => {
     const f = fixture(); const loop = createHomeSupervisor(f.ports);
     await loop.tick(); expect(f.effects).toEqual(["activate:1", "start:1"]);

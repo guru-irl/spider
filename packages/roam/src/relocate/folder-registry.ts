@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { constants, lstatSync, realpathSync } from 'node:fs';
-import { lstat, mkdir, open, readdir, realpath, type FileHandle } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rmdir, type FileHandle } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hash, readPrivateJson, withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import type { MachineId, StoreKey } from '@spider/db-core/roam/types';
@@ -89,13 +89,13 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
     catch { throw refusal('destination-policy-missing', dir); }
   }
   const recordFile = join(root, 'roam', 'move-folders', `${hash(`${box}\0${target}`)}.json`);
-  return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${target}`, async () => {
+  return withProcessLock(join(root, 'roam', 'move-folder-locks'), `${box}\0${foldedTarget}`, async () => {
     const { handle, handles } = await pinnedParent(parent);
     try {
       return await withPolicyWrite(policy, 0n, parent.path, async () => {
         await recheckParent(parent, handle); await assertNoSimilar(handle, pieces[0], target);
         const descriptorPath = `/proc/self/fd/${handle.fd}/${pieces[0]}`;
-        let st = await leafStat(descriptorPath);
+        const st = await leafStat(descriptorPath);
         const old = validateRecord(await readPrivateJson(recordFile), box, target);
         if (old && !sameStores(old.stores, request.stores)) throw refusal('store-link-conflict', target);
         if (st) {
@@ -117,17 +117,26 @@ export async function claimMoveFolder(input: { root: string; box: MachineId; hom
           catch { throw new MoveRefusal('destination-parent-missing', `The parent folder ${parent.path} could not be verified after creating ${target}. An empty folder may remain under the moved parent. No workspace files were changed.`); }
         };
         await recheckCreatedParent();
-        st = await leafStat(descriptorPath);
+        const created = await leafStat(descriptorPath);
         // An identical empty 0700 replacement by a same-account process is
         // outside this guarantee: it already controls the account's files.
-        if (!st || !st.isDirectory() || st.isSymbolicLink() || String(st.dev) !== parent.dev || typeof process.getuid !== 'function' || st.uid !== BigInt(process.getuid()) || (st.mode & 0o7777n) !== 0o700n || st.ino === 0n) throw refusal('destination-folder-exists', target);
+        if (!created || !created.isDirectory() || created.isSymbolicLink() || String(created.dev) !== parent.dev || typeof process.getuid !== 'function' || created.uid !== BigInt(process.getuid()) || (created.mode & 0o7777n) !== 0o700n || created.ino === 0n) throw refusal('destination-folder-exists', target);
         let entries: Buffer[];
         try { entries = await readdir(descriptorPath, { encoding: 'buffer' }); }
         catch { throw refusal('destination-folder-exists', target); }
         if (entries.length !== 0) throw refusal('destination-folder-exists', target);
-        const result = { path: target, dev: String(st.dev), ino: String(st.ino) };
-        return await withPinnedLeaf(descriptorPath, st, target, async () => {
+        const result = { path: target, dev: String(created.dev), ino: String(created.ino) };
+        return await withPinnedLeaf(descriptorPath, created, target, async () => {
+          const lookalike = await assertNoSimilar(handle, pieces[0], target).catch((error: unknown) => ({ error }));
           await recheckCreatedParent();
+          const named = await leafStat(descriptorPath);
+          const stillCreated = named?.isDirectory() && named.dev === created.dev && named.ino === created.ino;
+          if (lookalike) {
+            // The pin prevents inode reuse. rmdir leaves non-empty folders alone.
+            if (stillCreated) await rmdir(descriptorPath).catch(() => {});
+            throw lookalike.error;
+          }
+          if (!stillCreated) throw refusal('destination-folder-exists', target);
           await writePrivateJson(recordFile, { ...record, state: 'proven', dev: result.dev, ino: result.ino });
           return result;
         });

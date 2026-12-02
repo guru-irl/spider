@@ -12,6 +12,8 @@ import type { RelocateId, SessionId } from '../relocate/types.js';
 // macOS has no /proc/self/fd. Keep actual filesystem effects while translating
 // descriptor-relative operations for these unit tests. Linux uses real procfs.
 const fake = vi.hoisted(() => ({ fds: new Map<number, string>(), fault: '' }));
+// Roam folds dotless i to i. APFS allows the two names side by side.
+const lookalike = 'f\u0131xture';
 vi.mock('node:fs/promises', async importOriginal => {
   const real = await importOriginal<typeof import('node:fs/promises')>();
   function translate(path: unknown): any {
@@ -63,8 +65,16 @@ vi.mock('node:fs/promises', async importOriginal => {
       if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && fake.fault === 'read-leaf-error') {
         fake.fault = ''; throw Object.assign(new Error('cannot read leaf'), { code: 'EACCES' });
       }
-      return (real.readdir as any)(translate(path), ...args);
+      const p = translate(path);
+      if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+$/.test(path) && fake.fault === 'replace-on-parent-list') {
+        fake.fault = '';
+        const leaf = join(p, 'fixture');
+        await real.rename(leaf, leaf + '-old');
+        await real.mkdir(leaf, { mode: 0o700 });
+      }
+      return (real.readdir as any)(p, ...args);
     },
+    rmdir: (path: Parameters<typeof real.rmdir>[0]) => real.rmdir(translate(path)),
     mkdir: async (path: any, ...args: any[]) => {
       const p = translate(path);
       if (typeof path === 'string' && /^\/proc\/self\/fd\/\d+\/[^/]+$/.test(path) && ['compete', 'compete-content', 'before', 'after'].includes(fake.fault)) {
@@ -90,6 +100,13 @@ vi.mock('node:fs/promises', async importOriginal => {
             if (fault === 'swap-before-stat-special') await real.chmod(p, 0o1700);
             if (fault === 'swap-before-stat-content') await real.writeFile(join(p, 'foreign'), 'keep');
           }
+        } else if (fault === 'lookalike-after-create' || fault === 'lookalike-and-replace') {
+          const neighbor = join(dirname(p), lookalike);
+          await real.mkdir(neighbor, { mode: 0o700 });
+          await real.writeFile(join(neighbor, 'foreign'), 'keep');
+          fake.fault = fault === 'lookalike-and-replace' ? 'replace-on-parent-list' : '';
+        } else if (fault === 'replace-after-create') {
+          fake.fault = 'replace-on-parent-list';
         } else if (fault === 'uid-after-create') {
           fake.fault = 'uid-on-created-stat';
         } else if (fault === 'move-parent-after-create' || fault === 'move-parent-and-change-mode') {
@@ -151,6 +168,41 @@ it('serializes competing claims with different store keys', async () => {
   const refused = results.find(result => result.status === 'rejected');
   expect(refused).toMatchObject({ status: 'rejected', reason: { code: 'store-link-conflict' } });
   expect(readdirSync(f.leaf)).toEqual([]);
+});
+it('serializes concurrent claims for the same case-folded name', async () => {
+  const f = fixture();
+  const policy = { ...f.input.policy, approvedParents: [{ ...f.input.policy.approvedParents[0], namePattern: '[A-Za-z]+' }] };
+  const inputs = ['Fixture', 'fixture'].map(name => ({
+    ...f.input, policy, request: { ...f.input.request, moveId: name as RelocateId, logicalPath: ['src', name] as const },
+  }));
+  const results = await Promise.allSettled(inputs.map(claimMoveFolder));
+  expect(readdirSync(join(f.input.root, 'roam', 'move-folder-locks', 'locks'))).toHaveLength(1);
+  expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+  expect(results.find(result => result.status === 'rejected')).toMatchObject({ reason: { code: 'destination-folder-similar' } });
+  expect(readdirSync(f.parent)).toHaveLength(1);
+  expect(readdirSync(join(f.input.root, 'roam', 'move-folders'))).toHaveLength(1);
+});
+it('removes only the created directory when a lookalike appears during mkdir', async () => {
+  const f = fixture(); fake.fault = 'lookalike-after-create';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-similar' });
+  expect(readdirSync(f.parent)).toEqual([lookalike]);
+  expect(readFileSync(join(f.parent, lookalike, 'foreign'), 'utf8')).toBe('keep');
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
+});
+it('preserves a replaced directory when a lookalike appears during mkdir', async () => {
+  const f = fixture(); fake.fault = 'lookalike-and-replace';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-similar' });
+  expect(readdirSync(f.leaf)).toEqual([]);
+  expect(readdirSync(f.leaf + '-old')).toEqual([]);
+  expect(readFileSync(join(f.parent, lookalike, 'foreign'), 'utf8')).toBe('keep');
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
+});
+it('does not publish a leaf replaced during the post-create parent listing', async () => {
+  const f = fixture(); fake.fault = 'replace-after-create';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-folder-exists' });
+  expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
+  expect(readdirSync(f.leaf)).toEqual([]);
+  expect(readdirSync(f.leaf + '-old')).toEqual([]);
 });
 it('does not fall back when a more specific approved parent is unpinned', async () => {
   const f = fixture(); const nested = join(f.parent, 'nested'); mkdirSync(nested);

@@ -308,7 +308,7 @@ async function requestPrivateLinkBroker(agentDir: string, request: LinkBrokerReq
       }
       const frame = privateReply(value, request, requestId);
       if (!frame || frame.kind === "askResult" && !waiting) {
-        finish(request.kind === "deliver" || waiting ? interrupted() : invalid); return;
+        finish(request.kind === "deliver" || request.kind === "submitLink" || waiting ? interrupted() : invalid); return;
       }
       if (request.kind === "rosterPage" && request.maxBytes !== undefined &&
           Buffer.byteLength(JSON.stringify(value), "utf8") + 4 > request.maxBytes) {

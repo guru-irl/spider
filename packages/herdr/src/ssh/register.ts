@@ -52,6 +52,41 @@ function setsShellBypass(code: string): boolean {
   catch (error) { return parseFailureDecision(code, error).kind === 'refuse'; }
 }
 const setsBypass = (code: string, language: unknown) => /SPIDER_HERDR_SSH_BYPASS/i.test(code) && (shell(language) ? setsShellBypass(code) : setsProgramBypass(code));
+
+// Start terminals on another machine with --no-parent. Put the flag right after
+// hc run, before the task name or --.
+function unsafeHcRun(code: string, depth = 0): string | undefined {
+  if (depth > 64) throw new Error('Shell nesting too deep');
+  for (const command of shellCommands(code)) {
+    const name = commandName(command[0]);
+    if (['sh', 'bash', 'zsh', 'dash', 'ksh'].includes(name)) {
+      const option = command.findIndex(word => /^-[^-]*c/.test(word));
+      if (option >= 0 && command[option + 1] !== undefined) {
+        const machine = unsafeHcRun(command[option + 1], depth + 1);
+        if (machine !== undefined) return machine;
+      }
+    }
+    for (let start = 0; start < command.length; start++) {
+      if (!['hc', 'herdr-core'].includes(commandName(command[start]))) continue;
+      let i = start + 1;
+      while (command[i] === '--json') i++;
+      if (command[i++] !== 'run') continue;
+      let machine: string | undefined, safe = false, trailing = false;
+      for (; i < command.length; i++) {
+        const word = command[i];
+        if (word === '--') { trailing = true; continue; }
+        if (!word.startsWith('-')) { trailing = true; continue; }
+        const [flag, ...equals] = word.split('=');
+        const hasValue = ['--on', '--parent', '--name', '--cwd', '--label', '--timeout'].includes(flag);
+        const value = hasValue ? (equals.length ? equals.join('=') : command[++i]) : undefined;
+        if (flag === '--on' && value) machine = value;
+        if (!trailing && (flag === '--no-parent' || flag === '--parent' && value && !value.startsWith('-'))) safe = true;
+      }
+      if (machine !== undefined && !safe) return machine;
+    }
+  }
+}
+
 export async function guardHerdrToolCall(event: { toolName: string; input: Record<string, unknown> }, ports: RoutingPorts): Promise<{ block: true; reason: string } | undefined> {
   if (!ports.enabled()) return;
   const input = event.input;
@@ -86,7 +121,19 @@ export async function guardHerdrToolCall(event: { toolName: string; input: Recor
         if (shell(entry.language)) codes.push(code);
       }
     }
-    for (const code of codes) { const result = await ports.policy.checkShell(code); if (result.kind === 'refuse') return block(result.reason); }
+    for (const code of codes) {
+      const result = await ports.policy.checkShell(code); if (result.kind === 'refuse') return block(result.reason);
+      let machine: string | undefined;
+      try { machine = unsafeHcRun(code); }
+      catch {
+        if (/\b(?:hc|herdr-core)\b/i.test(code)) return block('Cannot check this hc command. Put --no-parent right after hc run, before the task name or --. Or use spider exec with on.');
+        continue;
+      }
+      if (machine !== undefined) {
+        machine = machine.slice(0, 200).replace(/[^a-zA-Z0-9._:-]/g, '?');
+        return block(`Start terminals on another machine with --no-parent. Put --no-parent right after hc run, before the task name or --. Or use spider exec with on:${machine}, or hc exec --on ${machine}.`);
+      }
+    }
   } catch { return block(HERDR_NOTICES.sshUnclear.text); }
 }
 export function registerHerdrRouting(pi: ExtensionAPI, ports: RoutingPorts): Disposable {

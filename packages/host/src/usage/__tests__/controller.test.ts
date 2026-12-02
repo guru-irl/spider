@@ -42,8 +42,7 @@ beforeEach(() => {
     });
   });
   root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "usage-controller-")); previous = paths.globalRoot; paths.globalRoot = root;
-  vi.stubEnv("GIT_CEILING_DIRECTORIES", process.env.SPIDER_GLOBAL_ROOT);
-  mkdirSync(join(root, ".spider"));
+  vi.spyOn(paths, "projectRoot").mockReturnValue(join(root, "local")); mkdirSync(join(root, "local"));
   handlers = new Map();
   pi = { on: (name: string, handler: Function) => { if (!handlers.has(name)) handlers.set(name, new Set()); handlers.get(name)!.add(handler); return () => handlers.get(name)?.delete(handler); }, getThinkingLevel: () => "high", getSessionName: () => undefined } as unknown as ExtensionAPI;
   ctx = { cwd: root, mode: "tui", hasUI: true, ui: { setFooter: footer, notify: vi.fn() }, sessionManager: { getEntries: () => [], getSessionFile: () => "fixture.jsonl", getSessionId: () => "fixture" }, getContextUsage: () => undefined } as unknown as ExtensionContext;
@@ -82,7 +81,7 @@ it("published worker snapshot supplies ledger diagnostics without main-thread op
 });
 it("config reload hot-applies footer/poll and ignores manual local overrides", async () => {
   registration = registerUsage(pi, "file:///fixture/extension.js"); await emit("session_start"); await vi.advanceTimersByTimeAsync(1);
-  writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ "usage.footer": true, "usage.counter.poll": true }));
+  writeFileSync(join(root, "local/config.json"), JSON.stringify({ "usage.footer": true, "usage.counter.poll": true }));
   controlConfig("set", root, "usage.footer", false, "global"); controlConfig("set", root, "usage.counter.poll", false, "global"); registration.reload();
   expect(footer).toHaveBeenLastCalledWith(undefined); expect(workers.instances[0].commands).toContainEqual({ type: "configure", poll: false });
   expect((await registration.doctor()).lines.join("\n")).toMatch(/footer=disabled poll=disabled/);
@@ -135,7 +134,7 @@ it.each([["usage.counter.poll", "false", false, true], ["usage.alerts.sessionCre
   await command(`config set ${key} ${raw} --global`, ctx);
   expect(messages.at(-1).details.result.details).toMatchObject({ ok: true, key });
   await command(`config get ${key}`, ctx); expect(messages.at(-1).details.result.details.value).toBe(value);
-  writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ [key]: "ignored" }));
+  writeFileSync(join(root, "local/config.json"), JSON.stringify({ [key]: "ignored" }));
   await command(`config unset ${key} --local`, ctx);
   expect(messages.at(-1).details.result.details).toMatchObject({ ok: true, scope: "local", notice: `removed the ignored local value; the global value is unchanged: ${value}` });
   expect(controlConfig("get", root, key)).toBe(value);

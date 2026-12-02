@@ -33,8 +33,8 @@ describe("parent cache warming while subagents run", () => {
     mkdirSync(scratch, { recursive: true });
     root = mkdtempSync(join(scratch, "host-"));
     mkdirSync(join(root, ".spider"));
-    // This standalone fixture must not inherit the surrounding Git checkout.
-    vi.stubEnv("GIT_CEILING_DIRECTORIES", scratch);
+    // Stub only path resolution, so config reads cannot climb into the checkout.
+    vi.spyOn(paths, "projectRoot").mockImplementation(cwd => join(cwd, ".spider"));
     ctx = { cwd: root, sessionManager: { getSessionId: () => "parent" } };
   });
   afterEach(() => {
@@ -138,7 +138,7 @@ describe("parent cache warming while subagents run", () => {
     registerChild("parent", "active", child());
     const handler = load();
     expect(handler).toBeTypeOf("function");
-    vi.spyOn(paths, "projectRoot").mockImplementation(() => { throw new Error("config unavailable"); });
+    vi.mocked(paths.projectRoot).mockImplementation(() => { throw new Error("config unavailable"); });
     expect(handler!(event("stop"), ctx)).toBeUndefined();
   });
 

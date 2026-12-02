@@ -1,7 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, renameSync, symlinkSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, renameSync, symlinkSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, watch, type FSWatcher } from "node:fs";
+import { dirname, join } from "node:path";
+import { createServer, type Socket } from "node:net";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { bindSession, openDbAt, openGlobal, openGlobalReadOnly, openProject, openProjectByPath, openProjectReadOnly, openRepo, openRepoReadOnly, paths, privateStateAnchor, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { StoreProofError } from "@spider/db-core/roam/store-links";
@@ -37,6 +38,9 @@ const staleRepoMemory = "Only the obsolete binding knows this";
 const privateMemory = "Only the linked store knows this";
 let root: string, launchFolder: string, outside: string;
 let project: ReturnType<typeof resolveProject>;
+const cleanupTasks: Array<() => Promise<void>> = [];
+const receiptWatchers = new Set<FSWatcher>();
+const EMBEDDING_INTERVAL_MS = 100;
 
 beforeEach(() => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
@@ -64,11 +68,60 @@ beforeEach(() => {
   catalog.close();
 });
 
-afterEach(() => {
-  vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.useRealTimers();
+afterEach(async () => {
+  vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.useRealTimers();
+  const results = await Promise.allSettled(cleanupTasks.splice(0).map(cleanup => cleanup()));
+  for (const watcher of receiptWatchers) watcher.close();
+  receiptWatchers.clear();
   setGlobalDbPathForTests(null);
   rmSync(root, { force: true, recursive: true });
+  for (const result of results) if (result.status === "rejected") throw result.reason;
 });
+
+function waitForReceipt(receipt: string): Promise<void> {
+  return new Promise((resolveReceipt, rejectReceipt) => {
+    const check = () => {
+      if (!existsSync(receipt)) return;
+      watcher.close(); receiptWatchers.delete(watcher); resolveReceipt();
+    };
+    const watcher = watch(dirname(receipt), check);
+    receiptWatchers.add(watcher);
+    watcher.on("error", error => { watcher.close(); receiptWatchers.delete(watcher); rejectReceipt(error); });
+    check();
+  });
+}
+
+async function backgroundGate() {
+  const abort = new AbortController(), sockets = new Set<Socket>();
+  let receipt: string | undefined, released = false;
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on("error", () => socket.destroy());
+    socket.on("close", () => sockets.delete(socket));
+    if (released) socket.end();
+  });
+  const release = () => { released = true; for (const socket of sockets) socket.end(); };
+  cleanupTasks.push(async () => {
+    abort.abort();
+    release();
+    if (receipt) await waitForReceipt(receipt);
+    for (const socket of sockets) socket.destroy();
+    if (server.listening) await new Promise<void>((resolveClose, rejectClose) => server.close(error => error ? rejectClose(error) : resolveClose()));
+  });
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => { server.off("error", rejectListen); resolveListen(); });
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing test listener address");
+  const code = `const socket = require('node:net').connect(${address.port}, '127.0.0.1', () => console.log(process.cwd()));
+    socket.on('error', error => { console.error(error); process.exitCode = 1; });`;
+  return { code, signal: abort.signal, async finish(path: string) {
+    receipt = path;
+    release();
+    await waitForReceipt(path);
+  } };
+}
 
 function hooksAt(cwd: string) {
   const hooks = new Map<string, (...args: unknown[]) => unknown>();
@@ -95,15 +148,14 @@ it("runs session producers without writing into the arrival directory", async ()
   controlConfig("set", launchFolder, "organism.enabled", false);
   expect(JSON.parse(readFileSync(join(project.stateRoot, "config.json"), "utf8"))["organism.enabled"]).toBe(false);
   const executor = new PolyglotExecutor({ projectRoot: launchFolder, ownerSessionId: sessionId });
-  const exec = await executor.execute({ language: "javascript", background: true, timeout: 25,
-    code: "console.log(process.cwd()); setTimeout(() => {}, 200)" });
-  expect.soft(exec.backgrounded).toBe(true);
-  expect.soft((exec.backgroundJob?.dir ?? "")).toContain(join(project.stateRoot, "agent-tmp", "bg"));
-  if (exec.backgroundJob) {
-    const job = exec.backgroundJob;
-    await vi.waitFor(() => expect(existsSync(job.receipt)).toBe(true));
-    expect(JSON.parse(readFileSync(job.manifest, "utf8")).cwd).toBe(launchFolder);
-  }
+  const gate = await backgroundGate();
+  const exec = await executor.execute({ language: "javascript", background: true, timeout: 25, code: gate.code, signal: gate.signal });
+  expect(exec.backgrounded).toBe(true);
+  const job = exec.backgroundJob;
+  expect(job).toBeDefined();
+  await gate.finish(job!.receipt);
+  expect(job!.dir).toContain(join(project.stateRoot, "agent-tmp", "bg"));
+  expect(JSON.parse(readFileSync(job!.manifest, "utf8")).cwd).toBe(launchFolder);
   vi.stubGlobal("fetch", vi.fn(async () => new Response("fixture text")));
   const url = `https://example.test/${encodeURIComponent(root)}`;
   expect(await fetchAndConvert(url, undefined, { cwd: launchFolder })).toMatchObject({ cached: false, markdown: "fixture text" });
@@ -200,21 +252,25 @@ async function holdEmbeddingWriteLock(file: string): Promise<() => Promise<void>
     const db = new Database(process.argv[1]);
     db.exec("BEGIN IMMEDIATE");
     process.stdout.write("locked\\n");
-    setTimeout(() => { db.exec("ROLLBACK"); db.close(); }, 1800);
-  `, file], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
-  try {
-    await Promise.race([
-      once(child.stdout, "data"),
-      once(child, "exit").then(([code]) => { throw new Error(`lock holder exited early: ${code}`); }),
-    ]);
-  } catch (error) { child.kill(); throw error; }
-  return async () => {
+    process.stdin.resume();
+    process.stdin.on("end", () => { db.exec("ROLLBACK"); db.close(); });
+  `, file], { cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"] });
+  let released: Promise<void> | undefined;
+  const unlock = () => released ??= (async () => {
     if (child.exitCode === null && child.signalCode === null) {
       const closed = once(child, "close");
       child.kill();
       await closed;
     }
-  };
+  })();
+  cleanupTasks.push(unlock);
+  try {
+    await Promise.race([
+      once(child.stdout, "data"),
+      once(child, "exit").then(([code]) => { throw new Error(`lock holder exited early: ${code}`); }),
+    ]);
+  } catch (error) { await unlock(); throw error; }
+  return unlock;
 }
 
 it("applies a requested busy timeout to linked and global snapshot handles", () => {
@@ -326,7 +382,7 @@ it.each(["repo", "catalog"] as const)("stops a linked embedding tick after a bus
   } finally { repo.close(); worktree.close(); }
   vi.useFakeTimers();
   const runtime = new HostEmbeddingRuntime(() => ({ cwd: launchFolder, sessionManager: { getSessionId: () => sessionId } }),
-    async () => ({ model: "fixture", dim: 384, embed: async texts => texts.map(() => new Float32Array(384).fill(1)) }), { intervalMs: 100 });
+    async () => ({ model: "fixture", dim: 384, embed: async texts => texts.map(() => new Float32Array(384).fill(1)) }), { intervalMs: EMBEDDING_INTERVAL_MS });
   try {
     runtime.start();
     const unlock = await holdEmbeddingWriteLock(locked === "repo" ? project.repoDbPath : join(root, "spider.db"));
@@ -342,11 +398,11 @@ it.each(["repo", "catalog"] as const)("stops a linked embedding tick after a bus
       const yields = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
         const timer = originalTimeout(fn, delay, ...args);
         if (delay === 0) { clearTimeout(timer); void Promise.resolve().then(() => fn(...args)); }
-        if (delay === 100) finishTick();
+        if (delay === EMBEDDING_INTERVAL_MS) finishTick();
         return timer;
       }) as typeof setTimeout);
       try {
-        await vi.advanceTimersByTimeAsync(100);
+        await vi.advanceTimersByTimeAsync(EMBEDDING_INTERVAL_MS);
         await tickFinished;
         await runtime.pause();
         expect(waits.count()).toBe(1);
@@ -357,7 +413,10 @@ it.each(["repo", "catalog"] as const)("stops a linked embedding tick after a bus
         finally { snapshot.close(); }
       }
     } finally { await unlockWorktree?.(); await unlock(); }
-  } finally { await runtime.stop(); vi.useRealTimers(); }
+  } finally {
+    await runtime.stop();
+    // afterEach restores the timer spy before uninstalling the fake clock.
+  }
 }, 10000);
 
 it("stops a linked tick when best-effort index creation is busy", async () => {
@@ -544,13 +603,13 @@ it("keeps config and exec bookkeeping in the placement but executes in the actua
     // The placement is distinct from the caller's actual cwd.
     makeConfigReloader(ctx.project, apply).reload();
     expect.soft(apply).toHaveBeenCalledWith(expect.objectContaining({ "ui.footer": false }));
-    const result = await runExec({ language: "javascript", code: "console.log(process.cwd()); setTimeout(() => {}, 200)", background: true, timeout: 25 }, ctx);
+    const gate = await backgroundGate();
+    const result = await runExec({ language: "javascript", code: gate.code, background: true, timeout: 25 }, { ...ctx, signal: gate.signal });
     const job = result.details.backgroundJob;
-    expect.soft(job?.dir ?? "").toContain(join(project.stateRoot, "agent-tmp", "bg"));
-    if (job) {
-      await vi.waitFor(() => expect(existsSync(job.receipt)).toBe(true));
-      expect(readFileSync(job.logs.stdout, "utf8").trim()).toBe(outside);
-    }
+    expect(job).toBeDefined();
+    await gate.finish(job!.receipt);
+    expect(job!.dir).toContain(join(project.stateRoot, "agent-tmp", "bg"));
+    expect(readFileSync(job!.logs.stdout, "utf8").trim()).toBe(outside);
     expect(readdirSync(outside)).toEqual([]);
   } finally { for (const db of [ctx.repoDb, ctx.db, ctx.globalDb]) db.close(); }
 });
@@ -667,19 +726,27 @@ it.skipIf(process.platform === "win32")("does not read the bound native project'
   const pi = { on: (name: string, fn: (...args: any[]) => unknown) => { handlers.set(name, fn); return () => {}; } };
   const ctx = { cwd, mode: "print", hasUI: false, ui: { notify: vi.fn() },
     sessionManager: { getSessionId: () => "native-usage-session" } };
-  const start = vi.spyOn(UsageRuntime.prototype, "start").mockImplementation(() => {});
-  const writer = spawn(process.execPath, ["-e", 'setTimeout(() => require("fs").writeFileSync(process.argv[1], "{}"), 1800)', fifo], { stdio: "ignore" });
+  vi.spyOn(UsageRuntime.prototype, "start").mockImplementation(() => {});
+  const writer = spawn(process.execPath, ["-e", 'require("fs").writeFileSync(process.argv[1], "{}")', fifo], { stdio: "ignore" });
+  const writerClosed = once(writer, "close");
+  void writerClosed.catch(() => {});
+  let reader: number | undefined;
+  cleanupTasks.push(async () => {
+    if (writer.exitCode === null && writer.signalCode === null) writer.kill();
+    await writerClosed;
+    if (reader !== undefined) { closeSync(reader); reader = undefined; }
+  });
   registerUsage(pi as never, "file:///fixture-worker.js");
   try {
-    const started = Date.now();
     await handlers.get("session_start")!({}, ctx);
-    expect(Date.now() - started).toBeLessThan(1000);
+    // Nonblocking open also returns if startup already consumed the FIFO.
+    reader = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK);
+    const [exitCode] = await writerClosed;
+    expect(exitCode).toBe(0);
+    expect(readFileSync(reader, "utf8")).toBe("{}");
   } finally {
     await handlers.get("session_shutdown")!({}, ctx);
-    if (writer.exitCode === null && writer.signalCode === null) {
-      const closed = once(writer, "close"); writer.kill(); await closed;
-    }
-    start.mockRestore();
+    if (reader !== undefined) { closeSync(reader); reader = undefined; }
   }
 }, 10000);
 

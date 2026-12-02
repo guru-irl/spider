@@ -70,7 +70,7 @@ export function hasFolderAssociations(catalog: Db): boolean {
 function assertStoreLink(link: StoreLink): void {
   if (!text(link.key) || storeScope(link.key) === "global" || !canonicalPath(link.file) ||
       (link.storage !== "native" && link.storage !== "private") || !text(link.machineId) || !text(link.streamId) ||
-      !decimal(link.dev) || !decimal(link.ino)) throw new Error("Invalid roaming store link");
+      !decimal(link.dev) || !decimal(link.ino) || link.ino === "0") throw new Error("Invalid roaming store link");
 }
 
 export function listStoreLinks(catalog: RoamCatalogSource): readonly StoreLink[] {
@@ -117,7 +117,7 @@ function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
   const directory = lstatSync(parent, { bigint: true, throwIfNoEntry: false });
   const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!directory?.isDirectory() || !owned(directory) || !stat?.isFile() || !owned(stat) ||
-      realpathSync(parent) !== parent || String(stat.dev) !== dev || String(stat.ino) !== ino ||
+      realpathSync(parent) !== parent || stat.ino === 0n || String(stat.dev) !== dev || String(stat.ino) !== ino ||
       (storage === "private" ? file !== join(privateRoamRoot(catalog), "stores", `${keyHash(key)}.db`)
         : isPrivateStorePath(catalog, file))) throw new StoreProofError(`Store link does not match the local file: ${key}`);
   const requireSafeMode = (path: string, mode: bigint) => {
@@ -153,7 +153,7 @@ export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, ope
     db = open(link.file);
     if (!db) throw new StoreProofError(`Store link file is missing: ${link.key}`);
     const current = requireStoreFile(catalog, link);
-    if (pin.dev !== current.dev || pin.ino !== current.ino)
+    if (pin.ino === 0n || pin.dev !== current.dev || pin.ino !== current.ino)
       throw new StoreProofError(`Store link file changed while opening: ${link.key}`);
     const meta = db.prepare(`SELECT store_key,machine_id,stream_id,
       EXISTS (SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?) AS fenced
@@ -202,14 +202,14 @@ function assertFolderStores(worktreeKey: unknown, repoKey: unknown): asserts wor
 
 function decodeFolder({ gitCommonDir, ...row }: FolderRow): FolderAssociation {
   assertFolderStores(row.worktreeKey, row.repoKey);
-  if (!canonicalPath(row.path) || !decimal(row.dev) || !decimal(row.ino) || (gitCommonDir !== null && !canonicalPath(gitCommonDir)))
+  if (!canonicalPath(row.path) || !decimal(row.dev) || !decimal(row.ino) || row.ino === "0" || (gitCommonDir !== null && !canonicalPath(gitCommonDir)))
     throw new Error("Invalid folder association");
   return gitCommonDir === null ? row : { ...row, gitCommonDir };
 }
 
 export function verifyAssociatedFolder(folder: FolderAssociation): void {
   const stat = lstatSync(folder.path, { bigint: true, throwIfNoEntry: false });
-  if (!stat?.isDirectory() || !owned(stat) || realpathSync(folder.path) !== folder.path ||
+  if (!stat?.isDirectory() || !owned(stat) || stat.ino === 0n || realpathSync(folder.path) !== folder.path ||
       String(stat.dev) !== folder.dev || String(stat.ino) !== folder.ino)
     throw new StoreProofError(`Folder association no longer matches ${folder.path}`);
 }

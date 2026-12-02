@@ -80,10 +80,12 @@ async function roundTrip(suite: Suite): Promise<void> {
     await expect(lstat(fixture.arrival)).rejects.toMatchObject({ code: 'ENOENT' });
     const outward = await fixture.relocate(id, suite.cores!.machine);
     const awayHome = fixture.home();
+    if (!awayHome) throw new Error('outbound home is missing');
     expect(awayHome).toMatchObject({ session_id: id, machine_id: box.id, epoch: 3, state: 'running', destination: null });
     expect(fixture.home(box)).toEqual(awayHome);
     const away = await fixture.owner(box, outward.terminal, id, outward);
     expect(away.cwd).toBe(fixture.arrival);
+    expect(away.file).toBe(join(box.agent, 'sessions', 'roaming', `${id}.jsonl`));
     expect(await readdir(away.cwd)).toEqual([]);
     assertRelocatedCopy(source, away, fixture.arrival, box.agent);
     assertDistinctInodes(source, away);
@@ -93,7 +95,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(stores.repo).not.toBe(nativeStores.repo);
     const arrived = await readFile(away.file);
     await suite.evidence('R18-away.jsonl', arrived);
-    const outwardTranscript = assertArrival(before, arrived, id, source.cwd, away.cwd, suite.cores!.machine, awayHome!, true);
+    const outwardTranscript = assertArrival(before, arrived, id, source.cwd, away.cwd, suite.cores!.machine, awayHome, true);
 
     const assertContext = (events: ObservedEvent[], prefix: string) => {
       expect(JSON.stringify(toolResult(events, `${prefix}-todo`))).toContain(hubTodo);
@@ -123,9 +125,10 @@ async function roundTrip(suite: Suite): Promise<void> {
     await suite.evidence('R18-away-after-turn.jsonl', afterAway);
 
     const boxHome = fixture.home(box);
+    if (!boxHome) throw new Error('reopened home is missing');
     const returning = await fixture.relocate(id, 'mac');
     const finalHome = fixture.home();
-    expect(finalHome).toMatchObject({ session_id: id, machine_id: hub.id, epoch: boxHome!.epoch + 2, state: 'running', destination: null });
+    expect(finalHome).toMatchObject({ session_id: id, machine_id: hub.id, epoch: boxHome.epoch + 2, state: 'running', destination: null });
     if (!finalHome) throw new Error('final home is missing');
     await waitForReplicatedHome(() => fixture.home(box), finalHome, deadline(20_000));
     const returned = await fixture.owner(hub, returning.terminal, id, returning);

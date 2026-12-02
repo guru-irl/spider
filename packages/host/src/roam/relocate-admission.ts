@@ -7,6 +7,7 @@ import type { createLocalSessionMachinePorts } from "@spider/roam/relocate/local
 import { createHomeStore } from "@spider/roam/relocate/home";
 import { readLocalIdentity } from "@spider/roam/runtime";
 import type { RoamConfig } from "@spider/roam/contracts";
+import { hasManagedMarker } from "@spider/intercom/broker/resident-admission";
 
 function hasLocalDbIdentity(db: Db, config: RoamConfig): boolean {
   const meta = db.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
@@ -15,14 +16,6 @@ function hasLocalDbIdentity(db: Db, config: RoamConfig): boolean {
 
 function isAuthoritativeHub(db: Db, config: RoamConfig): boolean {
   return config.role === "hub" && config.machineId === config.hubMachineId && hasLocalDbIdentity(db, config);
-}
-
-function hasManagedMarker(db: Db, sessionId: SessionId): boolean {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_cursors'").get()) return false;
-  // writeLocal encodes [key, value]. Presence alone fences a missing home, even
-  // with a damaged value. Never parse other sessions' local state here.
-  const key = `spider-local:relocate-managed:[${JSON.stringify(sessionId)},`;
-  return !!db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND instr(peer_stream, ?)=1 LIMIT 1").get(key);
 }
 
 export type LocalHomeAdmission = HomeAdmission | { kind: "virgin-local" };

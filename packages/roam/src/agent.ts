@@ -397,6 +397,7 @@ async function importBatch(operation: Operation, request: ImportRequest, ports: 
             peerToHub: ports.config.role === "hub" });
         const file = staging.promoteValidationCopy(manifest, attemptId, validated.file);
         reserved = false;
+        await ports.beforeApply?.();
         committed = applyBatch(store.db, { ...validated, file }, { hubMachine: ports.config.hubMachineId, effects: store.effects,
           now, sessionHome: id => sessionHome(ports, id) });
       } catch (error) {

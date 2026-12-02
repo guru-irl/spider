@@ -336,7 +336,9 @@ function participantSettled(
         break;
       }
       case "relocate-incoming": {
-        const plan = parsePlan(value.plan), placement = plan.destinationPlacement;
+        const plan = parsePlan(value.plan);
+        if (plan.version === 1) return false;
+        const placement = plan.destinationPlacement;
         if (source || !matchesPlan(operation, hubMachineId, plan) || plan.source.sessionId !== settled.sessionId ||
             plan.source.machineId !== receipt.sourceMachineId || placement.machineId !== oldMachineId ||
             value.expectedKey !== `worktree:${placement.repoKey}:${placement.workspaceId}`) return false;

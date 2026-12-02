@@ -21,7 +21,7 @@ import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { writeFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, existsSync } from "node:fs";
 import * as admissionLookup from "../relocate-admission";
 import { join } from "node:path";
-import type { SessionPlacement } from "@spider/roam/relocate/types";
+import type { LegacySessionPlacement as SessionPlacement } from "@spider/roam/relocate/types";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
 import { createHostSessionFixture } from "../../__tests__/fixtures/pi-events";

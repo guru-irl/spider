@@ -28,7 +28,7 @@ import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StartRequest, StopObservation } from "../relocate/session-stop-types";
 import { createHomeSupervisor } from "../relocate/supervisor";
 import { beginLocalMove, stagingRoot } from "../relocate/transfer";
-import type { RelocateHome, RelocateId, SessionId, SessionPlacement, StoppedHome, V0Result } from "../relocate/types";
+import type { RelocateHome, RelocateId, SessionId, LegacySessionPlacement, StoppedHome, V0Result } from "../relocate/types";
 import { inspectSession, installSession, stageSession } from "../session-file";
 import * as sessionSocket from "../session-socket";
 import { createStorePort } from "../stores";
@@ -74,7 +74,7 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
   writeFileSync(sourceFile, transcript, { mode: 0o600 });
   mkdirSync(cwd);
   realExecFileSync("git", ["init", "-q"], { cwd });
-  const placement: SessionPlacement = { sessionId: id, machineId: at, file, cwd, repository: cwd, historyMachine: mac,
+  const placement: LegacySessionPlacement = { sessionId: id, machineId: at, file, cwd, repository: cwd, historyMachine: mac,
     repoKey: "fixture-repo", workspaceId: "fixture-workspace", stores: ["global", key] };
   for (const node of [hub, replica]) enableMemoryCapture(node.db, "global");
   // Seed the already-published epoch 7 home; the production writer is packages/roam/src/relocate/home.ts:113-162.

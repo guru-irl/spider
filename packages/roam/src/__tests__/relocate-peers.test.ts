@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { openDb } from "@spider/db-core";
+import { recordLocation } from "@spider/db-core/roam/catalog";
 import { seedSession } from "@spider/db-core/roam/seed";
 import type { ApplyReceipt } from "@spider/db-core/roam/types";
 import { createReplica } from "@spider/db-core/testutil";
@@ -399,31 +400,20 @@ function fixture() {
   return { forget, start, resolved, requests, scheduled, replica, config, overrides, journalFile, onResolve(fn: () => void) { duringResolve = fn; } };
 }
 
-it("cannot select a first home while another enrolled source is unreachable", async () => {
+it("requires catalog evidence to select a remote source for a first home", async () => {
   const f = fixture();
-  let otherOnline = false;
-  f.overrides.transport.resolve = async peer => {
-    if (peer.machineId === other && !otherOnline) throw new Error("offline");
-    return peer;
-  };
-  f.overrides.transport.exec = async (peer, argv, options) => {
-    expect(argv).toEqual(["roam", "agent", "--v0"]);
-    expect(JSON.parse(options.stdin!.toString())).toMatchObject({ version: 1, kind: "source", sessionId });
-    if (peer.machineId === other) return Buffer.from(JSON.stringify({ ok: false, refusal: {
-      code: "session-not-found", message: "No source", nextStep: "Check the session ID",
-    } }));
-    expect(peer.machineId).toBe(box);
-    return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, epoch: 1, state: "active", root: "/checkout",
-      relativeCwd: "", head: "fixture-head", placement: { sessionId, machineId: box, historyMachine: box, repoKey: "fixture-repo",
-        workspaceId: "fixture-workspace", repository: "/checkout", cwd: "/checkout", file: "/session.jsonl", stores: ["global"] } } }));
-  };
-  const runtime = createV0Runtime(f.replica.root, f.overrides);
+  const runtime = f.start();
   try {
     const { initialSource } = runtime.adapters.ports;
-    expect(await initialSource(sessionId)).toMatchObject({ ok: false, refusal: { code: "source-unreachable" } });
-    otherOnline = true;
+    expect(await initialSource(sessionId)).toMatchObject({ ok: false, refusal: { code: "session-not-found" } });
+    expect(await runtime.homes.read(sessionId)).toBeNull();
+
+    recordLocation(f.replica.db, { sessionId, stores: ["global"],
+      home: { sessionId, machineId: box, epoch: 1, moveId: null, updatedAt: 100 } });
     expect(await initialSource(sessionId)).toEqual({ ok: true, value: box });
     expect(await runtime.homes.read(sessionId)).toBeNull();
+    expect(f.resolved).toEqual([]);
+    expect(f.requests).toEqual([]);
   } finally { await runtime.close(); f.replica.close(); }
 });
 

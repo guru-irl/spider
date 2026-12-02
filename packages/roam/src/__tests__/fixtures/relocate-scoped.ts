@@ -25,7 +25,7 @@ import type { ScopedRelocatePorts } from "../../relocate/adapters";
 import { sameManagedHome } from "../../relocate/home";
 import { assertScopedMemoryStores, prepareScopedTransfer, receiveScopedTransfer, type PreparedScopedTransfer,
   type ScopedTransferRequest, type ScopedTransferResult } from "../../relocate/scoped-transfer";
-import type { MovingHome, RelocateHome, RelocateId, RelocatePlan, RunningHome, SessionId, SessionPlacement } from "../../relocate/types";
+import type { MovingHome, RelocateHome, RelocateId, LegacyRelocatePlan as RelocatePlan, RunningHome, SessionId, LegacySessionPlacement as SessionPlacement } from "../../relocate/types";
 import { inspectSession, installSession, stageSession } from "../../session-file";
 
 const hub = "11111111-1111-4111-8111-111111111111";

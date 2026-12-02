@@ -13,9 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
-import { groupAgentsByMachine } from '../../packages/herdr/assets/agents/grouping.js';
-import { SPACE_SLOT, SPACE_ROW, SPACES_TOP, SPACES_BOTTOM } from '../../packages/herdr/assets/spaces/sidebar.js';
-import { panelSessionState, projectSpaceNotifications, relativeAge } from '../../packages/herdr/assets/mods/spider/data.js';
+import * as panelData from '../../packages/herdr/assets/mods/spider/data.js';
+import { cleanModule, loadSidebar, modExport, stockSource } from './herdr-look.mjs';
 import { createUiModules } from '../../packages/herdr/src/__tests__/strict-mod-api.mjs';
 import { assignSpaceIdentities, identityPill } from '../../packages/herdr/assets/shared/look.js';
 import { italicName } from '../../packages/herdr/assets/shared/italic.js';
@@ -74,11 +73,18 @@ const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, mono, displa
   readFile(values['display-font']).then(bytes => `url(data:font/woff2;base64,${bytes.toString('base64')}) format('woff2')`),
 ]);
 const color = { ...herdrTheme.colors, ...Object.fromEntries(herdrTheme.ansi.map((value, i) => [`ansi${i}`, value])) };
-const gradient = look.spacesA['0.1.18'].root.background;
+const herdrVersion = '0.1.18';
+const { root: { background: gradient }, paneBackground, workBody } = look.spacesA[herdrVersion];
+// Invert the layout gradient at a clear, mid-height sidebar sample to
+// approximate the blurred desktop. The reference pixels are not embedded.
+const desktop = '#b4b4b4';
+const sidebarWidth = 232, roamingSidebarWidth = 284;
 const vars = {
   ...herdrTheme.colors, accent: '#82aaff', 'pane-border': look.pane.border.color, 'pane-gap': `${look.pane.gap}px`,
-  'pane-radius': `${look.pane.radius}px`, 'pane-bg': look.spacesA['0.1.18'].paneBackground,
-  sidebar: look.blur.sidebar, 'workspace-gradient': `linear-gradient(${gradient.angle}deg, ${gradient.gradient.join(', ')})`,
+  'pane-radius': `${look.pane.radius}px`, 'pane-bg': paneBackground, 'herdr-desktop': desktop,
+  'herdr-sidebar-width': `${sidebarWidth}px`, 'roaming-sidebar-width': `${roamingSidebarWidth}px`, 'herdr-focus': color[look.pane.focus.color],
+  'herdr-pane-line': `${look.pane.border.width}px`, 'herdr-focus-line': `${look.pane.focus.width}px`,
+  'herdr-work-padding': workBody.padding.map(n => `${n}px`).join(' '), 'workspace-gradient': `linear-gradient(${gradient.angle}deg, ${gradient.gradient.join(', ')})`,
 };
 const styles = `<style>@font-face{font-family:"README Mono";src:${mono}}
 @font-face{font-family:"README Display";src:${display}}
@@ -87,7 +93,7 @@ ${css}</style>`;
 const doc = (title, body, style = styles) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escape(title)}</title>${style}</head><body>${body}</body></html>`;
 
 // Pi draws the rows. Project its SGR styles into HTML without changing cell positions or colors.
-function ansiRow(row) {
+function ansiRow(row, glass = false) {
   row = row.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replaceAll(tui.CURSOR_MARKER, '').replaceAll('\x1b_pi:fc\x07', '\x1b[7m').replaceAll('\x1b_pi:/fc\x07', '\x1b[27m');
   let fg = color.terminal_foreground, bg = 'transparent', weight = '400', italic = 'normal', inverse = false;
@@ -95,7 +101,13 @@ function ansiRow(row) {
     if (!text) return '';
     assert.equal(tui.stripTerminalSequences(text), text, 'Unexpected terminal control in frame');
     const edge = /^▀+$|^▄+$/.test(text);
-    const [ink, paper] = inverse ? [bg === 'transparent' ? color.canvas : bg, fg] : [fg, bg];
+    let [ink, paper] = inverse ? [bg === 'transparent' ? color.canvas : bg, fg] : [fg, bg];
+    // Composite the dark Pi strips like Herdr's terminal cell background.
+    if (glass) {
+      const tintStrip = paint => paint === 'rgb(16,16,18)' ? `rgb(16 16 18 / ${look.root.cell_background_opacity})` : paint;
+      paper = tintStrip(paper);
+      if (edge) ink = tintStrip(ink);
+    }
     const paint = edge ? `linear-gradient(${text[0] === '▀' ? '180deg' : '0deg'},${ink} 50%,${paper} 50%)` : paper;
     return `<span class="cell${edge ? ' edge' : ''}" style="--cells:${tui.visibleWidth(text)};color:${ink};background:${paint};font-weight:${weight};font-style:${italic}">${escape(text)}</span>`;
   };
@@ -128,7 +140,7 @@ function ansiRow(row) {
   }
   return `<div class="row">${html + render(row.slice(last))}</div>`;
 }
-const rowsHtml = (className, rows) => `<div class="${className}">${rows.map(ansiRow).join('')}</div>`;
+const rowsHtml = (className, rows, glass) => `<div class="${className}">${rows.map(row => ansiRow(row, glass)).join('')}</div>`;
 const plain = rows => rows.map(tui.stripTerminalSequences).join('\n');
 const trimBottom = rows => {
   while (rows.length && !tui.stripTerminalSequences(rows.at(-1)).trim()) rows.pop();
@@ -159,6 +171,13 @@ const owner = 'spiderman';
 const teammate = 'peter';
 const local = values['demo-local'];
 const remote = 'build-box';
+const guide = 'maya';
+const guideFolder = '~/code/guides';
+const ownerAccent = '#ff6e6e';
+const peerAccent = '#82aaff';
+const guideAccent = '#c792ea';
+const now = 86_400_000;
+const moveSession = 'shop-session'; // Fixture key, distinct from the visible owner name.
 const scout = { name: 'route map', agent: 'scout', status: 'done', token_count: 1900, task: 'Find the stock routes and their paging contract.' };
 const worker = { name: 'stock limits', agent: 'worker', status: 'running', task: 'Cover low, zero, and ample stock.' };
 const reviewer = { name: 'response check', agent: 'reviewer', status: 'failed', task: 'Check the response shape against the API guide.', result: 'Could not read the API guide.' };
@@ -167,19 +186,20 @@ const userMessage = text => new pi.UserMessageComponent(text, markdown, 1);
 const reply = text => new pi.AssistantMessageComponent(assistant(text), true, markdown, undefined, 1);
 const runArgs = { action: 'run', tasks: [scout, worker, reviewer].map(({ name, agent, task }) => ({ name, agent, task })) };
 
-async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }) {
+async function renderFrames(paneColumns = { herdr: [43, 26], roaming: [46, 46], 'herdr-grid': [49, 49, 49, 49] }) {
   const vite = await createServer({ root, cacheDir: join(work, 'vite'), configFile: false,
     server: { middlewareMode: true, hmr: false }, appType: 'custom' });
   const load = path => vite.ssrLoadModule(`/${path}`);
   let unmount;
   try {
-    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI, introUI, tableUI] = await Promise.all([
+    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI, introUI, tableUI, accents, palette] = await Promise.all([
       load('packages/host/src/render-result.ts'), load('packages/host/src/input-band/transcript.ts'),
       load('packages/host/src/input-band/editor.ts'), load('packages/host/src/usage/footer.ts'),
       load('packages/herdr/src/viewers/pi-app.ts'), load('packages/ui/src/agents/footer.ts'),
       load('packages/ui/src/agents/store.ts'), load('packages/host/src/agents/theme-adapter.ts'),
       load('packages/ui/src/decisions/decision-screen.ts'), load('packages/ui/src/decisions/status-screen.ts'),
       load('packages/ui/src/components/intro-header.ts'), hasAgentTable ? load(agentTablePath) : null,
+      load('packages/host/src/accent/theme.ts'), load('packages/host/src/accent/palette.ts'),
     ]);
     unmount = bands.installTranscriptBands({ ...pi, ...tui }, {
       inputBand: true, theme: () => theme, iconStyle: () => 'nerd', live: {}, timestamp: () => undefined,
@@ -214,13 +234,17 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
       children.forEach(component => container.addChild(component));
       return trimBottom(container.render(columns));
     };
-    const composer = columns => editor.renderInputBand(theme, columns, [' ']);
-    const usage = (columns, inPane = false) => {
+    const composer = (columns, paint = theme, cursor = false) =>
+      editor.renderInputBand(paint, columns, [cursor ? '\x1b[7m \x1b[27m' : ' ']);
+    const accentTheme = hex => accents.copyAccentTheme(theme, palette.ACCENTS.find(accent => accent.hex === hex));
+    const leadTheme = accentTheme(ownerAccent), guideTheme = accentTheme(guideAccent);
+    const usage = (columns, paneUsage) => {
+      const inPane = paneUsage !== undefined;
       const input = {
         cwd, branch: 'stock-alerts', sessionName: owner, modelId: null, thinking: 'off',
-        context: { percent: 8.7, contextWindow: 128_000 }, subscription: false, inPane, iconStyle: 'nerd',
-        // Keep the pane footer's visible statistics unchanged at the wider width.
-        totals: { input: 4100, output: 920, cacheRead: inPane ? 0 : 7600, cacheWrite: 0, aic: 0, unpricedEntries: 1, latestCacheHitRate: null },
+        context: { percent: paneUsage?.percent ?? 8.7, contextWindow: 128_000 }, subscription: false, inPane, iconStyle: 'nerd',
+        totals: { input: 4100, output: 920, cacheRead: 7600, cacheWrite: inPane ? 240 : 0,
+          aic: 0, unpricedEntries: 1, latestCacheHitRate: inPane ? 98.4 : null, ...paneUsage?.totals },
         counter: { availability: 'disabled', snapshot: null }, statuses: new Map(),
       };
       const component = footer.createUsageFooter(() => input, theme, {
@@ -228,12 +252,10 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
         onBranchChange: () => () => {},
       }, nonInteractive.requestRender);
       try {
-        const [heading, ...stats] = component.render(columns);
-        // Omit the model/thinking column, including the no-model placeholder.
-        const text = tui.stripTerminalSequences(heading);
-        assert.match(text, /\s+no-model · off$/);
-        const left = text.replace(/\s+no-model · off$/, '');
-        return [tui.sliceByColumn(heading, 0, tui.visibleWidth(left), true), ...stats];
+        // Budget separately for the model placeholder the public image omits.
+        const placeholder = 'no-model · off';
+        const [heading, ...stats] = component.render(columns + (inPane ? tui.visibleWidth(placeholder) : 0));
+        return [withoutFooterModel(heading, placeholder), ...stats];
       } finally { component.dispose(); }
     };
     const intro = new introUI.StartupHeader(theme, {
@@ -282,7 +304,6 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
       theme: terminalTheme, now, height: () => 13, requestRender() {}, drill() {}, close() {},
     }).render(116);
     store.stop();
-    let singleDock;
     if (agentsTable) {
       assert.equal(agentsFooter.length, 1);
       assert.match(plain(agentsFooter), /1 reviewer.*1 worker.*1 other/);
@@ -291,11 +312,6 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
       assert.match(table, /role\s+name\s+turns\s+time\s+thinking\s+task/i);
       assert.doesNotMatch(table, /\b(?:model|aic)\b/i);
       assert.ok(demoAgents.every(agent => table.includes(agent.name)));
-      const single = makeStore(runs.filter(run => run.name === worker.name));
-      single.start();
-      singleDock = new agentFooter.AgentFooter(single, terminalTheme, { now }).render(paneColumns.herdr[0]);
-      single.stop();
-      assert.match(plain(singleDock), /stock limits.*29s/);
     } else {
       assert.ok(demoAgents.every(agent => plain(agentsFooter).includes(agent.name)));
     }
@@ -329,21 +345,32 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
       assert.ok(skillsText.includes(text), `Skills image is missing ${text}`);
     }
 
-    const view = viewer.createPiRunView({ ui: nonInteractive, cwd: '/demo/shop-api', runName: worker.name, ownerName: owner, themeName: piTheme });
-    let runView, runFooter;
-    try {
-      view.setState({ status: 'running', steerable: true, reachable: true, readOnlyReason: null });
-      view.addEntries([
-        { type: 'message', message: { role: 'user', content: 'Cover all stock levels.', timestamp: 1 } },
-        { type: 'message', message: assistant('The low and zero cases pass.\nI’m checking ample stock next.') },
-      ]);
-      view.editor.setText('Check the threshold edge.');
-      const rendered = view.render(paneColumns.herdr[1]);
-      runFooter = view.footerLines(paneColumns.herdr[1]);
-      runView = trimBottom(rendered.slice(0, -runFooter.length));
-      runFooter = runFooter.slice(0, 1); // The next row contains model and thinking text.
-      assert.match(plain(runView), /low and zero cases pass/);
-    } finally { view.dispose(); }
+    function withoutFooterModel(row, placeholder) {
+      const text = tui.stripTerminalSequences(row);
+      assert.ok(text.endsWith(placeholder), `Missing footer placeholder: ${text}`);
+      return tui.sliceByColumn(row, 0, tui.visibleWidth(text.slice(0, -placeholder.length).trimEnd()), true);
+    }
+    function workerView(columns) {
+      const view = viewer.createPiRunView({ ui: nonInteractive, cwd: '/demo/shop-api', runName: worker.name, ownerName: owner, themeName: piTheme });
+      try {
+        view.setRunInfo({ protocol: 2, iconStyle: 'nerd', accent: 'bright-red' });
+        view.setState({ status: 'running', steerable: true, reachable: true, readOnlyReason: null });
+        view.addEntries([
+          { type: 'message', message: { role: 'user', content: 'Cover all stock levels.', timestamp: 1 } },
+          { type: 'message', message: { ...assistant('The low and zero cases pass.\nI’m checking ample stock next.'),
+            usage: { input: 1900, output: 160, cacheRead: 0, cacheWrite: 0, totalTokens: 2060 } } },
+
+        ]);
+        view.editor.setText('Check the threshold edge.');
+        const { transcript, composer } = view.parts;
+        const placeholder = 'no model yet · thinking unknown';
+        const [identity] = view.footerLines(columns);
+        const [, stats] = view.footerLines(columns + tui.visibleWidth(placeholder));
+        const rows = trimBottom(transcript.render(columns));
+        assert.match(plain(rows).replace(/\s+/g, ' '), /low and zero cases pass/);
+        return { rows, editor: composer.render(columns), footer: [identity, withoutFooterModel(stats, placeholder)] };
+      } finally { view.dispose(); }
+    }
 
     let fullRun;
     if (hasRunView) {
@@ -422,10 +449,29 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
     decisionScreen.dispose(); statusScreen.dispose();
     assert.match(plain(decisionsRows.decisions), /Decisions · 2 open/);
     assert.match(plain(decisionsRows.status), /Waiting on you/);
-    const lead = frame(paneColumns.herdr[0], [userMessage('Add a low-stock endpoint.'), recalled(),
-      reply('I’ll reuse the cursor helper.'), execRunning('npm test -- stock')]);
-    assert.match(plain(lead), /running…/);
-    assert.doesNotMatch(plain(lead), /exit 0/);
+    function sessionFrame(columns, children, { age, paint = theme, showWorker = false, cursor = false, usageSample = {} }) {
+      const store = makeStore(showWorker ? runs.filter(run => run.name === worker.name) : []);
+      store.start();
+      let widget;
+      try {
+        const statusAt = nowStatus - age * 60_000;
+        widget = new agentFooter.AgentFooter(store, agentTheme.piTheme(paint, 'nerd', true), {
+          now, decisionLinks: () => [{ id: 'status', label: `status · ${statusUI.statusAge(statusAt, nowStatus).label}`, open() {} }],
+        }).render(columns);
+      } finally { store.stop(); }
+      assert.match(plain(widget), new RegExp(`status · ${age}m ago$`));
+      if (showWorker) assert.match(plain(widget), /worker stock limits/);
+      return { rows: frame(columns, children), widget, editor: composer(columns, paint, cursor), footer: usage(columns, usageSample) };
+    }
+    const lead = (columns, grid = false) => sessionFrame(columns, [userMessage('Add a low-stock endpoint.'),
+      ...(grid ? [] : [recalled()]), reply('I’ll reuse the cursor helper.'), execRunning('npm test -- stock')],
+    { age: 3, paint: leadTheme, showWorker: true, cursor: true });
+    const peerUsage = { percent: 6.4, totals: { input: 5300, output: 680, cacheRead: 2700, cacheWrite: 120, latestCacheHitRate: 96.2 } };
+    const guideUsage = { percent: 3.2, totals: { input: 2800, output: 420, cacheRead: 0, cacheWrite: 0, latestCacheHitRate: null } };
+    const [gridLead, gridPeer, gridWorker, gridGuide] = paneColumns['herdr-grid'];
+    const herdrLead = lead(paneColumns.herdr[0]);
+    assert.match(plain(herdrLead.rows), /running…/);
+    assert.doesNotMatch(plain(herdrLead.rows), /exit 0/);
     return {
       decisionsRows,
       transcript: { rows: transcript, editor: composer(97), footer: usage(97) },
@@ -433,12 +479,16 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
       agentsTable: agentsTable && { rows: agentsTable },
       fullRun: fullRun && { rows: fullRun },
       skills: { rows: skills },
-      lead: { rows: lead, widget: singleDock, editor: composer(paneColumns.herdr[0]), footer: usage(paneColumns.herdr[0], true) },
-      teammate: { rows: frame(39, [userMessage('Update the API guide.'), reply('I’ve added a low-stock example.')]), editor: composer(39) },
-      viewer: { rows: runView, footer: runFooter },
-      roamLocal: { rows: frame(paneColumns.roaming[0], [userMessage('Check the API examples.'), reply('The example now includes the threshold.')]), editor: composer(paneColumns.roaming[0]) },
-      roamRemote: { rows: frame(paneColumns.roaming[1], [userMessage('Run the stock tests.'),
-        reply('All 8 stock tests pass.')]), editor: composer(paneColumns.roaming[1]), footer: usage(paneColumns.roaming[1], true) },
+      herdr: [herdrLead, workerView(paneColumns.herdr[1])],
+      roaming: [sessionFrame(paneColumns.roaming[0], [userMessage('Check the API examples.'),
+        reply('The example now includes the threshold.')], { age: 3, paint: leadTheme }),
+      sessionFrame(paneColumns.roaming[1], [userMessage('Run the stock tests.'), reply('All 8 stock tests pass.')], { age: 4, usageSample: peerUsage })],
+      'herdr-grid': [lead(gridLead, true),
+        sessionFrame(gridPeer, [userMessage('Update the API guide.'), reply('The new example shows a stock count below the threshold.\nI kept the paging example next to it so both can use the same cursor.')],
+          { age: 4, cursor: true, usageSample: peerUsage }),
+        workerView(gridWorker),
+        sessionFrame(gridGuide, [userMessage('Document the stock threshold.'), reply('The guide explains when alerts fire. It covers items below the threshold, out of stock, and back in stock.')],
+          { age: 47, paint: guideTheme, usageSample: guideUsage })],
     };
   } finally {
     unmount?.();
@@ -447,51 +497,50 @@ async function renderFrames(paneColumns = { herdr: [46, 39], roaming: [43, 43] }
 }
 
 let frames = await renderFrames();
-const frameHtml = ({ rows, widget, editor, footer }) => rowsHtml('transcript-rows', rows) +
-  (widget ? rowsHtml('agent-widget', widget) : '') + (editor ? rowsHtml('composer', editor) : '') +
-  (footer ? rowsHtml('footer', footer) : '');
+const frameHtml = ({ rows, widget, editor, footer }, glass = false) => rowsHtml('transcript-rows', rows, glass) +
+  (widget ? rowsHtml('agent-widget', widget, glass) : '') + (editor ? rowsHtml('composer', editor, glass) : '') +
+  (footer ? rowsHtml('footer', footer, glass) : '');
 
 // Project the real Herdr mod render trees to HTML. Geometry comes from the same
 // layout and mod constants used by the app; the transcript rows above are Pi's.
 const source = path => readText(join(assets, path));
-const [tabsSource, railSource, machineSource, menuSource, actionsSource, panelSource, patches] = await Promise.all([
-  source('tabs/autohide.js'), source('mods/spider-rail/main.js'), source('pane/machine.js'),
-  source('agent-machine/main.js'), source('agent-machine/roam-actions.js'), source('mods/spider/main.js'),
-  readJson(join(assets, 'look/patches.json')),
+const stock = stockSource(root, herdrVersion);
+const [railSource, machineSource, menuSource, actionsSource, panelSource, patches] = await Promise.all([
+  source('mods/spider-rail/main.js'), source('pane/machine.js'), source('agent-machine/main.js'),
+  source('agent-machine/roam-actions.js'), source('mods/spider/main.js'), readJson(join(assets, 'look/patches.json')),
 ]);
 const number = (text, name) => {
   const match = new RegExp(`\\b${name} = ([0-9]+)\\b`).exec(text);
   assert.ok(match, `Missing mod constant ${name}`);
   return Number(match[1]);
 };
-const geometry = { tabs: number(tabsSource, 'TAB_BAR_HEIGHT'), rail: number(railSource, 'RAIL_WIDTH'),
-  railCell: number(railSource, 'CELL_HEIGHT'), railIcon: number(railSource, 'ICON_SIZE'), railCount: number(railSource, 'COUNT_SIZE'),
-  panel: look.dock.size.px, panelPadding: look.dock.padding, spaceSlot: SPACE_SLOT, spaceRow: SPACE_ROW,
-  spacesTop: SPACES_TOP, spacesBottom: SPACES_BOTTOM };
-assert.equal(geometry.tabs, look.tabs.fullPx);
+const geometry = { rail: number(railSource, 'RAIL_WIDTH'), panel: Math.min(look.dock.size.px, 352), panelPadding: look.dock.padding };
 assert.equal(look.pane.radius, 0);
 const sessionPatch = patches.mods.pane.find(patch => patch.id === 'spider-header-name').replacement;
 const sessionShape = sessionPatch.match(/\.px\((\d+)\)\.h\((\d+)\).*?\.rounded\((\d+)\)/s).slice(1).map(Number);
 assert.equal(sessionShape[2], 0);
-const moonPatch = patches.mods.agents.find(patch => patch.id === 'moon-working').replacement;
-const moonFrames = JSON.parse(`[${moonPatch.match(/\.frames\(\[([^\]]+)\]/)[1]}]`);
-assert.equal(moonFrames.length, 14);
 const geometryStyle = `<style>:root{${Object.entries(geometry).map(([name, value]) => `--geo-${name}:${value}px`).join(';')};
   --session-padding:${sessionShape[0]}px;--session-height:${sessionShape[1]}px}</style>`;
 
-const space = { id: 'shop', name: 'shop-api', tabs: [{ id: 'work' }] };
-const shape = assignSpaceIdentities([space]).get(space.id).shape;
-const iconFiles = { spider: 'tabs/spider.svg', bot: 'agents/bot.svg', back: 'agents/corner-up-left.svg',
-  shape: `agents/space-${shape}.svg`, list: 'agents/list.svg', search: 'sharp/search.svg',
-  sidebar: 'sharp/sidebar.svg', settings: 'sharp/settings.svg', brand: 'look/brand/spider-mark.svg', wordmark: 'look/brand/spider-wordmark.svg',
-  files: 'mods/spider-rail/icons/folder_open.svg', changes: 'mods/spider-rail/icons/compare_arrows.svg',
-  sessions: 'mods/spider-rail/icons/terminal.svg', bell: 'mods/spider-rail/icons/notifications.svg',
-  decisions: 'mods/spider-rail/icons/balance.svg', status: 'mods/spider-rail/icons/route.svg', dismiss: 'sharp/x.svg' };
-const icons = Object.fromEntries(await Promise.all(Object.entries(iconFiles).map(async ([name, path]) => [name, await source(path)])));
-const paths = { plus: 'M12 5v14M5 12h14', close: 'm6 6 12 12M6 18 18 6',
-  down: 'm5 9 7 7 7-7', monitor: 'M3 4h18v13H3zM12 17v4M8 21h8', server: 'M3 4h18v7H3zM3 13h18v7H3zM7 7.5h.02M7 16.5h.02',
-  split: 'M3 4h18v16H3zM12 4v16' };
-const icon = (name, extra = '') => `<span class="icon ${extra}" aria-hidden="true">${icons[name] ?? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`}</span>`;
+const spaceList = [{ id: 'shop', name: 'shop-api', active: true, folder: cwd, tabs: [{ id: 'work' }] },
+  { id: 'guides', name: 'guides', folder: guideFolder, tabs: [{ id: 'guide' }] },
+  ...['tooling', 'tests'].map(name => ({ id: name, name, tabs: [] }))].map((space, index) => ({ ...space, index, machine: null }));
+const [space, guideSpace] = spaceList;
+const spaceIdentities = assignSpaceIdentities(spaceList);
+const chromeIcons = ['check', 'chevron-down', 'chevron-right', 'layers', 'monitor', 'plus', 'search', 'server', 'settings', 'sidebar', 'terminal', 'x'];
+const modIcons = await Promise.all([
+  ...chromeIcons.map(async name => [`mods/spider-chrome/${name}.svg`, await source(`sharp/${name}.svg`)]),
+  ...['spider-mark', 'spider-wordmark'].map(async name => [`mods/spider-chrome/${name}.svg`, await source(`look/brand/${name}.svg`)]),
+  ...['bot', 'list', 'corner-up-left', ...new Set([...spaceIdentities.values()].map(({ shape }) => `space-${shape}`))]
+    .map(async name => [`mods/spider-agents/${name}.svg`, await source(`agents/${name}.svg`)]),
+  ...['folder_open', 'compare_arrows', 'terminal', 'notifications', 'balance', 'route']
+    .map(async name => [`mods/spider-rail/icons/${name}.svg`, await source(`mods/spider-rail/icons/${name}.svg`)]),
+  ['mods/spider-tabs/spider.svg', await source('tabs/spider.svg')],
+]);
+const icons = Object.fromEntries(modIcons);
+const paneIcons = Object.fromEntries(await Promise.all(['split-right', 'split-down', 'zoom']
+  .map(async name => [name, await stock(`pane/${name}.svg`)])));
+const icon = markup => `<span class="icon" aria-hidden="true">${markup}</span>`;
 
 // Translate the native mod tree rather than reproducing its menu or notice rows.
 const ui = createUiModules(), { div, View } = ui['gpui-kit'];
@@ -499,18 +548,15 @@ const flex = (factory, direction) => () => Object.assign(factory(), { htmlDirect
 const v_flex = flex(ui['gpui-base'].v_flex, 'column'), h_flex = flex(ui['gpui-base'].h_flex, 'row');
 const svg = path => Object.assign(div(), { svgPath: path });
 const image = svg;
-const iconByPath = { ...Object.fromEntries(Object.entries(iconFiles).map(([name, path]) => [path, name])),
-  'mods/workspace-chrome/settings.svg': 'settings', 'mods/workspace-chrome/search.svg': 'search',
-  'mods/workspace-chrome/sidebar.svg': 'sidebar', 'mods/spider-chrome/spider-mark.svg': 'brand',
-  'mods/spider-chrome/spider-wordmark.svg': 'wordmark', 'mods/spider-chrome/x.svg': 'dismiss' };
-assert.ok(icons.brand.includes(mark.match(/<path[^>]*\/>/)[0]), 'The sidebar tile must use the documented spider mark');
+const brandIcon = 'mods/spider-chrome/spider-mark.svg';
+assert.ok(icons[brandIcon].includes(mark.match(/<path[^>]*\/>/)[0]), 'The sidebar tile must use the documented spider mark');
 function modHtml(node) {
   if (typeof node === 'string') return escape(node);
   const s = node.styles;
   const css = [];
   const lengths = { w: 'width', h: 'height', size: 'width', max_w: 'max-width', min_w: 'min-width', min_h: 'min-height',
-    gap: 'gap', text_size: 'font-size', rounded: 'border-radius', p: 'padding', pl: 'padding-left', pr: 'padding-right', mt: 'margin-top',
-    pb: 'padding-bottom', mr: 'margin-right', border_b: 'border-bottom-width', border_t: 'border-top-width' };
+    gap: 'gap', text_size: 'font-size', p: 'padding', mt: 'margin-top', mr: 'margin-right', border_b: 'border-bottom-width', border_t: 'border-top-width',
+    top: 'top', bottom: 'bottom', left: 'left', right: 'right' };
   for (const [key, property] of Object.entries(lengths)) if (s[key]) css.push(`${property}:${s[key][0]}px`);
   if (s.size) css.push(`height:${s.size[0]}px`);
   for (const [key, property] of [['bg', 'background'], ['text_color', 'color'], ['border_color', 'border-color']]) if (s[key]) css.push(`${property}:${s[key][0]}`);
@@ -520,6 +566,16 @@ function modHtml(node) {
   if (s.font_family?.[0] === 'CaskaydiaCove Nerd Font') css.push('font-family:"README Mono",monospace');
   if (s.px) css.push(`padding-inline:${s.px[0]}px`);
   if (s.py) css.push(`padding-block:${s.py[0]}px`);
+  // In the native tree a side-specific padding overrides the axis shorthand.
+  for (const [style, side] of [['pl', 'left'], ['pr', 'right'], ['pt', 'top'], ['pb', 'bottom']]) {
+    if (s[style]) css.push(`padding-${side}:${s[style][0]}px`);
+  }
+  if (s.mx) css.push(`margin-inline:${s.mx[0]}px`);
+  if (s.my) css.push(`margin-block:${s.my[0]}px`);
+  if (s.relative) css.push('position:relative');
+  if (s.absolute) css.push('position:absolute');
+  if (s.inset_0) css.push('inset:0');
+  if (s.line_height) css.push(`line-height:${s.line_height[0]}`);
   if (s.w_full || s.size_full) css.push('width:100%');
   if (s.max_w_full) css.push('max-width:100%');
   if (s.max_w_1_2) css.push('max-width:50%');
@@ -527,36 +583,40 @@ function modHtml(node) {
   if (node.htmlDirection || s.flex || s.flex_col) css.push('display:flex', `flex-direction:${node.htmlDirection ?? (s.flex_col ? 'column' : 'row')}`);
   if (s.items_center) css.push('align-items:center');
   if (s.justify_center) css.push('justify-content:center');
+  if (s.justify_between) css.push('justify-content:space-between');
+  if (s.justify_end) css.push('justify-content:flex-end');
   if (s.items_start) css.push('align-items:flex-start');
   if (s.flex_1) css.push('flex:1');
+  if (s.flex_auto) css.push('flex:auto');
   if (s.flex_none) css.push('flex:none');
   if (s.flex_shrink_0) css.push('flex-shrink:0');
   if (s.overflow_hidden) css.push('overflow:hidden');
   if (s.truncate) css.push('overflow:hidden', 'text-overflow:ellipsis', 'white-space:nowrap');
+  if (s.whitespace_nowrap) css.push('white-space:nowrap');
+  if (s.font_medium) css.push('font-weight:500');
   if (s.font_semibold) css.push('font-weight:600');
+  if (s.font_bold) css.push('font-weight:700');
   if (s.overflow_y_scroll || s.overflow_y_scrollbar) css.push('overflow-y:auto');
-  const svgMarkup = node.svgPath ? icons[iconByPath[node.svgPath]] : '';
+  const svgMarkup = node.svgPath ? icons[node.svgPath] : '';
   if (node.svgPath) assert.ok(svgMarkup, `Unknown mod icon ${node.svgPath}`);
   const attrs = [['data-mod-id', s.id], ['title', s.tooltip], ['aria-label', s.accessibility_label], ['role', s.role]]
     .map(([name, arg]) => typeof arg?.[0] === 'string' ? ` ${name}="${escape(arg[0])}"` : '').join('');
-  const classes = node.svgPath ? ` class="mod-svg${iconByPath[node.svgPath] === 'brand' ? ' brand-mark' : ''}"` : '';
-  return `<div${attrs}${classes} style="${escape(css.join(';'))}">${svgMarkup ?? ''}${node.richHtml ?? node.items.map(modHtml).join('')}</div>`;
+  const classes = node.svgPath ? ` class="mod-svg${node.svgPath === brandIcon ? ' brand-mark' : ''}"` : '';
+  const animationFrame = s.frames ? escape(s.frames[0][5]) : ''; // A fixed half-moon for still captures.
+  return `<div${attrs}${classes} style="${escape(css.join(';'))}">${svgMarkup ?? ''}${animationFrame}${node.richHtml ?? node.items.map(modHtml).join('')}</div>`;
 }
 const chromePatch = patches.mods['workspace-chrome'].find(patch => patch.id === 'square-sidebar-chrome').replacement;
 const chromeClass = new Function('View', 'div', 'svg', 'image', 'h_flex', 'v_flex', 'theme', 'narrow', 'props', 'updates', 'run', 'toggleSidebar',
-  `${chromePatch.replace('export default class WorkspaceChrome', 'class WorkspaceChrome')};return WorkspaceChrome;`);
+  `${chromePatch.replace('export default class WorkspaceChrome', 'class WorkspaceChrome').replaceAll('mods/workspace-chrome/', 'mods/spider-chrome/')};return WorkspaceChrome;`);
 function workspaceChrome(footer) {
   const Chrome = chromeClass(View, div, svg, image, h_flex, v_flex, () => fixtureTheme, () => false, () => ({ footer }),
     () => ({ app: { ready: false } }), () => {}, () => {});
   return modHtml(new Chrome().render());
 }
-const cleanModule = text => text.replace(/^import .*;\s*$/gm, '').replace(/export (default )?/g, '');
-const modExport = (text, ports, expression) => new Function('ports',
-  `const {${Object.keys(ports).join(',')}}=ports;${cleanModule(text)};return ${expression};`)(ports);
 const machine = new Function('div', `${cleanModule(machineSource)};return {renderMachinePill,readAgentRoamFeedback,renderAgentRoamNotice,writeAgentRoamFeedback};`)(div);
 const actions = new Function(`${cleanModule(actionsSource)};return {createAgentRoamActions,AGENT_ROAM_ACTION_TIMEOUT_MS};`)();
-const fixtureTheme = { ...color, background: color.canvas, accent: '#82aaff', selected: '#ffffff14', hover: '#ffffff12', popover: '#161618' };
-const labels = { 'spider.kind': 'session', 'spider.session': owner };
+const fixtureTheme = { ...color, background: '#00000000', ...look.root.colors, border: look.dock.border.color };
+const labels = { 'spider.kind': 'session', 'spider.session': owner, 'spider.session-accent': `${owner}:${ownerAccent}` };
 const target = { pane: 'pane-1', terminal: 'pi-1', sessionId: owner, labels, overlay: 'popup' };
 const jobs = [], herdrHost = {
   props: () => target, theme: () => fixtureTheme, panes: () => [target], terminals: () => [{ address: target.terminal, labels }],
@@ -575,14 +635,15 @@ const machinePill = (label, host = herdrHost, paneLabels = labels) => modHtml(ma
   pane: target.pane, header: { address: target.terminal, labels: paneLabels }, host,
 }));
 
-const now = 86_400_000;
+const { projectSpaceNotifications, relativeAge, panelSessionState } = panelData;
 const feed = { sessionId: owner, lifecycle: 'live', updatedAt: now, needs: { openDecisions: 2, waiting: true,
-  decision: { id: 'D1', at: now - 120_000, preview: 'Which cache policy should the stock API use?' },
-  status: { at: now - 180_000, headline: 'Stock API changes are underway; release is on hold.' } },
+  decision: { id: 'D1', at: now - 120_000, preview: 'Which cache policy fits?' },
+  status: { at: now - 180_000, headline: 'Stock API changes are underway.' } },
   owner: { name: owner, terminal: { address: 'pi-1', terminalId: 'pi-1', coreId: 'demo' } },
+  runs: { rows: [], total: 0, truncated: false },
   ipc: { socketPath: '/demo/session.sock' } };
-const notices = projectSpaceNotifications({ feeds: [feed], space, now, read: 'ready', errors: [],
-  scope: { spaces: [space], panes: [{ terminal: 'pi-1', tab: 'work' }], terminals: [{ address: 'pi-1', state: 'live', labels }], liveOwners: new Set([owner]) } });
+const scope = { spaces: [space], panes: [{ terminal: 'pi-1', tab: 'work' }], terminals: [{ address: 'pi-1', state: 'live', labels }], liveOwners: new Set([owner]) };
+const notices = projectSpaceNotifications({ feeds: [feed], space, now, read: 'ready', errors: [], scope });
 assert.deepEqual(notices.rows.map(row => `${row.name} ${row.action}`), [`${owner} is waiting on 2 decisions`, `${owner} posted a status update`]);
 const panelPorts = { View, div, svg, h_flex, v_flex, TextView: ui['gpui-base'].TextView, relativeAge, panelSessionState,
   identityPill, italicName, theme: () => fixtureTheme };
@@ -601,7 +662,7 @@ async function moveScenes() {
   const [progressSource, rowSource, toastSource] = await Promise.all(moveModPaths.map(source));
   const progress = modExport(progressSource, {}, '{ createMoveDisplays, MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, dismissMoveToast }');
   const row = modExport(rowSource, { div, h_flex, v_flex }, '{ renderMoveStatus, renderMoveRow }');
-  const sessionId = 'shop-session'; // Distinct from the visible owner name.
+  const sessionId = moveSession;
   const moveLabels = { ...labels, 'spider.session': sessionId };
   const record = {
     sessionId, requestId: 'demo-move', moveId: 'demo-transfer', state: 'active', revision: 1,
@@ -625,7 +686,7 @@ async function moveScenes() {
     const toast = renderToast({ ...popup.props, overlay }, fixtureTheme, popup.width);
     return {
       pill: machinePill(changes.availability?.machineLabel ?? local, { ...herdrHost, shared }, moveLabels),
-      status: modHtml(row.renderMoveStatus(view, fixtureTheme)),
+      views: model.value(),
       row: modHtml(row.renderMoveRow(view, fixtureTheme, false, 268)),
       toast: `<div class="move-toast" style="width:${popup.width}px;height:${popup.height}px">${modHtml(toast)}</div>`,
     };
@@ -639,40 +700,79 @@ async function moveScenes() {
   };
 }
 const moves = hasMove ? await moveScenes() : null;
-const railRows = [['files', 'files'], ['changes', 'changes'], ['sessions', 'sessions'], ['all', 'bell'], ['decisions', 'decisions'], ['status', 'status']];
-const rail = open => `<aside class="rail">${railRows.map(([id, name], i) => `${i === 3 ? '<div class="rail-divider"></div>' : ''}<div class="rail-cell ${open && id === 'all' ? 'selected' : ''}">${icon(name)}${notices.counts[id] ? `<sup>${notices.counts[id]}</sup>` : ''}</div>`).join('')}</aside>`;
-const tabs = `<div class="tabs"><div class="tab selected">${icon('shape')}${space.name}<span class="tab-close">×</span></div><div class="add-tab">${icon('plus')}</div></div>`;
-const session = (name, address, selected) => ({ name, address, selected });
-const agent = (entry, child = false, move = null) => `<div class="agent-row ${entry.selected ? 'current' : ''} ${child ? 'child-row' : ''}">
-  <span class="moon">${escape(child ? moonFrames[5] : moonFrames[0])}</span>${icon(child ? 'bot' : 'spider')}<span class="agent-name">${escape(entry.name)}</span>${move?.status ?? ''}</div>`;
-function sidebar(roaming) {
-  const agents = [session(owner, 'pi-1', true), session(teammate, roaming ? `${remote}/pi-2` : 'pi-2', false)];
-  const list = roaming
-    ? groupAgentsByMachine(agents, [], { labels: { kind: 'spider.kind' } }, [{ name: remote }], undefined, local).map(group =>
-      `<div class="grouped"><div class="group">${icon('down')}${icon(group.machine ? 'server' : 'monitor')}${escape(group.label)}</div>${group.members.map(entry => agent(entry, false, entry.selected ? moves?.active : null)).join('')}</div>`).join('')
-    : `<div class="group">${icon('down')}${icon('shape')}${space.name}</div>${agent(agents[0])}${agent({ name: worker.name }, true)}${agent(agents[1])}`;
+const sidebarVite = await createServer({ root, cacheDir: join(work, 'vite'), configFile: false,
+  server: { middlewareMode: true, hmr: false }, appType: 'custom' });
+let renderSidebar, labelContract;
+try {
+  const [lookPatches, crossMachine, sharp, notifications, contracts, crossRecipe] = await Promise.all([
+    ...['look/patches.ts', 'look/cross-machine.ts', 'look/sharp-icons.ts', 'look/notification-patches.ts', 'contracts.ts']
+      .map(path => sidebarVite.ssrLoadModule(`/packages/herdr/src/${path}`)),
+    readJson(join(assets, 'look/cross-machine-patches.json')),
+  ]);
+  labelContract = contracts.HerdrLabelContract;
+  renderSidebar = await loadSidebar({ source, stock, recipe: lookPatches.selectLookPatches(patches, herdrVersion),
+    ui: { View, div, svg, image, v_flex, h_flex, Scrollbar: ui['gpui-base'].Scrollbar, TextView: ui['gpui-base'].TextView },
+    applyModPatches: lookPatches.applyModPatches, crossMachine: crossMachine.selectCrossMachinePatches(crossRecipe, herdrVersion),
+    italicizeClone: sharp.italicizeClone, notifications: notifications.notificationAgentPatches });
+} finally { await sidebarVite.close(); }
+
+const spacePanes = { pane: 'pane-1', tab: 'work' };
+function sidebar(scene) {
+  const roaming = scene === 'roaming', grid = scene === 'herdr-grid';
+  const agent = (address, name, status, placement, focused = false) => ({
+    address, terminal: address, title: name, status, focused, ...placement, program: { key: 'pi', name: 'pi', agent: true },
+  });
+  const shop = { space: space.id, space_name: space.name, cwd };
+  const agents = [agent('pi-1', owner, 'done', { ...shop, ...spacePanes }, !grid),
+    agent(`${roaming || grid ? `${remote}/` : ''}pi-2`, teammate, 'done', { ...shop, pane: 'pane-2', tab: 'work' }, grid)];
+  if (grid) agents.push(agent('pi-3', guide, 'idle', { space: guideSpace.id, space_name: guideSpace.name, cwd: guideFolder, pane: 'pane-3', tab: 'guide' }));
+  const sessionId = roaming ? moveSession : feed.sessionId;
+  const rows = roaming ? [] : [worker, scout, reviewer].map(({ name, status }, i) => ({
+    id: `demo-child-${i}`, ownerSessionId: sessionId, name, status,
+    finishedAt: status === 'running' ? null : now - 60_000, viewer: status === 'running' ? 'viewer-1' : null,
+  }));
+  const terminals = agents.map(({ address, status }, i) => ({ address, status, state: 'live',
+    labels: { ...labels, 'spider.session': i === 0 ? sessionId : `demo-peer-${i}` } }));
+  const { spaces, agents: tree } = renderSidebar({ spaceList, agentList: agents, terminals,
+    feeds: [{ ...feed, sessionId, runs: { rows, total: rows.length, truncated: false } }],
+    focused: { agent: agents.find(a => a.focused).address }, sort: roaming ? 'machine' : 'grouped',
+    moves: roaming ? moves?.active.views : null, machines: roaming || grid ? [{ name: remote, layout: 'ready' }] : [],
+    labelContract, local, now, theme: fixtureTheme, width: roaming ? roamingSidebarWidth : sidebarWidth });
   return `<aside class="sidebar"><header class="brand">${workspaceChrome(false)}</header>
-    <div class="space-list"><div class="side-row space-row current"><span class="space-slot">${icon('shape')}</span><span>${space.name}</span></div>
-      <div class="side-row space-row"><span class="space-slot">${icon('plus')}</span><span>New space</span></div></div>
-    <div class="agent-list"><div class="side-title">Agents ${icon('list')}</div>${list}</div>
+    <div class="space-list">${modHtml(spaces)}</div><div class="agent-list">${modHtml(tree)}</div>
     <div class="side-footer">${workspaceChrome(true)}</div></aside>`;
 }
-function pill(name, parent = false) {
-  const paint = identityPill(name, color);
-  return `<span class="pill ${parent ? 'parent-pill' : 'name-pill'}" style="background:${paint.background};color:${paint.text}">${parent ? icon('back') : ''}${escape(name)}</span>`;
+function rail(open) {
+  const layout = () => ({ id: 'panel', hidden: !open, children: [{ id: 'panel-body', active: 'spider' }] });
+  const Rail = modExport(railSource, { View, div, svg, v_flex, ...panelData, ...herdrHost, herdr: herdrHost,
+    panes: () => scope.panes, terminals: () => scope.terminals, spaces: () => scope.spaces, layout, Date: { now: () => now },
+    shared: key => key === `spider.dock-view/${space.id}` ? { view: 'notifications', filter: 'all' } : null,
+  }, 'SpiderRail');
+  const view = Object.assign(new Rail(), { entries: [], feeds: [feed], read: 'ready', errors: [], liveOwners: scope.liveOwners });
+  return `<aside class="rail">${modHtml(view.render())}</aside>`;
 }
-function pane(name, frame, { focused = false, machine: home = local, parent, menuOpen = false, move } = {}) {
-  return `<section class="pane ${focused ? 'focused' : ''}"><div class="pane-header">
-    ${icon(parent ? 'bot' : 'spider')}${pill(name)}${move?.pill ?? machinePill(home)}
-    ${parent ? pill(parent, true) : `<span class="cwd">${cwd}</span>`}
-    <span class="pane-controls">${icon('split')}${icon('close')}</span></div>
-    <div class="pane-body terminal">${frameHtml(frame)}</div>${menuOpen ? `<div class="machine-menu">${menuHtml}</div>` : ''}</section>`;
+function pill(name, { accent, parent = false } = {}) {
+  const paint = identityPill(name, color, accent ? { labels: { 'spider.session-accent': `${name}:${accent}` }, sessionId: name } : undefined);
+  return `<span class="pill ${parent ? 'parent-pill' : 'name-pill'}" style="background:${paint.background};color:${paint.text}">
+    ${parent ? icon(icons['mods/spider-agents/corner-up-left.svg']) : ''}<i>${escape(name)}</i></span>`;
 }
-function shell(roaming) {
-  const panes = roaming
-    ? pane(owner, frames.roamLocal, { focused: true, menuOpen: !moves, move: moves?.active }) + pane(teammate, frames.roamRemote, { machine: remote })
-    : pane(owner, frames.lead, { focused: true }) + pane(worker.name, frames.viewer, { parent: owner });
-  return `<main class="window herdr ${roaming ? 'roaming' : ''}">${sidebar(roaming)}<div class="work">${tabs}<div class="work-body ${roaming ? 'no-panel' : ''}"><div class="panes">${panes}</div>${roaming ? moves?.active.toast ?? '' : `<div class="notice-panel">${panelHtml}</div>`}</div></div>${rail(!roaming)}</main>${geometryStyle}`;
+function pane(name, frame, { focused = false, machine: home = local, parent, menuOpen = false, move, accent, folder = cwd } = {}) {
+  const controls = focused ? `<span class="pane-controls">${['split-right', 'split-down', 'zoom'].map(name => icon(paneIcons[name])).join('')}${icon(icons['mods/spider-chrome/x.svg'])}</span>` : '';
+  return `<section class="pane ${focused ? 'focused' : ''} ${parent ? 'viewer' : ''}"><div class="pane-header">
+    ${icon(icons[parent ? 'mods/spider-agents/bot.svg' : 'mods/spider-tabs/spider.svg'])}${pill(name, { accent })}${move?.pill ?? machinePill(home)}
+    ${parent ? pill(parent, { parent: true, accent: ownerAccent }) : ''}<span class="cwd">${parent ? '' : escape(folder)}</span>${controls}</div>
+    <div class="pane-body terminal">${frameHtml(frame, true)}</div>${menuOpen ? `<div class="machine-menu">${menuHtml}</div>` : ''}</section>`;
+}
+function shell(scene) {
+  const [first, second, third, fourth] = frames[scene], open = scene === 'herdr', grid = scene === 'herdr-grid';
+  const ownerPane = pane(owner, first, { focused: !grid, menuOpen: !moves && scene === 'roaming',
+    move: scene === 'roaming' ? moves?.active : null, accent: ownerAccent });
+  const workerPane = frame => pane(worker.name, frame, { parent: owner });
+  const peer = () => pane(teammate, second, { machine: remote, focused: grid, accent: peerAccent });
+  const panes = ownerPane + (open ? workerPane(second) : peer()) + (grid ? workerPane(third) + pane(guide, fourth,
+    { accent: guideAccent, folder: guideFolder }) : '');
+  return `<main class="window herdr ${scene}">${sidebar(scene)}<div class="work"><div class="work-body ${open ? '' : 'no-panel'}">
+    <div class="panes ${grid ? 'grid' : ''}">${panes}</div>${open ? `<div class="notice-panel">${panelHtml}</div>` : scene === 'roaming' ? moves?.active.toast ?? '' : ''}</div></div>${rail(open)}</main>${geometryStyle}`;
 }
 const outcomes = moves && `<main class="window move-outcomes">${[moves.arrival, moves.failed].map(move => `<section>
   <div class="outcome-row"><div class="outcome-agent">${move.row}</div>${move.pill}</div>${move.toast}</section>`).join('')}</main>`;
@@ -713,11 +813,12 @@ const context = await chromium.launchPersistentContext(join(work, 'edge'), {
 try {
   await context.route('**/*', route => route.abort()); // Capture is entirely offline.
   const page = context.pages()[0] ?? await context.newPage();
+  const scenes = [['herdr', 1328, 536], ['roaming', 1200, 486], ['herdr-grid', 1260, 784]];
   if (!values['banner-only']) {
     const paneColumns = {};
-    for (const [name, roaming, width, height] of [['herdr', false, 1512, 530], ['roaming', true, 1320, 500]]) {
+    for (const [name, width, height] of scenes) {
       await page.setViewportSize({ width, height });
-      await page.setContent(doc(name, shell(roaming)));
+      await page.setContent(doc(name, shell(name)));
       await page.evaluate(() => document.fonts.ready);
       paneColumns[name] = await page.locator('.pane-body').evaluateAll(panes => panes.map(pane => {
         const ruler = document.createElement('span');
@@ -732,9 +833,11 @@ try {
     frames = await renderFrames(paneColumns);
   }
   const captures = [
-    ['herdr', shell(false), 1512, 530, 'Herdr workspace with two agent panes and Notifications open'],
-    ['roaming', shell(true), 1320, 500, moves ? 'A Herdr session moving to build-box, with the phase and elapsed time in the sidebar, pane, and popup'
-      : 'Herdr agents grouped by machine with the agent machine menu open'],
+    ...scenes.map(([name, width, height]) => [name, shell(name), width, height, {
+      herdr: 'Herdr workspace with two agent panes and Notifications open',
+      roaming: 'A Herdr session moving to build-box, with progress in the sidebar, machine pill, and popup',
+      'herdr-grid': 'Four Herdr panes with the Agents sidebar and no open panel',
+    }[name]]),
     ...(outcomes ? [['move-outcomes', outcomes, 728, 166, 'Move popups after a session arrives and after a copy fails']] : []),
     ['transcript', piWindow(frames.transcript, owner), 984, terminalHeight(frames.transcript), 'Pi transcript with memory search results, a completed subagent, and shell output'],
     ['subagents', piWindow(frames.subagents, owner), 984, terminalHeight(frames.subagents), hasAgentTable
@@ -749,12 +852,16 @@ try {
     await page.setViewportSize({ width, height });
     await page.setContent(doc(title, html, style));
     if (title === 'roaming') {
-      assert.deepEqual((await page.locator('.group').allTextContents()).map(text => text.trim()), [local, remote]);
+      assert.deepEqual(await page.locator('[data-mod-id="ag-list"] > [data-mod-id^="machine:"]').allTextContents(), [local, remote]);
       if (moves) {
-        assert.match(await page.locator('.agent-row.current').innerText(), /Copying · 12 s/);
+        assert.match(await page.locator('[data-mod-id="ag-list"]').innerText(), /Copying · 12 s/);
         assert.match(await page.locator('.pane.focused [data-mod-id="spider-machine-pill"]').innerText(), /Copying · 12 s/);
-        const popup = await page.locator('.move-toast').innerText();
-        for (const phase of ['✓ Preparing', '✓ Stopping', '◆ Copying', '◇ Starting']) assert.ok(popup.includes(phase));
+        const popup = page.locator('.move-toast');
+        const popupText = await popup.innerText();
+        for (const phase of ['✓ Preparing', '✓ Stopping', '◆ Copying', '◇ Starting']) assert.ok(popupText.includes(phase));
+        const bounds = await popup.boundingBox();
+        const dock = await page.locator('.pane').last().locator('.agent-widget').boundingBox();
+        assert.ok(bounds.y + bounds.height <= dock.y, 'Move popup covers the status dock');
       } else {
         for (const label of ['This computer', 'Current home', `Move agent to ${remote}`, 'Stop now']) assert.ok((await page.locator('.machine-menu').innerText()).includes(label));
       }
@@ -781,10 +888,16 @@ try {
       }
     }
     if (html.includes('window')) assert.equal(await page.locator('.window').evaluate(el => getComputedStyle(el).borderRadius), '0px');
-    if (title === 'herdr' || title === 'roaming') {
-      assert.equal((await page.locator('.tabs').boundingBox()).height, geometry.tabs);
+    if (scenes.some(([scene]) => scene === title)) {
+      assert.equal(await page.locator('.tabs').count(), 0);
+      assert.deepEqual(await page.locator('[data-mod-id="spaces-list"] i').allTextContents(), spaceList.map(space => space.name));
+      assert.match(await page.locator(`[data-mod-id="spaces-list"] > [data-mod-id="space-${space.id}"]`).innerText(), /↓3$/);
+      assert.equal(await page.locator('.pane.focused .pane-controls .icon').count(), 4);
+      for (const [id, count] of Object.entries(notices.counts)) {
+        assert.equal(await page.locator(`[data-mod-id="rail-${id}-count"]`).innerText(), String(count));
+      }
       assert.equal((await page.locator('.rail').boundingBox()).width, geometry.rail);
-      assert.equal(await page.locator('.pane').count(), 2);
+      assert.equal(await page.locator('.pane').count(), title === 'herdr-grid' ? 4 : 2);
       const paneWidths = await page.locator('.pane-body').evaluateAll(panes => panes.map(pane => {
         const style = getComputedStyle(pane);
         const right = pane.getBoundingClientRect().right - parseFloat(style.paddingRight);
@@ -817,10 +930,15 @@ try {
       assert.equal(await page.locator('.brand-mark > svg').count(), 1);
       assert.equal(await page.locator('[data-mod-id="settings"]').innerText(), 'Settings');
       assert.ok((await page.locator('.tab, .pill, [data-mod-id="spider-machine-pill"]').evaluateAll(elements => elements.map(el => getComputedStyle(el).borderRadius))).every(radius => radius === '0px'));
-      assert.equal(await page.locator('.rail-cell.selected').count(), title === 'herdr' ? 1 : 0);
+      assert.equal(await page.locator('[data-mod-id="rail-all-pressed"]').count(), title === 'herdr' ? 1 : 0);
+    }
+    if (title === 'herdr-grid') {
+      assert.equal(await page.locator('.notice-panel').count(), 0);
+      assert.match(await page.locator('[data-mod-id="ag-list"]').innerText(), new RegExp(`${guide}\\s+47m`));
     }
     if (title === 'herdr') {
       assert.equal((await page.locator('.notice-panel').boundingBox()).width, geometry.panel);
+      assert.equal(await page.locator('[data-mod-id="finished-toggle-pi-1"]').innerText(), '2 finished');
       const titles = page.locator('[data-mod-id="notifications-list"] > [data-mod-id^="notification-"]');
       assert.deepEqual((await titles.allTextContents()).map(text => text.trim()), notices.rows.map(row => row.name + row.action + row.detail + relativeAge(now - row.at)));
       assert.deepEqual(await titles.locator('i').allTextContents(), notices.rows.map(row => row.name));
@@ -832,9 +950,13 @@ try {
       }
     }
     const text = await page.locator('main').innerText();
+    if (scenes.some(([scene]) => scene === title) || title === 'move-outcomes') {
+      assert.ok(!text.includes(moveSession), 'The move session key must not be visible');
+      assert.doesNotMatch(text, /\bdemo-(?:child|peer|move|transfer)[-\w]*\b/);
+    }
     assert.doesNotMatch(title === 'agents-table' ? text.replace(/\baic(?=\s+task\b)/i, '') : text,
       /\b(?:aic|credits?|budget|no-model|no model yet|gpt|claude|gemini|llama|mistral)\b|\$\d|\/(?:Users|home)\//i);
-    const clipped = await page.locator('.row, .pane-body, .window, .lockup').evaluateAll(elements => elements
+    const clipped = await page.locator('.row, .pane-body, .pane-header, .window, .lockup').evaluateAll(elements => elements
       .filter(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)
       .map(el => [el.className, el.textContent.trim().slice(0, 100), el.clientWidth, el.scrollWidth, el.clientHeight, el.scrollHeight]));
     assert.deepEqual(clipped, [], `${title} has clipped content`);
@@ -889,8 +1011,10 @@ try {
     }
   }
   for (const [name, html, w, h, alt] of values['banner-only'] ? [] : captures) {
-    const png = await capture(name, html, w, h, join(output, `${name}.png`));
-    sheet.push([name, alt, png]);
+    const grid = name === 'herdr-grid';
+    const png = await capture(name, html, w, h, join(grid ? review : output, `${name}.png`));
+    if (['herdr', 'roaming', 'move-outcomes'].includes(name)) await writeFile(join(review, `${name}.png`), png);
+    if (!grid) sheet.push([name, alt, png]);
   }
   if (!values['banner-only']) sheet.push(['decisions-status', 'Decisions and status screens', await readFile(join(output, 'decisions-status.png'))]);
   const sheetStyle = `<style>html{background:#0d1117;color:#e6edf3;font:14px/1.5 system-ui}body{margin:0;padding:24px}

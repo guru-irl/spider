@@ -178,6 +178,7 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
     const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
+      "firstHomeAssigned" in result.value && result.value.firstHomeAssigned === true &&
       result.value.home.state === "running" && result.value.home.moveId === null
       ? "If the session was already running when its first home was assigned, restart it before it can receive intercom messages from other machines."
       : undefined;

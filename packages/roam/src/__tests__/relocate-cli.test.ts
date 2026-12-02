@@ -57,11 +57,25 @@ it.each([false, true])("tells an already-running first-home session to restart f
   const running = result.value;
   if ("stop" in running) throw new Error("Expected a running home");
   const services = { ...f.services, relocate: async () => ({ ok: true as const,
-    value: { ...running, home: { ...home, epoch: 1 }, disposition: "already-home" as const } }) };
+    value: { ...running, home: { ...home, epoch: 1 }, disposition: "already-home" as const, firstHomeAssigned: true as const } }) };
   expect(await runV0Control({ kind: "relocate", session: home.sessionId, machine: "box-a.invalid" },
     config, catalog, services, f.io, { json })).toBe(0);
   const nextStep = json ? JSON.parse(f.out.join("")).value.nextStep : f.out.join("");
   expect(nextStep).toEqual(expect.stringContaining("restart it before it can receive intercom messages from other machines"));
+});
+
+it.each([false, true])("omits restart advice for existing homes and completed moves (json=%s)", async json => {
+  for (const [disposition, moveId] of [["already-home", null], ["already-home", "previous-move"], ["relocated", null]] as const) {
+    const f = fixture();
+    const result = await f.services.relocate({ sessionId: home.sessionId, destinationMachine: box });
+    if (!result.ok || "stop" in result.value) throw new Error("Expected a running home");
+    const services = { ...f.services, relocate: async () => ({ ok: true as const,
+      value: { ...result.value, home: { ...home, moveId: moveId as RelocateId | null }, disposition } }) };
+    expect(await runV0Control({ kind: "relocate", session: home.sessionId, machine: "box-a.invalid" },
+      config, catalog, services, f.io, { json })).toBe(0);
+    expect(f.out.join("")).not.toContain("restart it before it can receive intercom messages from other machines");
+    if (json) expect(JSON.parse(f.out.join("")).value).not.toHaveProperty("nextStep");
+  }
 });
 
 const syncReply = { code: 0 as const, reason: "Synchronization complete", operationId: "", home: null, epoch: null,

@@ -393,6 +393,7 @@
       "packages/host/src/usage/__tests__/ledger-open.test.ts",
       "packages/host/src/usage/__tests__/runtime.test.ts",
       "packages/host/src/usage/__tests__/server-fixture-cache.test.ts",
+      "packages/intercom/src/__tests__/accent-broker.test.ts",
       "packages/intercom/src/__tests__/intercom-build-atomic.test.ts",
       "packages/intercom/src/__tests__/intercom-switchover.test.ts",
       "packages/intercom/src/__tests__/reload-integration.test.ts",

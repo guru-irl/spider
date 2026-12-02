@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
-import { mapRepository, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { mapLegacyRepositoryCheckout, mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { openFreezeJournal } from "../journal";
 import { checkoutName, moveCheckoutPath, resolveMoveCheckout } from "../move-checkout";
 
@@ -21,7 +21,7 @@ async function fixture() {
   const repository = join(global.root, "mapped-repo"); mkdirSync(repository);
   git(repository, ["init", "-q", "--initial-branch=main"]); writeFileSync(join(repository, "tracked.txt"), "original\n");
   git(repository, ["add", "."]); git(repository, ["commit", "-qm", "fixture"]);
-  await mapRepository(global.db, { repoKey: "fixture-repo", path: repository });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: "fixture-repo", path: repository });
   const journal = openFreezeJournal(join(global.root, "roam", "journal.db"));
   const input = { globalDb: global.db, root: global.root, repoKey: "fixture-repo", workspaceId: WORKSPACE, sourceName: "source-checkout", moveId: "move-a", journal,
     git: { run: async (root: string, argv: readonly string[]) => git(root, argv.slice(1)) } };

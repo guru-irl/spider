@@ -2,6 +2,7 @@ import { failureDiagnostic, startMachineMoveSocket } from "./machine-move-socket
 import { randomUUID } from "node:crypto";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
+import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { listStoreKeys } from "./store-inventory";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -255,12 +256,22 @@ export function createMachineIntercom(options: MachineIntercomOptions): MachineI
           if (row && (!originsOnly || row.origin_machine)) { const origin = row.origin_machine || local; if (!isMachineId(origin)) throw new Error("intercom-owner-unavailable"); machines.add(origin); }
         };
         inspect(db);
+        const worktreeLinks = listStoreLinks(db).filter(link => link.key.startsWith("worktree:"));
+        const linkedPaths = new Set(worktreeLinks.map(link => link.file));
+        const linkedKeys = new Set<string>(worktreeLinks.map(link => link.key));
         for (const row of db.prepare("SELECT db_path FROM projects").all() as { db_path: string }[]) {
+          if (linkedPaths.has(row.db_path)) continue;
           let handle: Db | undefined;
           try {
             const stat = lstatSync(row.db_path);
             if (stat.isSymbolicLink() || !stat.isFile() || realpathSync(row.db_path) !== row.db_path || process.getuid && stat.uid !== process.getuid()) throw new Error("intercom-owner-unavailable");
-            handle = openDbReadOnly(row.db_path); if (!handle) throw new Error("intercom-owner-unavailable"); inspect(handle);
+            handle = openDbReadOnly(row.db_path); if (!handle) throw new Error("intercom-owner-unavailable");
+            // Legacy registrations remain evidence only for keys without a link.
+            if (linkedKeys.size && handle.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_meta'").get()) {
+              const key = handle.prepare("SELECT store_key FROM roam_meta WHERE id=1").pluck().get();
+              if (typeof key === "string" && linkedKeys.has(key)) continue;
+            }
+            inspect(handle);
           } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
           finally { handle?.close(); }
         }

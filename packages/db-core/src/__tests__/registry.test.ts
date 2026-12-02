@@ -18,11 +18,7 @@ import * as dbCore from "../db";
 import { ensureStoreLinkSchema } from "../roam/schema";
 
 const defaultGlobalRoot = paths.globalRoot;
-beforeEach(() => {
-  const file = scratchDbPath("global-registry");
-  setGlobalDbPathForTests(file);
-  paths.globalRoot = dirname(file);
-});
+beforeEach(() => setGlobalDbPathForTests(scratchDbPath("global-registry")));
 afterEach(() => { setGlobalDbPathForTests(null); paths.globalRoot = defaultGlobalRoot; vi.unstubAllEnvs(); cleanupScratch(); });
 
 describe("projects registry", () => {
@@ -567,6 +563,7 @@ describe("projects registry", () => {
 function linkedProjectFixture(storage: "private" | "native" = "private") {
   const catalog = openGlobal();
   const root = realpathSync(dirname(catalog.raw.name));
+  paths.globalRoot = root;
   const cwd = join(root, "arrival"), outside = join(root, "outside");
   mkdirSync(cwd); mkdirSync(outside);
   vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
@@ -907,6 +904,7 @@ it("keeps native paths usable when strict store proof fails after a replacement"
 
 it("derives fresh native project paths instead of reopening a stale linked locator from projects", () => {
   const catalog = openGlobal(), root = realpathSync(dirname(catalog.raw.name));
+  paths.globalRoot = root;
   const cwd = join(root, "native-cwd"); mkdirSync(cwd);
   vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
   const file = join(root, "old-context", ".spider", "project.db");
@@ -942,10 +940,10 @@ it("does not derive a database filename from an unverified repo identity", () =>
 });
 
 
-it.each(["box", "unreadable role"] as const)("refuses stale native fallback on a %s", condition => {
+it.each(["a box", "an unreadable role"] as const)("refuses stale native fallback on %s", condition => {
   const { catalog, cwd, root, worktree } = linkedProjectFixture("native");
   const machineId = catalog.prepare("SELECT machine_id FROM roam_meta").pluck().get() as string;
-  if (condition === "box") {
+  if (condition === "a box") {
     claimMachineIdentity(root, machineId);
     writeRoamMachineRole(catalog, { version: 1, role: "box", machineId, hubMachineId: "22222222-2222-4222-8222-222222222222" });
   }
@@ -954,7 +952,7 @@ it.each(["box", "unreadable role"] as const)("refuses stale native fallback on a
   // The role read is a second read-only open after the resolver's snapshot.
   const open = dbCore.openDbReadOnly;
   let calls = 0;
-  const fault = condition === "unreadable role" ? vi.spyOn(dbCore, "openDbReadOnly").mockImplementation(file => {
+  const fault = condition === "an unreadable role" ? vi.spyOn(dbCore, "openDbReadOnly").mockImplementation(file => {
     if (file === catalog.raw.name && ++calls % 2 === 0) throw new Error("role read failed");
     return open(file);
   }) : undefined;

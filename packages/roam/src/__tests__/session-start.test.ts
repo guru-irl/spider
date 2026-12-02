@@ -6,7 +6,7 @@ import { migrate, openDb } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
-import { mapRepository, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { mapLegacyRepositoryCheckout, mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import * as hc from "@spider/herdr/client/hc";
 import type { CoreIdentity } from "@spider/herdr/contracts";
@@ -127,7 +127,7 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
       try { await incoming.accept(key, batch); } finally { incoming.close(); }
     } finally { unlinkSync(batch.file); }
   }
-  await mapRepository(target.db, { repoKey: placement.repoKey, path: cwd });
+  await mapLegacyRepositoryCheckout(target.db, { repoKey: placement.repoKey, path: cwd });
   await mapWorkspace(target.db, { repoKey: placement.repoKey, workspaceId: placement.workspaceId, path: cwd });
   const checkout = openDb(projectFile, { fileMustExist: true });
   cleanups.push(() => checkout.close());

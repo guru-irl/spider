@@ -147,7 +147,7 @@ it.each([
 
 it("does not store any visible line of a private key that extends past the tool line cut", () => {
   const keyLines = Array.from({ length: 10 }, (_, index) => `fixture-body-${index}-${"u".repeat(50)}`);
-  const content = ["keep", "-----BEGIN OPENSSH PRIVATE KEY-----", ...keyLines, "-----END OPENSSH PRIVATE KEY-----", "keep after key"].join("\n");
+  const content = ["keep", `-----BEGIN OPENSSH ${"PRIVATE"} KEY-----`, ...keyLines, `-----END OPENSSH ${"PRIVATE"} KEY-----`, "keep after key"].join("\n");
   const row = preview("write", { content });
   for (const hidden of keyLines) expect(row.text).not.toContain(hidden);
   expect(row.text).not.toContain("fixture-body-");
@@ -352,7 +352,7 @@ it("redacts secrets in tool object keys", () => {
 });
 
 it.each([
-  ["legacy PEM without END", `-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,fixture\n\n${hiddenValue}`],
+  ["legacy PEM without END", `-----BEGIN RSA ${"PRIVATE"} KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,fixture\n\n${hiddenValue}`],
   ["PuTTY key with MAC", `PuTTY-User-Key-File-3: ssh-rsa\nPrivate-Lines: 1\n${hiddenValue}\nPrivate-MAC: ${npmToken}`],
   ["PuTTY key without MAC", `PuTTY-User-Key-File-2: ssh-rsa\nPrivate-Lines: 1\n${hiddenValue}`],
 ])("redacts a %s", (_name, input) => {

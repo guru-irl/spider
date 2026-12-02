@@ -1,16 +1,113 @@
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { INTERCOM_LINK_FEATURE, type RosterRow } from "../roam-link.js";
-import { V0_INTERCOM_BYTES } from "../roam-v0.js";
+import { decodeBoxToHubLinkOperation, decodeHubLinkDelivery, INTERCOM_LINK_FEATURE,
+  label, type HubLinkDelivery, type LinkOutcome, type PinnedEndpoint, type RosterRow,
+} from "../roam-link.js";
+import { V0_ASK_MAX_MS, V0_INTERCOM_BYTES, v0TextFits } from "../roam-v0.js";
 import { createMessageReader, writeMessage } from "./framing.js";
 import { isPrivateBrokerHealth, privateBroker, samePrivateBroker } from "./roam-v0-client.js";
 import {
-  isLinkIdentifier, LINK_BROKER_MS, parseLinkBrokerReply, parseLinkBrokerRequest,
-  type LinkBrokerFrame, type LinkBrokerReply, type LinkBrokerRequest,
+  isLinkIdentifier, isPinnedEndpoint, LINK_BROKER_MS, parseLinkBrokerReply, parseLinkBrokerRequest,
+  type LinkBrokerFrame as DiscoveryFrame, type LinkBrokerReply as DiscoveryReply, type LinkBrokerRequest as DiscoveryRequest,
 } from "./protocol.js";
 
-export type { LinkBrokerReply, LinkBrokerRequest } from "./protocol.js";
+type ResidentFenceRequest = ({ kind: "fenceResident" } | { kind: "unfenceResident" }) & { sessionId: string; fenceId: string };
+type DeliveryRequest = { kind: "deliver"; delivery: HubLinkDelivery };
+type WaitAskRequest = { kind: "waitAsk"; askId: string; asker: PinnedEndpoint; recipient: PinnedEndpoint; timeoutMs: number };
+type GrantRequest = { kind: "getReplyGrant"; askId: string; recipient: PinnedEndpoint };
+export type LinkAskOutcome = { kind: "no_reply" | "unknown"; id: string }
+  | { kind: "replied"; id: string; replyId: string; text: string; originLabel: string };
+export type LinkReplyGrant = { asker: PinnedEndpoint; recipient: PinnedEndpoint; remainingMs: number };
+type PrivateOperation = ResidentFenceRequest | DeliveryRequest | WaitAskRequest | GrantRequest;
+type PrivateHeader = { type: "roam_link"; requestId: string; deadlineMs: number };
+export type LinkBrokerFrame = DiscoveryFrame | (PrivateOperation & PrivateHeader);
+export type LinkBrokerRequest = DiscoveryRequest | (PrivateOperation & { deadlineMs?: number; expectedBrokerInstanceId?: string });
+export type LinkBrokerReply = DiscoveryReply
+  | { kind: "residentFence"; sessionId: string; fenceId: string; ok: boolean }
+  | { kind: "delivery"; outcome: LinkOutcome }
+  | { kind: "askResult"; outcome: LinkAskOutcome }
+  | ({ kind: "replyGrant" } & LinkReplyGrant);
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function exact(value: Record<string, unknown>, fields: readonly string[]): boolean {
+  return Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+}
+
+export function samePinnedEndpoint(left: PinnedEndpoint, right: PinnedEndpoint): boolean {
+  return left.machineId === right.machineId && left.sessionId === right.sessionId && left.scopeId === right.scopeId &&
+    left.endpointEpoch === right.endpointEpoch && left.pin.kind === right.pin.kind &&
+    (left.pin.kind === "resident" || right.pin.kind === "homed" && left.pin.homeEpoch === right.pin.homeEpoch);
+}
+
+/** These operations are for trusted callers on the negotiated private socket only. */
+export function parsePrivateLinkRequest(value: unknown): LinkBrokerFrame | null {
+  if (!record(value) || value.type !== "roam_link" || !isLinkIdentifier(value.requestId, 48) ||
+      !Number.isSafeInteger(value.deadlineMs) || Number(value.deadlineMs) < 1 || Number(value.deadlineMs) > LINK_BROKER_MS) return null;
+  const base = ["type", "requestId", "deadlineMs", "kind"];
+  if (value.kind === "fenceResident" || value.kind === "unfenceResident") {
+    return exact(value, [...base, "sessionId", "fenceId"]) && isLinkIdentifier(value.sessionId) && isLinkIdentifier(value.fenceId)
+      ? value as LinkBrokerFrame : null;
+  }
+  if (value.kind === "deliver") {
+    try {
+      return exact(value, [...base, "delivery"]) && decodeHubLinkDelivery(value.delivery) &&
+        Buffer.byteLength(JSON.stringify(value), "utf8") + 4 <= V0_INTERCOM_BYTES ? value as LinkBrokerFrame : null;
+    } catch { return null; }
+  }
+  if (value.kind === "waitAsk") {
+    return exact(value, [...base, "askId", "asker", "recipient", "timeoutMs"]) && isLinkIdentifier(value.askId) &&
+      isPinnedEndpoint(value.asker) && isPinnedEndpoint(value.recipient) &&
+      value.asker.machineId !== value.recipient.machineId && value.asker.scopeId === value.recipient.scopeId &&
+      Number.isSafeInteger(value.timeoutMs) && Number(value.timeoutMs) > 0 && Number(value.timeoutMs) <= V0_ASK_MAX_MS
+      ? value as LinkBrokerFrame : null;
+  }
+  if (value.kind === "getReplyGrant") {
+    return exact(value, [...base, "askId", "recipient"]) && isLinkIdentifier(value.askId) && isPinnedEndpoint(value.recipient)
+      ? value as LinkBrokerFrame : null;
+  }
+  return parseLinkBrokerRequest(value);
+}
+
+function privateReply(value: unknown, request: Exclude<LinkBrokerRequest, { kind: "ready" }>, requestId: string): LinkBrokerReply | null {
+  const discovery = parseLinkBrokerReply(value);
+  if (discovery && discovery.requestId === requestId) {
+    const { type: _type, requestId: _id, ...result } = discovery;
+    return checkReply(request, result);
+  }
+  if (!record(value) || value.type !== "roam_link_result" || value.requestId !== requestId) return null;
+  const base = ["type", "requestId", "kind"];
+  if (request.kind === "fenceResident" || request.kind === "unfenceResident") {
+    if (value.kind !== "residentFence" || !exact(value, [...base, "sessionId", "fenceId", "ok"]) ||
+        value.sessionId !== request.sessionId || value.fenceId !== request.fenceId || typeof value.ok !== "boolean") return null;
+    return { kind: "residentFence", sessionId: request.sessionId, fenceId: request.fenceId, ok: value.ok };
+  }
+  if (request.kind === "deliver" && value.kind === "delivery" && exact(value, [...base, "outcome"])) {
+    const delivery = request.delivery;
+    const decoded = decodeBoxToHubLinkOperation({ kind: "result", for: "deliver", machineId: delivery.target.machineId,
+      generation: delivery.generation, operationId: delivery.operationId, outcome: value.outcome });
+    if (decoded?.kind === "result" && decoded.for === "deliver" && decoded.outcome.id === delivery.message.id)
+      return { kind: "delivery", outcome: decoded.outcome };
+  }
+  if (request.kind === "waitAsk" && value.kind === "askResult" && exact(value, [...base, "outcome"])) {
+    const outcome = value.outcome;
+    if (!record(outcome) || outcome.id !== request.askId) return null;
+    if ((outcome.kind === "no_reply" || outcome.kind === "unknown") && exact(outcome, ["kind", "id"]))
+      return { kind: "askResult", outcome: { kind: outcome.kind, id: request.askId } };
+    if (outcome.kind === "replied" && exact(outcome, ["kind", "id", "replyId", "text", "originLabel"]) &&
+        isLinkIdentifier(outcome.replyId) && v0TextFits(outcome.text) && label(outcome.originLabel))
+      return { kind: "askResult", outcome: { kind: "replied", id: request.askId, replyId: outcome.replyId,
+        text: outcome.text, originLabel: outcome.originLabel } };
+  }
+  if (request.kind === "getReplyGrant" && value.kind === "replyGrant" && exact(value, [...base, "asker", "recipient", "remainingMs"]) &&
+      isPinnedEndpoint(value.asker) && isPinnedEndpoint(value.recipient) && samePinnedEndpoint(value.recipient, request.recipient) &&
+      value.asker.scopeId === value.recipient.scopeId && value.asker.machineId !== value.recipient.machineId &&
+      typeof value.remainingMs === "number" && Number.isSafeInteger(value.remainingMs) && value.remainingMs > 0 && value.remainingMs <= V0_ASK_MAX_MS)
+    return { kind: "replyGrant", asker: value.asker, recipient: value.recipient, remainingMs: value.remainingMs };
+  return null;
+}
 
 function ordered(rows: RosterRow[], cursor?: string): boolean {
   let previous = cursor;
@@ -36,6 +133,7 @@ function checkReply(request: Exclude<LinkBrokerRequest, { kind: "ready" }>, resu
       if (!result.complete && !result.rows.length && request.cursor !== undefined) return incomplete;
       if (!result.complete && (result.rows.length ? result.nextCursor !== result.rows.at(-1)!.sessionId : result.nextCursor !== null)) return incomplete;
       return result;
+    default: return incomplete;
   }
 }
 
@@ -45,7 +143,18 @@ function operationFrame(request: Exclude<LinkBrokerRequest, { kind: "ready" }>, 
 }
 
 /** Never starts a broker or retries an operation after sending it. Negotiated links pass the probed instance ID. */
-export async function requestLinkBroker(agentDir: string, request: LinkBrokerRequest, signal?: AbortSignal): Promise<LinkBrokerReply> {
+export function requestLinkBroker(agentDir: string, request: Exclude<LinkBrokerRequest, { kind: "waitAsk" }>, signal?: AbortSignal): Promise<LinkBrokerReply> {
+  return requestPrivateLinkBroker(agentDir, request, signal);
+}
+
+/** Start handoff only after the receiving broker confirms its waiter is installed. */
+export function waitForLinkReply(agentDir: string, request: Omit<WaitAskRequest, "kind"> & { deadlineMs?: number; expectedBrokerInstanceId?: string },
+  onWaiting: () => void, signal?: AbortSignal): Promise<LinkBrokerReply> {
+  return requestPrivateLinkBroker(agentDir, { ...request, kind: "waitAsk" }, signal, onWaiting);
+}
+
+async function requestPrivateLinkBroker(agentDir: string, request: LinkBrokerRequest, signal?: AbortSignal,
+  onWaiting?: () => void): Promise<LinkBrokerReply> {
   const startedAt = performance.now();
   const invalid: LinkBrokerReply = { kind: "refused", code: "invalid" };
   const unreachable: LinkBrokerReply = { kind: "refused", code: "unreachable" };
@@ -55,18 +164,19 @@ export async function requestLinkBroker(agentDir: string, request: LinkBrokerReq
   if (!Number.isSafeInteger(budgetMs) || budgetMs < 1 || budgetMs > LINK_BROKER_MS) return invalid;
   const requestId = randomUUID();
   if (request.kind !== "ready" && (request.expectedBrokerInstanceId !== undefined && !isLinkIdentifier(request.expectedBrokerInstanceId) ||
-      !parseLinkBrokerRequest(operationFrame(request, requestId, budgetMs)))) return invalid;
+      !parsePrivateLinkRequest(operationFrame(request, requestId, budgetMs)))) return invalid;
   if (signal?.aborted) return unreachable;
   let broker: ReturnType<typeof privateBroker>;
   try { broker = privateBroker(agentDir); } catch { return unreachable; }
   if (!broker) return { kind: "refused", code: "unauthorized" };
 
-  const deadline = startedAt + budgetMs, healthId = randomUUID();
+  let deadline = startedAt + budgetMs;
+  const healthId = randomUUID();
   const initialRemainingMs = Math.floor(deadline - performance.now());
   if (initialRemainingMs < 1) return unreachable;
   return new Promise(resolve => {
     const socket = net.connect(broker.path);
-    let sent = false, settled = false;
+    let sent = false, settled = false, waiting = false;
     const finish = (result: LinkBrokerReply) => {
       if (settled) return;
       settled = true;
@@ -75,8 +185,12 @@ export async function requestLinkBroker(agentDir: string, request: LinkBrokerReq
       socket.destroy();
       resolve(result);
     };
-    const onAbort = () => finish(unreachable);
-    const timer = setTimeout(onAbort, initialRemainingMs);
+    const interrupted = (): LinkBrokerReply => sent && request.kind === "deliver"
+      ? { kind: "delivery", outcome: { kind: "unknown", id: request.delivery.message.id } }
+      : waiting && request.kind === "waitAsk" ? { kind: "askResult", outcome: { kind: "unknown", id: request.askId } }
+        : unreachable;
+    const onAbort = () => finish(interrupted());
+    let timer = setTimeout(onAbort, initialRemainingMs);
     timer.unref();
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) { onAbort(); return; }
@@ -105,20 +219,35 @@ export async function requestLinkBroker(agentDir: string, request: LinkBrokerReq
         const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs < 1) { onAbort(); return; }
         const outbound = operationFrame(request, requestId, remainingMs);
-        if (!parseLinkBrokerRequest(outbound)) { finish(invalid); return; }
+        if (!parsePrivateLinkRequest(outbound)) { finish(invalid); return; }
         sent = true;
         try { writeMessage(socket, outbound); } catch { onAbort(); }
         return;
       }
-      const frame = parseLinkBrokerReply(value);
-      if (!frame || frame.requestId !== requestId || request.kind === "ready") { finish(invalid); return; }
+      if (request.kind === "ready") { finish(invalid); return; }
       if (performance.now() >= deadline) { onAbort(); return; }
+      if (request.kind === "waitAsk" && !waiting && record(value) && value.type === "roam_link_result" &&
+          value.requestId === requestId && value.kind === "waiting" && value.id === request.askId &&
+          exact(value, ["type", "requestId", "kind", "id"])) {
+        waiting = true;
+        clearTimeout(timer);
+        // Allow the broker time to return the result it produces at its deadline.
+        const resultBudget = request.timeoutMs + 250;
+        deadline = performance.now() + resultBudget;
+        timer = setTimeout(onAbort, resultBudget);
+        timer.unref();
+        try { onWaiting?.(); } catch { onAbort(); }
+        return;
+      }
+      const frame = privateReply(value, request, requestId);
+      if (!frame || frame.kind === "askResult" && !waiting) {
+        finish(request.kind === "deliver" || waiting ? interrupted() : invalid); return;
+      }
       if (request.kind === "rosterPage" && request.maxBytes !== undefined &&
           Buffer.byteLength(JSON.stringify(value), "utf8") + 4 > request.maxBytes) {
         finish({ kind: "refused", code: "incomplete" }); return;
       }
-      const { type: _type, requestId: _id, ...result } = frame;
-      finish(checkReply(request, result));
+      finish(frame);
     }, onAbort, V0_INTERCOM_BYTES));
   });
 }

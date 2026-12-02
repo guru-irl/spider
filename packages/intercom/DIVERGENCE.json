@@ -44,9 +44,21 @@
       "upstreamHash": null
     },
     {
+      "path": "broker/resident-fences.ts",
+      "task": "3.6a-4",
+      "reason": "Persist local resident delivery fences before first-home assignment.",
+      "upstreamHash": null
+    },
+    {
       "path": "broker/roam-link-client.ts",
       "task": "3.6a",
       "reason": "Call the private broker for negotiated intercom endpoint lookup and rechecks.",
+      "upstreamHash": null
+    },
+    {
+      "path": "broker/roam-link-fixture.ts",
+      "task": "3.6a-4",
+      "reason": "Share private broker and catalog setup between negotiated delivery tests.",
       "upstreamHash": null
     },
     {

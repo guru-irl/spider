@@ -68,6 +68,7 @@ interface ContextRelocateFixture {
   cwd: string;
   bound: string;
   arrival: string;
+  boxHome: string;
   boxAgent: string;
   boxTranscript: string;
   file: string;
@@ -79,6 +80,7 @@ interface ContextRelocateFixture {
   launches: string[];
   stops: { machine: string; timeoutMs: number | undefined }[];
   onBox<T>(run: () => Promise<T>): Promise<T>;
+  setBoxAgentEnv(value: string | undefined): void;
   beforeSpawn(run: () => void): void;
   now(): number;
   moveJournal: RelocateJournal;
@@ -163,8 +165,8 @@ function writeWhole(file: string, value: string | Buffer) {
   renameSync(`${file}.new`, file);
 }
 
-export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false }: {
-  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean;
+export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false, siblingAgent = false }: {
+  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean; siblingAgent?: boolean;
 } = {}): Promise<ContextRelocateFixture> {
   if (stopped && baseline) throw new Error("Visited snapshots start running");
   const caseRoot = fixtureRoot("mv-");
@@ -186,7 +188,8 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
     copyFileSync(join(baseline.directory, file), target, constants.COPYFILE_FICLONE);
   }
   function replica(name: "hub" | "box", machineId: string): FixtureReplica {
-    const root = mkdirPath(join(caseRoot, name));
+    const home = mkdirPath(join(caseRoot, name));
+    const root = name === "box" ? mkdirPath(join(home, "global")) : home;
     const db = openDb(join(root, "store.db"));
     cleanup.push(() => db.close());
     migrate(db, "global", { machineId, globalRoot: root });
@@ -194,15 +197,19 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
     return { root, db, machineId };
   }
   const hub = replica("hub", mac), box = replica("box", destination);
-  const hubHome = join(hub.root, "home"), boxHome = join(box.root, "home");
+  const hubHome = join(hub.root, "home"), boxHome = dirname(box.root);
   const cwd = join(hubHome, "src", "arrival"), bound = join(hubHome, "bound-context");
   const arrival = join(boxHome, "src", "arrival"), boxParent = join(boxHome, "src");
-  const hubAgent = join(hub.root, "agent"), boxAgent = join(box.root, "agent");
+  const hubAgent = join(hub.root, "agent"), boxAgent = join(siblingAgent ? boxHome : box.root, "agent");
   const file = join(hubAgent, "sessions", "native", `first_${id}.jsonl`);
   const boxTranscript = join(boxAgent, "sessions", "roaming", `${id}.jsonl`);
   const originalFolder = identity(mkdirPath(cwd));
   const state = mkdirPath(join(bound, ".spider"));
   mkdirPath(boxParent); mkdirPath(join(boxAgent, "sessions")); mkdirPath(join(hubAgent, "sessions", "native"));
+  mkdirPath(join(box.root, "herdr"));
+  writeWhole(join(box.root, "herdr", "config.json"), JSON.stringify({ mode: "core-only",
+    core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: box.root,
+    agentDirectory: boxAgent, shellRc: "/fixture/shell", machines: [] }));
   writeFileSync(join(cwd, "source-only.txt"), "keep on the hub\n");
   const stamp = "2020-01-01T00:00:00Z";
   const body = JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: stamp,
@@ -321,13 +328,15 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
   }
   cleanup.push(() => { for (const handle of immediates) clearImmediate(handle); immediates.clear(); timers.clear(); });
   let hook: BoxHook | undefined;
+  let boxAgentEnv: string | undefined = boxAgent;
   let inBox = false;
   async function withBoxEnv<T>(run: () => Promise<T>): Promise<T> {
     if (inBox) throw new Error("box calls overlap; process.env is shared");
     inBox = true;
     const before = { HOME: process.env.HOME, PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR, SPIDER_GLOBAL_ROOT: process.env.SPIDER_GLOBAL_ROOT };
     process.env.HOME = boxHome;
-    process.env.PI_CODING_AGENT_DIR = boxAgent;
+    if (boxAgentEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = boxAgentEnv;
     process.env.SPIDER_GLOBAL_ROOT = box.root;
     paths.globalRoot = box.root;
     setGlobalDbPathForTests(box.db.raw.name);
@@ -484,9 +493,9 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
       box.db.prepare("UPDATE roam_meta SET importing=0").run();
     }).immediate();
   }
-  return { runtime, target, hub, box, config, cwd, bound, arrival, boxAgent, boxTranscript, file, body, originalFolder, project, repo, calls, launches, approve,
+  return { runtime, target, hub, box, config, cwd, bound, arrival, boxHome, boxAgent, boxTranscript, file, body, originalFolder, project, repo, calls, launches, approve,
     moveJournal: createRelocateJournal(runtime.options.journal, mac), stopStore, membership, writeBoxHome, stops,
-    onBox: withBoxEnv, now: clock.now, beforeSpawn(run) { beforeSpawn = run; },
+    onBox: withBoxEnv, setBoxAgentEnv(value) { boxAgentEnv = value; }, now: clock.now, beforeSpawn(run) { beforeSpawn = run; },
     holdArrivalObservation() { observeArrival = false; }, observeArrival() { observeArrival = true; advance(1); }, advance,
     setBoxEnabled(enabled: boolean) { Object.assign(boxConfig, { enabled }); },
     faultAtCommit(fault: "before" | "after") {

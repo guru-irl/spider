@@ -16,6 +16,44 @@ function nodes(node: any): any[] {
 }
 
 describe('generated glass layout', () => {
+  it('adds extension blocks after the spider block and only when the rail is enabled', async () => {
+    const stock = await source();
+    const railEntries = [
+      { mod: 'notes-panel', name: 'Notes', icon: 'icons/notes.svg', props: { section: 'work' }, badge: '~/notes-count.json' },
+      { mod: 'reading-panel', name: 'Reading', icon: 'book.svg' },
+    ];
+    const layout = nodes(buildGlassLayout(stock, { ...names, rail: 'spider-rail', railEntries, props: { rail: { modId: 'spider-rail' } } }));
+    expect(layout.find(node => node.id === 'panel-body').children.slice(-3)).toEqual([
+      { id: 'spider', type: 'block', content: { mod: 'spider-panel', props: { rail: true } } },
+      { id: 'ext-notes-panel', type: 'block', content: { mod: 'notes-panel', props: { section: 'work' } } },
+      { id: 'ext-reading-panel', type: 'block', content: { mod: 'reading-panel' } },
+    ]);
+    expect(layout.find(node => node.id === 'notification-rail').content.props).toEqual({ modId: 'spider-rail', entries: [
+      { id: 'ext-notes-panel', name: 'Notes', icon: 'mods/notes-panel/icons/notes.svg', badge: '~/notes-count.json' },
+      { id: 'ext-reading-panel', name: 'Reading', icon: 'mods/reading-panel/book.svg' },
+    ] });
+    expect(buildGlassLayout(stock, { ...names, railEntries })).toEqual(buildGlassLayout(stock, names));
+  });
+
+  it('rebuilds the registered blocks from stock, updating and removing without duplicates', async () => {
+    const stock = await source(), config = { ...names, rail: 'spider-rail' };
+    const entry = { mod: 'notes-panel', name: 'Notes', icon: 'notes.svg' };
+    const first = buildGlassLayout(stock, { ...config, railEntries: [entry] });
+    expect(buildGlassLayout(stock, { ...config, railEntries: [entry] }, first)).toEqual(first);
+    const edited = buildGlassLayout(stock, { ...config, railEntries: [{ ...entry, name: 'Work notes', props: { section: 'work' } }] }, first);
+    expect(nodes(edited).filter(node => node.id === 'ext-notes-panel')).toEqual([
+      { id: 'ext-notes-panel', type: 'block', content: { mod: 'notes-panel', props: { section: 'work' } } },
+    ]);
+    expect(nodes(edited).find(node => node.id === 'notification-rail').content.props.entries[0].name).toBe('Work notes');
+    expect(buildGlassLayout(stock, { ...config, railEntries: [] }, edited)).toEqual(buildGlassLayout(stock, config));
+    expect(nodes(buildGlassLayout(stock, config)).find(node => node.id === 'notification-rail').content.props).toEqual({});
+  });
+
+  it('rejects a reserved extension ID in the source layout', async () => {
+    const stock = await source();
+    stock.children.push({ id: 'ext-notes-panel', type: 'block', content: { mod: 'notes-panel' } });
+    expect(() => buildGlassLayout(stock, { ...names, rail: 'spider-rail' })).toThrow(/stage from current main/);
+  });
   it('defaults explicit terminal cell backgrounds to 60% opacity', async () => {
     expect(buildGlassLayout(await source(), { ...names, release: '0.1.18' }).cell_background_opacity).toBe(0.6);
   });

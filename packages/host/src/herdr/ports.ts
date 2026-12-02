@@ -32,6 +32,7 @@ import { applyLookPatches, selectLookPatches, applyModPatches, hasNativeLookFeat
 import { notificationAgentPatches } from '@spider/herdr/look/notification-patches';
 import { applyCrossMachinePatches, crossMachineKinds, selectCrossMachinePatches, type CrossMachineLookRecipe } from '@spider/herdr/look/cross-machine';
 import { buildGlassLayout } from '@spider/herdr/look/layout';
+import { inspectRailEntries, readRailEntries } from '@spider/herdr/look/rail-entries';
 import { LEGACY_SPIDER_LAYOUT_KEYS, SPIDER_LAYOUT, SPIDER_LAYOUT_KEYS, layoutSelectionPath, spiderLayoutPath } from '@spider/herdr/look/names';
 import { readLayoutSelection } from '@spider/herdr/setup/layout-rename';
 import { prepareFonts } from '@spider/herdr/look/fonts';
@@ -763,7 +764,8 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     }
     const rail = 'spider-rail';
     if (!context.modProps.some(copy => copy.props.modId === rail && resolve(copy.directory) === resolve(request.config.app.home, 'mods', rail))) throw new HerdrError('missing-mod-id', 'Rail needs validated installed mod props');
-    const layout = buildGlassLayout(current, { release: appVersion, menu: patched.menu?.name, windowBlur: request.config.look?.windowBlur, agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', rail, chrome: 'spider-chrome', toast: toast.length ? 'spider-toast' : undefined, bodyFont: fonts.families.body, autoHideTabs: request.config.look?.autoHideTabs, props: { ...props, spider: props.panel } }, previous);
+    const railEntries = inspection ? [] : (await readRailEntries(request.config.app.home, modNames(patches, toast.length > 0).map(name => `spider-${name}`))).entries;
+    const layout = buildGlassLayout(current, { release: appVersion, menu: patched.menu?.name, windowBlur: request.config.look?.windowBlur, agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', rail, railEntries, chrome: 'spider-chrome', toast: toast.length ? 'spider-toast' : undefined, bodyFont: fonts.families.body, autoHideTabs: request.config.look?.autoHideTabs, props: { ...props, spider: props.panel } }, previous);
     files.push({ path: layoutPath, bytes: Buffer.from(JSON.stringify(layout, null, 2)), observedTargetHash: installedLayout.hash });
     files.push(...await railFiles(request.config.app.home));
     for (const font of fonts.files) files.push({ path: join(request.config.app.home, 'fonts', font.fileName), bytes: font.bytes });
@@ -1049,7 +1051,18 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         type LayoutContent = { mod?: string; props?: unknown; pane?: { header?: { content?: LayoutContent } } };
         const contents = (root: unknown) => {
           const found = new Map<string, unknown[]>();
-          const content = (value: LayoutContent | undefined) => { if (value?.mod) found.set(value.mod, [...found.get(value.mod) ?? [], value.props]); if (value?.pane?.header?.content) content(value.pane.header.content); };
+          const content = (value: LayoutContent | undefined) => {
+            if (value?.mod) {
+              let props = value.props;
+              // Rail registrations can drift without invalidating the core layout.
+              if (value.mod === 'spider-rail' && props && typeof props === 'object' && !Array.isArray(props)) {
+                const { entries: _entries, ...core } = props as Record<string, unknown>;
+                props = core;
+              }
+              found.set(value.mod, [...found.get(value.mod) ?? [], props]);
+            }
+            if (value?.pane?.header?.content) content(value.pane.header.content);
+          };
           const walk = (node: { content?: LayoutContent; children?: unknown[] }) => { content(node.content); for (const child of node.children ?? []) walk(child as typeof node); };
           walk(root as Parameters<typeof walk>[0]); return found;
         };
@@ -1067,8 +1080,9 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           { item, code: 'native-sound-policy', message: settings.sounds?.enabled === true ? 'Native automatic sounds are enabled by the user.' : settings.sounds?.enabled === false ? (hasToast ? 'Native automatic sounds are disabled and the derived toast is selected.' : 'Native automatic sounds are disabled; stock automatic toasts can still appear.') : 'Native automatic sound setting is not available.' },
           { item, code: 'intentional-sound-policy', message: `Intentional notification sounds are ${request.config.notifications?.sound === false ? 'disabled' : 'enabled'}.` },
         ];
-        if (activeLayout === undefined) return { failures: [], information, warnings: [{ item, code: 'inspection-unavailable', message: 'Installed layout and theme are valid; Herdr has not saved an active layout in shared.json', repair: 'Check the layout picker in Herdr, then rerun doctor.' }] };
-        return { failures: [], information };
+        const warnings = await inspectRailEntries(request.config.app.home, context.modProps.map(copy => copy.props.modId), layout);
+        if (activeLayout === undefined) warnings.push({ item, code: 'inspection-unavailable', message: 'Installed layout and theme are valid; Herdr has not saved an active layout in shared.json', repair: 'Check the layout picker in Herdr, then rerun doctor.' });
+        return { failures: [], information, ...(warnings.length ? { warnings } : {}) };
       }
       if (item === 'keys') {
         const keyPath = join(request.config.app.home, 'keys.json'), keyBytes = (await snapshot(keyPath)).bytes;

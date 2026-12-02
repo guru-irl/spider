@@ -142,8 +142,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     } catch (error) {
       if (error instanceof SyncFailure || error instanceof MovePeerRefusal) throw error;
       const peerFailure = peerFailureReason(error);
-      if (peerFailure) throw new SyncFailure(1, peerFailure, id, undefined, undefined, error);
-      throw new SyncFailure(3, "Peer operation is pending reconciliation", id, undefined, undefined, error);
+      const operationKind = move ? kind : undefined;
+      if (peerFailure) throw new SyncFailure(1, peerFailure, id, undefined, operationKind, error);
+      throw new SyncFailure(3, "Peer operation is pending reconciliation", id, undefined, operationKind, error);
     }
     assertNotRevoked(peer);
     if (!object(decoded) || ![0, 1, 2, 3].includes(decoded.code as number) || decoded.operationId !== id) throw new SyncFailure(1, "Invalid peer outcome");

@@ -197,7 +197,7 @@ it("records a sanitized cause when destination store synchronization fails", asy
   expect(result).toMatchObject({ ok: false, step: "push-destination", home: { state: "moving" }, refusal: { code: "transfer-failed" } });
   if (result.ok || !result.moveId) throw new Error("Expected a persisted move refusal");
   expect(f.runtime.options.journal.read(result.moveId)).toContainEqual({ action: "relocate-push-error", result: {
-    name: "Error", code: 3, message: "Peer operation is pending reconciliation",
+    name: "Error", code: 3, message: "Peer operation is pending reconciliation", operationKind: "cursor",
     cause: { name: "Error", code: "invalid-cli-deadline", message: "[private error message omitted]" },
   } });
 });
@@ -213,7 +213,7 @@ it("journals the agent cause code when a scoped store refuses import", async () 
   expect(result).toMatchObject({ ok: false, step: "push-destination", home: { state: "moving" }, refusal: { code: "transfer-failed" } });
   if (result.ok || !result.moveId) throw new Error("Expected a persisted move refusal");
   expect(f.runtime.options.journal.read(result.moveId)).toContainEqual({ action: "relocate-push-error", result: {
-    name: "Error", code: 1, message: "agent-operation-failed", causeCode: "SQLITE_READONLY",
+    name: "Error", code: 1, message: "agent-operation-failed", operationKind: "import", causeCode: "SQLITE_READONLY",
   } });
   expect(f.launches).toEqual([]);
 });

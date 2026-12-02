@@ -8,7 +8,7 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
-import { safeCauseCode } from "../cause-codes";
+import { safeAgentOperationKind, safeCauseCode } from "../cause-codes";
 import { MovePeerRefusal } from "../peer-errors";
 import type { CallOptions, Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
@@ -107,8 +107,10 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const moveFailure = (error: unknown, fallback: ReturnType<typeof refusal>) => error instanceof MoveRefusal
     ? refusal(error.code as V0RefusalCode, error.message) : fallback;
   function transferFailure(moveId: RelocateId, direction: "pull" | "push", error: unknown, fallback: string) {
-    const causeCode = error && typeof error === "object" && "causeCode" in error ? safeCauseCode(error.causeCode) : undefined;
-    try { options.journal.record(moveId, `relocate-${direction}-error`, { ...errorDiagnostic(error), ...(causeCode && { causeCode }) }); }
+    const detail = error && typeof error === "object" ? error as { causeCode?: unknown; operationKind?: unknown } : {};
+    const causeCode = safeCauseCode(detail.causeCode), operationKind = safeAgentOperationKind(detail.operationKind);
+    try { options.journal.record(moveId, `relocate-${direction}-error`, { ...errorDiagnostic(error),
+      ...(causeCode && { causeCode }), ...(operationKind && { operationKind }) }); }
     catch { /* A diagnostic cannot replace the original refusal. */ }
     if (error instanceof MovePeerRefusal)
       return refusal(error.code, error.message, "Resolve the refusal on the box before resuming the move.");

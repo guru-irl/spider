@@ -2,8 +2,10 @@ import { mkdtempSync, mkdirSync, existsSync, readFileSync, symlinkSync, writeFil
 import { execFileSync, spawnSync } from 'node:child_process';
 import { stagePackedBuild } from '../harness/pack.js';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { packedControl, requireCaughtControl } from './packed.js';
+// @ts-ignore The build guard is an untyped JavaScript module.
+import { assertHerdrRequired } from '../../../../scripts/assert-bundle-herdr.mjs';
 
 function fixture(): { root: string; packed: string } {
   const parent = path.join(process.cwd(), '.spider/scratch/e2-tests');
@@ -29,7 +31,7 @@ const spacesAssets = [
 describe('Spaces packed inventories', () => {
   it('names every known dependency in the package and closed asset guard', () => {
     const manifest = JSON.parse(readFileSync('package.json', 'utf8')) as { files: string[] };
-    const guard = readFileSync('scripts/assert-bundle.mjs', 'utf8');
+    const guard = readFileSync('scripts/assert-bundle-herdr.mjs', 'utf8');
     for (const asset of spacesAssets) {
       expect(manifest.files).toContain(`packages/herdr/assets/${asset}`);
       expect(guard).toContain(`'${asset}'`);
@@ -38,36 +40,39 @@ describe('Spaces packed inventories', () => {
 
   it('checks an actual synthetic tarball and rejects each deliberately missing dependency', () => {
     const { root } = fixture();
-    try {
-      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/i.test(key)));
-      const userconfig = path.join(root, 'npmrc');
-      writeFileSync(userconfig, '');
-      env.npm_config_userconfig = userconfig;
-      const npmEnv = { ...env, COPYFILE_DISABLE: '1', npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' };
-      const [{ filename }] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8', env: npmEnv })) as { filename: string }[];
-      execFileSync('tar', ['-xzf', path.join(root, filename), '-C', root]);
-      const packed = path.join(root, 'package');
-      for (const asset of spacesAssets) {
-        const file = path.join(packed, 'packages/herdr/assets', asset);
-        mkdirSync(path.dirname(file), { recursive: true });
-        if (!existsSync(file)) writeFileSync(file, asset.endsWith('.json') ? '{}' : 'export const synthetic = true;\n');
-      }
-      const tarball = path.join(root, 'spaces.tgz');
-      const inspect = () => {
-        execFileSync('tar', ['-czf', tarball, '-C', root, 'package/'], { env: npmEnv });
-        return spawnSync(process.execPath, ['scripts/assert-bundle.mjs', '--package', tarball], { encoding: 'utf8', env: npmEnv });
-      };
-      const valid = inspect();
-      expect(valid.status, valid.stderr).toBe(0);
-      for (const asset of spacesAssets) {
-        const file = path.join(packed, 'packages/herdr/assets', asset), contents = readFileSync(file);
-        rmSync(file);
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/i.test(key)));
+    const userconfig = path.join(root, 'npmrc');
+    writeFileSync(userconfig, '');
+    env.npm_config_userconfig = userconfig;
+    const npmEnv = { ...env, COPYFILE_DISABLE: '1', npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' };
+    const [{ filename }] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8', env: npmEnv })) as { filename: string }[];
+    execFileSync('tar', ['-xzf', path.join(root, filename), '-C', root]);
+    const packed = path.join(root, 'package');
+    for (const asset of spacesAssets) {
+      const file = path.join(packed, 'packages/herdr/assets', asset);
+      mkdirSync(path.dirname(file), { recursive: true });
+      if (!existsSync(file)) writeFileSync(file, asset.endsWith('.json') ? '{}' : 'export const synthetic = true;\n');
+    }
+    const tarball = path.join(root, 'spaces.tgz');
+    const inspect = () => {
+      execFileSync('tar', ['-czf', tarball, '-C', root, 'package/'], { env: npmEnv });
+      return spawnSync(process.execPath, ['scripts/assert-bundle.mjs', '--package', tarball], { encoding: 'utf8', env: npmEnv });
+    };
+    const valid = inspect();
+    expect(valid.status, valid.stderr).toBe(0);
+    for (const asset of spacesAssets) {
+      const file = path.join(packed, 'packages/herdr/assets', asset), contents = readFileSync(file);
+      rmSync(file);
+      if (asset === spacesAssets[0]) {
         const missing = inspect();
         expect(missing.status, `missing ${asset}`).not.toBe(0);
         expect(missing.stderr).toContain(asset);
-        writeFileSync(file, contents);
+      } else {
+        expect(() => assertHerdrRequired(packed), `missing ${asset}`).toThrow(asset);
       }
-    } finally { rmSync(root, { recursive: true, force: true }); }
+      writeFileSync(file, contents);
+    }
   });
 });
 

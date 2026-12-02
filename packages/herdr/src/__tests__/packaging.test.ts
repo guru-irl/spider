@@ -221,7 +221,7 @@ describe.sequential('published Herdr artifact', () => {
       mkdirSync(join(checkout, 'scripts/release'), { recursive: true });
       writeFileSync(join(checkout, 'scripts/release/probe-registry.sh'), 'npm probe "$2"\n');
       mkdirSync(join(checkout, 'bin'), { recursive: true });
-      for (const file of ['assert-bundle.mjs', 'build-id.mjs', 'check-package-files.cjs', 'check-roam-bundle.mjs', 'roam-entries.json']) {
+      for (const file of ['assert-bundle.mjs', 'assert-bundle-herdr.mjs', 'build-id.mjs', 'check-package-files.cjs', 'check-roam-bundle.mjs', 'roam-entries.json']) {
         cpSync(join(root, 'scripts', file), join(checkout, 'scripts', file));
       }
       for (const dir of ['packages/superpowers/skills', 'packages/pstack/skills', 'packages/intercom/skills', 'skills/setup-spider', 'packages/superpowers/spider-skills']) cpSync(join(root, dir), join(checkout, dir), { recursive: true });

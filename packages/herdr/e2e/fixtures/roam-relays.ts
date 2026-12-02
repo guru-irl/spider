@@ -44,11 +44,19 @@ export interface V0FixtureCore { side: string; namespace: string; socket: string
 export interface V0FixtureMachine { machineId: string; alias: string; core: V0FixtureCore; root: string; agent: string; cli: string; env: Record<string, string> }
 export interface RelayEndpoint { id: string; machineId: string; alias: string; pi: RpcDriver; root: string; agent: string; file: string }
 
-export async function previousIntercomBuild(suite: Suite): Promise<PackedBuild> {
-  const directory = join(scratchRoot(), 'compat-intercom');
-  const revision = (await readFile(join(directory, 'revision'), 'utf8')).trim();
-  expect(revision).toBe(ciStories.legacyIntercom.revision);
-  const packed = verifyPackedRoot(join(directory, 'package'));
+export async function previousIntercomBuild(suite: Suite, directory: string = join(scratchRoot(), 'compat-intercom')): Promise<PackedBuild> {
+  const missing = () => new HarnessError('missing-prerequisite',
+    'The pinned intercom package is missing or incomplete. On Linux, run `bash scripts/ci/build-legacy-intercom.sh` from the checkout root. Move an incomplete compatibility directory aside first.');
+  let revision: string;
+  try { revision = (await readFile(join(directory, 'revision'), 'utf8')).trim(); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw missing(); throw error; }
+  if (revision !== ciStories.legacyIntercom.revision) throw missing();
+  let packed: PackedBuild;
+  try { packed = verifyPackedRoot(join(directory, 'package')); }
+  catch (error) {
+    if (error instanceof HarnessError && ['packed-root-missing', 'packed-entry-missing'].includes(error.code)) throw missing();
+    throw error;
+  }
   await suite.evidence('pre-link-package.json', { revision, digests: packed.digests });
   return packed;
 }

@@ -61,7 +61,7 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           legacy=$(node -e '
             const { legacyIntercom } = require("./packages/herdr/e2e/controls/ci-stories.json");
-            if (JSON.parse(process.argv[1]).include.some(({ story }) => legacyIntercom.stories.includes(story))) {
+            if (JSON.parse(process.argv[1]).include.some(({ legacy }) => legacy)) {
               if (!/^[a-f0-9]{40}$/.test(legacyIntercom.revision)) throw new Error("Invalid compatibility revision");
               process.stdout.write(legacyIntercom.revision);
             }' "$matrix")
@@ -100,20 +100,9 @@ jobs:
 
       - name: Build the pre-link package and its dependencies
         if: steps.selection.outputs.legacy != ''
-        working-directory: .spider/scratch/pre-link-source
-        env:
-          LEGACY_REVISION: ${{ steps.selection.outputs.legacy }}
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$LEGACY_REVISION"
-          TMPDIR="$GITHUB_WORKSPACE/.spider/scratch/tmp" npm ci
-          package="$RUNNER_TEMP/compat-intercom"
-          mkdir -p "$package"
-          npm pack --ignore-scripts --pack-destination "$package"
-          tar -xzf "$package"/*.tgz -C "$package"
-          rm -- "$package"/*.tgz
-          mv node_modules "$package/node_modules"
-          printf '%s\n' "$LEGACY_REVISION" > "$package/revision"
+          TMPDIR="$GITHUB_WORKSPACE/.spider/scratch/tmp" bash scripts/ci/build-legacy-intercom.sh \
+            "$GITHUB_WORKSPACE/.spider/scratch/pre-link-source" "$RUNNER_TEMP/compat-intercom"
 
       - name: Install the pinned Linux core
         run: |
@@ -143,15 +132,24 @@ jobs:
           cp "$(dirname "$SPIDER_HERDR_E2E_HC")/herdr-core" "$RUNNER_TEMP/ci-core/herdr-core"
           node --version > "$RUNNER_TEMP/ci-core/node-version"
           # Stories run on Linux x64; ONNX binaries for other platforms cannot load there.
-          set -- ci-core
-          if [ -d "$RUNNER_TEMP/compat-intercom" ]; then set -- "$@" compat-intercom; fi
           tar -czf "$RUNNER_TEMP/herdr-build.tar.gz" \
             --exclude='node_modules/onnxruntime-node/bin/*/darwin' \
             --exclude='node_modules/onnxruntime-node/bin/*/win32' \
             --exclude='node_modules/onnxruntime-node/bin/*/linux/arm64' \
-            --exclude='compat-intercom/node_modules/@spider' \
-            -C "$GITHUB_WORKSPACE" node_modules dist -C "$RUNNER_TEMP" "$@"
+            -C "$GITHUB_WORKSPACE" node_modules dist -C "$RUNNER_TEMP" ci-core
           (cd "$RUNNER_TEMP" && sha256sum herdr-build.tar.gz > herdr-build.sha256)
+
+      - name: Bundle compatibility build
+        if: steps.selection.outputs.legacy != ''
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/compat-intercom.tar.gz" \
+            --exclude='compat-intercom/package/node_modules' \
+            --exclude='compat-intercom/node_modules/onnxruntime-node/bin/*/darwin' \
+            --exclude='compat-intercom/node_modules/onnxruntime-node/bin/*/win32' \
+            --exclude='compat-intercom/node_modules/onnxruntime-node/bin/*/linux/arm64' \
+            -C "$RUNNER_TEMP" compat-intercom
+          (cd "$RUNNER_TEMP" && sha256sum compat-intercom.tar.gz > compat-intercom.sha256)
 
       - name: Upload shared build
         uses: actions/upload-artifact@v4
@@ -160,6 +158,18 @@ jobs:
           path: |
             ${{ runner.temp }}/herdr-build.tar.gz
             ${{ runner.temp }}/herdr-build.sha256
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload compatibility build
+        if: steps.selection.outputs.legacy != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: herdr-compat-intercom
+          path: |
+            ${{ runner.temp }}/compat-intercom.tar.gz
+            ${{ runner.temp }}/compat-intercom.sha256
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
@@ -216,13 +226,26 @@ jobs:
           install -m 755 ci-core/hc "$directory/hc"
           install -m 755 ci-core/herdr-core "$directory/herdr-core"
           rm -r ci-core
-          if [ -d compat-intercom ]; then
-            mv compat-intercom "$parent/compat-intercom"
-            ln -s "$parent/compat-intercom/node_modules" "$parent/compat-intercom/package/node_modules"
-          fi
           checksum=$(node -p "require('./packages/herdr/e2e/controls/ci-stories.json').binarySha256")
           printf '%s  %s\n' "$checksum" "$directory/hc" | sha256sum --check
           echo "SPIDER_HERDR_E2E_HC=$directory/hc" >> "$GITHUB_ENV"
+
+      - name: Download compatibility build
+        if: matrix.legacy
+        uses: actions/download-artifact@v4
+        with:
+          name: herdr-compat-intercom
+          path: ${{ runner.temp }}
+
+      - name: Restore compatibility build
+        if: matrix.legacy
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP" && sha256sum --check compat-intercom.sha256)
+          mkdir -p "$GITHUB_WORKSPACE/.spider/scratch"
+          tar -xzf "$RUNNER_TEMP/compat-intercom.tar.gz" -C "$GITHUB_WORKSPACE/.spider/scratch"
+          package="$GITHUB_WORKSPACE/.spider/scratch/compat-intercom"
+          ln -s "$package/node_modules" "$package/package/node_modules"
 
       # hc otherwise selects /run/user/<uid> instead of each fixture's state home.
       - name: Remove runner runtime directory

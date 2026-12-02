@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, matchesGlob, relative, resolve } from 'node:path';
@@ -169,10 +169,10 @@ fs.writeFileSync('release.json', JSON.stringify(process.argv.slice(2)));
 
 describe('headless story matrix', () => {
   const select = (input: string) => spawnSync(process.execPath, ['packages/herdr/e2e/controls/ci-matrix.mjs', input], { cwd: process.cwd(), encoding: 'utf8' });
-  const matrixFor = (input: string): { story: string; timeout: number }[] => {
+  const matrixFor = (input: string): { story: string; timeout: number; legacy: boolean }[] => {
     const result = select(input);
     expect(result.status, result.stderr).toBe(0);
-    return (JSON.parse(result.stdout) as { include: { story: string; timeout: number }[] }).include;
+    return (JSON.parse(result.stdout) as { include: { story: string; timeout: number; legacy: boolean }[] }).include;
   };
 
   it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`].map(input => ({ input, id }))))(
@@ -184,20 +184,20 @@ describe('headless story matrix', () => {
   );
 
   it('selects the relay story explicitly with its measured timeout', () => {
-    expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 3 }]);
+    expect(matrixFor('R19')).toEqual([{ story: 'R19', timeout: 3, legacy: true }]);
   });
 
   it('selects R22 and the relay poll probe in the same explicit dispatch', () => {
     expect(matrixFor('R10,R11,R12,R18,R19,R22,H-relay-poll').map(row => row.story))
       .toEqual(['R10', 'R11', 'R12', 'R18', 'R19', 'R22', 'H-relay-poll']);
-    expect(matrixFor('R22')).toEqual([{ story: 'R22', timeout: 5 }]);
+    expect(matrixFor('R22')).toEqual([{ story: 'R22', timeout: 5, legacy: true }]);
     expect(matrixFor('').map(row => row.story)).not.toContain('R22');
   });
 
   it('selects one job per requested intercom case with a separate latency job', () => {
     expect(matrixFor('R24,R24-latency,R24-old-hub,R24-old-box')).toEqual([
-      { story: 'R24', timeout: 3 }, { story: 'R24-latency', timeout: 5 },
-      { story: 'R24-old-hub', timeout: 3 }, { story: 'R24-old-box', timeout: 3 },
+      { story: 'R24', timeout: 3, legacy: false }, { story: 'R24-latency', timeout: 5, legacy: false },
+      { story: 'R24-old-hub', timeout: 3, legacy: true }, { story: 'R24-old-box', timeout: 3, legacy: true },
     ]);
   });
 
@@ -222,6 +222,47 @@ describe('headless story matrix', () => {
     expect(step(prepare, 'Build the pre-link package and its dependencies').if).toBe(checkout.if);
   });
 
+  it('builds a reusable compatibility package without overwriting an existing one', () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/compat script-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const source = join(root, 'source'), target = join(root, 'output/compat'), bin = join(root, 'bin');
+    mkdirSync(join(source, 'package'), { recursive: true });
+    mkdirSync(bin);
+    writeFileSync(join(source, 'package/package.json'), '{}');
+    writeFileSync(join(bin, 'git'), `#!/bin/sh
+case "$*" in
+  'rev-parse --show-toplevel') printf '%s\\n' "$CHECKOUT" ;;
+  *'rev-parse HEAD') printf '%s\\n' "$PINNED" ;;
+  *'status --porcelain --untracked-files=no') : ;;
+  *) printf 'unexpected git invocation: %s\\n' "$*" >&2; exit 1 ;;
+esac
+`, { mode: 0o700 });
+    writeFileSync(join(bin, 'npm'), `#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$CALLS"
+case "$1" in
+  ci) mkdir -p node_modules/sample; printf 'legacy dependency' > node_modules/sample/index.js ;;
+  prune) test "$*" = 'prune --omit=dev --ignore-scripts' ;;
+  pack) shift; while [ "$#" -gt 0 ]; do
+    if [ "$1" = --pack-destination ]; then dest=$2; shift 2; else shift; fi
+  done; tar -czf "$dest/synthetic.tgz" -C "$PWD" package ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+    const calls = join(root, 'calls');
+    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, CHECKOUT: process.cwd(),
+      PINNED: 'a5d68483b1953210f5d91ebeb51e9dd273511b2d', CALLS: calls };
+    const build = () => spawnSync('bash', ['scripts/ci/build-legacy-intercom.sh', source, target], { cwd: process.cwd(), env, encoding: 'utf8' });
+    const result = build();
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(calls, 'utf8').trim().split('\n').slice(0, 2)).toEqual(['ci', 'prune --omit=dev --ignore-scripts']);
+    expect(readFileSync(join(target, 'revision'), 'utf8')).toBe(`${env.PINNED}\n`);
+    const copied = join(root, 'installed-package');
+    cpSync(join(target, 'package'), copied, { recursive: true, verbatimSymlinks: true });
+    expect(readFileSync(join(copied, 'node_modules/sample/index.js'), 'utf8')).toBe('legacy dependency');
+    expect(build().status).not.toBe(0);
+  });
+
   it('uploads R23 evidence after either explicit story outcome without adding it to the default matrix', () => {
     expect(matrixFor('R23').map(row => row.story)).toEqual(['R23']);
     expect(matrixFor('').map(row => row.story)).not.toContain('R23');
@@ -242,7 +283,8 @@ describe('headless story matrix', () => {
   });
 
   it('includes the relay story in the default CI matrix', () => {
-    expect(matrixFor('')).toContainEqual({ story: 'R19', timeout: 3 });
+    expect(matrixFor('')).toContainEqual({ story: 'R19', timeout: 3, legacy: true });
+    expect(matrixFor('')).toContainEqual({ story: 'R24', timeout: 3, legacy: false });
   });
 
   it('runs each default or explicitly requested story exactly once', () => {
@@ -265,11 +307,11 @@ describe('headless story matrix', () => {
     const defaults = select('');
     expect(defaults.status, defaults.stderr).toBe(0);
     const matrix = JSON.parse(defaults.stdout) as { include: { story: string; timeout: number }[] };
-    expect(matrix.include.map(row => row.story)).toEqual(['R18', 'R10', 'R11', 'R19']);
-    expect(matrix.include).toContainEqual({ story: 'R18', timeout: 3 });
+    expect(matrix.include.map(row => row.story)).toEqual(['R18', 'R10', 'R11', 'R19', 'R24']);
+    expect(matrix.include).toContainEqual({ story: 'R18', timeout: 3, legacy: false });
     const requested = select('R12');
     expect(requested.status, requested.stderr).toBe(0);
-    expect(JSON.parse(requested.stdout).include).toEqual([{ story: 'R12', timeout: 2 }]);
+    expect(JSON.parse(requested.stdout).include).toEqual([{ story: 'R12', timeout: 2, legacy: false }]);
   });
 
   it('rejects the retired hosting story IDs', () => {
@@ -277,8 +319,8 @@ describe('headless story matrix', () => {
   });
 
   it('keeps the R10 story budget for default and explicit selection', () => {
-    expect(matrixFor('')).toContainEqual({ story: 'R10', timeout: 5 });
-    expect(matrixFor('R10')).toEqual([{ story: 'R10', timeout: 5 }]);
+    expect(matrixFor('')).toContainEqual({ story: 'R10', timeout: 5, legacy: false });
+    expect(matrixFor('R10')).toEqual([{ story: 'R10', timeout: 5, legacy: false }]);
   });
 
   it('uses the matrix timeout for the story step and preserves the overall deadline', () => {
@@ -350,6 +392,8 @@ describe('headless story matrix', () => {
     const hc = '.spider/scratch/herdr-ci/hc', binary = 'synthetic core';
     try {
       for (const dir of [workspace, restored, temp, join(root, 'bin')]) mkdirSync(dir, { recursive: true });
+      mkdirSync(join(temp, 'compat-intercom'), { recursive: true });
+      writeFileSync(join(temp, 'compat-intercom', 'revision'), 'legacy');
       writeFileSync(join(root, 'bin/sha256sum'), `#!/usr/bin/env node
 import * as fs from 'node:fs';
 import * as crypto from 'node:crypto';
@@ -387,12 +431,57 @@ for (const line of lines) {
       expect(listing).not.toContain('node_modules/onnxruntime-node/bin/napi-v6/linux/arm64/');
       expect(listing).not.toContain('node_modules/onnxruntime-node/bin/napi-v6/darwin/');
       expect(listing).not.toContain('node_modules/onnxruntime-node/bin/napi-v6/win32/');
+      expect(listing).not.toContain('compat-intercom/');
       expect(step(prepare, 'Upload shared build').with?.path).toContain('herdr-build.sha256');
       writeFileSync(join(temp, 'herdr-build.tar.gz'), 'corrupt');
       const rejected = restore();
       expect(rejected.status).not.toBe(0);
       expect(rejected.stdout + rejected.stderr).toMatch(/FAILED|checksum/i);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('transfers the compatibility package only to stories that need it', () => {
+    const prepare = workflow('herdr-stories').jobs.prepare!, story = workflow('herdr-stories').jobs.stories!;
+    const bundle = step(prepare, 'Bundle compatibility build');
+    const upload = step(prepare, 'Upload compatibility build');
+    const download = step(story, 'Download compatibility build');
+    const restore = step(story, 'Restore compatibility build');
+    expect(bundle).toBeDefined();
+    expect(upload).toMatchObject({ if: "steps.selection.outputs.legacy != ''", uses: 'actions/upload-artifact@v4' });
+    expect(download).toMatchObject({ if: 'matrix.legacy', uses: 'actions/download-artifact@v4' });
+    expect(restore.if).toBe('matrix.legacy');
+    expect(upload.with?.name).toBe('herdr-compat-intercom');
+    expect(download.with?.name).toBe(upload.with?.name);
+    expect(matrixFor('').map(({ story, legacy }) => [story, legacy])).toEqual([
+      ['R18', false], ['R10', false], ['R11', false], ['R19', true], ['R24', false],
+    ]);
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/compat-build-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const temp = join(root, 'temp'), workspace = join(root, 'workspace');
+    const compat = join(temp, 'compat-intercom');
+    mkdirSync(join(compat, 'package'), { recursive: true });
+    mkdirSync(join(compat, 'node_modules', 'sample'), { recursive: true });
+    mkdirSync(workspace);
+    writeFileSync(join(compat, 'package', 'package.json'), '{}');
+    symlinkSync(join(root, 'build-machine-node-modules'), join(compat, 'package', 'node_modules'));
+    writeFileSync(join(compat, 'node_modules', 'sample', 'index.js'), 'legacy dependency');
+    writeFileSync(join(compat, 'revision'), 'pinned revision\n');
+    const env = { ...process.env, RUNNER_TEMP: temp, GITHUB_WORKSPACE: workspace };
+    const shell = (script: string) => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], { cwd: workspace, env, encoding: 'utf8' });
+    const packed = shell(bundle.run!);
+    expect(packed.status, packed.stderr).toBe(0);
+    const unpacked = shell(restore.run!);
+    expect(unpacked.status, unpacked.stderr).toBe(0);
+    const staged = join(workspace, '.spider/scratch/compat-intercom');
+    expect(readFileSync(join(staged, 'revision'), 'utf8')).toBe('pinned revision\n');
+    expect(readFileSync(join(staged, 'package/node_modules/sample/index.js'), 'utf8')).toBe('legacy dependency');
+    const copied = join(workspace, 'installed-package');
+    cpSync(join(staged, 'package'), copied, { recursive: true, verbatimSymlinks: true });
+    expect(readFileSync(join(copied, 'node_modules/sample/index.js'), 'utf8')).toBe('legacy dependency');
+    writeFileSync(join(temp, 'compat-intercom.tar.gz'), 'corrupt');
+    const rejected = shell(restore.run!);
+    expect(rejected.status).not.toBe(0);
+    expect(rejected.stdout + rejected.stderr).toMatch(/FAILED|checksum/i);
   });
 
   it('uses the story job ID when the matrix is not available', () => {
@@ -431,16 +520,12 @@ for (const line of lines) {
   });
 });
 
-describe('PR relay story gate', () => {
-  // preparePi (harness/pi.ts) writes [packed.root, providerPath, observerPath] into every R19 pi's
-  // settings packages and generates a pi launcher that runs pi-launch.mjs, so the provider, the observer
-  // and the launcher are runtime starts even where roam-relays.test.ts imports them only for types.
-  //
-  // Scope decision: the walk does not follow packed.root. That root loads the whole packaged spider
-  // extension (host, ui, memory, context) into R19's pi sessions, so following it would put nearly every
-  // PR in scope. General extension breakage is caught by every PR's unit tests and by main's default
-  // stories. The gate covers only the roam build inputs that shape the packaged entries R19 runs, plus
-  // the story runner and the gate itself (nonImportInputs below).
+describe('PR roaming story gate', () => {
+  // preparePi loads the packaged extension, provider, observer and launcher in the intercom stories.
+  // The closure includes both current and compatibility stories so the trigger stays unchanged.
+  // It does not follow packed.root: that would put nearly every PR in scope. General extension
+  // breakage is caught by the unit tests and main's default stories. The non-import inputs below
+  // cover the packaged roaming build, story runner and gate itself.
   const starts = [
     'packages/herdr/e2e/scenarios/roam-relays.test.ts',
     'packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts',
@@ -452,7 +537,7 @@ describe('PR relay story gate', () => {
     'packages/herdr/e2e/fixtures/pi-observer.ts',
     'packages/herdr/e2e/fixtures/pi-launch.mjs',
   ];
-  // Inputs R19 depends on without importing them. Every other gate pattern must match a file in the
+  // Inputs the stories depend on without importing them. Every other gate pattern must match a file in the
   // runtime import closure, so a pattern can't outlive the code it covered.
   const nonImportInputs = [
     'packages/host/src/roam/**',
@@ -664,13 +749,13 @@ describe('PR relay story gate', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it('runs only R19 when selected and exposes the gate result', () => {
+  it('runs only R24 when selected and exposes the gate result', () => {
     const pr = workflow('pr'), select = pr.jobs.select!, story = pr.jobs['roam-story']!;
     expect(select.outputs?.roam_story).toBe('${{ steps.roam-story.outputs.needed }}');
     const gateStep = step(select, 'Select roam story');
     expect(gateStep.id).toBe('roam-story');
-    expect(story).toMatchObject({ name: 'roam story R19', needs: 'select',
-      if: "needs.select.outputs.roam_story == 'true'", uses: './.github/workflows/herdr-stories.yml', with: { stories: 'R19' } });
+    expect(story).toMatchObject({ name: 'roam story R24', needs: 'select',
+      if: "needs.select.outputs.roam_story == 'true'", uses: './.github/workflows/herdr-stories.yml', with: { stories: 'R24' } });
     expect(story.name).not.toContain('${{');
 
     const root = mkdtempSync(join(scratch, 'roam-gate-step-'));

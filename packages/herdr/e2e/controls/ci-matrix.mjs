@@ -11,9 +11,13 @@ if (!Array.isArray(stories) || !stories.length || stories.some(id => typeof id !
 }
 if (new Set(stories).size !== stories.length) throw new Error('Story IDs must be unique');
 parseOptions(['--tier', 'headless', '--story', stories.join(',')], {});
+const legacyStories = config.legacyIntercom?.stories;
+if (!Array.isArray(legacyStories) || legacyStories.some(story => typeof story !== 'string')) {
+  throw new Error('Invalid compatibility story list');
+}
 const include = stories.map(story => {
   const timeout = config.timeouts?.[story] ?? 5;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 5) throw new Error(`Invalid timeout for ${story}`);
-  return { story, timeout };
+  return { story, timeout, legacy: legacyStories.includes(story) };
 });
 process.stdout.write(JSON.stringify({ include }));

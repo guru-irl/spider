@@ -10,6 +10,7 @@ import { migrate, openDb } from '@spider/db-core';
 import { createExportPolicy } from '@spider/db-core/roam/event-policy';
 import { exportBatch } from '@spider/db-core/roam/export';
 import { writeLocal } from '@spider/db-core/roam/local-state';
+import { writeRoamMachineRole } from '@spider/db-core/roam/machine-role';
 import { seedSession } from '@spider/db-core/roam/seed';
 import { requestV0Broker } from '@spider/intercom/broker/roam-v0-client';
 import type { V0Reply } from '@spider/intercom/roam-v0';
@@ -124,6 +125,7 @@ export async function configureMachine(suite: Suite, machine: V0FixtureMachine, 
   try {
     migrate(db, 'global', { machineId: machine.machineId, globalRoot: machine.root });
     db.prepare("UPDATE roam_meta SET store_key='global' WHERE id=1").run();
+    writeRoamMachineRole(db, { version: 1, role, machineId: machine.machineId, hubMachineId });
   } finally { db.close(); }
 }
 

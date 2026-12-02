@@ -478,7 +478,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
   const context = { machineId: box.id, generation: link.generation };
   const active = new AbortController();
   onTestFinished(() => { active.abort(); });
-  const state = { current: true, directHubHelperCalls: 0, boxCalls: 0, failBeforeWrite: false,
+  const state = { current: true, directHubHelperCalls: 0, boxCalls: 0, failBeforeWrite: false, failAfterInput: false, failAfterHandoff: false, failConsume: false,
     beforeWrite: null as null | (() => Promise<void>), alterReceipt: (bytes: Buffer) => bytes, hubCalls: 0 };
   const hubCallWaiters: { count: number; resolve(): void }[] = [];
   function waitForHubCalls(count: number): Promise<void> {
@@ -487,6 +487,10 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
   }
   const dispatch = intercom.createLinkDispatcher?.(hub.root, {
     async broker(dir, request, signal) {
+      if (request.kind === "authorizeThread" && request.delivery === "reply" && state.failConsume) {
+        state.failConsume = false;
+        return { kind: "refused", code: "unreachable" };
+      }
       if (request.kind === "deliver") {
         state.hubCalls++;
         for (const waiter of hubCallWaiters.filter(waiter => waiter.count <= state.hubCalls)) waiter.resolve();
@@ -505,6 +509,9 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
       await state.beforeWrite?.();
       const input = options.stdinForTimeout?.(options.timeoutMs) ?? options.stdin;
       if (!input) throw new Error("Expected a request body");
+      if (state.failAfterInput) { state.failAfterInput = false; throw new Error("Carrier could not spawn after preparing stdin"); }
+      options.onStdinHandoff?.();
+      if (state.failAfterHandoff) { state.failAfterHandoff = false; throw new Error("Carrier failed after handing off stdin"); }
       return state.alterReceipt(await agent(box, input, argv));
     },
   });
@@ -732,6 +739,71 @@ it("keeps the hub reply grant when the transport fails before stdin", async () =
     expect(await f.local(second)).toMatchObject({ outcome: { kind: "socket_delivered", id: second.message.id } });
     expect(await pending).toMatchObject({ kind: "replied", id: ask.message.id, replyId: second.message.id });
   } finally { f.active.abort(); }
+});
+
+it("retains the grant when carrier launch fails after preparing stdin", async () => {
+  const f = await negotiatedFixture();
+  try {
+    const hold = await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = {
+      ...f.delivery(f.boxPin, f.hubPin, "prepared-input-ask"), delivery: "ask", timeoutMs: 60_000,
+    };
+    const pending = intercom.submitLinkAsk(f.box.agentDir, ask, (op, signal) => throughBox(f, op, hold, signal), f.active.signal);
+    await f.waitForMessage(ask.message.id);
+    const first = { ...f.delivery(f.hubPin, f.boxPin, "first-prepared-reply"), delivery: "reply" as const, replyTo: ask.message.id };
+    f.state.failAfterInput = true;
+    const result = await f.local(first);
+    const grant = await requestLinkBroker(f.hub.agentDir, { kind: "getReplyGrant", askId: ask.message.id, recipient: f.hubPin });
+    expect({ result, grant }).toMatchObject({ result: { outcome: { kind: "refused", code: "unreachable" } },
+      grant: { kind: "replyGrant", asker: f.boxPin, recipient: f.hubPin } });
+    const second = { ...f.delivery(f.hubPin, f.boxPin, "second-prepared-reply"), delivery: "reply" as const, replyTo: ask.message.id };
+    expect(await f.local(second)).toMatchObject({ outcome: { kind: "socket_delivered", id: second.message.id } });
+    expect(await pending).toMatchObject({ kind: "replied", replyId: second.message.id });
+  } finally { f.active.abort(); }
+});
+
+it("spends the grant and reports unknown when the carrier fails after handoff", async () => {
+  const f = await negotiatedFixture();
+  let pending: Promise<unknown> | undefined;
+  try {
+    const hold = await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = {
+      ...f.delivery(f.boxPin, f.hubPin, "handed-off-ask"), delivery: "ask", timeoutMs: 60_000,
+    };
+    pending = intercom.submitLinkAsk(f.box.agentDir, ask, (op, signal) => throughBox(f, op, hold, signal), f.active.signal);
+    await f.waitForMessage(ask.message.id);
+    const first = { ...f.delivery(f.hubPin, f.boxPin, "first-handed-off-reply"), delivery: "reply" as const, replyTo: ask.message.id };
+    f.state.failAfterHandoff = true;
+    expect(await f.local(first)).toMatchObject({ outcome: { kind: "unknown", id: first.message.id } });
+    expect(await requestLinkBroker(f.hub.agentDir, { kind: "getReplyGrant", askId: ask.message.id, recipient: f.hubPin }))
+      .toMatchObject({ kind: "refused" });
+    const second = { ...f.delivery(f.hubPin, f.boxPin, "second-handed-off-reply"), delivery: "reply" as const, replyTo: ask.message.id };
+    expect(await f.local(second)).toMatchObject({ outcome: { kind: "refused" } });
+    expect(f.state.boxCalls).toBe(1);
+  } finally { f.active.abort(); await pending?.catch(() => undefined); }
+});
+
+it("never reuses a handed-off reply if broker grant consumption is unavailable", async () => {
+  const f = await negotiatedFixture();
+  let pending: Promise<unknown> | undefined;
+  try {
+    const hold = await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = {
+      ...f.delivery(f.boxPin, f.hubPin, "consume-failure-ask"), delivery: "ask", timeoutMs: 60_000,
+    };
+    pending = intercom.submitLinkAsk(f.box.agentDir, ask, (op, signal) => throughBox(f, op, hold, signal), f.active.signal);
+    await f.waitForMessage(ask.message.id);
+    const first = { ...f.delivery(f.hubPin, f.boxPin, "consume-failure-first"), delivery: "reply" as const, replyTo: ask.message.id };
+    f.state.failConsume = true;
+    f.state.failAfterHandoff = true;
+    expect(await f.local(first)).toMatchObject({ outcome: { kind: "unknown", id: first.message.id } });
+    // The failed broker request left its in-memory grant intact; the dispatcher must still refuse reuse.
+    expect(await requestLinkBroker(f.hub.agentDir, { kind: "getReplyGrant", askId: ask.message.id, recipient: f.hubPin }))
+      .toMatchObject({ kind: "replyGrant" });
+    const second = { ...f.delivery(f.hubPin, f.boxPin, "consume-failure-second"), delivery: "reply" as const, replyTo: ask.message.id };
+    expect(await f.local(second)).toMatchObject({ outcome: { kind: "refused", code: "changed" } });
+    expect(f.state.boxCalls).toBe(1);
+  } finally { f.active.abort(); await pending?.catch(() => undefined); }
 });
 
 it("does not hand off two concurrent hub replies for one ask", async () => {

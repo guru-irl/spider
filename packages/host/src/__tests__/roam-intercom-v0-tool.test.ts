@@ -17,6 +17,8 @@ import { createHostSessionFixture, hostUnitPorts } from "./fixtures/pi-events.js
 import { SessionManager, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { openDbAt, paths } from "@spider/db-core";
 import { V0_ASK_MAX_MS, type V0Code, type V0Delivery, type V0Prepare, type V0Text, type V0ToolOptions } from "../../../intercom/src/roam-v0.js";
+import * as admissionModule from "../roam/admission.js";
+import spiderExtension from "../extension.js";
 
 let broker: ChildProcessWithoutNullStreams;
 let observer: IntercomClient;
@@ -97,8 +99,6 @@ type RunBoxTool = (action: "send" | "ask" | "reply", to: string | undefined, mes
 
 async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: string, host: ReturnType<typeof createHostSessionFixture>) => Promise<void>, admitted = true,
   fault?: "route-config" | "home-store") {
-  const admissionModule = await import("../roam/admission.js");
-  const { default: spiderExtension } = await import("../extension.js");
   const cwd = mkdtempSync(join(testTmpDir(), "host-box-"));
   const root = paths.globalRoot; // Vitest provides a separate global root for this file.
   const roam = join(root, "roam"), herdr = join(root, "herdr"), dbPath = join(root, "spider.db");

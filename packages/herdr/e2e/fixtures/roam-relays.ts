@@ -129,7 +129,7 @@ export async function configureMachine(suite: Suite, machine: V0FixtureMachine, 
 
 export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMachine,
   machines: readonly V0FixtureMachine[], sessionMachines: readonly V0FixtureMachine[]): Promise<{
-    ids: SessionId[]; homes: RunningHome[]; files: string[]; cwds: string[]; placements: PlacementV1[]; stores: FixtureStores[];
+    ids: SessionId[]; homes: RunningHome[]; files: string[]; cwds: string[]; placements: (PlacementV1 | null)[]; stores: FixtureStores[];
   }> {
   const ids = sessionMachines.map(() => randomUUID() as SessionId);
   const homes: RunningHome[] = [];
@@ -153,7 +153,7 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
       for (const home of homes) insert.run(home.sessionId, home.machineId, home.epoch, home.moveId, home.updatedAt, home.state, home.destination);
     } finally { db.close(); }
   }
-  const files: string[] = [], cwds: string[] = [], placements: PlacementV1[] = [], stores: FixtureStores[] = [];
+  const files: string[] = [], cwds: string[] = [], placements: (PlacementV1 | null)[] = [], stores: FixtureStores[] = [];
   for (const [index, machine] of sessionMachines.entries()) {
     const logicalPath = [`${label}-${index}`] as const;
     const cwd = suite.ownPath(join(machine.env.HOME, ...logicalPath)), file = suite.ownPath(join(machine.agent, 'sessions', `${ids[index]}.jsonl`));
@@ -191,9 +191,11 @@ export async function stageV0Homes(suite: Suite, label: string, hub: V0FixtureMa
           } finally { source.close(); }
         }
       } finally { incoming.close(); }
-      writeLocal(db, 'relocate-managed', ids[index], placement);
+      // An initial hub home has never arrived. Keep native admission for it;
+      // managed hub arrivals require a native return proof, unlike these box endpoints.
+      if (machine !== hub) writeLocal(db, 'relocate-managed', ids[index], placement);
     } finally { db.close(); }
-    files.push(file); cwds.push(cwd); placements.push(placement);
+    files.push(file); cwds.push(cwd); placements.push(machine === hub ? null : placement);
   }
   return { ids, homes, files, cwds, placements, stores };
 }
@@ -240,9 +242,12 @@ export async function launchFixturePi(suite: Suite, env: Record<string, string>,
       justification: 'Keep this example convention with the fixture repo for its future agents.' }),
     text('Linked store probe complete'),
   ] } });
-  await driver.prompt(mark(marker));
+  const settled = await driver.prompt(mark(marker));
+  const events = await driver.events();
+  await suite.evidence(`${label}-stores.json`, { cwd, stores, settled, events });
+  expect(settled.type, `linked store probe for ${label}`).toBe('agent_settled');
   for (const callId of ['linked-project', 'linked-repo']) {
-    expect(await driver.toolResult(callId, deadline(30_000))).toMatchObject({ isError: false });
+    expect(events).toContainEqual(expect.objectContaining({ type: 'tool_execution_end', toolCallId: callId, isError: false }));
   }
   const catalog = openDb(join(env.SPIDER_GLOBAL_ROOT, 'spider.db'), { fileMustExist: true });
   try {

@@ -32,7 +32,7 @@ import { roamingCliEntry } from "./package-layout";
 import { inspectLocalConsumers, isPendingLaunchDiagnostic, localHubServiceDiagnostics, localPendingMoveDiagnostics, localPendingLaunchDiagnostics, localStoreInventoryDiagnostics, localHostingWarningDiagnostics, localMoveSetupDiagnostics, localPublicationDiagnostics, localPrivateTransferDiagnostics, runLocalDoctor, runLocalStatus } from "./local-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
 import { parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
-import { mapRepository } from "@spider/db-core/roam/repo-map";
+import { mapRepository, RepoMapDirectoryError } from "@spider/db-core/roam/repo-map";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { tagMemory } from "@spider/memory/tags";
 import { MOVE_REFUSAL_MESSAGES, type Operation, type Outcome } from "./contracts";
@@ -82,7 +82,7 @@ const HELP = `Usage: spider <command>
   spider roam forget <machine> --confirm "destroyed <machine UUID>"
   spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
-  spider roam repo map <repo-key> <path>
+  spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
   spider roam set-home <session> <machine> --force
@@ -348,6 +348,14 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       const invalid = argv[1] === "enroll" ? "Invalid enrollment arguments.\n" : argv[1] === "upgrade" ? "Invalid upgrade arguments.\n"
         : argv[1] === "provision" ? "Invalid box operation arguments.\n" : "Invalid arguments. Run spider --help for usage.\n";
       return emitOutcome(io, outcome(2, "invalid-arguments"), jsonOutput, invalid);
+    }
+    if (control.kind === "repo-map") {
+      try {
+        if (lstatSync(control.path).isDirectory()) throw new RepoMapDirectoryError();
+      } catch (error) {
+        if (error instanceof RepoMapDirectoryError) return emitOutcome(io, outcome(1, "repository-map-directory"), jsonOutput, `${error.message}\n`);
+        // Missing and unreadable files keep the normal mapping refusal below.
+      }
     }
     let publicConfig: ReturnType<typeof readLocalIdentity> | undefined;
     try {
@@ -647,10 +655,13 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (argv[0] === "roam" && argv[1] === "repo" && argv[2] === "map") {
     try {
       const core = openLocalCore(root);
-      try { await mapRepository(core.db, { repoKey: argv[3], path: argv[4] }); }
+      try { await mapRepository(core.db, { repoKey: argv[3], dbFile: argv[4], role: core.config.role }); }
       finally { core.close(); }
       return emitOutcome(io, outcome(0, "repository-mapped"), jsonOutput, "Repository mapped.\n");
-    } catch { return emitOutcome(io, outcome(1, "repository-map-unavailable"), jsonOutput, "Cannot map this repository. Check the local path and roaming doctor.\n"); }
+    } catch (error) {
+      if (error instanceof RepoMapDirectoryError) return emitOutcome(io, outcome(1, "repository-map-directory"), jsonOutput, `${error.message}\n`);
+      return emitOutcome(io, outcome(1, "repository-map-unavailable"), jsonOutput, "Cannot map this repository. Check the local DB file and roaming doctor.\n");
+    }
   }
   if (argv[0] === "roam" && argv[1] === "memory" && argv[2] === "tag") {
     let scope: string;

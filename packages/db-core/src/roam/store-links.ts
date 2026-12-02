@@ -5,7 +5,8 @@ import { assertTestDbPath, openDbReadOnly, type Db } from "../db";
 import { FENCE_MACHINE, FENCE_STREAM, MappingFenceError } from "./apply";
 import { storeScope } from "./codec";
 import { validUnicode } from "./hlc";
-import { mappingRedirect } from "./reads";
+import { catalogPath, mappingRedirect, type RoamCatalogSource } from "./reads";
+import { readRoamMachineRole } from "./machine-role";
 import { ensureStoreLinkSchema } from "./schema";
 import type { MachineId, StoreKey } from "./types";
 
@@ -72,32 +73,39 @@ function assertStoreLink(link: StoreLink): void {
       !decimal(link.dev) || !decimal(link.ino)) throw new Error("Invalid roaming store link");
 }
 
-export function readStoreLink(catalog: Db, key: StoreKey): StoreLink | undefined {
-  if (!hasStoreLinkSchema(catalog)) return undefined;
-  const link = catalog.prepare(`${STORE_LINK} WHERE store_key=?`).get(key) as StoreLink | undefined;
+export function listStoreLinks(catalog: RoamCatalogSource): readonly StoreLink[] {
+  if (!("raw" in catalog)) return catalog.links ?? [];
+  if (!hasStoreLinkSchema(catalog)) return [];
+  return catalog.prepare(`${STORE_LINK} ORDER BY store_key`).all() as StoreLink[];
+}
+
+export function readStoreLink(catalog: RoamCatalogSource, key: StoreKey): StoreLink | undefined {
+  const link = "raw" in catalog
+    ? hasStoreLinkSchema(catalog) ? catalog.prepare(`${STORE_LINK} WHERE store_key=?`).get(key) as StoreLink | undefined : undefined
+    : catalog.links?.find(row => row.key === key);
   if (link) assertStoreLink(link);
   return link;
 }
 
 export class StoreProofError extends Error {}
 
-function catalogMachine(catalog: Db): MachineId {
-  const machine = catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1 AND (store_key IS NULL OR store_key='global')").pluck().get();
+function catalogMachine(catalog: RoamCatalogSource): MachineId {
+  const machine = "raw" in catalog ? catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1 AND (store_key IS NULL OR store_key='global')").pluck().get() : catalog.machine;
   if (!text(machine)) throw new Error("Invalid roaming catalog machine identity");
   return machine;
 }
 
-function privateRoamRoot(catalog: Db): string { return join(realpathSync(dirname(catalog.raw.name)), "roam"); }
+function privateRoamRoot(catalog: RoamCatalogSource): string { return join(realpathSync(dirname(catalogPath(catalog))), "roam"); }
 function keyHash(key: StoreKey): string { return createHash("sha256").update(key).digest("hex"); }
 export function privateStateRoot(catalog: Db, key: WorktreeKey): string {
   return join(privateRoamRoot(catalog), "state", keyHash(key));
 }
 
-export function isPrivateStorePath(catalog: Db, file: string): boolean {
+export function isPrivateStorePath(catalog: RoamCatalogSource, file: string): boolean {
   return containsPath(join(privateRoamRoot(catalog), "stores"), file);
 }
 
-function requireStoreFile(catalog: Db, link: StoreLink) {
+function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
   const { file, key, storage, dev, ino } = link;
   assertTestDbPath(file);
   const parent = dirname(file);
@@ -116,7 +124,8 @@ function requireStoreFile(catalog: Db, link: StoreLink) {
 
 /** Pin a separate file descriptor across the SQLite open and recheck the path.
  * SQLite opens by path; we check metadata, not inode identity, on its handle. */
-export function openLinkedStore(catalog: Db, link: StoreLink, open: (file: string) => Db | undefined): Db {
+export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, open: (file: string) => Db | undefined): Db {
+  assertStoreLink(link);
   requireStoreFile(catalog, link);
   const redirect = mappingRedirect(catalog, link.key);
   if (redirect && redirect !== link.file) throw new MappingFenceError(link.key);
@@ -147,7 +156,7 @@ export function openLinkedStore(catalog: Db, link: StoreLink, open: (file: strin
   finally { closeSync(fd); }
 }
 
-export function verifyStoreLink(catalog: Db, key: StoreKey): StoreLink {
+export function verifyStoreLink(catalog: RoamCatalogSource, key: StoreKey): StoreLink {
   const link = readStoreLink(catalog, key);
   if (!link) throw new StoreProofError(`Missing store link: ${key}`);
   openLinkedStore(catalog, link, openDbReadOnly).close();
@@ -157,6 +166,8 @@ export function verifyStoreLink(catalog: Db, key: StoreKey): StoreLink {
 export function linkVerifiedStore(catalog: Db, link: StoreLink): void {
   assertStoreLink(link);
   withStoreLinkFence(catalog, () => {
+    if (link.storage === "native" && readRoamMachineRole(catalog, dirname(catalog.raw.name)) === "box")
+      throw new Error("A box cannot publish a native store link");
     openLinkedStore(catalog, link, openDbReadOnly).close();
     if (!hasStoreLinkSchema(catalog)) ensureStoreLinkSchema(catalog);
     const prior = readStoreLink(catalog, link.key);

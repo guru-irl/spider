@@ -1,23 +1,27 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, statSync, type Dirent } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, statSync, unlinkSync, type Dirent } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { assertTestDbPath, openDb, openDbReadOnly, type Db } from "../db";
 import { migrate, SCHEMA_VERSION } from "../migrate";
-import { gitCommonDir, repoRoot } from "../paths";
-import { mappingRedirect, openRoamStoreReadOnly } from "./reads";
+import { gitCommonDir } from "../native-paths";
+import { readLocalRoamMachineRole, type ProjectInfo } from "../registry";
+import { mappingRedirect, openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "./reads";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { commandEnv } from "../command-env";
 import { applyMappingBatch, CursorMismatchError, FENCE_MACHINE, FENCE_STREAM, FENCE_TARGET, fenceReplicaForMapping, type MappingFenceTarget } from "./apply";
-import { validateRoamLayout } from "./layout";
+import { inspectStoreIdentity, validateRoamLayout } from "./layout";
 import { compareHlc } from "./hlc";
 import { catalogReplica, replicaPath } from "./catalog";
-import { storeScope, validateBatch } from "./codec";
+import { isRoamUuid, storeScope, validateBatch } from "./codec";
 import { createReplicaEffects } from "./effects";
 import { createExportPolicy } from "./event-policy";
 import { exportBatch } from "./export";
 import { canonicalOrigin, repoIdentity } from "./identity";
-import type { Home, Scope, StoreKey } from "./types";
+import { readRoamMachineRole } from "./machine-role";
+import { associateFolder, isPrivateStorePath, linkVerifiedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
+import type { Home, MachineId, Scope, StoreKey } from "./types";
 
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }
 interface Version { entity: string; row_key: string; change_id: string; hlc_ms: number; hlc_count: number; origin_machine: string; origin_stream: string; deleted: number }
@@ -277,10 +281,14 @@ async function map(globalDb: Db, input: { kind: "repo" | "workspace"; identity: 
   if (lstatSync(input.path).isSymbolicLink()) throw new Error("Unsafe mapping destination");
   const path = realpathSync(input.path);
   const scope = input.kind === "workspace" ? "worktree" : "repo";
-  const targetFile = input.kind === "workspace" ? join(path, ".spider", "project.db") : join(repoRoot(path) ?? join(path, ".spider"), "repo.db");
+  const common = input.kind === "repo" ? gitCommonDir(path) : undefined;
+  const targetFile = input.kind === "workspace" ? join(path, ".spider", "project.db")
+    : join(common ? join(common, "spider") : join(path, ".spider"), "repo.db");
   const requested: Intent = { kind: input.kind, identity: input.identity, target_path: path, store_key: input.key, command_json: input.command, attempt_id: randomUUID() };
   cleanupOrphanForKey(globalDb, input.key);
   const current = globalDb.raw.transaction(() => {
+    if (readStoreLink(globalDb, input.key) || (input.kind === "repo" && readLocal(globalDb, "mapping-intent", intentKey("repo-file", input.identity))))
+      throw new Error("Store key already has a verified link or pending snapshot");
     const pending = readLocal<Intent>(globalDb, "mapping-intent", intentKey(input.kind, input.identity));
     if (pending && (pending.target_path !== path || pending.store_key !== input.key || pending.command_json !== input.command)) {
       throw new Error("Conflicting pending mapping");
@@ -342,7 +350,317 @@ async function map(globalDb: Db, input: { kind: "repo" | "workspace"; identity: 
   catalogMapped(globalDb, input.key);
 }
 
-export async function mapRepository(globalDb: Db, input: { repoKey: string; path: string; worktreeCommand?: readonly string[] }): Promise<void> {
+const REPO_FILE_USAGE = "Pass a repo DB file: spider roam repo map <repo-key> <local-store>.";
+export class RepoMapDirectoryError extends Error {
+  constructor() { super(REPO_FILE_USAGE); }
+}
+
+function fileIdentity(file: string): Pick<StoreLink, "dev" | "ino"> {
+  const stat = lstatSync(file, { bigint: true });
+  return { dev: String(stat.dev), ino: String(stat.ino) };
+}
+
+function sameFile(a: Pick<StoreLink, "dev" | "ino">, b: Pick<StoreLink, "dev" | "ino">): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function catalogMachineId(catalog: Db): MachineId {
+  const machine = catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1 AND (store_key='global' OR store_key IS NULL)").pluck().get();
+  if (!isRoamUuid(machine)) throw new Error("Invalid roaming catalog machine identity");
+  return machine;
+}
+
+function assertNativePublisher(catalog: Db): void {
+  if (readLocalRoamMachineRole() === "box" || readRoamMachineRole(catalog, dirname(catalog.raw.name)) === "box")
+    throw new Error("A box cannot publish a native store link");
+}
+
+function assertMappingIdle(catalog: Db, key: StoreKey): void {
+  if (localEntries<Intent>(catalog, "mapping-intent").some(row => row.value?.store_key === key))
+    throw new Error(`Pending store mapping for ${key}`);
+}
+
+function checkLegacyLocator(catalog: Db, key: StoreKey, file: string): void {
+  assertMappingIdle(catalog, key);
+  const selected = roamStorePath(catalog, key);
+  const privateFile = replicaPath(catalog, key);
+  if (selected !== privateFile && selected !== file)
+    throw new Error(`Store link conflict: ${key} already has a different locator`);
+  if (file !== privateFile && exists(privateFile)) {
+    // Only the old mapping protocol may have left a second file, and only its
+    // committed redirect plus durable replica fence makes that file inert.
+    const replica = openRoamPathReadOnly(privateFile);
+    try {
+      if (mappingRedirect(catalog, key) !== file || !replica || !replica.prepare(`SELECT 1 FROM roam_meta WHERE id=1 AND store_key=? AND machine_id=?
+          AND EXISTS (SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?)`).get(key, catalogMachineId(catalog), FENCE_MACHINE, FENCE_STREAM))
+        throw new Error(`Store link conflict: ${key} already has a different locator`);
+      const hint = readLocal<MappingFenceTarget>(replica, FENCE_TARGET, key);
+      const target = fileIdentity(file);
+      if (!hint || hint.file !== file || hint.device !== target.dev || hint.inode !== target.ino)
+        throw new Error("Changed mapping fence target");
+    } finally { replica?.close(); }
+  }
+}
+
+function nativeStoreCandidate(file: string, scope: "repo" | "worktree", machineId: MachineId) {
+  const before = fileIdentity(file);
+  const db = openRoamPathReadOnly(file);
+  if (!db) throw new Error(`Local store file is missing: ${file}`);
+  try {
+    if (Number(db.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported local store schema");
+    const meta = inspectStoreIdentity(db, scope, machineId);
+    if (!sameFile(before, fileIdentity(file))) throw new Error("Local store file changed while opening");
+    return { ...before, ...meta };
+  } finally { db.close(); }
+}
+
+function publishStore(catalog: Db, file: string, key: StoreKey, storage: StoreLink["storage"], candidate: ReturnType<typeof nativeStoreCandidate>): StoreLink {
+  const prior = readStoreLink(catalog, key);
+  if (!prior) checkLegacyLocator(catalog, key, file);
+  if (candidate.key !== null && candidate.key !== key) throw new Error("Local store belongs to another key");
+  if (candidate.key === null) {
+    if (prior) throw new Error(`Store link conflict: ${key} already has a different locator or key`);
+    const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION });
+    try {
+      db.raw.transaction(() => {
+        const current = inspectStoreIdentity(db, storeScope(key), candidate.machineId);
+        if (!sameFile(candidate, fileIdentity(file)) || current.streamId !== candidate.streamId || current.key !== null)
+          throw new Error("Local store identity changed before publication");
+        db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key);
+      }).immediate();
+    } finally { db.close(); }
+  }
+  const { machineId, streamId, dev, ino } = candidate;
+  const link = { key, file, storage, machineId, streamId, dev, ino };
+  linkVerifiedStore(catalog, link);
+  return link;
+}
+
+function legacyNativeKeys(catalog: Db, project: ProjectInfo): { worktree?: StoreKey; repo?: StoreKey } {
+  const redirects = localEntries<string>(catalog, "mapping-redirect");
+  const worktrees = catalog.prepare("SELECT repo_key,workspace_id FROM roam_workspace_maps WHERE path=?")
+    .all(project.worktreeRoot) as { repo_key: string; workspace_id: string }[];
+  const repos = catalog.prepare("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key").all() as { repo_key: string; path: string }[];
+  const established = (file: string, scope: "repo" | "worktree", mapped: StoreKey[]) => {
+    const keys = new Set(mapped);
+    for (const row of redirects) if (row.value === file && storeScope(row.key) === scope) keys.add(row.key as StoreKey);
+    if (keys.size > 1) throw new Error("Conflicting legacy keys for local store");
+    return keys.values().next().value;
+  };
+  return {
+    worktree: established(project.dbPath, "worktree", worktrees.map<StoreKey>(row => `worktree:${row.repo_key}:${row.workspace_id}`)
+      .filter(key => roamStorePath(catalog, key) === project.dbPath)),
+    repo: established(project.repoDbPath, "repo", repos.filter(row => row.path === project.worktreeRoot ||
+      project.gitCommonDir && gitCommonDir(row.path) === project.gitCommonDir).map<StoreKey>(row => `repo:${row.repo_key}`)
+      .filter(key => roamStorePath(catalog, key) === project.repoDbPath)),
+  };
+}
+
+export function ensureNativeStoreLinks(catalog: Db, project: ProjectInfo, machineId: MachineId): { worktree: StoreKey; repo: StoreKey } {
+  return withStoreLinkFence(catalog, () => {
+    assertNativePublisher(catalog);
+    if (project.storage !== "native" || catalogMachineId(catalog) !== machineId ||
+        [project.dbPath, project.repoDbPath].some(file => isPrivateStorePath(catalog, file))) throw new Error("Expected a local native project store");
+    const repo = nativeStoreCandidate(project.repoDbPath, "repo", machineId);
+    const worktree = nativeStoreCandidate(project.dbPath, "worktree", machineId);
+    const legacy = legacyNativeKeys(catalog, project);
+    const reusedWorktree = worktree.key ?? legacy.worktree;
+    if (reusedWorktree && storeScope(reusedWorktree) !== "worktree") throw new Error("Invalid native worktree store key");
+    const repoOfWorktree = reusedWorktree && `repo:${reusedWorktree.slice("worktree:".length, reusedWorktree.lastIndexOf(":"))}`;
+    const repoKey = (repo.key ?? legacy.repo ?? repoOfWorktree ?? `repo:${randomUUID()}`) as Extract<StoreKey, `repo:${string}`>;
+    const worktreeKey = (reusedWorktree ?? `worktree:${repoKey.slice(5)}:${randomUUID()}`) as Extract<StoreKey, `worktree:${string}:${string}`>;
+    if (storeScope(repoKey) !== "repo" || repoOfWorktree && repoOfWorktree !== repoKey ||
+        legacy.repo && legacy.repo !== repoKey || legacy.worktree && legacy.worktree !== worktreeKey)
+      throw new Error("Native project and repo store keys conflict");
+    // Reject known conflicts before assigning either DB a new opaque identity.
+    checkLegacyLocator(catalog, repoKey, project.repoDbPath);
+    checkLegacyLocator(catalog, worktreeKey, project.dbPath);
+    const folder = { path: project.worktreeRoot, ...fileIdentity(project.worktreeRoot), gitCommonDir: project.gitCommonDir, worktreeKey, repoKey };
+    verifyAssociatedFolder(folder);
+    publishStore(catalog, project.repoDbPath, repoKey, "native", repo);
+    publishStore(catalog, project.dbPath, worktreeKey, "native", worktree);
+    associateFolder(catalog, folder);
+    return { worktree: worktreeKey, repo: repoKey };
+  });
+}
+
+function privateStoreDirectory(catalog: Db): string {
+  const root = realpathSync(dirname(catalog.raw.name));
+  const directory = join(root, "roam", "stores");
+  for (const component of [join(root, "roam"), directory]) {
+    try { mkdirSync(component, { mode: 0o700 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    const stat = lstatSync(component);
+    if (!stat.isDirectory() || (stat.mode & 0o077) !== 0 || realpathSync(component) !== component ||
+        typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new Error("Unsafe private store directory");
+  }
+  return directory;
+}
+
+export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: MachineId): StoreLink {
+  const scope = storeScope(key);
+  if (scope === "global" || catalogMachineId(catalog) !== machineId) throw new Error("Invalid private store identity");
+  return withStoreLinkFence(catalog, () => {
+    const existing = readStoreLink(catalog, key);
+    if (existing) {
+      if (existing.storage !== "private") throw new Error(`Store link conflict: ${key} already has a different locator`);
+      return verifyStoreLink(catalog, key);
+    }
+    const file = replicaPath(catalog, key);
+    checkLegacyLocator(catalog, key, file);
+    privateStoreDirectory(catalog);
+    if (!exists(file)) {
+      closeSync(openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+      const store = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
+      try { migrate(store, scope, { machineId, globalRoot: dirname(catalog.raw.name) }); }
+      finally { store.close(); }
+    }
+    return publishStore(catalog, file, key, "private", nativeStoreCandidate(file, scope, machineId));
+  });
+}
+
+type SnapshotSource = Pick<StoreLink, "file" | "dev" | "ino" | "streamId">;
+interface SnapshotIntent extends Intent {
+  kind: "repo-file";
+  attempt_id: string;
+  source: SnapshotSource;
+  link: StoreLink;
+}
+
+function snapshotFile(catalog: Db, attempt: string): string {
+  if (!isRoamUuid(attempt)) throw new Error("Invalid private snapshot attempt");
+  return join(privateStoreDirectory(catalog), `.repo-${attempt}.db`);
+}
+
+function finishSnapshot(catalog: Db, intent: SnapshotIntent): void {
+  const key = intent.store_key, stateKey = intentKey(intent.kind, intent.identity);
+  withStoreLinkFence(catalog, () => {
+    const pending = readLocal<SnapshotIntent>(catalog, "mapping-intent", stateKey);
+    if (!pending) {
+      const link = verifyStoreLink(catalog, key);
+      if (link.file === intent.link.file && sameFile(link, intent.link)) return;
+      throw new Error("Private snapshot intent disappeared");
+    }
+    if (!isDeepStrictEqual(pending, intent) || intent.link.key !== key || intent.link.storage !== "private" ||
+        intent.link.file !== replicaPath(catalog, key) || intent.link.machineId !== catalogMachineId(catalog) ||
+        intent.source.file !== intent.target_path || intent.source.streamId !== intent.link.streamId)
+      throw new Error("Invalid private snapshot intent");
+    const temp = snapshotFile(catalog, intent.attempt_id), file = intent.link.file;
+    if (!exists(file)) {
+      checkExistingStore(temp);
+      if (!sameFile(intent.link, fileIdentity(temp))) throw new Error("Private snapshot file changed");
+      linkSync(temp, file);
+    }
+    linkVerifiedStore(catalog, intent.link);
+    if (exists(temp)) {
+      if (!sameFile(intent.link, fileIdentity(temp))) throw new Error("Private snapshot file changed");
+      unlinkSync(temp);
+    }
+    syncStorePath(dirname(file), true);
+    writeLocal(catalog, "store-link-snapshot", key, intent.source);
+    writeLocal(catalog, "mapping-intent", stateKey, undefined);
+    writeLocal(catalog, "mapping-failure", stateKey, undefined);
+  });
+}
+
+function syncStorePath(file: string, directory = false): void {
+  if (directory && process.platform === "win32") return;
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | (directory ? constants.O_DIRECTORY : 0));
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function existingSnapshot(catalog: Db, key: StoreKey, source: SnapshotSource): boolean {
+  if (!readStoreLink(catalog, key)) return false;
+  const link = verifyStoreLink(catalog, key);
+  const previous = readLocal<SnapshotSource>(catalog, "store-link-snapshot", key);
+  if (link.storage === "private" && previous?.file === source.file && previous.streamId === source.streamId && sameFile(previous, source)) return true;
+  throw new Error(`Store link conflict: ${key} already has a different locator`);
+}
+
+async function mapBoxSnapshot(catalog: Db, key: StoreKey, file: string, machineId: MachineId): Promise<void> {
+  const sourceCandidate = nativeStoreCandidate(file, "repo", machineId);
+  const source = { file, dev: sourceCandidate.dev, ino: sourceCandidate.ino, streamId: sourceCandidate.streamId };
+  const identity = key.slice(5), stateKey = intentKey("repo-file", identity);
+  const prior = readLocal<SnapshotIntent>(catalog, "mapping-intent", stateKey);
+  if (prior) {
+    if (prior.source.file !== file || prior.source.streamId !== source.streamId || !sameFile(prior.source, source)) throw new Error("Conflicting pending mapping");
+    return finishSnapshot(catalog, prior);
+  }
+  if (existingSnapshot(catalog, key, source)) return;
+  if (sourceCandidate.key !== null && sourceCandidate.key !== key) throw new Error("Local store belongs to another key");
+  // An explicit box map is approval to read a snapshot, not to fence or
+  // modify an external DB. Require the owner to stop roaming capture first.
+  if (sourceCandidate.captureEnabled) throw new Error("Stop roaming capture on the external repo store before taking a private snapshot");
+  const destination = replicaPath(catalog, key);
+  checkLegacyLocator(catalog, key, destination);
+  if (exists(destination)) throw new Error(`Store link conflict: ${key} already has a different locator`);
+  const attempt = randomUUID(), temp = snapshotFile(catalog, attempt);
+  const input = openRoamPathReadOnly(file);
+  if (!input) throw new Error("Approved repo store disappeared");
+  let recorded = false;
+  try {
+    if (!sameFile(source, fileIdentity(file))) throw new Error("Approved repo store changed");
+    // Online backup includes committed WAL rows and preserves the stream and
+    // row IDs. Only the private copy is opened for writes.
+    await input.raw.backup(temp);
+    const current = nativeStoreCandidate(file, "repo", machineId);
+    if (!sameFile(source, current) || current.streamId !== source.streamId || current.key !== sourceCandidate.key || current.captureEnabled)
+      throw new Error("Approved repo store changed during snapshot");
+    const fd = openSync(temp, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try { fchmodSync(fd, 0o600); } finally { closeSync(fd); }
+    const candidate = nativeStoreCandidate(temp, "repo", machineId);
+    if (candidate.streamId !== source.streamId || candidate.key !== sourceCandidate.key || candidate.captureEnabled)
+      throw new Error("Invalid private repo snapshot identity");
+    const copy = openDb(temp, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
+    try { copy.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(key); }
+    finally { copy.close(); }
+    syncStorePath(temp);
+    syncStorePath(dirname(temp), true);
+    const intent: SnapshotIntent = { kind: "repo-file", identity, store_key: key, target_path: file, command_json: null, attempt_id: attempt, source,
+      link: { key, file: destination, machineId, streamId: source.streamId, storage: "private", ...fileIdentity(temp) } };
+    recorded = withStoreLinkFence(catalog, () => {
+      if (existingSnapshot(catalog, key, source)) return false;
+      checkLegacyLocator(catalog, key, destination);
+      if (exists(destination)) throw new Error(`Store link conflict: ${key} already has a different locator`);
+      writeLocal(catalog, "mapping-intent", stateKey, intent);
+      return true;
+    });
+    if (recorded) finishSnapshot(catalog, intent);
+  } finally {
+    input.close();
+    if (!recorded && exists(temp)) unlinkSync(temp);
+  }
+}
+
+/** An explicit local command approves reading the given DB, never the surrounding folder. */
+export async function mapRepository(catalog: Db, input: { repoKey: string; dbFile: string; role: "hub" | "box" }): Promise<void> {
+  const key: StoreKey = `repo:${input.repoKey}`;
+  storeScope(key);
+  if (key.includes("\0")) throw new Error("Invalid roaming store key");
+  const stat = lstatSync(input.dbFile, { throwIfNoEntry: false });
+  if (stat?.isDirectory()) throw new RepoMapDirectoryError();
+  if (!stat && input.role === "box") {
+    // The operator may retry after the approved source was unmounted. A
+    // durable intent proves the private copy and never reopens the source.
+    const pending = readLocal<SnapshotIntent>(catalog, "mapping-intent", intentKey("repo-file", input.repoKey));
+    if (pending?.target_path === resolve(input.dbFile)) return finishSnapshot(catalog, pending);
+  }
+  if (!stat?.isFile()) throw new Error("Expected a regular repo DB file");
+  const file = realpathSync(input.dbFile), privateFile = replicaPath(catalog, key);
+  if (file !== privateFile && isPrivateStorePath(catalog, file)) throw new Error("The private file belongs to another store path");
+  const machineId = catalogMachineId(catalog);
+  if (input.role === "box" && file !== privateFile) {
+    return mapBoxSnapshot(catalog, key, file, machineId);
+  }
+  withStoreLinkFence(catalog, () => {
+    const storage = file === privateFile ? "private" : "native";
+    if (storage === "native") assertNativePublisher(catalog);
+    publishStore(catalog, file, key, storage, nativeStoreCandidate(file, "repo", machineId));
+  });
+}
+
+/** Only for legacy checkout fixtures and recovery of on-disk checkout intents. */
+export async function mapLegacyRepositoryCheckout(globalDb: Db, input: { repoKey: string; path: string; worktreeCommand?: readonly string[] }): Promise<void> {
   const facts = repositoryFacts(input.path, readRoots);
   await map(globalDb, { kind: "repo", identity: input.repoKey, key: `repo:${input.repoKey}`, path: input.path,
     command: input.worktreeCommand ? JSON.stringify(input.worktreeCommand) : null, repoKey: input.repoKey, facts });
@@ -354,6 +672,7 @@ export function mapWorkspace(globalDb: Db, input: { repoKey: string; workspaceId
 }
 
 function mappingPublished(globalDb: Db, key: StoreKey): boolean {
+  if (readStoreLink(globalDb, key)) return true;
   if (mappingRedirect(globalDb, key) !== null) return true;
   if (key.startsWith("repo:")) return Boolean(globalDb.prepare("SELECT 1 FROM roam_repo_maps WHERE repo_key=?").get(key.slice(5)));
   if (key.startsWith("worktree:")) {
@@ -424,6 +743,7 @@ export function cancelMapping(globalDb: Db, key: StoreKey): void {
   globalDb.raw.transaction(() => {
     if (mappingPublished(globalDb, key)) throw new Error("Cannot cancel a published mapping redirect");
     const pending = localEntries<Intent>(globalDb, "mapping-intent").filter(row => row.value?.store_key === key);
+    if (pending.some(row => row.value.kind === "repo-file")) throw new Error("Resume the pending private snapshot before changing its store link");
     for (const row of pending) {
       writeLocal(globalDb, "mapping-intent", row.key, undefined);
       writeLocal(globalDb, "mapping-failure", row.key, undefined);
@@ -479,10 +799,13 @@ export async function resumePendingMappings(globalDb: Db): Promise<void> {
   for (const row of pending) {
     const intent = row.value;
     try {
-      if (intent?.kind === "repo" && intent.store_key === `repo:${intent.identity}`) {
+      if (intent?.kind === "repo-file" && intent.store_key === `repo:${intent.identity}` && intent.command_json === null &&
+          row.key === intentKey(intent.kind, intent.identity)) {
+        finishSnapshot(globalDb, intent as SnapshotIntent);
+      } else if (intent?.kind === "repo" && intent.store_key === `repo:${intent.identity}`) {
         const command: unknown = intent.command_json === null ? undefined : JSON.parse(intent.command_json);
         if (command !== undefined && (!Array.isArray(command) || command.some(value => typeof value !== "string"))) throw new Error("Invalid pending repository mapping");
-        await mapRepository(globalDb, { repoKey: intent.identity, path: intent.target_path, worktreeCommand: command as string[] | undefined });
+        await mapLegacyRepositoryCheckout(globalDb, { repoKey: intent.identity, path: intent.target_path, worktreeCommand: command as string[] | undefined });
       } else if (intent?.kind === "workspace" && intent.command_json === null) {
         const identity: unknown = JSON.parse(intent.identity);
         if (!Array.isArray(identity) || identity.length !== 2 || identity.some(value => typeof value !== "string") || intent.store_key !== `worktree:${identity[0]}:${identity[1]}`) {

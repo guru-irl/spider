@@ -1,5 +1,5 @@
 import { readLocal } from "@spider/db-core/roam/local-state";
-import { mapRepository, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { mapLegacyRepositoryCheckout, mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { execFileSync } from "node:child_process";
 import { readMoveBindingDiagnostics } from "@spider/roam/move-diagnostics";
 import { afterEach, expect, it, vi } from "vitest";
@@ -488,7 +488,7 @@ it.each(["00000000-0000-4000-8000-000000000002", HUB, null])("mapping uses the a
   if (sourceMachine) global.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, move_id, updated_at) VALUES(?,?,2,NULL,1)").run(sessionId, sourceMachine);
   execFileSync("git", ["init", "-q", "--initial-branch=main"], { cwd: localRoot, stdio: "ignore" });
   execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"], { cwd: localRoot, stdio: "ignore" });
-  await mapRepository(global.db, { repoKey: "fixture", path: localRoot });
+  await mapLegacyRepositoryCheckout(global.db, { repoKey: "fixture", path: localRoot });
   await mapWorkspace(global.db, { repoKey: "fixture", workspaceId: "workspace", path: localRoot });
   const requests: unknown[] = [], transport = { async resolve(value: unknown) { return value; }, async exec(_peer: unknown, argv: string[]) {
     const operation = JSON.parse(argv[2]); requests.push(operation);

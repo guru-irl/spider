@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { paths, openDbAt, type Db } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { catalogReplica, recordLocation, replicaPath } from "@spider/db-core/roam/catalog";
-import { mapRepository, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { mapLegacyRepositoryCheckout, mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import { readSessionState } from "@spider/db-core/roam/state";
 import type { StoreKey } from "@spider/db-core/roam/types";
@@ -81,7 +81,7 @@ async function fixture(beforeMapping = true, bound = false, box = false, worktre
     const repository = openDbAt(join(cwd, ".git", "spider", "repo.db"), "repo"); dbs.push(repository);
     repository.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(machineId);
     enableMemoryCapture(repository, `repo:${REPO}`);
-    await mapRepository(global.db, { repoKey: REPO, path: cwd });
+    await mapLegacyRepositoryCheckout(global.db, { repoKey: REPO, path: cwd });
   };
   if (!box && !worktreeOnly) await mountRepository();
   const worktree = openDbAt(join(cwd, ".spider", "project.db"), "worktree"); dbs.push(worktree);
@@ -107,7 +107,7 @@ async function fixture(beforeMapping = true, bound = false, box = false, worktre
     enableMemoryCapture(repoDb, `repo:${boundRepo}`);
     const db = openDbAt(join(boundCwd, ".spider", "project.db"), "worktree"); dbs.push(db);
     db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(HUB); insert(db);
-    await mapRepository(global.db, { repoKey: boundRepo, path: boundCwd });
+    await mapLegacyRepositoryCheckout(global.db, { repoKey: boundRepo, path: boundCwd });
     await mapWorkspace(global.db, { repoKey: boundRepo, workspaceId: "bound-workspace", path: boundCwd });
     catalogReplica(global.db, boundKey, db);
     boundKeys.push(`repo:${boundRepo}`, boundKey); boundDbs.push(db);

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { migrate, openDb } from "@spider/db-core";
-import { mapRepository, mapWorkspace } from "@spider/db-core/roam/repo-map";
+import { mapLegacyRepositoryCheckout, mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { roamStorePath } from "@spider/db-core/roam/reads";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -97,9 +97,9 @@ async function fixture(mappedRepository: boolean, occupied = false, complete = f
   cpSync(baseRepo, sourceRoot, { recursive: true });
   copyDestination(preparedRepo ?? mappedRepo, repository, destination.root, !!preparedRepo);
   for (const root of [sourceRoot, repository]) git(root, ["remote", "set-url", "origin", sourceRoot]);
-  await mapRepository(source.db, { repoKey: REPO, path: sourceRoot }); await mapWorkspace(source.db, { repoKey: REPO, workspaceId: WORKSPACE, path: sourceRoot });
+  await mapLegacyRepositoryCheckout(source.db, { repoKey: REPO, path: sourceRoot }); await mapWorkspace(source.db, { repoKey: REPO, workspaceId: WORKSPACE, path: sourceRoot });
   const worktree = initializeStore(source, WT); initializeStore(source, `repo:${REPO}`);
-  if (mappedRepository) { await mapRepository(destination.db, { repoKey: REPO, path: repository }); initializeStore(destination, `repo:${REPO}`); }
+  if (mappedRepository) { await mapLegacyRepositoryCheckout(destination.db, { repoKey: REPO, path: repository }); initializeStore(destination, `repo:${REPO}`); }
   await mapWorkspace(destination.db, { repoKey: "native-repo", workspaceId: "native-workspace", path: nativeRoot });
   initializeStore(destination, "worktree:native-repo:native-workspace");
   worktree.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(SESSION, HUB);

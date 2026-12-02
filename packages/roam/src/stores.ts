@@ -9,6 +9,7 @@ import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
+import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
 import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -55,6 +56,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
   if (identity.machine_id !== config.machineId || !(identity.store_key === "global" || options.allowUnassignedGlobal && identity.store_key === null))
     throw new Error("Global store identity does not match configuration");
   const handles = new Map<string, Db>();
+  const linkedHandles = new Map<StoreKey, { link: StoreLink; db: Db }>();
   let registryFingerprint: string | undefined;
   const registeredStores = new Map<StoreKey, string>();
   function registeredStore(key: StoreKey): string | undefined {
@@ -89,6 +91,31 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
   function openStore(key: StoreKey) {
     const scope = storeScope(key);
     if (key === "global") return { db: globalDb, effects, policy };
+    const db = withStoreLinkFence(globalDb, () => {
+      const link = readStoreLink(globalDb, key);
+      if (!link) return openLegacyStore(key, scope);
+      if (config.role === "box" && link.storage === "native") throw new Error("A box cannot open a native store link for replication");
+      const legacy = handles.get(link.file);
+      if (legacy) { handles.delete(link.file); legacy.close(); }
+      const cached = linkedHandles.get(key);
+      let use = cached?.db.raw.open && cached.link.file === link.file && cached.link.dev === link.dev && cached.link.ino === link.ino
+        ? cached.db : undefined;
+      if (cached && !use) { if (cached.db.raw.open) cached.db.close(); linkedHandles.delete(key); }
+      try {
+        use = openLinkedStore(globalDb, link, file => use ?? openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 }));
+        linkedHandles.set(key, { link, db: use });
+        return use;
+      } catch (error) {
+        if (use?.raw.open) use.close();
+        linkedHandles.delete(key);
+        throw error;
+      }
+    });
+    if (config.enabled && config.role === "hub" && scope !== "worktree" &&
+        (db.prepare("SELECT capture_enabled FROM roam_meta WHERE id=1").get() as { capture_enabled: number }).capture_enabled === 0) enableMemoryCapture(db, key);
+    return { db, effects, policy };
+  }
+  function openLegacyStore(key: StoreKey, scope: ReturnType<typeof storeScope>): Db {
     let file: string | undefined;
     const mapped = openRoamStoreReadOnly(globalDb, key);
     if (mapped) { file = mapped.raw.name; mapped.close(); }
@@ -124,9 +151,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
         handles.set(file, db);
       } catch (error) { db.close(); throw error; }
     }
-    if (config.enabled && config.role === "hub" && scope !== "worktree" &&
-        (db.prepare("SELECT capture_enabled FROM roam_meta WHERE id=1").get() as { capture_enabled: number }).capture_enabled === 0) enableMemoryCapture(db, key);
-    return { db, effects, policy };
+    return db;
   }
   function cleanReceipt(artifact: BatchArtifact, staging: ReturnType<typeof openStaging>): void {
     const manifest = staging.manifestFor(`pull-${artifact.header.batchId}`);
@@ -282,13 +307,18 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       if (config.role === "hub" && result.size > 0) {
         // A registered local session may not have a key or a seed yet. A peer
         // copy must not decide its home while that local seed is absent.
+        const links = listStoreLinks(globalDb);
+        const linkedPaths = new Set(links.map(link => link.file));
+        const linkedKeys = new Set<string>(links.map(link => link.key));
         for (const { db_path } of globalDb.prepare("SELECT db_path FROM projects").all() as { db_path: string }[]) {
-          if (inspected.has(db_path)) continue;
+          if (inspected.has(db_path) || linkedPaths.has(db_path)) continue;
           let db: Db | undefined;
           try {
             db = openRoamPathReadOnly(db_path);
-            if (db && Number(db.pragma("user_version")) === 14 &&
-                db.prepare("SELECT 1 FROM roam_meta WHERE machine_id=?").get(config.machineId)) inspectLocal(db);
+            if (db && Number(db.pragma("user_version")) === 14) {
+              const meta = db.prepare("SELECT store_key AS key FROM roam_meta WHERE machine_id=?").get(config.machineId) as { key: string | null } | undefined;
+              if (meta && (meta.key === null || !linkedKeys.has(meta.key))) inspectLocal(db);
+            }
           } catch { /* Inventory handles unavailable registrations. */ }
           finally { db?.close(); }
         }
@@ -305,7 +335,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
         if (key === "global") continue;
         let mapped: Db | undefined;
         try {
-          const registered = registeredStore(key);
+          const registered = readStoreLink(globalDb, key) ? undefined : registeredStore(key);
           if (registered) directories.add(dirname(registered));
           mapped = openRoamStoreReadOnly(globalDb, key);
           if (mapped) directories.add(dirname(mapped.raw.name));
@@ -314,7 +344,11 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       }
       return [...directories].map(dir => join(dir, ".roam-batches"));
     },
-    close() { for (const db of handles.values()) db.close(); handles.clear(); },
+    close() {
+      for (const db of handles.values()) db.close();
+      for (const { db } of linkedHandles.values()) db.close();
+      handles.clear(); linkedHandles.clear();
+    },
   };
   return adapter;
 }

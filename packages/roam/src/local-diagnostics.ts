@@ -16,10 +16,11 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertTestConfigPath, SCHEMA_VERSION, type Db } from "@spider/db-core";
-import { openRoamStoreReadOnly, type RoamCatalog } from "@spider/db-core/roam/reads";
+import { openRoamStoreReadOnly, pendingSnapshotKeys, type RoamCatalog } from "@spider/db-core/roam/reads";
+import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { readLocal } from "@spider/db-core/roam/local-state";
-import type { Scope, StoreKey } from "@spider/db-core/roam/types";
+import type { Scope } from "@spider/db-core/roam/types";
 import { createProcessPresence, type PresenceBuild, type PresenceRecord } from "@spider/herdr/sessions/presence";
 import { inspectRoamPlacement } from "@spider/herdr/roam-placement";
 import { bootIdChanged, inspectIdLock, listPendingIdLocks, localBootId } from "@spider/herdr/sessions/id-lock";
@@ -304,16 +305,14 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
     if (input.projects !== false && global && Number(global.pragma("user_version")) <= 14) {
       const projects = global.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as
         { project_key: string; db_path: string; git_common_dir: string | null }[];
-      for (const project of projects) {
-        add(project.db_path, "worktree", `project ${project.project_key}`);
-        if (project.git_common_dir) add(join(project.git_common_dir, "spider", "repo.db"), "repo", `repository ${project.project_key}`);
-      }
-      if (Number(global.pragma("user_version")) === 14) {
-        for (const key of listStoreKeys(global, readOptions)) {
+      const catalog = Number(global.pragma("user_version")) === 14 ? readDoctorCatalog(global, projects, readOptions.globalPath) : undefined;
+      addUnlinkedDoctorProjects(projects, catalog, add);
+      if (catalog) {
+        for (const key of listStoreKeys(catalog, readOptions)) {
           if (key === "global") continue;
           let db: Db | undefined;
           try {
-            db = openRoamStoreReadOnly(global, key as StoreKey, readOptions);
+            db = openRoamStoreReadOnly(catalog, key, readOptions);
             if (!db) continue;
             const source = origins.get(db)!;
             if (opened.has(source)) { db.close(); continue; }
@@ -338,12 +337,24 @@ function readDoctorCatalog(db: Db, projects: DoctorProject[], globalPath: string
   if (!meta) throw new Error("Missing store inventory identity");
   const prefix = "spider-local:mapping-redirect:";
   return {
-    globalPath, machine: meta.machine_id, projects,
+    globalPath, machine: meta.machine_id, projects, links: listStoreLinks(db), pendingSnapshots: pendingSnapshotKeys(db),
     repos: db.prepare("SELECT repo_key,path FROM roam_repo_maps").all() as DoctorCatalog["repos"],
     worktrees: db.prepare("SELECT repo_key,workspace_id,path FROM roam_workspace_maps").all() as DoctorCatalog["worktrees"],
     redirects: db.prepare("SELECT peer_stream FROM roam_cursors WHERE peer_machine = '' AND substr(peer_stream,1,?) = ?")
       .all(prefix.length, prefix) as DoctorCatalog["redirects"],
   };
+}
+
+function addUnlinkedDoctorProjects(projects: DoctorProject[], catalog: DoctorCatalog | undefined,
+  add: (file: string, scope: Scope, label: string) => void): void {
+  const linked = new Set(catalog?.links?.map(link => link.file));
+  for (const project of projects) {
+    if (!linked.has(project.db_path)) add(project.db_path, "worktree", `project ${project.project_key}`);
+    if (project.git_common_dir) {
+      const repo = join(project.git_common_dir, "spider", "repo.db");
+      if (!linked.has(repo)) add(repo, "repo", `repository ${project.project_key}`);
+    }
+  }
 }
 
 function hostingWarningDiagnostics(db: Db): Diagnostic[] {
@@ -702,10 +713,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     } catch { /* Invalid cached observations are reported by status. */ }
   } finally { global.close(); }
 
-  for (const project of projects) {
-    add(project.db_path, "worktree", `project ${project.project_key}`);
-    if (project.git_common_dir) add(join(project.git_common_dir, "spider", "repo.db"), "repo", `repository ${project.project_key}`);
-  }
+  addUnlinkedDoctorProjects(projects, catalogData, add);
   if (catalogData) {
     const readOptions = { globalPath, open, onProblem(entry: string, error?: unknown) {
       if (problems.has(entry)) return;
@@ -717,7 +725,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       if (key === "global") continue;
       let db: Db | undefined;
       try {
-        db = openRoamStoreReadOnly(catalogData, key as StoreKey, { ...readOptions, open(file) {
+        db = openRoamStoreReadOnly(catalogData, key, { ...readOptions, open(file) {
           return seen.has(resolve(file)) ? undefined : open(file);
         } });
         if (!db) continue;

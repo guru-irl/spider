@@ -11,6 +11,7 @@ import {
   readFolderAssociation, readLocalStorePlacement, readStoreLink, StoreProofError, verifyAssociatedFolder,
   verifyStoreLink, withStoreLinkFence, type FolderAssociation, type LinkedStorePlacement, type StoreLink,
 } from "./roam/store-links";
+import { readRoamMachineRole } from "./roam/machine-role";
 import type { StoreKey } from "./roam/types";
 export { openRoamStoreReadOnly, roamReplicaPath } from "./roam/reads";
 
@@ -124,6 +125,19 @@ function openRegistryReadOnly(mode?: "resolve-paths"): Db | undefined {
   }
 }
 export const openGlobalReadOnly = (): Db | undefined => openRegistryReadOnly();
+/** Native roaming links and stale-link fallback require a known non-box role. */
+export function readLocalRoamMachineRole(): ReturnType<typeof readRoamMachineRole> {
+  try {
+    const db = openGlobalReadOnly();
+    try { return readRoamMachineRole(db, paths.globalRoot); }
+    finally { db?.close(); }
+  } catch { return "box"; }
+}
+
+function assertNativeFallbackAllowed(): void {
+  if (readLocalRoamMachineRole() === "box") throw new StoreProofError("A box cannot fall back to a stale native store link");
+}
+
 export const openRoamingCatalogReadOnly = (): Db | undefined => openRegistryReadOnly();
 export const openDbReadOnlyAt = (dbPath: string): Db | undefined => openDbReadOnly(dbPath);
 
@@ -252,6 +266,7 @@ function resolveFolder(catalog: Db | undefined, cwd: string, discover: DiscoverG
         const stateRoot = worktree.storage === "private" ? privateStateRoot(catalog, folder.worktreeKey) : dirname(worktree.file);
         return linkedProject(folder.path, realPath, context.actualCwd ?? realPath, discover(cwd).common, worktree, repo, stateRoot);
       }
+      assertNativeFallbackAllowed();
       return { ...nativeProject(cwd, context, discover), staleNativeAssociation: true as const };
     }
   }
@@ -290,6 +305,7 @@ function resolvePlacement(catalog: Db, placement: LinkedStorePlacement, cwd: str
     return provePlacement(catalog, placement.cwd, cwd, worktree, repo, discover);
   } catch (error) {
     if (worktree.storage !== "native" || !(error instanceof StoreProofError)) throw error;
+    assertNativeFallbackAllowed();
     const target = binding || (statSync(placement.cwd, { throwIfNoEntry: false })?.isDirectory() ? placement.cwd : cwd);
     return staleNativePlacement(target, cwd, discover);
   }

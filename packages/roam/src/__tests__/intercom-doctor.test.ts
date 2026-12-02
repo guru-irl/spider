@@ -1,6 +1,6 @@
 import { testTmpDir } from "@spider/intercom/test-support";
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDbAt, paths } from "@spider/db-core";
 import { parseConfig } from "../config";
@@ -11,6 +11,8 @@ import { createIntercomRegistry } from "../intercom-registry";
 import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom-pair-fixture";
 import { provisionIntercomEnrollment } from "../intercom-enrollment";
 import { safeCauseCode } from "../cause-codes";
+import { openResidentFences } from "@spider/intercom/broker/resident-fences";
+import { inspectLocalIntercomDoctor } from "../intercom-doctor";
 
 vi.mock("node:fs/promises", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
@@ -231,8 +233,6 @@ it("doctor reports resident fences without raw homes and leaves every marker in 
   roots.push(root);
   const agentDir = join(root, "agent"), fenceDir = join(agentDir, "intercom", "resident-fences");
   mkdirSync(fenceDir, { recursive: true, mode: 0o750 });
-  const { openResidentFences } = await import("@spider/intercom/broker/resident-fences");
-  const { chmodSync } = await import("node:fs");
   chmodSync(fenceDir, 0o700);
   chmodSync(join(agentDir, "intercom"), 0o700);
   const fences = openResidentFences(join(agentDir, "intercom"));
@@ -243,13 +243,13 @@ it("doctor reports resident fences without raw homes and leaves every marker in 
     db.prepare("UPDATE roam_meta SET machine_id=?,store_key='global' WHERE id=1").run(A);
     db.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,updated_at) VALUES (?,?,1,1)").run("legacy-home", A);
   } finally { db.close(); }
-  const { inspectLocalIntercomDoctor } = await import("../intercom-doctor");
   const config = parseConfig({ enabled: true, role: "hub", machineId: A, hubMachineId: A, peers: [], discoveryRoots: [], coreUnit: "core.service" });
   const diagnostics = await inspectLocalIntercomDoctor({ root, config, agentDir });
   expect(diagnostics).toContainEqual({ severity: "warning", reason: "intercom-resident-fence-without-home: never-moved",
     repairCommand: "retry spider roam relocate never-moved <machine>" });
   expect(diagnostics.some(item => item.reason.includes("legacy-home"))).toBe(false);
   expect(fences.has("never-moved")).toBe(true);
+  expect(fences.has("legacy-home")).toBe(true);
   chmodSync(fenceDir, 0o750);
   expect(await inspectLocalIntercomDoctor({ root, config, agentDir })).toContainEqual({ severity: "warning",
     reason: "intercom-resident-fence-folder-not-private", repairCommand: null });

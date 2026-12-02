@@ -7,7 +7,7 @@ import { assertTestDbPath, openDb, openDbReadOnly, type Db } from "../db";
 import { migrate, SCHEMA_VERSION } from "../migrate";
 import { gitCommonDir } from "../native-paths";
 import { readLocalRoamMachineRole, type ProjectInfo } from "../registry";
-import { mappingRedirect, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshotMessage, roamStorePath } from "./reads";
+import { mappingRedirect, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshotMessage, roamStorePath, type RoamCatalogSource } from "./reads";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { commandEnv } from "../command-env";
 import { applyMappingBatch, CursorMismatchError, FENCE_MACHINE, FENCE_STREAM, FENCE_TARGET, fenceReplicaForMapping, type MappingFenceTarget } from "./apply";
@@ -531,7 +531,7 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
 }
 
 /** Read an old map as migration evidence, not as permission to use its checkout. */
-export function legacyCutoverLocator(catalog: Db, key: StoreKey, pending?: Intent): string {
+export function legacyCutoverLocator(catalog: Db, key: StoreKey, pending?: Intent, source: RoamCatalogSource = catalog): string {
   const scope = storeScope(key);
   if (scope === "global") throw new Error("Global cannot be a checkout map");
   const split = key.lastIndexOf(":"), repo = scope === "repo" ? key.slice(5) : key.slice(9, split);
@@ -547,7 +547,7 @@ export function legacyCutoverLocator(catalog: Db, key: StoreKey, pending?: Inten
   const redirect = mappingRedirect(catalog, key);
   if (!path) {
     if (redirect) throw new Error("Mapping redirect has no matching map");
-    return replicaPath(catalog, key);
+    return replicaPath(source, key);
   }
   if (redirect && (!pending || mapped === pending.target_path)) return redirect;
   const common = scope === "repo" && exists(path) ? gitCommonDir(path) : undefined;

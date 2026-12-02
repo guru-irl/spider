@@ -29,7 +29,7 @@ export interface ReadStoreOptions { globalPath?: string; open?(file: string): Db
 function replicaPath(globalPath: string, key: StoreKey): string {
   return join(dirname(globalPath), "roam", "stores", `${createHash("sha256").update(key).digest("hex")}.db`);
 }
-export function roamReplicaPath(globalDb: Db, key: StoreKey): string { return replicaPath(globalDb.raw.name, key); }
+export function roamReplicaPath(source: RoamCatalogSource, key: StoreKey): string { return replicaPath(catalogPath(source), key); }
 
 export function openRoamPathReadOnly(file: string, open: (file: string) => Db | undefined = openDbReadOnly): Db | undefined {
   assertTestDbPath(file);

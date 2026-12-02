@@ -25,7 +25,7 @@ function hasManagedMarker(db: Db, sessionId: SessionId): boolean {
   return !!db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND instr(peer_stream, ?)=1 LIMIT 1").get(key);
 }
 
-export type LocalHomeAdmission = HomeAdmission | { kind: "virgin-local" };
+export type LocalHomeAdmission = HomeAdmission | { kind: "virgin-local" } | { kind: "legacy-record-unconverted" };
 
 export async function loadRelocateAdmission(sessionId: SessionId, root: string): Promise<LocalHomeAdmission> {
   let db: Db | undefined, fence: AwayHomeFence | null = null;

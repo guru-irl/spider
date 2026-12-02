@@ -232,8 +232,8 @@ function convertPlacement(root: string, db: Db, config: RoamConfig, home: Settle
   writeLocalRecord(db, managed, old.sessionId, placement);
 }
 
-/** Synchronous startup boundary, before any consumer opens a project store. */
-export function runContextCutover(root: string, db: Db, config: RoamConfig, write: boolean, options?: CutoverOptions, onlySession?: string): CutoverInventory {
+/** Run the local cutover with writers quiescent, before opening project stores. */
+export function runContextCutover(root: string, db: Db, config: RoamConfig, write: boolean, options?: CutoverOptions): CutoverInventory {
   const result = empty();
   const block = (id: string) => { result.sessionBlockers[id] = unconverted; };
   try {
@@ -281,7 +281,6 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
       const eligible: { id: SessionId; home: SettledHome; old: LegacySessionPlacement; keys: readonly StoreKey[] }[] = [];
       for (const { key, valid, value } of rows) {
         if (key === null) { result.globalBlockers.push("unattributed-old-placement"); continue; }
-        if (onlySession !== undefined && key !== onlySession) continue;
         let keys: readonly StoreKey[] = [];
         try {
           if (!valid || counts.get(key) !== 1) throw new Error("Unreadable old placement");
@@ -314,50 +313,48 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
         for (const store of keys) blockedKeys.add(store);
         options?.onConversionRefused?.(id, cause);
       }
-      if (onlySession === undefined) {
-        const mapped = new Map<StoreKey, string>();
-        for (const { repo_key, path } of db.prepare("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key").all() as { repo_key: string; path: string }[])
-          mapped.set(`repo:${repo_key}`, path);
-        for (const { repo_key, workspace_id, path } of db.prepare("SELECT repo_key,workspace_id,path FROM roam_workspace_maps ORDER BY repo_key,workspace_id").all() as { repo_key: string; workspace_id: string; path: string }[])
-          mapped.set(`worktree:${repo_key}:${workspace_id}`, path);
-        for (const [key, intent] of pending) mapped.set(key, intent.target_path);
-        for (const [key, cwd] of mapped) {
-          if (blockedKeys.has(key)) continue;
-          try {
-            const intent = pending.get(key);
-            const prior = readStoreLink(db, key);
-            if (prior) continue;
-            const file = legacyCutoverLocator(db, key, intent, source);
-            // An unused map reserves a key but does not permit creating a DB.
-            if (!filePresent(file) && !intent) { blockedKeys.add(key); continue; }
-            if (write && !result.globalBlockers.length && role === config.role) {
-              if (role === "box") assertBoxWritersQuiescent([file], cwd);
-              linkLegacyCutoverStore(db, key, role, intent, options?.afterPrivateCopy);
-            } else if (intent || write) blockedKeys.add(key);
-          } catch { blockedKeys.add(key); }
+      const mapped = new Map<StoreKey, string>();
+      for (const { repo_key, path } of db.prepare("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key").all() as { repo_key: string; path: string }[])
+        mapped.set(`repo:${repo_key}`, path);
+      for (const { repo_key, workspace_id, path } of db.prepare("SELECT repo_key,workspace_id,path FROM roam_workspace_maps ORDER BY repo_key,workspace_id").all() as { repo_key: string; workspace_id: string; path: string }[])
+        mapped.set(`worktree:${repo_key}:${workspace_id}`, path);
+      for (const [key, intent] of pending) mapped.set(key, intent.target_path);
+      for (const [key, cwd] of mapped) {
+        if (blockedKeys.has(key)) continue;
+        try {
+          const intent = pending.get(key);
+          const prior = readStoreLink(db, key);
+          if (prior) continue;
+          const file = legacyCutoverLocator(db, key, intent, source);
+          // An unused map reserves a key but does not permit creating a DB.
+          if (!filePresent(file) && !intent) { blockedKeys.add(key); continue; }
+          if (write && !result.globalBlockers.length && role === config.role) {
+            if (role === "box") assertBoxWritersQuiescent([file], cwd);
+            linkLegacyCutoverStore(db, key, role, intent, options?.afterPrivateCopy);
+          } else if (intent || write) blockedKeys.add(key);
+        } catch { blockedKeys.add(key); }
+      }
+      result.blockedStores.push(...blockedKeys);
+      if (write && !result.globalBlockers.length) cleanConfig(root);
+      if (!write) {
+        for (const link of listStoreLinks(db)) if (link.storage === "native") {
+          try { openLinkedStore(source, link, open).close(); } catch { result.staleNativeLinks.push(link.key); }
         }
-        result.blockedStores.push(...blockedKeys);
-        if (write && !result.globalBlockers.length) cleanConfig(root);
-        if (!write) {
-          for (const link of listStoreLinks(db)) if (link.storage === "native") {
-            try { openLinkedStore(source, link, open).close(); } catch { result.staleNativeLinks.push(link.key); }
-          }
-          try {
-            const { policy, sha256 } = readMovePolicy(root, homedir());
-            result.policy = { sha256, permittedPaths: policy.approvedParents.map(parent => parent.path) };
-          } catch { /* A missing or unapproved policy is not proof of permitted paths. */ }
-        }
+        try {
+          const { policy, sha256 } = readMovePolicy(root, homedir());
+          result.policy = { sha256, permittedPaths: policy.approvedParents.map(parent => parent.path) };
+        } catch { /* A missing or unapproved policy is not proof of permitted paths. */ }
       }
     } finally { journal?.close(); }
   } catch { result.globalBlockers.push("cutover-inventory-unavailable"); }
   return result;
 }
 
-function useRoot(root: string, write: boolean, options?: CutoverOptions, sessionId?: string): CutoverInventory {
+function useRoot(root: string, write: boolean, options?: CutoverOptions): CutoverInventory {
   const result = empty();
   const configFile = join(root, "roam", "config.json");
   try {
-    if (sessionId === undefined && !filePresent(configFile)) return result;
+    if (!filePresent(configFile)) return result;
     assertTestConfigPath(configFile);
     const config = readLocalRoamIdentity(root, assertTestConfigPath), file = join(root, "spider.db");
     if (resolve(root) !== realpathSync(root)) throw new Error("Unsafe roaming root");
@@ -366,19 +363,11 @@ function useRoot(root: string, write: boolean, options?: CutoverOptions, session
     try {
       if (!hasTable(read, "roam_cursors")) throw new Error("Missing roaming catalog tables");
       if (!write) return runContextCutover(root, read, config, false);
-      if (sessionId !== undefined) {
-        const row = readLocalRecord(read, managed, sessionId);
-        if (!row.own) return result;
-        if (row.ownCorrupt) { result.sessionBlockers[sessionId] = unconverted; return result; }
-        const placement = object(row.value);
-        if (placement.version === 1 && !readLocalRecord(read, "relocate-workspace-config-hold", JSON.stringify([config.machineId, parsePlacementV1(placement).stores[0]])).own)
-          return result;
-      }
     } finally { read.close(); }
     const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14, busyTimeoutMs: 0 });
     try {
       ensureCutoverMachineRole(root, db, config);
-      return runContextCutover(root, db, config, true, options, sessionId);
+      return runContextCutover(root, db, config, true, options);
     } finally { db.close(); }
   } catch { result.globalBlockers.push("cutover-inventory-unavailable"); return result; }
 }
@@ -386,21 +375,23 @@ function useRoot(root: string, write: boolean, options?: CutoverOptions, session
 export async function inspectContextCutover(root: string): Promise<CutoverInventory> { return useRoot(root, false); }
 export async function cutoverContextRecords(root: string, options?: CutoverOptions): Promise<CutoverInventory> { return useRoot(root, true, options); }
 
-function hasLocalPlacement(root: string, sessionId: string): boolean {
+/** Pi may already own the ID lock and file lease. Leave conversion to the CLI. */
+export function cutoverBeforePiResolution(root: string, sessionId: string): boolean {
+  if (!sessionId) return true;
+  let own = false;
   try {
     const db = openRoamPathReadOnly(join(root, "spider.db"));
-    if (!db) return false;
-    try { return hasTable(db, "roam_cursors") && hasLocalRecord(db, managed, sessionId); }
-    finally { db.close(); }
+    if (!db) return true;
+    try {
+      own = hasTable(db, "roam_cursors") && hasLocalRecord(db, managed, sessionId);
+      if (!own) return true;
+      const config = readLocalRoamIdentity(root, assertTestConfigPath);
+      const placement = parsePlacementV1(readLocalRecord(db, managed, sessionId).value);
+      return placement.sessionId === sessionId && placement.machineId === config.machineId &&
+        !hasLocalRecord(db, "relocate-workspace-config-hold", JSON.stringify([config.machineId, placement.stores[0]]));
+    } finally { db.close(); }
   } catch {
-    // Cutover only gates known local placements. Admission and store resolution
-    // still enforce their own catalog and home checks.
-    return false;
+    // Admission and store resolution still enforce their own catalog and home checks.
+    return !own;
   }
-}
-
-export function cutoverBeforePiResolution(root: string, sessionId: string): boolean {
-  if (!sessionId || !hasLocalPlacement(root, sessionId)) return true;
-  const result = useRoot(root, true, undefined, sessionId);
-  return !result.sessionBlockers[sessionId] && result.globalBlockers.length === 0;
 }

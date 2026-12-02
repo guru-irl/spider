@@ -351,7 +351,13 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     }
     if (control.kind === "repo-map") {
       try {
-        if (lstatSync(control.path).isDirectory()) throw new RepoMapDirectoryError();
+        if (lstatSync(control.path).isDirectory()) {
+          // A box may already have a durable snapshot even if its old source
+          // is now a directory. Let mapRepository check that intent first.
+          let box = false;
+          try { box = readLocalIdentity(root).role === "box"; } catch { /* No box identity was proved. */ }
+          if (!box) throw new RepoMapDirectoryError();
+        }
       } catch (error) {
         if (error instanceof RepoMapDirectoryError) return emitOutcome(io, outcome(1, "repository-map-directory"), jsonOutput, `${error.message}\n`);
         // Missing and unreadable files keep the normal mapping refusal below.

@@ -15,6 +15,7 @@ export * from "./content-store";
 export * from "./freshness";
 export * from "./fusion";
 export * from "./search";
+export * from "./conversations";
 export * from "./actions/search";
 export * from "./digest";
 export * from "./transcript";

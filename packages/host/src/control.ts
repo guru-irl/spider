@@ -46,6 +46,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   ...ROUTING_SAFETY_DEFAULTS,
   [STATUS_NUDGE_KEY]: DEFAULT_STATUS_NUDGE_MINUTES,
   "embeddings.drain": true,
+  "conversations.enabled": true,
   "subagents.childMode": "rpc",
   "subagents.keepCacheWarm": true,
   "subagents.keepCacheWarmMaxIdleMinutes": 60,
@@ -69,7 +70,7 @@ export const REVIEWER_CONFIG_KEYS: readonly string[] = Object.freeze([
 ]);
 
 export const GLOBAL_ONLY_CONFIG_KEYS: readonly string[] = Object.freeze([
-  "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", ACCENT_KEY,
+  "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", ACCENT_KEY, "conversations.enabled",
   ...REVIEWER_CONFIG_KEYS,
 ]);
 

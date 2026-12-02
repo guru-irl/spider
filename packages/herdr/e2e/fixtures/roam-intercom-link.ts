@@ -187,13 +187,21 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
     stageMachine(suite, dest, randomUUID(), boxAlias, machineDirs[1], build.box),
   ]);
   const machines = { hub, box };
+  if (suite.story === 'R24') {
+    const wrapper = await readFile(hub.cli, 'utf8');
+    const fault = `if (process.argv.includes('doctor')) { const write = process.stdout.write.bind(process.stdout); process.stdout.write = (_chunk, ...args) => write('', ...args); }\n`;
+    await writeFile(`${hub.cli}.mutant`, fault + wrapper, { mode: 0o600 });
+    await rename(`${hub.cli}.mutant`, hub.cli);
+  }
   const legacyTrace = join(dir, 'legacy-box-cli.jsonl');
   if (options.traceLegacy) {
     await writeFile(legacyTrace, '', { mode: 0o600 });
     const wrapper = await readFile(box.cli, 'utf8');
     const trace = `import { appendFileSync } from 'node:fs';\nconst args = process.argv.slice(2);\n` +
       `if (args.some((arg, i) => arg === '--v0' && args[i + 1] === 'intercom')) appendFileSync(${JSON.stringify(legacyTrace)}, JSON.stringify(args) + '\\n');\n`;
-    await writeFile(`${box.cli}.next`, trace + wrapper, { mode: 0o600 });
+    const fake = `import { readFileSync as readLegacyInput } from 'node:fs';\n` +
+      `if (process.argv.some((arg, i, argv) => arg === '--v0' && argv[i + 1] === 'intercom')) { const wire = JSON.parse(readLegacyInput(0, 'utf8')); const request = wire.version === 2 ? wire.request : wire; process.stdout.write(JSON.stringify({ version: 1, requestId: request.requestId, machineId: ${JSON.stringify(box.machineId)}, kind: 'refused', code: 'unsupported' }) + '\\n'); process.exit(0); }\n`;
+    await writeFile(`${box.cli}.next`, fake + trace + wrapper, { mode: 0o600 });
     await rename(`${box.cli}.next`, box.cli);
   }
   async function legacyBoxCalls(): Promise<string[][]> {

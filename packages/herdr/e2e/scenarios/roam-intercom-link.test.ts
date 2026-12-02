@@ -316,6 +316,9 @@ async function routeLoss(suite: Suite): Promise<void> {
   const generation = await fixture.negotiate(boxPin, hubPin, retired);
   expect(generation).not.toBe(retired);
   expect(await active).toMatchObject({ for: 'deliver', outcome: { kind: 'unknown', id: pending.message.id } });
+  const replay = await submitBoxLinkOperation(box.agent, hub.machineId, { ...pending, generation });
+  expect(replay).toMatchObject({ for: 'deliver', outcome: { kind: 'socket_delivered', id: pending.message.id } });
+  await waitForReceipt(hub, pending.message.id);
   const readiness = await requestLinkBroker(box.agent, { kind: 'ready' });
   if (readiness.kind !== 'ready') throw new Error('Box broker did not advertise readiness');
   const stale = linkSend(retired, hubPin, boxPin, 'retired generation');

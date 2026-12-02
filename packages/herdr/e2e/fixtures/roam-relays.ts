@@ -361,7 +361,10 @@ export async function relayFixture(suite: Suite, options: { secondRelay?: boolea
     for (const [index, machine] of sessionMachines.entries()) {
       const brokerLabel = `R19-broker-${index}`;
       logs.push({ path: join(suite.root, `${brokerLabel}.log`), evidence: `${brokerLabel}.log` });
-      await startFixtureBroker(suite, machine.env, machine.agent, brokerLabel, brokers, packed.intercomBroker);
+      const earlyPoll = suite.story === 'H-relay-poll' && index === 0;
+      const brokerEnv = earlyPoll ? { ...machine.env, SPIDER_E2E_EARLY_HOLD_SIGNAL: join(suite.root, 'early-hold') } : machine.env;
+      const preload = fileURLToPath(new URL('./roam-relay-mutation.mjs', import.meta.url));
+      await startFixtureBroker(suite, brokerEnv, machine.agent, brokerLabel, brokers, packed.intercomBroker, earlyPoll ? ['--import', preload] : []);
       const pi = await launchFixturePi(suite, machine.env, cwds[index], files[index], index === 0 ? 'relay-sender' : 'relay-target',
         ids[index], `R19-pi-${index}`, sessions);
       endpoints.push({ id: ids[index], machineId: machine.machineId, alias: machine.alias, pi, root: machine.root, agent: machine.agent, file: files[index] });

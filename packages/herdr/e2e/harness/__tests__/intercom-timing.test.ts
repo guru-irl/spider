@@ -17,16 +17,23 @@ describe('intercom timing evidence', () => {
     const file = join(directory, 'events.jsonl');
     writeFileSync(file, '');
     const script = `import { channel } from 'node:diagnostics_channel';
-      channel('spider.intercom.delivery').publish({ messageId: 'valid', phase: 'admitted', monotonicNs: 1n });
-      channel('spider.intercom.delivery').publish({ messageId: 'message-1', phase: 'admitted', monotonicNs: 1n, text: 'private fixture text' });
+      const valid = { messageId: '550e8400-e29b-41d4-a716-446655440000', phase: 'admitted', monotonicNs: 1n };
+      channel('spider.intercom.delivery').publish(valid);
+      channel('spider.intercom.delivery').publish({ ...valid, ['private fixture key']: 'private fixture text' });
+      channel('spider.intercom.delivery').publish({ ...valid, messageId: 'private fixture id' });
+      channel('spider.intercom.delivery').publish({ ...valid, phase: 'private fixture phase' });
+      channel('spider.intercom.delivery').publish({ ...valid, monotonicNs: 'private fixture clock' });
       process.stdout.write('publisher survived\\n');`;
     const publisher = spawnSync(process.execPath, ['--import', preload, '--input-type=module', '-e', script],
       { env: { ...process.env, SPIDER_E2E_LINK_TIMING_FILE: file }, encoding: 'utf8' });
     expect(publisher.status, publisher.stderr).toBe(0);
     expect(publisher.stdout).toBe('publisher survived\n');
     const evidence = readFileSync(file, 'utf8');
-    expect(evidence).toContain('"messageId":"valid"');
-    expect(evidence).not.toContain('private fixture text');
-    await expect(deliveryEvents(file, ['message-1'])).rejects.toThrow(/intercom delivery timing.*unexpected.*text/i);
+    expect(evidence).toContain('"messageId":"550e8400-e29b-41d4-a716-446655440000"');
+    expect(evidence).not.toContain('private fixture');
+    expect(evidence.trim().split('\n').map(line => JSON.parse(line).violation)).toEqual([
+      undefined, 'unexpected fields', 'invalid values', 'invalid values', 'invalid values',
+    ]);
+    await expect(deliveryEvents(file, [])).rejects.toThrow(/intercom delivery timing.*unexpected fields/i);
   });
 });

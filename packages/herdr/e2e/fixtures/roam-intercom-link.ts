@@ -144,12 +144,12 @@ export async function socketPeer(machine: V0FixtureMachine): Promise<SocketPeer>
 
 type TimingPhase = 'admitted' | 'pickedUp' | 'accepted' | 'acknowledged';
 type TimingRow = { messageId: string; phase: TimingPhase; ns: string };
-type TimingViolation = { violation: string; keys: string[] };
+type TimingViolation = { violation: 'unexpected fields' | 'invalid values' };
 export type DeliveryEvent = { messageId: string; admittedMs: number; pickedUpMs: number; acceptedMs: number; acknowledgedMs: number };
 export async function deliveryEvents(file: string, messageIds: readonly string[]): Promise<DeliveryEvent[]> {
   const records = (await readFile(file, 'utf8')).split('\n').slice(0, -1).map(line => JSON.parse(line) as TimingRow | TimingViolation);
   const violation = records.find((row): row is TimingViolation => 'violation' in row);
-  if (violation) throw new Error(`Intercom delivery timing event has unexpected fields: ${violation.keys.join(', ')}`);
+  if (violation) throw new Error(`Intercom delivery timing event has ${violation.violation}`);
   const rows = records as TimingRow[];
   return messageIds.map(messageId => {
     const matching = rows.filter(row => row.messageId === messageId);

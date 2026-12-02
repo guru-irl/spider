@@ -3,7 +3,8 @@ import type { V0RefusalCode } from "./relocate/types";
 
 /** An answered, move-scoped refusal, not an uncertain delivery. */
 export class MovePeerRefusal extends Error {
-  constructor(readonly code: V0RefusalCode, message: string) { super(message); }
+  readonly code: V0RefusalCode;
+  constructor(code: V0RefusalCode, message: string) { super(message); this.code = code; }
 }
 
 const recoveryRefusals = ["roaming-disabled", "recovery-request-invalid", "recovery-authority-unavailable", "revocation-evidence-unavailable",

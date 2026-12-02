@@ -771,7 +771,8 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
         });
         // Legacy sessions can have participation evidence in both cwd and the
         // binding. A linked placement instead selects one exact worktree.
-        if (placement?.kind !== "linked" && context?.cwd) attempt(() => addProject(context.cwd));
+        const nativeCwd = context?.cwd;
+        if (placement?.kind !== "linked" && nativeCwd) attempt(() => addProject(nativeCwd));
         type HomeRow = { session_id: string; machine_id: string; epoch: number; move_id: string | null; updated_at: number };
         const homeRow = global ? attempt(() => {
           const row = hasTable(global, "session_homes")

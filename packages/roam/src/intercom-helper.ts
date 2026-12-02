@@ -5,7 +5,7 @@ import { isAbsolute, join, parse, relative, resolve } from "node:path";
 import { createMessageReader, writeMessage } from "../../intercom/src/broker/framing.js";
 import { getBrokerSocketPath } from "../../intercom/src/broker/paths.js";
 import { HELPER_EXCHANGE_ERRORS, HELPER_EXCHANGE_FEATURE, isHelperExchangeError } from "@spider/intercom/protocol";
-import { projectRoot } from "../../db-core/src/paths";
+import { nativeProjectRoot } from "../../db-core/src/native-paths";
 import { decodeExchangeWithFrameErrors, encodeExchange } from "./intercom-codec";
 import { INTERCOM_EXCHANGE_BYTES, type AuthenticatedIntercomExchange, type IntercomExchange, type IntercomWireMissingOriginFrame } from "./intercom-contracts";
 import { isMachineId } from "./machine-id";
@@ -56,7 +56,7 @@ function directory(path: string, mode: boolean): void {
 function readRoute(root: string): HelperRoute {
   if (!isAbsolute(root) || resolve(root) !== root) return fail("unsafe-helper-route");
   if (process.env.VITEST) {
-    const scratch = join(projectRoot(process.cwd()), "scratch"), local = relative(scratch, root);
+    const scratch = join(nativeProjectRoot(process.cwd()), "scratch"), local = relative(scratch, root);
     if (!local || local.startsWith("..") || isAbsolute(local)) return fail("unsafe-helper-route");
   }
   const roam = join(root, "roam"), state = join(roam, "intercom"), file = join(state, "helper.json");

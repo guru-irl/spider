@@ -3,8 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, renameSync, symlinkSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { paths, repoRoot, worktreeRoot, resetProjectResolutionCacheForTests } from '../paths';
-import { resolveProject, setGlobalDbPathForTests } from '../registry';
+import { openGlobal, openProject, resolveProject, setGlobalDbPathForTests } from '../registry';
 import { scratchDbPath, cleanupScratch } from '../testutil';
+import { registerLinkedFolder } from './fixtures/store-links';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -40,6 +41,13 @@ it('retries a failed common-directory query on the next call', () => {
   expect(repoRoot(dir)).toBeUndefined();
   expect(repoRoot(dir)).toBe(join(dir, '.git', 'spider'));
 });
+it('keeps the native repo-tier fallback when Git recovers between lookups', () => {
+  const dir = directory('retry-repo-scope'); git(dir, 'init', '-q');
+  const sub = join(dir, 'sub'); mkdirSync(sub);
+  const unavailable = () => { throw Object.assign(new Error('git unavailable'), { code: 'EAGAIN' }); };
+  vi.mocked(execFileSync).mockImplementationOnce(unavailable).mockImplementationOnce(unavailable);
+  expect(paths.scratch('repo', sub)).toBe(join(dir, '.spider', 'scratch'));
+});
 it('caches a definite non-repository answer', () => {
   const dir = directory('not-repo');
   vi.stubEnv('GIT_CEILING_DIRECTORIES', dirname(dir));
@@ -59,6 +67,15 @@ it('reuses the first git resolution across project and path consumers', () => {
     expect(paths.projectRoot(dir)).toBe(join(dir, '.spider'));
   }
   expect(vi.mocked(execFileSync).mock.calls.length).toBe(initial);
+});
+it('uses a published association without waiting for the Git cache or the projects row', () => {
+  const dir = directory('catalog-cache'); git(dir, 'init', '-q');
+  const before = resolveProject(dir);
+  expect(before.dbPath).toBe(join(dir, '.spider', 'project.db'));
+  const { worktree } = registerLinkedFolder(openGlobal(), dir);
+  const reopened = openProject(before.projectKey);
+  try { expect(reopened.raw.name).toBe(worktree.file); } finally { reopened.close(); }
+  expect(resolveProject(dir, { mode: 'read-only' }).dbPath).toBe(worktree.file);
 });
 it('notices a newly created git entry without waiting for expiry', () => {
   const dir = directory('new-repo'); const first = resolveProject(dir);

@@ -32,7 +32,8 @@ afterEach(async () => {
 function deps(): WorkerDeps {
   return {
     db: databases.repoDb, worktreeDb: databases.db, globalDb: global,
-    project: { projectKey: root, realPath: root, dbPath: join(root, "worktree.db") },
+    project: { projectKey: root, realPath: root, cwd: root, worktreeRoot: root,
+      dbPath: databases.db.raw.name, repoDbPath: databases.repoDb.raw.name, stateRoot: join(root, ".spider"), storage: "native" },
     getEmbedder: async () => null,
     makeModel: () => ({ complete: async () => '{"memory":[],"skills":[],"todos":[]}' }),
     org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },

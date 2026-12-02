@@ -284,10 +284,12 @@ it("does not block a settled legacy departure or change its saved records", asyn
 it.each([
   ["stopped after it arrived", { epoch: 10 }],
   ["a later move brought it back here", { machine: box, epoch: 11, move: laterId }],
+  ["a later move is under way", { state: "moving", destination: box, epoch: 10, move: laterId }],
 ] as const)("does not block a settled legacy departure: %s", async (_, home) => {
   const { f } = departure(home);
 
   expect((await inspectContextCutover(f.root)).sessionBlockers).not.toHaveProperty(stopped);
+  expect((await cutoverContextRecords(f.root)).sessionBlockers).not.toHaveProperty(stopped);
 });
 
 it.each([
@@ -296,7 +298,7 @@ it.each([
   ["home one epoch short", { epoch: 8 }],
   ["synced view older than the capture", { epoch: 8, move: olderId }],
   ["later move not past the final epoch", { machine: box, move: laterId }],
-  ["missing home", undefined],
+  ["missing home, also refused by the arrival record", undefined],
   ["extra action", {}],
   ["second session, refused before this rule", {}],
 ] as const)("still blocks a legacy departure: %s", async (reason, home) => {

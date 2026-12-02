@@ -259,9 +259,13 @@ const GRANDFATHERED = new Set([
   "sessions", "sessions_fts", "todos", "todos_fts", "upstream_refs", "vector_map",
 ]);
 
-// The real single-call worktree v13 and deployed v14 fixtures above cover
-// these shared-DDL tables. Do not copy their definitions into the source scan.
+// Real migration tests cover these shared-DDL tables without copying their
+// definitions into the source scan.
 const CHECKED_BY_WORKTREE_MIGRATIONS = new Set(["decisions", "status_reports"]);
+const CHECKED_BY_REPO_MIGRATIONS = new Set([
+  "conversation_meta", "conversation_sessions", "conversation_messages",
+  "conversation_fts", "conversation_progress", "conversation_lease",
+]);
 
 function createdTableNames(src: string): string[] {
   return [
@@ -285,7 +289,7 @@ describe("fresh vs migrated schema parity", () => {
     const migrationTables = new Set(createdTableNames(migrateSrc));
 
     const unreachable = schemaTables.filter(
-      (t) => !migrationTables.has(t) && !GRANDFATHERED.has(t) && !CHECKED_BY_WORKTREE_MIGRATIONS.has(t),
+      (t) => !migrationTables.has(t) && !GRANDFATHERED.has(t) && !CHECKED_BY_WORKTREE_MIGRATIONS.has(t) && !CHECKED_BY_REPO_MIGRATIONS.has(t),
     );
 
     expect(

@@ -7,7 +7,7 @@ export type { Scope } from "./paths";
 export { migrate, SCHEMA_VERSION } from "./migrate";
 export { validateRoamLayout, repairTodoSequenceIndex } from "./roam/layout";
 export { sanitizeQuery, sanitizeTrigramQuery, STOPWORDS } from "./fts-query";
-export { GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
+export { CONVERSATIONS_SCHEMA, GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
 export {
   resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openRepo, openRepoReadOnly, openDbAt, openDbReadOnlyAt, openProjectByPath, setGlobalDbPathForTests, repoRoot as repoRootFromRegistry,
 } from "./registry";

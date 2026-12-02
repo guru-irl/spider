@@ -423,6 +423,8 @@ function artifactFailure(ports: AgentPorts, code: 1 | 2 | 3, reason: string): Bu
   return bytes;
 }
 
+export const UNSCOPED_BOX_ARTIFACT_REFUSAL = "Only batch artifacts can arrive on a box outside a context move.";
+
 /** Route the internal artifact argv while leaving the byte payload untouched. */
 export async function dispatchArtifactCommand(
   argv: readonly string[], stdin: Buffer | undefined, sourceMachine: string, ports: AgentPorts,
@@ -434,6 +436,10 @@ export async function dispatchArtifactCommand(
   let input: unknown;
   try { input = parseRoamJson(argv[3]); }
   catch { return artifactFailure(ports, 2, "Invalid artifact command"); }
+  const request = input as { operation?: { args?: { kind?: unknown } } } | null;
+  if (ports.config.role === "box" && request?.operation?.args?.kind !== "batch") {
+    return artifactFailure(ports, 2, UNSCOPED_BOX_ARTIFACT_REFUSAL);
+  }
   return handleAgentArtifactRequest(input, stdin, sourceMachine, ports);
 }
 

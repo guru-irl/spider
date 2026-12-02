@@ -1,8 +1,9 @@
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { unexpectedBootstrapProbe } from "./transport-fixture";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
@@ -74,14 +75,14 @@ it("the packaged agent enables global capture and replays its durable result", (
   } finally { f.db.close(); }
 }, 5000);
 
-it("the packaged agent receives verified raw artifact chunks from the hub", async () => {
+it("the packaged agent receives verified raw batch chunks from the hub", async () => {
   const f = fixture();
   try {
     const source = join(f.root, "source"), staging = join(f.root, "source-staging");
     const bytes = Buffer.from([0, 255, 10, 128, 1, 2, 3, 4, 5]);
     writeFileSync(source, bytes);
     const limits = { ...DEFAULT_LIMITS, chunkBytes: 4, retryDelaysMs: [] };
-    const manifest = await stageArtifact(source, "session", limits, { root: staging, artifactId: "artifact-1" });
+    const manifest = await stageArtifact(source, "batch", limits, { root: staging, artifactId: "artifact-1" });
     const peer: Peer = { machineId: BOX, alias: "-box-1.invalid", node: process.execPath, pi: process.execPath,
       cli: join(built, "roam", "cli.mjs"), core: process.execPath, globalRoot: f.root };
     const transport: Transport = {
@@ -176,13 +177,21 @@ it("the packaged diagnostic entry inspects consumers and doctor state without wr
   } finally { f.db.close(); }
 }, 5000);
 
-it("the packaged CLI maps a local non-Git repository explicitly", () => {
+it("the packaged CLI links a private snapshot of an explicitly approved repo DB", () => {
   const f = fixture(BOX, true, "box", true);
   try {
-    const directory = join(f.root, "checkout"); mkdirSync(directory);
-    const result = f.invoke(["roam", "repo", "map", "fixture-repo", directory], undefined, { GIT_CEILING_DIRECTORIES: f.root });
+    const file = join(f.root, "approved.db"), repo = openDb(file);
+    try { migrate(repo, "repo", { machineId: BOX, globalRoot: f.root }); }
+    finally { repo.close(); }
+    chmodSync(file, 0o600);
+    const before = readFileSync(file);
+    const result = f.invoke(["roam", "repo", "map", "fixture-repo", file]);
     expect(result.status, result.stderr).toBe(0);
-    expect(f.db.prepare("SELECT repo_key,path FROM roam_repo_maps").all()).toEqual([{ repo_key: "fixture-repo", path: directory }]);
+    const link = verifyStoreLink(f.db, "repo:fixture-repo");
+    expect(link.storage).toBe("private");
+    expect(link.file).not.toBe(file);
+    expect(readFileSync(file)).toEqual(before);
+    expect(f.db.prepare("SELECT repo_key FROM roam_repo_maps").all()).toEqual([]);
   } finally { f.db.close(); }
 }, 5000);
 

@@ -118,16 +118,32 @@ export function departureInstallLock(root: string, accountHome: string): string 
   } catch { return undefined; }
 }
 
-export function readMovePolicy(root: string, accountHome: string): { policy: MovePolicyV1; sha256: string } {
+function readApprovedPolicy(root: string): { data: unknown; sha256: string } {
   try {
-    const home = realpathSync(accountHome); const roaming = policyDirectory(root);
+    const roaming = policyDirectory(root);
     const bytes = privateFile(join(roaming, 'move-policy.json'));
     const approved = new TextDecoder('utf-8', { fatal: true }).decode(privateFile(join(roaming, 'move-policy.sha256')));
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     if (!/^[0-9a-f]{64}\n$/.test(approved) || approved !== `${sha256}\n`) throw policyMissing();
     const json = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return { policy: parsePolicy(JSON.parse(json), home), sha256 };
+    return { data: JSON.parse(json), sha256 };
   } catch { throw policyMissing(); }
+}
+
+export function readMovePolicy(root: string, accountHome: string): { policy: MovePolicyV1; sha256: string } {
+  try {
+    const home = realpathSync(accountHome), { data, sha256 } = readApprovedPolicy(root);
+    return { policy: parsePolicy(data, home), sha256 };
+  } catch { throw policyMissing(); }
+}
+
+/** A committed arrival needs the current approved floor, not another admission decision. */
+export function readMoveSpaceFloor(root: string): number {
+  const { data } = readApprovedPolicy(root);
+  const floor = data as Partial<MovePolicyV1> | null;
+  if (floor?.version !== 1 || typeof floor.freeBytesFloor !== 'number' ||
+      !Number.isSafeInteger(floor.freeBytesFloor) || floor.freeBytesFloor < 0) throw policyMissing();
+  return floor.freeBytesFloor;
 }
 function isBlocked(policy: MovePolicyV1): boolean {
   return policy.blockedWindows.some(w => {
@@ -162,14 +178,18 @@ async function withInstallLock<T>(file: string, flockPath: string | undefined, r
     return await run();
   } finally { closeSync(fd); }
 }
+export function assertMoveSpace(floor: number, bytes: bigint, target: string): void {
+  try {
+    if (bytes < 0n) throw policyMissing();
+    const fs = statfsSync(target, { bigint: true });
+    if (fs.bavail * fs.bsize - bytes < BigInt(floor)) throw policyMissing();
+  } catch { throw new MoveRefusal('destination-space-low', 'The destination has insufficient or unknown free space.'); }
+}
+
 export async function withPolicyWrite<T>(policy: MovePolicyV1, bytes: bigint, target: string, run: () => Promise<T>, flockPath: string | undefined = process.platform === 'linux' ? '/usr/bin/flock' : undefined): Promise<T> {
   const checkAndRun = async () => {
     if (isBlocked(policy)) throw new MoveRefusal('destination-window-blocked', 'Moves are blocked at this time.');
-    try {
-      if (bytes < 0n) throw policyMissing();
-      const fs = statfsSync(target, { bigint: true });
-      if (fs.bavail * fs.bsize - bytes < BigInt(policy.freeBytesFloor)) throw policyMissing();
-    } catch { throw new MoveRefusal('destination-space-low', 'The destination has insufficient or unknown free space.'); }
+    assertMoveSpace(policy.freeBytesFloor, bytes, target);
     return run();
   };
   return policy.installLock ? withInstallLock(policy.installLock, flockPath, checkAndRun) : checkAndRun();

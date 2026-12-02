@@ -1,3 +1,4 @@
+import { arrivalNotes, contextRelocateFixture, destination as arrivalBox, id as arrivalSession } from "./fixtures/stopped-relocate";
 import * as processApi from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -30,6 +31,7 @@ import { createHomeSupervisor } from "../relocate/supervisor";
 import { beginLocalMove, stagingRoot } from "../relocate/transfer";
 import type { RelocateHome, RelocateId, SessionId, LegacySessionPlacement, StoppedHome, V0Result } from "../relocate/types";
 import { inspectSession, installSession, stageSession } from "../session-file";
+import * as sessionFile from "../session-file";
 import * as sessionSocket from "../session-socket";
 import { createStorePort } from "../stores";
 import { deferred } from "./relocate-fakes";
@@ -242,6 +244,40 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
     },
   };
 }
+
+it.each([false, true])("public Start finishes a pending arrival without changing its note epoch (stopped=%s)", async stopped => {
+  const f = await contextRelocateFixture({ stopped });
+  const finish = sessionFile.finalizeArrivalNote;
+  let deny = true, attempts = 0;
+  vi.spyOn(sessionFile, "finalizeArrivalNote").mockImplementation(async (input, ports) => {
+    if (!deny) return finish(input, ports);
+    attempts++;
+    throw new sessionFile.SessionNoteError("transcript-conflict", "Edited before note publish");
+  });
+  const moved = await f.relocate();
+  const epoch = stopped ? 4 : 3, state = stopped ? "stopped" : "running";
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: false, home: { machineId: arrivalBox, state, epoch } });
+  expect(f.launches).toEqual([]);
+  expect(arrivalNotes(f.boxTranscript)).toEqual([]);
+  expect(attempts).toBe(1);
+  const request = { sessionId: arrivalSession, machineId: arrivalBox, homeEpoch: epoch };
+  expect(await f.runtime.services.start({ ...request, operationId: "pending-note" })).toMatchObject({ outcome: "pending", homeState: state, homeEpoch: epoch });
+  expect(f.launches).toEqual([]);
+  expect(attempts).toBe(2);
+  deny = false;
+  const started = await f.runtime.services.start({ ...request, operationId: "finish-note" });
+  const launchEpoch = stopped ? epoch + 1 : epoch;
+  expect(started).toMatchObject({ outcome: "complete", homeEpoch: launchEpoch, homeState: "running" });
+  expect(f.launches).toEqual([arrivalBox]);
+  expect(arrivalNotes(f.boxTranscript)).toMatchObject([{ parentId: "entry", details: { sessionId: arrivalSession, epoch } }]);
+  const before = readFileSync(f.boxTranscript);
+  expect(await f.runtime.stopSession({ ...request, operationId: "later-stop", homeEpoch: launchEpoch, mode: "graceful" }))
+    .toMatchObject({ outcome: "complete", homeEpoch: launchEpoch + 1 });
+  expect(await f.runtime.services.start({ ...request, operationId: "ordinary-start", homeEpoch: launchEpoch + 1 }))
+    .toMatchObject({ outcome: "complete", homeEpoch: launchEpoch + 2 });
+  expect(readFileSync(f.boxTranscript)).toEqual(before);
+  expect(f.launches).toEqual([arrivalBox, arrivalBox]);
+});
 
 it("keeps moveId and publishes before activation", async () => {
   const f = await fixture();

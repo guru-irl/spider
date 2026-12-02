@@ -1,4 +1,4 @@
-import { contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
+import { arrivalNotes, contextRelocateFixture, destination, id, mac, snapshotVisitedBox, source } from "./fixtures/stopped-relocate";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs";
 import { spawn } from "node:child_process";
@@ -27,12 +27,18 @@ async function continueOnBox(f: Awaited<ReturnType<typeof contextRelocateFixture
   return continued;
 }
 async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocateFixture>>, original: Buffer, boxLeaf: string) {
-  expect(await inspectSession(f.file, id)).toMatchObject({ leaf: boxLeaf, cwd: f.cwd });
+  const notes = arrivalNotes(f.file);
+  expect(notes).toHaveLength(2);
+  expect(notes[1]).toMatchObject({ parentId: boxLeaf,
+    content: `Moved to ${mac} in ${f.cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` });
+  expect(await inspectSession(f.file, id)).toMatchObject({ leaf: notes[1].id, cwd: f.cwd });
   const bytes = readFileSync(f.file);
   expect(bytes.subarray(0, bytes.indexOf(10))).toEqual(original.subarray(0, original.indexOf(10)));
   const returned = sessionBody(bytes), prefix = sessionBody(original);
   expect(returned.subarray(0, prefix.length)).toEqual(prefix);
-  expect(returned).toEqual(sessionBody(readFileSync(f.boxTranscript)));
+  const boxBody = sessionBody(readFileSync(f.boxTranscript));
+  expect(returned.subarray(0, boxBody.length)).toEqual(boxBody);
+  expect(JSON.parse(returned.subarray(boxBody.length).toString())).toEqual(notes[1]);
 }
 
 it("moves a bound non-Git session out and back without a checkout map or bundle", async () => {
@@ -51,7 +57,9 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
   expect(outbound, JSON.stringify(outbound)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped", epoch: before.epoch + 2 } } });
   const stoppedArrival = await f.target.homes.read(id);
   expect(stoppedArrival?.state).toBe("stopped");
-  expect((await inspectSession(f.boxTranscript, id)).leaf).toBe(sourceLeaf);
+  const [note] = arrivalNotes(f.boxTranscript);
+  expect(note).toMatchObject({ parentId: sourceLeaf, details: { sessionId: id, epoch: before.epoch + 2 } });
+  expect((await inspectSession(f.boxTranscript, id)).leaf).toBe(note.id);
   expect(f.artifactKinds()).toEqual(["session"]);
   f.withPiStores(true, (project, repo) => {
     expect(project.raw.name).toMatch(/\/roam\/stores\//);
@@ -91,6 +99,39 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
     expect(replica.db.prepare("SELECT * FROM roam_workspace_maps").all()).toEqual([]);
     expect(replica.db.prepare("SELECT * FROM roam_repo_maps").all()).toEqual([]);
   }
+});
+
+it("does not commit a stopped arrival whose exact note would exceed the transcript limit", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  const original = (await f.runtime.homes.read(id))!;
+  f.config.limits.sessionBytes = readFileSync(f.file).length + 64;
+  const result = await f.relocate();
+  expect(result).toMatchObject({ ok: false, step: "install-destination", home: { machineId: mac, state: "moving", epoch: original.epoch + 1 },
+    refusal: { code: "install-failed" } });
+  expect(arrivalNotes(f.boxTranscript)).toEqual([]);
+  expect(f.launches).toEqual([]);
+});
+
+it("keeps a stopped arrival pending when its policy disappears before note publish", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (input.kind === "install") unlinkSync(join(f.box.root, "roam", "move-policy.json"));
+    return reply;
+  });
+  const result = await f.relocate();
+  expect(result).toMatchObject({ ok: false, home: { machineId: destination, state: "stopped", epoch: 4 },
+    refusal: { code: "destination-policy-missing" } });
+  expect(arrivalNotes(f.boxTranscript)).toEqual([]);
+  expect(f.launches).toEqual([]);
+  const before = f.calls.length;
+  expect(await f.relocate(mac)).toMatchObject({ ok: false, step: "check", home: { machineId: destination, state: "stopped", epoch: 4 },
+    refusal: { code: "start-pending" } });
+  expect(f.calls.slice(before).every(({ input }) => input.kind !== "stop")).toBe(true);
+  f.approve();
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped", epoch: 4 } } });
+  expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+  expect(f.launches).toEqual([]);
 });
 
 it("expires a pending arrival confirmation only when the move clock advances", async ({ onTestFinished }) => {
@@ -527,6 +568,8 @@ it("reactivates an undone context move only after restoring the source home", as
   expect(fenceChecked).toBe(true);
   expect(f.membership(false)).toEqual({ epoch: 3, state: "active" });
   expect(f.launches).toEqual([mac]);
+  expect(arrivalNotes(f.file)).toEqual([]);
+  expect(arrivalNotes(f.boxTranscript)).toEqual([]);
 });
 
 it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps stopped through install, undo, and rollback: %s", async action => {
@@ -560,7 +603,8 @@ it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps st
     expect(checkpoint!.installed).not.toBeNull();
     const file = checkpoint!.installed!.placement.file;
     const bytes = readFileSync(file, "utf8");
-    expect(bytes.slice(bytes.indexOf("\n") + 1)).toBe(f.body);
+    expect(bytes.slice(bytes.indexOf("\n") + 1).startsWith(f.body)).toBe(true);
+    expect(arrivalNotes(file)).toHaveLength(action === "install" ? 1 : 0);
     expect(readdirSync(f.arrival)).toEqual([]);
     expect(f.membership(true)).toEqual({ epoch: arrivalEpoch, state: "frozen" });
     expect(f.membership(false)).toEqual({ epoch: original.epoch, state: "frozen" });
@@ -578,15 +622,19 @@ it.each(["install", "lost commit reply", "undo", "rollback"] as const)("keeps st
     }
     expect(f.membership(false)).toEqual({ epoch: arrivalEpoch, state: "frozen" });
   }
-  if (action !== "rollback") expectCompletedMove(f.hub.root, committed, action === "undo" ? "undone" : "relocated");
+  if (action === "install" || action === "undo") expectCompletedMove(f.hub.root, committed, action === "undo" ? "undone" : "relocated");
+  if (action === "lost commit reply") expect(await f.moveJournal.load(committed.moveId)).toMatchObject({ result: null });
+  if (machineId === mac) expect(arrivalNotes(f.file)).toEqual([]);
   const transferCount = f.calls.filter(({ input }) => ["artifact", "install"].includes(input.kind)).length;
   const repeat = await f.relocate(machineId);
-  expect(repeat).toMatchObject({ ok: true, value: { home: committed, disposition: "already-home", stop: { homeEpoch: arrivalEpoch, status: "stopped" } } });
+  expect(repeat).toMatchObject({ ok: true, value: { home: committed, disposition: action === "lost commit reply" ? "relocated" : "already-home",
+    stop: { homeEpoch: arrivalEpoch, status: "stopped" } } });
   if (repeat.ok) expect(repeat.value).not.toHaveProperty("terminal");
   expect(f.calls.filter(({ input }) => ["artifact", "install"].includes(input.kind))).toHaveLength(transferCount);
   expect(f.launches).toEqual([]);
   expectCompletedMove(f.hub.root, committed, machineId === mac ? "undone" : "relocated");
   if (machineId === destination) {
+    expect(arrivalNotes(f.boxTranscript)).toMatchObject([{ details: { moveId: committed.moveId, sessionId: id, epoch: arrivalEpoch } }]);
     expect(await f.moveJournal.load(committed.moveId)).toMatchObject({
       completed: ["check", "mark-moving", "stop-source", "pull-source", "push-destination", "install-destination", "commit-home"],
       terminal: null, result: { moveId: committed.moveId, home: committed, disposition: "relocated" },

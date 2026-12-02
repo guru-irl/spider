@@ -82,6 +82,25 @@ CREATE TABLE roam_home_actions (
   args_digest TEXT NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0, committed_home_json TEXT
 );`;
 
+// Local only. Existing v14 catalogs acquire these tables on first link publication.
+export function ensureStoreLinkSchema(catalog: Db): void {
+  catalog.exec(`
+    CREATE TABLE IF NOT EXISTS roam_store_links (
+      store_key TEXT PRIMARY KEY NOT NULL,
+      file TEXT NOT NULL UNIQUE,
+      storage TEXT NOT NULL CHECK (storage IN ('native', 'private')),
+      machine_id TEXT NOT NULL, stream_id TEXT NOT NULL,
+      dev TEXT NOT NULL, ino TEXT NOT NULL, UNIQUE (dev, ino)
+    );
+    CREATE TABLE IF NOT EXISTS roam_folder_associations (
+      path TEXT PRIMARY KEY NOT NULL, dev TEXT NOT NULL, ino TEXT NOT NULL, git_common_dir TEXT,
+      worktree_key TEXT NOT NULL REFERENCES roam_store_links(store_key),
+      repo_key TEXT NOT NULL REFERENCES roam_store_links(store_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_roam_folder_common ON roam_folder_associations(git_common_dir);
+  `);
+}
+
 const WORKTREE = `
 CREATE TABLE roam_sessions (
   session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch > 0),
@@ -130,7 +149,10 @@ export function addRoamSchema(db: Db, scope: Scope, machineId: MachineId): void 
   const existing = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_meta'").get();
   if (!existing) {
     db.exec(COMMON);
-    if (scope === "global") db.exec(GLOBAL);
+    if (scope === "global") {
+      db.exec(GLOBAL);
+      ensureStoreLinkSchema(db);
+    }
     if (scope === "worktree") db.exec(WORKTREE);
     db.prepare("INSERT INTO roam_meta (id, machine_id, stream_id) VALUES (1, ?, ?)").run(machineId, randomUUID());
   }

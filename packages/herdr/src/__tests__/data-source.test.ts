@@ -29,7 +29,9 @@ beforeEach(async () => {
   await mkdir(root, { recursive: true });
   const dbPath = join(root, basename(scratchDbPath('runs'))); const globalPath = join(root, basename(scratchDbPath('global'))); const repoPath = join(root, basename(scratchDbPath('repo')));
   db = openDbAt(dbPath, 'worktree'); globalDb = openDbAt(globalPath, 'global'); repoDb = openDbAt(repoPath, 'repo'); setGlobalDbPathForTests(globalPath);
-  registerProject({ projectKey: 'bound-fixture', realPath: root, dbPath });
+  const project = { projectKey: 'bound-fixture', realPath: root, cwd: root, worktreeRoot: root,
+    dbPath, repoDbPath: repoPath, stateRoot: root, storage: 'native' as const };
+  registerProject(project);
   const store = new RunStore(db); ownedRunId = store.create({ sessionId: owner.sessionId, agent: 'worker', name: 'owned' }).id; store.start(ownedRunId); store.setLaunch(ownedRunId, { childMode: 'rpc' });
   const foreign = store.create({ sessionId: 'foreign-session', agent: 'worker', name: 'foreign' }).id; store.start(foreign);
   addTodo(db, owner.sessionId, 'owned todo'); addTodo(db, 'foreign-session', 'foreign todo');
@@ -39,7 +41,7 @@ beforeEach(async () => {
   scheduler = new SessionScheduler(pi, { resolveTimeZone: tz => tz ?? 'UTC', parseAt: value => Date.parse(value), formatInZone: at => new Date(at).toISOString(), parseCron: () => ({}), nextCronAt: () => nextAt });
   await scheduler.loop({ name: 'morning', prompt: 'check external result', cron: '0 8 * * *', tz: 'UTC' }, ctx);
   options = {
-    resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId, { projectKey: 'bound-fixture', realPath: root, dbPath }),
+    resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId, project),
     openApprovalDbs: () => ({ global: openDb(globalPath), repo: { db: openDb(repoPath), repoKey: 'fixture-repository' } }),
     runEvents: bus, scheduler,
     readUsage: async () => ({ snapshots: [{ ts: now, creditsUsed: 80, resetDate: '2026-02-01', accountLogin: 'fixture', raw: {} }], budget: 100, correctedMonth: null, correctedWindow: null, updatedAt: now }),

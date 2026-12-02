@@ -1,20 +1,47 @@
 // packages/db-core/src/registry.ts
 import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, isAbsolute, resolve } from "node:path";
 import { openDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
 import { migrate, SCHEMA_VERSION } from "./migrate";
-import { paths, type Scope, worktreeRoot, repoRoot, gitCommonDir } from "./paths";
+import { discoverGit } from "./native-paths";
+import { paths, type Scope } from "./paths";
 import { getBinding, bindSession } from "./bindings";
+import {
+  containsPath, findFolderAssociation, hasFolderAssociations, hasStoreLinkSchema, isPrivateStorePath, openLinkedStore, privateStateRoot,
+  readFolderAssociation, readLocalStorePlacement, readStoreLink, StoreProofError, verifyAssociatedFolder,
+  verifyStoreLink, withStoreLinkFence, type FolderAssociation, type LinkedStorePlacement, type StoreLink,
+} from "./roam/store-links";
+import type { StoreKey } from "./roam/types";
 export { openRoamStoreReadOnly, roamReplicaPath } from "./roam/reads";
 
 export interface ProjectInfo {
+  /** Canonical local root, not a replication key. */
   projectKey: string;
   realPath: string;
+  /** Actual cwd before applying a session binding or placement. */
+  cwd: string;
+  worktreeRoot: string;
   gitCommonDir?: string;
   repoKey?: string;
   dbPath: string;
+  repoDbPath: string;
+  stateRoot: string;
+  storage: "native" | "private";
+  storeKeys?: { worktree: StoreKey; repo: StoreKey };
   name?: string;
 }
+
+export interface ResolveProjectOptions {
+  sessionId?: string;
+  explicitCwd?: boolean;
+  mode?: "register" | "read-only";
+}
+
+type ProjectRegistration = Pick<ProjectInfo, "projectKey" | "realPath" | "gitCommonDir" | "repoKey" | "dbPath" | "name">;
+type EffectiveProject = { info: ProjectInfo; worktree?: StoreLink; repo?: StoreLink; staleNativeAssociation?: true };
+// Release A can identify the shared private repo without granting an unrelated
+// sibling the arrival's project DB. A project allocation needs its own association.
+type FolderResolution = EffectiveProject | { info?: never; repo: StoreLink };
 
 type RegistryConnection = { handle: Db; dev: number; ino: number; openDb: typeof openDb; close(): void };
 // A rebuilt extension reloads this module without restarting the process.
@@ -87,108 +114,388 @@ function openRegistryReadOnly(): Db | undefined {
 }
 export const openGlobalReadOnly = (): Db | undefined => openRegistryReadOnly();
 export const openRoamingCatalogReadOnly = (): Db | undefined => openRegistryReadOnly();
-export const openRepoReadOnly = (repoKey: string): Db | undefined =>
-  openDbReadOnly(join(repoKey, "spider", "repo.db"));
 export const openDbReadOnlyAt = (dbPath: string): Db | undefined => openDbReadOnly(dbPath);
 
-export function resolveProject(cwd: string, opts?: { sessionId?: string; explicitCwd?: boolean }): ProjectInfo {
-  // Resolution order: explicit cwd > session binding > cwd's worktree root
-  let resolvedCwd = cwd;
-  const isExplicit = opts?.explicitCwd ?? true; // default to explicit for backward compat
-  
-  // If not explicit and we have a sessionId, check for binding
-  if (!isExplicit && opts?.sessionId) {
-    const g = openGlobal();
-    try {
-      const binding = getBinding(g, opts.sessionId);
-      if (binding) {
-        resolvedCwd = binding;
-      } else {
-        // No binding exists - check if we should auto-bind (promotes, never switches)
-        // Auto-bind when resolving from a non-repo cwd (container or loose directory)
-        const cwdIsRepo = gitCommonDir(cwd) !== undefined;
-        if (!cwdIsRepo) {
-          // Resolving from non-repo container - auto-bind to the resolved worktree
-          const targetRoot = worktreeRoot(cwd);
-          bindSession(g, opts.sessionId, targetRoot);
-        }
-      }
-    } finally {
-      g.close();
-    }
-  }
-  
-  const realPath = realpathSync(resolvedCwd);
-  const gcd = gitCommonDir(resolvedCwd);
-  const projectKey = worktreeRoot(resolvedCwd);
-  const repoKey = gcd;
-  const dbPath = join(paths.projectRoot(realPath), "project.db");
-  const info: ProjectInfo = { projectKey, realPath, gitCommonDir: gcd, repoKey, dbPath };
-  registerProject(info);
-  return info;
+function readCatalog<T>(read: (catalog?: Db) => T): T {
+  const catalog = openRegistryReadOnly();
+  if (!catalog) return read();
+  // Read every catalog row for this selection from one committed generation.
+  try { return catalog.raw.transaction(() => read(catalog)).deferred(); }
+  finally { catalog.close(); }
 }
 
-export function registerProject(info: ProjectInfo): void {
-  const g = openGlobal();
-  try {
-    const now = Date.now();
-    g.withRetry(() => {
-      g.prepare(
-        `INSERT INTO projects (project_key, real_path, git_common_dir, repo_key, db_path, name, created_at, last_seen_at)
-         VALUES (@project_key, @real_path, @git_common_dir, @repo_key, @db_path, @name, @now, @now)
-         ON CONFLICT(project_key) DO UPDATE SET
-           real_path = excluded.real_path,
-           git_common_dir = excluded.git_common_dir,
-           repo_key = excluded.repo_key,
-           db_path = excluded.db_path,
-           last_seen_at = excluded.last_seen_at`
-      ).run({
-        project_key: info.projectKey,
-        real_path: info.realPath,
-        git_common_dir: info.gitCommonDir ?? null,
-        repo_key: info.repoKey ?? null,
-        db_path: info.dbPath,
-        name: info.name ?? null,
-        now,
+type DiscoverGit = typeof discoverGit;
+class NeedsGitDiscovery extends Error {
+  readonly cwd: string;
+  constructor(cwd: string) { super(); this.cwd = cwd; }
+}
+
+// A binding, placement or registered row can supply another cwd. If so, end
+// the snapshot before running Git, then repeat against the current catalog.
+function withGitDiscovery<T>(run: (git: DiscoverGit) => T, ...initial: string[]): T {
+  const discovered = new Map<string, ReturnType<DiscoverGit>>();
+  const discover = (cwd: string) => discovered.set(resolve(cwd), discoverGit(cwd));
+  for (const cwd of initial) if (!discovered.has(resolve(cwd))) discover(cwd);
+  for (;;) {
+    try {
+      return run(cwd => {
+        const git = discovered.get(resolve(cwd));
+        if (!git) throw new NeedsGitDiscovery(cwd);
+        return git;
       });
-    });
-  } finally {
-    g.close();
+    } catch (error) {
+      if (!(error instanceof NeedsGitDiscovery)) throw error;
+      discover(error.cwd);
+    }
   }
+}
+
+type StoreLocator = { file: string; link?: StoreLink };
+
+function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db) => StoreLocator): Db {
+  const native = readCatalog(catalog => {
+    const { file, link } = locate(catalog);
+    const linkedCatalog = catalog !== undefined && hasStoreLinkSchema(catalog);
+    // Open an existing unlinked file in the read snapshot without taking a
+    // writer lock. Fence creation once the catalog can publish associations.
+    if (link || (linkedCatalog && !existsSync(file))) return undefined;
+    return openUnmigratedDbAt(file, { fileMustExist: linkedCatalog });
+  });
+  if (native) return migrateOpened(native, scope);
+  const path = globalDbPath();
+  const identity = statSync(path);
+  accessSync(path, constants.R_OK | constants.W_OK);
+  const borrowed = registries.get(path);
+  const shared = borrowed?.handle.raw.open && borrowed.openDb === openDb && borrowed.dev === identity.dev && borrowed.ino === identity.ino;
+  const catalog = shared ? borrowed.handle : openDb(path, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION });
+  let db: Db;
+  try {
+    db = withStoreLinkFence(catalog, () => {
+      const { file, link } = locate(catalog);
+      return link ? openLinkedStore(catalog, link, file => openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION }))
+        : openUnmigratedDbAt(file);
+    });
+  }
+  finally { if (!shared) catalog.close(); }
+  return migrateOpened(db, scope);
+}
+
+type FolderContext = { canonical?: string; actualCwd?: string };
+
+function nativeProject(cwd: string, context: FolderContext, discover: DiscoverGit): EffectiveProject {
+  const git = discover(cwd);
+  // Preserve the old resolveProject spelling: Git discovery uses the caller's
+  // cwd; the registered DB path uses its canonical equivalent. Path helpers
+  // keep their prior missing-cwd fallback and use one Git query per lookup.
+  const worktreeRoot = git.root ?? cwd;
+  const realPath = context.canonical ?? cwd;
+  const stateRoot = join(context.canonical ? discover(realPath).root ?? realPath : worktreeRoot, ".spider");
+  return { info: { projectKey: worktreeRoot, realPath, cwd: context.actualCwd ?? realPath, worktreeRoot,
+    gitCommonDir: git.common, repoKey: git.common, dbPath: join(stateRoot, "project.db"),
+    repoDbPath: join(git.common ? join(git.common, "spider") : stateRoot, "repo.db"), stateRoot, storage: "native" } };
+}
+
+function linkedProject(root: string, realPath: string, actualCwd: string, common: string | undefined,
+  worktree: StoreLink, repo: StoreLink, stateRoot: string): EffectiveProject {
+  return { worktree, repo, info: {
+    projectKey: root, realPath, cwd: actualCwd, worktreeRoot: root, gitCommonDir: common, repoKey: repo.key.slice("repo:".length),
+    dbPath: worktree.file, repoDbPath: repo.file, stateRoot, storage: worktree.storage, storeKeys: { worktree: worktree.key, repo: repo.key },
+  } };
+}
+
+function proveAssociation(catalog: Db, folder: FolderAssociation, fromCommon: boolean, cwd: string, canonical?: string):
+  { worktree: StoreLink; repo: StoreLink; realPath: string } | undefined {
+  const worktree = readStoreLink(catalog, folder.worktreeKey), repo = readStoreLink(catalog, folder.repoKey);
+  if (!worktree || !repo) throw new StoreProofError(`Missing store link for folder association ${folder.path}`);
+  if (worktree.storage !== repo.storage) throw new Error("Folder association has mixed storage");
+  try {
+    verifyAssociatedFolder(folder);
+    const realPath = canonical ?? realpathSync(cwd);
+    if (!fromCommon && !containsPath(folder.path, realPath)) throw new StoreProofError(`Folder association no longer contains ${cwd}`);
+    // Only the repo is shared by a native sibling. The arrival's private
+    // project is never re-used by a sibling as its own project.
+    if (!fromCommon || worktree.storage === "private") openLinkedStore(catalog, worktree, openDbReadOnly).close();
+    openLinkedStore(catalog, repo, openDbReadOnly).close();
+    return { worktree, repo, realPath };
+  } catch (error) {
+    // A native link is a strict move proof, not a condition for ordinary work
+    // on the hub. A busy or fenced locator is not a stale native link.
+    if (worktree.storage === "native" && error instanceof StoreProofError) return undefined;
+    throw error;
+  }
+}
+
+function resolveFolder(catalog: Db | undefined, cwd: string, discover: DiscoverGit, context: FolderContext = {}): FolderResolution {
+  if (catalog) {
+    const match = findFolderAssociation(catalog, cwd, discover(cwd).common);
+    if (match) {
+      const { folder, fromCommon } = match;
+      const verified = proveAssociation(catalog, folder, fromCommon, cwd, context.canonical);
+      if (verified) {
+        const { worktree, repo, realPath } = verified;
+        if (fromCommon && worktree.storage === "native") {
+          const { info } = nativeProject(cwd, context, discover);
+          return { repo, info: { ...info, repoKey: repo.key.slice("repo:".length), repoDbPath: repo.file } };
+        }
+        if (fromCommon) return { repo };
+        const stateRoot = worktree.storage === "private" ? privateStateRoot(catalog, folder.worktreeKey) : dirname(worktree.file);
+        return linkedProject(folder.path, realPath, context.actualCwd ?? realPath, discover(cwd).common, worktree, repo, stateRoot);
+      }
+      return { ...nativeProject(cwd, context, discover), staleNativeAssociation: true as const };
+    }
+  }
+  return nativeProject(cwd, context, discover);
+}
+
+function requireProject(result: FolderResolution, cwd: string): EffectiveProject {
+  if (!result.info) throw new Error(`Private project store is not associated with worktree ${cwd}`);
+  return result;
+}
+
+/** Path-only callers do not register projects or acquire a writable catalog. */
+export function resolveCatalogPaths(cwd: string): Pick<ProjectInfo, "worktreeRoot" | "stateRoot" | "repoKey" | "repoDbPath" | "storage"> {
+  return withGitDiscovery(discover => readCatalog(catalog => requireProject(resolveFolder(catalog, cwd, discover), cwd).info), cwd);
+}
+
+export function resolveCatalogRepoRoot(cwd: string): string | undefined {
+  return withGitDiscovery(discover => readCatalog(catalog => {
+    const result = resolveFolder(catalog, cwd, discover);
+    if (!result.info) return dirname(result.repo.file);
+    return result.info.repoKey === undefined ? undefined : dirname(result.info.repoDbPath);
+  }), cwd);
+}
+
+function staleNativePlacement(target: string, actualCwd: string, discover: DiscoverGit): EffectiveProject {
+  const canonical = realpathSync(target);
+  return { ...nativeProject(target, { canonical, actualCwd }, discover), staleNativeAssociation: true };
+}
+
+function resolvePlacement(catalog: Db, placement: LinkedStorePlacement, cwd: string,
+  binding: string | undefined, discover: DiscoverGit): EffectiveProject {
+  const worktree = readStoreLink(catalog, placement.worktreeKey), repo = readStoreLink(catalog, placement.repoKey);
+  if (!worktree || !repo) throw new StoreProofError("Missing store link for local placement");
+  if (worktree.storage !== repo.storage) throw new Error("Local store placement has mixed storage");
+  try {
+    return provePlacement(catalog, placement.cwd, cwd, worktree, repo, discover);
+  } catch (error) {
+    if (worktree.storage !== "native" || !(error instanceof StoreProofError)) throw error;
+    const target = binding || (statSync(placement.cwd, { throwIfNoEntry: false })?.isDirectory() ? placement.cwd : cwd);
+    return staleNativePlacement(target, cwd, discover);
+  }
+}
+
+function provePlacement(catalog: Db, placementCwd: string, cwd: string, worktree: StoreLink, repo: StoreLink, discover: DiscoverGit): EffectiveProject {
+  const worktreeKey = worktree.key, repoKey = repo.key;
+  openLinkedStore(catalog, worktree, openDbReadOnly).close();
+  openLinkedStore(catalog, repo, openDbReadOnly).close();
+  let canonical: string;
+  try { canonical = realpathSync(placementCwd); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    throw new StoreProofError("Local store placement cwd is missing", { cause: error });
+  }
+  if (canonical !== placementCwd) throw new StoreProofError("Local store placement cwd changed");
+  const folder = readFolderAssociation(catalog, placementCwd);
+  if (folder?.worktreeKey === worktreeKey && folder.repoKey === repoKey) {
+    verifyAssociatedFolder(folder);
+    const stateRoot = worktree.storage === "private" ? privateStateRoot(catalog, folder.worktreeKey) : dirname(worktree.file);
+    return linkedProject(folder.path, placementCwd, cwd, discover(placementCwd).common, worktree, repo, stateRoot);
+  }
+  if (worktree.storage === "private") throw new StoreProofError("Local store placement has no matching folder association");
+  // A returning session may launch from its original cwd while using a native
+  // binding's stores elsewhere. Use the proved file, not the old binding row.
+  const root = dirname(dirname(worktree.file));
+  if (worktree.file !== join(root, ".spider", "project.db")) throw new StoreProofError("Local placement has no canonical native project");
+  const bound = readFolderAssociation(catalog, root);
+  if (bound) {
+    if (bound.worktreeKey !== worktreeKey || bound.repoKey !== repoKey) throw new StoreProofError("Local store placement conflicts with the native folder association");
+    verifyAssociatedFolder(bound);
+  }
+  const realPath = containsPath(root, placementCwd) ? placementCwd : root;
+  return linkedProject(root, realPath, cwd, discover(realPath).common, worktree, repo, dirname(worktree.file));
+}
+
+function cwdBeforeBinding(cwd: string): string {
+  try { return realpathSync(cwd); }
+  catch (error) {
+    if (!["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    // The old cwd may no longer exist. It is not the path we resolve or open.
+    return resolve(cwd);
+  }
+}
+
+export function resolveProject(cwd: string, opts?: ResolveProjectOptions): ProjectInfo {
+  const sessionId = opts?.explicitCwd === false ? opts.sessionId : undefined;
+  const canonicalCwd = sessionId ? undefined : realpathSync(cwd);
+  const writable = opts?.mode !== "read-only";
+  return withGitDiscovery(discover => {
+    const read = (catalog?: Db): ProjectInfo => {
+      const binding = sessionId && catalog && (writable || catalog.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'").get())
+        ? getBinding(catalog, sessionId) : undefined;
+      const placement = catalog && sessionId ? readLocalStorePlacement(catalog, sessionId) : undefined;
+      let project: EffectiveProject;
+      if (catalog && placement?.kind === "linked") {
+        project = resolvePlacement(catalog, placement, cwdBeforeBinding(cwd), binding, discover);
+      } else if (placement?.kind === "legacy") {
+        // Old rows are not locator proof. Until they are converted, honor the
+        // same binding or launch cwd as before linked placements existed.
+        project = staleNativePlacement(binding || cwd, cwdBeforeBinding(cwd), discover);
+      } else {
+        const effectiveCwd = binding || cwd;
+        const canonical = canonicalCwd ?? realpathSync(effectiveCwd);
+        const actualCwd = binding ? cwdBeforeBinding(cwd) : canonical;
+        project = requireProject(resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }), effectiveCwd);
+      }
+      if (catalog && writable) {
+        // Unlinked native projects with unchanged locators need no write to
+        // resolve. If contended, only their last-seen timestamp may be skipped.
+        const autoBind = sessionId && placement?.kind !== "linked" && !binding && !project.worktree && !project.info.gitCommonDir;
+        if (autoBind) bindSession(catalog, sessionId, project.info.worktreeRoot);
+        try { saveProject(catalog, project.info); }
+        catch (error) {
+          if (autoBind || project.worktree || project.repo || !(error as { code?: string }).code?.startsWith("SQLITE_BUSY") ||
+              !sameRegistration(catalog, project.info)) throw error;
+        }
+      }
+      return project.info;
+    };
+    if (!writable) return readCatalog(read);
+    const catalog = openGlobal();
+    // The upsert upgrades this snapshot to a writer. If another publisher
+    // changes it first, retry the selection as well as the upsert.
+    return catalog.withRetry(() => catalog.raw.transaction(() => read(catalog)).deferred());
+  }, ...(sessionId ? [] : [cwd, canonicalCwd!]));
+}
+
+function sameRegistration(catalog: Db, info: ProjectRegistration): boolean {
+  return !!catalog.prepare(`SELECT 1 FROM projects WHERE project_key=? AND real_path=?
+    AND git_common_dir IS ? AND repo_key IS ? AND db_path=?`).get(
+    info.projectKey, info.realPath, info.gitCommonDir ?? null, info.repoKey ?? null, info.dbPath);
+}
+
+function saveProject(catalog: Db, info: ProjectRegistration): void {
+  catalog.prepare(
+    `INSERT INTO projects (project_key, real_path, git_common_dir, repo_key, db_path, name, created_at, last_seen_at)
+     VALUES (@project_key, @real_path, @git_common_dir, @repo_key, @db_path, @name, @now, @now)
+     ON CONFLICT(project_key) DO UPDATE SET
+       real_path = excluded.real_path,
+       git_common_dir = excluded.git_common_dir,
+       repo_key = excluded.repo_key,
+       db_path = excluded.db_path,
+       last_seen_at = excluded.last_seen_at`
+  ).run({
+    project_key: info.projectKey,
+    real_path: info.realPath,
+    git_common_dir: info.gitCommonDir ?? null,
+    repo_key: info.repoKey ?? null,
+    db_path: info.dbPath,
+    name: info.name ?? null,
+    now: Date.now(),
+  });
+}
+
+export function registerProject(info: ProjectRegistration): void {
+  const catalog = openGlobal();
+  catalog.withRetry(() => saveProject(catalog, info));
 }
 
 export function openProject(projectKey: string): Db {
-  const g = openGlobal();
-  let dbPath: string;
-  try {
-    const row = g.prepare("SELECT db_path FROM projects WHERE project_key = ?").get(projectKey) as
-      | { db_path: string } | undefined;
-    if (!row) throw new Error(`openProject: unknown project_key ${projectKey}`);
-    dbPath = row.db_path;
-  } finally {
-    g.close();
+  openGlobal(); // Preserve registry initialization and schema checks.
+  return withGitDiscovery(discover => openWithCatalogFence("worktree", catalog => {
+    const row = catalog?.prepare("SELECT real_path,db_path FROM projects WHERE project_key=?").get(projectKey) as
+      { real_path: string; db_path: string } | undefined;
+    if (!catalog || !row) throw new Error(`openProject: unknown project_key ${projectKey}`);
+    if (hasFolderAssociations(catalog)) {
+      const cwd = isAbsolute(projectKey) ? projectKey : row.real_path;
+      const resolved = requireProject(resolveFolder(catalog, cwd, discover), cwd);
+      if (resolved.worktree) return { file: resolved.info.dbPath, link: resolved.worktree };
+      if (resolved.staleNativeAssociation) return { file: resolved.info.dbPath };
+    }
+    if (isPrivateStorePath(catalog, row.db_path)) throw new StoreProofError("Missing folder association for the registered private store link");
+    return { file: row.db_path };
+  }));
+}
+
+function repoLocator(catalog: Db | undefined, repo: ProjectInfo | string, discover: DiscoverGit): StoreLocator | undefined {
+  if (typeof repo === "string") {
+    if (catalog) {
+      const key = readStoreLink(catalog, `repo:${repo}`);
+      const qualified = repo.startsWith("repo:") ? readStoreLink(catalog, repo as `repo:${string}`) : undefined;
+      if (key && qualified) throw new Error("Ambiguous repo identity");
+      const link = key ?? qualified;
+      if (link) return { file: link.file, link };
+    }
+    // Legacy callers pass the native Git common directory, not an arbitrary
+    // local folder, a checkout path, or a string to join as a filename.
+    if (!isAbsolute(repo) || resolve(repo) !== repo || discover(repo).common !== repo) return undefined;
+    const resolved = resolveFolder(catalog, repo, discover);
+    if (!resolved.info) return { file: resolved.repo.file, link: resolved.repo };
+    return { file: resolved.info.repoDbPath, link: resolved.repo };
   }
-  return openDbAt(dbPath, "worktree");
+  const resolved = requireProject(resolveFolder(catalog, repo.realPath, discover, { canonical: realpathSync(repo.realPath) }), repo.realPath);
+  if (resolved.info.repoDbPath === repo.repoDbPath && resolved.info.repoKey === repo.repoKey && resolved.info.storage === repo.storage)
+    return { file: resolved.info.repoDbPath, link: resolved.repo };
+  // A proved native placement can use a bound project with no folder link.
+  if (catalog && repo.storage === "native" && repo.storeKeys && !resolved.worktree && !resolved.repo) {
+    const projectLink = verifyStoreLink(catalog, repo.storeKeys.worktree);
+    const link = verifyStoreLink(catalog, repo.storeKeys.repo);
+    if (projectLink.storage === "native" && projectLink.file === resolved.info.dbPath && projectLink.file === repo.dbPath &&
+        link.storage === "native" && link.file === repo.repoDbPath && link.key === `repo:${repo.repoKey}`)
+      return { file: link.file, link };
+  }
+  throw new StoreProofError("Repo store link changed since project resolution");
 }
 
-/** Open a repo-tier DB by its repo_key (git common dir). */
-export function openRepo(repoKey: string): Db {
-  const dbPath = join(repoKey, "spider", "repo.db");
-  return openDbAt(dbPath, "repo");
+export function openRepo(repo: ProjectInfo | string): Db {
+  return withGitDiscovery(discover => openWithCatalogFence("repo", catalog => {
+    const target = repoLocator(catalog, repo, discover);
+    if (!target) throw new Error(`openRepo: invalid or unknown repo identity ${repo}`);
+    return target;
+  }));
 }
 
-/** Open a WAL Db at an explicit absolute path and migrate it (A3). Scope is inferred
- *  from the path (the global spider.db) unless passed explicitly. Used by import,
- *  cross-project reads, and tests that need an explicit-path open. */
-export function openDbAt(absPath: string, scope?: Scope, options: { checkpointOnClose?: boolean } = {}): Db {
-  assertTestDbPath(absPath);
-  mkdirSync(dirname(absPath), { recursive: true });
-  const db = openDb(absPath, { ...options, maxCoreSchemaVersion: SCHEMA_VERSION });
+export function openRepoReadOnly(repo: ProjectInfo | string): Db | undefined {
+  return withGitDiscovery(discover => readCatalog(catalog => {
+    const target = repoLocator(catalog, repo, discover);
+    if (!target) return undefined;
+    return target.link ? openLinkedStore(catalog!, target.link, openDbReadOnly) : openDbReadOnly(target.file);
+  }));
+}
+
+type ExplicitDbOptions = { checkpointOnClose?: boolean; allowRoamStoreCreation?: boolean };
+
+/** Open and migrate a DB at an absolute path. Scope defaults to global for
+ * spider.db and worktree otherwise. Creating a DB under roam/stores or
+ * roam/state requires explicit opt-in. */
+export function openDbAt(absPath: string, scope?: Scope, options: ExplicitDbOptions = {}): Db {
   const resolved: Scope = scope ?? (absPath === join(paths.globalRoot, "spider.db") ? "global" : "worktree");
-  // Map "project" to "worktree" for the deprecated alias
-  const actualScope = resolved === "project" ? "worktree" : resolved;
+  return migrateOpened(openUnmigratedDbAt(absPath, options), resolved);
+}
+
+function isRoamStateOrStorePath(file: string): boolean {
+  const root = dirname(globalDbPath());
+  const reserved = (dir: string) => containsPath(join(dir, "roam", "stores"), file) || containsPath(join(dir, "roam", "state"), file);
+  if (reserved(root)) return true;
+  // Private locators use the canonical global root, even if configured by alias.
+  try { return reserved(realpathSync(root)); }
+  catch { return false; }
+}
+
+function openUnmigratedDbAt(absPath: string, options: ExplicitDbOptions & { fileMustExist?: boolean } = {}): Db {
+  if (!isAbsolute(absPath) || (process.platform === "win32" && /^[\\/](?![\\/])/.test(absPath)))
+    throw new Error("openDbAt: expected an absolute path");
+  assertTestDbPath(absPath);
+  const { allowRoamStoreCreation, checkpointOnClose } = options;
+  const reserved = !allowRoamStoreCreation && isRoamStateOrStorePath(absPath);
+  if (reserved && !existsSync(absPath)) throw new Error("openDbAt: refusing to create a DB under roam/stores or roam/state");
+  const fileMustExist = reserved || options.fileMustExist;
+  if (!fileMustExist) mkdirSync(dirname(absPath), { recursive: true });
+  return openDb(absPath, { checkpointOnClose, fileMustExist, maxCoreSchemaVersion: SCHEMA_VERSION });
+}
+
+function migrateOpened(db: Db, scope: Scope): Db {
   try {
-    migrate(db, actualScope);
+    migrate(db, scope === "project" ? "worktree" : scope);
     return db;
   } catch (error) {
     db.raw.close();
@@ -196,8 +503,11 @@ export function openDbAt(absPath: string, scope?: Scope, options: { checkpointOn
   }
 }
 
-/** Open a project's DB by its real path (explicit-path open; no registry key needed) (A3). */
-export function openProjectByPath(realPath: string): Db {
-  const dbPath = join(paths.projectRoot(realpathSync(realPath)), "project.db");
-  return openDbAt(dbPath, "worktree");
+/** An explicit cwd open does not register or bind a project. */
+export function openProjectByPath(cwd: string): Db {
+  const canonical = realpathSync(cwd);
+  return withGitDiscovery(discover => openWithCatalogFence("worktree", catalog => {
+    const project = requireProject(resolveFolder(catalog, cwd, discover, { canonical }), cwd);
+    return { file: project.info.dbPath, link: project.worktree };
+  }), cwd, canonical);
 }

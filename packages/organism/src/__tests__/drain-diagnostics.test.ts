@@ -25,7 +25,8 @@ function fixture(overrides: Partial<WorkerDeps> & { drainTimeoutMs?: number } = 
   db.prepare("INSERT INTO sessions(id,started_at) VALUES ('session',1)").run();
   const deps: WorkerDeps = {
     db: repoDb, worktreeDb: db, globalDb,
-    project: { projectKey: dir, realPath: dir, dbPath: join(dir, "worktree.db") },
+    project: { projectKey: dir, realPath: dir, cwd: dir, worktreeRoot: dir,
+      dbPath: db.raw.name, repoDbPath: repoDb.raw.name, stateRoot: dir, storage: "native" },
     getEmbedder: async () => null,
     makeModel: () => ({ complete: async () => '{"memory":[],"skills":[],"todos":[]}' }),
     org: { ...ORGANISM_DEFAULTS, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },

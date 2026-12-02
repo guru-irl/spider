@@ -6,7 +6,7 @@ export type LogicalPath = readonly [string, ...string[]];
 export type FolderIdentity = { path: string; dev: string; ino: string };
 
 export class MoveRefusal extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
+  constructor(readonly code: string, message: string, readonly systemCode?: string) { super(message); }
 }
 const unsafe = () => new MoveRefusal('destination-name-unsafe', 'The logical path contains an unsafe name.');
 export const foldName = (value: string): string => value.normalize('NFC').toUpperCase().toLowerCase().normalize('NFC');

@@ -145,6 +145,9 @@ export interface RelocatePorts extends SessionMachinePorts {
   newMoveId(): RelocateId;
   withSession<T>(sessionId: SessionId, run: () => Promise<T>): Promise<T>;
   initialSource(sessionId: SessionId): Promise<V0Result<MachineId>>;
+  readExactHome(sessionId: SessionId): Promise<import("./home").ExactHome>;
+  fenceResident(source: MachineId, id: SessionId, fenceId: string): Promise<V0Result<void>>;
+  unfenceResident(source: MachineId, id: SessionId, fenceId: string): Promise<V0Result<void>>;
   // lane 3: home-C2
   initialEpoch?(sessionId: SessionId): number;
   // lane 3: move-10

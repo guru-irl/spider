@@ -1,7 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
+import { brokerStartupCause } from "../cause-codes";
+import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
+import { isLinkIdentifier } from "@spider/intercom/broker/protocol";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "../machine-id";
+import { loadHerdrConfig } from "../host-config";
+import { sameIntercomRoute } from "./intercom-routes";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
@@ -14,11 +21,61 @@ import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocat
 import { createLocalRuntime, exactHome, inspectLocalSource, inspectLocalDestination, seedLocalPlacement, captureOrdinarySource, requestLocalStop, SessionSeedBusy, seedBusyRefusal, type LocalSource } from "./local";
 import { captureLocalSession, installLocalSession, stagingRoot } from "./transfer";
 import { parseWorkspaceConfigChanges, type ConfigCheckedInstall } from "./project-config";
-import { legacyRecordedHomeRefusal, sameManagedHome } from "./home";
+import { legacyRecordedHomeRefusal, readExactHome, sameManagedHome } from "./home";
 import type { StartMachinePorts } from "./session-start";
 import type { StopMode, StopObservation } from "./session-stop-types";
 import type { StopSupervisorPorts } from "./supervisor";
 import type { RelocateAdapterOptions, RelocateAdapters, RelocateId, RelocatePorts, SessionId, SessionPlacement, SettledHome, V0Result, RelocatePlan, CapturedSession, RunningHome, StoppedHome, InstalledSession } from "./types";
+
+type ResidentFenceRequest = {
+  kind: "fenceResident" | "unfenceResident";
+  sourceMachineId: MachineId;
+  hubMachineId: MachineId;
+  sessionId: SessionId;
+  fenceId: string;
+};
+export const RESIDENT_FENCE_BYTES = 4096;
+
+export function parseResidentFenceRequest(input: unknown): ResidentFenceRequest | null {
+  const row = object(input);
+  if (Object.keys(row).length !== 5 || (row.kind !== "fenceResident" && row.kind !== "unfenceResident") ||
+      !isMachineId(row.sourceMachineId) || !isMachineId(row.hubMachineId) ||
+      !isLinkIdentifier(row.sessionId) || !isLinkIdentifier(row.fenceId)) return null;
+  return { kind: row.kind, sourceMachineId: row.sourceMachineId, hubMachineId: row.hubMachineId,
+    sessionId: row.sessionId as SessionId, fenceId: row.fenceId };
+}
+
+export function assertBrokerStartDirectory(agentDir: string): void {
+  if (!isAbsolute(agentDir) || resolve(agentDir) !== agentDir || realpathSync(agentDir) !== agentDir)
+    throw new Error("unsafe-broker-start");
+  const info = lstatSync(agentDir);
+  if (!info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o022) !== 0 ||
+      typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error("unsafe-broker-start");
+}
+
+export async function startGuardedIntercomBroker(root: string, agentDir: string, signal?: AbortSignal): Promise<void> {
+  assertBrokerStartDirectory(agentDir);
+  await spawnBrokerIfNeeded("npx", ["--no-install", "tsx"], { agentDir, signal, env: { ...process.env, SPIDER_GLOBAL_ROOT: root } });
+}
+
+type ResidentFenceResult = "acknowledged" | "broker-start-failed" | "unsupported" | "unavailable";
+
+/** Use only the broker configured for this root, never a path from the request. */
+export async function callLocalResidentFence(root: string, { kind, sessionId, fenceId }: ResidentFenceRequest): Promise<ResidentFenceResult> {
+  const { agentDirectory } = loadHerdrConfig(root);
+  const pinnedAgentDir = process.env.PI_CODING_AGENT_DIR;
+  if (pinnedAgentDir !== undefined && pinnedAgentDir !== agentDirectory) return "unavailable";
+  const signal = AbortSignal.timeout(4_000);
+  try { await startGuardedIntercomBroker(root, agentDirectory, signal); }
+  catch (error) { return brokerStartupCause(error) === "unsupported-broker" ? "unsupported" : "broker-start-failed"; }
+  const ready = await requestLinkBroker(agentDirectory, { kind: "ready" }, signal);
+  if (ready.kind !== "ready") return ready.kind === "refused" && ready.code === "unsupported" ? "unsupported" : "unavailable";
+  const reply = await requestLinkBroker(agentDirectory, { kind, sessionId, fenceId, expectedBrokerInstanceId: ready.brokerInstanceId }, signal);
+  if (signal.aborted) return "unavailable";
+  if (reply.kind === "refused" && reply.code === "unsupported") return "unsupported";
+  return reply.kind === "residentFence" && reply.sessionId === sessionId && reply.fenceId === fenceId && reply.ok
+    ? "acknowledged" : "unavailable";
+}
 
 export interface ExactRelocatePorts extends RelocatePorts {
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
@@ -57,6 +114,42 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   async function peer(machineId:string):Promise<Peer> {
     const configured=options.config.peers.find(p=>p.machineId===machineId);if(!configured)throw new Error("Peer not configured");
     const resolved=await options.transport.resolve(configured,{timeoutMs:options.limits.controlMs});if(resolved.machineId!==machineId)throw new Error("Peer identity changed");return resolved;
+  }
+  async function residentFence(kind: ResidentFenceRequest["kind"], source: MachineId, id: SessionId, fenceId: string): Promise<V0Result<void>> {
+    if (!hub || !options.config.enabled) return refusal("mac-required", "Only the enabled hub can fence resident delivery.");
+    const request: ResidentFenceRequest = { kind, sourceMachineId: source, hubMachineId: options.config.hubMachineId, sessionId: id, fenceId };
+    let result: ResidentFenceResult = "unavailable";
+    try {
+      if (source === options.config.machineId) {
+        result = await callLocalResidentFence(options.root, request);
+      } else {
+        // resolve/exec verify enrollment and bracket the helper call on the same core pin.
+        const handle = await peer(source);
+        const bytes = await options.transport.exec(handle, ["roam", "agent", "--v0", "resident-fence"], {
+          stdin: Buffer.from(JSON.stringify(request)), timeoutMs: 10_000, remoteTimeoutMs: 5_000,
+          postReserveMs: 2_000, maxBytes: RESIDENT_FENCE_BYTES,
+        });
+        if (bytes.length > RESIDENT_FENCE_BYTES) throw new Error("Oversized resident fence reply");
+        const reply = object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+        if (Object.entries(request).every(([key, value]) => reply[key] === value) &&
+            options.config.peers.some(current => sameIntercomRoute(current, handle))) {
+          const count = Object.keys(reply).length;
+          if (reply.ok === true && count === 6) result = "acknowledged";
+          if (reply.ok === false && count === 7 && (reply.reason === "broker-start-failed" || reply.reason === "unsupported")) result = reply.reason;
+        }
+      }
+    } catch (error) {
+      // A generic exit, pin failure or timeout does not prove a version mismatch.
+      if (error instanceof Error && (error.message === "unsupported private command" ||
+          "code" in error && (error.code === "unknown-command" || error.code === "unsupported-version"))) result = "unsupported";
+    }
+    if (result === "acknowledged" && options.config.enabled) return { ok: true, value: undefined };
+    if (result === "broker-start-failed") return refusal("source-unreachable", "The source intercom broker could not start.",
+      "Run spider roam doctor on the source machine, resolve the broker startup problem, then retry relocation.");
+    if (result === "unsupported") return refusal("source-unreachable", "The source does not support resident fencing.",
+      "Update the source machine to the current roaming release, then retry relocation.");
+    return refusal("source-unreachable", "The source broker did not acknowledge the resident fence.",
+      "Check the source machine and its broker, then retry relocation.");
   }
   async function rpc(machineId:string,input:unknown):Promise<V0Result<Record<string,unknown>>> {
     if(machineId===options.config.machineId) {
@@ -263,6 +356,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,run,{timeoutMs:options.limits.controlMs});
   },...machines};
   const ports:ExactRelocatePorts={...shared,journal,initialSource,check,requireWorkspaceConfigCheck:true,
+    async readExactHome(id) { return readExactHome(options.globalDb, id); },
+    fenceResident: (machine, id, token) => residentFence("fenceResident", machine, id, token),
+    unfenceResident: (machine, id, token) => residentFence("unfenceResident", machine, id, token),
     relocateMachineTarget(machineId) {
       if (machineId === options.config.hubMachineId) return "mac";
       const alias = options.config.peers.find(peer => peer.machineId === machineId)?.alias;

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Clock } from "../contracts";
 import type { RelocateProgressObserver } from "./move-progress";
 import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
@@ -236,7 +237,22 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await save(checkedFirst, checkTiming);
           firstMarkTiming = beginTiming("mark-moving");
         }
-        home = await ports.homes.initialize(request.sessionId, machineId);
+        const id = request.sessionId;
+        const existing = await ports.readExactHome(id);
+        if (existing.kind === "present" && existing.home) refuse("home-conflict", "The initial session home changed during check.");
+        // Replacing a prior attempt's token never reopens resident admission.
+        const fenceId = randomUUID();
+        try {
+          value(await ports.fenceResident(machineId, id, fenceId));
+          home = await ports.homes.initialize(id, machineId);
+        } catch (error) {
+          // Either acknowledgement could be lost after the write committed.
+          // An unreadable or legacy row is not evidence of raw absence.
+          try {
+            if ((await ports.readExactHome(id)).kind === "absent") await ports.unfenceResident(machineId, id, fenceId);
+          } catch { /* Leave the token in place for a fenced retry. */ }
+          throw error;
+        }
         if (!sameHome({ ...home, updatedAt: candidate.updatedAt }, candidate)) {
           refuse("home-conflict", "The initial session home changed during check.");
         }

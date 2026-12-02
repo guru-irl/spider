@@ -19,15 +19,14 @@ import { controlRefusal, controlText, sourceCleanupStatusText, parseProvisionOpt
 import type { RunDisabledForget } from "./disabled-forget-contract";
 import { ReadinessParseError } from "@spider/db-core/roam/readiness";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
+import { existsSync } from "node:fs";
 import { setupBox, setupFailureText, setupHub } from "./setup";
 import { validProvisionPath } from "./provision-input";
 import { runProvisionCli } from "./provision-cli";
 import { removePeer } from "./peer-removal";
 import { observeLocalHosting } from "./production-supervisor";
 import { homedir, userInfo } from "node:os";
-import { isAbsolute, join, posix, resolve } from "node:path";
+import { isAbsolute, join, posix } from "node:path";
 import { roamingCliEntry } from "./package-layout";
 import { inspectLocalConsumers, isPendingLaunchDiagnostic, localHubServiceDiagnostics, localPendingMoveDiagnostics, localPendingLaunchDiagnostics, localStoreInventoryDiagnostics, localHostingWarningDiagnostics, localMoveSetupDiagnostics, localPublicationDiagnostics, localPrivateTransferDiagnostics, runLocalDoctor, runLocalStatus } from "./local-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
@@ -241,6 +240,21 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       return 0;
     } catch { io.err("Invalid or unavailable private intercom request.\n"); return 2; }
   }
+  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "resident-fence") {
+    try {
+      if (!privateRoot || argv.length !== 4) throw new Error("An explicit root is required");
+      const { callLocalResidentFence, parseResidentFenceRequest, RESIDENT_FENCE_BYTES } = await import("./relocate/adapters");
+      const bytes = await readArtifactInput(RESIDENT_FENCE_BYTES, options?.stdin);
+      const request = parseResidentFenceRequest(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+      const config = readLocalIdentity(root);
+      if (!request || !config.enabled || config.role !== "box" || config.machineId === config.hubMachineId ||
+          request.sourceMachineId !== config.machineId || request.hubMachineId !== config.hubMachineId) throw new Error("Resident fence refused");
+      const result = await callLocalResidentFence(root, request);
+      if (result === "unavailable") throw new Error("Resident fence refused");
+      io.out(`${JSON.stringify(result === "acknowledged" ? { ...request, ok: true } : { ...request, ok: false, reason: result })}\n`);
+      return 0;
+    } catch { io.err("Invalid or unavailable private resident fence.\n"); return 2; }
+  }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "intercom-link") {
     try {
       if (!privateRoot) throw new Error("An explicit root is required");
@@ -439,11 +453,11 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (privateRoot && argv.length === 3 && argv[0] === "roam" && argv[1] === "intercom" && argv[2] === "start-broker") {
     try {
       const config = readLocalIdentity(root), agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-      const info = lstatSync(agentDir);
-      if (config.role !== "box" || !isAbsolute(agentDir) || resolve(agentDir) !== agentDir || realpathSync(agentDir) !== agentDir ||
-          !info.isDirectory() || info.isSymbolicLink() || (info.mode & 0o022) !== 0 || typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error("unsafe-broker-start");
+      const { assertBrokerStartDirectory, startGuardedIntercomBroker } = await import("./relocate/adapters");
+      if (config.role !== "box") throw new Error("unsafe-broker-start");
+      assertBrokerStartDirectory(agentDir);
       const doctor = await runLocalDoctor({ root, inspectIntercomDoctor: true,
-        ensureIntercomBroker: () => spawnBrokerIfNeeded("npx", ["--no-install", "tsx"], { agentDir }) });
+        ensureIntercomBroker: () => startGuardedIntercomBroker(root, agentDir) });
       io.out(`${JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: config.machineId, doctor })}\n`);
     } catch (error) { io.out(`${JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: false, causeCode: brokerStartupCause(error) })}\n`); }
     return 0;

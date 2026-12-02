@@ -146,6 +146,9 @@ export function ports(s: FakeState): RelocatePorts & {confirmPending: RelocatePo
         effect(`save-${cp.completed.at(-1) ?? "empty"}`);
       },
     },
+    readExactHome: async () => s.home ? { kind: "present", home: structuredClone(s.home) } : { kind: "absent" },
+    fenceResident: async () => ok(undefined),
+    unfenceResident: async () => ok(undefined),
     initialSource: async () => perform("initial-source", () => { s.seeds.add(sessionId); return source; }),
     check: async (_req, home, moveId) => perform("check", () => {
       s.seeds.add(sessionId);

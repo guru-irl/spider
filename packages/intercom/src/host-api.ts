@@ -1,3 +1,7 @@
+import type { LinkOutcome, LinkRefusal, LinkRoster } from "./roam-link.js";
+import type { LinkAskOutcome } from "./broker/roam-link-client.js";
+import type { LocalSessionInfo } from "./types.js";
+import type { V0Text, V0ToolOptions } from "./roam-v0.js";
 import type { MessageReceipt, SessionAddress, SessionEndpoint } from "./protocol.js";
 
 export const INTERCOM_HOST_EVENT = "spider:intercom-host";
@@ -20,4 +24,32 @@ export interface IntercomResolveRequest {
   to: string;
   handled: boolean;
   respond(result: IntercomRouteResolution): void;
+}
+
+
+export type LinkTargetPlan = LinkRefusal | {
+  kind: "remote";
+  label: string;
+  sessionId: string;
+  send(message: V0Text, signal?: AbortSignal): Promise<LinkOutcome>;
+  ask(message: V0Text, timeoutMs: number, signal?: AbortSignal): Promise<LinkAskOutcome | Extract<LinkOutcome, { kind: "refused" }>>;
+};
+
+export interface LinkSessionPort {
+  prepareLinkTarget(selector: string, signal?: AbortSignal): Promise<LinkTargetPlan>;
+  reply(askId: string, message: V0Text, signal?: AbortSignal): Promise<LinkOutcome>;
+}
+
+export interface LinkToolOptions {
+  homeEpoch(sessionId: string): number | undefined;
+  registerLink(sessionId: string): boolean;
+  forSession(source: LocalSessionInfo): LinkSessionPort;
+  // Supply only when the hub advertises aggregation. Local list-cwd/status never call this.
+  listLinkSessions?(signal?: AbortSignal): Promise<LinkRoster>;
+}
+
+export type RoamIntercomToolOptions = V0ToolOptions | LinkToolOptions;
+
+export function qualifiedLinkSessionId(machine: string, sessionId: string): string {
+  return `${encodeURIComponent(machine)}/${encodeURIComponent(sessionId)}`;
 }

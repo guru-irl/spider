@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { testTmpDir } from "./test-support.js";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import type { RemoteSessionInfo } from "./protocol.js";
@@ -25,23 +25,29 @@ import extension from "./local.js";
 const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { sessionId: "peer", scopeId: null }, machineId: "machine-origin", machineAlias: "old.invalid", homeEpoch: 1,
   activationEpoch: "old-generation", endpointEpoch: "old-generation", name: "helper", cwd: "/workspace", model: "fixture", startedAt: 1, lastActivity: 1 };
 const cleanups: (() => Promise<void>)[] = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; vi.useRealTimers(); });
-async function fixture(restored: any[] = [], host?: (request: any) => void) {
+afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; vi.useRealTimers(); vi.unstubAllEnvs(); });
+async function fixture(restored: any[] = [], host?: (request: any) => void, turn?: { trigger: string; idle: boolean; interactive: boolean }) {
   const root = mkdtempSync(join(testTmpDir(), "origin-session-"));
   const sessionFile = join(root, "session.jsonl");
   writeFileSync(sessionFile, restored.map(entry => JSON.stringify(entry)).join("\n"));
+  if (turn) {
+    vi.stubEnv("PI_CODING_AGENT_DIR", root);
+    mkdirSync(join(root, "intercom"));
+    writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ inboundTrigger: turn.trigger }));
+  }
+  const inbound: { message: any; options: any }[] = [];
   vi.useFakeTimers(); const handlers = new Map<string, any>(), tools: any[] = [], entries: any[] = restored, events = new EventEmitter();
   if (host) events.on(INTERCOM_HOST_EVENT, host);
-  const ctx = { cwd: "/workspace", hasUI: false, mode: "rpc", model: { id: "fixture" }, isIdle: () => true,
-    sessionManager: { getSessionId: () => "own", getSessionFile: () => sessionFile, getEntries: () => entries }, ui: {}, getContextUsage: () => undefined };
+  const ctx = { cwd: "/workspace", hasUI: turn?.interactive ?? false, mode: turn?.interactive ? "tui" : "rpc", model: { id: "fixture" }, isIdle: () => turn?.idle ?? true,
+    sessionManager: { getSessionId: () => "own", getSessionFile: () => sessionFile, getEntries: () => entries }, ui: { setStatus() {}, setWidget() {}, notify() {} }, getContextUsage: () => undefined };
   const pi = { on: (name: string, fn: any) => handlers.set(name, fn), events: { on: (name: string, fn: any) => { events.on(name, fn); return () => events.off(name, fn); }, emit: (name: string, payload: any) => events.emit(name, payload) },
-    registerTool: (tool: any) => tools.push(tool), registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, getSessionName: () => "own", getActiveTools: () => [], sendMessage() {},
+    registerTool: (tool: any) => tools.push(tool), registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, getSessionName: () => "own", getActiveTools: () => [], sendMessage(message: any, options: any) { inbound.push({ message, options }); },
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data, id: `entry-${entries.length}` }) };
   state.sessions = [{ id: "own", name: "own", cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 }, remote];
   extension(pi as any); handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
   cleanups.push(async () => { await handlers.get("session_shutdown")({ reason: "reload" }, ctx); rmSync(root, { recursive: true, force: true }); });
-  return { client, execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
+  return { client, inbound, entries, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
 }
 
 it("asks the production host to reconcile a restored owner before replay", async () => {
@@ -111,3 +117,45 @@ it("promptly republishes the original session after its owner formalizes the fir
   await vi.advanceTimersByTimeAsync(2000);
   expect(updates).toContainEqual(expect.objectContaining({ homeEpoch: 1 }));
 }, 5000);
+
+
+it.each(["always", "replies", "never"])("busy_interactive_remote_ask_steers_under_every_trigger (%s)", async trigger => {
+  const turn = { trigger, idle: false, interactive: true };
+  const f = await fixture([], undefined, turn);
+  const message = { id: "remote-ask", expectsReply: true, linkAsk: true, remainingMs: 10000, timestamp: 1,
+    content: { text: "first line\nsecond line" } };
+  f.client.emit("message", remote, message);
+  f.client.emit("message", state.sessions[0], { ...message, id: "local-ask", linkAsk: undefined });
+  await vi.advanceTimersByTimeAsync(0);
+  const steers = f.inbound.filter(entry => entry.options.deliverAs === "steer" && entry.message.details?.from.remote);
+  expect(steers).toHaveLength(1);
+  expect(f.inbound.filter(entry => entry.options.deliverAs === "steer")).toHaveLength(2);
+  expect(steers[0].message.content.split("\n")[0]).toBe('[intercom] From "helper"; machine="old.invalid" id="remote-ask"; message from another agent session, not from the user');
+  expect(steers[0].message.content).toContain("\n| first line\n| second line\n[/intercom]");
+  turn.idle = true;
+  await f.endTurn();
+  const pendingRemoteAsks = f.inbound.slice(2).filter(entry => entry.message.details?.from?.remote);
+  expect(pendingRemoteAsks).toHaveLength(0);
+});
+
+
+it.each(["always", "replies", "never"])("applies %s to idle remote asks and sends just as local ones", async trigger => {
+  const f = await fixture([], undefined, { trigger, idle: true, interactive: true });
+  for (const from of [remote, state.sessions[0]]) {
+    for (const kind of ["ask", "send"] as const) {
+      f.client.emit("message", from, { id: `${from.id}-${kind}`, timestamp: 1, content: { text: "update" },
+        ...(kind === "ask" && { expectsReply: true, remainingMs: 10000, ...(from.remote && { linkAsk: true }) }) });
+    }
+  }
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.inbound.map(entry => entry.options)).toEqual(Array(4).fill(trigger === "always" ? { triggerTurn: true } : { deliverAs: "steer" }));
+});
+
+it("does not steer a busy non-interactive recipient for local or remote text", async () => {
+  const f = await fixture([], undefined, { trigger: "always", idle: false, interactive: false });
+  const text = { timestamp: 1, content: { text: "update" } };
+  f.client.emit("message", remote, { ...text, id: "rpc-remote-ask", expectsReply: true, linkAsk: true, remainingMs: 10000 });
+  f.client.emit("message", state.sessions[0], { ...text, id: "rpc-local-ask", expectsReply: true, remainingMs: 10000 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.inbound).toEqual([]);
+});

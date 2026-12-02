@@ -68,6 +68,17 @@ it('reuses the first git resolution across project and path consumers', () => {
   }
   expect(vi.mocked(execFileSync).mock.calls.length).toBe(initial);
 });
+it('discovers Git once when repeatedly resolving an unlinked Git common directory', () => {
+  const dir = directory('cached-common'); git(dir, 'init', '-q');
+  const common = join(dir, '.git');
+  const discoveryCalls = () => vi.mocked(execFileSync).mock.calls.filter(([cmd, args]) => cmd === 'git' && args?.[0] === 'rev-parse');
+  const project = resolveProject(common, { mode: 'read-only' });
+  expect(project).toMatchObject({ storage: 'native', worktreeRoot: common, gitCommonDir: common });
+  const firstDiscovery = discoveryCalls();
+  expect(firstDiscovery).not.toHaveLength(0);
+  for (let i = 0; i < 3; i++) expect(resolveProject(common, { mode: 'read-only' })).toEqual(project);
+  expect(discoveryCalls()).toHaveLength(firstDiscovery.length);
+});
 it('uses a published association without waiting for the Git cache or the projects row', () => {
   const dir = directory('catalog-cache'); git(dir, 'init', '-q');
   const before = resolveProject(dir);

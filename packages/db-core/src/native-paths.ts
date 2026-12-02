@@ -22,22 +22,33 @@ export function discoverGit(cwd: string): GitResolution {
   if (previous && now >= previous.checkedAt && now - previous.checkedAt < 60_000
     && previous.fingerprint === gitFingerprint(absolute, previous.root)) return previous;
   let cacheable = true;
+  let outsideWorktree = false;
   const query = (argument: string): string | undefined => {
     try {
-      const out = execFileSync('git', ['rev-parse', argument], { env: commandEnv(),
+      const out = execFileSync('git', ['rev-parse', argument], { env: { ...commandEnv(), LC_ALL: 'C' },
         cwd: absolute, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
       return out ? realpathSync(isAbsolute(out) ? out : resolve(absolute, out)) : undefined;
     } catch (error) {
       const failure = error as { status?: number | null; signal?: string | null; stderr?: string | Buffer };
-      if (failure.status !== 128 || failure.signal || !/fatal: not a git repository/i.test(String(failure.stderr ?? ''))) cacheable = false;
+      const stderr = String(failure.stderr ?? '').trim();
+      if (failure.status === 128 && !failure.signal) {
+        if (/fatal: not a git repository/i.test(stderr)) return undefined;
+        // A repo-key lookup starts inside Git's common directory. Git can
+        // identify that directory even when it cannot supply a worktree root.
+        if (argument === '--show-toplevel' && stderr === 'fatal: this operation must be run in a work tree') {
+          outsideWorktree = true;
+          return undefined;
+        }
+      }
+      cacheable = false;
       return undefined;
     }
   };
   let root = query('--show-toplevel');
   if (!root) { try { root = realpathSync(absolute); } catch { /* Preserve the caller's fallback for a missing cwd. */ } }
   const value = { root, common: query('--git-common-dir'), checkedAt: now, fingerprint: gitFingerprint(absolute, root) };
-  if (cacheable) gitResolutions.set(absolute, value);
+  if (cacheable && (!outsideWorktree || value.common !== undefined)) gitResolutions.set(absolute, value);
   else gitResolutions.delete(absolute);
   return value;
 }

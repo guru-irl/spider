@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, watch } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,7 @@ import { expect, onTestFinished } from 'vitest';
 import { requestLinkBroker } from '@spider/intercom/broker/roam-link-client';
 import { createMessageReader, writeMessage } from '@spider/intercom/broker/framing';
 import { INTERCOM_LINK_FEATURE, type LinkDelivery, type PinnedEndpoint } from '@spider/intercom/roam-link';
+import type { SessionInfo } from '@spider/intercom/types';
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import type { Peer } from '@spider/roam/contracts';
 import { sessionControlPath } from '@spider/roam/session-socket';
@@ -27,7 +28,7 @@ type Side = 'hub' | 'box';
 type Release = 'current' | 'previous';
 type ToolResult = { content: { text: string }[]; details: Record<string, unknown> };
 export type LinkReceipt = { id: string; content: { text: string }; brokerDeliveredAt?: number; linkAsk?: true };
-type SessionEntry = { type: string; customType?: string; content?: string; details?: { message?: LinkReceipt } };
+type SessionEntry = { type: string; customType?: string; content?: string; details?: { message?: LinkReceipt; from?: SessionInfo } };
 export type LinkEndpoint = RelayEndpoint & { name: string; cwd: string };
 
 export async function transcript(file: string): Promise<SessionEntry[]> {
@@ -105,14 +106,14 @@ export async function socketPeer(machine: V0FixtureMachine) {
     const endpointEpoch = await waitFor('active recipient registration', roster, Boolean, deadline(15_000));
     return { sessionId, endpointEpoch: endpointEpoch!, machineId: machine.machineId, scopeId: null, pin: { kind: 'resident' } };
   }
-  return { id, agent: machine.agent, machineId: machine.machineId, frames, registeredPin, close: () => socket.destroy() };
+  return { id, agent: machine.agent, machineId: machine.machineId, registeredPin, close: () => socket.destroy() };
 }
 
 type TimingPhase = 'admitted' | 'pickedUp' | 'accepted' | 'acknowledged';
 type TimingRow = { messageId: string; phase: TimingPhase; ns: string };
 export type DeliveryEvent = { messageId: string; admittedMs: number; pickedUpMs: number; acceptedMs: number; acknowledgedMs: number };
 export async function deliveryEvents(file: string, messageIds: readonly string[]): Promise<DeliveryEvent[]> {
-  const rows = (await readFile(file, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line) as TimingRow);
+  const rows = (await readFile(file, 'utf8')).split('\n').slice(0, -1).map(line => JSON.parse(line) as TimingRow);
   return messageIds.map(messageId => {
     const matching = rows.filter(row => row.messageId === messageId);
     expect(matching.map(row => row.phase), 'Broker delivery timing phases').toEqual(['admitted', 'pickedUp', 'accepted', 'acknowledged']);
@@ -150,6 +151,11 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
   await configureMachine(suite, hub, 'hub', hub.machineId);
   await configureMachine(suite, box, 'box', hub.machineId);
   const faultFile = join(dir, 'poll-fault.json');
+  async function armPollFault(fault: { kind: 'wrong-origin'; messageId: string; machineId: string } |
+    { kind: 'hold-picked-up'; messageId: string; socket: string; story: string }): Promise<void> {
+    await writeFile(`${faultFile}.next`, JSON.stringify(fault), { mode: 0o600 });
+    await rename(`${faultFile}.next`, faultFile);
+  }
   let node = process.execPath;
   if (options.pollFault) {
     node = join(dir, 'box-node');
@@ -207,8 +213,9 @@ exec ${quote(process.execPath)} "$@"
   }
   async function startHub(): Promise<OwnedProcess> {
     const log = suite.ownPath(join(suite.root, 'hub-service.log'));
+    // A held-poll caller can restart hc while teardown is stopping the core.
     const processHandle = spawnOwned(suite.ledger, { label: 'intercom-hub', command: process.execPath,
-      args: [hub.cli, 'roam', 'hub-v0'], env: hub.env, cwd: dir, stdio: { log } });
+      args: [hub.cli, 'roam', 'hub-v0'], env: hub.env, cwd: dir, stdio: { log }, startsCores: true });
     const control = join(hub.root, 'roam', 'relocate.sock');
     await waitFor('packaged hub opens its control socket', () => {
       if (processHandle.child.exitCode !== null || processHandle.child.signalCode !== null) throw new Error('The packaged hub exited before opening control');
@@ -250,5 +257,5 @@ exec ${quote(process.execPath)} "$@"
     return generation!;
   }
   return { hub, box, peer, dir, launch, resident, homed, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub,
-    timingFile, faultFile, boxHelper, changeRoute };
+    timingFile, armPollFault, boxHelper, changeRoute };
 }

@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync } from 'node:fs';
-import { lstat, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished } from 'vitest';
@@ -196,11 +196,14 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
     const from = { ...source.targets[0], machineId: hub.machineId };
     const lookup: V0AgentRequest = { version: 1, kind: 'lookup', requestId: randomUUID(), toMachineId: first.machineId,
       from, selector: { by: 'name', value: boxName } };
-    async function helper(machine: V0FixtureMachine, wire: V0AgentRequest | V0RelayAgentRequest, expected: object) {
+    function execHelper(machine: V0FixtureMachine, wire: unknown) {
       const args = ['exec', ...(machine === hub ? [] : ['--on', machine.alias]), '--timeout', '15', '--stdin', '--',
         '/usr/bin/env', `PI_CODING_AGENT_DIR=${machine.agent}`, process.execPath, machine.cli, '--global-root', machine.root,
         'roam', 'agent', '--v0', 'intercom'];
-      const result = await cores.hc(args, 'local', { input: JSON.stringify(wire) });
+      return cores.hc(args, 'local', { input: JSON.stringify(wire) });
+    }
+    async function helper(machine: V0FixtureMachine, wire: V0AgentRequest | V0RelayAgentRequest, expected: object) {
+      const result = await execHelper(machine, wire);
       const request = wire.version === 2 ? wire.request : wire;
       expect(result.exitCode, result.stderr).toBe(0);
       expect(result.json).toMatchObject({ version: 1, requestId: request.requestId, machineId: machine.machineId, ...expected });
@@ -211,6 +214,13 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
       target: target.targets[0], message: { id: randomUUID(), timestamp: Date.now(), text: body } } as const;
     await helper(first, delivery, { kind: 'socket_delivered', id: delivery.message.id });
     deliveries.push({ id: delivery.message.id, recipient: 1, body });
+    const invalidBody = 'malformed helper request must not arrive';
+    const invalid = await execHelper(first, { ...delivery, version: 0, requestId: randomUUID(),
+      message: { id: randomUUID(), timestamp: Date.now(), text: invalidBody } });
+    expect(invalid.exitCode, invalid.stderr).toBe(2);
+    expect(invalid.stdout).toBe('');
+    expect(invalid.stderr).toContain('Invalid or unavailable private intercom request.');
+    refusedBodies.push(invalidBody);
 
     for (const [label, patch, code] of [
       ['wrong-destination', { toMachineId: second.machineId }, 'unauthorized'],
@@ -229,9 +239,13 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
     await helper(hub, boxLookup, { kind: 'refused', code: 'unauthorized' });
     async function withRelayFormat(machine: V0FixtureMachine, index: number, run: () => Promise<void>) {
       const routeFile = join(machine.root, 'roam', 'intercom-v0.json');
-      await writeFile(routeFile, JSON.stringify({ ...configs[index], version: 2, relays: [hub.machineId], linkTo: [] }));
+      async function replace(config: (typeof configs)[number]) {
+        await writeFile(`${routeFile}.next`, JSON.stringify(config), { mode: 0o600 });
+        await rename(`${routeFile}.next`, routeFile);
+      }
+      await replace({ ...configs[index], relays: [hub.machineId] });
       try { await run(); }
-      finally { await writeFile(routeFile, JSON.stringify(configs[index])); }
+      finally { await replace(configs[index]); }
     }
     await withRelayFormat(hub, 0, () => helper(hub, { version: 2, relayId: hub.machineId, request: boxLookup },
       { kind: 'refused', code: 'reply-only' }));
@@ -250,7 +264,20 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
     }
     await accept('recovery', firstId, 1);
 
-    const attempts: Call[] = (await readFile(faultLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as Call);
+    const oldTarget = live[2].found;
+    if (oldTarget.kind !== 'matches') throw new Error('Second target is missing its legacy pin');
+    await endpoints[2].pi.close();
+    const reopened = await launchFixturePi(suite, second.env, cwds[2], files[2], names[2], secondId, 'R22-re-registered', sessions);
+    const [{ found: newTarget }] = await observeV0Endpoints([{ ...endpoints[2], pi: reopened }], [homes[2]]);
+    if (newTarget.kind !== 'matches') throw new Error('Second target did not re-register');
+    expect(newTarget.targets[0].endpointEpoch).not.toBe(oldTarget.targets[0].endpointEpoch);
+    const stale = 'previous registration must not receive delivery';
+    await helper(second, { ...delivery, requestId: randomUUID(), toMachineId: second.machineId, target: oldTarget.targets[0],
+      message: { id: randomUUID(), timestamp: Date.now(), text: stale } }, { kind: 'refused', code: 'changed' });
+    refusedBodies.push(stale);
+    await accept('new-registration', secondId, 2);
+
+    const attempts: Call[] = (await readFile(faultLog, 'utf8')).split('\n').slice(0, -1).map(line => JSON.parse(line) as Call);
     for (const { fault, id } of faults) {
       expect(attempts.filter(call => call.messageId === id)).toEqual([expect.objectContaining({
         kind: 'deliver', targetId: firstId, messageId: id, reply: 'socket_delivered', correlatedDelivery: true, fault,

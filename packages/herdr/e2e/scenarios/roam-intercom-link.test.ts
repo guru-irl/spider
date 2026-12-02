@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, onTestFinished, vi } from 'vitest';
 import { openDb } from '@spider/db-core';
@@ -32,7 +32,8 @@ async function send(suite: Suite, source: LinkEndpoint, target: LinkEndpoint, ma
   expect(receipts[0].details?.message).toMatchObject({ id, content: { text: body } });
   if (remote) {
     expect(result.details.path).toBe('negotiated link');
-    expect(receipts[0].content).toContain(source.alias);
+    expect(receipts[0].details?.from).toMatchObject({ remote: true, machineAlias: source.alias, machineId: source.machineId });
+    expect(receipts[0].content).toContain(`machine=${JSON.stringify(source.alias)}`);
     expect(receipts[0].content).toContain('not from the user');
   }
   return id;
@@ -48,7 +49,7 @@ async function askAndReply(suite: Suite, asker: LinkEndpoint, recipient: LinkEnd
       ask.then(result => { throw new Error(`Ask returned before the recipient received it: ${JSON.stringify(result.details)}`); })]);
   } finally { waiting.abort(); }
   expect(received).toHaveLength(1);
-  expect(received[0].content).toContain(asker.alias);
+  expect(received[0].details?.from).toMatchObject({ remote: true, machineAlias: asker.alias, machineId: asker.machineId });
   const askId = received[0].details!.message!.id;
   expect(received[0].details!.message!.linkAsk).toBe(true);
   const reply = await runLinkTool(suite, recipient.pi, `${marker}-reply`, { action: 'reply', replyTo: askId, message: answer });
@@ -143,6 +144,14 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
   await send(suite, hub, hubLocal, 'mixed-hub-local');
   await send(suite, box, boxLocal, 'mixed-box-local');
   await suite.evidence('mixed-release-refusals.json', { old, newRefusal, oldRefusal, legacyArgv });
+  if (old === 'box') {
+    const runtime = hubRuntime(fixture), ports = firstHomePorts(runtime.adapters.ports, boxLocal);
+    const move = await relocate({ sessionId: boxLocal.id as SessionId, destinationMachine: boxLocal.machineId }, ports);
+    expect(move).toMatchObject({ ok: false, refusal: { code: 'source-unreachable' } });
+    expect(exactHome(hub.root, boxLocal.id)).toBeUndefined();
+    expect((await suite.cores!.records()).filter(({ argv }) => argv.includes('resident-fence') && argv.includes(box.alias)).length).toBeGreaterThan(0);
+    await suite.evidence('old-source-first-home-refusal.json', move);
+  }
 }
 
 function hubRuntime(fixture: Awaited<ReturnType<typeof linkFixture>>) {
@@ -255,7 +264,7 @@ async function mismatchedOrigin(suite: Suite): Promise<void> {
   await fixture.startHub();
   const generation = await fixture.negotiate(boxPin, hubPin);
   const wrong = linkSend(generation, boxPin, hubPin, 'wrong polled origin');
-  await writeFile(fixture.faultFile, JSON.stringify({ kind: 'wrong-origin', messageId: wrong.message.id, machineId: randomUUID() }), { mode: 0o600 });
+  await fixture.armPollFault({ kind: 'wrong-origin', messageId: wrong.message.id, machineId: randomUUID() });
   const result = await submitBoxLinkOperation(box.agent, hub.machineId, wrong);
   expect(result).toMatchObject({ for: 'deliver', outcome: { kind: 'refused', code: 'unauthorized', id: wrong.message.id } });
   expect(await receiptsById(hub, wrong.message.id)).toEqual([]);
@@ -277,13 +286,13 @@ async function routeLoss(suite: Suite): Promise<void> {
   const retired = await fixture.negotiate(boxPin, hubPin);
   const pending = linkSend(retired, boxPin, hubPin, 'picked up before route loss');
   const gates = await suite.gates();
-  await writeFile(fixture.faultFile, JSON.stringify({ kind: 'hold-picked-up', messageId: pending.message.id,
-    socket: suite.pi.gateSocket, story: suite.story }), { mode: 0o600 });
+  await fixture.armPollFault({ kind: 'hold-picked-up', messageId: pending.message.id, socket: suite.pi.gateSocket, story: suite.story });
   const active = submitBoxLinkOperation(box.agent, hub.machineId, pending);
   const pickup = await gates.ready('poll-picked-up', deadline(20_000));
-  expect(pickup.marker).toBe(pending.message.id);
-  try { await fixture.changeRoute(false); }
-  finally { gates.release('poll-picked-up'); }
+  try {
+    expect(pickup.marker).toBe(pending.message.id);
+    await fixture.changeRoute(false);
+  } finally { gates.release('poll-picked-up'); }
   await waitFor('the lost generation is no longer available at the hub', () => currentHubLinkGeneration(hub.root, box.machineId),
     value => value === null, deadline(20_000));
   const unavailable = await runLinkTool(suite, hub.pi, 'route-absent', { action: 'send', to: qualified(box), message: 'route unavailable' });

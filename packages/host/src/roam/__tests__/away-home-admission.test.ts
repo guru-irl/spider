@@ -521,6 +521,7 @@ it("a durably published fence still refuses after a fault before the away CAS co
   if (!sourcePlacement.ok || !destinationPlacement.ok) throw new Error("Fixture placement is missing");
   const unexpected = async () => { throw new Error("Undo must not prepare or transfer a new move"); };
   const undoPorts: RelocatePorts = { ...forcePorts,
+    readExactHome: unexpected, fenceResident: unexpected, unfenceResident: unexpected,
     initialSource: unexpected, check: unexpected, pullSource: unexpected, pushDestination: unexpected, installDestination: unexpected,
     stopSource: async () => ({ ok: true, value: undefined }),
     journal: { save: unexpected, load: async () => ({

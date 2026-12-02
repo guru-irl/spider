@@ -9,7 +9,7 @@ import { linkDelivery, machineId, remoteEndpoint, scopeId, useLinkBroker, waitin
 import { createMessageReader, writeMessage } from "./framing.js";
 import { waitForLinkReply } from "./roam-link-client.js";
 
-const fx = useLinkBroker();
+const fx = useLinkBroker("hub", { pauseRows: true });
 const sessionId = "resident";
 const fence = (fenceId = "move-token") => fx.request({ kind: "fenceResident", sessionId, fenceId });
 const unfence = (fenceId = "move-token") => fx.request({ kind: "unfenceResident", sessionId, fenceId });
@@ -48,6 +48,21 @@ it("writes accept-before-fence to the live socket and never writes fence-before-
   expect(await fx.request({ kind: "recheck", endpoint: pin })).toEqual({ kind: "refused", code: "changed" });
   expect(await fx.request({ kind: "deliver", delivery: linkDelivery(pin, "blocked") }))
     .toEqual(result({ kind: "refused", code: "changed", id: "blocked" }));
+  expect(peer.frames.filter(frame => frame.type === "message")).toEqual([]);
+});
+
+it("refuses a delivery if its resident fence is acknowledged during admission", async () => {
+  const peer = await fx.register(sessionId);
+  const pin = await fx.lookup(sessionId);
+  const gate = await fx.pauseLinkRow();
+  const pending = fx.request({ kind: "deliver", delivery: linkDelivery(pin, "racing-fence") });
+  await gate.paused;
+  try { expect(await fence()).toEqual(ack()); }
+  finally { gate.release(); }
+  expect(await pending).toEqual(result({ kind: "refused", code: "changed", id: "racing-fence" }));
+  // Read through a later frame on the same socket before checking for writes.
+  peer.send({ type: "health", requestId: "after-fence" });
+  await peer.take("health_ok");
   expect(peer.frames.filter(frame => frame.type === "message")).toEqual([]);
 });
 

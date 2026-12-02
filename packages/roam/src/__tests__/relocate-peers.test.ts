@@ -349,22 +349,18 @@ it.each([
   } finally { await f.close(); }
 });
 
-it("an unreachable peer is not a successful sync and its inventory cannot authorize a first home", async () => {
+it("reports a partial v0 sync when one peer is unreachable and succeeds when it returns", async () => {
   const f = await manualSyncFixture();
   try {
     f.unavailable.add(other);
     f.marker(mac, "on-mac"); f.marker(box, "on-box");
-    f.seedLocalSession("unassigned");
     const result = await f.command();
     expect(result).toMatchObject({ code: 3, result: { value: { outcomes: expect.arrayContaining([
       expect.objectContaining({ code: 3, reason: "Peer operation is pending reconciliation" }),
     ]) } } });
     expect(f.markers(box)).toEqual(["on-box", "on-mac"]);
-    const firstHome = f.local.db.prepare("SELECT machine_id, epoch, move_id, state, destination FROM session_homes WHERE session_id='unassigned'");
-    expect(firstHome.get()).toBeUndefined();
     f.unavailable.delete(other);
     expect(await f.command()).toMatchObject({ code: 0 });
-    expect(firstHome.get()).toEqual({ machine_id: mac, epoch: 1, move_id: null, state: null, destination: null });
   } finally { await f.close(); }
 });
 
@@ -402,6 +398,34 @@ function fixture() {
   const start = () => createV0Runtime(replica.root, overrides);
   return { forget, start, resolved, requests, scheduled, replica, config, overrides, journalFile, onResolve(fn: () => void) { duringResolve = fn; } };
 }
+
+it("cannot select a first home while another enrolled source is unreachable", async () => {
+  const f = fixture();
+  let otherOnline = false;
+  f.overrides.transport.resolve = async peer => {
+    if (peer.machineId === other && !otherOnline) throw new Error("offline");
+    return peer;
+  };
+  f.overrides.transport.exec = async (peer, argv, options) => {
+    expect(argv).toEqual(["roam", "agent", "--v0"]);
+    expect(JSON.parse(options.stdin!.toString())).toMatchObject({ version: 1, kind: "source", sessionId });
+    if (peer.machineId === other) return Buffer.from(JSON.stringify({ ok: false, refusal: {
+      code: "session-not-found", message: "No source", nextStep: "Check the session ID",
+    } }));
+    expect(peer.machineId).toBe(box);
+    return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, epoch: 1, state: "active", root: "/checkout",
+      relativeCwd: "", head: "fixture-head", placement: { sessionId, machineId: box, historyMachine: box, repoKey: "fixture-repo",
+        workspaceId: "fixture-workspace", repository: "/checkout", cwd: "/checkout", file: "/session.jsonl", stores: ["global"] } } }));
+  };
+  const runtime = createV0Runtime(f.replica.root, f.overrides);
+  try {
+    const { initialSource } = runtime.adapters.ports;
+    expect(await initialSource(sessionId)).toMatchObject({ ok: false, refusal: { code: "source-unreachable" } });
+    otherOnline = true;
+    expect(await initialSource(sessionId)).toEqual({ ok: true, value: box });
+    expect(await runtime.homes.read(sessionId)).toBeNull();
+  } finally { await runtime.close(); f.replica.close(); }
+});
 
 it("schedules synchronization only for enrolled peers that were not forgotten", async () => {
   const f = fixture(); f.forget();

@@ -134,7 +134,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const isHub = config.role === "hub" && config.machineId === config.hubMachineId;
     const liveHub = overrides.liveHub && isHub;
     let reconciler: SessionReconciler | undefined;
-    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,
+    const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,assignLegacyFirstHomes:false,
       ...(liveHub && { onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); } }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};

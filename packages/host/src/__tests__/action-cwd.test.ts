@@ -113,6 +113,7 @@ describe("buildActionCtx cwd resolution", () => {
     // safeRealpath resolves `link` to `nested` (inside the tree) only to DECIDE
     // containment; the returned cwd is the caller's original symlink path, verbatim.
     expect(ctx.cwd).toBe(link);
+    expect(ctx.repoDb.raw.name).toBe(join(repo, ".git", "spider", "repo.db"));
   });
 
   it("path-prefix edge case: a sibling dir sharing a string prefix is NOT treated as contained", () => {

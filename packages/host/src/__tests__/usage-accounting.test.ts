@@ -554,7 +554,7 @@ it("rejects an explicit-cwd run after the warmed session cwd is deleted", async 
   // No real process can escape teardown even on the buggy dispatch path.
   fixtureSpawner.mockImplementationOnce(() => ({ wait: async () => ({ exitCode: 0, result: "fixture" }), kill() {}, detach() {} }));
   await expect(f.execute({ action: "run", cwd: target, agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" }))
-    .rejects.toThrow(`cannot open session run DB (${join(gone, ".spider", "project.db")})`);
+    .rejects.toThrow(`cannot open session run DB (${gone}): ENOENT`);
   expect(existsSync(join(gone, ".spider"))).toBe(false);
 });
 

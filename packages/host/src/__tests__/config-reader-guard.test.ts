@@ -60,10 +60,11 @@ describe("configuration schema truthfulness", () => {
     expect(productionReaders(root).has("ui.footer")).toBe(true);
     const mount = resolve("packages/host/src/agents/mount.ts");
     const original = readFileSync(mount, "utf8");
-    const without = original.replace(/controlConfig\("get", opts.cwd, "ui.footer"\)/, "true");
+    const reader = 'controlConfig("get", project, "ui.footer")';
+    const without = original.replace(reader, "true");
     expect(without).not.toBe(original);
     for (const decoy of [
-      { [mount]: without + '\n// controlConfig("get", opts.cwd, "ui.footer")\n' },
+      { [mount]: without + `\n// ${reader}\n` },
       { [mount]: without, [resolve("packages/host/src/unused-helper.ts")]: 'controlConfig("get", cwd, "ui.footer");' },
       { [mount]: without, [resolve("packages/superpowers/skills/example.ts")]: 'controlConfig("get", cwd, "ui.footer");' },
     ]) expect(guard(DEFAULTS, decoy)).toContain("no reader: ui.footer");

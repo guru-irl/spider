@@ -2,9 +2,8 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 // Memory review for the Herdr panel, with no pi session: the same staging
 // functions as `spider control memory sub=approve|reject`, behind the CLI.
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { openGlobal, openRepo, openRepoReadOnly, type Db } from '@spider/db-core';
+import { openGlobal, openGlobalReadOnly, openRepo, openRepoReadOnly, type Db } from '@spider/db-core';
+import { resolveSessionRunProject } from '../session-run-db.js';
 import { approvePending, getMemory, listPending, rejectPending, MemoryOverflowError, type MemoryScope } from '@spider/memory';
 
 export interface MemoryReviewDbs {
@@ -21,17 +20,33 @@ export type MemoryReviewDecision = { ok: true; op: 'approve' | 'reject'; uuid: s
 
 /** Repo keys come from the panel; only repos spider registered may be opened. */
 function registeredRepo(repoKey: string): boolean {
-  const global = openGlobal();
+  const global = openGlobalReadOnly();
+  if (!global) return false;
   try { return Boolean(global.withRetry(() => global.prepare('SELECT 1 FROM projects WHERE repo_key = ? LIMIT 1').get(repoKey))); }
   finally { global.close(); }
 }
 export function createMemoryReviewDbs(): MemoryReviewDbs {
-  const known = (repoKey: string) => registeredRepo(repoKey) && existsSync(join(repoKey, 'spider', 'repo.db'));
+  const readRepo = (repoKey: string) => registeredRepo(repoKey) ? openRepoReadOnly(repoKey) ?? null : null;
   return {
     openGlobal,
-    readRepo: repoKey => known(repoKey) ? openRepoReadOnly(repoKey) ?? null : null,
-    writeRepo: repoKey => known(repoKey) ? openRepo(repoKey) : null,
+    readRepo,
+    writeRepo(repoKey) {
+      const existing = readRepo(repoKey);
+      if (!existing) return null;
+      existing.close();
+      return openRepo(repoKey);
+    },
   };
+}
+
+export function openApprovalSnapshot(owner: { cwd: string; sessionId: string }): { global: Db; repo: { db: Db; repoKey: string } | null } {
+  const project = resolveSessionRunProject(owner.cwd, owner.sessionId, "read-only");
+  const global = openGlobalReadOnly();
+  if (!global) throw new Error("Global memory database is unavailable");
+  try {
+    const db = project.repoKey ? openRepoReadOnly(project) : undefined;
+    return { global, repo: db ? { db, repoKey: project.repoKey! } : null };
+  } catch (error) { global.close(); throw error; }
 }
 
 const item = (scope: MemoryScope, repoKey: string | null) => (record: ReturnType<typeof listPending>[number]): MemoryReviewItem =>

@@ -1,4 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, onTestFinished } from "vitest";
+import { join } from "node:path";
+import { PolyglotExecutor } from "../executor";
 import { runExec, runExecFile, runBatch, trimChunksToBudget, makeStreamer, isExecError } from "../actions/exec";
 
 const ctx = { cwd: process.cwd() };
@@ -137,6 +139,33 @@ describe("exec actions", () => {
     } as any, ctx);
     expect(r.text).toMatch(/truncated/i);
     expect(r.text).toMatch(/file|scratch/i);
+  });
+
+  it("names the native scratch folder in truncated results and partials", async () => {
+    const expected = join(process.cwd(), ".spider", "scratch");
+    const code = "process.stdout.write('x'.repeat(12000))";
+    const partials: string[] = [];
+    const context = { ...ctx, onPartial: (text: string) => partials.push(text) };
+    const result = await runExec({ language: "javascript", code }, context);
+    expect(result.text).toContain(expected);
+    expect(Buffer.byteLength(result.text)).toBeLessThanOrEqual(10_000);
+    expect(partials.some(text => text.includes(expected))).toBe(true);
+
+    onTestFinished(() => { vi.restoreAllMocks(); });
+    const output = "x".repeat(12_000);
+    const fixed = { stdout: output, stderr: "", exitCode: 0, timedOut: false, outcome: "exited" as const };
+    vi.spyOn(PolyglotExecutor.prototype, "executeFile").mockImplementation(async opts => { opts.onData?.(output); return fixed; });
+    vi.spyOn(PolyglotExecutor.prototype, "execute").mockImplementation(async opts => { opts.onData?.(output); return fixed; });
+    const filePartials: string[] = [], batchPartials: string[] = [];
+    const file = await runExecFile({ path: "package.json", language: "javascript", code },
+      { ...ctx, onPartial: text => filePartials.push(text) });
+    const batch = await runBatch({ commands: [{ language: "javascript", code }] },
+      { ...ctx, onPartial: text => batchPartials.push(text) });
+    for (const [text, updates] of [[file.text, filePartials], [batch.text, batchPartials]] as const) {
+      expect(text).toContain(expected);
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(10_000);
+      expect(updates.some(update => update.includes(expected))).toBe(true);
+    }
   });
 
   it("leaves output under the cap completely untouched", async () => {

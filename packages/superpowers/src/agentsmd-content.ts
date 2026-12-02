@@ -53,7 +53,7 @@ Prefer \`spider\` verbs over raw built-ins:
   \`github-copilot/gpt-6.1-sol\`) scaled to task complexity, plus \`thinking:\`.
   Subagents report via \`spider.subagent_done\`; there is no blocking wait.
   For multi-phase work use
-  \`pipeline:[worker, reviewer], handoff:"intercom"\`. Give review-only children
+  \`pipeline:[worker, reviewer]\`. Give review-only children
   \`context:"fresh"\` and tell them not to edit source.
   While a child runs, \`spider exec\` and \`spider batch\` block foreground sleeps,
   even with \`background:true\`; use \`spider schedule\` for external CI or deploy waits.

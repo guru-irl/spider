@@ -20,7 +20,7 @@ import { createExportPolicy } from "./event-policy";
 import { exportBatch } from "./export";
 import { canonicalOrigin, repoIdentity } from "./identity";
 import { readRoamMachineRole } from "./machine-role";
-import { associateFolder, isPrivateStorePath, linkVerifiedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
+import { associateFolder, isPrivateStorePath, linkVerifiedStore, openLinkedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
 
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }
@@ -382,9 +382,9 @@ function assertMappingIdle(catalog: Db, key: StoreKey): void {
   if (pending) throw new Error(`Pending store mapping for ${key}`);
 }
 
-function checkLegacyLocator(catalog: Db, key: StoreKey, file: string): void {
+function checkLegacyLocator(catalog: Db, key: StoreKey, file: string, repairing?: true): void {
   assertMappingIdle(catalog, key);
-  const selected = roamStorePath(catalog, key);
+  const selected = repairing ? legacyCutoverLocator(catalog, key) : roamStorePath(catalog, key);
   const privateFile = replicaPath(catalog, key);
   if (selected !== privateFile && selected !== file)
     throw new Error(`Store link conflict: ${key} already has a different locator`);
@@ -840,7 +840,20 @@ export async function mapRepository(catalog: Db, input: { repoKey: string; dbFil
   withStoreLinkFence(catalog, () => {
     const storage = file === privateFile ? "private" : "native";
     if (storage === "native") assertNativePublisher(catalog);
-    publishStore(catalog, file, key, storage, nativeStoreCandidate(file, "repo", machineId));
+    const candidate = nativeStoreCandidate(file, "repo", machineId);
+    const previous = storage === "native" && candidate.key === key ? readStoreLink(catalog, key) : undefined;
+    if (previous?.storage === "native" && previous.machineId === machineId && (previous.file === file
+      ? !sameFile(previous, candidate) : !lstatSync(previous.file, { throwIfNoEntry: false }))) {
+      // A replacement must already carry this key. Preserve its folder
+      // associations and leave the old locator alone if proof fails.
+      checkLegacyLocator(catalog, key, file, true);
+      const { dev, ino, streamId } = candidate;
+      openLinkedStore(catalog, { key, file, storage, machineId, streamId, dev, ino }, openDbReadOnly).close();
+      catalog.prepare("UPDATE roam_store_links SET file=?,dev=?,ino=?,stream_id=? WHERE store_key=?")
+        .run(file, dev, ino, streamId, key);
+      return;
+    }
+    publishStore(catalog, file, key, storage, candidate);
   });
 }
 

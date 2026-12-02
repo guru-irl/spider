@@ -642,6 +642,7 @@ export async function installSession(manifest: SessionManifest, target: string, 
       prior = scanSession(target, manifest.sessionId, undefined, ports.limits);
       if (prior.manifest.size === manifest.size && prior.manifest.sha256 === manifest.sha256) {
         stagedScan({ ...manifest, file: target }, ports.limits, ports.preserveBody);
+        makePrivate(target, targetStat);
         ports.journal.record(moveId, "session-install-complete", { file: target, sha256: manifest.sha256 });
         return;
       }

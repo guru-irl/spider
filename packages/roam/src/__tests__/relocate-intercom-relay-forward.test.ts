@@ -1,5 +1,7 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { pathToFileURL } from "node:url";
 import { createConnection, type Socket } from "node:net";
 import { createMessageReader, writeMessage } from "@spider/intercom/broker/framing";
 import { pollNegotiatedBroker } from "@spider/intercom/broker/roam-relay-client";
@@ -17,7 +19,7 @@ import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-
 import { main } from "../cli";
 import type { Peer, Transport } from "../contracts";
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
-import { INTERCOM_LINK_FEATURE, type HubLinkDelivery, type LinkDelivery, type LinkLookup, type PinnedEndpoint } from "@spider/intercom/roam-link";
+import { INTERCOM_LINK_FEATURE, type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkResult, type PinnedEndpoint } from "@spider/intercom/roam-link";
 import { currentBoxLinkGeneration, submitBoxLinkOperation, submitHubLinkOperation } from "../relocate/intercom-relay-route";
 import { serveV0Control, type V0HubControlServices } from "../relocate/service";
 import type { NegotiatedLink } from "../relocate/relay-service";
@@ -72,15 +74,29 @@ function writeHome(m: Machine, sessionId: string, owner: Machine, epoch: number,
   } finally { db.close(); }
 }
 
-async function startBroker(m: Machine, negotiated = false) {
-  const broker = startTestBroker(process.execPath, [join(brokerBuild, "broker.mjs")], {
-    env: { ...testBrokerEnv(), PI_CODING_AGENT_DIR: m.agentDir, ...(negotiated && { SPIDER_GLOBAL_ROOT: m.root }) }, stdio: ["pipe", "pipe", "pipe"],
+async function startBroker(m: Machine, negotiated = false, fakeTime = false) {
+  const entry = join(brokerBuild, "broker.mjs");
+  const clock = `import { mock } from "node:test";
+    mock.timers.enable({ apis: ["setTimeout"] });
+    let now = 0;
+    Object.defineProperty(globalThis.performance, "now", { value: () => now });
+    process.on("message", ms => { now += ms; mock.timers.tick(ms); process.send(now); });
+    await import(${JSON.stringify(pathToFileURL(entry).href)});`;
+  const broker = startTestBroker(process.execPath, fakeTime ? ["--input-type=module", "-e", clock] : [entry], {
+    env: { ...testBrokerEnv(), PI_CODING_AGENT_DIR: m.agentDir, ...(negotiated && { SPIDER_GLOBAL_ROOT: m.root }) },
+    stdio: ["pipe", "pipe", "pipe", ...(fakeTime ? ["ipc" as const] : [])],
   });
   brokers.push(broker);
   await new Promise<void>((ready, reject) => {
     broker.once("exit", code => reject(new Error(`Private broker exited with ${code}`)));
     broker.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) ready(); });
   });
+  return { async advance(ms: number) {
+    if (!fakeTime) throw new Error("This broker has no controlled clock");
+    const received = once(broker, "message");
+    broker.send(ms);
+    await received;
+  } };
 }
 
 async function register(m: Machine, sessionId: string, name: string, v0HomeEpoch: number | undefined, scopeId = SCOPE,
@@ -408,17 +424,21 @@ describe("roaming v0 relay forwarding", () => {
   });
 });
 
-async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>) {
+async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>, fakeHubTime = false) {
   const hub = machine(HUB), box = machine(ORIGIN);
   writeFileSync(join(hub.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: hub.id, hubMachineId: hub.id,
     peers: [peer(box)], discoveryRoots: [], coreUnit: "core.service", intercom: { enabled: false, machineAlias: hub.alias } }));
   configure(hub, { sendTo: [peer(box)] });
   configure(box, {});
-  for (const m of [hub, box]) {
-    writeHome(m, "unrelated", m, 1);
-    await startBroker(m, true);
-  }
+  for (const m of [hub, box]) writeHome(m, "unrelated", m, 1);
+  const hubClock = await startBroker(hub, true, fakeHubTime);
+  await startBroker(box, true);
   const received: { id: string; origin: string | null }[] = [];
+  const messageWaiters = new Map<string, (() => void)[]>();
+  function waitForMessage(id: string): Promise<void> {
+    if (received.some(message => message.id === id)) return Promise.resolve();
+    return new Promise(resolve => messageWaiters.set(id, [...(messageWaiters.get(id) ?? []), resolve]));
+  }
   async function resident(m: Machine, sessionId: string) {
     const socket = createConnection(join(m.agentDir, "intercom", "broker.sock"));
     linkSockets.push(socket);
@@ -428,8 +448,11 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
       socket.on("data", createMessageReader(value => {
         const frame = value as { type: string; from?: SessionInfo; message?: Message };
         if (frame.type === "registered") resolve();
-        if (frame.type === "message" && frame.from?.remote && frame.message)
+        if (frame.type === "message" && frame.from?.remote && frame.message) {
           received.push({ id: frame.message.id, origin: frame.from.machineAlias });
+          for (const resolve of messageWaiters.get(frame.message.id) ?? []) resolve();
+          messageWaiters.delete(frame.message.id);
+        }
         if (frame.type === "sessions") barrier?.();
       }, reject));
       socket.once("connect", () => writeMessage(socket, { type: "register", sessionId: `live-${sessionId}`, scopeId: SCOPE,
@@ -454,10 +477,21 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     hubBrokerInstanceId: hubReady.brokerInstanceId, brokerInstanceId: boxReady.brokerInstanceId };
   const context = { machineId: box.id, generation: link.generation };
   const active = new AbortController();
-  const state = { current: true, directHubHelperCalls: 0, boxCalls: 0, alterReceipt: (bytes: Buffer) => bytes, hubCalls: 0 };
+  onTestFinished(() => { active.abort(); });
+  const state = { current: true, directHubHelperCalls: 0, boxCalls: 0, failBeforeWrite: false,
+    beforeWrite: null as null | (() => Promise<void>), alterReceipt: (bytes: Buffer) => bytes, hubCalls: 0 };
+  const hubCallWaiters: { count: number; resolve(): void }[] = [];
+  function waitForHubCalls(count: number): Promise<void> {
+    if (state.hubCalls >= count) return Promise.resolve();
+    return new Promise(resolve => hubCallWaiters.push({ count, resolve }));
+  }
   const dispatch = intercom.createLinkDispatcher?.(hub.root, {
     async broker(dir, request, signal) {
-      if (request.kind === "deliver") { state.hubCalls++; await onHubDelivery?.(request.delivery); }
+      if (request.kind === "deliver") {
+        state.hubCalls++;
+        for (const waiter of hubCallWaiters.filter(waiter => waiter.count <= state.hubCalls)) waiter.resolve();
+        await onHubDelivery?.(request.delivery);
+      }
       return requestLinkBroker(dir, request, signal);
     },
     currentLink: id => state.current && id === box.id ? link : null,
@@ -467,6 +501,8 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
       if (handle.machineId === hub.id) { state.directHubHelperCalls++; throw new Error("No direct hub route"); }
       state.boxCalls++;
       expect(handle).toBe(link.pin.handle);
+      if (state.failBeforeWrite) { state.failBeforeWrite = false; throw new Error("Transport failed before stdin"); }
+      await state.beforeWrite?.();
       const input = options.stdinForTimeout?.(options.timeoutMs) ?? options.stdin;
       if (!input) throw new Error("Expected a request body");
       return state.alterReceipt(await agent(box, input, argv));
@@ -478,7 +514,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     kind: "deliver", delivery: "send", from, target, toMachineId: target.machineId, generation: link.generation,
     operationId: `operation-${id}`, message: { id, text: "Negotiated text", timestamp: 1 },
   });
-  return { hub, box, hubPin, boxPin, hubSession, boxSession, link, context, active, state, delivery,
+  return { hub, box, hubPin, boxPin, hubSession, boxSession, hubClock, link, context, active, state, delivery, waitForMessage, waitForHubCalls,
     forward: (op: LinkDelivery | LinkLookup, ctx = context) => dispatch?.forward(ctx, op, active.signal),
     localDispatch: (op: LinkDelivery | LinkLookup) => dispatch?.local(op, active.signal),
     local: (op: LinkDelivery | LinkLookup) => dispatch ? submitHubLinkOperation(hub.root, hub.id, op, active.signal) : undefined,
@@ -492,7 +528,7 @@ it("negotiated sends reach never moved hub and box endpoints", async () => {
     brokerInstanceId: f.link.brokerInstanceId, generation: f.link.generation, holdMs: 20000 as const };
   const held = pollNegotiatedBroker(f.box.agentDir, poll, f.active.signal);
   void held.catch(() => {});
-  await vi.waitFor(async () => expect(await currentBoxLinkGeneration(f.box.agentDir, f.hub.id)).toBe(f.link.generation));
+  while (await currentBoxLinkGeneration(f.box.agentDir, f.hub.id) !== f.link.generation) { /* Wait for the held poll. */ }
   const toHub = f.delivery(f.boxPin, f.hubPin, "box-to-hub");
   const submission = submitBoxLinkOperation(f.box.agentDir, f.hub.id, toHub, f.active.signal);
   const picked = await held;
@@ -573,7 +609,7 @@ async function openNegotiatedHold(f: Awaited<ReturnType<typeof negotiatedFixture
     brokerInstanceId: f.link.brokerInstanceId, generation, holdMs: 20000 as const };
   const held = pollNegotiatedBroker(f.box.agentDir, poll, f.active.signal);
   void held.catch(() => {});
-  await vi.waitFor(async () => expect(await currentBoxLinkGeneration(f.box.agentDir, f.hub.id)).toBe(generation));
+  while (await currentBoxLinkGeneration(f.box.agentDir, f.hub.id) !== generation) { /* Wait for the held poll. */ }
   return { held, poll };
 }
 
@@ -613,7 +649,8 @@ it("a full pickup bucket refuses before broker dispatch and releases on delivery
   const f = await negotiatedFixture(async delivery => { if (delivery.message.id.startsWith("reserved-")) await gate; });
   const pending = Array.from({ length: 4 }, (_, n) => f.forward(f.delivery(f.boxPin, f.hubPin, `reserved-${n}`)));
   try {
-    await vi.waitFor(() => expect(f.state.hubCalls).toBe(4));
+    await f.waitForHubCalls(4);
+    expect(f.state.hubCalls).toBe(4);
     expect(await f.forward(f.delivery(f.boxPin, f.hubPin, "fifth"))).toMatchObject({ outcome: { kind: "refused", code: "rate-limited" } });
     expect(f.state.hubCalls).toBe(4);
   } finally { release(); await Promise.all(pending); }

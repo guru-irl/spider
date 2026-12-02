@@ -47,13 +47,13 @@ To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's 
 
 ## Move a session onto a box
 
-1. Ask the box owner to prepare and approve a parent folder in the box's move policy. Roam uses the same path relative to the account home on both machines. For example, a session in `~/src/example` needs an approved `~/src` on the box. Leave `~/src/example` absent on the box for the first move. Roam refuses to take over an existing folder it did not create.
+1. Ask the box owner to prepare and approve a parent folder in the [box move policy](#approve-a-box-move-policy). Roam uses the same path relative to the account home on both machines. For example, a session in `~/src/example` needs an approved `~/src` on the box. Leave `~/src/example` absent on the box for the first move. Roam refuses to take over an existing folder it did not create.
 2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including todos and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
 3. Read the box owner's instructions in the local Pi agent directory's `AGENTS.md` before cloning, installing dependencies, or building. Set up the workspace yourself. The box keeps the linked Spider databases outside the launch folder so cloning there does not change which stores Pi uses.
 
 A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
 
-Use `spider roam repo map <repo-key> <local-store>` only for an existing, verified repo DB. Pass the DB file, not a checkout directory. On the hub, the command links the native DB in place. On a box, it imports a private snapshot if the file is outside the roaming root. Retry with the same key to finish an interrupted snapshot without reopening the original file.
+Use `spider roam repo map <repo-key> <local-store>` only for an existing, verified repo DB. Pass the DB file, not a checkout directory. On the hub, the command links the native DB in place. On a box, it imports a private snapshot unless the file is already that key's private store. Retry with the same key to finish an interrupted snapshot without reopening the original file.
 
 ## Approve a box move policy
 

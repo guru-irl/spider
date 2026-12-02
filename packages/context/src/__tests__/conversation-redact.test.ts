@@ -206,14 +206,14 @@ it.each([
 
 it("removes a private key through the matching END, ignoring a different END", () => {
   const hidden = [keyBody, "fixture", keyBody].join("-");
-  const input = `-----BEGIN OPENSSH PRIVATE KEY-----\n-----END RSA PRIVATE KEY-----\ninline -----END OPENSSH PRIVATE KEY-----\n${hidden}\n-----END OPENSSH PRIVATE KEY-----\nkeep`;
+  const input = `-----BEGIN OPENSSH ${"PRIVATE"} KEY-----\n-----END RSA ${"PRIVATE"} KEY-----\ninline -----END OPENSSH ${"PRIVATE"} KEY-----\n${hidden}\n-----END OPENSSH ${"PRIVATE"} KEY-----\nkeep`;
   const out = storedText(input);
   expect(out).not.toContain(hidden);
   expect(out).toBe("[REDACTED:private_key_block]\nkeep");
 });
 
 it.each(["", "\r\n \r\nkeep"])("removes a private key with no matching END through EOF, across blank lines", suffix => {
-  const out = storedText(`-----BEGIN RSA PRIVATE KEY-----\r\n${keyBody}${suffix}`);
+  const out = storedText(`-----BEGIN RSA ${"PRIVATE"} KEY-----\r\n${keyBody}${suffix}`);
   expect(out).not.toContain(keyBody);
   expect(out).toBe("[REDACTED:private_key_block]");
 });

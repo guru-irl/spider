@@ -14,7 +14,7 @@ export const foldName = (value: string): string => value.normalize('NFC').toUppe
 export function parseLogicalPath(input: unknown): LogicalPath {
   if (!Array.isArray(input) || !input.length) throw unsafe();
   for (const name of input) {
-    if (typeof name !== 'string' || !name || name === '.' || name === '..' || name.startsWith('-') || name.includes('/') || /\p{Cc}/u.test(name) || name.normalize('NFC') !== name || Buffer.from(name).toString('utf8') !== name || Buffer.byteLength(name) > 255) throw unsafe();
+    if (typeof name !== 'string' || !name || name === '.' || name === '..' || name.startsWith('-') || name.includes('/') || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || name.normalize('NFC') !== name || Buffer.from(name).toString('utf8') !== name || Buffer.byteLength(name) > 255) throw unsafe();
   }
   return input as unknown as LogicalPath;
 }
@@ -28,7 +28,8 @@ export function nativeLogicalPath(cwd: string, accountHome: string): LogicalPath
   const parts: Buffer[] = []; let start = 0;
   for (let i = 0; i <= suffix.length; i++) if (i === suffix.length || suffix[i] === 47) { parts.push(suffix.subarray(start, i)); start = i + 1; }
   let parent = home;
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  // Preserve a leading BOM so parseLogicalPath can reject it.
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const names: string[] = [];
   for (const part of parts) {
     // Enumeration preserves bytes that a string-based path API could replace.

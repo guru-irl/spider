@@ -50,6 +50,21 @@ describe('move policy', () => {
     approve(f); chmodSync(f.json, 0o644); expect(() => readMovePolicy(f.root, f.home)).toThrow(code('destination-policy-missing'));
     approve(f); chmodSync(f.hash, 0o640); expect(() => readMovePolicy(f.root, f.home)).toThrow(code('destination-policy-missing'));
   });
+  it.each([
+    { kind: 'bidirectional override', character: '\u202e' },
+    { kind: 'zero-width space', character: '\u200b' },
+    { kind: 'joiner', character: '\u200d' },
+    { kind: 'line separator', character: '\u2028' },
+    { kind: 'paragraph separator', character: '\u2029' },
+  ])('refuses a folder name with a $kind', ({ character }) => {
+    expect(() => parseLogicalPath(['src', `fix${character}ture`])).toThrow(code('destination-name-unsafe'));
+  });
+  it('refuses a leading BOM in a native folder name', () => {
+    const f = fixture();
+    const folder = join(f.home, 'src', '\ufeffnative');
+    mkdirSync(folder);
+    expect(() => nativeLogicalPath(folder, f.home)).toThrow(code('destination-name-unsafe'));
+  });
   it('rejects malformed or ambiguous nested policy and paths outside home', () => {
     const f = fixture();
     const cases = [

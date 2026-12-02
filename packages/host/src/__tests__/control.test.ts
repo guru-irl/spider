@@ -1,10 +1,10 @@
 // packages/host/src/__tests__/control.test.ts
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, existsSync, realpathSync, renameSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, existsSync, realpathSync, renameSync, mkdtempSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { setGlobalDbPathForTests, paths, assertTestConfigPath } from "@spider/db-core";
+import { openDbAt, setGlobalDbPathForTests, paths, assertTestConfigPath } from "@spider/db-core";
 import { controlDoctor, controlConfig } from "../control";
 import { applyConfigEdit } from "../control/config-cmd";
 
@@ -13,19 +13,26 @@ vi.mock("node:fs", async importOriginal => {
   return { ...actual, mkdirSync: vi.fn(actual.mkdirSync), writeFileSync: vi.fn(actual.writeFileSync), renameSync: vi.fn(actual.renameSync) };
 });
 
-const scratch = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch", `ctrl-${process.pid}`);
+const scratchParent = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch");
+let scratch: string;
 function configFixture(name: string): string {
   const dir = join(scratch, name);
   mkdirSync(dir, { recursive: true });
   execFileSync("git", ["init", "-q"], { cwd: dir });
   return dir;
 }
-beforeEach(() => { mkdirSync(scratch, { recursive: true }); setGlobalDbPathForTests(join(scratch, `g-${Date.now()}.db`)); });
-afterEach(() => { setGlobalDbPathForTests(null); rmSync(scratch, { recursive: true, force: true }); });
+beforeEach(() => {
+  mkdirSync(scratchParent, { recursive: true });
+  scratch = mkdtempSync(join(scratchParent, "ctrl-"));
+  setGlobalDbPathForTests(join(scratch, "global.db"));
+});
+afterEach(() => { vi.unstubAllEnvs(); setGlobalDbPathForTests(null); rmSync(scratch, { recursive: true, force: true }); });
 
 describe("control doctor", () => {
   it("reports native deps, DB health, sqlite-vec, and registry", () => {
     const dir = join(scratch, "proj"); mkdirSync(dir, { recursive: true });
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", scratch);
+    openDbAt(join(scratch, "global.db"), "global").close();
     const res = controlDoctor(dir);
     const text = res.lines.join("\n");
     expect(text).toMatch(/better-sqlite3/);

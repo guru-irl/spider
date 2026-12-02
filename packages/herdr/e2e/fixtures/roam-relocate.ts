@@ -39,7 +39,7 @@ export interface RelocateFixture {
 /** Start real packaged v0 services and a native Pi, but never create its session state. */
 const SOURCE = ['src', 'relocate-source'] as const;
 
-export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCoreWrapper?: string } = {}): Promise<RelocateFixture> {
+export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySource = true }: { hubCoreWrapper?: string; dirtySource?: boolean } = {}): Promise<RelocateFixture> {
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 relocation needs the two owned Linux fixture cores');
   const source = await suite.projectInHome(cores.local.env.HOME, SOURCE);
@@ -104,8 +104,10 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper }: { hubCor
       expect(project.prepare('SELECT * FROM roam_sessions WHERE session_id=?').get(sessionId)).toBeUndefined();
       expect(project.prepare('SELECT origin_machine FROM sessions WHERE id=?').get(sessionId)).toEqual({ origin_machine: hub.id });
     } finally { project.close(); before.close(); }
-    await writeFile(join(source, 'tracked.txt'), 'staged\n'); await git(source, ['add', 'tracked.txt']);
-    await writeFile(join(source, 'tracked.txt'), 'working\n'); await writeFile(join(source, 'untracked.txt'), 'untracked fixture\n');
+    if (dirtySource) {
+      await writeFile(join(source, 'tracked.txt'), 'staged\n'); await git(source, ['add', 'tracked.txt']);
+      await writeFile(join(source, 'tracked.txt'), 'working\n'); await writeFile(join(source, 'untracked.txt'), 'untracked fixture\n');
+    }
 
     const home = (machine: Machine = hub): HomeRow | null => {
       const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });

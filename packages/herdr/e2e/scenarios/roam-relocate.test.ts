@@ -12,7 +12,7 @@ import { text, tool } from '../fixtures/child-scripts.js';
 import type { ScriptTurn } from '../fixtures/scripted-provider.js';
 import { writeScript, type ObservedEvent } from '../harness/pi.js';
 import { registerScenarios, storyId, type ScenarioDefinition } from '../harness/scenario.js';
-import { createSuite, type Suite } from '../harness/suite.js';
+import type { Suite } from '../harness/suite.js';
 
 const hubTodo = 'Fixture source todo';
 const hubMemory = 'Fixture source repo convention';
@@ -29,7 +29,11 @@ function withDb<T>(file: string, run: (db: ReturnType<typeof openDb>) => T): T {
   try { return run(db); } finally { db.close(); }
 }
 
-function reportSlowestMoveStep(fixture: RelocateFixture, variant: string): void {
+function reportPhase(suite: Suite, phase: string, start: number): void {
+  console.info(`${suite.story} phase ${phase}: ${Math.round(performance.now() - start)} ms`);
+}
+
+function reportSlowestMoveStep(fixture: RelocateFixture, story: Suite['story']): void {
   const journal = openDbReadOnly(join(fixture.hub.root, 'roam', 'journal.db'));
   try {
     const slowest = journal?.prepare(`SELECT json_extract(result_json, '$.timing.step') AS step,
@@ -37,8 +41,8 @@ function reportSlowestMoveStep(fixture: RelocateFixture, variant: string): void 
       json_extract(result_json, '$.checkpoint.plan.source.machineId') AS source
       FROM roam_operation_actions WHERE action='relocate-checkpoint' AND elapsedMs IS NOT NULL
       ORDER BY elapsedMs DESC LIMIT 1`).get() as { step: string; elapsedMs: number; source: string } | undefined;
-    if (!slowest) console.info(`R18 ${variant}: no move step timing recorded`);
-    else console.info(`R18 ${variant}: slowest move step ${slowest.step} (${slowest.source === fixture.hub.id ? 'outbound' : 'return'}), ${Math.round(slowest.elapsedMs)} ms`);
+    if (!slowest) console.info(`${story}: no move step timing recorded`);
+    else console.info(`${story}: slowest move step ${slowest.step} (${slowest.source === fixture.hub.id ? 'outbound' : 'return'}), ${Math.round(slowest.elapsedMs)} ms`);
   } finally { journal?.close(); }
 }
 
@@ -61,7 +65,7 @@ function assertArrival(before: Buffer, after: Buffer, id: string, source: string
 }
 
 async function roundTrip(suite: Suite): Promise<void> {
-  await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { birth: seed } });
+  const setupAt = performance.now();
   const fixture = await relocateFixture(suite);
   const { hub, box, original, nativeStores } = fixture, id = original.sessionId;
   try {
@@ -91,6 +95,8 @@ async function roundTrip(suite: Suite): Promise<void> {
     } });
 
     await expect(lstat(fixture.arrival)).rejects.toMatchObject({ code: 'ENOENT' });
+    reportPhase(suite, 'setup', setupAt);
+    const outAt = performance.now();
     const outward = await fixture.relocate(id, suite.cores!.machine);
     const awayHome = fixture.home();
     if (!awayHome) throw new Error('outbound home is missing');
@@ -109,7 +115,9 @@ async function roundTrip(suite: Suite): Promise<void> {
     const arrived = await readFile(away.file);
     await suite.evidence('R18-away.jsonl', arrived);
     const outwardTranscript = assertArrival(before, arrived, id, source.cwd, away.cwd, awayHome, true);
+    reportPhase(suite, 'outbound', outAt);
 
+    const boxAt = performance.now();
     const assertContext = (events: ObservedEvent[], prefix: string) => {
       expect(JSON.stringify(toolResult(events, `${prefix}-todo`))).toContain(hubTodo);
       expect(JSON.stringify(toolResult(events, `${prefix}-memory`))).toContain(hubMemory);
@@ -139,6 +147,8 @@ async function roundTrip(suite: Suite): Promise<void> {
 
     const boxHome = fixture.home(box);
     if (!boxHome) throw new Error('reopened home is missing');
+    reportPhase(suite, 'box work and reopen', boxAt);
+    const backAt = performance.now();
     const returning = await fixture.relocate(id, 'mac');
     const finalHome = fixture.home();
     expect(finalHome).toMatchObject({ session_id: id, machine_id: hub.id, epoch: boxHome.epoch + 2, state: 'running', destination: null });
@@ -166,14 +176,18 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(afterHomeTurn.subarray(0, homeBytes.length)).toEqual(homeBytes);
     await suite.evidence('R18-relocate.json', { sessionId: id, outwardTranscript, returnTranscript, stores,
       owners: [source, away, reopened, returned], finalHome, boxHome: fixture.home(box) });
-    reportSlowestMoveStep(fixture, 'round trip');
+    reportPhase(suite, 'return', backAt);
+    reportSlowestMoveStep(fixture, suite.story);
   } finally { await fixture.close(); }
 }
 
 async function immediateReturn(suite: Suite): Promise<void> {
-  const fixture = await relocateFixture(suite);
+  const setupAt = performance.now();
+  const fixture = await relocateFixture(suite, { dirtySource: false });
   const { hub, box, original } = fixture, id = original.sessionId;
   try {
+    reportPhase(suite, 'setup', setupAt);
+    const moveAt = performance.now();
     await fixture.relocate(id, suite.cores!.machine);
     // No intervening reads, pause, or retry. This is the first return request.
     const back = await fixture.relocate(id, 'mac');
@@ -182,19 +196,15 @@ async function immediateReturn(suite: Suite): Promise<void> {
     if (!home) throw new Error('final home is missing');
     await waitForReplicatedHome(() => fixture.home(box), home, deadline(20_000));
     expect(await fixture.owner(hub, back.terminal, id, back)).toMatchObject({ file: original.file, cwd: original.cwd });
-    reportSlowestMoveStep(fixture, 'immediate return');
+    reportPhase(suite, 'immediate return (both moves)', moveAt);
+    reportSlowestMoveStep(fixture, suite.story);
   } finally { await fixture.close(); }
 }
 
-const script = { scripts: { birth: [birth] } };
 export const scenarios: readonly ScenarioDefinition[] = [
   { id: storyId('R18'), title: 'packaged Pi moves its transcript and context without its workspace', tiers: ['headless'],
-    script, async run(suite) {
-      await roundTrip(suite);
-      // Independent home, processes and evidence for the immediate-return case.
-      const immediate = await createSuite({ tier: 'headless', story: suite.story, script: { ...script, story: suite.story } });
-      try { await immediateReturn(immediate); }
-      finally { await immediate.close(); }
-    } },
+    script: { scripts: { birth: seed } }, run: roundTrip },
+  { id: storyId('R18-return'), title: 'packaged Pi returns on the first request after arrival', tiers: ['headless'],
+    script: { scripts: { birth: [birth] } }, run: immediateReturn },
 ];
 registerScenarios(scenarios);

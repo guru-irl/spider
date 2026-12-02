@@ -1,0 +1,118 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import { testTmpDir } from "@spider/intercom/test-support";
+import * as broker from "@spider/intercom/broker/roam-link-client";
+import { decodeNegotiatedPoll, encodeNegotiatedReply } from "@spider/intercom/broker/roam-relay-client";
+import { readManagedLinkObservation } from "@spider/intercom/broker/relay-observations";
+import { INTERCOM_LINK_FEATURE, type LinkLookup, type LinkResult } from "@spider/intercom/roam-link";
+import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Transport } from "../contracts";
+import { startManagedIntercomLinks } from "../relocate/relay-service";
+import * as transport from "../transport";
+import { deferred } from "./relocate-fakes";
+
+const hubId = "11111111-1111-4111-8111-111111111111";
+const boxId = "22222222-2222-4222-8222-222222222222";
+const clock = { now: Date.now, later: () => () => {} };
+const roots: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks(); vi.unstubAllEnvs();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubMachineId">> = {}) {
+  const root = mkdtempSync(join(testTmpDir(), "managed-")); roots.push(root);
+  const agentDir = join(root, "agent");
+  for (const dir of ["herdr", "roam", "agent"]) mkdirSync(join(root, dir), { mode: 0o700 });
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  vi.stubEnv("HC_SOCKET", join(root, "core.sock"));
+  const peer: Peer = { machineId: boxId, alias: "box.invalid", node: "/node", pi: "/pi", cli: "/cli", core: "/hc",
+    agentDir: "/agent", globalRoot: "/root" };
+  const config: RoamConfig = { enabled: true, role: "hub", machineId: hubId, hubMachineId: hubId, peers: identity.machineId === boxId ? [] : [peer],
+    discoveryRoots: [], coreUnit: "core", syncMs: 10000, limits: DEFAULT_LIMITS, intercom: disabledIntercom(), ...identity };
+  const write = (file: string, value: unknown) => writeFileSync(join(root, file), JSON.stringify(value), { mode: 0o600 });
+  write("roam/config.json", config);
+  write("roam/machine.json", { machineId: config.machineId });
+  write("roam/intercom-v0.json", { version: 1, sendTo: [peer], acceptFrom: [] });
+  write("herdr/config.json", { mode: "core-only", core: { binary: "/hc", config: join(root, "core.toml") }, globalRoot: root,
+    agentDirectory: agentDir, shellRc: join(root, "shell.rc"), machines: [] });
+  const submitted: LinkResult[] = [];
+  const resultSubmitted = deferred();
+  let submittedLookup = false;
+  const exec: Transport["exec"] = async (_handle, argv, options) => {
+    if (argv[4] === "probe") {
+      const { generation, operationId } = JSON.parse(options.stdin!.toString());
+      return Buffer.from(`${JSON.stringify({ kind: "probe-ready", generation, operationId, machineId: boxId,
+        helperFeature: INTERCOM_LINK_FEATURE, brokerFeature: INTERCOM_LINK_FEATURE, brokerInstanceId: "box-broker" })}\n`);
+    }
+    expect(argv[4]).toBe("poll");
+    const poll = decodeNegotiatedPoll(options.stdin!);
+    if (poll.result) {
+      submitted.push(poll.result);
+      resultSubmitted.resolve();
+      return encodeNegotiatedReply(poll, { ok: true, submissions: [] });
+    }
+    if (!submittedLookup) {
+      submittedLookup = true;
+      const lookup: LinkLookup = { kind: "lookup", operationId: "lookup-1", toMachineId: hubId, generation: poll.generation,
+        from: { machineId: boxId, sessionId: "from-1", scopeId: "scope-1", endpointEpoch: "epoch-1", pin: { kind: "resident" } },
+        selector: { by: "id", value: "another-session" } };
+      return encodeNegotiatedReply(poll, { ok: true, submissions: [lookup] });
+    }
+    return new Promise((_resolve, reject) => {
+      const stop = () => reject(new Error("poll stopped"));
+      if (options.signal?.aborted) stop(); else options.signal?.addEventListener("abort", stop, { once: true });
+    });
+  };
+  const unused = async () => { throw new Error("unexpected transport call"); };
+  vi.spyOn(transport, "readIntercomHubCoreIds").mockResolvedValue(new Set(["hub-core"]));
+  vi.spyOn(transport, "createIntercomLinkTransport").mockReturnValue({
+    transport: { exec, resolve: unused, bootstrapProbe: unused, run: unused, read: unused, write: unused },
+    pin: async handle => ({ handle, coreId: "box-core" }), checkPin: async () => true,
+    readBoxMachines: async () => Buffer.from('{"machines":[]}'),
+  });
+  return { root, peer, agentDir, submitted, resultSubmitted: resultSubmitted.promise };
+}
+
+it.each([
+  { name: "box role", identity: { role: "box", machineId: boxId } },
+  { name: "wrong hub", identity: { machineId: boxId, hubMachineId: boxId } },
+] as const)("refuses to start for $name", ({ identity }) => {
+  const f = fixture(identity);
+  expect(() => startManagedIntercomLinks(f.root, hubId, clock)).toThrow("Hub identity changed");
+});
+
+it.each([
+  { brokerCode: "unsupported", failure: "upgrade-required" },
+  { brokerCode: "unreachable", failure: "unreachable" },
+  { brokerCode: "unauthorized", failure: "unreachable" },
+] as const)("reports a $brokerCode broker as $failure", async ({ brokerCode, failure }) => {
+  const f = fixture();
+  vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "refused", code: brokerCode });
+  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  try {
+    await service.refresh();
+    expect(service.currentLink(boxId)).toBeNull();
+    expect(readManagedLinkObservation(f.root, f.peer, Date.now())).toMatchObject({ state: "down", failure });
+  } finally { await service.stop(); }
+});
+
+it("returns a correlated unsupported reply when the hub has no dispatcher", async () => {
+  const f = fixture();
+  vi.spyOn(broker, "requestLinkBroker").mockImplementation(async (dir, request) => {
+    expect(dir).toBe(f.agentDir);
+    expect(request).toEqual({ kind: "ready" });
+    return { kind: "ready", brokerInstanceId: "hub-broker" };
+  });
+  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  try {
+    await service.refresh();
+    await f.resultSubmitted;
+    expect(f.submitted).toHaveLength(1);
+    const [result] = f.submitted;
+    const link = service.currentLink(boxId);
+    expect(link).toMatchObject({ hubBrokerInstanceId: "hub-broker", brokerInstanceId: "box-broker" });
+    expect(result).toEqual({ kind: "result", for: "lookup", machineId: hubId, generation: link?.generation,
+      operationId: "lookup-1", outcome: { kind: "refused", code: "unsupported" } });
+  } finally { await service.stop(); }
+});

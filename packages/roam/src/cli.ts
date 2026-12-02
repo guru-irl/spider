@@ -1,7 +1,7 @@
 import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
-import { createV0Intercom } from "./relocate/intercom";
-import { runV0LinkOnce } from "./relocate/relay-poll";
-import { startV0Relay } from "./relocate/relay-service";
+import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
+import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
+import { readV0Routes } from "./relocate/intercom-routes";
 import { RELAY_HOLD_MS, RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-protocol";
 import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_INTERCOM_BYTES, type V0AgentReply } from "@spider/intercom/roam-v0";
 import { readPeerRevocation } from "./revocation";
@@ -220,7 +220,19 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       const request = parseV0AgentRequest(input) ?? parseV0RelayAgentRequest(input);
       if (!request) throw new Error("Invalid private intercom request");
       const requestId = request.version === 2 ? request.request.requestId : request.requestId;
-      const reply = await (options?.v0?.intercom ?? ((raw, targetRoot) => createV0Intercom(targetRoot).handle(raw)))(request, root);
+      const plain = request.version === 2 ? request.request : request;
+      const refuseLegacy = async (): Promise<V0AgentReply> => {
+        const config = readLocalIdentity(root);
+        let code: "unauthorized" | "unreachable" | "unsupported" = "unauthorized";
+        if (config.role === "box" && plain.toMachineId === config.machineId) {
+          const { agentDir } = readV0Routes(root, config);
+          const ready = await requestLinkBroker(agentDir, { kind: "ready" });
+          // Preserve the v0 error vocabulary for old callers. No v0 lookup or delivery runs.
+          code = ready.kind === "refused" && ready.code === "unreachable" ? "unreachable" : "unsupported";
+        }
+        return { version: 1, requestId, machineId: config.machineId, kind: "refused", code };
+      };
+      const reply = options?.v0?.intercom ? await options.v0.intercom(request, root) : await refuseLegacy();
       const parsed = parseV0AgentReply(reply, request.version === 2 && request.thread?.kind === "reply");
       if (!parsed || parsed.requestId !== requestId) throw new Error("Invalid private intercom reply");
       const output = `${JSON.stringify(parsed)}\n`;
@@ -229,19 +241,31 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       return 0;
     } catch { io.err("Invalid or unavailable private intercom request.\n"); return 2; }
   }
+  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "intercom-link") {
+    try {
+      if (!privateRoot) throw new Error("An explicit root is required");
+      const reply = argv[4] === "probe" && argv.length === 6
+        ? await runIntercomLinkProbe(root, argv[5], await readArtifactInput(V0_INTERCOM_BYTES, options?.stdin))
+        : argv[4] === "poll" && argv.length === 5
+        ? await runIntercomLinkPoll(root, await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin)) : null;
+      if (!reply) throw new Error("Invalid private intercom link arguments");
+      io.out(reply.toString("utf8"));
+      return 0;
+    } catch { io.err("Invalid or unavailable private intercom link.\n"); return 2; }
+  }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "link") {
     try {
       const holdMs = argv[5] === "0" ? 0 : argv[5] === String(RELAY_HOLD_MS) ? RELAY_HOLD_MS : null;
       if (argv.length !== 6 || argv[4] !== "--hold-ms" || holdMs === null) throw new Error("Invalid private link arguments");
       const input = await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin);
-      io.out((await runV0LinkOnce(root, input, holdMs)).toString("utf8"));
+      io.out((await runV0LinkOnce(root, input, holdMs, undefined, true)).toString("utf8"));
       return 0;
     } catch { io.err("Invalid or unavailable private relay poll.\n"); return 2; }
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "relay") {
     if (argv.length !== 4) { io.err("Invalid private relay arguments.\n"); return 2; }
-    try { await runV0Service(() => startV0Relay(root)); return 0; }
-    catch { io.err("The v0 relay could not start. Check its configuration, process lock, and selected Herdr core.\n"); return 1; }
+    io.err("Intercom links are managed by the running roaming hub. Upgrade both machines.\n");
+    return 1;
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0") {
     if (argv.length !== 3) { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Use the private v0 agent protocol." } })}\n`); return 2; }

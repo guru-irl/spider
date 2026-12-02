@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { identifier } from "../roam-link-identifiers.js";
 import { RELAY_PROTOCOL_VERSION, type RelayLinkView, type RelayPeer } from "../relay-protocol.js";
 
 const MAX_SNAPSHOT_BYTES = 4096;
@@ -96,7 +97,7 @@ export function readRelayObservation(root: string, direction: RelayDirection, id
   } catch { return null; }
 }
 
-function writeSnapshot(file: string, value: RelayObservation): void {
+function writeSnapshot(file: string, value: object): void {
   const temporary = `${file}.${randomUUID()}.new`;
   const fd = openSync(temporary, "wx", 0o600);
   try {
@@ -161,4 +162,42 @@ export function brokerRelayObserver() {
       if (authorized(to, relay)) recordRelayMismatch(root, relay, version, now, last);
     },
   };
+}
+
+
+export interface ManagedLinkStatus {
+  state: RelayState["state"];
+  failure: string | null;
+  topologyRefusal: "topology-unavailable" | "box-route-to-hub" | null;
+  warnings: readonly { code: "box-route-to-box"; coreId: string }[];
+}
+const MANAGED_MAX_BYTES = 64 * 1024;
+const managedFailure = (reason: unknown): reason is string => safeError(reason) || reason === "upgrade-required" || reason === "changed";
+export function writeManagedLinkObservation(root: string, peer: RelayPeer, view: ManagedLinkStatus, observedAtMs: number): void {
+  if (!machineId(peer.machineId) || !alias(peer.alias)) return;
+  try {
+    const { state, failure, topologyRefusal, warnings } = view;
+    const data = { alias: peer.alias, observedAtMs, state, failure: failure === null || managedFailure(failure) ? failure : "protocol-error",
+      topologyRefusal, warnings: warnings.map(({ code, coreId }) => ({ code, coreId })) };
+    if (Buffer.byteLength(JSON.stringify(data)) + 16 > MANAGED_MAX_BYTES) return;
+    writeSnapshot(join(linkDirectory(root, "out", true), `${peer.machineId}.managed.json`), data);
+  } catch { /* Observations do not authorize a link. */ }
+}
+export function readManagedLinkObservation(root: string, peer: RelayPeer, nowMs: number): ManagedLinkStatus | null {
+  if (!machineId(peer.machineId) || !alias(peer.alias)) return null;
+  try {
+    const raw = readJson(join(linkDirectory(root, "out"), `${peer.machineId}.managed.json`), MANAGED_MAX_BYTES, true);
+    if (!object(raw) || raw.version !== 1 || raw.alias !== peer.alias || !timestamp(raw.observedAtMs) || raw.observedAtMs > nowMs) return null;
+    const { state, failure, topologyRefusal, warnings } = raw;
+    if (state !== "up" && state !== "connecting" && state !== "down" || failure !== null && !managedFailure(failure) ||
+        topologyRefusal !== null && topologyRefusal !== "topology-unavailable" && topologyRefusal !== "box-route-to-hub" ||
+        !Array.isArray(warnings)) return null;
+    const rows: ManagedLinkStatus["warnings"][number][] = [];
+    for (const row of warnings) {
+      if (!object(row) || row.code !== "box-route-to-box" || !identifier(row.coreId, 4096) || row.coreId.trim() !== row.coreId) return null;
+      rows.push({ code: row.code, coreId: row.coreId });
+    }
+    if (state !== "down" && nowMs - raw.observedAtMs >= 35_000) return { state: "down", failure: "poll-expired", topologyRefusal, warnings: rows };
+    return { state, failure, topologyRefusal, warnings: rows };
+  } catch { return null; }
 }

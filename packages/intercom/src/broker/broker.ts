@@ -10,7 +10,7 @@ import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
 import { linkThreadOf, parsePrivateLinkRequest, samePinnedEndpoint, type LinkThread, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
 import { openResidentFences } from "./resident-fences.js";
 import { createRemoteInbound, hasOriginCapacity, openRemoteAttemptLog, type RemoteAttempt } from "./remote-inbound.js";
-import { createRelayLinks, type NegotiatedPollReply } from "./relay-links.js";
+import { createRelayLinks, recordLinkTiming, type NegotiatedPollReply } from "./relay-links.js";
 import { INTERCOM_LINK_POLL_FEATURE, parseNegotiatedBrokerPoll } from "./roam-relay-client.js";
 import { MOVE_FENCE_FEATURE, type IntercomIntakeAction, type IntercomIntakeFence } from "../protocol.js";
 import { isIntercomIntakeAction, isIntercomIntakeFence } from "./protocol.js";
@@ -1173,6 +1173,7 @@ class IntercomBroker {
         ...(delivery.delivery === "ask" ? { expectsReply: true, remainingMs: delivery.timeoutMs, linkAsk: true } : {}),
         brokerReceivedAt: Date.now(), brokerDeliveredAt: Date.now(),
       } });
+      recordLinkTiming(id, "accepted");
       if (delivery.delivery === "ask") this.linkReplyGrants.set(id, {
         originMachineId: from.machineId, asker: from, recipient: delivery.target, generation: delivery.generation, local: target, deadline: now + delivery.timeoutMs,
       });

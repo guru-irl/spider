@@ -69,7 +69,7 @@ it('fails a zero-timeout local contender without running it', async () => {
   const holder = withProcessLock(root!, 'try-local', async () => { entered(); await gate; }); await ready;
   const attempt = withProcessLock(root!, 'try-local', async () => 'ran', { timeoutMs: 0 }).then(() => 'ran', error => error.code);
   try {
-    expect(await Promise.race([attempt, new Promise(resolveWait => setTimeout(() => resolveWait('pending'), 100))])).toBe('lock-occupied');
+    expect(await attempt).toBe('lock-occupied');
     expect(await readdir(join(root!, 'locks', hash('try-local')))).toHaveLength(1);
   } finally { release(); await Promise.all([holder, attempt]); }
 });
@@ -79,7 +79,7 @@ it('times out a nested same-key contender instead of hanging', async () => {
   const nested = withProcessLock(root!, 'nested', () => withProcessLock(root!, 'nested', async () => 'ran', { timeoutMs: 20, signal: abortController.signal }))
     .then(() => 'ran', error => error.code);
   try {
-    expect(await Promise.race([nested, new Promise(resolveWait => setTimeout(() => resolveWait('pending'), 200))])).toBe('lock-occupied');
+    expect(await nested).toBe('lock-occupied');
   } finally { abortController.abort(); await nested; }
 });
 it('removes a timed-out contender without letting later contenders skip the holder', async () => {

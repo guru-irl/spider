@@ -3,11 +3,13 @@
 import { expect, test, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createReplica } from '@spider/db-core/testutil';
 import { openDbReadOnly } from '@spider/db-core';
-import { mapWorkspace } from '@spider/db-core/roam/repo-map';
+import { ensurePrivateStoreLink } from '@spider/db-core/roam/repo-map';
+import { associateFolder } from '@spider/db-core/roam/store-links';
+import * as nativePaths from '../../../db-core/src/native-paths';
 import { createHerdrHarness } from '../../../herdr/src/__tests__/isolated.js';
 import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
 import { createTerminalRegistry, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
@@ -194,11 +196,17 @@ test('folder endpoint distinguishes absent missing mapped and unavailable', asyn
   vi.mocked(p.resolveFolder).mockResolvedValueOnce({ cwd: null, exists: null }).mockResolvedValueOnce({ cwd: '/home/example/src', exists: false }).mockResolvedValueOnce({ cwd: '/home/example/src', exists: true }).mockRejectedValueOnce(new Error('offline'));
   for (const result of [{ status: 'no-mapping', cwd: null, exists: null }, { status: 'missing', cwd: '/home/example/src', exists: false }, { status: 'mapped', cwd: '/home/example/src', exists: true }, { status: 'unavailable', cwd: null, exists: null }]) expect(await handleRemotePaneRequest(resolve, p)).toEqual({ version: 1, op: 'resolve-folder', result });
 });
-test('endpoint reads the existing workspace adapter through injected ports', async () => {
+test('endpoint reads a linked folder through injected ports', async ({ onTestFinished }) => {
+  const discovery = vi.spyOn(nativePaths, 'discoverGit').mockImplementation(root => ({ root, checkedAt: 0, fingerprint: 'fixture' }));
+  onTestFinished(() => { discovery.mockRestore(); });
   const fixture = createReplica('global', '11111111-1111-4111-8111-111111111111');
   try {
     const root = join(fixture.root, 'checkout'), cwd = join(root, 'src'); await mkdir(cwd, { recursive: true });
-    await mapWorkspace(fixture.db, { repoKey: 'repo-1', workspaceId: 'workspace-1', path: root });
+    const worktreeKey = 'worktree:repo-1:workspace-1', repoKey = 'repo:repo-1';
+    ensurePrivateStoreLink(fixture.db, worktreeKey, fixture.machineId);
+    ensurePrivateStoreLink(fixture.db, repoKey, fixture.machineId);
+    const { dev, ino } = await stat(root, { bigint: true });
+    associateFolder(fixture.db, { path: root, dev: String(dev), ino: String(ino), worktreeKey, repoKey });
     const folders = createSourcePaneFolderPorts(() => openDbReadOnly(fixture.db.raw.name));
     const ports: PaneEndpointPorts = { ...endpoint(), ...folders };
     expect(await handleRemotePaneRequest({ version: 1, op: 'locate-folder', cwd }, ports)).toEqual({ version: 1, op: 'locate-folder', folder: { repoKey: 'repo-1', workspaceId: 'workspace-1', relativeCwd: 'src' }, unavailable: false });

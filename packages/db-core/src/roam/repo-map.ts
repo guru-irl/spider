@@ -1003,9 +1003,3 @@ export async function resumePendingMappings(globalDb: Db, options?: { snapshotsO
     } catch (error) { recordResumeFailure(globalDb, row.key, intent?.store_key, error); }
   }
 }
-
-export function resolveWorkspace(globalDb: Db, repoKey: string, workspaceId: string): string | null {
-  const row = globalDb.prepare("SELECT path FROM roam_workspace_maps WHERE repo_key = ? AND workspace_id = ?")
-    .get(repoKey, workspaceId) as { path: string } | undefined;
-  return row?.path ?? null;
-}

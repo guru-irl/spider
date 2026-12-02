@@ -114,7 +114,7 @@ it("settles a resident asker before acknowledging its fence and does not restore
   const recipient = remoteEndpoint("recipient");
   const waiting = waitingSignal();
   expect(waitForLinkReply).toBeTypeOf("function");
-  const pending = waitForLinkReply(fx.agentDir, { askId: "pending", asker, recipient, timeoutMs: 2000 }, waiting.ready);
+  const pending = waitForLinkReply(fx.agentDir, { generation: "fixture-generation", askId: "pending", asker, recipient, timeoutMs: 2000 }, waiting.ready);
   expect(await Promise.race([waiting.promise, pending])).toBe("waiting");
   expect(await fence()).toEqual(ack());
   expect(await pending).toEqual({ kind: "askResult", outcome: { kind: "unknown", id: "pending" } });

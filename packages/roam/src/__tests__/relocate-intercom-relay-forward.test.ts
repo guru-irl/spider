@@ -569,10 +569,12 @@ it("the hub and the box helper refuse unauthorized ingress and empty lookup is n
 });
 
 async function openNegotiatedHold(f: Awaited<ReturnType<typeof negotiatedFixture>>, generation = f.link.generation) {
-  const held = pollNegotiatedBroker(f.box.agentDir, { pollId: `hold-${generation}`, hubId: f.hub.id, machineId: f.box.id,
-    brokerInstanceId: f.link.brokerInstanceId, generation, holdMs: 20000 }, f.active.signal);
+  const poll = { pollId: `hold-${generation}`, hubId: f.hub.id, machineId: f.box.id,
+    brokerInstanceId: f.link.brokerInstanceId, generation, holdMs: 20000 as const };
+  const held = pollNegotiatedBroker(f.box.agentDir, poll, f.active.signal);
   void held.catch(() => {});
   await vi.waitFor(async () => expect(await currentBoxLinkGeneration(f.box.agentDir, f.hub.id)).toBe(generation));
+  return { held, poll };
 }
 
 it("the box rejects a previous generation and never admits replay after replacement", async () => {
@@ -629,5 +631,92 @@ it("the trusted box receiver preserves a hub-labelled origin distinct from the r
   // Exercise the trusted receiver only. Release A's hub dispatcher never emits this frame.
   expect(JSON.parse((await agent(f.box, frame, args)).toString())).toMatchObject({ outcome: { kind: "socket_delivered" } });
   expect(await f.received()).toEqual([{ id: "forward-compatible", origin: "relay.invalid" }]);
+  f.active.abort();
+});
+
+
+async function throughBox(f: Awaited<ReturnType<typeof negotiatedFixture>>, op: LinkDelivery,
+  hold: Awaited<ReturnType<typeof openNegotiatedHold>>, signal?: AbortSignal) {
+  const settled = submitBoxLinkOperation(f.box.agentDir, f.hub.id, op, signal);
+  const frame = await hold.held;
+  const picked = frame.submissions[0];
+  expect(picked).toMatchObject({ kind: "deliver", operationId: op.operationId });
+  if (picked?.kind !== "deliver") throw new Error("Missing negotiated delivery");
+  const result = await f.forward(picked);
+  if (!result) throw new Error("Missing correlated result");
+  await pollNegotiatedBroker(f.box.agentDir, { ...hold.poll, holdMs: 0, pollId: `result-${op.operationId}`, result }, signal);
+  return settled;
+}
+
+it.each(["hub", "box"] as const)("negotiated %s ask matches an exact reply after a lost delivery acknowledgement", async origin => {
+  const f = await negotiatedFixture();
+  const hold = await openNegotiatedHold(f);
+  const fromHub = origin === "hub";
+  const [asker, target] = fromHub ? [f.hubPin, f.boxPin] : [f.boxPin, f.hubPin];
+  const ask: Extract<LinkDelivery, { delivery: "ask" }> = { ...f.delivery(asker, target, "ask-with-lost-ack"), delivery: "ask", timeoutMs: 4000 };
+  const pending = intercom.submitLinkAsk(fromHub ? f.hub.agentDir : f.box.agentDir, ask, async (op, signal) => {
+    const delivery = fromHub ? await f.local(op) : await throughBox(f, op, hold, signal);
+    expect(delivery).toMatchObject({ for: "deliver", outcome: { kind: "socket_delivered", id: ask.message.id } });
+    if (!delivery || delivery.for !== "deliver") throw new Error("Missing accepted delivery");
+    return { ...delivery, outcome: { kind: "unknown", id: ask.message.id } };
+  }, f.active.signal);
+  await vi.waitFor(async () => expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "hub.invalid" : "origin.invalid" }]));
+  const grant = await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
+    { kind: "getReplyGrant", askId: ask.message.id, recipient: target });
+  expect(grant).toMatchObject({ kind: "replyGrant", asker, recipient: target });
+  const reply: Extract<LinkDelivery, { delivery: "reply" }> = { ...f.delivery(target, asker, "exact-reply"), delivery: "reply", replyTo: ask.message.id };
+  const replyOutcome = fromHub ? await throughBox(f, reply, hold, f.active.signal) : await f.local(reply);
+  expect(replyOutcome).toMatchObject({ outcome: { kind: "socket_delivered", id: reply.message.id } });
+  expect(await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
+    { kind: "getReplyGrant", askId: ask.message.id, recipient: target })).toEqual({ kind: "refused", code: "changed" });
+  expect(await pending).toEqual({ kind: "replied", id: ask.message.id, replyId: reply.message.id,
+    text: reply.message.text, originLabel: fromHub ? "origin.invalid" : "hub.invalid" });
+  expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "hub.invalid" : "origin.invalid" }]);
+  f.active.abort();
+});
+
+it.each(["no_reply", "unknown"] as const)("an unanswered negotiated ask settles with %s locally", async expected => {
+  const f = await negotiatedFixture();
+  await openNegotiatedHold(f);
+  const ask: Extract<LinkDelivery, { delivery: "ask" }> = { ...f.delivery(f.hubPin, f.boxPin, `ask-${expected}`), delivery: "ask", timeoutMs: 400 };
+  if (expected === "unknown") f.state.alterReceipt = bytes => {
+    const result = JSON.parse(bytes.toString()); result.operationId = "lost-receipt";
+    return Buffer.from(`${JSON.stringify(result)}\n`);
+  };
+  expect(await intercom.submitLinkAsk(f.hub.agentDir, ask, async op => (await f.local(op))!, f.active.signal))
+    .toEqual({ kind: expected, id: ask.message.id });
+  expect(await f.received()).toEqual([{ id: ask.message.id, origin: "hub.invalid" }]);
+  f.active.abort();
+});
+
+it("the hub does not admit a local ask without its waiter or a reply without its grant", async () => {
+  const f = await negotiatedFixture();
+  await openNegotiatedHold(f);
+  const send = f.delivery(f.hubPin, f.boxPin, "unthreaded");
+  expect(await f.local({ ...send, delivery: "ask", timeoutMs: 1000 })).toMatchObject({ outcome: { code: "asker-no-longer-waiting" } });
+  expect(await f.local({ ...send, operationId: "no-grant", delivery: "reply", replyTo: "missing" })).toMatchObject({ outcome: { code: "changed" } });
+  expect(f.state.boxCalls).toBe(0);
+  f.active.abort();
+});
+
+
+it("the hub releases an ask's forwarding slot on receipt while its answer is pending", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const f = await negotiatedFixture(async delivery => { if (delivery.message.id.startsWith("parallel-")) await gate; });
+  const hold = await openNegotiatedHold(f);
+  const ask: Extract<LinkDelivery, { delivery: "ask" }> = { ...f.delivery(f.boxPin, f.hubPin, "wait-for-answer"), delivery: "ask", timeoutMs: 4000 };
+  let settled = false;
+  const pending = intercom.submitLinkAsk(f.box.agentDir, ask, (op, signal) => throughBox(f, op, hold, signal), f.active.signal)
+    .then(outcome => { settled = true; return outcome; });
+  await vi.waitFor(async () => expect(await f.received()).toEqual([{ id: ask.message.id, origin: "origin.invalid" }]));
+  const sends = Array.from({ length: 4 }, (_, n) => f.forward(f.delivery(f.boxPin, f.hubPin, `parallel-${n}`)));
+  try {
+    await vi.waitFor(() => expect(f.state.hubCalls).toBe(5));
+    expect(settled).toBe(false);
+  } finally { release(); await Promise.all(sends); }
+  const reply = { ...f.delivery(f.hubPin, f.boxPin, "answer-after-delivery"), delivery: "reply" as const, replyTo: ask.message.id };
+  expect(await f.local(reply)).toMatchObject({ outcome: { kind: "socket_delivered", id: reply.message.id } });
+  expect(await pending).toMatchObject({ kind: "replied", id: ask.message.id });
   f.active.abort();
 });

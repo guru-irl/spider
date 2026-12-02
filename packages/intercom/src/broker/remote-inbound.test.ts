@@ -98,7 +98,7 @@ it("reserves actual broker waiters by remote peer and frees a settled slot", asy
   const begin = (n: number, tag: string, remote = recipient) => {
     const waiting = waitingSignal();
     const abort = new AbortController();
-    const pending = waitForLinkReply(fx.agentDir, { askId: `ask-${tag}`, asker: askers[n], recipient: remote, timeoutMs: 20_000 },
+    const pending = waitForLinkReply(fx.agentDir, { generation: "fixture-generation", askId: `ask-${tag}`, asker: askers[n], recipient: remote, timeoutMs: 20_000 },
       waiting.ready, abort.signal);
     return { pending, abort, state: Promise.race([waiting.promise, pending]) };
   };
@@ -147,7 +147,7 @@ it("refuses unsolicited traffic under replies but completes an exact matched rep
   const asker = await fx.lookup("asker");
   const recipient = remoteEndpoint("recipient");
   const waiting = waitingSignal();
-  const pending = waitForLinkReply(fx.agentDir, { askId: "reply-to-me", asker, recipient, timeoutMs: 2000 }, waiting.ready);
+  const pending = waitForLinkReply(fx.agentDir, { generation: "fixture-generation", askId: "reply-to-me", asker, recipient, timeoutMs: 2000 }, waiting.ready);
   expect(await Promise.race([waiting.promise, pending])).toBe("waiting");
   expect(await fx.request({ kind: "deliver", delivery: linkDelivery(asker, "unsolicited") }))
     .toMatchObject({ kind: "delivery", outcome: { kind: "refused", code: "reply-only" } });

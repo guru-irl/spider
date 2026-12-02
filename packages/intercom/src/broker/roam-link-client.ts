@@ -18,13 +18,20 @@ type DeliveryRequest = { kind: "deliver"; delivery: HubLinkDelivery; relayId?: s
 type BoxLookupRequest = { kind: "boxLookup"; lookup: LinkLookup; relayId: string };
 type LinkGenerationRequest = { kind: "linkGeneration"; hubId: string };
 type SubmitLinkRequest = { kind: "submitLink"; operation: LinkDelivery | LinkLookup; hubId: string; remainingMs: number };
-type WaitAskRequest = { kind: "waitAsk"; askId: string; asker: PinnedEndpoint; recipient: PinnedEndpoint; timeoutMs: number };
+export interface LinkThread {
+  askId: string;
+  asker: PinnedEndpoint;
+  recipient: PinnedEndpoint;
+  generation: string;
+}
+type WaitAskRequest = LinkThread & { kind: "waitAsk"; timeoutMs: number };
+type AuthorizeThreadRequest = LinkThread & { kind: "authorizeThread"; delivery: "ask" | "reply" };
 // Inspect during preparation. Consume only once the trusted carrier is handing off the reply.
 type GrantRequest = { kind: "getReplyGrant"; askId: string; recipient: PinnedEndpoint; consume?: true };
 export type LinkAskOutcome = { kind: "no_reply" | "unknown"; id: string }
   | { kind: "replied"; id: string; replyId: string; text: string; originLabel: string };
-export type LinkReplyGrant = { asker: PinnedEndpoint; recipient: PinnedEndpoint; remainingMs: number };
-type PrivateOperation = ResidentFenceRequest | DeliveryRequest | BoxLookupRequest | LinkGenerationRequest | SubmitLinkRequest | WaitAskRequest | GrantRequest;
+export type LinkReplyGrant = Omit<LinkThread, "askId"> & { remainingMs: number };
+type PrivateOperation = ResidentFenceRequest | DeliveryRequest | BoxLookupRequest | LinkGenerationRequest | SubmitLinkRequest | AuthorizeThreadRequest | WaitAskRequest | GrantRequest;
 type PrivateHeader = { type: "roam_link"; requestId: string; deadlineMs: number };
 export type LinkBrokerFrame = DiscoveryFrame | (PrivateOperation & PrivateHeader);
 export type LinkBrokerRequest = DiscoveryRequest | (PrivateOperation & { deadlineMs?: number; expectedBrokerInstanceId?: string });
@@ -34,6 +41,7 @@ export type LinkBrokerReply = DiscoveryReply
   | { kind: "submitted"; result: LinkResult }
   | { kind: "linkGeneration"; generation: string | null }
   | { kind: "askResult"; outcome: LinkAskOutcome }
+  | { kind: "threadAuthorized"; remainingMs: number }
   | ({ kind: "replyGrant" } & LinkReplyGrant);
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -47,6 +55,13 @@ export function samePinnedEndpoint(left: PinnedEndpoint, right: PinnedEndpoint):
   return left.machineId === right.machineId && left.sessionId === right.sessionId && left.scopeId === right.scopeId &&
     left.endpointEpoch === right.endpointEpoch && left.pin.kind === right.pin.kind &&
     (left.pin.kind === "resident" || right.pin.kind === "homed" && left.pin.homeEpoch === right.pin.homeEpoch);
+}
+
+export function linkThreadOf(operation: LinkDelivery): Omit<AuthorizeThreadRequest, "kind"> | null {
+  const { generation, delivery, from, target } = operation;
+  if (delivery === "send") return null;
+  return delivery === "ask" ? { delivery, generation, askId: operation.message.id, asker: from, recipient: target }
+    : { delivery, generation, askId: operation.replyTo, asker: target, recipient: from };
 }
 
 /** These operations are for trusted callers on the negotiated private socket only. */
@@ -75,16 +90,16 @@ export function parsePrivateLinkRequest(value: unknown): LinkBrokerFrame | null 
   if (value.kind === "submitLink") {
     const operation = decodeBoxToHubLinkOperation(value.operation);
     return exact(value, [...base, "operation", "hubId", "remainingMs"]) && isLinkIdentifier(value.hubId) &&
-      (operation?.kind === "deliver" || operation?.kind === "lookup") && operation.toMachineId === value.hubId &&
+      (operation?.kind === "deliver" || operation?.kind === "lookup") && operation.toMachineId !== operation.from.machineId &&
       Number.isSafeInteger(value.remainingMs) && Number(value.remainingMs) > 0 && Number(value.remainingMs) <= V0_INTERCOM_MS &&
       Buffer.byteLength(JSON.stringify(value), "utf8") + 4 <= V0_INTERCOM_BYTES ? value as LinkBrokerFrame : null;
   }
-  if (value.kind === "waitAsk") {
-    return exact(value, [...base, "askId", "asker", "recipient", "timeoutMs"]) && isLinkIdentifier(value.askId) &&
-      isPinnedEndpoint(value.asker) && isPinnedEndpoint(value.recipient) &&
-      value.asker.machineId !== value.recipient.machineId && value.asker.scopeId === value.recipient.scopeId &&
-      Number.isSafeInteger(value.timeoutMs) && Number(value.timeoutMs) > 0 && Number(value.timeoutMs) <= V0_ASK_MAX_MS
-      ? value as LinkBrokerFrame : null;
+  if (value.kind === "waitAsk" || value.kind === "authorizeThread") {
+    const valid = value.kind === "waitAsk" ? Number.isSafeInteger(value.timeoutMs) && Number(value.timeoutMs) > 0 && Number(value.timeoutMs) <= V0_ASK_MAX_MS
+      : value.delivery === "ask" || value.delivery === "reply";
+    return valid && exact(value, [...base, "askId", "asker", "recipient", "generation", value.kind === "waitAsk" ? "timeoutMs" : "delivery"]) &&
+      isLinkIdentifier(value.askId) && isLinkIdentifier(value.generation) && isPinnedEndpoint(value.asker) && isPinnedEndpoint(value.recipient) &&
+      value.asker.machineId !== value.recipient.machineId && value.asker.scopeId === value.recipient.scopeId ? value as LinkBrokerFrame : null;
   }
   if (value.kind === "getReplyGrant") {
     const consume = Object.hasOwn(value, "consume");
@@ -134,11 +149,17 @@ function privateReply(value: unknown, request: Exclude<LinkBrokerRequest, { kind
       return { kind: "askResult", outcome: { kind: "replied", id: request.askId, replyId: outcome.replyId,
         text: outcome.text, originLabel: outcome.originLabel } };
   }
-  if (request.kind === "getReplyGrant" && value.kind === "replyGrant" && exact(value, [...base, "asker", "recipient", "remainingMs"]) &&
+  if (request.kind === "authorizeThread" && request.delivery === "ask" && value.kind === "refused" &&
+      value.code === "asker-no-longer-waiting" && exact(value, [...base, "code"]))
+    return { kind: "refused", code: "asker-no-longer-waiting" };
+  if (request.kind === "authorizeThread" && value.kind === "threadAuthorized" && exact(value, [...base, "remainingMs"]) &&
+      typeof value.remainingMs === "number" && Number.isSafeInteger(value.remainingMs) && value.remainingMs > 0 && value.remainingMs <= V0_ASK_MAX_MS)
+    return { kind: "threadAuthorized", remainingMs: value.remainingMs };
+  if (request.kind === "getReplyGrant" && value.kind === "replyGrant" && exact(value, [...base, "asker", "recipient", "generation", "remainingMs"]) && isLinkIdentifier(value.generation) &&
       isPinnedEndpoint(value.asker) && isPinnedEndpoint(value.recipient) && samePinnedEndpoint(value.recipient, request.recipient) &&
       value.asker.scopeId === value.recipient.scopeId && value.asker.machineId !== value.recipient.machineId &&
       typeof value.remainingMs === "number" && Number.isSafeInteger(value.remainingMs) && value.remainingMs > 0 && value.remainingMs <= V0_ASK_MAX_MS)
-    return { kind: "replyGrant", asker: value.asker, recipient: value.recipient, remainingMs: value.remainingMs };
+    return { kind: "replyGrant", asker: value.asker, recipient: value.recipient, generation: value.generation, remainingMs: value.remainingMs };
   return null;
 }
 

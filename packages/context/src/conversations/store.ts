@@ -21,6 +21,18 @@ export function deleteProgress(db: Db, sessionId: string): void {
   db.withRetry(() => db.prepare("DELETE FROM conversation_progress WHERE session_id = ?").run(sessionId));
 }
 
+export function takeLease(db: Db, name: string, owner: string, now: number, ttlMs: number): boolean {
+  return db.withRetry(() => db.prepare(`
+    INSERT INTO conversation_lease (name, owner, expires_at) VALUES (?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
+    WHERE conversation_lease.owner = excluded.owner OR conversation_lease.expires_at <= ?
+  `).run(name, owner, now + ttlMs, now).changes > 0);
+}
+
+export function releaseLease(db: Db, name: string, owner: string): void {
+  db.withRetry(() => db.prepare("DELETE FROM conversation_lease WHERE name = ? AND owner = ?").run(name, owner));
+}
+
 export interface Batch {
   session: { id: string; startedAt: string };
   rows: ConversationRow[];

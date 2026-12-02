@@ -157,11 +157,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     return refusal("source-unreachable", "The source broker did not acknowledge the resident fence.",
       "Check the source machine and its broker, then retry relocation.");
   }
-  async function rpc(machineId:string,input:unknown):Promise<V0Result<Record<string,unknown>>> {
+  async function rpc(machineId:string,input:unknown,timeoutMs = options.limits.controlMs):Promise<V0Result<Record<string,unknown>>> {
     if(machineId===options.config.machineId) {
       const result=await handleRelocateAgent(input,options);return result as V0Result<Record<string,unknown>>;
     }
-    return callV0(options.transport,await peer(machineId),input,options.limits);
+    return callV0(options.transport,await peer(machineId),input,{ controlMs: timeoutMs, replyBytes: options.limits.replyBytes });
   }
   async function initialSource(id: SessionId): Promise<V0Result<string>> {
     if (!hub) return refusal("mac-required", "Only the hub can select the initial home.", "Run spider roam relocate on the Mac.");
@@ -263,7 +263,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   const wirePlan = (plan: ContextRelocatePlan): ContextRelocatePlan => ({ ...plan,
     sourcePlacement: { ...plan.sourcePlacement, nativeOrigin: null }, destinationPlacement: { ...plan.destinationPlacement, nativeOrigin: null } });
   const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}) =>
-    rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wirePlan(plan), ...fields });
+    rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wirePlan(plan), ...fields },
+      kind === "stop" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs);
   const stopUnreachable = () => refusal("source-unreachable", "The box v0 agent is unreachable.", "Restore contact with the box, then retry Stop.");
   const invalidStopReply = () => refusal("home-unavailable", "The v0 Stop reply could not be verified.", "Check roaming on the box, then retry Stop.");
   const sourceMachine = options.config.machineId;
@@ -329,6 +330,14 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const synchronized=await sync(machineId,contextMove);if(!synchronized.ok)return synchronized;
       try{const reply=await rpc(machineId,{version:1,kind:"home",sessionId:home.sessionId});if(!reply.ok)return reply;const observed=reply.value.home===null?null:parseHome(reply.value.home);return (strict ? sameManagedHome(observed,home) : exactHome(observed,home))?{ok:true,value:undefined}:refusal("sync-failed","The peer has not replicated the exact requested home.");}catch{return refusal("sync-failed","The peer home could not be read back.");}
     },
+    async finalizeArrival(home: SettledHome, placement: SessionPlacement): Promise<V0Result<void>> {
+      if (placement.version !== 1 || home.moveId === null) return { ok: true, value: undefined };
+      if (home.machineId === sourceMachine) return local.finalizeArrival(home, placement);
+      try {
+        const reply = await rpc(home.machineId, { version: 1, kind: "finalize-arrival", hubMachineId: options.config.hubMachineId, home, placement });
+        return reply.ok ? { ok: true, value: undefined } : reply;
+      } catch { return refusal("start-pending", "The committed arrival note has not been confirmed on its machine."); }
+    },
     async activate(home:RunningHome,placement:SessionPlacement,alreadyPublished = false):Promise<V0Result<void>> {
       if(home.machineId===options.config.machineId)return local.activate(home,placement);
       if (!alreadyPublished) { const synchronized=await sync(home.machineId);if(!synchronized.ok)return synchronized; }
@@ -370,6 +379,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       }
     },
     publishHome: (home, machine) => machines.publishHome(home, machine, true),
+    finalizeArrival: machines.finalizeArrival,
     activate: machines.activate,
     start: machines.start,
     confirm: (home, placement, exact) => machines.confirm(home, placement, exact, true),
@@ -475,7 +485,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   };
   const supervisor: StopSupervisorPorts = {
     machineId:sourceMachine,clock:options.clock,entries:local.entries,owner:local.owner,
-    stop:id=>local.stop(id),stopStopped:local.enforceStopped,activate:local.activate,start:local.start,
+    stop:id=>local.stop(id),stopStopped:local.enforceStopped,finalizeArrival:local.finalizeArrival,activate:local.activate,start:local.start,
     report(sessionId,refusal){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId??"service",refusal);},
     clearRefusal(sessionId){writeLocal(options.globalDb,"relocate-supervisor-refusal",sessionId,undefined);},
   };

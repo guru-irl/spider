@@ -1,6 +1,7 @@
 import { join, dirname, relative, isAbsolute } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
-import { assertOwnedDirectoryChain, openDbReadOnly } from "@spider/db-core";
+import { isDeepStrictEqual } from "node:util";
+import { assertOwnedDirectoryChain, openDbReadOnly, readLocalRoamMachineRole } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { openLinkedStore, withStoreLinkFence } from "@spider/db-core/roam/store-links";
@@ -19,17 +20,19 @@ import { snapshotWorkspace } from "../workspace";
 import { bundleWorkspace } from "../git-bundle";
 import { prepareWorkspace, verifyWorkspace } from "../workspace-import";
 import { createStorePort } from "../stores";
-import { inspectSession, stageSession, installSession } from "../session-file";
+import { arrivalNoteBytes, checkArrivalNote, finalizeArrivalNote, inspectSession, stageSession, installSession, SessionNoteError } from "../session-file";
 import { openOutgoingStaging, openStaging, privateDirectory, readPrivate, sourceChunk, validateManifest, writeImmutable, verifyStagedFile } from "../staging";
 import { sameManagedHome } from "./home";
-import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess, seedLocalPlacement, type LocalRuntime } from "./local";
-import { errorDiagnostic, json, parseCaptured, parseContextCapture, parseLegacyPlan, parseLegacyPlacement, parseStoreCuts, recordInstalledSession, sessionArtifactForMove } from "./journal";
+import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
+import { arrivalNoteTarget, errorDiagnostic, json, parseCaptured, parseContextCapture, parseLegacyPlan, parseLegacyPlacement, parseStoreCuts,
+  readArrivalInstall, readLocalArrival, recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove } from "./journal";
 import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
 import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
-  withLocalMovePlacement } from "./context-placement";
+  withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
-import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan,
+import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
+import type { ArrivalNote, ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
   MovingHome, RelocateAdapterOptions, SettledHome, SessionOwner, V0RefusalCode, V0Result } from "./types";
 
 export const stagingRoot = (options: RelocateAdapterOptions): string => join(options.root,"roam","staging");
@@ -92,7 +95,8 @@ export async function captureLocalSession(plan: LegacyRelocatePlan, options: Rel
   } catch {return refusal("transfer-failed","The stopped source could not be captured into verified artifacts.");}
 }
 
-async function withPhysicalLocks<T>(options:RelocateAdapterOptions,file:string,id:string,run:()=>Promise<T>,exclusive=false):Promise<T> {
+async function withPhysicalLocks<T>(options:RelocateAdapterOptions,file:string,id:string,run:()=>Promise<T>,exclusive=false,
+  time?: ReadinessDeadline):Promise<T> {
   const root=join(options.root,"herdr"),startIdentity=processStartIdentity(process.pid);
   if(!startIdentity)throw new Error("Local identity unavailable");
   const held=await claimIdLock(root,id,{pid:process.pid,startIdentity},probeLocalProcess,{bootId:localBootId,exclusive});
@@ -102,7 +106,7 @@ async function withPhysicalLocks<T>(options:RelocateAdapterOptions,file:string,i
       const lease=await createSessionLeases(root).get(canonical);
       if(lease && (await probeLocalProcess(lease.pid)).kind!=="absent")throw new Error("Exact-file lease is occupied");
       return run();
-    });
+    }, time && { signal: time.signal, timeoutMs: time.remaining() });
   } finally {await held.release();}
 }
 /** The old importer needs a first local preparation; no source pre-stage occurs. */
@@ -202,9 +206,13 @@ export async function installLocalSession(plan:LegacyRelocatePlan,captured:Captu
     });
     lastCompleted = "session-installed";
     const local=createLocalRuntime(options);
-    const membership = installedHome.state === "stopped" ? await local.freezeStoppedPlacement(installedHome,placement,moving) : await local.activate(installedHome,placement);
-    if(!membership.ok)return membership;
-    lastCompleted = installedHome.state === "stopped" ? "membership-frozen" : "membership-activated";
+    // The retired installer may keep a stopped receipt, but a moving home
+    // must not grant an active destination writer even on this legacy path.
+    if (installedHome.state === "stopped" || sameManagedHome(current, installedHome)) {
+      const membership = installedHome.state === "stopped" ? await local.freezeStoppedPlacement(installedHome,placement,moving) : await local.activate(installedHome,placement);
+      if(!membership.ok)return membership;
+      lastCompleted = installedHome.state === "stopped" ? "membership-frozen" : "membership-activated";
+    }
     writeLocal(options.globalDb,"relocate-incoming",`worktree:${placement.repoKey}:${placement.workspaceId}`,undefined);
     lastCompleted = "incoming-cleared";
     const installed: ConfigCheckedInstall={placement,session:{...staged,file:placement.file},workspaceConfigChanges, ...(branchDetached ? { branchDetached: true } : {})};
@@ -232,19 +240,33 @@ function contextFailure<T>(error: unknown, fallback: "transfer-failed" | "instal
 
 /** Stop still uses the shared ID and native-owner checks. No checkout snapshot follows it. */
 export async function stopContextSource(plan: ContextRelocatePlan, options: RelocateAdapterOptions,
-  local: LocalRuntime = createLocalRuntime(options)): Promise<V0Result<void>> {
+  local: LocalRuntime = createLocalRuntime(options), deadline?: ReadinessDeadline): Promise<V0Result<void>> {
+  const time = deadline ?? readinessDeadline(options.clock, options.limits.readyMs);
+  const expired = () => time.signal.aborted || !time.remaining();
   try {
+    if (expired()) return relocationStopTimeout();
     return await withLocalMovePlacement(plan, "source", options, 0n, async () => {
       authorizeContextSource(plan, options);
       assertPinnedMoveLinks(plan, "source", options);
       const placement = plan.sourcePlacement;
       if ((await inspectSession(placement.file, placement.sessionId, undefined, options.limits)).cwd !== placement.cwd || realpathSync(placement.file) !== placement.file)
         return refusal("stop-check-failed", "The source transcript no longer matches the planned folder.");
-      const stopped = await local.stop(plan.source.sessionId, contextMovingHome(plan), false, placement, plan.source.state === "running" ? async () => {
-        const check = () => checkMoveSpace(plan, options, BigInt(options.limits.hardBatchBytes));
-        await seedLocalPlacement(placement, plan.source.epoch, options, check);
-      } : undefined);
+      const stopped = await local.stop(plan.source.sessionId, contextMovingHome(plan), false, placement, {
+        time,
+        async verifySource() {
+          await checkMoveSpace(plan, options, 0n);
+          assertPinnedMoveLinks(plan, "source", options);
+        },
+        seedStopped: plan.source.state === "running" ? async () => {
+          const check = async () => {
+            await checkMoveSpace(plan, options, BigInt(options.limits.hardBatchBytes));
+            if (expired()) throw new MoveRefusal("stop-timeout", "The source ran out of readiness time before freezing.");
+          };
+          await seedLocalPlacement(placement, plan.source.epoch, options, check);
+        } : undefined,
+      });
       if (!stopped.ok) return stopped;
+      if (expired()) return relocationStopTimeout();
       assertContextMoving(plan, options);
       writeLocal(options.globalDb, "relocate-managed", placement.sessionId, placement);
       recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file,
@@ -252,9 +274,10 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
       return stopped;
     });
   } catch (error) {
+    if (expired()) return relocationStopTimeout();
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message)
       : refusal("stop-check-failed", "The source placement could not be verified and stopped.");
-  }
+  } finally { if (!deadline) time.close(); }
 }
 
 export async function captureContextSession(plan: ContextRelocatePlan, options: RelocateAdapterOptions,
@@ -348,13 +371,14 @@ async function checkInstalledTranscript(plan: ContextRelocatePlan, captured: Con
 }
 
 /** Read the real committed cursors and origin row, not a transfer receipt or a catalog entry. */
-export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly StoreCut[], options: RelocateAdapterOptions): ArrivalStoreProof {
+export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly StoreCut[], options: RelocateAdapterOptions,
+  busyTimeoutMs = 1_000): ArrivalStoreProof {
   const placement = plan.destinationPlacement;
   parseStoreCuts(cuts, placement, plan.source.machineId);
   assertPinnedMoveLinks(plan, "destination", options);
-  const { links } = contextStoreLinks(placement, options);
+  const { links } = contextStoreLinks(placement, options, busyTimeoutMs);
   const stores = links.map((link, i) => {
-    const db = openLinkedStore(options.globalDb, link, readOnlyStore);
+    const db = openLinkedStore(options.globalDb, link, file => openDbReadOnly(file, { busyTimeoutMs }));
     try {
       return db.raw.transaction(() => {
         const cut = cuts[i];
@@ -373,15 +397,90 @@ export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly St
   return { stores: [stores[0], stores[1]], sessionId: placement.sessionId, originMachine: placement.historyMachine };
 }
 
+export function isBusyArrivalRead(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"));
+}
+
+export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, options: RelocateAdapterOptions): void {
+  try {
+    const { proof } = installed;
+    const observed = verifyArrivalStores(plan, proof.stores.map(store => store.cursor), options, 0);
+    // Cursor progress can advance. The files, streams, and origins cannot change.
+    const locators = (value: ArrivalStoreProof) => value.stores.map(({ cursor: _cursor, ...link }) => link);
+    if (!isDeepStrictEqual(locators(proof), locators(observed))) throw new Error("Receiving locators changed");
+  } catch (error) {
+    if (isBusyArrivalRead(error)) throw error;
+    throw new MoveRefusal("home-conflict", "The installed stores, cursor cuts, or session origin no longer match the arrival.");
+  }
+}
+
+export async function finalizeContextArrival(plan: ContextRelocatePlan, installed: ContextInstalledSession, home: SettledHome,
+  options: RelocateAdapterOptions, time: ReadinessDeadline): Promise<void> {
+  const { placement, session, arrival } = installed;
+  const input = arrivalNoteTarget(plan.moveId, installed);
+  const bytes = BigInt(session.size + arrival.bytes);
+  await withCommittedArrivalWrite(plan, home, options, bytes, async recheck => {
+    let entered = false;
+    try {
+      await withPhysicalLocks(options, input.file, input.sessionId, async () => {
+        entered = true;
+        const saved = readLocalArrival(options.journal, home, placement);
+        if (!saved || !isDeepStrictEqual(saved.installed, installed)) throw new MoveRefusal("install-failed", "The saved arrival changed.");
+        if (saved.finalized) return;
+        verifyInstalledArrivalStores(plan, installed, options);
+        await finalizeArrivalNote(input, {
+          preserveBody: true, journal: options.journal, limits: options.limits,
+          withBothLocks: (_id, run) => run(), // Both physical locks are already held here.
+          async ownership() {
+            await recheck();
+            if (time.signal.aborted || !time.remaining()) throw new MoveRefusal("start-pending", "The arrival note ran out of readiness time.");
+            return { kind: "absent" };
+          },
+        });
+        // A lost reply before this record is safe: the finalizer recognizes
+        // the exact serialized note that is already on disk.
+        await recheck();
+        recordFinalizedArrival(options.journal, plan, installed);
+      }, true, time);
+    } catch (error) {
+      // Do not turn a home or policy refusal into retryable note I/O.
+      if (error instanceof SessionNoteError && (error.cause instanceof MoveRefusal || isBusyArrivalRead(error.cause))) throw error.cause;
+      if (!entered && !(error instanceof MoveRefusal))
+        throw new SessionNoteError("lock-unavailable", "Arrival locks are unavailable", { cause: error });
+      throw error;
+    }
+  });
+}
+
+function createArrivalNote(plan: ContextRelocatePlan, home: SettledHome, leaf: string): ArrivalNote {
+  const { cwd, sessionId } = plan.destinationPlacement;
+  let isHub = false;
+  try { isHub = readLocalRoamMachineRole() === "hub"; } catch { /* Treat an unproved role as a box. */ }
+  const text = `Moved to ${home.machineId} in ${cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
+    (isHub ? "" : " See the box agent instructions before setting up the workspace.");
+  const timestamp = new Date(plan.startedAt).toISOString(), epoch = home.epoch;
+  return { epoch, timestamp, text, bytes: arrivalNoteBytes({ moveId: plan.moveId, sessionId, epoch, timestamp, text, leaf }) };
+}
+
 export async function installContextArrival(plan: ContextRelocatePlan, captured: ContextCapturedSession, cuts: readonly StoreCut[],
-  home: SettledHome, options: RelocateAdapterOptions): Promise<V0Result<InstalledSession>> {
+  home: SettledHome, options: RelocateAdapterOptions): Promise<V0Result<ContextInstalledSession>> {
   if (!sameManagedHome(home, contextArrivalHome(plan))) return refusal("home-conflict", "The arrival home differs from the authorized plan.");
   const placement = plan.destinationPlacement;
   try {
     return await withLocalMovePlacement(plan, "destination", options, 64n * 1024n,
       () => withPhysicalLocks(options, placement.file, placement.sessionId, async () => {
       const session = await checkInstalledTranscript(plan, captured, options);
-      await checkMoveSpace(plan, options, 64n * 1024n);
+      const prior = readArrivalInstall(options.journal, plan);
+      if (prior && !isDeepStrictEqual(prior.session, session)) throw new Error("The preflight transcript changed on install retry");
+      const arrival = prior?.arrival ?? createArrivalNote(plan, home, session.leaf);
+      const bytes = 64n * 1024n + BigInt(session.size + arrival.bytes);
+      await checkArrivalNote({ manifest: session, moveId: plan.moveId, sessionId: home.sessionId,
+        cwd: placement.cwd, file: placement.file, ...arrival }, {
+        preserveBody: true, journal: options.journal, limits: options.limits,
+        withBothLocks: (_id, run) => run(), // Both physical locks are already held here.
+        async ownership() { await checkMoveSpace(plan, options, bytes); return { kind: "absent" }; },
+      });
       const installed = withStoreLinkFence(options.globalDb, () => {
         assertContextMoving(plan, options);
         // This is the placement Pi will consume. Roll its publication back if either store cannot be proved.
@@ -397,7 +496,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
               .run(home.sessionId, home.epoch).changes !== 1) throw new Error("Receiving membership has a newer epoch");
           } finally { stores.close(); }
         }
-        return { placement, session, proof };
+        return { placement, session, proof, arrival };
       });
       recordInstalledSession(options.journal, plan.moveId, installed);
       return { ok: true, value: installed };

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, statfsSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statfsSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +12,7 @@ import { readMovePolicy, withPolicyWrite, type MovePolicyV1 } from '../relocate/
 
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, statfsSync: vi.fn(actual.statfsSync) };
+  return { ...actual, openSync: vi.fn(actual.openSync), statfsSync: vi.fn(actual.statfsSync) };
 });
 
 const roots: string[] = [];
@@ -90,17 +90,60 @@ describe('move policy', () => {
     vi.setSystemTime(new Date('2026-11-30T23:00:00Z'));
     await expect(withPolicyWrite(policy, 0n, f.home, run)).resolves.toBe('ok');
   });
+  it.each(['held', 'free', 'write fails'] as const)('uses the configured install lock descriptor when %s', async state => {
+    const f = fixture();
+    const installLock = join(f.home, 'install.lock');
+    const target = join(f.home, 'src', 'created');
+    writeFileSync(installLock, state === 'held' ? 'held\n' : 'free\n', { mode: 0o600 });
+    const flockPath = join(f.base, 'flock');
+    writeFileSync(flockPath, `#!/bin/sh
+printf '%s\\n' "$@" > "\${0%/*}/flock-args"
+IFS= read -r state <&3 || exit 2
+[ "$state" = free ]
+`, { mode: 0o700 });
+    const lockOpens = vi.mocked(openSync).mock;
+    function lockFd(): number {
+      const index = lockOpens.calls.findIndex(([path]) => path === installLock);
+      expect(index).toBeGreaterThanOrEqual(0);
+      return lockOpens.results[index].value as number;
+    }
+    const cwd = join(f.base, 'cwd');
+    mkdirSync(cwd);
+    const originalCwd = process.cwd();
+    const writeError = new Error('test write failed');
+    try {
+      process.chdir(cwd);
+      const write = withPolicyWrite({ ...f.policy, installLock }, 0n, f.home, async () => {
+        expect(fstatSync(lockFd()).ino).toBe(statSync(installLock).ino);
+        if (state === 'write fails') throw writeError;
+        mkdirSync(target, { mode: 0o700 });
+      }, flockPath);
+      if (state === 'held') await expect(write).rejects.toThrow(code('destination-install-locked'));
+      else if (state === 'write fails') await expect(write).rejects.toBe(writeError);
+      else await expect(write).resolves.toBeUndefined();
+      expect(existsSync(target)).toBe(state === 'free');
+      expect(existsSync(join(f.base, 'flock-args'))).toBe(true);
+      expect(readFileSync(join(f.base, 'flock-args'), 'utf8')).toBe('-n\n3\n');
+      expect(readdirSync(cwd)).toEqual([]);
+      expect(() => fstatSync(lockFd())).toThrow(code('EBADF'));
+    } finally { process.chdir(originalCwd); }
+  });
   it.skipIf(process.platform !== 'linux')('does not write while the install lock is held', async () => {
     const f = fixture(); const lock = join(f.home, 'install.lock');
     writeFileSync(lock, '', { mode: 0o600 });
     const owner = spawn('/usr/bin/flock', ['-n', lock, process.execPath, '-e', "process.stdout.write('ready\\n'); process.stdin.resume()"], { stdio: ['pipe', 'pipe', 'pipe'] });
     try {
       await once(owner.stdout, 'data');
-      const run = vi.fn(async () => 'written');
-      await expect(withPolicyWrite({ ...f.policy, installLock: lock }, 0n, f.home, run)).rejects.toThrow();
+      const tryLock = () => spawnSync('/usr/bin/flock', ['-n', lock, '/bin/true']).status;
+      const run = vi.fn(async () => {
+        expect(tryLock()).toBe(1);
+        return 'written';
+      });
+      await expect(withPolicyWrite({ ...f.policy, installLock: lock }, 0n, f.home, run)).rejects.toThrow(code('destination-install-locked'));
       expect(run).not.toHaveBeenCalled();
       owner.stdin.end(); await once(owner, 'close');
       await expect(withPolicyWrite({ ...f.policy, installLock: lock }, 0n, f.home, run)).resolves.toBe('written');
+      expect(tryLock()).toBe(0);
     } finally { owner.kill(); }
   });
   it.skipIf(process.platform !== 'linux')('refuses a real native name with invalid UTF-8 bytes', () => {

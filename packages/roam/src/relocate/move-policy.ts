@@ -123,26 +123,25 @@ function openInstallLock(file: string): number {
     return fd;
   } catch (error) { closeSync(fd); throw error; }
 }
-async function withInstallLock<T>(file: string, run: () => Promise<T>): Promise<T> {
-  if (process.platform !== 'linux') throw new MoveRefusal('destination-install-locked', 'The install lock is unavailable.');
+const installLocked = () => new MoveRefusal('destination-install-locked', 'The install lock is unavailable.');
+async function withInstallLock<T>(file: string, flockPath: string | undefined, run: () => Promise<T>): Promise<T> {
+  if (!flockPath) throw installLocked();
   let fd: number;
   try { fd = openInstallLock(file); }
-  catch { throw new MoveRefusal('destination-install-locked', 'The install lock is unavailable.'); }
-  const child = spawn('/usr/bin/flock', ['-n', '3', process.execPath, '-e', "process.stdout.write('locked\\n'); process.stdin.resume()"], { stdio: ['pipe', 'pipe', 'ignore', fd] });
-  closeSync(fd);
-  const stdout = child.stdout!; const stdin = child.stdin!;
-  stdin.on('error', () => {});
-  const exited = new Promise<void>(resolveExit => { child.once('error', () => resolveExit()); child.once('close', () => resolveExit()); });
+  catch { throw installLocked(); }
   try {
-    const locked = await new Promise<boolean>(resolveReady => {
-      stdout.once('data', data => resolveReady(String(data) === 'locked\n'));
-      child.once('error', () => resolveReady(false)); child.once('close', () => resolveReady(false));
-    });
-    if (!locked || child.exitCode !== null) throw new MoveRefusal('destination-install-locked', 'The install lock is unavailable.');
+    // With no command, flock treats 3 as the inherited fd, not a file name.
+    // The lock stays on the open file description after the child exits.
+    const locked = await new Promise<boolean>((resolveExit, reject) => {
+      const child = spawn(flockPath, ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
+      child.once('error', reject);
+      child.once('close', status => resolveExit(status === 0));
+    }).catch(() => false);
+    if (!locked) throw installLocked();
     return await run();
-  } finally { stdin.end(); await exited; }
+  } finally { closeSync(fd); }
 }
-export async function withPolicyWrite<T>(policy: MovePolicyV1, bytes: bigint, target: string, run: () => Promise<T>): Promise<T> {
+export async function withPolicyWrite<T>(policy: MovePolicyV1, bytes: bigint, target: string, run: () => Promise<T>, flockPath: string | undefined = process.platform === 'linux' ? '/usr/bin/flock' : undefined): Promise<T> {
   const checkAndRun = async () => {
     if (isBlocked(policy)) throw new MoveRefusal('destination-window-blocked', 'Moves are blocked at this time.');
     try {
@@ -152,5 +151,5 @@ export async function withPolicyWrite<T>(policy: MovePolicyV1, bytes: bigint, ta
     } catch { throw new MoveRefusal('destination-space-low', 'The destination has insufficient or unknown free space.'); }
     return run();
   };
-  return policy.installLock ? withInstallLock(policy.installLock, checkAndRun) : checkAndRun();
+  return policy.installLock ? withInstallLock(policy.installLock, flockPath, checkAndRun) : checkAndRun();
 }

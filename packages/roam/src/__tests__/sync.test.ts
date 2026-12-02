@@ -83,16 +83,18 @@ it("syncs only the two admitted cuts without advancing the peer watermark", asyn
   f.seed(BOX, "late-session", "later"); repoMemory(repo.db, "late-memory");
   const state = peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
   state.pulled = true;
+  state.readablePulled = true;
+  state.failures = 2;
+  state.gathered = { global: true, [worktreeKey]: false };
+  state.unknownSessions = { [worktreeKey]: ["unknown-session"] };
+  state.ungathered = [{ key: unrelated.key, scope: "repo", path: unrelated.db.raw.name, code: "missing", check: "stat" }];
   state.observation = { machineId: BOX, observedAt: 41, connected: true, lastSyncAt: 42, cursors: [], failure: null };
   peerState.savePeerState(f.global.db, BOX, state);
-  const peerDoneBefore = { pulled: state.pulled, observation: state.observation };
   const sync = service(f);
   const confirmed = await sync.syncMoveCuts(f.peers[0], "pull", savedCuts);
   const exchangedKeys = [...new Set(f.calls.filter(call => call.operation.kind === "export").map(call => call.operation.args.storeKey))];
   expect(exchangedKeys).toEqual([worktreeKey, repoKey]);
-  const after = peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
-  const peerDoneAfter = { pulled: after.pulled, observation: after.observation };
-  expect(peerDoneAfter).toEqual(peerDoneBefore);
+  expect(peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes)).toEqual(state);
   expect(confirmed).toEqual(savedCuts);
   for (const cut of savedCuts) expect(f.stores.cursor(cut.key, BOX, cut.streamId)).toBeGreaterThanOrEqual(cut.through);
   const received = f.stores.openStore(worktreeKey).db;
@@ -404,6 +406,135 @@ it.each(["one adapter", "separate adapters"] as const)("serializes move cuts wit
   expect(overlapped).toBe(false);
   expect(results.every(result => result.code === 0)).toBe(true);
   expect(confirmed).toEqual(cuts);
+}, 20_000);
+
+it("periodic sync completes for another box while a move is held", async () => {
+  const f = fixture([BOX, BOX2]), sync = service(f);
+  f.seed(BOX, "moving-session"); f.seed(BOX2, "other-session");
+  const key = f.remotes.get(BOX)!.worktree.storeKey;
+  const head = f.remotes.get(BOX)!.stores.head(key);
+  const cuts: StoreCut[] = [{ key, sender: BOX, streamId: head.stream, through: head.through }];
+  const bytes = f.config.limits.targetBatchBytes;
+  f.config.limits.applyTargetMs = 1_000_000;
+  const before = { ...peerState.loadPeerState(f.global.db, BOX, bytes), pulled: true, readablePulled: true, ungathered: [] };
+  peerState.savePeerState(f.global.db, BOX, before);
+  const unavailable = { key: "repo:missing", scope: "repo", path: join(f.root, "missing.db"), code: "missing", check: "stat" };
+  f.replyHook((peer, op, reply) => {
+    if (peer.machineId !== BOX || op.kind !== "stores") return reply;
+    const value = JSON.parse(reply.toString());
+    value.value.ungathered = [unavailable];
+    return Buffer.from(JSON.stringify(value));
+  });
+  let markHeld!: () => void, release!: () => void;
+  const held = new Promise<void>(resolve => { markHeld = resolve; });
+  const proceed = new Promise<void>(resolve => { release = resolve; });
+  f.hook(async (peer, op) => {
+    if (peer.machineId === BOX && op.kind === "export") { markHeld(); await proceed; }
+  });
+  sync.start();
+  const moving = sync.syncMoveCuts(f.peers[0], "pull", cuts);
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await held;
+    // Fire the other box's scheduled sync. The manual call joins that round.
+    f.timers[1].fn();
+    const periodic = await Promise.race([sync.sync(BOX2), new Promise<string>(resolve => {
+      timeout = setTimeout(() => resolve("other box still waiting on the move"), 8_000);
+    })]);
+    expect(periodic).not.toBe("other box still waiting on the move");
+    expect(periodic).toContainEqual(expect.objectContaining({ code: 0, reason: "pulled" }));
+    const otherKey = f.remotes.get(BOX2)!.worktree.storeKey;
+    expect(f.stores.openStore(otherKey).db.prepare("SELECT id FROM sessions").all()).toEqual([{ id: "other-session" }]);
+    expect(f.stores.cursor(key, BOX, head.stream)).toBe(0);
+    const other = peerState.loadPeerState(f.global.db, BOX2, bytes);
+    expect(other).toMatchObject({ pulled: true, readablePulled: true, failures: 0, pending: {},
+      gathered: { global: true, [otherKey]: true }, observation: { connected: true, lastSyncAt: f.clock.now() } });
+    release();
+    expect(await moving).toEqual(cuts);
+    expect(f.stores.cursor(key, BOX, head.stream)).toBe(head.through);
+    expect(peerState.loadPeerState(f.global.db, BOX, bytes)).toEqual({ ...before, pulled: false, readablePulled: false, ungathered: [unavailable] });
+    expect(peerState.loadPeerState(f.global.db, BOX2, bytes)).toEqual(other);
+  } finally { clearTimeout(timeout); release(); sync.stop(); await sync.drain(); await Promise.allSettled([moving]); }
+}, 20_000);
+
+it.each(["inventory", "export", "release-export"] as const)("merges another catalog writer's peer state at %s", async point => {
+  const f = fixture(); f.seed();
+  const sync = service(f), key = f.remotes.get(BOX)!.worktree.storeKey;
+  const head = f.remotes.get(BOX)!.stores.head(key);
+  const cuts: StoreCut[] = [{ key, sender: BOX, streamId: head.stream, through: head.through }];
+  const bytes = f.config.limits.targetBatchBytes;
+  f.config.limits.applyTargetMs = 1_000_000;
+  const catalog = openDb(f.global.db.raw.name, { fileMustExist: true, checkpointOnClose: false });
+  const pending = { id: BOX3, key, after: point === "release-export" ? head.through : 0, targetBytes: bytes, batch: null, exported: null };
+  const name = `pull:${key}`, untouched = "push:repo:pending";
+  const otherBatch = { ...pending, key: "repo:pending" as const, id: BOX2, after: 12 };
+  let published = false;
+  f.hook((_peer, op) => {
+    if (published || op.kind !== point) return;
+    published = true;
+    const state = peerState.loadPeerState(catalog, BOX, bytes);
+    state.failures = 2;
+    state.pending[name] = pending;
+    state.pending[untouched] = otherBatch;
+    peerState.savePeerState(catalog, BOX, state);
+  });
+  try {
+    const task = sync.syncMoveCuts(f.peers[0], "pull", cuts);
+    if (point === "inventory") expect(await task).toEqual(cuts);
+    else await expect(task).rejects.toMatchObject({ code: 3 });
+    const state = peerState.loadPeerState(catalog, BOX, bytes);
+    expect(state).toEqual({ pulled: false, failures: 2, targetBytes: bytes,
+      pending: point === "inventory" ? { [untouched]: otherBatch } : { [name]: pending, [untouched]: otherBatch } });
+    if (point === "inventory") expect(f.calls.find(call => call.operation.kind === "export")?.operation.id).toBe(pending.id);
+  } finally { await sync.drain(); catalog.close(); }
+}, 20_000);
+
+it("a move push uses the batch another catalog connection sealed first", async () => {
+  const { f, remote, repo, cuts } = cutFixture("push");
+  const sync = service(f), bytes = 4 * 1024 * 1024, cut = cuts[1];
+  f.config.limits.targetBatchBytes = bytes;
+  const catalog = openDb(f.global.db.raw.name, { fileMustExist: true, checkpointOnClose: false });
+  const exportBatch = f.stores.export.bind(f.stores);
+  let sealed = false;
+  vi.spyOn(f.stores, "export").mockImplementation(async (key, after, targetBytes, id) => {
+    const state = peerState.loadPeerState(catalog, BOX, bytes), pending = state.pending[`push:${key}`];
+    if (key === cut.key && pending?.id === id && !sealed) {
+      sealed = true;
+      pending.batch = await exportBatch(key, after, targetBytes, id);
+      peerState.savePeerState(catalog, BOX, state);
+      repoMemory(f.stores.openStore(key).db, "later-memory");
+    }
+    return exportBatch(key, after, targetBytes, id);
+  });
+  try {
+    expect(await sync.syncMoveCuts(f.peers[0], "push", [cut])).toEqual([cut]);
+    expect(sealed).toBe(true);
+    expect(remote.stores.cursor(cut.key, HUB, cut.streamId)).toBe(cut.through);
+    expect(repo.db.prepare("SELECT uuid FROM memory ORDER BY uuid").all()).toEqual([{ uuid: "saved-memory" }]);
+  } finally { await sync.drain(); catalog.close(); }
+}, 20_000);
+
+it("periodic sync preserves newer inventory and unrelated batches from a separate catalog connection", async () => {
+  const f = fixture(); f.seed();
+  const sync = service(f), bytes = f.config.limits.targetBatchBytes;
+  const catalog = openDb(f.global.db.raw.name, { fileMustExist: true, checkpointOnClose: false });
+  const unavailable = { key: "repo:missing" as const, scope: "repo" as const, path: join(f.root, "missing.db"), code: "missing" as const, check: "stat" };
+  const pending = { id: BOX3, key: "repo:pending" as const, after: 12, targetBytes: bytes, batch: null, exported: null };
+  f.hook((_peer, op) => {
+    if (op.kind !== "release-export") return;
+    const state = peerState.loadPeerState(catalog, BOX, bytes);
+    state.ungathered = [unavailable];
+    state.pulled = false; state.readablePulled = false;
+    state.pending["push:repo:pending"] = pending;
+    peerState.savePeerState(catalog, BOX, state);
+  });
+  try {
+    expect(await sync.sync(BOX)).toContainEqual(expect.objectContaining({ code: 0, reason: "pulled" }));
+    expect(peerState.loadPeerState(catalog, BOX, bytes)).toMatchObject({
+      ungathered: [unavailable], pulled: false, readablePulled: false, pending: { "push:repo:pending": pending },
+      observation: { connected: true, lastSyncAt: null },
+    });
+  } finally { await sync.drain(); catalog.close(); }
 }, 20_000);
 
 it("drains a running move exchange before stores can close", async () => {
@@ -750,14 +881,22 @@ it("a lost local apply result reconciles the durable receipt after staging clean
   expect(target.prepare("SELECT count(*) AS n FROM roam_receipts").get()).toEqual({ n: 1 });
 }, 5000);
 it("restart after source deletion reconciles the committed import", async () => {
-  const f = fixture(); f.seed(); let saved: peerState.PeerState | null = null;
-  const save = peerState.savePeerState;
-  vi.spyOn(peerState, "savePeerState").mockImplementation((db, machine, state) => {
-    if (Object.values(state.pending).some(row => row.batch && row.batch.header.count > 0)) saved = structuredClone(state);
-    save(db, machine, state);
+  const f = fixture(); f.seed();
+  const key = f.remotes.get(BOX)!.worktree.storeKey, snapshots: peerState.PeerState[] = [];
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind === "import" && op.args.storeKey === key) {
+      snapshots.push(peerState.loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes));
+    }
+    return bytes;
   });
-  await service(f).sync(); expect(saved).not.toBeNull();
-  writeLocal(f.global.db, "sync-peer", BOX, saved);
+  expect((await service(f).sync()).every(row => row.code === 0)).toBe(true);
+  expect(snapshots).toHaveLength(1);
+  const saved = snapshots[0], pending = saved.pending[`push:${key}`];
+  expect(pending?.batch?.header.count).toBeGreaterThan(0);
+  expect(f.journal.read(`import-${pending.id}`).some(row => row.action === "done")).toBe(true);
+  expect(existsSync(pending.batch!.file)).toBe(false);
+  // Reopen with the pending checkpoint but with the cleanup and receipt already durable.
+  peerState.savePeerState(f.global.db, BOX, saved);
   const importsBefore = f.calls.filter(call => call.operation.kind === "import").length;
   const result = await service(f).sync();
   expect(result.every(row => row.code === 0)).toBe(true);

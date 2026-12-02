@@ -1,6 +1,6 @@
 import { UI_CONFIG_SCHEMA } from "../ui-thinking.js";
 import { coerce, getField } from "@spider/ui";
-import { controlConfig, GLOBAL_ONLY_CONFIG_KEYS, REVIEWER_CONFIG_KEYS, routingSafetyConfigError, type ConfigWriteResult } from "../control.js";
+import { controlConfig, GLOBAL_ONLY_CONFIG_KEYS, REVIEWER_CONFIG_KEYS, routingSafetyConfigError, type ConfigProject, type ConfigWriteResult } from "../control.js";
 import { isUsageConfigKey } from "../usage/config.js";
 import { ACCENT_KEY } from "../accent/palette.js";
 
@@ -20,7 +20,7 @@ function keyError(key: string, scope: "local" | "global", op: "set" | "unset"): 
 }
 
 /** Resolve the field, coerce the raw string, and persist only valid edits in the chosen layer. */
-export function applyConfigEdit(cwd: string, key: string, raw: string, scope: "local" | "global" = "local"): ConfigEditResult {
+export function applyConfigEdit(cwd: ConfigProject, key: string, raw: string, scope: "local" | "global" = "local"): ConfigEditResult {
 	const error = keyError(key, scope, "set");
 	if (error) return { ok: false, error };
 	const c = coerce(getField(key, UI_CONFIG_SCHEMA)!, raw);
@@ -32,7 +32,7 @@ export function applyConfigEdit(cwd: string, key: string, raw: string, scope: "l
 }
 
 /** Unset preserves key protection, but may remove ignored local usage keys. */
-export function applyConfigUnset(cwd: string, key: string, scope: "local" | "global" = "local"): ConfigEditResult {
+export function applyConfigUnset(cwd: ConfigProject, key: string, scope: "local" | "global" = "local"): ConfigEditResult {
 	const error = keyError(key, scope, "unset");
 	if (error) return { ok: false, error };
 	return controlConfig("unset", cwd, key, undefined, scope);

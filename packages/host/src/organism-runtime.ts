@@ -1,7 +1,6 @@
 import { skillReviewOptions } from "./skill-reviewer";
-import { join } from "node:path";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { openGlobal, openProject, openRepo, openDbAt, paths, type ProjectInfo } from "@spider/db-core";
+import { openGlobal, openProject, openRepo, type Db, type ProjectInfo } from "@spider/db-core";
 import { openSessionRunDb, resolveSessionRunProject } from "./session-run-db";
 import { digestHistory, type Embedder } from "@spider/memory";
 import { complete, pick, type UsageSinkFactory } from "@spider/models";
@@ -25,6 +24,8 @@ interface RuntimeEntry {
   actions: OrganismActionDeps;
   deps: WorkerDeps;
 }
+const runtimeKey = (sessionId: string, project: Pick<ProjectInfo, "dbPath" | "repoDbPath">): string =>
+  JSON.stringify([sessionId, project.dbPath, project.repoDbPath]);
 const BACKGROUND_INPUT_CHAR_CAP = 64_000;
 function boundedPrompt(messages: readonly { role: string; content: string }[]): string {
   const text = messages.map(m => `${m.role.toUpperCase()}: ${m.content}`).join("\n\n");
@@ -82,8 +83,8 @@ export class HostOrganismRuntime {
   }
 
   /** Inspect an already resolved worker without creating DB handles or running migrations. */
-  peekLastDrain(sessionId: string, projectKey: string): DrainReport | undefined {
-    return this.#entries.get(JSON.stringify([sessionId, projectKey]))?.actions.worker.getLastDrain();
+  peekLastDrain(sessionId: string, project: Pick<ProjectInfo, "dbPath" | "repoDbPath">): DrainReport | undefined {
+    return this.#entries.get(runtimeKey(sessionId, project))?.actions.worker.getLastDrain();
   }
 
   /** The in-memory (possibly also persisted) setup-failure receipt for a
@@ -160,7 +161,7 @@ export class HostOrganismRuntime {
     if (this.#disposed) throw new Error("Organism runtime has shut down; reload the session before using it.");
     if (!context.sessionId) throw new Error("Organism needs an active pi session.");
     const project = context.project ?? resolveSessionRunProject(context.cwd, context.sessionId);
-    const key = JSON.stringify([context.sessionId, project.projectKey]);
+    const key = runtimeKey(context.sessionId, project);
     const existing = this.#entries.get(key);
     if (existing) {
       existing.context = { ...context, project };
@@ -168,16 +169,26 @@ export class HostOrganismRuntime {
     }
 
     const worktreeDb = openProject(project.projectKey);
-    const db = project.repoKey
-      ? openRepo(project.repoKey)
-      : openDbAt(join(paths.projectRoot(project.projectKey), "repo.db"), "repo");
-    const globalDb = openGlobal();
+    if (worktreeDb.raw.name !== project.dbPath) {
+      worktreeDb.close();
+      throw new Error("Project database changed since session resolution");
+    }
+    let db: Db | undefined;
+    let globalDb: Db;
+    try {
+      db = openRepo(project);
+      globalDb = openGlobal();
+    } catch (error) {
+      db?.close();
+      worktreeDb.close();
+      throw error;
+    }
     // /bind does not emit another session_start. Without this idempotent insert,
     // proposals land in the new repo but the session summary updates zero rows.
     worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
       .run(context.sessionId, "organism", Date.now());
     // Getters read current settings rather than freezing configuration at extension load.
-    const config = () => controlConfig("get", project.realPath);
+    const config = () => controlConfig("get", project);
     const entry = {} as RuntimeEntry;
     entry.context = { ...context, project };
     const thisRuntimeLoadedSkills = () => this.getLoadedSkills?.() ?? [];
@@ -187,7 +198,7 @@ export class HostOrganismRuntime {
       onDrainReport: this.onDrainReport,
       get org() { return readOrganismConfig(config()); },
       get curator() { return readCuratorConfig(config()); },
-      get skillReview() { return skillReviewOptions(project.realPath, entry.context.modelRegistry, undefined, thisRuntimeLoadedSkills(), thisRuntimeUsage?.(entry.context.sessionId)); },
+      get skillReview() { return skillReviewOptions(project, entry.context.modelRegistry, undefined, thisRuntimeLoadedSkills(), thisRuntimeUsage?.(entry.context.sessionId)); },
       makeModel: (signal, purpose = "learner") => {
         const current = entry.context;
         const registry = completionRegistry(current.modelRegistry);

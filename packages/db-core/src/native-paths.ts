@@ -28,7 +28,9 @@ export function discoverGit(cwd: string): GitResolution {
       const out = execFileSync('git', ['rev-parse', argument], { env: { ...commandEnv(), LC_ALL: 'C' },
         cwd: absolute, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
-      return out ? realpathSync(isAbsolute(out) ? out : resolve(absolute, out)) : undefined;
+      // Git emits relative paths from its physical cwd, which can differ from
+      // the logical cwd passed to spawn when it is a directory symlink.
+      return out ? realpathSync(isAbsolute(out) ? out : resolve(realpathSync(absolute), out)) : undefined;
     } catch (error) {
       const failure = error as { status?: number | null; signal?: string | null; stderr?: string | Buffer };
       const stderr = String(failure.stderr ?? '').trim();

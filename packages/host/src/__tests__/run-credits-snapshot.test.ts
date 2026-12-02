@@ -1,4 +1,6 @@
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { registerUsage } from "../usage/mount";
 import { UsageRuntime } from "../usage/runtime";
 import { calibrationFallback } from "../usage/calibration";
@@ -6,6 +8,10 @@ vi.mock("../control", () => ({ controlConfig: () => ({}) }));
 vi.mock("../usage/ledger", () => ({ openUsageLedger: () => { throw new Error("ledger reads forbidden"); } }));
 // Break: the controller omits access, freezes a startup factor, or exposes a stopped runtime.
 it("exposes only the current footer runtime snapshot and clears it on shutdown", async () => {
+  const ceiling = process.env.SPIDER_GLOBAL_ROOT!;
+  const cwd = mkdtempSync(join(ceiling, "run-credits-"));
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", ceiling);
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(cwd, { recursive: true, force: true }); });
   const callbacks = new Map<string, Function>();
   const start = vi.spyOn(UsageRuntime.prototype, "start").mockImplementation(() => {});
   let factor = 2;
@@ -15,7 +21,7 @@ it("exposes only the current footer runtime snapshot and clears it on shutdown",
   }));
   const pi = { on: (name: string, callback: Function) => { callbacks.set(name, callback); } };
   const controller = registerUsage(pi as never, "file:///fixture/worker.mjs");
-  const ctx = { mode: "print", cwd: "fixture", sessionManager: { getSessionId: () => "fixture" } };
+  const ctx = { mode: "print", cwd, sessionManager: { getSessionId: () => "fixture" } };
   try {
     expect(controller.snapshot?.()).toBeUndefined();
     await callbacks.get("session_start")!({}, ctx);

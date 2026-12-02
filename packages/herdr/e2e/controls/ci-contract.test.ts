@@ -696,7 +696,9 @@ describe('CI acceptance contract', () => {
       expect(typecheck.run).toContain('npm run typecheck:herdr:e2e');
       expect(checks.steps.findIndex(item => item.name === 'Install')).toBeLessThan(checks.steps.indexOf(typecheck));
       const command = job.steps[utilities]!.run!;
-      expect(command).toContain('packages/herdr/e2e/scenarios/runner-contract.test.ts packages/herdr/e2e/harness/__tests__/pi-observations.test.ts packages/herdr/e2e/native packages/herdr/e2e/controls');
+      expect(command).toContain('SPIDER_HERDR_HARNESS_CI=1');
+      expect(command).toContain('--config packages/herdr/e2e/vitest.config.ts');
+      expect(command).toMatch(/--maxWorkers(?:=|\s+)2\s+2>&1/);
       expect(command).toContain('-u SPIDER_HERDR_APP_TESTS');
       expect(job.steps[subset]!.run).toContain('npm run test:herdr:e2e:ci -- --built');
       expect(job.steps[artifacts]!.if).toBe('failure()');

@@ -22,7 +22,7 @@ import { parseMoveStores } from "./folder-registry";
 import { readManagedHome } from "./home";
 import { object, parseLegacyPlacement, parseNativeOrigin, parsePlacementV1, readCutoverJournal } from "./journal";
 import { nativeLogicalPath } from "./logical-path";
-import { localRecordRows, readLocalRecord, writeLocalRecord } from "./local-records";
+import { hasLocalRecord, localRecordRows, readLocalRecord, writeLocalRecord } from "./local-records";
 import { readMovePolicy } from "./move-policy";
 import type { LegacySessionPlacement, PlacementV1, SessionId, SettledHome } from "./types";
 
@@ -357,7 +357,7 @@ function useRoot(root: string, write: boolean, options?: CutoverOptions, session
   const result = empty();
   const configFile = join(root, "roam", "config.json");
   try {
-    if (!filePresent(configFile)) return result;
+    if (sessionId === undefined && !filePresent(configFile)) return result;
     assertTestConfigPath(configFile);
     const config = readLocalRoamIdentity(root, assertTestConfigPath), file = join(root, "spider.db");
     if (resolve(root) !== realpathSync(root)) throw new Error("Unsafe roaming root");
@@ -386,8 +386,21 @@ function useRoot(root: string, write: boolean, options?: CutoverOptions, session
 export async function inspectContextCutover(root: string): Promise<CutoverInventory> { return useRoot(root, false); }
 export async function cutoverContextRecords(root: string, options?: CutoverOptions): Promise<CutoverInventory> { return useRoot(root, true, options); }
 
+function hasLocalPlacement(root: string, sessionId: string): boolean {
+  try {
+    const db = openRoamPathReadOnly(join(root, "spider.db"));
+    if (!db) return false;
+    try { return hasTable(db, "roam_cursors") && hasLocalRecord(db, managed, sessionId); }
+    finally { db.close(); }
+  } catch {
+    // Cutover only gates known local placements. Admission and store resolution
+    // still enforce their own catalog and home checks.
+    return false;
+  }
+}
+
 export function cutoverBeforePiResolution(root: string, sessionId: string): boolean {
-  if (!sessionId) return true;
+  if (!sessionId || !hasLocalPlacement(root, sessionId)) return true;
   const result = useRoot(root, true, undefined, sessionId);
   return !result.sessionBlockers[sessionId] && result.globalBlockers.length === 0;
 }

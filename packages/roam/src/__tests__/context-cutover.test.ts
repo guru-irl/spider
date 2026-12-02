@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { migrate, openDb, resolveProjectReadOnlyIn } from "@spider/db-core";
@@ -7,7 +7,7 @@ import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { openJournal } from "../journal";
-import { assertBoxWritersQuiescent, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
+import { assertBoxWritersQuiescent, cutoverBeforePiResolution, cutoverContextRecords, inspectContextCutover } from "../relocate/context-cutover";
 import { readLocalRecord } from "../relocate/local-records";
 import { inspectContextSource } from "../relocate/context-placement";
 import { createHomeStore, readManagedHome } from "../relocate/home";
@@ -70,6 +70,17 @@ function fixture(role: "hub" | "box") {
   }
   return { root, db, cwd, config, projectFile, repoFile, journal, seed };
 }
+
+it("does not gate ordinary Pi sessions on the roaming configuration", () => {
+  const f = fixture("hub");
+  f.seed(stopped, "stopped");
+  chmodSync(f.config, 0o644);
+  expect(cutoverBeforePiResolution(f.root, "never-roamed")).toBe(true);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+  rmSync(f.config);
+  expect(cutoverBeforePiResolution(f.root, "never-roamed")).toBe(true);
+  expect(cutoverBeforePiResolution(f.root, stopped)).toBe(false);
+});
 
 it("cuts over a verified stopped home and isolates an unconverted neighbor", async () => {
   const f = fixture("hub"), old = f.seed(stopped, "stopped");

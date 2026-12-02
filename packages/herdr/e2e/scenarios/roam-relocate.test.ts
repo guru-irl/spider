@@ -76,17 +76,17 @@ async function roundTrip(suite: Suite): Promise<void> {
     const before = await readFile(source.file);
     await suite.evidence('R18-before.jsonl', before);
     const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-    const bash = (callId: string, command: string): ScriptTurn => ({ steps: [{ tool: { id: callId, name: 'bash', arguments: { command } } }] });
+    const exec = (callId: string, code: string): ScriptTurn => tool(callId, { action: 'exec', language: 'shell', code });
     const readContext = (prefix: string): ScriptTurn[] => [
       tool(`${prefix}-todo`, { action: 'todo', op: 'list' }),
       tool(`${prefix}-memory`, { action: 'recall', query: hubMemory, scope: 'repo' }),
     ];
     await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: {
       birth: seed,
-      away: [...readContext('away'), bash('agent-clone', `git clone ${shellQuote(source.cwd)} .`), text('fixture machine reply')],
+      away: [...readContext('away'), exec('agent-clone', `git clone ${shellQuote(source.cwd)} .`), text('fixture machine reply')],
       reopened: [...readContext('reopened'), tool('box-todo', { action: 'todo', op: 'add', text: boxTodo }),
         remember('box-memory', boxMemory),
-        bash('box-file', `printf '%s\\n' 'box file content' > ${boxFile}`), text('continued box reply')],
+        exec('box-file', `printf '%s\\n' 'box file content' > ${boxFile}`), text('continued box reply')],
       home: [text('returned session reply')],
     } });
 

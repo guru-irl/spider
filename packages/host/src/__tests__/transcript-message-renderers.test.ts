@@ -20,7 +20,7 @@ const messages = [
       bodyText: "The draft is ready for review.",
       intercom: { sessionId: "demo-session", activationEpoch: "demo-epoch" },
     },
-    shown: ["from Alex · demo-desk", "The draft is ready for review."],
+    shown: ["from  Alex  · demo-desk", "The draft is ready for review."],
   },
   {
     customType: "spider.subagent_done", content: "Raw completion notice.",

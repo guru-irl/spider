@@ -29,7 +29,7 @@ Cache misses show a warning icon and `Cache miss` label. Dim details show Pi's r
 ## Card layout
 
 1. Pi owns the transcript spacer and the default tool box. Notification renderers return their box without another spacer. Keep both half-edges between adjacent cards, including across empty assistant turns. Remove the full spacer there so the two unpainted halves form one row of terminal background. Next to assistant text, thinking, or other plain content, keep Pi's spacer. Use Pi's `outputPad` when supplied and one column otherwise. Draw the status bar with `▖`, `▌`, and `▘` in the left half of column zero, matching the editor and queue. Keep column one as the gutter. A title pill may paint that cell without moving the bar. Use `dim` for ordinary cards and running compaction, `accent` for a compaction receipt, `warning` for warning and question escalations, and `error` for blocked escalations. Exec and subagent run cards use `dim` while running, `success` on success, and `error` on failure. Cancelled or killed runs stay `dim`. Keep one cell of fill on the right by default, with no outline.
-2. Put the icon and title in the same square pill. At the default Pi padding, the pill starts at cell 1, the icon at cell 2, and the label at cell 5. Keep one cell of padding after the label and one space before the title details. A pill without an icon keeps its one-cell left padding and aligns its label at cell 5. The solid pill uses bold `#101012` text on the bar color. Pi and third-party tools keep their own titles. Italics identify agent roles only.
+2. Put the icon and title in the same square pill. At the default Pi padding, the pill starts at cell 1, the icon at cell 2, and the label at cell 5. Keep one cell of padding after the label and one space before the title details. A pill without an icon keeps its one-cell left padding and aligns its label at cell 5. The solid pill uses bold `#101012` text on the bar color. Pi and third-party tools keep their own titles. Use italics for agent roles and intercom name pills.
 3. Put status markers, run arrows, and the `$` command prompt at cell 2. Start body text and wrapped lines at cell 5. The glyph and text columns stay the same in both icon styles.
 4. Leave one blank row after a Spider or intercom title if there is a body. Do not add a row to a title-only card. Keep one blank row between call details and their result, and between items such as parallel runs.
 5. Show run and session names where available. Intercom send and ask, and Spider message receipts, fall back to the typed target if the recipient has no known name. Keep the original target in model-facing results.
@@ -78,7 +78,11 @@ The command is bold and `worker` is italic in the UI.
 ▌    the packaging logs before trying another build.
 ```
 
-### Received intercom messages
+### Intercom names and received messages
+
+Use a square pill with italic text and one space on each side for call targets, incoming senders, receipt headings, and session lists. Cap the name at 32 terminal cells, including the ellipsis. Use the session accent when known or pick a Dracula accent from the name, using the same hash as Herdr. Mix 22% accent into the row background. Use the theme's text color when the accent falls below 4.5:1 contrast against the tint. Do not style names inside a reply body or change the model-facing text.
+
+For a `machine/name` address, keep `machine/` in the surrounding text color and put only the decoded name in the pill, so an agent has the same color in every card. When a receipt wraps a name in quotes, the pill replaces the quotes on screen.
 
 A received message has a title with the sender name and machine. A local
 sender uses the short hostname, retaining its case. A remote sender uses the

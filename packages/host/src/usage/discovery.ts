@@ -1,7 +1,7 @@
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { openDbReadOnly, type Db } from "@spider/db-core";
+import { openDbReadOnly, paths, resolveRegisteredProject, type Db } from "@spider/db-core";
 import { localRunPredicate } from "@spider/db-core/roam/run-origin";
 import { normalizeRunStatus, type RunMeta, type SourceError } from "./ledger.js";
 import type { SourceInfo as ParserSource } from "./parse.js";
@@ -90,7 +90,7 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
     }
   } catch (error) { errors.push({ path: sessions, code: code(error) }); }
 
-  const registrations: { project: string; repo: string | null; db: string; scratch: string }[] = [];
+  const registrations: { project: string; repo: string | null; db: string; repoDb: string; scratch: string }[] = [];
   const registryPath = await canonical(roots.registryDb);
   let registry: Db | undefined;
   try {
@@ -100,11 +100,14 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
       for (const row of registry.prepare("SELECT * FROM projects ORDER BY project_key").all() as Record<string, unknown>[]) {
         const project = text(row.project_key) ?? text(row.real_path), db = text(row.db_path);
         if (!project || !db) { errors.push({ path: registryPath, code: "invalid-project" }); continue; }
-        const repo = text(row.repo_key) ?? text(row.git_common_dir);
-        registrations.push({
-          project: await canonical(project), repo: repo ? await canonical(repo) : null,
-          db: await canonical(db), scratch: await canonical(text(row.scratch_root) ?? text(row.scratch_path) ?? join(project, ".spider", "scratch"))
-        });
+        try {
+          const info = resolveRegisteredProject(registry, { projectKey: await canonical(project), dbPath: await canonical(db),
+            gitCommonDir: text(row.git_common_dir) ?? undefined, repoKey: text(row.repo_key) ?? undefined });
+          const scratch = info.storage === "private" ? paths.scratch("project", info)
+            : text(row.scratch_root) ?? text(row.scratch_path) ?? paths.scratch("project", info);
+          registrations.push({ project: info.worktreeRoot, repo: info.repoKey ?? null,
+            db: info.dbPath, repoDb: info.repoDbPath, scratch: await canonical(scratch) });
+        } catch (error) { errors.push({ path: db, code: code(error) }); }
       }
     }
   } catch (error) { errors.push({ path: registryPath, code: code(error) }); }
@@ -145,7 +148,7 @@ export async function discoverUsageSources(roots: UsageRoots, dependencies: Disc
   }
   const candidates = new Map<string, typeof registrations>();
   for (const registration of registrations) {
-    for (const path of [registration.db, ...(registration.repo ? [await canonical(join(registration.repo, "spider", "repo.db"))] : [])]) {
+    for (const path of [registration.db, ...(registration.repo ? [registration.repoDb] : [])]) {
       const owners = candidates.get(path) ?? []; owners.push(registration); candidates.set(path, owners);
     }
   }

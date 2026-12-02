@@ -3,7 +3,18 @@ import {
   type Stats,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
-import { projectRoot } from "./paths";
+import { resolveCatalogPaths, type ProjectInfo } from "./registry";
+import { privateStateAnchor } from "./roam/store-links";
+
+type StateProject = string | Pick<ProjectInfo, "stateRoot" | "storage">;
+
+function statePaths(project: StateProject): { stateRoot: string; anchor: string } {
+  const { stateRoot, storage } = typeof project === "string" ? resolveCatalogPaths(project) : project;
+  // Private state is <global>/roam/state/<key>. Start at the verified
+  // global root so the chain can create the state parent and reject symlinks.
+  const parent = dirname(stateRoot);
+  return { stateRoot, anchor: storage === "private" ? privateStateAnchor({ stateRoot }) : parent };
+}
 
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 const LOG_LIMIT = 1024 * 1024;
@@ -38,13 +49,13 @@ export function assertOwnedDirectoryChain(root: string, directory: string): void
   walkDirectoryChain(root, directory, false);
 }
 
-export function ensurePrivateWorktreeDirectory(cwd: string, ...components: string[]): string {
+export function ensurePrivateWorktreeDirectory(project: StateProject, ...components: string[]): string {
   if (components.some(name => !name || basename(name) !== name || name === "." || name === "..")) {
     throw new Error("Invalid worktree directory name");
   }
-  const stateRoot = projectRoot(cwd);
+  const { stateRoot, anchor } = statePaths(project);
   const dir = join(stateRoot, ...components);
-  walkDirectoryChain(dirname(stateRoot), dir, true);
+  walkDirectoryChain(anchor, dir, true);
   return dir;
 }
 
@@ -74,14 +85,14 @@ function setPrivateMode(fd: number): void {
 }
 
 /** A diagnostics write must never fail the action it describes. */
-export function appendPrivateWorktreeLog(cwd: string, name: string, line: string, assertPath?: (file: string) => void): void {
+export function appendPrivateWorktreeLog(project: StateProject, name: string, line: string, assertPath?: (file: string) => void): void {
   try {
     if (basename(name) !== name || name === "." || name === ".." || !name) throw new Error("Invalid log filename");
-    const stateRoot = projectRoot(cwd);
+    const { stateRoot, anchor } = statePaths(project);
     const dir = join(stateRoot, "logs");
     const file = join(dir, name);
     assertPath?.(file);
-    walkDirectoryChain(dirname(stateRoot), dir, true);
+    walkDirectoryChain(anchor, dir, true);
     let fd: number | undefined = openLog(file);
     try {
       const opened = fstatSync(fd);
@@ -89,7 +100,7 @@ export function appendPrivateWorktreeLog(cwd: string, name: string, line: string
         const rotated = `${file}.1`;
         const previous = lstatSync(rotated, { throwIfNoEntry: false });
         if (previous) checkLogFile(rotated, previous);
-        assertOwnedDirectoryChain(dirname(stateRoot), dir);
+        assertOwnedDirectoryChain(anchor, dir);
         checkSameLogFile(file, opened, lstatSync(file));
         setPrivateMode(fd);
         renameSync(file, rotated);

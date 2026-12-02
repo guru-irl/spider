@@ -10,7 +10,7 @@ import { resolvePiPackageRoot } from '../../../subagents/src/pi-spawn.js';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { createBashTool, createLocalBashOperations, getAgentDir } from '@earendil-works/pi-coding-agent';
 import { colorToHex } from '@earendil-works/pi-tui';
-import { bus, openGlobal, openGlobalReadOnly, openRepo, resolveProject, paths } from '@spider/db-core';
+import { bus, openGlobalReadOnly, paths } from '@spider/db-core';
 import { RunStore, makeKillHandler, steerOwnedRun, teardownSessionAsync, type OwnedSteerContext } from '@spider/subagents';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import { createRemoteFileResolver } from './remote-file.js';
@@ -57,7 +57,8 @@ import { HERDR_NOTICES, VIEW_ON_MAC_MESSAGE, herdrErrorNotice, remoteUnavailable
 import { shouldNotifyHerdrError } from './notice-deduper.js';
 import type { HcClient, HerdrConfig, Owner, Disposable, AuxiliaryPanes, RunId, JobId, JobRecord, MachineName, TerminalAddress, RemoteExecutionPort, ExecutionEnvironmentPolicy, SessionFeed, TerminalIdentity, CoreIdentity } from '@spider/herdr';
 import { createHerdrDataSource } from './data-source.js';
-import { createRunTranscriptSource } from './run-transcript.js';
+import { openApprovalSnapshot } from './memory-review.js';
+import { createRunTranscriptSource, sessionTranscriptRoot } from './run-transcript.js';
 import { createHerdrViews } from './views.js';
 import { openSessionHistoryDb } from '../session-run-db.js';
 import { loadedBuildPresence } from '../roam/build-presence.js';
@@ -326,7 +327,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
         const parentName = parent?.session_id === o.sessionId ? parent.name || parent.id : activeName || 'Agent';
         const recorded = db.prepare(RECORDED_TRANSCRIPT_QUERY).get(id, o.sessionId) as { payload: string | null } | undefined;
         let directory: string | undefined;
-        if (!recorded) directory = join(paths.scratch('project', o.cwd), 'subagent-sessions', id);
+        if (!recorded) directory = join(sessionTranscriptRoot(o), 'subagent-sessions', id);
         else {
           try { const location: unknown = JSON.parse(recorded.payload ?? 'null'); if (location && typeof location === 'object' && 'version' in location && location.version === 1 && 'directory' in location && typeof location.directory === 'string') directory = location.directory; } catch { /* Invalid recorded locations do not read a different transcript. */ }
         }
@@ -570,7 +571,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       await installSshShim(shimOptions); environment = createExecutionEnvironmentPolicy(shimOptions);
       remoteFiles = createRemoteFileResolver(hc, config.machines, { manager: ctx.sessionManager ?? ctx, id: owner.sessionId });
       output = createHostHerdrPorts({ hc, config, runtimeBytes: Buffer.alloc(0), runtimePath: on => runtimePath(on) });
-      transcript = createRunTranscriptSource({ owner: () => owner, resolveDb: bindDb, openBindingDb: openGlobalReadOnly, transcriptRoots: o => [paths.scratch('project', o.cwd)].filter(root => existsSync(root)),
+      transcript = createRunTranscriptSource({ owner: () => owner, resolveDb: bindDb, openBindingDb: openGlobalReadOnly, transcriptRoots: o => [sessionTranscriptRoot(o)].filter(root => existsSync(root)),
         modelContextWindow: model => modelContextWindow(ctx.modelRegistry, model),
         modelName: model => modelName(ctx.modelRegistry, model), creditFactor: () => options.viewerCreditFactor?.() ?? null,
         ...viewerAppearance(ctx) });
@@ -771,7 +772,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       killJob: async id => { await cancelJob(id, current); },
     }, join(need(config).globalRoot, 'herdr'), need(config).limits.completedHours);
     source = createHerdrDataSource({ resolveRunDb: bindDb,
-      openApprovalDbs: options.dataSource?.openApprovalDbs ?? (o => { const project = resolveProject(o.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; }),
+      openApprovalDbs: options.dataSource?.openApprovalDbs ?? openApprovalSnapshot,
       runEvents: bus,
       needs: options.dataSource?.needs,
       scheduler: options.dataSource?.scheduler ?? { listTriggers: () => [], subscribe: () => () => {} },

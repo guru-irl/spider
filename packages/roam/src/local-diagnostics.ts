@@ -16,12 +16,13 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertTestConfigPath, SCHEMA_VERSION, type Db } from "@spider/db-core";
-import { openRoamStoreReadOnly, pendingSnapshotKeys, type RoamCatalog } from "@spider/db-core/roam/reads";
+import { openRoamStoreReadOnly, pendingSnapshotCommand, pendingSnapshotMessage, pendingSnapshots, type RoamCatalog } from "@spider/db-core/roam/reads";
 import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { readLocal } from "@spider/db-core/roam/local-state";
 import type { Scope } from "@spider/db-core/roam/types";
 import { createProcessPresence, type PresenceBuild, type PresenceRecord } from "@spider/herdr/sessions/presence";
+import { shellQuote } from "@spider/herdr/sessions/launch-environment";
 import { inspectRoamPlacement } from "@spider/herdr/roam-placement";
 import { bootIdChanged, inspectIdLock, listPendingIdLocks, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
@@ -308,6 +309,7 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
       const catalog = Number(global.pragma("user_version")) === 14 ? readDoctorCatalog(global, projects, readOptions.globalPath) : undefined;
       addUnlinkedDoctorProjects(projects, catalog, add);
       if (catalog) {
+        inventory.push(...pendingSnapshotDiagnostics(catalog, config.enabled));
         for (const key of listStoreKeys(catalog, readOptions)) {
           if (key === "global") continue;
           let db: Db | undefined;
@@ -337,12 +339,17 @@ function readDoctorCatalog(db: Db, projects: DoctorProject[], globalPath: string
   if (!meta) throw new Error("Missing store inventory identity");
   const prefix = "spider-local:mapping-redirect:";
   return {
-    globalPath, machine: meta.machine_id, projects, links: listStoreLinks(db), pendingSnapshots: pendingSnapshotKeys(db),
+    globalPath, machine: meta.machine_id, projects, links: listStoreLinks(db), pendingSnapshots: pendingSnapshots(db),
     repos: db.prepare("SELECT repo_key,path FROM roam_repo_maps").all() as DoctorCatalog["repos"],
     worktrees: db.prepare("SELECT repo_key,workspace_id,path FROM roam_workspace_maps").all() as DoctorCatalog["worktrees"],
     redirects: db.prepare("SELECT peer_stream FROM roam_cursors WHERE peer_machine = '' AND substr(peer_stream,1,?) = ?")
       .all(prefix.length, prefix) as DoctorCatalog["redirects"],
   };
+}
+
+function pendingSnapshotDiagnostics(catalog: DoctorCatalog, enabled: boolean): Diagnostic[] {
+  return pendingSnapshots(catalog).map(snapshot => ({ severity: "warning", repairCommand: pendingSnapshotCommand(snapshot, shellQuote),
+    reason: `${pendingSnapshotMessage(snapshot, shellQuote)}.${enabled ? "" : " Enable roaming before retrying."}` }));
 }
 
 function addUnlinkedDoctorProjects(projects: DoctorProject[], catalog: DoctorCatalog | undefined,
@@ -449,6 +456,7 @@ export function localStoreInventoryDiagnostics(root: string): Diagnostic[] {
     diagnostics.push(...stopRecordDiagnostics(db));
     const projects = db.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as DoctorProject[];
     const catalog = readDoctorCatalog(db, projects, path); db.close(); db = undefined;
+    diagnostics.push(...pendingSnapshotDiagnostics(catalog, false));
     listStoreKeys(catalog, { open: openOwned, onProblem(entry, error) {
       if (seen.has(entry)) return; seen.add(entry);
       const diagnostic = storeInventoryDiagnostic(entry, error, "warning");
@@ -704,6 +712,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       if (version === 14) {
         inventory.push(...stopRecordDiagnostics(global));
         catalogData = readDoctorCatalog(global, projects, globalPath);
+        inventory.push(...pendingSnapshotDiagnostics(catalogData, config.enabled));
       }
     }
     for (const peer of config.peers) try {

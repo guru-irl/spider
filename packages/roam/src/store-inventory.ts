@@ -3,7 +3,7 @@ import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDbReadOnly, validateRoamLayout, type Db } from "@spider/db-core";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
-import { catalogPath, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshotKeys, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
+import { catalogPath, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshots, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
 import { listStoreLinks, StoreProofError } from "@spider/db-core/roam/store-links";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { Diagnostic } from "./contracts";
@@ -113,7 +113,7 @@ export function listStoreKeys(source: RoamCatalogSource, options: InventoryOptio
   const links = listStoreLinks(source);
   const linkedPaths = new Set(links.map(link => link.file));
   const claimed = new Set(links.map(link => link.key));
-  const blocked = pendingSnapshotKeys(source);
+  const blocked = pendingSnapshots(source).map(snapshot => snapshot.key);
   for (const key of blocked) claimed.add(key);
   const pendingFiles = new Set(blocked.map(key => `${createHash("sha256").update(key).digest("hex")}.db`));
   for (const link of links) {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { assertTestDbPath, openDbReadOnly, type Db } from "../db";
 import { gitCommonDir } from "../native-paths";
 import { openLinkedStore, readStoreLink, type StoreLink } from "./store-links";
@@ -15,7 +15,7 @@ export interface RoamCatalog {
   repos: readonly { repo_key: string; path: string }[];
   worktrees: readonly { repo_key: string; workspace_id: string; path: string }[];
   links?: readonly StoreLink[];
-  pendingSnapshots?: readonly StoreKey[];
+  pendingSnapshots?: readonly PendingSnapshot[];
   /** Only local mapping-redirect streams, as read from roam_cursors. */
   redirects: readonly { peer_stream: string }[];
 }
@@ -59,18 +59,45 @@ export function mappingRedirect(source: RoamCatalogSource, key: StoreKey): strin
   return value ?? null;
 }
 
+export interface PendingSnapshot { key: StoreKey; targetPath: string | null }
+
 /** A physical snapshot may already exist, but is not a store until its intent commits. */
-export function pendingSnapshotKeys(source: RoamCatalogSource): readonly StoreKey[] {
-  return "raw" in source
-    ? localEntries<{ kind?: string; store_key: StoreKey }>(source, "mapping-intent")
-      .filter(row => row.value?.kind === "repo-file").map(row => row.value.store_key)
-    : source.pendingSnapshots ?? [];
+export function pendingSnapshots(source: RoamCatalogSource): readonly PendingSnapshot[] {
+  if (!("raw" in source)) return source.pendingSnapshots ?? [];
+  return localEntries<{ kind?: string; store_key?: unknown; target_path?: unknown }>(source, "mapping-intent")
+    .filter(row => row.value?.kind === "repo-file").map(row => {
+      const key = row.value.store_key;
+      if (typeof key !== "string" || !key.startsWith("repo:") || key.length === 5) throw new Error("Invalid pending private snapshot key");
+      return { key: key as StoreKey, targetPath: typeof row.value.target_path === "string" ? row.value.target_path : null };
+    });
+}
+
+// db-core cannot depend on Herdr's shell helper; callers in higher layers can
+// pass it here so both the refusal and doctor use the same quoting convention.
+const quoteShell = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+/** Render the saved source as one shell argument; it need not still exist for a retry. */
+export function pendingSnapshotCommand({ key, targetPath }: PendingSnapshot, quote = quoteShell): string | null {
+  const repo = key.startsWith("repo:") ? key.slice(5) : "";
+  if (!repo || repo.length > 1024 || repo.startsWith("-") || /[\u0000-\u0020\u007f]/.test(repo) ||
+      typeof targetPath !== "string" || !targetPath || targetPath.length > 1024 || targetPath.startsWith("-") || !isAbsolute(targetPath) || /[\u0000-\u001f\u007f]/.test(targetPath)) return null;
+  return `spider roam repo map ${quote(repo)} ${quote(targetPath)}`;
+}
+
+export function pendingSnapshotMessage(snapshot: PendingSnapshot, quote = quoteShell): string {
+  const key = snapshot.key.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);
+  return `Pending private store snapshot: ${key}. Finish it with: ${pendingSnapshotCommand(snapshot, quote) ?? "spider roam repo map <repo-key> <local-store>"}`;
 }
 
 function rejectPendingSnapshot(source: RoamCatalogSource, key: StoreKey): void {
-  if (key.startsWith("repo:") && ("raw" in source
-    ? readLocal(source, "mapping-intent", JSON.stringify(["repo-file", key.slice(5)])) !== undefined
-    : source.pendingSnapshots?.includes(key))) throw new Error(`Pending private store snapshot: ${key}`);
+  if (!key.startsWith("repo:")) return;
+  if ("raw" in source) {
+    const intent = readLocal<{ target_path?: unknown }>(source, "mapping-intent", JSON.stringify(["repo-file", key.slice(5)]));
+    if (intent !== undefined) throw new Error(pendingSnapshotMessage({ key, targetPath: typeof intent?.target_path === "string" ? intent.target_path : null }));
+  } else {
+    const pending = source.pendingSnapshots?.find(item => item.key === key);
+    if (pending) throw new Error(pendingSnapshotMessage(pending));
+  }
 }
 
 function unlinkedStorePath(source: RoamCatalogSource, key: StoreKey, options: ReadStoreOptions = {}): string {

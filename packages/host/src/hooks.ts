@@ -18,11 +18,13 @@
 // Task 7b: the `tool_call` / `tool_result` events are now OWNED by routing
 // (packages/host/src/routing/index.ts, wired in extension.ts). They are
 // intentionally NOT registered here to avoid double-registration.
-import { openGlobal, openGlobalReadOnly, getBinding, appendEvent, type Db } from "@spider/db-core";
-import { openSessionRunDb } from "./session-run-db";
+import { openGlobal, type ProjectInfo, appendEvent, type Db } from "@spider/db-core";
+import { StoreProofError } from "@spider/db-core/roam/store-links";
+import { openSessionRunDb, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
 import * as piHost from "@earendil-works/pi-coding-agent";
 import type { BeforeAgentStartEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { statSync } from "node:fs";
+import { join } from "node:path";
 import { cwdOf, sessionIdOf } from "./session-context";
 import { readInjectionSnapshot } from "./injection-snapshot";
 import { contributeSkillPaths, projectSkillsDir } from "@spider/superpowers";
@@ -44,21 +46,6 @@ export const HOOK_NAMES = [
   "resources_discover",
   "tool_call",
 ] as const;
-
-/** Check only the binding on later turns, never active-memory rows or config. */
-function memoryTargetOf(cwd: string, sessionId: string): string | undefined {
-  if (!sessionId) return cwd;
-  let db: Db | undefined;
-  try {
-    db = openGlobalReadOnly();
-    return db ? getBinding(db, sessionId) ?? cwd : cwd;
-  } catch {
-    // A failed lookup is not an unbind. Keep the current session's frozen source.
-    return undefined;
-  } finally {
-    db?.close();
-  }
-}
 
 function trustsRepositorySkills(cwd: string, ctx: Partial<ExtensionContext> | undefined): boolean {
   try {
@@ -102,22 +89,16 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
     const sessionFile = (ctx as Partial<ExtensionContext> | undefined)?.sessionManager?.getSessionFile?.();
     return JSON.stringify([sessionIdOf(ctx), sessionFile ?? null, cwdOf(ctx) ?? process.cwd()]);
   };
-  const memoryTextOf = (key: string, ctx?: unknown): string => {
-    const cwd = cwdOf(ctx) ?? process.cwd();
-    const sessionId = sessionIdOf(ctx);
-    const resolvedTarget = memoryTargetOf(cwd, sessionId);
-    const target = resolvedTarget ?? (frozenMemory?.key === key ? frozenMemory.target : cwd);
-    let text = frozenMemory?.text ?? "";
-    if (frozenMemory?.key !== key || frozenMemory.target !== target) {
-      // Binding was resolved above; read the chosen target without re-resolving it.
-      const snapshot = readInjectionSnapshot(target);
-      text = snapshot.text;
-      // Inject available tiers now, but retry incomplete builds next request.
-      if (resolvedTarget !== undefined && Object.keys(snapshot.errors).length === 0) {
-        frozenMemory = { key, target, text };
-      }
+  const projectOf = (cwd: string, ctx: unknown): ProjectInfo =>
+    resolveSessionRunProject(cwd, sessionIdOf(ctx), "read-only");
+  const memoryTextOf = (key: string, cwd: string, sessionId: string, project?: ProjectInfo): string => {
+    const target = project && JSON.stringify([project.repoDbPath, project.stateRoot]);
+    if (target !== undefined && frozenMemory?.key === key && frozenMemory.target === target) return frozenMemory.text;
+    const snapshot = readInjectionSnapshot(cwd, sessionId, project);
+    if (target !== undefined && Object.keys(snapshot.errors).length === 0) {
+      frozenMemory = { key, target, text: snapshot.text };
     }
-    return text;
+    return snapshot.text;
   };
   // One handler per hook. DBs are opened lazily, and injection is defensive so
   // a memory failure never blocks agent start or a provider request.
@@ -129,9 +110,19 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
         if (!options?.sections) return undefined;
         try {
           const key = memoryKeyOf(ctx);
+          const cwd = cwdOf(ctx) ?? process.cwd();
+          let project: ProjectInfo | undefined;
+          let keepFrozen = false;
+          try { project = projectOf(cwd, ctx); }
+          catch (error) {
+            if (error instanceof StoreProofError) {
+              if (frozenMemory?.key === key) frozenMemory = undefined;
+              if (deliveredMemory?.key === key) deliveredMemory = undefined;
+            } else keepFrozen = frozenMemory?.key === key;
+          }
           let text = deliveredMemory?.key === key ? deliveredMemory.text : "";
           try {
-            text = memoryTextOf(key, ctx);
+            text = keepFrozen ? frozenMemory!.text : memoryTextOf(key, cwd, sessionIdOf(ctx), project);
             deliveredMemory = { key, text };
           } catch (error) {
             if (!memoryFailures.has(key)) {
@@ -150,12 +141,16 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
               finally { db?.close(); }
             }
           }
+          const state = project?.storage === "private"
+            ? `Keep agent temporary files under ${join(project.stateRoot, "agent-tmp")}, not in the working folder.` : "";
+          if (state) options.sections.spider_private_state = state;
+          else delete options.sections.spider_private_state;
           if (text) options.sections.spider_memory = text;
           else delete options.sections.spider_memory;
           // An earlier extension's force masks structured sections. Extend that
           // force only; ordinary runs must leave later extensions free to compose.
-          if (text && options.forceSystemPrompt !== undefined && !options.forceSystemPrompt.includes(text)) {
-            options.forceSystemPrompt += "\n\n" + text;
+          for (const section of [text, state]) {
+            if (section && options.forceSystemPrompt !== undefined && !options.forceSystemPrompt.includes(section)) options.forceSystemPrompt += "\n\n" + section;
           }
         } catch {
           // Snapshot injection is best-effort; never block agent start.
@@ -214,14 +209,16 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
         try {
           const cwd = cwdOf(ctx) ?? String(event?.cwd ?? process.cwd());
           const context = ctx as Partial<ExtensionContext> | undefined;
-          let trusted = false;
+          const skillPaths = contributeSkillPaths(cwd);
           try {
-            if (statSync(projectSkillsDir(cwd), { throwIfNoEntry: false })?.isDirectory()) {
-              trusted = trustsRepositorySkills(cwd, context);
-              if (!trusted) notifySkippedSkills(cwd, context, pi);
+            const project = projectOf(cwd, ctx);
+            const local = project.storage === "private" ? join(project.stateRoot, "skills") : projectSkillsDir(cwd);
+            if (statSync(local, { throwIfNoEntry: false })?.isDirectory()) {
+              if (trustsRepositorySkills(cwd, context)) skillPaths.push(local);
+              else notifySkippedSkills(cwd, context, pi);
             }
           } catch { /* Never let the optional repository tier block bundled skills. */ }
-          return { skillPaths: contributeSkillPaths(cwd, trusted) };
+          return { skillPaths };
         } catch {
           return undefined;
         }
@@ -229,7 +226,7 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
     } else if (name === "tool_call") {
       // Mechanically enforce spider exec over bash. Unknown enforcement state
       // must block bash, not silently permit it.
-      pi.on(name, (event: any) => {
+      pi.on(name, (event: any, ctx?: unknown) => {
         if (!admitted()) return { block: true, reason: "Session ownership is not available; run /spider roam doctor." };
         const enforce = () => {
         try {
@@ -237,7 +234,8 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
           if (tool !== "bash") return undefined;
           
           const cwd = String(event?.cwd ?? process.cwd());
-          const { current, errors } = execEnforcement(cwd);
+          const project = sessionIdOf(ctx) ? projectOf(cwd, ctx) : undefined;
+          const { current, errors } = execEnforcement(project ? sessionStateProject(cwd, sessionIdOf(ctx), project) : cwd);
 
           // Default ON when unset or a layer is malformed; only explicitly false is safe.
           if (errors.length === 0 && current === false) return undefined;

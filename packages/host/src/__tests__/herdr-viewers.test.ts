@@ -24,13 +24,23 @@ import type { RunId, IpcDescriptor } from '../../../herdr/src/contracts.js';
 import { createViewerLauncher } from '../../../herdr/src/viewers/register.js';
 import { runViewer, createViewerFeedSource } from '../../../herdr/src/viewers/program.js';
 
-const observed = vi.hoisted(() => ({ readonly: [] as Db[], closed: 0 }));
+const observed = vi.hoisted(() => [] as { db: Db; closed: Promise<void>; close: () => void }[]);
 vi.mock('@spider/db-core', async importOriginal => {
   const actual = await importOriginal<typeof import('@spider/db-core')>();
-  return { ...actual, openGlobalReadOnly: () => { const db = actual.openGlobalReadOnly(); if (db) { observed.readonly.push(db); const close = db.close.bind(db); db.close = () => { observed.closed++; close(); }; } return db; } };
+  return { ...actual, openGlobalReadOnly: (...args: Parameters<typeof actual.openGlobalReadOnly>) => {
+    const db = actual.openGlobalReadOnly(...args);
+    if (db) {
+      let markClosed!: () => void;
+      const closed = new Promise<void>(resolve => { markClosed = resolve; });
+      const close = db.close.bind(db);
+      db.close = vi.fn(() => { close(); markClosed(); });
+      observed.push({ db, closed, close: db.close });
+    }
+    return db;
+  } };
 });
 const cleanups: (() => void | Promise<void>)[] = [];
-afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); for (const db of observed.readonly.splice(0)) if (db.raw.open) db.close(); observed.closed = 0; vi.restoreAllMocks(); vi.unstubAllEnvs(); setGlobalDbPathForTests(null); cleanupScratch(); });
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); for (const { db } of observed.splice(0)) if (db.raw.open) db.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); setGlobalDbPathForTests(null); cleanupScratch(); });
 
 async function fixture(mode: 'fake' | 'hc' = 'fake', endingOwner = false, inProcess = false) {
   const h = inProcess ? await createMemoryViewerHarness() : await createHerdrHarness(mode);
@@ -93,18 +103,25 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', endingOwner = false, inProc
 }
 
 test('production subscriptions close both read-only binding handles at unsubscribe and owner shutdown', async () => {
-  const f = await fixture();
+  const f = await fixture('fake', false, true);
   try {
     expect(f.errors).toEqual([]); expect(f.mount.enabled()).toBe(true);
     const ids = [0, 1].map(() => { const { id } = f.store.create({ sessionId: f.h.owner!.sessionId, agent: 'worker' }); f.store.start(id); return id as RunId; });
+    // Mount publishes an approval snapshot before either viewer subscribes.
+    expect(observed.every(({ db }) => !db.raw.open)).toBe(true);
+    const start = observed.length;
     const first = await f.ipc.subscribeRun(ids[0], null, () => {});
     const second = await f.ipc.subscribeRun(ids[1], null, () => {});
-    expect(observed.readonly).toHaveLength(2); expect(observed.readonly.filter(db => db.raw.open)).toHaveLength(2);
+    const handles = observed.slice(start);
+    expect(handles.map(({ db }) => db.raw.open)).toEqual([true, true]);
     await first.dispose();
-    await expect.poll(() => observed.readonly.filter(db => db.raw.open).length).toBe(1); expect(observed.closed).toBe(1);
+    await handles[0].closed;
+    expect(handles.map(({ db }) => db.raw.open)).toEqual([false, true]);
     await f.emit('session_shutdown', { reason: 'quit' });
-    await expect.poll(() => observed.readonly.filter(db => db.raw.open).length).toBe(0); expect(observed.closed).toBe(2);
+    await handles[1].closed;
+    expect(handles.map(({ db }) => db.raw.open)).toEqual([false, false]);
     await second.dispose();
+    for (const { close } of handles) expect(close).toHaveBeenCalledOnce();
   } finally { await f.close(); }
 }, 30000);
 

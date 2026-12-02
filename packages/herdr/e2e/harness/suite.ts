@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 // createSuite: one fenced fixture per story. Owned roots, ledger + watchdog, packed build, real cores, pi, app adapter.
 import { mkdir, writeFile, copyFile } from 'node:fs/promises';
+import type { LogicalPath } from '../../../roam/src/relocate/logical-path.js';
+import { parseLogicalPath } from '../../../roam/src/relocate/logical-path.js';
 import { spawnSync } from 'node:child_process';
 import { join, basename, dirname } from 'node:path';
 import { userInfo } from 'node:os';
@@ -57,6 +59,7 @@ export interface Suite {
   launchPi(options: LaunchOptions): Promise<PiDriver>;
   /** A fresh git repository under the fixture root. */
   project(name: string): Promise<OwnedPath>;
+  projectInHome(home: string, relative: LogicalPath): Promise<OwnedPath>;
   gates(): Promise<GateServer>;
   ownPath(path: string): OwnedPath;
   /** Runs a binary as a ledger-registered owned process and resolves to its actual exit and streams. */
@@ -113,6 +116,14 @@ export async function createSuite(options: SuiteOptions): Promise<Suite> {
     const evidenceDirectory = join(ledgerDirectory(), '..', '_evidence', options.story, ledger.id);
     await mkdir(evidenceDirectory, { recursive: true });
     const evidenceName = (name: string) => { if (!/^[A-Za-z0-9._-]+$/.test(name) || name.startsWith('.')) throw new HarnessError('invalid-evidence-name', name); return join(evidenceDirectory, name); };
+    const initProject = async (path: OwnedPath): Promise<OwnedPath> => {
+      await mkdir(path, { recursive: true });
+      for (const args of [['init', '-q'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture']]) {
+        const r = spawnSync('git', args, { cwd: path, env, encoding: 'utf8' });
+        if (r.status !== 0) throw new HarnessError('project-failed', r.stderr);
+      }
+      return path;
+    };
     const suite: Suite = {
       options, story: options.story, root, directories, env, ledger, packed, pi, cores, invoke,
       evidenceDirectory, cleanupProofPath: ledger.path.replace(/\.json$/, '.cleanup.json'),
@@ -121,15 +132,8 @@ export async function createSuite(options: SuiteOptions): Promise<Suite> {
       ownPath: path => ownedPath(root, path),
       hc: (argv, side = 'local') => { if (!cores) throw new HarnessError('missing-prerequisite', 'the CI tier has no hc core'); return cores.hc(argv, side); },
       launchPi: launch => launchPi(pi, ledger, launch, cores ?? undefined),
-      async project(name) {
-        const path = ownedPath(root, join(root, 'p', name));
-        await mkdir(path, { recursive: true });
-        for (const args of [['init', '-q'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture']]) {
-          const r = spawnSync('git', args, { cwd: path, env, encoding: 'utf8' });
-          if (r.status !== 0) throw new HarnessError('project-failed', r.stderr);
-        }
-        return path;
-      },
+      project: name => initProject(ownedPath(root, join(root, 'p', name))),
+      projectInHome: (home, relative) => initProject(ownedPath(root, join(ownedPath(root, home), ...parseLogicalPath(relative)))),
       async gates() { gateServer ??= await createGateServer(pi.gateSocket, options.story); return gateServer; },
       registerNativeTarget(kind, id) {
         if (!id || /[\x00-\x1f\x7f]/.test(id)) throw new HarnessError('invalid-target', 'invalid owned native target');

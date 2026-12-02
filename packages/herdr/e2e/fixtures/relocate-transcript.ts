@@ -4,10 +4,10 @@ import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 
 export interface TranscriptEvidence {
-  sessionId: string; sourceCwd: string; destinationCwd: string; bodyBytes: number; bodySha256: string;
+  sessionId: string; sourceCwd: string; destinationCwd: string; bodyBytes: number; bodySha256: string; arrivalNotes: unknown[];
 }
 
-/** v0 rewrites only the header cwd; every history byte must survive unchanged. */
+/** Only cwd may change in the header. The previous body remains an exact byte prefix. */
 export function verifyRelocatedTranscript(before: Buffer, after: Buffer, sessionId: string, sourceCwd: string, destinationCwd: string): TranscriptEvidence {
   const split = (bytes: Buffer) => {
     const newline = bytes.indexOf(10);
@@ -26,6 +26,14 @@ export function verifyRelocatedTranscript(before: Buffer, after: Buffer, session
   assert.equal(JSON.parse(match[2]), sourceCwd, 'source header cwd value');
   const expectedHeader = source.header.slice(0, start) + JSON.stringify(destinationCwd) + source.header.slice(start + match[2].length);
   assert.equal(destination.header, expectedHeader, 'header changed beyond the cwd value');
-  assert.ok(source.body.equals(destination.body), 'transcript history bytes changed');
-  return { sessionId, sourceCwd, destinationCwd, bodyBytes: source.body.length, bodySha256: createHash('sha256').update(source.body).digest('hex') };
+  assert.ok(source.body.equals(destination.body.subarray(0, source.body.length)), 'transcript history bytes changed');
+  const appended = destination.body.subarray(source.body.length);
+  assert.ok(!appended.length || appended.at(-1) === 10, 'incomplete arrival entry');
+  const arrivalNotes = appended.toString('utf8').split('\n').slice(0, -1).map(line => {
+    const entry = JSON.parse(line);
+    assert.equal(entry.type, 'custom_message', 'arrival must not add a turn');
+    assert.equal(entry.customType, 'spider-roam-arrival', 'unexpected transcript append');
+    return entry;
+  });
+  return { sessionId, sourceCwd, destinationCwd, bodyBytes: source.body.length, bodySha256: createHash('sha256').update(source.body).digest('hex'), arrivalNotes };
 }

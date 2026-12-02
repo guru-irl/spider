@@ -2,7 +2,7 @@ import { createStorePort } from "../stores";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { afterEach, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, renameSync, chmodSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
 import { replicaPath } from "@spider/db-core/roam/catalog";
@@ -13,6 +13,7 @@ import { handleAgentOperation } from "../agent";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { openJournal } from "../journal";
 import { listStoreKeys, storeInventoryDiagnostic, type UngatheredStore } from "../store-inventory";
+import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 
 const BOX = "00000000-0000-4000-8000-000000000002";
@@ -312,4 +313,23 @@ it("does not assign a mapped identity to an incompatible unassigned store", asyn
   expect((result.value as { stores: string[] }).stores).not.toContain("repo:wrong-scope");
   expect((result.value as { ungathered: unknown[] }).ungathered).toContainEqual(expect.objectContaining({ key: "repo:wrong-scope", code: "unsafe", path: wrong.db.raw.name }));
   expect(wrong.db.prepare("SELECT store_key,capture_enabled FROM roam_meta").get()).toEqual({ store_key: null, capture_enabled: 0 });
+});
+
+
+it("inventories a verified link and never substitutes another copy of a stale link", async () => {
+  const { global } = fixture();
+  const repo = createReplica("repo", BOX); fixtures.push(repo);
+  const file = repo.db.raw.name, stat = lstatSync(file, { bigint: true });
+  const streamId = repo.db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  linkVerifiedStore(global.db, { key: repo.storeKey, file, storage: "native", machineId: BOX,
+    streamId, dev: String(stat.dev), ino: String(stat.ino) });
+  const available = listStoreKeys(global.db);
+  expect(available).toContain(repo.storeKey);
+  const replica = replicaPath(global.db, repo.storeKey);
+  mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
+  await repo.db.raw.backup(replica);
+  renameSync(file, file + ".old");
+  const ungathered: UngatheredStore[] = [];
+  expect(listStoreKeys(global.db, { onUngathered: item => ungathered.push(item) })).not.toContain(repo.storeKey);
+  expect(ungathered).toContainEqual(expect.objectContaining({ key: repo.storeKey, path: file, scope: "repo", code: "missing" }));
 });

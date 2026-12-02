@@ -156,7 +156,7 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 
 | Action | Use |
 | --- | --- |
-| `search` | Search memory, content, sessions, and todos. Filter with `kinds`. |
+| `search` | Search memory, content, sessions, todos, and past conversations. Filter with `kinds`. |
 | `remember` | Propose durable memory with `content`, `category`, and `justification`. Optional `supersedes` replaces active entries in the same scope, given as UUIDs or unique prefixes. |
 | `recall` | Read active memory. Filter by `query`, `category`, or `scope`. |
 | `exec` | Run a script with `language` and `code`. |
@@ -175,6 +175,16 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 | `loop` | Define a named interval, zoned `cron`, or self-paced trigger. Cron has no immediate first prompt. Omit definition fields to list triggers. `stop:true` stops only the named loop and its re-arm, not an independent one-shot. |
 | `schedule` | Define a named one-shot with `delaySeconds` or offset-bearing `at`. Relative delays clamp to 60 through 3600 seconds. Replace or cancel only that name. Re-arm a self-paced loop with its exact name and prompt. |
 | `control` | Run the administrative commands below. |
+
+### Conversation search
+
+Spider stores text from top-level user and assistant messages, short tool call lines, and visible custom messages. It excludes tool output, private reasoning, images, summaries, and subagent sessions. Credentials are removed before storage.
+
+Rows live in the repository's spider database and are included in database backups. Spider updates them at compaction and catches up shortly after a session starts. A session belongs to a repository when pi started in a worktree's top folder. Sessions started in a subfolder are not stored.
+
+Search with `kinds:["conversation"]` to find past messages. Pass a hit ID as `around` to read nearby messages in the same session. `limit` sets the number of messages, 11 by default and at most 41. When `around` is set, the query is ignored.
+
+The global-only `conversations.enabled` setting defaults to `true`. When it is off, indexing and conversation hits stop, but stored rows remain and `around` can still read them. Roaming boxes do not receive copies yet.
 
 ### `spider control` commands
 
@@ -222,7 +232,7 @@ To set a positive monthly credit budget, run `/spider config set usage.monthlyBu
 
 ## Configuration
 
-Keys are flat JSON properties with dots in their names, such as `"organism.enabled": false`. Values come from built-in defaults, then `~/.pi/agent/spider/config.json`, then `<worktree>/.spider/config.json`. Later values take precedence. The global-only keys are `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, and the usage keys. The `routing.secret_scrub` and `routing.injection_scan` settings default to `true`. A worktree can enable either setting, but only global config can disable it.
+Keys are flat JSON properties with dots in their names, such as `"organism.enabled": false`. Values come from built-in defaults, then `~/.pi/agent/spider/config.json`, then `<worktree>/.spider/config.json`. Later values take precedence. The global-only keys are `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, `conversations.enabled`, and the usage keys. The `routing.secret_scrub` and `routing.injection_scan` settings default to `true`. A worktree can enable either setting, but only global config can disable it.
 
 `SPIDER_GLOBAL_ROOT` overrides the global root. Use an absolute path, drive-qualified or UNC on Windows. A relative value, including a Windows root-relative path, stops spider from loading with `paths: SPIDER_GLOBAL_ROOT must be absolute; received "<value>"`. Spider treats an empty value as unset.
 

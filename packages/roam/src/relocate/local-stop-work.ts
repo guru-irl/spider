@@ -2,7 +2,7 @@ import { lstat, realpath } from "node:fs/promises";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { openDb, openDbReadOnly, paths, type Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { localRunPredicate } from "@spider/db-core/roam/run-origin";
 import { openRoamPathReadOnly, roamReplicaPath, roamStorePath } from "@spider/db-core/roam/reads";
@@ -25,7 +25,8 @@ import { loadHerdrConfig } from "../host-config";
 import { readStopPlacement } from "./local-records";
 import { toolPath } from "./launch-environment";
 import { insideDirectory } from "./local-process";
-import { inspectLocalBackgroundJobs } from "./local-writers";
+import { contextStoreLinks } from "./context-placement";
+import { inspectBackgroundScratch } from "./local-writers";
 import type { StopBlocker } from "./session-stop-types";
 import type { RelocateAdapterOptions, SessionId } from "./types";
 
@@ -40,7 +41,7 @@ export interface HostedRunBinding {
 }
 type DurableRunRecord = { hostPid: number | null; binding: HostedRunBinding | null };
 export type HostedCancellation = { restore(): boolean; sent(): void };
-type HostedRunLocations = { files: Map<string, RunStoreLocation>; checkouts: Set<string> };
+type HostedRunLocations = { files: Map<string, RunStoreLocation>; scratchRoots: Set<string> };
 type BudgetRead = <T>(run: () => Promise<T>) => Promise<T>;
 
 export interface StopWorkPorts {
@@ -107,6 +108,11 @@ async function sessionWorkLocations(id: SessionId, options: RelocateAdapterOptio
   try {
     const { placement, blockers: placementBlockers } = readStopPlacement(globalDb, id, options.config.machineId);
     blockers.push(...placementBlockers);
+    if (placement?.version === 1) {
+      const { project, links } = contextStoreLinks(placement, options);
+      addStore(links[0].file, true, links[0].key);
+      return { files, scratchRoots: new Set([paths.scratch("project", project)]), blockers };
+    }
     const row = globalDb.prepare("SELECT cwd, stores_json FROM roam_locations WHERE session_id=?").get(id) as { cwd: string | null; stores_json: string } | undefined;
     const stores = new Set([...(placement?.stores ?? []), ...(row ? parseLocationStores(JSON.parse(row.stores_json), { allowEmpty: true }) : [])]);
     for (const key of stores) {
@@ -156,7 +162,7 @@ async function sessionWorkLocations(id: SessionId, options: RelocateAdapterOptio
       for (const checkout of checkouts) addStore(join(checkout, ".spider", "project.db"), true);
     }
   } catch { blockers.push(check("Session work locations could not be read.")); }
-  return { files, checkouts, blockers };
+  return { files, scratchRoots: new Set([...checkouts].map(cwd => join(cwd, ".spider", "scratch"))), blockers };
 }
 
 function runPid(value: unknown): value is number {
@@ -165,7 +171,7 @@ function runPid(value: unknown): value is number {
 function birth(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0; }
 
 const supervisorEvents = "SELECT payload,ts FROM run_events WHERE run_id=? AND session_id=? AND type='child_supervisor' LIMIT 2";
-async function readDurableRun(db: Db, row: Readonly<RunRow>, checkouts: ReadonlySet<string>, machineId: string): Promise<DurableRunRecord | null> {
+async function readDurableRun(db: Db, row: Readonly<RunRow>, scratchRoots: ReadonlySet<string>, machineId: string): Promise<DurableRunRecord | null> {
   const events = db.prepare(supervisorEvents).all(row.id, row.session_id) as { payload: string; ts: number }[];
   if (!events.length) return null;
   const record: DurableRunRecord = { hostPid: row.host_pid, binding: null };
@@ -174,7 +180,7 @@ async function readDurableRun(db: Db, row: Readonly<RunRow>, checkouts: Readonly
   try {
     const { ts, payload } = events[0];
     const event = parseObject(JSON.parse(payload));
-    const directory = [...checkouts].map(cwd => join(cwd, ".spider", "scratch", "sa", row.id.slice(0, 12)))
+    const directory = [...scratchRoots].map(root => join(root, "sa", row.id.slice(0, 12)))
       .find(path => path === event.directory);
     if (event.version !== 1 || !directory || !Number.isSafeInteger(ts) || ts <= 0) return record;
     const parent = await lstat(directory);
@@ -331,7 +337,7 @@ function jobReadConnections(options: RelocateAdapterOptions) {
 export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
   return {
     async inventory(id) {
-      const { checkouts, files, blockers } = await sessionWorkLocations(id, options);
+      const { scratchRoots, files, blockers } = await sessionWorkLocations(id, options);
       let complete = !blockers.length;
       const excludedRoots = new Set<number>();
       for (const [file, store] of files) {
@@ -344,9 +350,9 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       }
       // Only local manifests can name a local detached process tree. Herdr
       // job journals are checked separately for exit, not signal authority.
-      for (const checkout of checkouts) {
+      for (const scratch of scratchRoots) {
         try {
-          for (const job of await inspectLocalBackgroundJobs(id, checkout, true)) {
+          for (const job of await inspectBackgroundScratch(id, scratch, true)) {
             complete &&= job.complete;
             for (const pid of job.excludedRoots) excludedRoots.add(pid);
           }
@@ -355,7 +361,7 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       return { excludedRoots: [...excludedRoots], complete };
     },
     async inspect(id) {
-      const { checkouts, files, blockers } = await sessionWorkLocations(id, options);
+      const { scratchRoots, files, blockers } = await sessionWorkLocations(id, options);
       let complete = !blockers.length;
       const incomplete = (reason: string) => { complete = false; blockers.push(check(reason)); };
       const excludedRoots = new Set<number>();
@@ -367,9 +373,9 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
           finally { db.close(); }
         } catch { incomplete(storeUnavailable); }
       }
-      for (const checkout of checkouts) {
+      for (const scratch of scratchRoots) {
         try {
-          for (const job of await inspectLocalBackgroundJobs(id, checkout, true)) {
+          for (const job of await inspectBackgroundScratch(id, scratch, true)) {
             complete &&= job.complete;
             for (const pid of job.excludedRoots) excludedRoots.add(pid);
             jobs.set(job.id, { kind: "job", id: job.id, cancelFromOwner: false });
@@ -409,7 +415,7 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       return { complete, excludedRoots: [...excludedRoots], blockers: [...jobs.values(), ...blockers] };
     },
     hostedRunLocations: id => sessionWorkLocations(id, options),
-    async hostedRuns(id, { files, checkouts }) {
+    async hostedRuns(id, { files, scratchRoots }) {
       const bindings: HostedRunBinding[] = [];
       for (const [file, store] of files) {
         try {
@@ -421,7 +427,7 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
               AND EXISTS (SELECT 1 FROM run_events e WHERE e.run_id=r.id AND e.session_id=r.session_id AND e.type='child_supervisor') ORDER BY r.id`)
               .all(id) as RunRow[];
             for (const row of rows) {
-              const record = await readDurableRun(db, row, checkouts, options.config.machineId);
+              const record = await readDurableRun(db, row, scratchRoots, options.config.machineId);
               if (record?.binding) bindings.push(record.binding);
             }
           } finally { db.close(); }
@@ -429,7 +435,7 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       }
       return bindings;
     },
-    async withHostedRun(id, binding, { files, checkouts }, readWithin, attempt) {
+    async withHostedRun(id, binding, { files, scratchRoots }, readWithin, attempt) {
       for (const [file, location] of files) {
         let opening: ReturnType<typeof openRunStore> | undefined;
         let db: Db | undefined;
@@ -446,7 +452,7 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
           const read = () => find.get(id, binding.runId) as RunRow | undefined;
           const row = read();
           // The private state binds the run to this exact store, not just this run ID.
-          if (!row || !isDeepStrictEqual((await readWithin(() => readDurableRun(db, row, checkouts, options.config.machineId)))?.binding, binding)) continue;
+          if (!row || !isDeepStrictEqual((await readWithin(() => readDurableRun(db, row, scratchRoots, options.config.machineId)))?.binding, binding)) continue;
           await attempt(() => cancelHostedRun(db, options.globalDb, row, read));
           return true;
         } finally { db.close(); }
@@ -454,14 +460,14 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       return false;
     },
     async settleRuns(id, proveAbsent) {
-      const { files, checkouts, blockers } = await sessionWorkLocations(id, options);
+      const { files, scratchRoots, blockers } = await sessionWorkLocations(id, options);
       for (const [file, store] of files) {
         try {
           const db = await openRunStore(file, store, options, true);
           if (!db) continue;
           try {
             const pending = await reapStoppedSessionRuns({ db, globalDb: options.globalDb, sessionId: id,
-              proveAbsent: async row => proveAbsent(row, await readDurableRun(db, row, checkouts, options.config.machineId)),
+              proveAbsent: async row => proveAbsent(row, await readDurableRun(db, row, scratchRoots, options.config.machineId)),
             });
             for (const runId of pending.blockers) blockers.push(check(`Subagent run ${safeId(runId)} has no verified absence.`));
           } finally { db.close(); }

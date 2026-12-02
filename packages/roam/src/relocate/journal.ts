@@ -1,11 +1,18 @@
-import { isAbsolute } from "node:path";
+import { createHash } from "node:crypto";
+import { isAbsolute, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
+import type { StoreLink } from "@spider/db-core/roam/store-links";
 import type { MachineId, JsonObject } from "@spider/db-core/roam/types";
-import { storeScope } from "@spider/db-core/roam/codec";
+import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { isMachineId } from "../machine-id";
 import type { Journal } from "../contracts";
+import type { StoreCut } from "../move-store-cuts";
+import { parseMoveStores, type MoveTargetRequest, type NativeOrigin } from "./folder-registry";
+import { parseLogicalPath, type FolderIdentity } from "./logical-path";
+import { decodeManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
-import type { InstalledSession, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionPlacement } from "./types";
+import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionPlacement } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
   const credentialLabel = /(?:^|[^a-z0-9])(?:passwords?|passwd|auth(?:entication|orization)?|bearer|basic|cookies?|credentials?|tokens?|secrets?|(?:api|access|private)[ _-]?key)(?=$|[^a-z0-9])/iu;
@@ -39,6 +46,11 @@ export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.getPrototypeOf(value) !== Object.prototype) throw new Error("Invalid v0 object");
   return value as Record<string, unknown>;
 }
+export function fields(value: unknown, ...keys: string[]): Record<string, unknown> {
+  const row = object(value);
+  if (Object.keys(row).length !== keys.length || keys.some(key => !Object.hasOwn(row, key))) throw new Error("Invalid move record fields");
+  return row;
+}
 export function text(value: unknown): asserts value is string {
   if (typeof value !== "string" || !value || value.length > 4096 || /[\x00-\x1f\x7f]/.test(value)) throw new Error("Invalid v0 text");
 }
@@ -55,19 +67,82 @@ export function parseHome(value: unknown): RelocateHome {
   else if (!["running", "stopped"].includes(h.state as string) || h.destination !== null) throw new Error("Invalid v0 home");
   return value as RelocateHome;
 }
-export function parsePlacement(value: unknown): SessionPlacement {
-  const p = object(value); text(p.sessionId); machine(p.machineId); machine(p.historyMachine); text(p.repoKey); text(p.workspaceId);
+function canonicalPath(value: unknown): asserts value is string {
+  path(value);
+  if (resolve(value as string) !== value) throw new Error("Invalid move path");
+}
+const decimal = (value: unknown): boolean => typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value);
+export function parseFolderIdentity(value: unknown): FolderIdentity {
+  const f = fields(value, "path", "dev", "ino"); canonicalPath(f.path);
+  if (!decimal(f.dev) || !decimal(f.ino) || f.ino === "0") throw new Error("Invalid move folder identity");
+  return value as FolderIdentity;
+}
+export function parseNativeOrigin(value: unknown): NativeOrigin {
+  const o = fields(value, "machineId", "folder", "file"); machine(o.machineId); parseFolderIdentity(o.folder); canonicalPath(o.file);
+  return value as NativeOrigin;
+}
+export function parseMoveId(value: unknown): asserts value is RelocateId {
+  if (typeof value !== "string" || !value.startsWith("v0-") || !isRoamUuid(value.slice(3))) throw new Error("Invalid move ID");
+}
+function pathSessionId(value: unknown): void {
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value)) throw new Error("Invalid move session ID");
+}
+export function parseMoveTarget(value: unknown): MoveTargetRequest {
+  const r = object(value);
+  fields(value, "moveId", "sessionId", "sourceMachine", "expectedEpoch", "logicalPath", "stores",
+    ...(Object.hasOwn(r, "verifiedHubProject") ? ["verifiedHubProject"] : []));
+  parseMoveId(r.moveId); pathSessionId(r.sessionId); machine(r.sourceMachine); integer(r.expectedEpoch, 1);
+  parseMoveStores(r.stores); parseLogicalPath(r.logicalPath);
+  if (Object.hasOwn(r, "verifiedHubProject")) parseLogicalPath(r.verifiedHubProject);
+  return value as MoveTargetRequest;
+}
+export function parsePlacementV1(value: unknown): PlacementV1 {
+  const p = fields(value, "version", "sessionId", "machineId", "historyMachine", "logicalPath", "cwd", "file", "stores", "nativeOrigin");
+  if (p.version !== 1) throw new Error("Invalid move placement version");
+  pathSessionId(p.sessionId); machine(p.machineId); machine(p.historyMachine); canonicalPath(p.cwd); canonicalPath(p.file);
+  if (p.logicalPath !== null) parseLogicalPath(p.logicalPath);
+  parseMoveStores(p.stores);
+  if (p.nativeOrigin !== null) {
+    const o = parseNativeOrigin(p.nativeOrigin);
+    if (o.machineId !== p.machineId || o.folder.path !== p.cwd || o.file !== p.file) throw new Error("Conflicting native origin");
+  }
+  return value as PlacementV1;
+}
+export function parseLegacyPlacement(value: unknown): LegacySessionPlacement {
+  const p = object(value);
+  if (p.version !== undefined) throw new Error("Not a legacy placement"); text(p.sessionId); machine(p.machineId); machine(p.historyMachine); text(p.repoKey); text(p.workspaceId);
   path(p.repository); path(p.cwd); path(p.file);
   if (!Array.isArray(p.stores) || !p.stores.length || new Set(p.stores).size !== p.stores.length) throw new Error("Invalid v0 stores");
   p.stores.forEach(storeScope);
-  return value as SessionPlacement;
+  return value as LegacySessionPlacement;
 }
-export function parsePlan(value: unknown): RelocatePlan {
+export function parsePlacement(value: unknown): SessionPlacement {
+  return object(value).version === 1 ? parsePlacementV1(value) : parseLegacyPlacement(value);
+}
+export function parseMoveHome(value: unknown): RelocateHome {
+  return decodeManagedHome(fields(value, "sessionId", "machineId", "epoch", "state", "destination", "moveId", "updatedAt"));
+}
+export function parseContextPlan(value: unknown): ContextRelocatePlan {
+  const p = fields(value, "version", "moveId", "source", "sourcePlacement", "destinationPlacement", "startedAt");
+  if (p.version !== 1) throw new Error("Invalid context move version");
+  parseMoveId(p.moveId); integer(p.startedAt);
+  const h = parseMoveHome(p.source), s = parsePlacementV1(p.sourcePlacement), d = parsePlacementV1(p.destinationPlacement);
+  if (h.state === "moving" || h.epoch > Number.MAX_SAFE_INTEGER - 2 || h.sessionId !== s.sessionId || s.sessionId !== d.sessionId ||
+      h.machineId !== s.machineId || s.machineId === d.machineId || s.historyMachine !== d.historyMachine ||
+      !s.logicalPath || !isDeepStrictEqual(s.logicalPath, d.logicalPath) || !isDeepStrictEqual(s.stores, d.stores))
+    throw new Error("Invalid context move plan");
+  return value as ContextRelocatePlan;
+}
+export function parseLegacyPlan(value: unknown): LegacyRelocatePlan {
   const p = object(value); text(p.moveId); if (!(p.moveId as string).startsWith("v0-")) throw new Error("Invalid v0 move");
-  const h = parseHome(p.source), s = parsePlacement(p.sourcePlacement), d = parsePlacement(p.destinationPlacement);
+  const h = parseHome(p.source), s = parseLegacyPlacement(p.sourcePlacement), d = parseLegacyPlacement(p.destinationPlacement);
   if (h.state === "moving" || h.sessionId !== s.sessionId || s.sessionId !== d.sessionId || h.machineId !== s.machineId || s.machineId === d.machineId || s.repoKey !== d.repoKey || s.workspaceId !== d.workspaceId || s.historyMachine !== d.historyMachine) throw new Error("Invalid relocate plan");
   strings(p.destinationPrerequisites); integer(p.startedAt);
-  return value as RelocatePlan;
+  if (p.version !== undefined) throw new Error("Not a legacy move plan");
+  return value as LegacyRelocatePlan;
+}
+export function parsePlan(value: unknown): RelocatePlan {
+  return object(value).version === 1 ? parseContextPlan(value) : parseLegacyPlan(value);
 }
 function manifest(value: unknown): void {
   const m = object(value); path(m.file); text(m.sessionId); path(m.cwd); text(m.leaf); integer(m.size); text(m.artifactId);
@@ -80,7 +155,7 @@ function artifact(value: unknown): void {
   a.chunks.forEach((value, index) => { const c = object(value); if (c.index !== index) throw new Error("Invalid chunk index"); integer(c.rawLength, 1); if (typeof c.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(c.sha256)) throw new Error("Invalid chunk hash"); length += c.rawLength; });
   if (length !== a.byteLength) throw new Error("Invalid artifact length");
 }
-export function parseCaptured(value: unknown): RelocateCheckpoint["captured"] & {} {
+export function parseCaptured(value: unknown): CapturedSession {
   const c = object(value); manifest(c.session); artifact(c.transcriptArtifact); artifact(c.bundleArtifact);
   const w = object(c.workspace); path(w.root); text(w.repoKey); text(w.workspaceId); text(w.moveId); text(w.head); nullableText(w.branch); text(w.indexTree); text(w.workingTree);
   if (w.stage !== "final" || !["sha1", "sha256"].includes(w.objectFormat as string)) throw new Error("Invalid snapshot");
@@ -89,20 +164,105 @@ export function parseCaptured(value: unknown): RelocateCheckpoint["captured"] & 
   const n = object(w.normalization); nullableText(n.autocrlf); nullableText(n.eol);
   const s = object(w.sparse); if (typeof s.enabled !== "boolean" || !(s.cone === null || typeof s.cone === "boolean")) throw new Error("Invalid sparse state");
   const b = object(w.bundle); if (b.kind !== "ready") throw new Error("Unbundled snapshot"); text(b.artifactId); integer(b.byteLength);
-  return value as RelocateCheckpoint["captured"] & {};
+  return value as CapturedSession;
+}
+export function parseStoreCuts(value: unknown, placement: PlacementV1, sender: MachineId): readonly StoreCut[] {
+  if (!Array.isArray(value) || value.length !== placement.stores.length) throw new Error("Missing move store cuts");
+  for (const [i, raw] of value.entries()) {
+    const cut = fields(raw, "key", "sender", "streamId", "through");
+    if (cut.key !== placement.stores[i] || cut.sender !== sender || !isRoamUuid(cut.streamId)) throw new Error("Invalid move store cut identity");
+    integer(cut.through);
+  }
+  return value as readonly StoreCut[];
+}
+export const sessionArtifactForMove = (moveId: RelocateId): string => `session-${createHash("sha256").update(moveId).digest("hex")}`;
+export function parseContextCapture(value: unknown, plan: ContextRelocatePlan): ContextCapturedSession {
+  const c = fields(value, "session", "transcriptArtifact", "sourceCuts");
+  const session = fields(c.session, "file", "sessionId", "cwd", "leaf", "size", "sha256", "historySha256", "artifactId");
+  const transcript = fields(c.transcriptArtifact, "kind", "id", "byteLength", "sha256", "chunks");
+  manifest(session); artifact(transcript);
+  const source = plan.sourcePlacement;
+  if (transcript.kind !== "session" || transcript.id !== sessionArtifactForMove(plan.moveId) || session.sessionId !== source.sessionId ||
+      session.file !== source.file || session.cwd !== source.cwd || session.artifactId !== transcript.id ||
+      session.size !== transcript.byteLength || session.sha256 !== transcript.sha256)
+    throw new Error("Capture does not match the move's source transcript");
+  parseStoreCuts(c.sourceCuts, source, source.machineId);
+  return value as ContextCapturedSession;
+}
+export function parseMoveStoreLinks(value: unknown, placement: PlacementV1): readonly [StoreLink, StoreLink] {
+  if (!Array.isArray(value) || value.length !== placement.stores.length) throw new Error("Missing move store locators");
+  for (const [i, raw] of value.entries()) {
+    const link = fields(raw, "key", "file", "storage", "machineId", "streamId", "dev", "ino");
+    canonicalPath(link.file);
+    if (link.key !== placement.stores[i] || link.machineId !== placement.machineId || !isRoamUuid(link.streamId) ||
+        !decimal(link.dev) || !decimal(link.ino) || link.ino === "0" || link.storage !== (placement.nativeOrigin ? "native" : "private"))
+      throw new Error("Move store locator has a different identity");
+  }
+  return value as unknown as readonly [StoreLink, StoreLink];
+}
+export function parseArrivalProof(value: unknown, placement: PlacementV1, cuts?: readonly StoreCut[]): ArrivalStoreProof {
+  const proof = fields(value, "stores", "sessionId", "originMachine");
+  if (proof.sessionId !== placement.sessionId || proof.originMachine !== placement.historyMachine || !Array.isArray(proof.stores))
+    throw new Error("Arrival proof has different session identity");
+  const observedStores = proof.stores.map(raw => {
+    const { cursor, ...link } = object(raw);
+    return { cursor, link };
+  });
+  parseMoveStoreLinks(observedStores.map(row => row.link), placement);
+  const cursors = observedStores.map(row => row.cursor);
+  const sender = cuts?.[0]?.sender ?? object(cursors[0]).sender;
+  machine(sender);
+  if (sender === placement.machineId) throw new Error("Arrival proof cursor has a local sender");
+  const observed = parseStoreCuts(cursors, placement, sender as string);
+  if (cuts && observed.some((cursor, i) => cursor.streamId !== cuts[i].streamId || cursor.through < cuts[i].through))
+    throw new Error("Arrival proof is below the move cuts");
+  return value as ArrivalStoreProof;
+}
+export function parseContextInstall(value: unknown, plan: ContextRelocatePlan, captured: ContextCapturedSession,
+  cuts: readonly StoreCut[]): InstalledSession & { proof: ArrivalStoreProof } {
+  const i = fields(value, "placement", "session", "proof"), expected = plan.destinationPlacement;
+  const placement = parsePlacementV1(i.placement);
+  if (!isDeepStrictEqual(placement, expected)) throw new Error("Install placement does not match the plan");
+  manifest(i.session);
+  const session = object(i.session);
+  if (session.file !== expected.file || session.cwd !== expected.cwd || session.sessionId !== expected.sessionId || session.artifactId !== plan.moveId ||
+      session.leaf !== captured.session.leaf || session.historySha256 !== captured.session.historySha256)
+    throw new Error("Installed transcript differs from the frozen transcript");
+  parseArrivalProof(i.proof, expected, cuts);
+  return value as InstalledSession & { proof: ArrivalStoreProof };
 }
 export function parseCheckpoint(value: unknown): RelocateCheckpoint {
   const c = object(value), p = parsePlan(c.plan);
   if (!Array.isArray(c.completed) || c.completed.some((s, i) => s !== steps[i])) throw new Error("Invalid checkpoint order");
-  if (c.captured !== null) { const captured = parseCaptured(c.captured); if (captured.workspace.moveId !== p.moveId || captured.session.sessionId !== p.source.sessionId) throw new Error("Mismatched capture"); }
-  if (c.installed !== null) {
-    const installed = object(c.installed); parsePlacement(installed.placement); manifest(installed.session);
-    if (installed.workspaceConfigChanges !== undefined) parseWorkspaceConfigChanges(installed.workspaceConfigChanges);
+  if (p.version === 1) {
+    fields(c, "version", "plan", "completed", "captured", "installed", "terminal", "result", "destinationCuts");
+    if (c.version !== 1 || !Array.isArray(c.destinationCuts)) throw new Error("Invalid context move checkpoint");
+    const captured = c.captured === null ? null : parseContextCapture(c.captured, p);
+    const cuts = c.destinationCuts.length ? parseStoreCuts(c.destinationCuts, p.destinationPlacement, p.source.machineId) : [];
+    if (cuts.length && !captured || !!captured !== c.completed.includes("pull-source") ||
+        c.completed.includes("push-destination") && !cuts.length || (c.installed !== null) !== c.completed.includes("install-destination"))
+      throw new Error("Move checkpoint is missing transfer evidence");
+    if (c.installed !== null) {
+      if (!captured || !cuts.length) throw new Error("Missing arrival cuts");
+      parseContextInstall(c.installed, p, captured, cuts);
+    }
+  } else {
+    if (c.captured !== null) { const captured = parseCaptured(c.captured); if (captured.workspace.moveId !== p.moveId || captured.session.sessionId !== p.source.sessionId) throw new Error("Mismatched capture"); }
+    if (c.installed !== null) {
+      const installed = object(c.installed); parseLegacyPlacement(installed.placement); manifest(installed.session);
+      if (installed.workspaceConfigChanges !== undefined) parseWorkspaceConfigChanges(installed.workspaceConfigChanges);
+    }
   }
   nullableText(c.terminal);
   if (c.result !== null) {
     const r = object(c.result), h = parseHome(r.home);
     if (h.sessionId !== p.source.sessionId) throw new Error("Invalid relocate result");
+    if (p.version === 1) {
+      const final = r.disposition === "undone" ? p.sourcePlacement : p.destinationPlacement;
+      if (r.moveId !== p.moveId || h.moveId !== p.moveId || h.epoch !== p.source.epoch + 2 || h.updatedAt !== p.startedAt ||
+          h.machineId !== final.machineId || h.state !== p.source.state || (h.state === "running" && !isDeepStrictEqual(r.placement, final)))
+        throw new Error("Context move result does not match the saved plan");
+    }
     if (h.state === "stopped") {
       if (r.moveId !== p.moveId || h.moveId !== p.moveId || !["relocated", "undone"].includes(r.disposition as string)) throw new Error("Invalid relocate result");
     } else {
@@ -162,7 +322,9 @@ export function createRelocateJournal(journal: Journal, hubMachineId: MachineId)
       const previous = load(plan.moveId);
       if (previous && canonical(previous) === canonical(checkpoint)) return;
       if (begun.kind === "done") throw new Error("Relocate operation already completed");
-      if (previous && (canonical(previous.plan) !== canonical(plan) || previous.completed.length > checkpoint.completed.length)) throw new Error("Conflicting checkpoint");
+      if (previous && (canonical(previous.plan) !== canonical(plan) || previous.completed.length > checkpoint.completed.length ||
+          plan.version === 1 && ((previous.destinationCuts?.length && canonical(previous.destinationCuts) !== canonical(checkpoint.destinationCuts)) ||
+            previous.captured && canonical(previous.captured) !== canonical(checkpoint.captured)))) throw new Error("Conflicting checkpoint");
       journal.record(plan.moveId,"relocate-checkpoint",json({checkpoint,timing}));
       if (checkpoint.result) journal.record(plan.moveId,"done",json({result:checkpoint.result}));
     },

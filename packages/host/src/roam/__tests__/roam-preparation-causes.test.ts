@@ -3,9 +3,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { dirname, join } from "node:path";
 import { migrate, openDb, paths } from "@spider/db-core";
+import * as nativePaths from "../../../../db-core/src/native-paths";
 import * as repoMap from "@spider/db-core/roam/repo-map";
 import { readLocal } from "@spider/db-core/roam/local-state";
-import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
+import { scratchDbPath } from "@spider/db-core/testutil";
 import { parseConfig } from "@spider/roam/config";
 import { main as roamCli } from "@spider/roam/cli";
 import type { Peer, Transport } from "@spider/roam/contracts";
@@ -57,7 +58,14 @@ function fixture(failure: Failure, participant = false) {
   db.prepare("UPDATE roam_meta SET store_key='global',capture_enabled=1 WHERE id=1").run();
   const config = parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture.service" });
   const journal = openJournal(join(root, "roam", "journal.db"));
-  const worktree = failure === "success" || failure === "fresh" ? createReplica("worktree", BOX) : null;
+  const worktree = failure === "success" || failure === "fresh" ? (() => {
+    const state = join(root, ".spider"), storeKey = "worktree:fixture-repo:fixture-workspace" as const;
+    mkdirSync(state);
+    const db = openDb(join(state, "project.db"));
+    migrate(db, "worktree", { machineId: BOX, globalRoot: root });
+    db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(storeKey);
+    return { db, storeKey };
+  })() : null;
   if (failure === "freeze") openFreezeJournal(join(root, "roam", "journal.db")).beginFreeze(SESSION, "move-1", 1);
   const manager = failure === "fresh" ? SessionManager.create(root, join(root, "sessions"), { id: SESSION }) : undefined;
   const file = manager?.getSessionFile() ?? join(root, "session.jsonl");
@@ -89,7 +97,7 @@ function fixture(failure: Failure, participant = false) {
     lock: async () => async () => {}, setupDiagnostic: (id, value) => recordMoveSetupFailure(db, id, value),
   };
   const gate = registerAdmission(host.pi as never, ports);
-  cleanups.push(async () => { await gate.close(); db.close(); worktree?.close(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(async () => { await gate.close(); db.close(); worktree?.db.close(); rmSync(root, { recursive: true, force: true }); });
   const start = async () => { for (const handler of host.hooks.get("session_start") ?? []) await handler({}, host.ctx); };
   return { db, root, gate, start, worktree, manager, file, bumpCapture: () => { revision++; } };
 }
@@ -148,7 +156,7 @@ it("changes the production discovery revision when a fresh file first persists",
   writeFileSync(join(directory, "config.json"), JSON.stringify(parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB,
     coreUnit: "fixture.service" })), { mode: 0o600 });
   writeFileSync(join(directory, "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
-  vi.spyOn(paths, "projectRoot").mockReturnValue(dirname(f.worktree!.db.raw.name));
+  vi.spyOn(nativePaths, "discoverGit").mockImplementation(root => ({ root, checkedAt: 0, fingerprint: "fixture" }));
   const host = createHostSessionFixture({ cwd: f.root, sessionId: SESSION, sessionManager: f.manager });
   const ports = createAdmissionPorts();
   ports.setContext(host.ctx as never);
@@ -210,7 +218,7 @@ it("classifies a production repository mapping failure through admission", async
   chmodSync(roam, 0o700);
   writeFileSync(join(roam, "config.json"), JSON.stringify(parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture.service" })), { mode: 0o600 });
   writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
-  vi.spyOn(paths, "projectRoot").mockImplementation(cwd => join(cwd, ".spider"));
+  vi.spyOn(nativePaths, "discoverGit").mockImplementation(root => ({ root, checkedAt: 0, fingerprint: "fixture" }));
   vi.spyOn(repoMap, "resolveRepositoryKey").mockImplementation(() => { throw new Error("Non-Git repositories require an explicit map /home/fixture/private"); });
   const host = createHostSessionFixture({ cwd: f.root, sessionId: SESSION, sessionFile: join(f.root, "session.jsonl") });
   const ports: AdmissionPorts = { expectedEpoch: null, localMachine: async () => BOX, knownParticipant: () => false, warnOnce() {},

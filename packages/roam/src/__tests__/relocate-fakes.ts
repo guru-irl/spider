@@ -2,7 +2,7 @@ import { expect } from "vitest";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { SessionManifest } from "../contracts";
 import type {
-  CapturedSession, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePlan,
+  CapturedSession, RelocateCheckpoint, RelocateHome, RelocateId, LegacyRelocatePlan, LegacySessionPlacement,
   RelocatePorts, RelocateRequest, RunningHome, SessionId, SessionPlacement, V0Refusal, V0Result,
 } from "../relocate/types";
 
@@ -19,7 +19,7 @@ export const running = (): RunningHome => ({
   sessionId, machineId: source, epoch: 1, state: "running", destination: null,
   moveId: null, updatedAt: 100,
 });
-export const placement = (machineId: MachineId): SessionPlacement => ({
+export const placement = (machineId: MachineId): LegacySessionPlacement => ({
   sessionId, machineId, repoKey: "repo", workspaceId: "workspace",
   repository: `/${machineId}/repo`, cwd: `/${machineId}/repo/sub`,
   file: `/${machineId}/session.jsonl`, stores: [], historyMachine: source,
@@ -28,7 +28,7 @@ function manifest(p: SessionPlacement, moveId: RelocateId): SessionManifest {
   return { file: p.file, sessionId, cwd: p.cwd, leaf: "leaf", size: 123,
     sha256: "a".repeat(64), historySha256: "b".repeat(64), artifactId: `${moveId}-session` };
 }
-function capture(plan: RelocatePlan): CapturedSession {
+function capture(plan: LegacyRelocatePlan): CapturedSession {
   return {
     session: manifest(plan.sourcePlacement, plan.moveId),
     workspace: {
@@ -164,6 +164,7 @@ export function ports(s: FakeState): RelocatePorts & {confirmPending: RelocatePo
       effect("lock-free");
     }),
     pullSource: async plan => perform("pull-source", () => {
+      if (plan.version === 1) throw new Error("This fixture models legacy capture only");
       expect(s.stopAcknowledged).toBe(true); expect(s.processes.size).toBe(0);
       if (!s.captures.has(plan.moveId)) {
         s.captures.set(plan.moveId, capture(plan)); s.snapshots.add(plan.moveId);

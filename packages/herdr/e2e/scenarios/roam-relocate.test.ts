@@ -3,7 +3,7 @@
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect } from 'vitest';
-import { openDb } from '@spider/db-core';
+import { openDb, openDbReadOnly } from '@spider/db-core';
 import { relocateFixture, type RelocateFixture } from '../fixtures/roam-relocate.js';
 import { verifyRelocatedTranscript } from '../fixtures/relocate-transcript.js';
 import { assertDistinctInodes, assertPiProjectStore, assertRelocatedCopy, waitForReplicatedHome } from '../fixtures/relocate-assertions.js';
@@ -27,6 +27,19 @@ const seed = [tool('hub-todo', { action: 'todo', op: 'add', text: hubTodo }), re
 function withDb<T>(file: string, run: (db: ReturnType<typeof openDb>) => T): T {
   const db = openDb(file, { fileMustExist: true });
   try { return run(db); } finally { db.close(); }
+}
+
+function reportSlowestMoveStep(fixture: RelocateFixture, variant: string): void {
+  const journal = openDbReadOnly(join(fixture.hub.root, 'roam', 'journal.db'));
+  try {
+    const slowest = journal?.prepare(`SELECT json_extract(result_json, '$.timing.step') AS step,
+      json_extract(result_json, '$.timing.elapsedMs') AS elapsedMs,
+      json_extract(result_json, '$.checkpoint.plan.source.machineId') AS source
+      FROM roam_operation_actions WHERE action='relocate-checkpoint' AND elapsedMs IS NOT NULL
+      ORDER BY elapsedMs DESC LIMIT 1`).get() as { step: string; elapsedMs: number; source: string } | undefined;
+    if (!slowest) console.info(`R18 ${variant}: no move step timing recorded`);
+    else console.info(`R18 ${variant}: slowest move step ${slowest.step} (${slowest.source === fixture.hub.id ? 'outbound' : 'return'}), ${Math.round(slowest.elapsedMs)} ms`);
+  } finally { journal?.close(); }
 }
 
 function toolResult(events: ObservedEvent[], callId: string): unknown {
@@ -153,6 +166,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     expect(afterHomeTurn.subarray(0, homeBytes.length)).toEqual(homeBytes);
     await suite.evidence('R18-relocate.json', { sessionId: id, outwardTranscript, returnTranscript, stores,
       owners: [source, away, reopened, returned], finalHome, boxHome: fixture.home(box) });
+    reportSlowestMoveStep(fixture, 'round trip');
   } finally { await fixture.close(); }
 }
 
@@ -168,6 +182,7 @@ async function immediateReturn(suite: Suite): Promise<void> {
     if (!home) throw new Error('final home is missing');
     await waitForReplicatedHome(() => fixture.home(box), home, deadline(20_000));
     expect(await fixture.owner(hub, back.terminal, id, back)).toMatchObject({ file: original.file, cwd: original.cwd });
+    reportSlowestMoveStep(fixture, 'immediate return');
   } finally { await fixture.close(); }
 }
 

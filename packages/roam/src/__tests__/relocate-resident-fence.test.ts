@@ -150,6 +150,20 @@ it.each([false, true])("fences an already resolved resident even with a stale so
   expect(f.events.indexOf("fence")).toBeLessThan(f.events.indexOf("initialize"));
 });
 
+it("marks only a same-machine first-home result as newly assigned", async () => {
+  const f = fixture();
+  const first = await relocate(sameMachine, f.p);
+  expect(first).toMatchObject({ ok: true, value: { disposition: "already-home", firstHomeAssigned: true } });
+  const again = await relocate(sameMachine, f.p);
+  expect(again).toMatchObject({ ok: true, value: { disposition: "already-home" } });
+  expect(again.ok && again.value).not.toHaveProperty("firstHomeAssigned");
+
+  const moving = fixture();
+  const moved = await relocate(request, moving.p);
+  expect(moved).toMatchObject({ ok: true, value: { disposition: "relocated" } });
+  expect(moved.ok && moved.value).not.toHaveProperty("firstHomeAssigned");
+});
+
 it("moves an already-homed session even when the source broker cannot fence", async () => {
   const s = state(), p = ports(s);
   p.fenceResident = async () => { throw new Error("source runs an old release"); };

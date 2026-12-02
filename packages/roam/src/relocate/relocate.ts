@@ -225,6 +225,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       let checkedFirst: RelocateCheckpoint | undefined;
       let firstMarkTiming: StartedTiming | undefined;
       let initialPlacement: SessionPlacement | undefined;
+      let firstHomeAssigned = false;
       if (!home) {
         const machineId = value(await ports.initialSource(request.sessionId));
         reportSource(machineId);
@@ -256,6 +257,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         if (!sameHome({ ...home, updatedAt: candidate.updatedAt }, candidate)) {
           refuse("home-conflict", "The initial session home changed during check.");
         }
+        firstHomeAssigned = true;
       }
       if (home.state === "running" && home.machineId === request.destinationMachine && home.moveId) {
         const pending = await loadCheckpoint(home);
@@ -315,14 +317,15 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         value(await ports.activate(home, placement));
         const localPid = await ports.unlabelledLocalRunner?.(home);
         if (localPid) return { ok: true, value: { moveId, home, placement,
-          terminal: `pid:${localPid}`, localPid, disposition: "already-home" } };
+          terminal: `pid:${localPid}`, localPid, disposition: "already-home", ...(firstHomeAssigned && { firstHomeAssigned: true as const }) } };
         step = "start-destination";
         entering(step);
         const started = await start(home, placement);
         step = "confirm";
         if (!started.confirmed) entering(step);
         const confirmed = started.confirmed ?? await confirm(home, placement);
-        return { ok: true, value: { moveId, home, placement, terminal: confirmed.terminal, disposition: "already-home" } };
+        return { ok: true, value: { moveId, home, placement, terminal: confirmed.terminal, disposition: "already-home",
+          ...(firstHomeAssigned && { firstHomeAssigned: true as const }) } };
       }
       let checkpoint: RelocateCheckpoint;
       if (home.state === "moving") {

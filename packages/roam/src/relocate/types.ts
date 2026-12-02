@@ -104,6 +104,7 @@ export interface RelocateSuccess {
   placement: SessionPlacement;
   terminal: string;
   disposition: "relocated" | "already-home" | "undone";
+  firstHomeAssigned?: true;
   // lane 3: adapters-I3
   branchRecovery?: { savedBranch: string; command: string };
   // lane 3: move-10

@@ -65,6 +65,7 @@ describe("negotiated intercom wire contract", () => {
     vi.resetModules();
     vi.doMock("./relay-protocol.js", () => ({ V0_INTERCOM_BYTES: 16 * 1024, V0_ASK_MAX_MS: 200 }));
     try {
+      // test-lessons-allow T5: Reload the codec after installing the mocked relay limits.
       const codec = await import("./roam-link.js");
       const ask = { ...delivery, delivery: "ask", timeoutMs: 200 };
       expect(codec.decodeBoxToHubLinkOperation(ask)).toEqual(ask);

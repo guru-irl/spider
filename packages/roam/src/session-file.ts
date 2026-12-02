@@ -229,7 +229,8 @@ function object(value: unknown): Record<string, unknown> | null {
 }
 function text(value: unknown): value is string { return typeof value === "string" && value.trim().length > 0; }
 function timestamp(value: unknown): value is string { return text(value) && Number.isFinite(Date.parse(value)); }
-function invalid(reason: string): never { throw new Error(`Invalid session file: ${reason}`); }
+class InvalidSessionFile extends Error {}
+function invalid(reason: string): never { throw new InvalidSessionFile(`Invalid session file: ${reason}`); }
 function segmentData(value: unknown): Segment {
   const data = object(value), parent = data?.parentRef === null ? null : object(data?.parentRef);
   if (!data || data.version !== 1 || !text(data.moveId) || !Number.isSafeInteger(data.epoch) ||
@@ -679,12 +680,29 @@ export async function installSession(manifest: SessionManifest, target: string, 
 interface ArrivalNoteInput {
   moveId: string; sessionId: string; epoch: number; timestamp: string; text: string; leaf: string;
 }
+export interface ArrivalNoteTarget extends Omit<ArrivalNoteInput, "leaf"> {
+  manifest: SessionManifest; file: string; cwd: string;
+}
+
+export type SessionNoteErrorCode = "invalid-input" | "body-not-preserved" | "size-limit" | "unsafe-destination" |
+  "transcript-conflict" | "owner-not-absent" | "lock-unavailable" | "io";
+export class SessionNoteError extends Error {
+  readonly code: SessionNoteErrorCode;
+  readonly retryable: boolean;
+  constructor(code: SessionNoteErrorCode, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "SessionNoteError";
+    this.code = code;
+    this.retryable = code === "owner-not-absent" || code === "lock-unavailable" || code === "io";
+  }
+}
 
 function arrivalNote(input: ArrivalNoteInput): { id: string; bytes: Buffer } {
-  artifactId(input.moveId);
+  try { artifactId(input.moveId); }
+  catch (error) { throw new SessionNoteError("invalid-input", "Invalid arrival move ID", { cause: error }); }
   if (!text(input.sessionId) || !/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(input.sessionId) ||
       !Number.isSafeInteger(input.epoch) || input.epoch < 1 || !timestamp(input.timestamp) ||
-      !text(input.text) || !text(input.leaf)) invalid("invalid arrival note");
+      !text(input.text) || !text(input.leaf)) throw new SessionNoteError("invalid-input", "Invalid arrival note");
   const id = hash(Buffer.from(JSON.stringify(["spider-roam-arrival", input.moveId, input.sessionId, input.epoch])));
   const entry = { type: "custom_message", customType: "spider-roam-arrival", content: input.text, display: true,
     details: { moveId: input.moveId, sessionId: input.sessionId, epoch: input.epoch },
@@ -704,7 +722,7 @@ function openArrivalDirectory(directory: string): number {
   for (const part of directory.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
     current = join(current, part);
     const stat = lstatSync(current);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) invalid("unsafe arrival directory");
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new SessionNoteError("unsafe-destination", "Unsafe arrival directory");
   }
   const named = lstatSync(directory);
   const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -712,7 +730,7 @@ function openArrivalDirectory(directory: string): number {
     const actual = fstatSync(fd), uid = typeof process.getuid === "function" ? process.getuid() : undefined;
     if (!actual.isDirectory() || actual.dev !== named.dev || actual.ino !== named.ino ||
         process.platform !== "win32" && ((uid !== undefined && actual.uid !== uid) || (actual.mode & 0o7777) !== 0o700)) {
-      invalid("unsafe arrival directory");
+      throw new SessionNoteError("unsafe-destination", "Unsafe arrival directory");
     }
     return fd;
   } catch (error) { closeSync(fd); throw error; }
@@ -722,7 +740,7 @@ function checkArrivalDirectory(directory: string, fd: number): void {
   const check = openArrivalDirectory(directory);
   try {
     const original = fstatSync(fd), current = fstatSync(check);
-    if (original.dev !== current.dev || original.ino !== current.ino) invalid("arrival directory changed");
+    if (original.dev !== current.dev || original.ino !== current.ino) throw new SessionNoteError("unsafe-destination", "Arrival directory changed");
   } finally { closeSync(check); }
 }
 
@@ -731,29 +749,50 @@ function syncArrivalDirectory(directory: string, fd: number): void {
   if (process.platform !== "win32") fsyncSync(fd);
 }
 
+function arrivalRegular(file: string): Stats | null {
+  try { return existingRegular(file); }
+  catch (error) {
+    if (error instanceof InvalidSessionFile) throw new SessionNoteError("unsafe-destination", "Unsafe arrival file", { cause: error });
+    throw error;
+  }
+}
+
+/** Check the installed bytes and note budget under both locks before committing. Do not write a note. */
+export function checkArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPorts): Promise<void> {
+  return runArrivalNote(input, ports, false);
+}
+
 /**
- * The caller persists timestamp and text before committing the destination home.
- * The manifest describes the installed bytes before the note, including the selected leaf.
+ * Publish the note after commit. Use the same timestamp and text saved for the pre-commit check.
+ * Stage and install the transcript with preserveBody. The manifest includes the selected leaf.
  */
-export async function finalizeArrivalNote(
-  input: { manifest: SessionManifest; file: string; cwd: string; moveId: string; sessionId: string; epoch: number; timestamp: string; text: string },
-  ports: SessionInstallPorts,
-): Promise<void> {
+export function finalizeArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPorts): Promise<void> {
+  return runArrivalNote(input, ports, true);
+}
+
+async function runArrivalNote(input: ArrivalNoteTarget, ports: SessionInstallPorts, publish: boolean): Promise<void> {
   const { manifest, file, cwd, moveId, sessionId } = input;
-  if (!isAbsolute(file) || resolve(file) !== file || !isAbsolute(cwd) || manifest.sessionId !== sessionId ||
-      manifest.artifactId !== moveId || manifest.cwd !== cwd) invalid("invalid arrival destination or identity");
+  if (!manifest || !text(file) || !isAbsolute(file) || resolve(file) !== file || !text(cwd) || !isAbsolute(cwd) ||
+      manifest.sessionId !== sessionId || manifest.artifactId !== moveId || manifest.cwd !== cwd) {
+    throw new SessionNoteError("invalid-input", "Invalid arrival destination or identity");
+  }
+  if (ports.preserveBody !== true) throw new SessionNoteError("body-not-preserved", "Stage and install the transcript with its body preserved");
   const note = arrivalNote({ ...input, leaf: manifest.leaf });
   const limits = ports.limits ?? DEFAULT_LIMITS, size = manifest.size + note.bytes.length;
   if (!Number.isSafeInteger(manifest.size) || manifest.size <= 0 || !Number.isSafeInteger(size) ||
       !Number.isSafeInteger(limits.sessionBytes) || limits.sessionBytes <= 0 || size > limits.sessionBytes) {
-    invalid("arrival note exceeds session size limit");
+    throw new SessionNoteError("size-limit", "Arrival note exceeds the session size limit");
   }
-  await ports.withBothLocks(sessionId, async () => {
+  let entered = false;
+  const effect = async () => {
+    entered = true;
     const directory = dirname(file), dir = openArrivalDirectory(directory);
     try {
-      if ((await ports.ownership()).kind !== "absent") invalid("destination owner is live or uncertain");
-      const target = existingRegular(file);
-      if (!target || process.platform !== "win32" && (target.mode & 0o7777) !== 0o600) invalid("installed session is missing or unsafe");
+      if ((await ports.ownership()).kind !== "absent") throw new SessionNoteError("owner-not-absent", "Destination owner is live or uncertain");
+      const target = arrivalRegular(file);
+      if (!target || process.platform !== "win32" && (target.mode & 0o7777) !== 0o600) {
+        throw new SessionNoteError("unsafe-destination", "Installed session is missing or unsafe");
+      }
       const scan = scanSession(file, sessionId, manifest.leaf, limits);
       const matchesNote = (candidate: SessionScan, path: string): boolean =>
         candidate.header.cwd === cwd && candidate.manifest.size === size && candidate.lastEntry.id === note.id &&
@@ -761,32 +800,53 @@ export async function finalizeArrivalNote(
         digestRange(path, candidate.headerBytes, manifest.size) === manifest.historySha256 &&
         digestRange(path, manifest.size, size) === hash(note.bytes);
       if (matchesNote(scan, file)) {
-        syncArrivalDirectory(directory, dir);
+        if (publish) syncArrivalDirectory(directory, dir);
         return;
       }
-      if (scan.header.cwd !== cwd || scan.manifest.size !== manifest.size || scan.manifest.sha256 !== manifest.sha256 ||
-          scan.manifest.historySha256 !== manifest.historySha256) invalid("installed session or arrival note changed");
-      if (scan.parents.has(note.id)) invalid("arrival identity already exists");
+      if (scan.header.cwd !== cwd || scan.manifest.size !== manifest.size || scan.manifest.sha256 !== manifest.sha256) {
+        throw new SessionNoteError("transcript-conflict", "Installed session or arrival note changed");
+      }
+      if (scan.manifest.historySha256 !== manifest.historySha256) {
+        if (scan.lastSegment?.moveId === moveId && scan.lastSegmentLineStart === scan.lastLineStart && scan.lastEntry.id === manifest.leaf &&
+            digestRange(file, scan.headerBytes, scan.lastLineStart) === manifest.historySha256) {
+          throw new SessionNoteError("body-not-preserved", "Installed transcript contains a legacy segment for this move");
+        }
+        throw new SessionNoteError("transcript-conflict", "Installed session body changed");
+      }
+      if (scan.parents.has(note.id)) throw new SessionNoteError("transcript-conflict", "Arrival identity already exists");
+      if (!publish) return;
       const temporary = join(directory, `.${randomUUID()}.arrival-part`);
       try {
         copyVerified(file, temporary, manifest.size, manifest.sha256);
         const output = openSync(temporary, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
         try { writeAll(output, note.bytes); fsyncSync(output); } finally { closeSync(output); }
         const prepared = scanSession(temporary, sessionId, manifest.leaf, limits);
-        if (!matchesNote(prepared, temporary)) invalid("prepared arrival verification failed");
+        if (!matchesNote(prepared, temporary)) throw new SessionNoteError("transcript-conflict", "Prepared arrival did not match");
         syncArrivalDirectory(directory, dir);
-        if ((await ports.ownership()).kind !== "absent") invalid("destination owner is live or uncertain");
-        const current = existingRegular(file);
-        if (!current || current.dev !== target.dev || current.ino !== target.ino) invalid("installed session changed");
+        if ((await ports.ownership()).kind !== "absent") throw new SessionNoteError("owner-not-absent", "Destination owner is live or uncertain");
+        const current = arrivalRegular(file);
+        if (!current || current.dev !== target.dev || current.ino !== target.ino) {
+          throw new SessionNoteError("transcript-conflict", "Installed session changed");
+        }
         const checked = scanSession(file, sessionId, manifest.leaf, limits);
         if (checked.manifest.size !== manifest.size || checked.manifest.sha256 !== manifest.sha256 ||
-            checked.manifest.historySha256 !== manifest.historySha256) invalid("installed session changed");
+            checked.manifest.historySha256 !== manifest.historySha256) throw new SessionNoteError("transcript-conflict", "Installed session changed");
         checkArrivalDirectory(directory, dir);
         renameSync(temporary, file);
         syncArrivalDirectory(directory, dir);
         const published = scanSession(file, sessionId, manifest.leaf, limits);
-        if (!matchesNote(published, file)) invalid("published arrival verification failed");
+        if (!matchesNote(published, file)) throw new SessionNoteError("transcript-conflict", "Published arrival did not match");
       } finally { if (existsSync(temporary)) unlinkSync(temporary); }
     } finally { closeSync(dir); }
-  });
+  };
+  try { await ports.withBothLocks(sessionId, effect); }
+  catch (error) {
+    if (error instanceof SessionNoteError) throw error;
+    if (!entered) throw new SessionNoteError("lock-unavailable", "Arrival locks are unavailable", { cause: error });
+    if (error instanceof InvalidSessionFile) throw new SessionNoteError("transcript-conflict", error.message, { cause: error });
+    if (["ENOENT", "ENOTDIR", "ELOOP", "EISDIR"].includes((error as NodeJS.ErrnoException | null)?.code ?? "")) {
+      throw new SessionNoteError("unsafe-destination", "Arrival path is missing or unsafe", { cause: error });
+    }
+    throw new SessionNoteError("io", "Could not read or write the arrival note", { cause: error });
+  }
 }

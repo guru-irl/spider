@@ -134,7 +134,7 @@ function openRegistryReadOnly(options: CatalogReadOptions = {}): Db | undefined 
 }
 export const openGlobalReadOnly = (options?: StoreOpenOptions): Db | undefined => openRegistryReadOnly(options);
 /** Native roaming links and stale-link fallback require a known non-box role. */
-export function readLocalRoamMachineRole(root = paths.globalRoot): ReturnType<typeof readRoamMachineRole> {
+export function readLocalRoamMachineRole(root: string = paths.globalRoot): ReturnType<typeof readRoamMachineRole> {
   try {
     const db = root === paths.globalRoot ? openGlobalReadOnly() : openDbReadOnly(join(root, "spider.db"));
     try { return readRoamMachineRole(db, root); }

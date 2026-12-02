@@ -38,6 +38,12 @@
       "upstreamHash": null
     },
     {
+      "path": "broker/remote-inbound.ts",
+      "task": "3.6a-5",
+      "reason": "Apply broker-local inbound policy and origin limits and append bounded metadata records.",
+      "upstreamHash": null
+    },
+    {
       "path": "broker/resident-admission.ts",
       "task": "3.6a",
       "reason": "Read local home and admission records for live intercom endpoint pins.",
@@ -78,6 +84,12 @@
       "task": "3.6e",
       "reason": "Use the configured agent directory and refuse to replace occupied or legacy broker endpoints.",
       "upstreamHash": "63b22e961bf23c5ead19084be6defe4a8c63ee4e614eebf2cb79897b16bfd673"
+    },
+    {
+      "path": "config.ts",
+      "task": "3.6a-5",
+      "reason": "Read receiving broker policy independently from session turn triggering.",
+      "upstreamHash": "417327a3d3c8da26f10a6516e74f397ba26664115f1323c3752ccabc19ab678f"
     },
     {
       "path": "delivery-observation.ts",

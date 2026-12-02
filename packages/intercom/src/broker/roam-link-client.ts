@@ -15,7 +15,8 @@ import {
 type ResidentFenceRequest = ({ kind: "fenceResident" } | { kind: "unfenceResident" }) & { sessionId: string; fenceId: string };
 type DeliveryRequest = { kind: "deliver"; delivery: HubLinkDelivery };
 type WaitAskRequest = { kind: "waitAsk"; askId: string; asker: PinnedEndpoint; recipient: PinnedEndpoint; timeoutMs: number };
-type GrantRequest = { kind: "getReplyGrant"; askId: string; recipient: PinnedEndpoint };
+// Inspect during preparation. Consume only once the trusted carrier is handing off the reply.
+type GrantRequest = { kind: "getReplyGrant"; askId: string; recipient: PinnedEndpoint; consume?: true };
 export type LinkAskOutcome = { kind: "no_reply" | "unknown"; id: string }
   | { kind: "replied"; id: string; replyId: string; text: string; originLabel: string };
 export type LinkReplyGrant = { asker: PinnedEndpoint; recipient: PinnedEndpoint; remainingMs: number };
@@ -65,7 +66,9 @@ export function parsePrivateLinkRequest(value: unknown): LinkBrokerFrame | null 
       ? value as LinkBrokerFrame : null;
   }
   if (value.kind === "getReplyGrant") {
-    return exact(value, [...base, "askId", "recipient"]) && isLinkIdentifier(value.askId) && isPinnedEndpoint(value.recipient)
+    const consume = Object.hasOwn(value, "consume");
+    return exact(value, [...base, "askId", "recipient", ...(consume ? ["consume"] : [])]) &&
+      isLinkIdentifier(value.askId) && isPinnedEndpoint(value.recipient) && (!consume || value.consume === true)
       ? value as LinkBrokerFrame : null;
   }
   return parseLinkBrokerRequest(value);
@@ -91,6 +94,8 @@ function privateReply(value: unknown, request: Exclude<LinkBrokerRequest, { kind
     if (decoded?.kind === "result" && decoded.for === "deliver" && decoded.outcome.id === delivery.message.id)
       return { kind: "delivery", outcome: decoded.outcome };
   }
+  if (request.kind === "waitAsk" && value.kind === "refused" && value.code === "rate-limited" && exact(value, [...base, "code"]))
+    return { kind: "refused", code: "rate-limited" };
   if (request.kind === "waitAsk" && value.kind === "askResult" && exact(value, [...base, "outcome"])) {
     const outcome = value.outcome;
     if (!record(outcome) || outcome.id !== request.askId) return null;

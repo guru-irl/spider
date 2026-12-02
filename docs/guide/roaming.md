@@ -28,6 +28,12 @@ If the upgrade reports `pi-in-use`, it did not replace pi. On that box, run its 
 
 If the upgrade reports `pi <new> installed; the Spider release was not switched`, the box still uses the previous Spider release with the new pi. Fix the reported error and retry before enabling roaming. If the operation is pending, repeat it with the original options and operation ID. If the switch could not be confirmed, retry the same operation to establish which release is active.
 
+## Move a session off a box
+
+A departure does not need an approved arrival policy and does not wait for the install lock. Roam still verifies the saved folder and transcript and requires at least 2 GiB free on the filesystem that holds the box's roaming root. Moves onto the box still use its arrival policy, including blocked times, the free-space floor, and the install lock.
+
+Linux departure agents use nice 19 and idle I/O priority. If the configured install lock is held, Roam adds one line per departure step to `<box root>/roam/leave-events.log`. Each line contains the time, session ID, move ID, and lock path. If `ionice` is missing, Roam continues and records that in the same log. Only the box account can read the log.
+
 ## Forget and remove a box
 
 1. Before you retire the box, move every session home off it, including stopped homes. Use `spider roam status` on the hub to check those homes and any unfinished work. Wait for any sync with the box to finish before forgetting it. Wait for in-flight relocations to finish before removal.

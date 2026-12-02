@@ -391,6 +391,7 @@ git grep -nE 'mapWorkspace|resolveWorkspace|snapshotWorkspace|snapshotPrivateRef
 
 ## Spec corrections
 
+- The box transcript and its install backup belong in the box's enrollment-owned agent directory, which can be a sibling of the roaming root. They do not have to be inside the roaming root.
 - The references to `packages/roam/src/relocate/session-file.ts` name the wrong file. [`session-file.ts`](../../../packages/roam/src/session-file.ts#L621-L675) lives directly under `packages/roam/src/`. Task 1 extends its existing locks and publisher.
 - `worktreeRoot` currently promises a nonthrowing Git lookup. For associated box folders, that promise cannot include falling back on a failed DB proof. [`paths.ts`](../../../packages/db-core/src/paths.ts#L73-L101) currently does not use a catalog and [`openRepo`](../../../packages/db-core/src/registry.ts#L169-L178) takes a Git common-directory string, not a cwd. Task 5 matches folders before Git discovery, checks common-directory associations on discovery, and makes `openRepo` consume resolved info or resolve its string through the catalog. Only unmatched native lookups keep the old fallback.
 - The current `scoped-transfer.ts` is not a suitable direct replacement for production move sync: its [intent roster](../../../packages/roam/src/relocate/scoped-transfer.ts#L70-L110) rejects stopped sources, includes a global frame on push, and omits the repo on return. Tasks 2 and 8 use the production batch transport with exactly two store cuts. Preserve normal global home publication separately.

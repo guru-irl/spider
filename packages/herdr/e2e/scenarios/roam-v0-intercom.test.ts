@@ -29,13 +29,15 @@ const boxName = 'matching-helper';
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
 interface Message { id: string; content: { text: string } }
-interface Entry { type: string; customType?: string; details?: { message?: Message } }
+type PersistedMessage = Message & { origin?: { machineId: string; machineAlias: string; remote?: true } };
+interface Entry { type: string; customType?: string; details?: { message?: Message; from?: PersistedMessage['origin'] } }
 interface Call { kind: string; requestId: string; messageId?: string; targetId?: string; reply: string; correlatedDelivery: boolean; fault: 'drop' | 'wrong-id' | null }
 interface ToolResult { content: { text: string }[]; details: Record<string, unknown> }
 
-async function messages(file: string): Promise<Message[]> {
+async function messages(file: string): Promise<PersistedMessage[]> {
   return (await readFile(file, 'utf8')).split('\n').slice(0, -1).filter(Boolean).map(line => JSON.parse(line) as Entry)
-    .flatMap(row => row.type === 'custom_message' && row.customType === 'intercom_message' && row.details?.message ? [row.details.message] : []);
+    .flatMap(row => row.type === 'custom_message' && row.customType === 'intercom_message' && row.details?.message
+      ? [{ ...row.details.message, origin: row.details.from }] : []);
 }
 
 function checkHc(result: HcResult): HcResult {
@@ -268,6 +270,7 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
     expect(rows.map(row => ({ id: row.id, body: row.content.text })).sort((a, b) => a.id.localeCompare(b.id)))
       .toEqual(deliveries.filter(item => item.recipient === index).map(({ id, body }) => ({ id, body })).sort((a, b) => a.id.localeCompare(b.id)));
     expect(rows.filter(row => refusedBodies.includes(row.content.text))).toEqual([]);
+    for (const row of rows) expect(row.origin).toMatchObject({ remote: true, machineId: hub.machineId, machineAlias: hub.alias });
   }
   for (const machine of machines) expect(existsSync(join(machine.root, 'roam', 'intercom', 'queue.db'))).toBe(false);
   await suite.evidence('R22-direct-receipts.json', { deliveries, persisted, refusedBodies });

@@ -313,8 +313,9 @@ describe('headless story matrix', () => {
       expect(result.status, result.stderr).toBe(0);
       const expected = Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n';
       expect(result.stdout).toBe(expected);
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^npm_config_/i.test(name)));
       const realNpm = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
-        env: { ...process.env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
+        env: { ...env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
       });
       expect(realNpm.status, realNpm.stderr).toBe(0);
       expect(realNpm.stdout).toBe(expected);
@@ -459,7 +460,7 @@ describe('PR relay story gate', () => {
       getCurrentDirectory: () => root, getCanonicalFileName: file => file, getNewLine: () => '\n',
     }));
     const pending = starts.map(file => resolve(root, file));
-    const reached = new Set<string>();
+    const reached = new Set<string>(), rawFiles = new Set<string>();
     while (pending.length) {
       const file = pending.pop()!;
       if (reached.has(file)) continue;
@@ -478,6 +479,13 @@ describe('PR relay story gate', () => {
         }
         // `import("x").T` type nodes are erased too, so ImportTypeNode adds no edge.
         if (specifier?.startsWith('.') || specifier?.startsWith('@spider/')) {
+          // Vite includes the raw file contents without running its imports.
+          if (specifier.startsWith('.') && specifier.endsWith('?raw')) {
+            const raw = resolve(file, '..', specifier.slice(0, -4));
+            if (!existsSync(raw)) throw new Error(`Missing raw file ${specifier} in ${relative(root, file)}`);
+            rawFiles.add(raw);
+            return;
+          }
           const direct = specifier.startsWith('.') ? resolve(file, '..', specifier) : undefined;
           const resolved = direct && ts.sys.fileExists(direct) ? direct : ts.resolveModuleName(specifier, file, parsed.options, ts.sys).resolvedModule?.resolvedFileName;
           if (!resolved) throw new Error(`Cannot resolve ${specifier} imported by ${relative(root, file)}`);
@@ -492,7 +500,7 @@ describe('PR relay story gate', () => {
       };
       visit(sourceFile);
     }
-    return [...reached].map(file => relative(root, file)).sort();
+    return [...new Set([...reached, ...rawFiles])].map(file => relative(root, file)).sort();
   }
 
   it('covers the roaming story runtime import closure', () => {

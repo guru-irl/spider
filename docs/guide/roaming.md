@@ -28,6 +28,23 @@ If the upgrade reports `pi-in-use`, it did not replace pi. On that box, run its 
 
 If the upgrade reports `pi <new> installed; the Spider release was not switched`, the box still uses the previous Spider release with the new pi. Fix the reported error and retry before enabling roaming. If the operation is pending, repeat it with the original options and operation ID. If the switch could not be confirmed, retry the same operation to establish which release is active.
 
+## Enable intercom on one box
+
+1. Start with one box. Install the matching roaming CLI, hub service, intercom broker, and Pi extension on the hub. On the box, install the matching CLI, broker, and extension together.
+2. Before you enable the box, check the release archive's SHA-256 against the owner-approved release manifest. Do not approve a different hash to get past a failed check.
+3. Keep the Herdr route on the hub. Remove any configured route from the box to the hub. Run `spider roam doctor <alias>` and check that the negotiated intercom link is up. Restart the Pi sessions that should use the link. Sessions that have not restarted keep local intercom only.
+4. Test a send and an ask with a reply in each direction. Address the remote session with `machine/session`, using the machine's enrollment alias and the session's name or full ID. A bare name or ID stays local.
+
+Mixed releases cannot deliver remote intercom traffic to each other. Update both sides rather than trying another route. A session's first move requires the source machine to run the current roaming release. If the source broker cannot fence resident intercom delivery, roaming refuses the move before assigning the home.
+
+### Control inbound intercom
+
+Set `remoteInbound` in `intercom/config.json` under the receiving machine's Pi agent directory. The default, `all`, admits unsolicited sends and asks from enrolled machines subject to delivery limits. Set it to `replies` to refuse those sends and asks while allowing replies to outstanding remote asks. This setting does not affect local intercom.
+
+`inboundTrigger: never` prevents a message from starting a turn in an idle session. It does not keep admitted text out of the session's context. A busy interactive session can receive that text as a steer under any `inboundTrigger` setting. To block unsolicited remote text, use `remoteInbound: replies`.
+
+To roll back, close the negotiated links. Keep local intercom available and leave session homes unchanged. Do not turn the old direct path back on or replay messages whose delivery was not confirmed.
+
 ## Forget and remove a box
 
 1. Before you retire the box, move every session home off it, including stopped homes. Use `spider roam status` on the hub to check those homes and any unfinished work. Wait for any sync with the box to finish before forgetting it. Wait for in-flight relocations to finish before removal.

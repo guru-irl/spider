@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdtempSync, watch } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createConnection } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished } from 'vitest';
@@ -12,6 +12,7 @@ import { createMessageReader, writeMessage } from '@spider/intercom/broker/frami
 import { INTERCOM_LINK_FEATURE, type LinkDelivery, type PinnedEndpoint } from '@spider/intercom/roam-link';
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import type { Peer } from '@spider/roam/contracts';
+import { sessionControlPath } from '@spider/roam/session-socket';
 import { mark, parentTurns } from './child-scripts.js';
 import { configureMachine, launchFixturePi, previousIntercomBuild, stageMachine, stageV0Homes, startFixtureBroker,
   type RelayEndpoint, type V0FixtureMachine } from './roam-relays.js';
@@ -128,18 +129,22 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
   if (process.platform !== 'linux' || !suite.cores) throw new HarnessError('missing-prerequisite', 'The intercom link story needs two owned Linux cores');
   const { local, dest, machine: boxAlias, wrapper, hc } = suite.cores;
   const dir = suite.ownPath(mkdtempSync(join(suite.root, 'i')));
+  // The runner already allocates a different root per case. Keep machine
+  // directories shallow so the managed session control socket fits as well.
+  const machineDirs = ['m0', 'm1'] as const;
   onTestFinished(async () => {
     // The story runner stops processes before this hook. Leave state for its
     // watchdog if the cleanup proof was not written.
     const proof = await readFile(suite.cleanupProofPath, 'utf8').catch(() => undefined);
-    if (proof && JSON.parse(proof).clean === true) await rm(dir, { recursive: true, force: true });
+    if (proof && JSON.parse(proof).clean === true)
+      await Promise.all([dir, ...machineDirs.map(name => join(suite.root, name))].map(path => rm(path, { recursive: true, force: true })));
   });
   const current = suite.packed;
   const previous = options.hub === 'previous' || options.box === 'previous' ? await previousIntercomBuild(suite) : undefined;
   const build: Record<Side, PackedBuild> = { hub: options.hub === 'previous' ? previous! : current, box: options.box === 'previous' ? previous! : current };
   const [hub, box] = await Promise.all([
-    stageMachine(suite, local, randomUUID(), 'hub.invalid', relative(suite.root, join(dir, 'h')), build.hub),
-    stageMachine(suite, dest, randomUUID(), boxAlias, relative(suite.root, join(dir, 'b')), build.box),
+    stageMachine(suite, local, randomUUID(), 'hub.invalid', machineDirs[0], build.hub),
+    stageMachine(suite, dest, randomUUID(), boxAlias, machineDirs[1], build.box),
   ]);
   const machines = { hub, box };
   await configureMachine(suite, hub, 'hub', hub.machineId);
@@ -194,8 +199,10 @@ exec ${quote(process.execPath)} "$@"
   }
   async function homed() {
     const { ids, files, cwds, homes } = await stageV0Homes(suite, 'link', hub, [hub, box], [hub, box]);
-    const endpoints = await Promise.all([hub, box].map((machine, i) => launch(machine,
-      { id: ids[i], file: files[i], cwd: cwds[i] }, i === 0 ? 'hub-home' : 'box-home')));
+    const endpoints = await Promise.all([hub, box].map((machine, i) => {
+      sessionControlPath(join(machine.root, 'roam', 's'), ids[i]);
+      return launch(machine, { id: ids[i], file: files[i], cwd: cwds[i] }, i === 0 ? 'hub-home' : 'box-home');
+    }));
     return { hub: endpoints[0], box: endpoints[1], homes };
   }
   async function startHub(): Promise<OwnedProcess> {

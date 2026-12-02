@@ -56,7 +56,7 @@ async function askAndReply(suite: Suite, asker: LinkEndpoint, recipient: LinkEnd
   const result = await ask;
   expect(result.details).toMatchObject({ delivery: 'replied', messageId: askId, replyId: reply.details.messageId });
   expect(result.content[0].text).toContain(`${recipient.alias}/${recipient.id}`);
-  expect(result.content[0].text).toContain(`> ${answer}`);
+  expect(result.content[0].text).toContain(`\n| ${answer}`);
   expect(await receiptsById(asker, String(reply.details.messageId))).toEqual([]);
   expect(await receiptsById(recipient, askId)).toHaveLength(1);
   await suite.evidence(`${marker}-thread.json`, { receipt: received[0], reply, result });

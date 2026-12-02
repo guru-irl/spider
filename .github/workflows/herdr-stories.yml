@@ -143,14 +143,14 @@ jobs:
           cp "$(dirname "$SPIDER_HERDR_E2E_HC")/herdr-core" "$RUNNER_TEMP/ci-core/herdr-core"
           node --version > "$RUNNER_TEMP/ci-core/node-version"
           # Stories run on Linux x64; ONNX binaries for other platforms cannot load there.
-          extra=()
-          if [ -d "$RUNNER_TEMP/compat-intercom" ]; then extra+=(compat-intercom); fi
+          set -- ci-core
+          if [ -d "$RUNNER_TEMP/compat-intercom" ]; then set -- "$@" compat-intercom; fi
           tar -czf "$RUNNER_TEMP/herdr-build.tar.gz" \
             --exclude='node_modules/onnxruntime-node/bin/*/darwin' \
             --exclude='node_modules/onnxruntime-node/bin/*/win32' \
             --exclude='node_modules/onnxruntime-node/bin/*/linux/arm64' \
             --exclude='compat-intercom/node_modules/@spider' \
-            -C "$GITHUB_WORKSPACE" node_modules dist -C "$RUNNER_TEMP" ci-core "${extra[@]}"
+            -C "$GITHUB_WORKSPACE" node_modules dist -C "$RUNNER_TEMP" "$@"
           (cd "$RUNNER_TEMP" && sha256sum herdr-build.tar.gz > herdr-build.sha256)
 
       - name: Upload shared build

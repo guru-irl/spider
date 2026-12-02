@@ -11,9 +11,9 @@ import type { StoreCut } from "../move-store-cuts";
 import { arrivalNoteBytes, type ArrivalNoteTarget } from "../session-file";
 import { parseMoveStores, type MoveTargetRequest, type NativeOrigin } from "./folder-registry";
 import { parseLogicalPath, type FolderIdentity } from "./logical-path";
-import { decodeManagedHome } from "./home";
+import { decodeManagedHome, readManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
-import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionPlacement, SettledHome } from "./types";
+import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
   const credentialLabel = /(?:^|[^a-z0-9])(?:passwords?|passwd|auth(?:entication|orization)?|bearer|basic|cookies?|credentials?|tokens?|secrets?|(?:api|access|private)[ _-]?key)(?=$|[^a-z0-9])/iu;
@@ -308,13 +308,15 @@ export function recordFinalizedArrival(journal: Journal, plan: ContextRelocatePl
 }
 
 /** An outbound or ordinary home has no incoming authorization for its move ID. */
-export function readLocalArrival(journal: Journal, home: SettledHome, placement: PlacementV1): {
+export function readLocalArrival(journal: Pick<Journal, "read">, home: SettledHome, placement: PlacementV1, convertedLegacy = false): {
   plan: ContextRelocatePlan; installed: ContextInstalledSession; finalized: boolean;
 } | undefined {
   if (!home.moveId) return undefined;
   const rows = journal.read(home.moveId), incoming = rows.find(row => row.action === incomingMoveAction);
   const receipt = rows.findLast(row => row.action === finalizedAction), record = rows.findLast(row => row.action === installedAction);
   if (!incoming && !record && !receipt) return undefined;
+  if (convertedLegacy && !receipt && (!incoming || object(incoming.result.plan).version === undefined) &&
+      (!record || object(object(record.result.installed).placement).version === undefined)) return undefined;
   const plan = parseContextPlan(incoming?.result.plan);
   if (plan.moveId !== home.moveId || home.sessionId !== placement.sessionId || home.machineId !== placement.machineId ||
       !isDeepStrictEqual(plan.destinationPlacement, placement) || home.epoch < plan.source.epoch + 2 ||
@@ -323,6 +325,115 @@ export function readLocalArrival(journal: Journal, home: SettledHome, placement:
   const installed = parseContextInstalledSession(record?.result.installed, plan);
   if (receipt && !isDeepStrictEqual(receipt.result, arrivalReceipt(installed))) throw new Error("The arrival read-back differs from the install receipt");
   return { plan, installed, finalized: receipt !== undefined };
+}
+
+type CutoverActions = { action: string; result: Record<string, unknown> }[];
+
+/** Inspect one operation at a time; even a malformed checkpoint has a local
+ * home or a saved plan to which the refusal can usually be attributed. */
+export function readCutoverJournal(global: Db, journal: Db | undefined, machine: MachineId) {
+  const blocked = new Set<string>(), globalBlockers: string[] = [], pendingArrivals = new Set<string>();
+  const settledLegacy = new Map<string, LegacySessionPlacement>(), archivalCandidates: string[] = [];
+  const result = { blocked, globalBlockers, pendingArrivals, settledLegacy, archivalCandidates };
+  const owners = new Map<string, Set<string>>();
+  for (const row of global.prepare("SELECT session_id,move_id FROM session_homes WHERE move_id IS NOT NULL OR state='moving'").all() as { session_id: string; move_id: string | null }[]) {
+    if (!row.move_id) { blocked.add(row.session_id); continue; }
+    const ids = owners.get(row.move_id) ?? new Set<string>(); ids.add(row.session_id); owners.set(row.move_id, ids);
+  }
+  if (!journal?.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_operations' AND type='table'").get()) return result;
+  const actions = journal.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq");
+  const operations = journal.prepare("SELECT operation_id,kind,result_json FROM roam_operations WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
+    .all() as { operation_id: string; kind: string; result_json: string | null }[];
+  for (const { operation_id: id, kind, result_json } of operations) {
+    const ids = new Set(owners.get(id));
+    const refused = () => {
+      if (!ids.size) globalBlockers.push("unattributed-move-record");
+      for (const id of ids) blocked.add(id);
+    };
+    function identify(value: unknown): void {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return;
+      const row = value as Record<string, unknown>;
+      if (typeof row.sessionId === "string" && row.sessionId) ids.add(row.sessionId);
+      for (const name of ["plan", "source", "home", "captured", "installed", "session", "placement", "checkpoint", "result", "value", "check"])
+        identify(row[name]);
+    }
+    try {
+      let broken = false;
+      const records: CutoverActions = [];
+      for (const row of actions.all(id) as { action: string; result_json: string }[]) {
+        try {
+          const parsed = object(JSON.parse(row.result_json));
+          identify(parsed); records.push({ action: row.action, result: parsed });
+        } catch { broken = true; }
+      }
+      if (result_json !== null) identify(JSON.parse(result_json));
+      if (broken || ids.size > 1) { refused(); continue; }
+      const checkpoint = records.findLast(row => row.action === "relocate-checkpoint");
+      const incoming = records.findLast(row => row.action === incomingMoveAction);
+      const install = records.findLast(row => row.action === installedAction);
+      const receipt = records.findLast(row => row.action === finalizedAction);
+      const contextSource = records.findLast(row => row.action === "relocate-context-source");
+      const planValue = incoming?.result.plan ?? (checkpoint && object(checkpoint.result.checkpoint).plan) ?? contextSource?.result.plan;
+      const context = planValue !== undefined && object(planValue).version === 1;
+      if (context) {
+        const plan = parseContextPlan(planValue), sessionId = plan.source.sessionId;
+        if (plan.moveId !== id) { refused(); continue; }
+        if (checkpoint) parseCheckpoint(checkpoint.result.checkpoint);
+        const home = readManagedHome(global, sessionId);
+        if (incoming && home && home.state !== "moving" && home.machineId === machine && home.moveId === id) {
+          try {
+            const arrival = readLocalArrival({ read: () => records.map(row => ({ ...row, result: json(row.result) })) }, home, plan.destinationPlacement);
+            if (!arrival?.finalized) pendingArrivals.add(sessionId);
+          } catch { pendingArrivals.add(sessionId); refused(); }
+        } else if (install || receipt) {
+          if (!incoming || !install) { pendingArrivals.add(sessionId); refused(); continue; }
+          const installed = parseContextInstalledSession(install.result.installed, plan);
+          if (receipt && !isDeepStrictEqual(receipt.result, arrivalReceipt(installed))) { refused(); continue; }
+          // Saved note input belongs to the original arrival, never to a later
+          // home. Without the receipt, a later home cannot settle it. An exact
+          // source-only rollback did not commit an arrival in the first place.
+          const undone = home?.machineId === plan.source.machineId && home.moveId === id &&
+            home.epoch === plan.source.epoch + 2 && home.state === plan.source.state && home.updatedAt === plan.startedAt;
+          if (!receipt && !undone && home && home.epoch >= plan.source.epoch + 2) { pendingArrivals.add(sessionId); refused(); }
+        }
+        continue;
+      }
+      if (kind === "move") {
+        if (result_json === null || records.some(row => row.action === "move-source-cleanup-pending") &&
+            !records.some(row => row.action === "move-action-complete" && row.result.action === "cleanup")) refused();
+        continue;
+      }
+      if (checkpoint) {
+        const saved = parseCheckpoint(checkpoint.result.checkpoint);
+        if (saved.plan.version === 1 || saved.plan.moveId !== id || result_json === null || !saved.result) { refused(); continue; }
+        const placement = saved.result.disposition === "undone" ? saved.plan.sourcePlacement : saved.plan.destinationPlacement;
+        if (saved.result.home.machineId !== placement.machineId || saved.result.home.sessionId !== placement.sessionId ||
+            saved.result.home.epoch !== saved.plan.source.epoch + 2 || saved.result.home.moveId !== id) { refused(); continue; }
+        settledLegacy.set(id, placement);
+      } else if (incoming && install && !receipt) {
+        // Destination journals did not record the hub's done row. Only the
+        // exact committed home plus matching old install may settle this copy.
+        const plan = parseLegacyPlan(incoming.result.plan), installed = object(install.result.installed);
+        const placement = parseLegacyPlacement(installed.placement), session = object(installed.session);
+        const home = readManagedHome(global, plan.source.sessionId);
+        if (plan.moveId !== id || !home || home.state === "moving" || home.machineId !== machine || home.moveId !== id ||
+            home.epoch < plan.source.epoch + 2 || !isDeepStrictEqual(placement, plan.destinationPlacement) ||
+            session.file !== placement.file || session.cwd !== placement.cwd || session.sessionId !== placement.sessionId) { refused(); continue; }
+        settledLegacy.set(id, placement);
+      } else if (result_json === null || receipt) { refused(); continue; }
+      // Report terminal workspace evidence, but do not delete any active
+      // journal row or staged byte here. The archive requires an offline check.
+      if (!owners.has(id) && result_json !== null && records.some(row => row.action === "workspace-bundle" || row.action === "relocate-capture") &&
+          !global.prepare("SELECT 1 FROM roam_locations WHERE instr(home_json,?)>0 LIMIT 1").get(JSON.stringify(id)) &&
+          !global.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND instr(peer_stream,?)>0 LIMIT 1").get(JSON.stringify(id)) &&
+          !journal.prepare(`SELECT 1 FROM roam_operations o JOIN roam_operation_actions a USING(operation_id)
+            WHERE o.result_json IS NULL AND o.operation_id<>? AND instr(a.result_json,?)>0 LIMIT 1`).get(id, JSON.stringify(id))) archivalCandidates.push(id);
+    } catch { refused(); }
+  }
+  if (journal.prepare("SELECT 1 FROM sqlite_schema WHERE name='freeze_journal' AND type='table'").get()) {
+    for (const { session_id } of journal.prepare("SELECT session_id FROM freeze_journal WHERE state NOT IN ('complete','aborted')").all() as { session_id: string }[]) blocked.add(session_id);
+  }
+  return result;
 }
 
 function canonical(value: unknown): string {

@@ -1,8 +1,10 @@
-import { openProjectReadOnly, openRoamingCatalogReadOnly, resolveProject, openProject, type Db, type ProjectInfo } from "@spider/db-core";
+import { cutoverBeforePiResolution } from "@spider/roam/relocate/context-cutover";
+import { paths, openProjectReadOnly, openRoamingCatalogReadOnly, resolveProject, openProject, type Db, type ProjectInfo } from "@spider/db-core";
 import { resolveSessionReplica } from "@spider/db-core/roam/catalog";
 import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 
 export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { db: Db; dbPath: string } {
+  if (!cutoverBeforePiResolution(paths.globalRoot, sessionId)) throw new Error("legacy-record-unconverted: session history store");
   const global = openRoamingCatalogReadOnly();
   try {
     if (global && readLocalStorePlacement(global, sessionId)?.kind !== "linked" && global.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_locations'").get()) {
@@ -22,6 +24,7 @@ export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { d
 
 /** Resolve a session-owned project; a child always uses its own explicit cwd. */
 export function resolveSessionRunProject(sessionCwd: string, sessionId: string, mode: "register" | "read-only" = "register"): ProjectInfo {
+  if (!cutoverBeforePiResolution(paths.globalRoot, sessionId)) throw new Error("legacy-record-unconverted: session run store");
   return resolveProject(sessionCwd, { sessionId, explicitCwd: process.env.PI_SUBAGENT_CHILD === "1", mode });
 }
 

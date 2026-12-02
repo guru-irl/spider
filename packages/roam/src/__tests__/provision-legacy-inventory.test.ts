@@ -1,9 +1,10 @@
 import { afterEach, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import * as bootstrap from "../bootstrap-script";
 import { openJournal } from "../journal";
 import { inspectLegacyPairServices } from "../legacy-pair-upgrade";
@@ -151,14 +152,41 @@ it.each(["worktree", "repository", "redirect", "replica"] as const)("remote pair
   const file = join(f.globalRoot, "spider.db"), db = openDb(file);
   try { migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000002", globalRoot: f.globalRoot });
     if (kind === "worktree") db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("repo", "workspace", workspace);
-    if (kind === "repository") db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("repo", workspace);
+    if (kind === "repository") {
+      db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("repo", workspace);
+      writeLocal(db, "mapping-redirect", "repo:repo", join(common, "spider", "repo.db"));
+    }
     if (kind === "redirect") writeLocal(db, "mapping-redirect", "worktree:repo:workspace", join(redirected, "project.db"));
   } finally { db.close(); }
   chmodSync(file, 0o600);
-  writeFileSync(join(f.home, "bin", "git"), `#!/bin/sh\nprintf '%s\\n' '${common}'\n`, { mode: 0o700 });
   const before = readFileSync(file);
   expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
   expect(readFileSync(file)).toEqual(before); expect(readFileSync(marker, "utf8")).toBe("fixture-secret");
+});
+
+it("verifies a recorded store locator rather than discovering it through Git", () => {
+  const f = fixture(), machineId = "00000000-0000-4000-8000-000000000002", key = "repo:fixture";
+  const global = openDb(join(f.globalRoot, "spider.db"));
+  const directory = join(f.root, "linked"), file = join(directory, "repo.db");
+  mkdirSync(directory, { mode: 0o700 });
+  const repo = openDb(file);
+  try {
+    migrate(global, "global", { machineId, globalRoot: f.globalRoot });
+    migrate(repo, "repo", { machineId, globalRoot: f.globalRoot });
+    repo.prepare("UPDATE roam_meta SET store_key=?").run(key);
+    const streamId = repo.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+    const stat = lstatSync(file, { bigint: true });
+    chmodSync(file, 0o600);
+    linkVerifiedStore(global, { file, key, storage: "native", dev: String(stat.dev), ino: String(stat.ino), streamId, machineId });
+  } finally { repo.close(); global.close(); }
+  chmodSync(join(f.globalRoot, "spider.db"), 0o600);
+  const routes = join(directory, "intercom-routes");
+  mkdirSync(routes, { mode: 0o700 });
+  writeFileSync(join(routes, "route"), "fixture-secret", { mode: 0o600 });
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+  renameSync(file, `${file}.original`);
+  writeFileSync(file, readFileSync(`${file}.original`), { mode: 0o600 });
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
 });
 
 it("remote pair inventory refuses an unavailable mapped repository", () => {

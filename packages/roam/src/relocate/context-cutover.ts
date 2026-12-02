@@ -1,0 +1,368 @@
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { assertTestConfigPath, getBinding, openDb, readLocalRoamMachineRole, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { readMachineIdentity } from "@spider/db-core/roam/machine";
+import { roamMachineRoleMatches, writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
+import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
+import { legacyCutoverLocator, linkLegacyCutoverStore } from "@spider/db-core/roam/repo-map";
+import { associateFolder, containsPath, listStoreLinks, readFolderAssociation, readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { storeScope } from "@spider/db-core/roam/codec";
+import type { StoreKey } from "@spider/db-core/roam/types";
+import type { RoamConfig } from "../contracts";
+import { readLocalRoamIdentity } from "../local-identity";
+import { inspectOldWorkspaceArtifacts } from "../staging";
+import { inspectSessionSync } from "../session-file";
+import { parseConfig, withoutWorkspaceLimit } from "../config";
+import { parseMoveStores } from "./folder-registry";
+import { readManagedHome } from "./home";
+import { object, parseLegacyPlacement, parseNativeOrigin, parsePlacementV1, readCutoverJournal } from "./journal";
+import { nativeLogicalPath } from "./logical-path";
+import { localRecordRows, readLocalRecord, writeLocalRecord } from "./local-records";
+import { readMovePolicy } from "./move-policy";
+import type { LegacySessionPlacement, PlacementV1, SessionId, SettledHome } from "./types";
+
+const unconverted = "legacy-record-unconverted" as const;
+const managed = "relocate-managed", legacyReceipt = "context-cutover-placement";
+export interface CutoverInventory {
+  globalBlockers: string[];
+  sessionBlockers: Record<string, typeof unconverted>;
+  converted: string[];
+  archivalCandidates: string[];
+  workspaceArtifacts: string[];
+  pendingArrivals: string[];
+  blockedStores: StoreKey[];
+  staleNativeLinks: StoreKey[];
+  policy: { sha256: string; permittedPaths: readonly string[] } | null;
+}
+export interface CutoverOptions { afterPrivateCopy?(key: StoreKey): void }
+
+const empty = (): CutoverInventory => ({ globalBlockers: [], sessionBlockers: Object.create(null), converted: [], archivalCandidates: [],
+  workspaceArtifacts: [], pendingArrivals: [], blockedStores: [], staleNativeLinks: [], policy: null });
+const hasTable = (db: Db, name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+const filePresent = (file: string) => lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+
+function localIdentity(root: string, db: Db, config: RoamConfig): void {
+  if (readMachineIdentity(root) !== config.machineId || !db.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND machine_id=? AND (store_key IS NULL OR store_key='global')").get(config.machineId))
+    throw new Error("Unverified cutover machine identity");
+}
+
+/** A role record is adopted only from the locally verified enrollment. */
+export function ensureCutoverMachineRole(root: string, db: Db, config: RoamConfig): void {
+  localIdentity(root, db, config);
+  const record = { version: 1 as const, role: config.role, machineId: config.machineId, hubMachineId: config.hubMachineId };
+  function needsRole() {
+    return !(config.role === "box" && readLocal(db, "supervisor-revoked", config.machineId)) && !roamMachineRoleMatches(db, record);
+  }
+  if (db.raw.transaction(needsRole).deferred()) db.raw.transaction(() => {
+    if (needsRole()) writeRoamMachineRole(db, record);
+  }).immediate();
+}
+
+function cleanConfig(root: string): void {
+  const file = join(root, "roam", "config.json"), before = readFileSync(file, "utf8");
+  const input: unknown = JSON.parse(before), cleaned = withoutWorkspaceLimit(input);
+  if (cleaned === input) return;
+  parseConfig(cleaned);
+  const temp = join(dirname(file), `.cutover-${randomUUID()}.json`);
+  const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    try { writeFileSync(fd, JSON.stringify(cleaned, null, 2) + "\n"); fsyncSync(fd); }
+    finally { closeSync(fd); }
+    if (readFileSync(file, "utf8") !== before) throw new Error("Roaming config changed during cutover");
+    renameSync(temp, file);
+    const directory = openSync(dirname(file), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try { fsyncSync(directory); } finally { closeSync(directory); }
+  } finally { if (filePresent(temp)) unlinkSync(temp); }
+}
+
+function folderIdentity(path: string) {
+  const stat = lstatSync(path, { bigint: true });
+  if (!stat.isDirectory() || stat.ino === 0n || realpathSync(path) !== path || stat.uid !== BigInt(process.getuid?.() ?? stat.uid))
+    throw new Error("Unverified legacy working folder");
+  return { path, dev: String(stat.dev), ino: String(stat.ino) };
+}
+
+function ownerNotQuiescent(root: string, id: string): boolean {
+  // Admission has not obtained a lease yet. A retained or unreadable lock is
+  // not permission to move the DB out from under an old process.
+  const key = createHash("sha256").update(id).digest("hex");
+  return filePresent(join(root, "herdr", "id-locks", `${key}.json`));
+}
+
+function leaseNotQuiescent(root: string, file: string): boolean {
+  const key = createHash("sha256").update(file).digest("hex");
+  return filePresent(join(root, "herdr", "leases", `${key}.json`));
+}
+
+/** On the enrolled Linux host, refuse retained DB handles and lockless Pi in
+ * the checkout. The rollout stops writers before this check; SQLite's writer
+ * lock below prevents a concurrent transaction from entering the snapshot. */
+function assertBoxWritersQuiescent(files: readonly string[], cwd: string): void {
+  if (process.platform !== "linux") return;
+  if (!filePresent(cwd)) throw new Error("The mapped working folder is unavailable");
+  const watched = new Set(files.flatMap(file => [file, `${file}-wal`, `${file}-shm`]));
+  const uid = process.getuid?.();
+  for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name) && Number(name) !== process.pid)) {
+    const proc = join("/proc", pid);
+    try {
+      if (lstatSync(proc).uid !== uid) continue;
+      const pi = readFileSync(join(proc, "comm"), "utf8").trim() === "pi";
+      if (pi && containsPath(cwd, readlinkSync(join(proc, "cwd")))) throw new Error("A local Pi process is still in the mapped checkout");
+      const directory = join(proc, "fd");
+      for (const fd of readdirSync(directory)) {
+        let file: string;
+        try { file = readlinkSync(join(directory, fd)); }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "ENOENT") continue;
+          // Some kernels restrict /proc for other processes of this uid.
+          if (!pi && (code === "EACCES" || code === "EPERM")) break;
+          throw error;
+        }
+        if (watched.has(file) || watched.has(file.replace(/ \(deleted\)$/, ""))) throw new Error("A local process still has a mapped store open");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      try {
+        if (/\) Z /.test(readFileSync(join(proc, "stat"), "utf8"))) continue;
+      } catch (probeError) {
+        if ((probeError as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw probeError;
+      }
+      throw error;
+    }
+  }
+}
+
+function provedNativeOrigin(db: Db, old: LegacySessionPlacement, role: "hub" | "box") {
+  if (role !== "hub") return null;
+  try {
+    const proof = parseNativeOrigin(readLocal(db, "relocate-native-origin", old.sessionId));
+    if (proof.machineId !== old.historyMachine || proof.machineId !== old.machineId || proof.file !== old.file ||
+        !isDeepStrictEqual(folderIdentity(old.cwd), proof.folder)) return null;
+    return { nativeOrigin: proof, logicalPath: nativeLogicalPath(old.cwd, homedir()) };
+  } catch { return null; }
+}
+
+export function convertedLegacyArrival(db: Db, home: SettledHome, placement: PlacementV1): boolean {
+  const saved = readLocal<{ home: SettledHome; placement: PlacementV1 }>(db, legacyReceipt, home.sessionId);
+  return !!saved && saved.home.moveId === home.moveId && saved.home.machineId === home.machineId && saved.home.epoch <= home.epoch &&
+    isDeepStrictEqual(saved.placement, placement);
+}
+
+type PendingMaps = ReadonlyMap<StoreKey, NonNullable<Parameters<typeof legacyCutoverLocator>[2]>>;
+
+function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement, pending: PendingMaps) {
+  const stores = parseMoveStores([`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`]);
+  if (!old.stores.includes(stores[0]) || old.stores.some(key => key !== "global" && !stores.some(store => store === key))) throw new Error("Conflicting old store roster");
+  if (ownerNotQuiescent(root, old.sessionId) || leaseNotQuiescent(root, old.file) || resolve(old.file) !== old.file || realpathSync(old.file) !== old.file ||
+      inspectSessionSync(old.file, old.sessionId, config.limits).cwd !== old.cwd) throw new Error("The exact old transcript is not quiescent or cannot be proved");
+  const folder = folderIdentity(old.cwd);
+  const location = db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(old.sessionId) as { file: string | null; cwd: string | null } | undefined;
+  if (location && (location.file !== null && location.file !== old.file || location.cwd !== null && location.cwd !== old.cwd)) throw new Error("The old local location differs");
+  const locator = (key: StoreKey) => readStoreLink(db, key) ? verifyStoreLink(db, key, { busyTimeoutMs: 0 }).file : legacyCutoverLocator(db, key, pending.get(key));
+  const projectPath = locator(stores[0]), repoPath = locator(stores[1]);
+  const binding = getBinding(db, old.sessionId);
+  if (binding) {
+    const effective = resolveProjectReadOnlyIn(db, binding);
+    if (effective.dbPath !== projectPath || effective.repoDbPath !== repoPath) throw new Error("The old binding selects different stores");
+  }
+  const repo = openRoamPathReadOnly(repoPath);
+  if (!repo) throw new Error("Old repo store is missing");
+  repo.close();
+  const project = openRoamPathReadOnly(projectPath);
+  if (!project) throw new Error("Old project store is missing");
+  try {
+    const row = project.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(old.sessionId);
+    const member = project.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(old.sessionId) as { state: string; epoch: number } | undefined;
+    if (row !== old.historyMachine || member?.epoch !== home.epoch || member.state !== (home.state === "running" ? "active" : "frozen"))
+      throw new Error("Old store does not prove this session generation and origin");
+  } finally { project.close(); }
+  return { stores, folder, projectPath, repoPath };
+}
+
+function convertPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement,
+  role: "hub" | "box", pending: PendingMaps, blocked: Readonly<Record<string, string>>, options?: CutoverOptions): void {
+  const { stores, folder, projectPath, repoPath } = proveLegacyPlacement(root, db, config, home, old, pending);
+  // Box writers in the same project must be quiescent too, even when they
+  // are not the session whose old placement prompted this conversion.
+  if (role === "box" && stores.some(key => !readStoreLink(db, key))) {
+    const known = openRoamPathReadOnly(projectPath);
+    try {
+      const ids = known?.prepare("SELECT id FROM sessions").pluck().iterate() as Iterable<string> | undefined;
+      if (!ids || [...ids].some(id => ownerNotQuiescent(root, id) || Object.hasOwn(blocked, id))) throw new Error("A checkout writer may still be running");
+    } finally { known?.close(); }
+    assertBoxWritersQuiescent([projectPath, repoPath], old.cwd);
+  }
+  const repo = linkLegacyCutoverStore(db, stores[1], role, pending.get(stores[1]), options?.afterPrivateCopy);
+  const worktree = linkLegacyCutoverStore(db, stores[0], role, pending.get(stores[0]), options?.afterPrivateCopy);
+  if (!repo || !worktree || repo.storage !== (role === "hub" ? "native" : "private") || worktree.storage !== repo.storage) throw new Error("Required mapped stores are unavailable");
+  const origin = provedNativeOrigin(db, old, role);
+  const placement = parsePlacementV1({ version: 1, sessionId: old.sessionId, machineId: old.machineId, historyMachine: old.historyMachine,
+    cwd: old.cwd, file: old.file, stores, logicalPath: origin?.logicalPath ?? null, nativeOrigin: origin?.nativeOrigin ?? null });
+  associateFolder(db, { ...folder, worktreeKey: stores[0], repoKey: stores[1] });
+  writeLocal(db, legacyReceipt, old.sessionId, { home, placement, old });
+  writeLocalRecord(db, managed, old.sessionId, placement);
+}
+
+/** Synchronous startup boundary, before any consumer opens a project store. */
+export function runContextCutover(root: string, db: Db, config: RoamConfig, write: boolean, options?: CutoverOptions, onlySession?: string): CutoverInventory {
+  const result = empty();
+  const block = (id: string) => { result.sessionBlockers[id] = unconverted; };
+  try {
+    localIdentity(root, db, config);
+    let role: "hub" | "box" = "box";
+    try { if (readLocalRoamMachineRole(root) === "hub") role = "hub"; } catch { /* An unknown role has no native authority. */ }
+    const journal = openRoamPathReadOnly(join(root, "roam", "journal.db"));
+    try {
+      const evidence = readCutoverJournal(db, journal, config.machineId);
+      result.globalBlockers.push(...evidence.globalBlockers);
+      for (const id of evidence.blocked) block(id);
+      result.pendingArrivals.push(...evidence.pendingArrivals);
+      result.archivalCandidates.push(...evidence.archivalCandidates);
+      if (!write) result.workspaceArtifacts.push(...inspectOldWorkspaceArtifacts(join(root, "roam", "staging")));
+      const holds = new Set<string>();
+      for (const row of localRecordRows(db, "relocate-workspace-config-hold")) {
+        try {
+          const pair: unknown = JSON.parse(row.key ?? "null");
+          if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== config.machineId || typeof pair[1] !== "string" || storeScope(pair[1]) !== "worktree")
+            throw new Error("Unattributed old config hold");
+          holds.add(pair[1]);
+        } catch { result.globalBlockers.push("unattributed-config-hold"); }
+      }
+      const pending = new Map<StoreKey, NonNullable<Parameters<typeof legacyCutoverLocator>[2]>>();
+      for (const row of localRecordRows(db, "mapping-intent")) {
+        try {
+          const value = object(row.value);
+          if (value.kind === "repo-file") continue;
+          if (!row.valid || row.key !== JSON.stringify([value.kind, value.identity]) || typeof value.store_key !== "string" ||
+              !(value.kind === "repo" || value.kind === "workspace") || storeScope(value.store_key) === "global" || pending.has(value.store_key as StoreKey))
+            throw new Error("Invalid old mapping intent");
+          pending.set(value.store_key as StoreKey, value as NonNullable<Parameters<typeof legacyCutoverLocator>[2]>);
+        } catch { result.globalBlockers.push("unattributed-checkout-map"); }
+      }
+      const rows = localRecordRows(db, managed);
+      const counts = new Map<string, number>();
+      for (const { key } of rows) if (key !== null) counts.set(key, (counts.get(key) ?? 0) + 1);
+      const blockedKeys = new Set<StoreKey>();
+      const eligible: { id: SessionId; home: SettledHome; old: LegacySessionPlacement; keys: readonly StoreKey[] }[] = [];
+      for (const { key, valid, value } of rows) {
+        if (key === null) { result.globalBlockers.push("unattributed-old-placement"); continue; }
+        if (onlySession !== undefined && key !== onlySession) continue;
+        let keys: readonly StoreKey[] = [];
+        try {
+          if (!valid || counts.get(key) !== 1) throw new Error("Unreadable old placement");
+          const row = object(value), id = key as SessionId;
+          if (row.version === 1) {
+            const placement = parsePlacementV1(row);
+            if (placement.sessionId !== id || placement.machineId !== config.machineId || holds.has(placement.stores[0])) throw new Error("Unverified placement or unresolved config hold");
+            continue;
+          }
+          const old = parseLegacyPlacement(row);
+          keys = [`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`];
+          const home = readManagedHome(db, id);
+          if (holds.has(keys[0]) || result.sessionBlockers[key] || old.sessionId !== key || old.machineId !== config.machineId ||
+              !home || home.state === "moving" || home.machineId !== old.machineId ||
+              home.moveId && !isDeepStrictEqual(evidence.settledLegacy.get(home.moveId), old)) throw new Error("Unsettled or ambiguous legacy home");
+          if (!write) { proveLegacyPlacement(root, db, config, home, old, pending); continue; }
+          if (result.globalBlockers.length || role !== config.role) throw new Error("Local authority or inventory is incomplete");
+          eligible.push({ id, home, old, keys });
+        } catch { block(key); for (const store of keys) blockedKeys.add(store); }
+      }
+      for (const { id, home, old, keys } of eligible) try {
+        db.raw.transaction(() => {
+          if (!isDeepStrictEqual(readManagedHome(db, id), home) || !isDeepStrictEqual(readLocalRecord(db, managed, id).value, old))
+            throw new Error("Old home or placement changed during cutover");
+          convertPlacement(root, db, config, home, old, role, pending, result.sessionBlockers, options);
+        }).immediate();
+        result.converted.push(id);
+      } catch { block(id); for (const store of keys) blockedKeys.add(store); }
+      if (onlySession === undefined) {
+        const mapped = new Map<StoreKey, string>();
+        for (const { repo_key, path } of db.prepare("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key").all() as { repo_key: string; path: string }[])
+          mapped.set(`repo:${repo_key}`, path);
+        for (const { repo_key, workspace_id, path } of db.prepare("SELECT repo_key,workspace_id,path FROM roam_workspace_maps ORDER BY repo_key,workspace_id").all() as { repo_key: string; workspace_id: string; path: string }[])
+          mapped.set(`worktree:${repo_key}:${workspace_id}`, path);
+        for (const [key, intent] of pending) mapped.set(key, intent.target_path);
+        for (const [key, cwd] of mapped) {
+          if (blockedKeys.has(key)) continue;
+          try {
+            const intent = pending.get(key);
+            const prior = readStoreLink(db, key);
+            if (prior) continue;
+            const file = legacyCutoverLocator(db, key, intent);
+            // An unused map reserves a key but does not permit creating a DB.
+            if (!filePresent(file) && !intent) { blockedKeys.add(key); continue; }
+            if (write && !result.globalBlockers.length && role === config.role) {
+              if (role === "box") assertBoxWritersQuiescent([file], cwd);
+              linkLegacyCutoverStore(db, key, role, intent, options?.afterPrivateCopy);
+            } else if (intent || write) blockedKeys.add(key);
+          } catch { blockedKeys.add(key); }
+        }
+        if (write) for (const [key, path] of mapped) {
+          if (!key.startsWith("worktree:") || blockedKeys.has(key) || result.globalBlockers.length || role !== config.role) continue;
+          try {
+            const stores = parseMoveStores([key, `repo:${key.slice(9, key.lastIndexOf(":"))}`]);
+            if (!readStoreLink(db, stores[0]) || !readStoreLink(db, stores[1]) || holds.has(key)) continue;
+            if (!readFolderAssociation(db, path)) associateFolder(db, { ...folderIdentity(path), worktreeKey: stores[0], repoKey: stores[1] });
+          } catch { blockedKeys.add(key); }
+        }
+        result.blockedStores.push(...blockedKeys);
+        if (write && !result.globalBlockers.length) cleanConfig(root);
+        if (!write) {
+          for (const link of listStoreLinks(db)) if (link.storage === "native") {
+            try { verifyStoreLink(db, link.key, { busyTimeoutMs: 0 }); } catch { result.staleNativeLinks.push(link.key); }
+          }
+          try {
+            const { policy, sha256 } = readMovePolicy(root, homedir());
+            result.policy = { sha256, permittedPaths: policy.approvedParents.map(parent => parent.path) };
+          } catch { /* A missing or unapproved policy is not proof of permitted paths. */ }
+        }
+      }
+    } finally { journal?.close(); }
+  } catch { result.globalBlockers.push("cutover-inventory-unavailable"); }
+  return result;
+}
+
+function useRoot(root: string, write: boolean, options?: CutoverOptions, sessionId?: string): CutoverInventory {
+  const result = empty();
+  const configFile = join(root, "roam", "config.json");
+  try {
+    if (!filePresent(configFile)) return result;
+    assertTestConfigPath(configFile);
+    const config = readLocalRoamIdentity(root, assertTestConfigPath), file = join(root, "spider.db");
+    if (resolve(root) !== realpathSync(root)) throw new Error("Unsafe roaming root");
+    const read = openRoamPathReadOnly(file);
+    if (!read) throw new Error("Missing roaming catalog");
+    try {
+      if (!hasTable(read, "roam_cursors")) throw new Error("Missing roaming catalog tables");
+      if (!write) return runContextCutover(root, read, config, false);
+      if (sessionId !== undefined) {
+        const row = readLocalRecord(read, managed, sessionId);
+        if (!row.own) return result;
+        if (row.ownCorrupt) { result.sessionBlockers[sessionId] = unconverted; return result; }
+        const placement = object(row.value);
+        if (placement.version === 1 && !readLocalRecord(read, "relocate-workspace-config-hold", JSON.stringify([config.machineId, parsePlacementV1(placement).stores[0]])).own)
+          return result;
+      }
+    } finally { read.close(); }
+    const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14, busyTimeoutMs: 0 });
+    try {
+      ensureCutoverMachineRole(root, db, config);
+      return runContextCutover(root, db, config, true, options, sessionId);
+    } finally { db.close(); }
+  } catch { result.globalBlockers.push("cutover-inventory-unavailable"); return result; }
+}
+
+export async function inspectContextCutover(root: string): Promise<CutoverInventory> { return useRoot(root, false); }
+export async function cutoverContextRecords(root: string, options?: CutoverOptions): Promise<CutoverInventory> { return useRoot(root, true, options); }
+
+export function cutoverBeforePiResolution(root: string, sessionId: string): boolean {
+  if (!sessionId) return true;
+  const result = useRoot(root, true, undefined, sessionId);
+  return !result.sessionBlockers[sessionId] && result.globalBlockers.length === 0;
+}

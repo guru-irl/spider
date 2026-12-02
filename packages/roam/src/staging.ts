@@ -6,6 +6,7 @@ import {
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { openDb, paths, withRetry } from "@spider/db-core";
+import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { isMachineId } from "./machine-id";
 import type { ArtifactManifest, Limits } from "./contracts";
 import { artifactLayout, parseArtifactLayout, storedManifestLimits, withArtifactLayout } from "./artifact-layout";
@@ -25,6 +26,24 @@ export function transferLockRoot(root: string): string {
 export function artifactId(value: unknown): string {
   if (typeof value !== "string" || !ID.test(value) || /^quota\.db(?:-wal|-shm)?$/i.test(value)) throw new Error("Invalid artifact ID");
   return value;
+}
+
+/** Read legacy quota rows without loading a workspace manifest or opening a writer. */
+export function inspectOldWorkspaceArtifacts(root: string): string[] {
+  const ids = new Set<string>();
+  const incoming = join(root, "incoming");
+  const peers = lstatSync(incoming, { throwIfNoEntry: false });
+  if (peers && (!peers.isDirectory() || realpathSync(incoming) !== incoming)) throw new Error("Unsafe incoming staging inventory");
+  const pools = [{ dir: join(root, "outgoing"), table: "outgoing_artifacts" },
+    ...(peers ? readdirSync(incoming).filter(isMachineId).map(peer => ({ dir: join(incoming, peer), table: "staging_artifacts" })) : [])];
+  for (const { dir, table } of pools) {
+    const db = openRoamPathReadOnly(join(dir, "quota.db"));
+    try {
+      if (!db?.prepare("SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'").get(table)) continue;
+      for (const id of db.prepare(`SELECT id FROM ${table} WHERE kind='workspace' ORDER BY id`).pluck().iterate()) ids.add(artifactId(id));
+    } finally { db?.close(); }
+  }
+  return [...ids].sort();
 }
 
 export function hash(bytes: Uint8Array): string { return createHash("sha256").update(bytes).digest("hex"); }

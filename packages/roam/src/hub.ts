@@ -73,6 +73,7 @@ export interface HubRuntimePorts extends HubPorts {
   intercom?: IntercomLifecycle;
 }
 export interface StandaloneHubPorts {
+  cutover?: import("./relocate/context-cutover").CutoverInventory;
   config: RoamConfig; globalDb: Db; journal: Journal; transport: Transport; clock: Clock;
   revocationDb?: Db;
   retireOnly?: SyncPorts["retireOnly"];
@@ -439,8 +440,9 @@ export async function runStandaloneHub(ports: StandaloneHubPorts): Promise<{ sto
     pendingMovePeers: () => moves?.pendingPeers() ?? [],
     async prepare(onPeerSync) {
       if (!revocationDb) revocationDb = ownedRevocationDb = openDb(join(dirname(resolve(ports.globalDb.raw.name)), "roam", "journal.db"), { fileMustExist: true, checkpointOnClose: false });
-      await resumePendingMappings(ports.globalDb);
-      stores = createStorePort(ports.config, ports.globalDb);
+      if (ports.cutover) await resumePendingMappings(ports.globalDb, { snapshotsOnly: true });
+      else await resumePendingMappings(ports.globalDb);
+      stores = createStorePort(ports.config, ports.globalDb, { blockedStores: ports.cutover?.blockedStores });
       stores.recoverCatalog();
       const journal = ports.journal as Partial<ArtifactJournal>;
       let journalReference: (value: string) => boolean;

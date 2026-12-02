@@ -33,7 +33,7 @@ export interface PanelScope {
 }
 export interface PanelExtras { dismissed?: ReadonlyMap<string, number> | ReadonlySet<string>; scope?: PanelScope }
 export type NotificationFilter = 'all' | 'decisions' | 'status';
-export type DockButton = 'files' | 'changes' | 'sessions' | NotificationFilter;
+export type DockButton = 'files' | 'changes' | 'sessions' | NotificationFilter | `ext-${string}`;
 export type DockSelection = { view: 'sessions' } | { view: 'notifications'; filter: NotificationFilter };
 export function readDockSelection(spaceId: string | null, read: (key: string) => unknown): DockSelection;
 export function dockPressedButton(layout: unknown, selection: DockSelection): DockButton | null;

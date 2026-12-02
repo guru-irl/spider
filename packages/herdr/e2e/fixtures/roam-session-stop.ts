@@ -111,7 +111,14 @@ export async function sessionStopFixture(suite: Suite): Promise<SessionStopFixtu
   const wrapper = suite.ownPath(join(suite.root, 'bin', 'stop-hc'));
   const fault = fileURLToPath(new URL('./roam-hc-fault.mjs', import.meta.url));
   await writeFile(wrapper, `#!/bin/sh
-SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuote(cores.wrapper)} SPIDER_E2E_HC_FAULT=${shellQuote(route)} SPIDER_E2E_STOP_ROUTE=${shellQuote(cores.machine)} exec ${shellQuote(process.execPath)} ${shellQuote(fault)} "$@"
+# Local identity probes never cross the cut. Only routed calls need the fault process.
+for arg do
+  case "$arg" in
+    --on) SPIDER_E2E_FIXTURE_ROOT=${shellQuote(suite.root)} SPIDER_E2E_HC_REAL=${shellQuote(cores.wrapper)} SPIDER_E2E_HC_FAULT=${shellQuote(route)} SPIDER_E2E_STOP_ROUTE=${shellQuote(cores.machine)} exec ${shellQuote(process.execPath)} ${shellQuote(fault)} "$@" ;;
+    --) break ;;
+  esac
+done
+exec ${shellQuote(cores.wrapper)} "$@"
 `, { mode: 0o700 });
   let partitions = 0;
   const partition = async (down: boolean) => {

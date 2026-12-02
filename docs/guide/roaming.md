@@ -30,8 +30,8 @@ If the upgrade reports `pi <new> installed; the Spider release was not switched`
 
 ## Enable intercom on one box
 
-1. Start with one box. Install the matching roaming CLI, hub service, intercom broker, and Pi extension on the hub. On the box, install the matching CLI, broker, and extension together.
-2. Before you enable the box, check the release archive's SHA-256 against the owner-approved release manifest. Do not approve a different hash to get past a failed check.
+1. Start with one box. Before you approve installation on the box, compare the release archive's SHA-256 with the owner-approved release manifest. Stop if the hash differs.
+2. Deploy the matching roaming CLI, hub service, intercom broker, and Pi extension together on the hub. On the box, install the matching CLI, broker, and extension together, then enable the box.
 3. Keep the Herdr route on the hub. Remove any configured route from the box to the hub. Run `spider roam doctor <alias>` on the hub and check for `intercom-link: <alias> up`. Restart the Pi sessions that should use the link. Sessions that have not restarted keep local intercom only.
 4. Test a send and an ask with a reply in each direction. Address the remote session with `machine/session`, using the machine's enrollment alias and the session's name or full ID. A bare name or ID stays local.
 

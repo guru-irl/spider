@@ -350,6 +350,7 @@ async function healthyDelivery(suite: Suite): Promise<void> {
     await suite.evidence('link-delivery-timing.json', { ...record, events });
   }
   const boxToHubDeliveryMs = events.map(event => event.acceptedMs - event.admittedMs);
+  // test-lessons-allow T6: The release target measures real transport time.
   expect(stats(boxToHubDeliveryMs).p99).toBeLessThanOrEqual(3000);
 }
 

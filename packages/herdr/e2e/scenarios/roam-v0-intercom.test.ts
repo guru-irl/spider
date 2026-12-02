@@ -239,13 +239,13 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
     await helper(hub, boxLookup, { kind: 'refused', code: 'unauthorized' });
     async function withRelayFormat(machine: V0FixtureMachine, index: number, run: () => Promise<void>) {
       const routeFile = join(machine.root, 'roam', 'intercom-v0.json');
-      async function replace(config: (typeof configs)[number]) {
-        await writeFile(`${routeFile}.next`, JSON.stringify(config), { mode: 0o600 });
+      async function replace(relays: readonly string[]) {
+        await writeFile(`${routeFile}.next`, JSON.stringify({ ...configs[index], relays }), { mode: 0o600 });
         await rename(`${routeFile}.next`, routeFile);
       }
-      await replace({ ...configs[index], relays: [hub.machineId] });
+      await replace([hub.machineId]);
       try { await run(); }
-      finally { await replace(configs[index]); }
+      finally { await replace(configs[index].relays); }
     }
     await withRelayFormat(hub, 0, () => helper(hub, { version: 2, relayId: hub.machineId, request: boxLookup },
       { kind: 'refused', code: 'reply-only' }));

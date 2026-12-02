@@ -115,6 +115,9 @@ jobs:
           mv node_modules "$package/node_modules"
           printf '%s\n' "$LEGACY_REVISION" > "$package/revision"
 
+      - name: Typecheck headless story sources
+        run: TMPDIR="$PWD/.spider/scratch/tmp" npm run typecheck:herdr:e2e
+
       - name: Install the pinned Linux core
         run: |
           set -euo pipefail

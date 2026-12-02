@@ -117,7 +117,9 @@ export async function deliveryEvents(file: string, messageIds: readonly string[]
   return messageIds.map(messageId => {
     const matching = rows.filter(row => row.messageId === messageId);
     expect(matching.map(row => row.phase), 'Broker delivery timing phases').toEqual(['admitted', 'pickedUp', 'accepted', 'acknowledged']);
-    const [admittedMs, pickedUpMs, acceptedMs, acknowledgedMs] = matching.map(row => Number(BigInt(row.ns)) / 1e6);
+    const clocks = matching.map(row => BigInt(row.ns));
+    if (clocks.some((clock, i) => i > 0 && clock < clocks[i - 1])) throw new Error('Broker delivery times are out of sequence');
+    const [admittedMs, pickedUpMs, acceptedMs, acknowledgedMs] = clocks.map(clock => Number(clock) / 1e6);
     return { messageId, admittedMs, pickedUpMs, acceptedMs, acknowledgedMs };
   });
 }

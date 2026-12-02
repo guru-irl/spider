@@ -5,7 +5,7 @@ import {
 import { brokerRelayObserver } from "./relay-observations.js";
 import { V0_INTERCOM_MS } from "../roam-v0.js";
 import {
-  V0_INTERCOM_BYTES, RELAY_HANDOFF_MS, RELAY_HOLD_MS, RELAY_MAX_LINKS, RELAY_MAX_SLOTS, RELAY_POLL_CALL_MS, RELAY_POLL_REMOTE_MS, RELAY_PROTOCOL_VERSION, RELAY_RESULT_RESERVE_MS,
+  V0_INTERCOM_BYTES, RELAY_HANDOFF_MS, RELAY_HOLD_MS, RELAY_MAX_LINKS, RELAY_MAX_SLOTS, RELAY_POLL_CALL_MS, RELAY_POLL_MAX_BYTES, RELAY_POLL_REMOTE_MS, RELAY_PROTOCOL_VERSION, RELAY_RESULT_RESERVE_MS,
   relayReady, relayRefused, relayUnknown, type RelayLinkView, type RelayPoll, type RelayPollReply, type RelayReady,
   type RelayResult, type RelaySubmit,
 } from "../relay-protocol.js";
@@ -272,6 +272,7 @@ export function createRelayLinks(clock: RelayClock, observe?: (view: RelayLinkVi
 
 
 const LINK_OUTBOX_BYTES = 4 * 1024 * 1024;
+const RETIRED_GENERATIONS_CAP = 4096;
 export type LinkSubmission = Extract<BoxToHubLinkOperation, { kind: "deliver" | "lookup" | "roster" }>;
 export interface NegotiatedPoll {
   machineId: string;
@@ -300,8 +301,14 @@ export function submissionFailure(hubId: string, generation: LinkGeneration, ope
 export function outboxFits(usedBytes: number, frameBytes: number, slots: number): boolean {
   return slots < RELAY_MAX_SLOTS && frameBytes <= V0_INTERCOM_BYTES && usedBytes + frameBytes <= LINK_OUTBOX_BYTES;
 }
+// Keep the same limit on both ends; a result still uses the single-result frame.
+export const NEGOTIATED_RESULT_CALLS = 4;
+type PickupDecision = true | LinkRefusalCode;
+// Boolean checks remain valid for in-process callers without a refusal code.
+type PickupCheck = PickupDecision | false | (() => PickupDecision);
 export interface NegotiatedPollPorts {
-  recheck(operation: LinkSubmission, signal: AbortSignal): boolean | Promise<boolean>;
+  beforePickup?(): PickupDecision;
+  recheck(operation: LinkSubmission, signal: AbortSignal): PickupCheck | Promise<PickupCheck>;
   signal?: AbortSignal;
   writeReply?(reply: NegotiatedPollReply): Promise<void>;
 }
@@ -324,7 +331,7 @@ interface OutboxEntry {
 interface BoxGeneration {
   identity: Pick<NegotiatedPoll, "hubId" | "machineId" | "brokerInstanceId" | "generation">;
   pending: Map<string, OutboxEntry>;
-  calls: Map<Hold, { id: string; wake(): void; stop(): void }>;
+  calls: Map<string, { holdMs: Hold; wake(): void; stop(): void }>;
   bytes: number;
   idleUntil: number;
   cancelIdle(): void;
@@ -333,7 +340,8 @@ interface BoxGeneration {
 /** A box has one enrolled hub. The legacy state cannot activate this outbox. */
 function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
   let current: BoxGeneration | undefined, closed = false;
-  const retired = new Map<LinkGeneration, number>();
+  // Keep the most recent generations for the lifetime of this broker, not a call budget.
+  const retired = new Set<LinkGeneration>();
   const timer = (at: number, fn: () => void) => clock.later(Math.max(0, Math.ceil(at - clock.now())), fn);
   function settle(box: BoxGeneration, id: string, entry: OutboxEntry, code?: LinkRefusalCode): void {
     if (entry.waiting) {
@@ -348,7 +356,11 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
     const box = current;
     if (!box || generation !== box.identity.generation) return;
     current = undefined;
-    retired.set(generation, clock.now() + RELAY_POLL_CALL_MS);
+    retired.add(generation);
+    if (retired.size > RETIRED_GENERATIONS_CAP) {
+      const oldest = retired.values().next();
+      if (!oldest.done) retired.delete(oldest.value);
+    }
     box.cancelIdle();
     for (const [id, entry] of box.pending) settle(box, id, entry, entry.waiting ? "relay-stopping" : undefined);
     box.pending.clear();
@@ -402,7 +414,7 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
       box.bytes += bytes;
       entry.arm(until);
       signal?.addEventListener("abort", abort, { once: true });
-      box.calls.get(RELAY_HOLD_MS)?.wake();
+      for (const call of box.calls.values()) if (call.holdMs === RELAY_HOLD_MS) call.wake();
     });
   }
   async function pollLink(poll: NegotiatedPoll, ports: NegotiatedPollPorts): Promise<NegotiatedPollReply> {
@@ -412,7 +424,6 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
     if (holdMs !== 0 && holdMs !== RELAY_HOLD_MS || result && holdMs !== 0) return unavailable;
     const now = clock.now();
     let box = live();
-    for (const [id, until] of retired) if (now >= until) retired.delete(id);
     if (retired.has(generation)) return unavailable;
     if (box?.identity.generation !== generation) {
       if (holdMs === 0) return unavailable; // Results can never activate a generation.
@@ -423,7 +434,8 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
     }
     const identity = box.identity;
     if (identity.hubId !== poll.hubId || identity.machineId !== poll.machineId || identity.brokerInstanceId !== poll.brokerInstanceId) return unavailable;
-    if (box.calls.has(holdMs) || [...box.calls.values()].some(call => call.id === pollId))
+    if (box.calls.has(pollId) || [...box.calls.values()].filter(call => call.holdMs === holdMs).length >=
+        (holdMs === 0 ? NEGOTIATED_RESULT_CALLS : 1))
       return { ok: false, code: "relay-busy", submissions: [] };
     const link = box;
     link.cancelIdle();
@@ -431,11 +443,11 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
       const end = now + holdMs;
       const checking = new AbortController();
       let cancelHold = () => {}, cancelCall = () => {}, running = false, replying = false;
-      const abort = () => retire(generation);
+      const abort = () => { if (current === link) retire(generation); };
       const finish = (reply: NegotiatedPollReply) => {
         cancelHold(); cancelCall(); checking.abort();
         ports.signal?.removeEventListener("abort", abort);
-        link.calls.delete(holdMs);
+        link.calls.delete(pollId);
         if (current === link && !link.calls.size) {
           link.idleUntil = clock.now() + LIVENESS_GRACE_MS;
           link.cancelIdle = timer(link.idleUntil, abort);
@@ -454,34 +466,47 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
         }
       };
       async function pick(): Promise<void> {
-        for (const [id, entry] of link.pending) {
-          if (replying || current !== link) return;
-          if (clock.now() >= end) { reply([]); return; }
-          if (!entry.waiting || expire(link, id, entry)) continue;
-          const { operation, bytes } = entry.waiting;
-          let valid = false;
-          try { valid = await ports.recheck(operation, checking.signal); } catch { /* Fail closed. */ }
-          if (replying || current !== link) return;
-          if (clock.now() >= end) { reply([]); return; }
+        if (replying || current !== link) return;
+        if (clock.now() >= end) { reply([]); return; }
+        const candidates = [...link.pending].flatMap(([id, entry]) =>
+          entry.waiting && !expire(link, id, entry) ? [{ id, entry, waiting: entry.waiting }] : []);
+        if (!candidates.length) return;
+        const checked = await Promise.all(candidates.map(async ({ waiting }): Promise<PickupCheck> => {
+          try { return await ports.recheck(waiting.operation, checking.signal); }
+          catch { return "changed"; }
+        }));
+        if (replying || current !== link) return;
+        if (clock.now() >= end) { reply([]); return; }
+        const enrollment = ports.beforePickup?.() ?? true;
+        if (clock.now() >= end) { reply([]); return; }
+        const submissions: LinkSubmission[] = [];
+        // Reserve one frame for the header, including the final newline.
+        let replyBytes = V0_INTERCOM_BYTES;
+        for (const [index, { id, entry, waiting }] of candidates.entries()) {
           if (link.pending.get(id) !== entry || expire(link, id, entry)) continue;
-          if (!valid) { settle(link, id, entry, "changed"); continue; }
-          link.bytes -= bytes;
+          const check = checked[index];
+          const decision = typeof check === "function" ? check() : check === false ? "changed" : check;
+          const refusal = decision !== true ? decision : enrollment;
+          if (refusal !== true) { settle(link, id, entry, refusal); continue; }
+          if (submissions.length >= RELAY_MAX_SLOTS || replyBytes + waiting.bytes > RELAY_POLL_MAX_BYTES) break;
+          replyBytes += waiting.bytes;
+          link.bytes -= waiting.bytes;
           entry.waiting = null;
           entry.arm(entry.deadline);
-          reply([operation]);
-          return;
+          submissions.push(waiting.operation);
         }
+        if (submissions.length) reply(submissions);
       }
       const wake = () => {
         if (running || replying) return;
         running = true;
-        void pick().then(() => {
+        void Promise.resolve().then(pick).then(() => {
           running = false;
           // A submit may run after the iterator completes but before this continuation.
           if (!replying && current === link && [...link.pending.values()].some(entry => entry.waiting)) wake();
         }, abort);
       };
-      link.calls.set(holdMs, { id: pollId, wake, stop: () => finish(unavailable) });
+      link.calls.set(pollId, { holdMs, wake, stop: () => finish(unavailable) });
       ports.signal?.addEventListener("abort", abort, { once: true });
       cancelCall = timer(now + RELAY_POLL_REMOTE_MS, abort);
       if (holdMs === 0) {

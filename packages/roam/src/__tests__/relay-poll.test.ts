@@ -4,16 +4,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testTmpDir } from "@spider/intercom/test-support";
-import { V0_TEXT_BYTES } from "@spider/intercom/roam-v0";
+import { V0_INTERCOM_MS, V0_TEXT_BYTES } from "@spider/intercom/roam-v0";
 import {
-  decodeRelayPoll, decodeRelayPollReply, encodeRelayPoll, encodeRelayPollReply,
+  decodeRelayPoll, decodeRelayPollReply, encodeRelayPoll, encodeRelayPollReply, RELAY_MAX_SLOTS,
   type RelayLinkView, type RelayPoll, type RelayPollReply, type RelayReady, type RelayResult, type RelaySubmit,
 } from "@spider/intercom/relay-protocol";
 import { main } from "../cli";
 import type { CallOptions, Clock, Peer, Transport } from "../contracts";
 import { readLocalIdentity } from "../runtime";
 import { readV0Routes } from "../relocate/intercom-routes";
-import { runNegotiatedRelayPoll, runRelayPollLoop, runV0LinkOnce } from "../relocate/relay-poll";
+import { runNegotiatedRelayPoll, runRelayPollLoop, runV0LinkOnce, type NegotiatedRelayPollOptions } from "../relocate/relay-poll";
 
 const RELAY = "11111111-1111-4111-8111-111111111111";
 const ORIGIN = "22222222-2222-4222-8222-222222222222";
@@ -367,4 +367,167 @@ it("reopens a negotiated hold immediately and sends results independently, only 
     expect(calls[3]).toMatchObject({ holdMs: 0, result: { operationId: "good", outcome: { kind: "socket_delivered" } } });
     expect(Date.now()).toBe(0);
   } finally { controller.abort(); await loop; }
+});
+
+
+it("runs ready negotiated results concurrently with one generation check per call", async () => {
+  vi.useFakeTimers({ now: 0 });
+  const stop = new AbortController();
+  const calls: { holdMs: number; reply(...items: LinkDelivery[]): void; result?: LinkResult }[] = [];
+  const checkCurrent = vi.fn(async () => true);
+  const loop = runNegotiatedRelayPoll({ context: { machineId: ORIGIN, generation: "g" }, hubId: RELAY,
+    brokerInstanceId: "instance", peer, signal: stop.signal, checkCurrent,
+    async forward(_origin, operation) { return negotiatedDeliveryResult(operation as LinkDelivery); },
+    transport: { async exec(_peer, _argv, options) {
+      const poll = decodeNegotiatedPoll(options.stdin!);
+      const d = deferred<Buffer>();
+      const abort = () => d.reject(new Error("stopped"));
+      options.signal!.addEventListener("abort", abort, { once: true });
+      calls.push({ holdMs: poll.holdMs, result: poll.result, reply(...submissions) {
+        d.resolve(encodeNegotiatedReply(poll, { ok: true, submissions }));
+      } });
+      try { return await d.promise; } finally { options.signal!.removeEventListener("abort", abort); }
+    } },
+  });
+  try {
+    await tick();
+    const ids = ["one", "two", "three", "four", "five"];
+    calls[0].reply(...ids.map(negotiatedOffer));
+    await tick();
+    const quick = () => calls.filter(call => call.holdMs === 0);
+    expect(quick().map(call => call.result?.operationId)).toEqual(ids.slice(0, 4));
+    expect(checkCurrent).toHaveBeenCalledTimes(5); // Completed hold plus four result calls.
+    quick()[0].reply();
+    await tick();
+    expect(quick().map(call => call.result?.operationId)).toEqual(ids);
+  } finally { stop.abort(); await loop; }
+});
+
+function negotiatedOffer(id: string): LinkDelivery {
+  const endpoint = { machineId: ORIGIN, sessionId: "sender", scopeId: null, endpointEpoch: "e", pin: { kind: "resident" as const } };
+  return { kind: "deliver", delivery: "send", from: endpoint, generation: "g", operationId: id,
+    toMachineId: RELAY, target: { ...endpoint, machineId: RELAY }, message: { id: `m-${id}`, text: "text", timestamp: 1 } };
+}
+function negotiatedDeliveryResult(operation: LinkDelivery): LinkResult {
+  return { kind: "result", machineId: RELAY, generation: "g", operationId: operation.operationId,
+    for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
+}
+
+
+function negotiatedDriver(forward: NegotiatedRelayPollOptions["forward"]) {
+  vi.useFakeTimers({ now: 0 });
+  const stop = new AbortController();
+  const calls: { holdMs: number; result?: LinkResult; reply(...items: LinkDelivery[]): void }[] = [];
+  const loop = runNegotiatedRelayPoll({ context: { machineId: ORIGIN, generation: "g" }, hubId: RELAY, peer,
+    brokerInstanceId: "instance", signal: stop.signal, async checkCurrent() { return true; }, forward,
+    transport: { async exec(_peer, _argv, options) {
+      const poll = decodeNegotiatedPoll(options.stdin!);
+      const d = deferred<Buffer>();
+      const abort = () => d.reject(new Error("stopped"));
+      options.signal!.addEventListener("abort", abort, { once: true });
+      calls.push({ holdMs: poll.holdMs, result: poll.result, reply(...submissions) {
+        d.resolve(encodeNegotiatedReply(poll, { ok: true, submissions }));
+      } });
+      try { return await d.promise; } finally { options.signal!.removeEventListener("abort", abort); }
+    } },
+  });
+  return { calls, stop, loop };
+}
+
+it("aborts a stalled negotiated forward and sends an unknown result at its deadline", async () => {
+  let forwarding: AbortSignal | undefined;
+  const { calls, stop, loop } = negotiatedDriver(async (_origin, _operation, signal) => {
+    forwarding = signal;
+    return new Promise<LinkResult>(() => {});
+  });
+  try {
+    await tick();
+    calls[0].reply(negotiatedOffer("stalled"));
+    await tick();
+    await vi.advanceTimersByTimeAsync(V0_INTERCOM_MS - 1);
+    expect(forwarding?.aborted).toBe(false);
+    expect(calls.filter(call => call.result)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(forwarding?.aborted).toBe(true);
+    expect(calls.find(call => call.result)?.result).toMatchObject({ operationId: "stalled", outcome: { kind: "unknown", id: "m-stalled" } });
+  } finally { stop.abort(); await loop; }
+});
+
+
+it("waits for forward cleanup after aborting a negotiated generation", async () => {
+  const cleanup = deferred<LinkResult>();
+  let forwardedSignal: AbortSignal | undefined;
+  const { calls, stop, loop } = negotiatedDriver(async (_origin, _operation, signal) => {
+    forwardedSignal = signal;
+    return cleanup.promise;
+  });
+  let stopped = false;
+  void loop.then(() => { stopped = true; });
+  try {
+    await tick();
+    const offer = negotiatedOffer("draining");
+    calls[0].reply(offer);
+    await tick();
+    stop.abort();
+    await tick();
+    expect(forwardedSignal?.aborted).toBe(true);
+    expect(stopped).toBe(false);
+    cleanup.resolve(negotiatedDeliveryResult(offer));
+    await expect(loop).resolves.toBe("relay-stopping");
+    expect(calls.some(call => call.result)).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { stop.abort(); cleanup.resolve(negotiatedDeliveryResult(negotiatedOffer("draining"))); await loop; }
+});
+
+
+it("stops opening holds near the negotiated ID limit and drains the last result", async () => {
+  const { calls, stop, loop } = negotiatedDriver(async (_origin, operation) => negotiatedDeliveryResult(operation as LinkDelivery));
+  let done = false;
+  void loop.then(() => { done = true; });
+  try {
+    await tick();
+    // Fill the generation to 4080 IDs, leaving room for exactly one full reply.
+    let hold = calls[0];
+    let cursor = 1;
+    for (let base = 0; base < 4096 - RELAY_MAX_SLOTS; base += RELAY_MAX_SLOTS) {
+      hold.reply(...Array.from({ length: RELAY_MAX_SLOTS }, (_, i) => negotiatedOffer(`m-${base + i}`)));
+      let returned = 0;
+      while (returned < RELAY_MAX_SLOTS) {
+        await tick();
+        const next = calls.slice(cursor);
+        expect(next.length).toBeGreaterThan(0);
+        cursor = calls.length;
+        for (const call of next) {
+          if (call.holdMs) hold = call;
+          else { call.reply(); returned++; }
+        }
+      }
+    }
+    hold.reply(negotiatedOffer("last"));
+    await tick();
+    expect(calls.slice(cursor).map(call => call.holdMs)).toEqual([0]);
+    expect(done).toBe(false);
+    expect(calls[cursor].result?.operationId).toBe("last");
+    calls[cursor].reply();
+    await expect(loop).resolves.toBe("changed");
+  } finally { stop.abort(); await loop; }
+});
+
+it("refuses an operation ID repeated in a later reply after its result was sent", async () => {
+  const forward = vi.fn<NegotiatedRelayPollOptions["forward"]>(async (_origin, operation) =>
+    negotiatedDeliveryResult(operation as LinkDelivery));
+  const { calls, stop, loop } = negotiatedDriver(forward);
+  try {
+    await tick();
+    calls[0].reply(negotiatedOffer("once"));
+    await tick();
+    const result = calls.find(call => call.result)!;
+    expect(result.result?.operationId).toBe("once");
+    result.reply();
+    await tick();
+    calls.filter(call => call.holdMs)[1].reply(negotiatedOffer("once"));
+    await tick();
+    expect(forward).toHaveBeenCalledTimes(1);
+    await expect(loop).resolves.toBe("protocol-error");
+  } finally { stop.abort(); await loop; }
 });

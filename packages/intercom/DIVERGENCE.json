@@ -4,7 +4,7 @@
     {
       "path": "broker/broker.ts",
       "task": "4.3c",
-      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake closes local socket dispatch before acknowledging the bridge closure generation. Route homeless move-capable recipients through the bridge after broker restart so persisted intake fences cannot be bypassed. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation.",
+      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake closes local socket dispatch before acknowledging the bridge closure generation. Route homeless move-capable recipients through the bridge after broker restart so persisted intake fences cannot be bypassed. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation. Serve negotiated box polls on the private socket, recheck source admission at pickup, and refuse unpicked resident work when a fence is installed.",
       "upstreamHash": "65d9ec1dbed5368ea952a1c7c3f978c83b44cd092e1922509085aa070f06829b"
     },
     {
@@ -64,7 +64,7 @@
     {
       "path": "broker/roam-link-fixture.ts",
       "task": "3.6a-4",
-      "reason": "Share private broker and catalog setup between negotiated delivery tests.",
+      "reason": "Share private broker and catalog setup between negotiated delivery tests. Seed the real outbox over child IPC in poll tests only.",
       "upstreamHash": null
     },
     {

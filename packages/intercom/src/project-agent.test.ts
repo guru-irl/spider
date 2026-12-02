@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 
 import {
   openProjectPane,
@@ -86,23 +86,29 @@ test("openProjectPane opens a Herdr pane and runs pi in the project", async () =
     },
   } as HerdrClient;
 
-  vi.stubEnv("SPIDER_GLOBAL_ROOT", undefined);
-  vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
-  try {
-    const launched = await openProjectPane({ cwd: project, focus: false, client });
-
-    assert.equal(launched.paneId, "pane-1");
-    assert.equal(launched.herdrVersion, "herdr 0.7.5");
-    assert.deepEqual(calls[1], ["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
-    assert.deepEqual(calls[2], ["pane", "run", "pane-1", "'pi'"]);
-  } finally {
+  onTestFinished(() => {
     vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
-  }
+  });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", undefined);
+  vi.stubEnv("PI_CODING_AGENT_DIR", undefined);
+  const launched = await openProjectPane({ cwd: project, focus: false, client });
+
+  assert.equal(launched.paneId, "pane-1");
+  assert.equal(launched.herdrVersion, "herdr 0.7.5");
+  assert.deepEqual(calls[1], ["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
+  assert.deepEqual(calls[2], ["pane", "run", "pane-1", "'pi'"]);
 });
 
 it.each(["private root", "private agent"])("openProjectPane starts Pi with the %s environment", async (setting) => {
   const root = mkdtempSync(join(testTmpDir(), "i-"));
+  const savedEntry = process.argv[1], savedTitle = process.title;
+  onTestFinished(() => {
+    process.title = savedTitle;
+    process.argv[1] = savedEntry;
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  });
   const project = join(root, "project");
   mkdirSync(project);
   const calls: string[][] = [];
@@ -126,7 +132,7 @@ it.each(["private root", "private agent"])("openProjectPane starts Pi with the %
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   vi.stubEnv("PI_INTERCOM_PI_BIN", undefined);
   vi.stubEnv("PI_BIN", undefined);
-  const entry = join(root, "pi-cli.mjs"), savedEntry = process.argv[1], savedTitle = process.title;
+  const entry = join(root, "pi-cli.mjs");
   writeFileSync(entry, "// fixture Pi entry point\n");
   vi.stubEnv("SPIDER_ROAM_PI", setting === "private root" ? process.execPath : undefined);
   vi.stubEnv("SSH_AUTH_SOCK", undefined);
@@ -135,29 +141,27 @@ it.each(["private root", "private agent"])("openProjectPane starts Pi with the %
     process.title = "pi";
     process.argv[1] = entry;
   }
-  try {
-    const launched = await openProjectPane({ cwd: project, focus: false, client });
+  const launched = await openProjectPane({ cwd: project, focus: false, client });
 
-    expect(calls[1]).toEqual(["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
-    const path = [...new Set([dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
-    const command = [
-      "'/usr/bin/env'", `'PATH=${path}'`, `'PI_CODING_AGENT_DIR=${agentDir}'`,
-      `'SPIDER_GLOBAL_ROOT=${globalRoot}'`, "'PI_SUBAGENT_CHILD=0'", `'${process.execPath}'`,
-      ...(setting === "private agent" ? [`'${entry}'`] : []),
-    ].join(" ");
-    expect(calls[2]).toEqual(["pane", "run", "pane-1", command]);
-  } finally {
-    process.title = savedTitle;
-    process.argv[1] = savedEntry;
-    vi.unstubAllEnvs();
-    rmSync(root, { recursive: true, force: true });
-  }
+  expect(calls[1]).toEqual(["pane", "split", "--current", "--direction", "right", "--cwd", launched.projectRoot]);
+  const path = [...new Set([dirname(process.execPath), "/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(delimiter);
+  const command = [
+    "'/usr/bin/env'", `'PATH=${path}'`, `'PI_CODING_AGENT_DIR=${agentDir}'`,
+    `'SPIDER_GLOBAL_ROOT=${globalRoot}'`, "'PI_SUBAGENT_CHILD=0'", `'${process.execPath}'`,
+    ...(setting === "private agent" ? [`'${entry}'`] : []),
+  ].join(" ");
+  expect(calls[2]).toEqual(["pane", "run", "pane-1", command]);
 });
 
 it.each(["SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_ROAM_PI"])(
   "openProjectPane refuses an unresolved %s before creating a pane", async (key) => {
-    vi.stubEnv("SPIDER_GLOBAL_ROOT", join(testTmpDir(), "not-the-default-root"));
-    vi.stubEnv("PI_CODING_AGENT_DIR", join(testTmpDir(), "private-agent"));
+    const root = mkdtempSync(join(testTmpDir(), "i-"));
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    });
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", join(root, "not-the-default-root"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", join(root, "private-agent"));
     vi.stubEnv("PI_INTERCOM_PI_BIN", undefined);
     vi.stubEnv("PI_BIN", undefined);
     vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
@@ -167,12 +171,8 @@ it.each(["SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_ROAM_PI"])(
       calls.push(args);
       throw new Error("must not call Herdr");
     } };
-    try {
-      await expect(openProjectPane({ cwd: testTmpDir(), client })).rejects.toThrow(/Cannot determine.*for the project pane/);
-      expect(calls).toEqual([]);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    await expect(openProjectPane({ cwd: root, client })).rejects.toThrow(/Cannot determine.*for the project pane/);
+    expect(calls).toEqual([]);
   },
 );
 

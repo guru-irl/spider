@@ -4,9 +4,13 @@ import { once } from "node:events";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
-import { openDbAt, registerProject, setGlobalDbPathForTests } from "@spider/db-core";
+import { openDbAt, paths, registerProject, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { openJournal } from "../journal";
+import { enableMemoryCapture } from "@spider/db-core/roam/seed";
+import { verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { bindNativeMoveSource, inspectNativeMoveSource } from "../relocate/ordinary-source";
+import { contextMovingHome } from "../relocate/context-placement";
 import { createHomeStore } from "../relocate/home";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { inspectLocalSource } from "../relocate/local";
@@ -15,22 +19,37 @@ import { relocate } from "../relocate/relocate";
 import { readAwayHomeFence } from "../relocate/away-home";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import * as hcApi from "@spider/herdr/client/hc";
-import type { MovingHome, RelocateAdapterOptions, RelocateId, RelocatePlan, RelocatePorts, RunningHome, SessionId } from "../relocate/types";
+import type { MovingHome, RelocateAdapterOptions, RelocateId, ContextRelocatePlan, RelocatePorts, RunningHome, SessionId } from "../relocate/types";
 
 const mac = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
 const sid = "ordinary-session" as SessionId;
-const cleanups: (() => void)[] = [];
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); setGlobalDbPathForTests(null); for (const close of cleanups.splice(0).reverse()) close(); });
+const cleanups: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  try { for (const close of cleanups.splice(0).reverse()) await close(); }
+  finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); setGlobalDbPathForTests(null); }
+});
 function fixture() {
   vi.spyOn(hcApi, "invokeCli").mockResolvedValue({ terminals: [] });
   const global = createReplica("global", mac); cleanups.push(() => global.close());
-  const cwd = join(global.root, "checkout"); mkdirSync(cwd);
+  const cwd = join(global.root, "home", "checkout"); mkdirSync(cwd, { recursive: true });
+  vi.stubEnv("HOME", join(global.root, "home"));
+  const originalRoot = paths.globalRoot;
+  paths.globalRoot = global.root;
+  cleanups.push(() => { paths.globalRoot = originalRoot; });
+  mkdirSync(join(global.root, "roam"), { mode: 0o700 });
+  writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
+  writeRoamMachineRole(global.db, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+  enableMemoryCapture(global.db, "global");
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   const git = (...argv: string[]) => execFileSync("git", argv, { cwd, env });
   git("init", "-b", "main"); writeFileSync(join(cwd, "file.txt"), "base\n"); git("add", "."); git("commit", "-m", "base");
   mkdirSync(join(cwd, ".spider")); writeFileSync(join(cwd, ".gitignore"), ".spider/\n");
   const projectPath = join(cwd, ".spider", "project.db"), project = openDbAt(projectPath, "worktree"); cleanups.push(() => project.close());
   project.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(mac);
+  mkdirSync(join(cwd, ".git", "spider"), { mode: 0o700 });
+  const repo = openDbAt(join(cwd, ".git", "spider", "repo.db"), "repo");
+  repo.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(mac);
+  cleanups.push(() => repo.close());
   // These are the normal host's session row and project registration, not roaming capture.
   project.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES (?,?,?,?)").run(sid, "ordinary", 1, mac);
   setGlobalDbPathForTests(global.db.raw.name); registerProject({ projectKey: cwd, realPath: cwd, dbPath: projectPath });
@@ -47,18 +66,21 @@ function fixture() {
   const adapters = createRelocateAdapters(options);
   return { global, project, cwd, file, options, adapters, homes, git };
 }
-function pristine(f: ReturnType<typeof fixture>) {
+function pristine(f: ReturnType<typeof fixture>, linkedKey: string | null = null) {
   expect(f.global.db.prepare("SELECT * FROM roam_workspace_maps").all()).toEqual([]);
   expect(f.global.db.prepare("SELECT * FROM roam_locations").all()).toEqual([]);
   expect(f.project.prepare("SELECT * FROM roam_sessions").all()).toEqual([]);
-  expect(f.project.prepare("SELECT store_key,capture_enabled FROM roam_meta WHERE id=1").get()).toEqual({ store_key: null, capture_enabled: 0 });
+  expect(f.project.prepare("SELECT store_key,capture_enabled FROM roam_meta WHERE id=1").get()).toEqual({ store_key: linkedKey, capture_enabled: 0 });
 }
-async function plan(f: ReturnType<typeof fixture>): Promise<{ plan: RelocatePlan; moving: MovingHome }> {
-  const ready = await inspectLocalSource(sid, f.options);
+async function plan(f: ReturnType<typeof fixture>): Promise<{ plan: ContextRelocatePlan; moving: MovingHome }> {
+  const ready = await inspectNativeMoveSource(sid, f.options);
   expect(ready.ok).toBe(true); if (!ready.ok) throw new Error(ready.refusal.message);
-  const source = await f.homes.initialize(sid, mac) as RunningHome;
-  const plan: RelocatePlan = { source, sourcePlacement: ready.value.placement, destinationPlacement: { ...ready.value.placement, machineId: box }, moveId: "v0-33333333-3333-4333-8333-333333333333" as RelocateId, startedAt: 1, destinationPrerequisites: [] };
-  return { plan, moving: { ...source, epoch: 2, state: "moving", moveId: plan.moveId, destination: box } };
+  const source = await f.homes.initialize(sid, mac);
+  const placement = bindNativeMoveSource(ready.value, source, f.options);
+  const plan: ContextRelocatePlan = { version: 1, source, sourcePlacement: placement,
+    destinationPlacement: { ...placement, machineId: box, nativeOrigin: null, cwd: "/box/src/checkout", file: "/box/agent/sessions/roaming/file.jsonl" },
+    moveId: "v0-33333333-3333-4333-8333-333333333333" as RelocateId, startedAt: 1 };
+  return { plan, moving: contextMovingHome(plan) };
 }
 describe("ordinary Mac source", () => {
   it("discovers an ordinary session without enabling capture during check", async () => {
@@ -87,6 +109,8 @@ describe("ordinary Mac source", () => {
   it.each(["lockless pi", "subagent run", "background job"] as const)("refuses forced reassignment away from a Mac source with a %s", async writer => {
     const f = fixture(), { plan: p, moving } = await plan(f);
     await f.homes.compareAndSwap(p.source, moving);
+    const old = await inspectLocalSource(sid, f.options);
+    if (!old.ok) throw new Error(old.refusal.message);
     const scanLocks: (number | undefined)[] = [];
     const lockRoot = join(f.global.root, "herdr");
     const peer = { machineId: box, alias: "box.invalid", node: "/node", pi: "/pi", cli: "/spider", core: "/core", globalRoot: "/root" };
@@ -96,49 +120,48 @@ describe("ordinary Mac source", () => {
       transport: { ...f.options.transport, exec: async (_peer, _argv, options) => {
         const request = JSON.parse(options.stdin!.toString()); requests.push(request.kind);
         if (request.kind !== "locate") throw new Error("No publication expected");
-        return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, placement: p.destinationPlacement } }));
+        return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, placement: { ...old.value.placement, machineId: box } } }));
       } },
       gitRun: async (root, argv, options) => {
         if (argv[2] === "--show-toplevel") scanLocks.push((await inspectIdLock(lockRoot, sid))?.identity.pid);
         return f.options.git.run(root, argv, options);
       },
     });
+    cleanups.push(() => runtime.close());
     const child = writer === "lockless pi" ? spawn(process.execPath, ["-e", `
       process.title = "pi";
       process.once("message", () => process.exit(0));
       process.send("ready");
     `, "--", "--print", "--session", f.file], { cwd: f.cwd, stdio: ["ignore", "ignore", "ignore", "ipc"] }) : null;
     const exited = child ? once(child, "exit") : null;
-    try {
-      let blocker: string;
-      if (child) {
-        expect((await Promise.race([once(child, "message"), exited!]))[0]).toBe("ready");
-        blocker = `PID ${child.pid} (pi)`;
-      } else if (writer === "subagent run") {
-        f.project.prepare("INSERT INTO runs (id,session_id,agent,status) VALUES ('run-z',?,'worker','running')").run(sid);
-        blocker = "subagent run run-z";
-      } else {
-        const job = join(f.cwd,".spider","scratch","bg","job-z"); mkdirSync(job,{recursive:true});
-        writeFileSync(join(job,"job.json"),JSON.stringify({schema:1,id:"job-z",cwd:f.cwd,ownerSessionId:sid,argv:["node","fixture.cjs"]}));
-        blocker = "background job job-z";
-      }
-      const stopped = await runtime.adapters.ports.stopSource(p, moving);
-      expect(stopped).toMatchObject({ok:false,refusal:{code:"session-busy",message:expect.stringContaining(blocker)}});
-      scanLocks.length = 0;
-      const result = await runtime.services.setHome({sessionId:sid,destinationMachine:box,force:true,confirmation:`reassign ${sid} to ${box}; source will not run`});
-      expect(result).toMatchObject({ok:false,refusal:{code:"session-busy",message:expect.stringContaining(blocker),nextStep:expect.stringContaining("Close these, then rerun set-home --force")}});
-      if (!stopped.ok && !result.ok) expect(result.refusal.message).toBe(stopped.refusal.message);
-      expect(scanLocks).toEqual([process.pid]);
-      expect(child?.exitCode ?? null).toBeNull();
-      expect(requests).toEqual(["locate"]);
-      expect(await runtime.homes.read(sid)).toEqual(moving);
-      expect(await readAwayHomeFence(f.global.root, sid)).toBeNull();
-      expect(await inspectIdLock(lockRoot, sid)).toBeNull();
-    } finally {
+    cleanups.push(async () => {
       if (child?.connected) child.send("exit");
       await exited;
-      await runtime.close();
+    });
+    let blocker: string;
+    if (child) {
+      expect((await Promise.race([once(child, "message"), exited!]))[0]).toBe("ready");
+      blocker = `PID ${child.pid} (pi)`;
+    } else if (writer === "subagent run") {
+      f.project.prepare("INSERT INTO runs (id,session_id,agent,status) VALUES ('run-z',?,'worker','running')").run(sid);
+      blocker = "subagent run run-z";
+    } else {
+      const job = join(f.cwd,".spider","scratch","bg","job-z"); mkdirSync(job,{recursive:true});
+      writeFileSync(join(job,"job.json"),JSON.stringify({schema:1,id:"job-z",cwd:f.cwd,ownerSessionId:sid,argv:["node","fixture.cjs"]}));
+      blocker = "background job job-z";
     }
+    const stopped = await runtime.adapters.ports.stopSource(p, moving);
+    expect(stopped).toMatchObject({ok:false,refusal:{code:"session-busy",message:expect.stringContaining(blocker)}});
+    scanLocks.length = 0;
+    const result = await runtime.services.setHome({sessionId:sid,destinationMachine:box,force:true,confirmation:`reassign ${sid} to ${box}; source will not run`});
+    expect(result).toMatchObject({ok:false,refusal:{code:"session-busy",message:expect.stringContaining(blocker),nextStep:expect.stringContaining("Close these, then rerun set-home --force")}});
+    expect(stopped.ok || stopped.refusal.message).not.toContain("Close every pi");
+    expect(scanLocks).toEqual([process.pid]);
+    expect(child?.exitCode ?? null).toBeNull();
+    expect(requests).toEqual(["locate"]);
+    expect(await runtime.homes.read(sid)).toEqual(moving);
+    expect(await readAwayHomeFence(f.global.root, sid)).toBeNull();
+    expect(await inspectIdLock(lockRoot, sid)).toBeNull();
   });
   it("recovers an ordinary Mac source by relocating to the Mac after local publication fails", async () => {
     const f = fixture(), { plan: p } = await plan(f), original = f.adapters.ports;
@@ -161,7 +184,8 @@ describe("ordinary Mac source", () => {
     expect(failed).toMatchObject({ok:false,step:"mark-moving",
       home:{machineId:mac,state:"running",epoch:3,moveId:p.moveId}});
     expect.soft(failed).toMatchObject({refusal:{code:"sync-failed",message:"Injected local read failure.",nextStep}});
-    expect(await original.locate(mac,sid)).toMatchObject({ok:false,refusal:{code:"home-conflict"}});
+    // A prepared link isn't a launch grant; it has not activated capture.
+    expect(f.project.prepare("SELECT state FROM roam_sessions WHERE session_id=?").get(sid)).toBeUndefined();
     expect(await relocate(move,ports)).toMatchObject({ok:false,step:"check",moveId:null,refusal:{code:"move-in-progress",nextStep}});
     const resumed = await relocate({sessionId:sid,destinationMachine:mac},ports);
     expect(resumed).toMatchObject({ok:true,value:{disposition:"undone",home:{machineId:mac,state:"running",epoch:3},terminal:"fixture:pi"}});
@@ -173,7 +197,8 @@ describe("ordinary Mac source", () => {
     await f.homes.compareAndSwap(p.source, moving);
     expect(await f.adapters.ports.stopSource(p, moving)).toEqual({ ok: true, value: undefined });
     expect(f.global.db.prepare("SELECT session_id,file,cwd FROM roam_locations").all()).toEqual([{ session_id: sid, file: f.file, cwd: f.cwd }]);
-    expect(f.global.db.prepare("SELECT path FROM roam_workspace_maps").all()).toEqual([{ path: f.cwd }]);
+    expect(f.global.db.prepare("SELECT path FROM roam_workspace_maps").all()).toEqual([]);
+    expect(verifyStoreLink(f.global.db, p.sourcePlacement.stores[0]).file).toBe(f.project.raw.name);
     expect(f.project.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(sid)).toEqual({ epoch: 1, state: "frozen" });
     const changes = f.project.prepare("SELECT * FROM roam_changes").all();
     expect(await f.adapters.ports.stopSource(p, moving)).toEqual({ ok: true, value: undefined });
@@ -188,7 +213,7 @@ describe("ordinary Mac source", () => {
     const busy = {ok:false,refusal:{code:"session-busy",nextStep:"Close running subagents, then rerun relocate."}};
     expect(await f.adapters.ports.stopSource(p,moving)).toMatchObject(busy);
     expect(await f.homes.read(sid)).toEqual(moving);
-    expect(f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(sid)).toEqual({file:null,cwd:null});
+    expect(f.global.db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(sid)).toBeUndefined();
     expect(await f.adapters.ports.stopSource(p,moving)).toMatchObject(busy);
     f.project.prepare("DELETE FROM runs WHERE id='busy-run'").run();
     expect(await f.adapters.ports.stopSource(p,moving)).toEqual({ok:true,value:undefined});
@@ -212,11 +237,11 @@ describe("ordinary Mac source", () => {
     await f.homes.compareAndSwap(p.source, moving);
     vi.mocked(hcApi.invokeCli).mockResolvedValue({ terminals: [{ address: "pending", state: "live", pid: null }] });
     expect(await f.adapters.ports.stopSource(p, moving)).toMatchObject({ ok: false, refusal: { code: "stop-check-failed" } });
-    pristine(f);
+    pristine(f, p.sourcePlacement.stores[0]);
   });
   it("does not capture or map when the moving home is not authoritative", async () => {
     const f = fixture(), { plan: p, moving } = await plan(f);
     expect(await f.adapters.ports.stopSource(p, moving)).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
-    pristine(f);
+    pristine(f, p.sourcePlacement.stores[0]);
   });
 });

@@ -7,6 +7,7 @@ import type {
   PaneTarget, PaneActionOutcome, WorkspaceRestore, Peer, PlacementPort, PreparedMove, PreparedWorkspace, RecoveryPort, RoamConfig, SessionManifest,
   StorePort, SyncService, Transport, WorkspaceSnapshot,
 } from "@spider/roam/contracts";
+import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "../move-store-cuts";
 import type { BootstrapOptions, Inventory } from "@spider/roam/provision-contracts";
 import type { HostingWarning } from "../hosting-warning";
 
@@ -31,7 +32,7 @@ type _Outcome = Assert<Equal<Outcome<{ ok: boolean }>, {
   failure?: { step: import("../cause-codes").MoveFailureStep; code: string };
 }>>;
 type _CallOptions = Assert<Equal<CallOptions, { timeoutMs: number; maxBytes: number; stdin?: Buffer; remoteTimeoutMs?: number;
-  postReserveMs?: number; signal?: AbortSignal; stdinForTimeout?: (remoteTimeoutMs: number) => Buffer; onConnected?: (connected: boolean) => void }>>;
+  postReserveMs?: number; signal?: AbortSignal; move?: MoveTransportScope; stdinForTimeout?: (remoteTimeoutMs: number) => Buffer; onConnected?: (connected: boolean) => void }>>;
 type _Transport = Assert<Equal<Transport, {
   resolve(peer: Peer, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<Peer>;
   bootstrapProbe(peer: BootstrapPeer, kind: "inventory", options?: BootstrapOptions): Promise<Inventory>;
@@ -53,17 +54,20 @@ type _ArtifactManifest = Assert<Equal<ArtifactManifest, {
 }>>;
 type _AgentPorts = Assert<Equal<AgentPorts, {
   config: RoamConfig; journal: Journal; root: string;
+  beforeApply?(): Promise<void>;
   openStore(key: StoreKey): { db: Db; effects: ReplicaEffects; policy: ExportPolicy };
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
 }>>;
 type _StorePort = Assert<Equal<StorePort, {
   list(peer: MachineId): readonly StoreKey[]; cursor(key: StoreKey, machine: MachineId, stream: string): number;
-  accept(key: StoreKey, artifact: BatchArtifact): Promise<ApplyReceipt>;
+  accept(key: StoreKey, artifact: BatchArtifact, beforeApply?: () => void): Promise<ApplyReceipt>;
   export(key: StoreKey, after: number, targetBytes: number, batchId: string): Promise<BatchArtifact>;
 }>>;
 type _SyncService = Assert<Equal<SyncService, {
   start(): void; stop(): void; sync(peer?: MachineId): Promise<readonly Outcome<ApplyReceipt>[]>;
   barriers(peer: MachineId, required: readonly StoreBarrier[]): Promise<boolean>;
+  syncMoveCuts?(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
+  syncGlobal?(peer: Peer): Promise<void>;
 }>>;
 type _PlacementPort = Assert<Equal<PlacementPort, { reconcile(rows: readonly Readiness[]): Promise<{ pending: readonly string[] }> }>>;
 type _HubPorts = Assert<Equal<HubPorts, { config: RoamConfig; sync: SyncService; journal: Journal; clock: Clock; placement: PlacementPort }>>;

@@ -1,11 +1,12 @@
 import type { Clock } from "../contracts";
+import type { StoreCut } from "../move-store-cuts";
 import type { RelocateProgressObserver } from "./move-progress";
 import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
 import { projectSessionStatus } from "./session-stop-store";
 import { installConfigChanges, type WorkspaceConfigHold } from "./project-config";
 import type { SessionStatus } from "./session-stop-types";
 import type {
-  CapturedSession, HomeCasResult, InstalledSession, MovingHome, RelocateCheckpoint, RelocateHome, RelocateId, RelocateOutcome, RelocateSuccess,
+  MoveCapture, HomeCasResult, InstalledSession, MovingHome, RelocateCheckpoint, RelocateHome, RelocateId, RelocateOutcome, RelocateSuccess,
   RelocatePlan, RelocatePorts, RelocateRequest, RelocateStep, RunningHome, SessionPlacement,
   SettledHome, StoppedHome, V0Refusal, V0RefusalCode, V0Result,
 } from "./types";
@@ -25,8 +26,8 @@ function committedHome(plan: RelocatePlan): SettledHome {
   return { ...plan.source, machineId: plan.destinationPlacement.machineId,
     epoch: plan.source.epoch + 2, moveId: plan.moveId, destination: null, updatedAt: plan.startedAt };
 }
-function branchAdvice(home: RunningHome, installed: InstalledSession | null, captured: CapturedSession | null): Pick<RelocateSuccess, "branchRecovery"> {
-  const workspace = captured?.workspace;
+function branchAdvice(home: RunningHome, installed: InstalledSession | null, captured: MoveCapture | null): Pick<RelocateSuccess, "branchRecovery"> {
+  const workspace = captured && "workspace" in captured ? captured.workspace : null;
   if (installed?.branchDetached !== true || !workspace?.branch?.startsWith("refs/heads/") ||
       !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(workspace.head)) return {};
   const savedBranch = workspace.branch.slice("refs/heads/".length);
@@ -61,7 +62,7 @@ function matchesMoving(checkpoint: RelocateCheckpoint | null, home: MovingHome):
       completed.every((step, index) => step === steps[index]) &&
       (captured !== null) === completed.includes("pull-source") &&
       (installed !== null) === completed.includes("install-destination") && checkpoint.result === null &&
-      (!captured || (captured.session.sessionId === home.sessionId && captured.workspace.moveId === home.moveId)) &&
+      (!captured || (captured.session.sessionId === home.sessionId && ("sourceCuts" in captured ? plan.version === 1 : captured.workspace.moveId === home.moveId))) &&
       (!installed || (installed.placement.sessionId === home.sessionId && installed.placement.machineId === home.destination));
   } catch { return false; }
 }
@@ -79,7 +80,7 @@ interface Readiness { clock: Clock; timeoutMs: number; monotonicNow?: () => numb
 
 export interface StoppedPlacementPorts {
   verifyStoppedSource(home: StoppedHome): Promise<V0Result<void>>;
-  installDestination(plan: RelocatePlan, captured: CapturedSession, home: StoppedHome): Promise<V0Result<InstalledSession>>;
+  installDestination(plan: RelocatePlan, captured: MoveCapture, home: StoppedHome, cuts?: readonly StoreCut[]): Promise<V0Result<InstalledSession>>;
   commitStopped(expected: RelocateHome, home: StoppedHome, review?: { hold: WorkspaceConfigHold; placement: SessionPlacement }): Promise<HomeCasResult>;
 }
 
@@ -124,6 +125,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   stoppedStatus: (home: StoppedHome) => SessionStatus;
   stoppedPlacements: StoppedPlacementPorts;
   requireWorkspaceConfigCheck: true;
+  contextOnlyMove: true;
+  initializeMoveHome: RelocatePorts["homes"]["initialize"];
   queueSourceSync(machineId: string): void;
 }>, readiness?: Readiness, observer?: RelocateProgressObserver): Promise<SettledRelocateOutcome> {
   const progress: RelocateProgressObserver | undefined = observer && (event => {
@@ -210,11 +213,14 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     return { terminal: confirmed.terminal, confirmed };
   };
   const check = async (source: SettledHome): Promise<RelocateCheckpoint> => {
-    if (source.state === "stopped") value(await requireStoppedPlacements().verifyStoppedSource(source));
+    const verifyStopped = source.state === "stopped" ? requireStoppedPlacements().verifyStoppedSource : undefined;
+    if (verifyStopped && !ports.contextOnlyMove) value(await verifyStopped(source as StoppedHome));
     const allocated = ports.newMoveId();
-    reportMoveId(allocated);
-    const plan = value(await ports.check(request, source, allocated));
-    return { plan, completed: ["check"], captured: null, installed: null, terminal: null, result: null };
+    if (!ports.contextOnlyMove || !verifyStopped) reportMoveId(allocated);
+    const plan = value(await ports.check(request, source, allocated, verifyStopped));
+    if (ports.contextOnlyMove && verifyStopped) reportMoveId(allocated);
+    return { ...(plan.version === 1 && { version: 1 as const, destinationCuts: [] }), plan,
+      completed: ["check"], captured: null, installed: null, terminal: null, result: null };
   };
   try {
     return await ports.withSession(request.sessionId, async () => {
@@ -236,7 +242,10 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await save(checkedFirst, checkTiming);
           firstMarkTiming = beginTiming("mark-moving");
         }
-        home = await ports.homes.initialize(request.sessionId, machineId);
+        // PR A: acquire the intercom first-home fence here, inside withSession
+        // after both move capability checks, and hold it through initialization.
+        const initialize = checkedFirst && ports.initializeMoveHome ? ports.initializeMoveHome : ports.homes.initialize;
+        home = await initialize(request.sessionId, machineId);
         if (!sameHome({ ...home, updatedAt: candidate.updatedAt }, candidate)) {
           refuse("home-conflict", "The initial session home changed during check.");
         }
@@ -263,6 +272,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           const { placement, disposition } = recovery;
           step = "commit-home";
           entering(step);
+          if (disposition === "relocated" && ports.contextOnlyMove && pending.plan.version !== 1)
+            refuse("legacy-record-unconverted", "The committed legacy move needs conversion before it can finish.");
           if (disposition === "relocated" && ports.requireWorkspaceConfigCheck && installConfigChanges(pending.installed!)?.length !== 0)
             refuse("install-failed", "This move did not verify unchanged project config.",
               `Run spider roam stop ${request.sessionId}, review the destination's project config, then run spider roam start ${request.sessionId}.`);
@@ -321,6 +332,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           refuse("journal-unavailable", "The relocation checkpoint is missing or unreadable.",
             `Use spider roam set-home ${request.sessionId} ${home.machineId} --force only with a local backup; unsynced work can be lost.`);
         }
+        if (ports.contextOnlyMove && pending.plan.version !== 1)
+          refuse("legacy-record-unconverted", "The pending move uses the old workspace protocol.",
+            "Finish or undo this move with the old release before upgrading.");
         checkpoint = pending;
         reportCheckpoint(pending);
       } else if (checkedFirst) {
@@ -360,9 +374,10 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await save({ ...checkpoint, result: { moveId: plan.moveId, home: restored, disposition: "undone" } });
           return stoppedReply(restored, "undone");
         }
-        value(await ports.activate(restored, plan.sourcePlacement));
+        if (plan.version !== 1) value(await ports.activate(restored, plan.sourcePlacement));
         await cas(home, restored);
         value(await ports.publishHome(restored, restored.machineId));
+        if (plan.version === 1) value(await ports.activate(restored, plan.sourcePlacement));
         step = "start-destination";
         entering(step);
         const started = await start(restored, plan.sourcePlacement);
@@ -404,21 +419,32 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       const pullTiming = !done(step) ? beginTiming(step) : undefined;
       const captured = checkpoint.captured ?? value(await ports.pullSource(plan));
       if (!done(step)) await complete(step, pullTiming, { captured });
+      if (plan.version === 1 && !checkpoint.destinationCuts?.length) {
+        if (!("sourceCuts" in captured)) refuse("transfer-failed", "The frozen source cuts are missing.");
+        // Outbound cuts belong to the hub; for a return these same source cuts
+        // were just pulled into the hub. Either way, pin them before delivery.
+        checkpoint = { ...checkpoint, destinationCuts: captured.sourceCuts };
+        await save(checkpoint);
+      }
+      const cuts = checkpoint.destinationCuts;
       step = "push-destination";
       if (!done(step)) {
         const timing = beginTiming(step);
-        value(await ports.pushDestination(plan, captured));
+        value(await ports.pushDestination(plan, captured, cuts));
         await complete(step, timing);
       }
       step = "install-destination";
       let installed = checkpoint.installed;
       let installTiming: StartedTiming | undefined;
-      if (!installed || ports.requireWorkspaceConfigCheck && installConfigChanges(installed) === undefined) {
+      // A retry of an uncommitted move must read the real receiving stores
+      // again. The old receipt cannot grant a home to changed files.
+      if (plan.version === 1 || !installed || ports.requireWorkspaceConfigCheck && installConfigChanges(installed) === undefined) {
         installTiming = beginTiming(step);
         installed = value(await (committed.state === "stopped"
-          ? requireStoppedPlacements().installDestination(plan, captured, committed)
-          : ports.installDestination(plan, captured, committed)));
+          ? requireStoppedPlacements().installDestination(plan, captured, committed, cuts)
+          : ports.installDestination(plan, captured, committed, cuts)));
       }
+      if (plan.version === 1 && !installed.proof) refuse("install-failed", "The receiving-store proof is missing.");
       const changes = installConfigChanges(installed);
       if (ports.requireWorkspaceConfigCheck && changes === undefined)
         refuse("install-failed", "The destination did not report its project config check.");
@@ -450,6 +476,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       ports.queueSourceSync?.(moving.machineId);
       value(await ports.publishHome(committed, committed.machineId));
       await complete(step, commitTiming);
+      if (plan.version === 1) value(await ports.activate(committed, installed.placement));
       step = "start-destination";
       const startTiming = beginTiming(step);
       const started = await start(committed, installed.placement);

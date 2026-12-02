@@ -20,7 +20,7 @@ import type { ScopedFrame, ScopedHome, ScopedIntent, ScopedPresentReceiver } fro
 import type { Scope, StoreKey } from "@spider/db-core/roam/types";
 import type { ScopedRelocatePorts } from "../relocate/adapters";
 import { assertScopedMemoryStores, prepareScopedTransfer, receiveScopedTransfer, type ScopedTransferRequest, type ScopedTransferResult } from "../relocate/scoped-transfer";
-import type { RelocateId, RelocatePlan, SessionId, SessionPlacement } from "../relocate/types";
+import type { RelocateId, LegacyRelocatePlan, SessionId, LegacySessionPlacement } from "../relocate/types";
 
 const hub = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
@@ -64,7 +64,7 @@ function currentHome(db: Db): unknown {
   return db.prepare(`SELECT session_id AS sessionId, machine_id AS machineId, epoch, move_id AS moveId,
     updated_at AS updatedAt, state, destination FROM session_homes WHERE session_id = ?`).get(id);
 }
-function updateHome(db: Db, home: ScopedHome | RelocatePlan["source"]) {
+function updateHome(db: Db, home: ScopedHome | LegacyRelocatePlan["source"]) {
   db.prepare(`INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES(?,?,?,?,?,?,?)
     ON CONFLICT(session_id) DO UPDATE SET machine_id=excluded.machine_id,epoch=excluded.epoch,move_id=excluded.move_id,
     updated_at=excluded.updated_at,state=excluded.state,destination=excluded.destination`)
@@ -84,7 +84,7 @@ async function scenario(opts: { returning?: boolean; absent?: boolean } = {}) {
     if (!absent) initialize(paths.tree, "worktree", machineId, treeKey, root).close();
     global.prepare("INSERT INTO roam_repo_maps(repo_key,path,origin_fingerprint,root_fingerprint) VALUES(?,?,?,?)").run(repoKey, work, "origin", "root");
     if (!absent) global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES(?,?,?)").run(repoKey, workspaceId, work);
-    const placement: SessionPlacement = { sessionId: id, machineId, repoKey, workspaceId, repository: work, cwd: work,
+    const placement: LegacySessionPlacement = { sessionId: id, machineId, repoKey, workspaceId, repository: work, cwd: work,
       file: join(root, "session.jsonl"), stores: keys, historyMachine: returning ? box : hub };
     return { root, work, paths, global, placement };
   };
@@ -92,7 +92,7 @@ async function scenario(opts: { returning?: boolean; absent?: boolean } = {}) {
   const receiver = makeSide("to", returning ? hub : box, opts.absent);
   const hubSide = returning ? receiver : source;
   const moveId = `v0-${randomUUID()}` as RelocateId;
-  const plan: RelocatePlan = { moveId, sourcePlacement: source.placement, destinationPlacement: receiver.placement,
+  const plan: LegacyRelocatePlan = { moveId, sourcePlacement: source.placement, destinationPlacement: receiver.placement,
     source: { sessionId: id, epoch: 1, machineId: source.placement.machineId, moveId: null, updatedAt: 10, state: "running", destination: null },
     destinationPrerequisites: [], startedAt: 20 };
   let incoming = opts.absent ? digest(plan) : undefined;
@@ -132,7 +132,7 @@ async function scenario(opts: { returning?: boolean; absent?: boolean } = {}) {
   }
   const memoryPins = (side: typeof source) => ({ global: readScopedStoreIdentity(side.global), repo: withRead(side.paths.repo, readScopedStoreIdentity) });
   const sourceMemory = memoryPins(source), receiverMemory = memoryPins(receiver);
-  const targetFile = (key: StoreKey, expected: RelocatePlan) => {
+  const targetFile = (key: StoreKey, expected: LegacyRelocatePlan) => {
     if (key !== treeKey) return roamStorePath(receiver.global, key);
     if (receiver.global.prepare("SELECT 1 FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").get(repoKey, workspaceId)) {
       return roamStorePath(receiver.global, key);

@@ -43,6 +43,7 @@ jobs:
           REPEAT: ${{ inputs.repeat }}
         run: |
           case "$REPEAT" in 1|2|3|4|5) ;; *) echo "repeat must be 1 to 5"; exit 1;; esac
+          set -f
           count=0
           for f in $FILES; do
             if ! printf '%s' "$f" | grep -Eq '^packages/[A-Za-z0-9_./-]+\.test\.(ts|mjs|js)$'; then
@@ -78,10 +79,26 @@ jobs:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
         run: |
+          set -f
+          root_files=() herdr_files=()
+          for f in $FILES; do
+            case "$f" in
+              packages/herdr/e2e/*) herdr_files+=("$f") ;;
+              *) root_files+=("$f") ;;
+            esac
+          done
+          run_vitest() {
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run "$@" --maxWorkers=3
+          }
           status=0
-          for i in $(seq 1 "$REPEAT"); do
+          for ((i = 1; i <= REPEAT; i++)); do
             echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run $FILES --maxWorkers=3 --reporter=verbose || status=1
+            if ((${#root_files[@]})); then
+              run_vitest --config vitest.config.ts --reporter=verbose "${root_files[@]}" || status=1
+            fi
+            if ((${#herdr_files[@]})); then
+              run_vitest --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
+            fi
             echo "::endgroup::"
           done
-          exit $status
+          exit "$status"

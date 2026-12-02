@@ -48,6 +48,12 @@ export function readLocalRecord(db: Db, kind: string, key: string): LocalRecordR
   };
 }
 
+export function readManagedPlacementValue(db: Db, id: SessionId): unknown {
+  const row = readLocalRecord(db, "relocate-managed", id);
+  if (row.ownCorrupt) throw new Error("legacy-record-unconverted: unreadable local placement");
+  return row.value;
+}
+
 export const recordBlocker = (record: StopRecordKind, id: string | null): StopRecordBlocker => ({
   kind: "record", record, sessionId: id as SessionId | null,
 });

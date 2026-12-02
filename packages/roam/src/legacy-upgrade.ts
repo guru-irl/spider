@@ -21,6 +21,8 @@ import { isMachineId } from "./machine-id";
 import { parseSourceCleanup } from "./move";
 import { readLocalIdentity } from "./runtime";
 import { parseCheckpoint, parseHome, parsePlacement, parsePlan } from "./relocate/journal";
+import { localRecordRows } from "./relocate/local-records";
+import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { listStoreKeys, type UngatheredStore } from "./store-inventory";
 import { artifactId } from "./staging";
 import type { RelocatePlan, SessionPlacement } from "./relocate/types";
@@ -272,7 +274,8 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
         const plan = action.action === "relocate-checkpoint" ? parseCheckpoint(data.checkpoint).plan : parsePlan(data.plan);
         if (plan.moveId !== action.operation_id || !isMachineId(plan.moveId.slice(3))) throw new Error("Mismatched v0 evidence");
         if (action.action === "relocate-incoming") {
-          if (plan.version === 1 || data.expectedKey !== `worktree:${plan.destinationPlacement.repoKey}:${plan.destinationPlacement.workspaceId}`) throw new Error("Mismatched incoming key");
+          if (plan.version === 1) continue;
+          if (data.expectedKey !== `worktree:${plan.destinationPlacement.repoKey}:${plan.destinationPlacement.workspaceId}`) throw new Error("Mismatched incoming key");
           v0.push({ origin: "incoming", plan, expectedKey: data.expectedKey });
         } else v0.push({ origin: "checkpoint", plan });
       }
@@ -335,15 +338,19 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
           }
         }
       }
-      for (const row of localEntries<unknown>(global, "relocate-managed")) {
-        const placement = parsePlacement(row.value);
-        if (row.key !== placement.sessionId) throw new Error("Invalid v0 managed placement");
+      for (const row of localRecordRows(global, "relocate-managed")) {
+        let placement: SessionPlacement;
+        try {
+          if (!row.valid) throw new Error("Unreadable v0 placement");
+          placement = parsePlacement(row.value);
+          if (row.key !== placement.sessionId) throw new Error("Invalid v0 managed placement");
+        } catch { unknown.push(`legacy-record-unconverted: session ${safeId(row.key ?? "unknown")}`); continue; }
         if (!config || placement.machineId !== config.machineId) continue;
-        const home = homeFor(row.key);
+        const home = homeFor(placement.sessionId);
         if (!home || home.state === null) continue;
         const parsed = v0Home({ sessionId: home.session_id, machineId: home.machine_id, epoch: home.epoch, moveId: home.move_id,
           updatedAt: home.updated_at, state: home.state, destination: home.destination });
-        if (parsed.state === "running" && parsed.machineId === config.machineId) v0Owners.set(row.key, { placement, epoch: parsed.epoch });
+        if (parsed.state === "running" && parsed.machineId === config.machineId) v0Owners.set(placement.sessionId, { placement, epoch: parsed.epoch });
       }
       const homeActions = readRows<{ move_id: unknown; session_id: unknown; expected_epoch: unknown; args_digest: unknown; cancelled: unknown; committed_home_json: unknown }>(global,
         "SELECT move_id,session_id,expected_epoch,args_digest,cancelled,committed_home_json FROM roam_home_actions ORDER BY move_id");
@@ -444,7 +451,7 @@ async function readLegacyEvidence(root: string): Promise<{ inventory: LegacyUpgr
       }
       const prefix = "spider-local:mapping-redirect:";
       const catalog: RoamCatalog = {
-        globalPath: join(root, "spider.db"), machine: meta.machine_id, projects,
+        globalPath: join(root, "spider.db"), machine: meta.machine_id, projects, links: listStoreLinks(global),
         repos: readRows<RoamCatalog["repos"][number]>(global, "SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key"),
         worktrees: readRows<RoamCatalog["worktrees"][number]>(global, "SELECT repo_key,workspace_id,path FROM roam_workspace_maps ORDER BY repo_key,workspace_id"),
         redirects: readRows<RoamCatalog["redirects"][number]>(global, "SELECT peer_stream FROM roam_cursors WHERE peer_machine='' AND substr(peer_stream,1,?)=? ORDER BY peer_stream", prefix.length, prefix),
@@ -630,6 +637,8 @@ export function legacyUpgradeDiagnostic(inventory: LegacyUpgradeInventory): Diag
   const detail = inventory.findings.length ? ` ${inventory.findings.join(", ")}.` : " No unfinished legacy work was found.";
   const mailbox = inventory.localMailbox;
   const counts = mailbox ? ` Local mailbox: ${mailbox.attached} attached, ${mailbox.detached} detached.` : "";
+  const workspace = inventory.findings.some(finding => finding.startsWith("workspace "))
+    ? " Finish or undo the move with the previous release, then archive obsolete workspace records outside active journals and transfer inventory." : "";
   return { severity: inventory.status === "legacy-upgrade-ready" ? "info" : "block",
-    reason: `${inventory.status}:${detail}${counts} See the roaming upgrade guide in the spider repository at docs/guide/roaming-upgrade.md.`, repairCommand: null };
+    reason: `${inventory.status}:${detail}${counts}${workspace} See the roaming upgrade guide in the spider repository at docs/guide/roaming-upgrade.md.`, repairCommand: null };
 }

@@ -103,7 +103,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       },
     };
     const stagingRoot = join(root, "roam", "staging");
-    stores=createStorePort(config,core.db,{stagingRoot});
+    stores=createStorePort(config,core.db,{stagingRoot, blockedStores: core.cutover?.blockedStores});
     const homeStore=createHomeStore({db:core.db,hubMachineId:config.hubMachineId,localMachineId:config.machineId});
     const homes: HubHomeStore = {
       ...homeStore,
@@ -139,7 +139,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       ...(liveHub && { onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); } }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};
-    const options:RelocateAdapterOptions={root,config,globalDb:core.db,homes,journal,sync,transport:raw,clock:localClock,git,limits:core.config.limits,workspaceImport:{...git,
+    const options:RelocateAdapterOptions={root,config,cutover:core.cutover,globalDb:core.db,homes,journal,sync,transport:raw,clock:localClock,git,limits:core.config.limits,workspaceImport:{...git,
       async resolveCommonRepository({repoKey}) {
         const row=core.db.prepare("SELECT path,worktree_command_json FROM roam_repo_maps WHERE repo_key=?").get(repoKey) as {path:string;worktree_command_json:string|null}|undefined;
         return row?.worktree_command_json === null ? row.path : null;
@@ -239,6 +239,9 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     }) : undefined;
     const stop = liveHub && reconciler ? createStopCommand({ ...stopPorts, enabled: () => config.enabled,
       reconcile: reconciler.reconcile, subscribe: stopStore.subscribe }) : undefined;
+    const sessionBlocked = (id: SessionId) => core.cutover?.sessionBlockers[id] === "legacy-record-unconverted";
+    const cutoverRefusal = refusal("legacy-record-unconverted", "The saved roaming records must be settled or converted first.",
+      "Finish or undo unfinished moves with the previous release, then check spider roam doctor.");
     let closing:Promise<void>|undefined;
     const revokedDestination = { ok: false, refusal: forgottenDestinationRefusal } as const;
     function actionRefusal(request: StartRequest, reason: string): SessionOutcome {
@@ -257,14 +260,19 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       async stop(request) {
         if (!liveHub || !stop) return actionRefusal(request, "mac-hub-required");
         if (!config.enabled) return actionRefusal(request, "roaming-disabled");
+        if (sessionBlocked(request.sessionId)) return actionRefusal(request, "legacy-record-unconverted");
         return stop(request);
       },
       async start(request) {
         if (!liveHub || !start) return actionRefusal(request, "mac-hub-required");
         if (!config.enabled) return actionRefusal(request, "roaming-disabled");
+        if (sessionBlocked(request.sessionId)) return actionRefusal(request, "legacy-record-unconverted");
         return start(request);
       },
-      async sessionStatus({ sessionId }) { return readCachedSessionStatus(core.db, sessionId, localClock.now()); },
+      async sessionStatus({ sessionId }) {
+        const status = readCachedSessionStatus(core.db, sessionId, localClock.now());
+        return sessionBlocked(sessionId) ? { ...status, reason: "legacy-record-unconverted" } : status;
+      },
       async sync({ machineId }) {
         if (config.role !== "hub" || config.machineId !== config.hubMachineId) return syncRefusal(1, "mac-hub-required");
         if (!config.enabled) return syncRefusal(1, "roaming-disabled");
@@ -276,6 +284,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       },
       async relocate(request) {
         const outcome = await operations.relocate(request, async (mark, progress) => {
+          if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length)
+            return { ...cutoverRefusal, step: "check", home: null, moveId: null };
           if (forgotten(request.destinationMachine)) return { ...revokedDestination, step: "check", home: null, moveId: null };
           if (!config.enabled) return { ok: false, step: "check", home: null, moveId: null, refusal: {
             code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Run spider roam enable on the Mac, then retry relocation.",
@@ -321,6 +331,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       },
       async setHome(request) {
         const result = await operations.enqueue(request.sessionId, async () => {
+          if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length) return cutoverRefusal;
           if (forgotten(request.destinationMachine)) return revokedDestination;
           return setHome(request,setHomePorts,config);
         });
@@ -334,11 +345,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     },
       async stopSession(request) {
       if (!stop) throw new Error("Stop requires the live v0 hub");
-      return stop(request);
+      return sessionBlocked(request.sessionId) ? actionRefusal(request, "legacy-record-unconverted") : stop(request);
     },
     async startSession(request) {
       if (!start) throw new Error("Start requires the live v0 hub");
-      return start(request);
+      return sessionBlocked(request.sessionId) ? actionRefusal(request, "legacy-record-unconverted") : start(request);
     },
     async sessionStatus(id) { return readCachedSessionStatus(core.db, id, localClock.now()); },
     resumeSessionStops() { if (liveHub) reconciler?.resume(); },

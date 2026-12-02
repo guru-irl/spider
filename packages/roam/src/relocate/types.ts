@@ -252,6 +252,7 @@ export interface HomeSupervisorPorts extends Partial<ArrivalFinalizer> {
 export interface HomeSupervisor { tick(): Promise<void>; start(): void; stop(): Promise<void> }
 
 export interface RelocateAdapterOptions {
+  cutover?: import("./context-cutover").CutoverInventory;
   root: string;
   config: RoamConfig;
   globalDb: Db;

@@ -1,3 +1,4 @@
+import { inspectContextCutover } from "./relocate/context-cutover";
 import { readMoveSetupDiagnostics } from "./setup-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
 import { addRowSkips, readPeerRowSkips, type RowSkipCounts } from "@spider/db-core/roam/apply";
@@ -629,6 +630,21 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
   const required = localCaptureRequired(config), severity = required ? "block" : "warning";
   const inventory: Diagnostic[] = [], storeDiagnostics: Diagnostic[] = [], peerFailures: Diagnostic[] = [], consumers: LoadedConsumer[] = [];
   if (input.inspectUpgrade) inventory.push(legacyUpgradeDiagnostic(await inspectLegacyUpgrade(root)));
+  if (input.inspectUpgrade && existsSync(configFile)) {
+    const cutover = await inspectContextCutover(root);
+    const safe = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);
+    for (const reason of cutover.globalBlockers) inventory.push({ severity: "block", reason, repairCommand: null });
+    for (const [id, code] of Object.entries(cutover.sessionBlockers)) inventory.push({ severity: "block",
+      reason: `${code}: session ${safe(id)}. Finish or undo unfinished moves with the previous release before retrying.`, repairCommand: null });
+    for (const id of cutover.workspaceArtifacts) inventory.push({ severity: "warning",
+      reason: `Retired workspace artifact ${safe(id)}. Keep it until the old move is settled and its references are verified.`, repairCommand: null });
+    for (const id of cutover.archivalCandidates) inventory.push({ severity: "info",
+      reason: `Terminal workspace record ${safe(id)} can be checked for private archival.`, repairCommand: null });
+    for (const id of cutover.pendingArrivals) inventory.push({ severity: "warning", reason: `Arrival pending: session ${safe(id)}.`, repairCommand: null });
+    for (const key of cutover.blockedStores) inventory.push({ severity: "warning", reason: `Unconverted checkout map: ${safe(key)}.`, repairCommand: null });
+    for (const key of cutover.staleNativeLinks) inventory.push({ severity: "warning", reason: `Stale native store link: ${safe(key)}.`, repairCommand: null });
+    if (cutover.policy) inventory.push({ severity: "info", reason: `Approved move policy ${cutover.policy.sha256}. Permitted parents: ${cutover.policy.permittedPaths.map(safe).join(", ")}.`, repairCommand: null });
+  }
   if (config.enabled && config.role === "hub") {
     const directory = input.hubLaunchd?.plistDir;
     const service = await (input.hubService ? input.hubService() : inspectHubService(root, undefined, directory));

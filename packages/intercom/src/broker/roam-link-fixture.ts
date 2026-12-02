@@ -16,23 +16,47 @@ export const machineId = "11111111-1111-4111-8111-111111111111" as MachineId;
 export const originId = "22222222-2222-4222-8222-222222222222" as MachineId;
 export const scopeId = "test-scope";
 
-export function linkDelivery(target: PinnedEndpoint, id: string, from = remoteEndpoint("sender")): HubLinkDelivery {
+export function linkDelivery(target: PinnedEndpoint, id: string, from: PinnedEndpoint = remoteEndpoint("sender")): HubLinkDelivery {
   return { kind: "deliver", delivery: "send", from, target, toMachineId: target.machineId,
     originLabel: "Enrolled origin", generation: "fixture-generation", operationId: id,
     message: { id, timestamp: 1, text: "private fixture text" } };
 }
 
-export function remoteEndpoint(sessionId: string, machine = originId): PinnedEndpoint {
+export function remoteEndpoint(sessionId: string, machine: string = originId): PinnedEndpoint {
   return { machineId: machine, scopeId, sessionId, endpointEpoch: "remote-lifetime", pin: { kind: "resident" } };
 }
 
-export function useLinkBroker() {
+interface FixtureConnection {
+  socket: net.Socket;
+  frames: Record<string, unknown>[];
+  send(frame: unknown): void;
+  take(type: string): Promise<Record<string, unknown>>;
+}
+
+interface LinkBrokerFixture {
+  connect(): FixtureConnection;
+  register(sessionId: string, homeEpoch?: number): Promise<FixtureConnection>;
+  lookup(sessionId: string): Promise<PinnedEndpoint>;
+  request(request: Parameters<typeof requestLinkBroker>[1], signal?: AbortSignal): ReturnType<typeof requestLinkBroker>;
+  stop(): Promise<void>;
+  start(): Promise<void>;
+  readonly db: ReturnType<typeof openDb>;
+  readonly agentDir: string;
+  readonly intercomDir: string;
+}
+
+export function waitingSignal(): { promise: Promise<"waiting">; ready(): void } {
+  let ready!: () => void;
+  const promise = new Promise<"waiting">(resolve => { ready = () => resolve("waiting"); });
+  return { promise, ready };
+}
+
+export function useLinkBroker(): LinkBrokerFixture {
   const buildDir = mkdtempSync(join(testTmpDir(), "lb-build-"));
   let root: string, agentDir: string, db: ReturnType<typeof openDb>;
   let broker: ReturnType<typeof startTestBroker> | undefined;
   const sockets = new Set<net.Socket>();
-  const request = (...args: Parameters<typeof requestLinkBroker> extends [string, ...infer Rest] ? Rest : never) =>
-    requestLinkBroker(agentDir, ...args);
+  const request: LinkBrokerFixture["request"] = (operation, signal) => requestLinkBroker(agentDir, operation, signal);
 
   async function start() {
     broker = startTestBroker(process.execPath, [join(buildDir, "broker.mjs")], {
@@ -48,7 +72,7 @@ export function useLinkBroker() {
     if (broker) await stopTestBroker(broker);
     broker = undefined;
   }
-  function connect() {
+  function connect(): FixtureConnection {
     const socket = net.connect(join(agentDir, "intercom", "broker.sock"));
     sockets.add(socket);
     const frames: Record<string, unknown>[] = [];

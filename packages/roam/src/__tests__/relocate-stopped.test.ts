@@ -1,5 +1,5 @@
 import { contextRelocateFixture, destination, id, mac, source } from "./fixtures/stopped-relocate";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { deferred } from "./relocate-fakes";
@@ -9,6 +9,23 @@ import { runSessionAction, runV0Control } from "../relocate/cli";
 import { requestV0Services, serveV0Control } from "../relocate/service";
 import type { RelocateId, StoppedHome } from "../relocate/types";
 import { inspectSession } from "../session-file";
+
+const sessionBody = (bytes: Buffer) => bytes.subarray(bytes.indexOf(10) + 1);
+async function continueOnBox(f: Awaited<ReturnType<typeof contextRelocateFixture>>) {
+  const parent = await inspectSession(f.boxTranscript, id);
+  const timestamp = "2020-01-01T00:01:00Z";
+  appendFileSync(f.boxTranscript, JSON.stringify({ type: "message", id: "entry-box", parentId: parent.leaf, timestamp,
+    message: { role: "user", content: [{ type: "text", text: "continued on the box" }], timestamp: Date.parse(timestamp) } }) + "\n");
+  const continued = await inspectSession(f.boxTranscript, id);
+  expect(continued.leaf).toBe("entry-box");
+  return continued;
+}
+async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocateFixture>>, original: Buffer, boxLeaf: string) {
+  expect(await inspectSession(f.file, id)).toMatchObject({ leaf: boxLeaf, cwd: f.cwd });
+  const returned = sessionBody(readFileSync(f.file)), prefix = sessionBody(original);
+  expect(returned.subarray(0, prefix.length)).toEqual(prefix);
+  expect(returned).toEqual(sessionBody(readFileSync(f.boxTranscript)));
+}
 
 it("moves a bound non-Git session out and back without a checkout map or bundle", async () => {
   const f = await contextRelocateFixture({ stopped: true });
@@ -36,6 +53,7 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
   });
   expect(readdirSync(f.arrival)).toEqual([]);
   f.writeBoxMemory();
+  const continued = await continueOnBox(f);
   writeFileSync(join(f.arrival, "box-only.txt"), "keep on the box\n");
   expect(await f.relocate(mac)).toMatchObject({ ok: true, value: { home: { machineId: mac, state: "stopped", epoch: before.epoch + 4 } } });
   const placement = await f.runtime.adapters.ports.locate(mac, id);
@@ -43,8 +61,8 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
     nativeOrigin: { machineId: mac, folder: { path: f.cwd, ...f.originalFolder }, file: f.file } } });
   const folder = lstatSync(f.cwd, { bigint: true });
   expect({ dev: String(folder.dev), ino: String(folder.ino) }).toEqual(f.originalFolder);
-  expect((await inspectSession(f.file, id)).leaf).toBe(sourceLeaf);
-  expect(readFileSync(f.file)).toEqual(original);
+  await expectContinuedReturn(f, original, continued.leaf);
+  expect(f.membership(true)).toEqual({ epoch: 4, state: "frozen" });
   f.withPiStores(false, (project, repo) => {
     expect(project.raw.name).toBe(originalProject);
     expect(repo.raw.name).toBe(originalRepo);
@@ -168,14 +186,16 @@ it("returns to the original Mac folder without replacing its Pi settings", async
   const f = await contextRelocateFixture();
   const path = ".pi/settings.json";
   mkdirSync(join(f.cwd, ".pi"));
-  const originalSettings = join(f.cwd, path);
+  const originalSettings = join(f.cwd, path), originalTranscript = readFileSync(f.file);
   writeFileSync(originalSettings, "{}\n");
   expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "running", epoch: 3 } } });
   expectCleanArrival(f.arrival);
   mkdirSync(join(f.arrival, ".pi"));
   writeFileSync(join(f.arrival, path), '{"quietStartup":true}\n');
+  const continued = await continueOnBox(f);
   const reply = await f.relocate(mac);
   expect(reply).toMatchObject({ ok: true, value: { disposition: "relocated", home: { machineId: mac, state: "running", epoch: 5 } } });
+  await expectContinuedReturn(f, originalTranscript, continued.leaf);
   expect(readFileSync(originalSettings, "utf8")).toBe("{}\n");
   for (const name of [".git", ".spider", "auth.json"]) expect(existsSync(join(f.cwd, name)), name).toBe(false);
   expect(readFileSync(join(f.arrival, path), "utf8")).toBe('{"quietStartup":true}\n');

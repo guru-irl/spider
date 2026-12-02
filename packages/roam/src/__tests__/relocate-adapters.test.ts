@@ -8,6 +8,9 @@ import { execFileSync } from "node:child_process";
 import { afterEach } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import * as codec from "@spider/db-core/roam/codec";
+import { verifyStoreLink } from "@spider/db-core/roam/store-links";
+import type { BatchHeader } from "@spider/db-core/roam/types";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { inspectLocalSource, inspectLocalDestination, seedLocalPlacement } from "../relocate/local";
@@ -133,6 +136,79 @@ it("rejects an unrelated repo key, wrong moving epoch, and wrong hub for a keyed
   expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true });
   expect(refusals).toHaveLength(3);
   for (const reply of refusals) expect(reply).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+});
+
+// Change both rows so the new locator is itself valid. Reopening the link is
+// not enough: apply must compare it with the one pinned for this move.
+function replaceStoreLink(catalog: Db, key: StoreKey, store: Db) {
+  const stream = "44444444-4444-4444-8444-444444444444";
+  store.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run(stream);
+  expect(catalog.prepare("UPDATE roam_store_links SET stream_id=? WHERE store_key=?").run(stream, key).changes).toBe(1);
+  expect(verifyStoreLink(catalog, key).streamId).toBe(stream);
+}
+
+function holdValidatedBatch(sender: string, scope: "repo:" | "worktree:") {
+  const release = deferred();
+  let enter!: (header: BatchHeader) => void;
+  const entered = new Promise<BatchHeader>(resolve => { enter = resolve; });
+  const validate = codec.validateBatch;
+  vi.spyOn(codec, "validateBatch").mockImplementation(async (...args) => {
+    const result = await validate(...args);
+    const { header } = result;
+    if (header.senderMachine === sender && header.storeKey.startsWith(scope)) {
+      enter(header);
+      await release.promise;
+    }
+    return result;
+  });
+  return { entered, release: release.resolve };
+}
+
+function expectNoCursor(db: Db, header: BatchHeader) {
+  expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?")
+    .get(header.senderMachine, header.senderStream)).toBeUndefined();
+}
+
+it("refuses a scoped import if the receiving box link changes after admission", async () => {
+  const f = await contextRelocateFixture();
+  const gate = holdValidatedBatch(origin, "worktree:");
+  const move = f.relocate();
+  try {
+    const header = await Promise.race([gate.entered, move.then(reply => { throw new Error(JSON.stringify(reply)); })]);
+    const moving = await f.runtime.homes.read(movingSession);
+    expect(moving).toMatchObject({ machineId: origin, state: "moving", epoch: 2 });
+    f.boxStore(header.storeKey, db => replaceStoreLink(f.box.db, header.storeKey, db));
+    gate.release();
+    expect(await move).toMatchObject({ ok: false, step: "push-destination", home: moving,
+      refusal: { code: "transfer-failed" } });
+    f.boxStore(header.storeKey, db => {
+      expect(db.prepare("SELECT id FROM sessions WHERE id=?").get(movingSession)).toBeUndefined();
+      expectNoCursor(db, header);
+    });
+    expect(await f.runtime.homes.read(movingSession)).toEqual(moving);
+    expect(f.launches).toEqual([]);
+  } finally { gate.release(); await move; }
+});
+
+it("refuses a scoped pull if the hub link changes after admission", async () => {
+  const f = await contextRelocateFixture();
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  f.writeBoxMemory();
+  const gate = holdValidatedBatch(receiver, "repo:");
+  const move = f.relocate(origin);
+  try {
+    const header = await Promise.race([gate.entered, move.then(reply => { throw new Error(JSON.stringify(reply)); })]);
+    const moving = await f.runtime.homes.read(movingSession);
+    expect(moving).toMatchObject({ machineId: receiver, state: "moving", epoch: 4 });
+    replaceStoreLink(f.hub.db, header.storeKey, f.repo);
+    gate.release();
+    expect(await move).toMatchObject({ ok: false, step: "pull-source", home: moving,
+      refusal: { code: "store-link-conflict" } });
+    expect(f.repo.prepare("SELECT uuid FROM memory WHERE uuid='box-memory'").get()).toBeUndefined();
+    expectNoCursor(f.repo, header);
+    expect(await f.runtime.homes.read(movingSession)).toEqual(moving);
+    expect(f.launches).toEqual([receiver]);
+  } finally { gate.release(); await move; }
 });
 
 it.each(["cursor", "foreign locator", "revoked policy"] as const)("keeps arrival uncommitted after %s", async fault => {
@@ -402,8 +478,6 @@ describe("relocate adapters", () => {
     if (!placement.ok) throw new Error("Expected linked placement");
     expect(await f.boxCall({ version: 1, kind: "seed", placement: placement.value, epoch: 4, allowStopped: true }))
       .toMatchObject({ ok: false, refusal: { code: "invalid-arguments" } });
-    expect(f.membership(true)).toEqual({ epoch: 4, state: "frozen" });
-    expect(await f.relocate(origin)).toMatchObject({ ok: true, value: { home: { state: "stopped", epoch: 6 } } });
     expect(f.membership(true)).toEqual({ epoch: 4, state: "frozen" });
     expect(f.launches).toEqual([]);
   });

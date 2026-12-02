@@ -54,7 +54,7 @@ function fixture(initial: LocalHomeAdmission) {
   return { gate, ports, release, close, emit, host, setHome(value: LocalHomeAdmission) { current = value; } };
 }
 it("Pi startup converts the old running placement before admission resolves its stores", async () => {
-  const root = mkdtempSync(join(dirname(scratchDbPath()), "pi-cutover-"));
+  const root = mkdtempSync(join(dirname(scratchDbPath("pi-cutover")), "pi-cutover-"));
   const dbPath = join(root, "spider.db"), cwd = join(root, "project"), file = join(root, "session.jsonl");
   const db = openDb(dbPath);
   onTestFinished(() => { db.close(); rmSync(root, { force: true, recursive: true }); });

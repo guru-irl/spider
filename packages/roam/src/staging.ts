@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
-  readSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync,
+  readSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";

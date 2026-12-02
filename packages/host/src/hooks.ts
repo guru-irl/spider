@@ -90,7 +90,7 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
     return JSON.stringify([sessionIdOf(ctx), sessionFile ?? null, cwdOf(ctx) ?? process.cwd()]);
   };
   const projectOf = (cwd: string, ctx: unknown): ProjectInfo =>
-    resolveSessionRunProject(cwd, sessionIdOf(ctx), "read-only");
+    resolveSessionRunProject(cwd, sessionIdOf(ctx), "read-only", { requireReadableCatalog: true });
   const memoryTextOf = (key: string, cwd: string, sessionId: string, project?: ProjectInfo): string => {
     const target = project && JSON.stringify([project.repoDbPath, project.stateRoot]);
     if (target !== undefined && frozenMemory?.key === key && frozenMemory.target === target) return frozenMemory.text;

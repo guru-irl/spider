@@ -36,6 +36,8 @@ export interface ResolveProjectOptions {
   sessionId?: string;
   explicitCwd?: boolean;
   mode?: "register" | "read-only";
+  /** Report a failed catalog open so a caller can distinguish it from no binding. */
+  requireReadableCatalog?: boolean;
 }
 
 export interface StoreOpenOptions {
@@ -410,7 +412,7 @@ export function resolveProject(cwd: string, opts?: ResolveProjectOptions): Proje
   const writable = opts?.mode !== "read-only";
   return withGitDiscovery(discover => {
     const read = (catalog?: Db) => selectSessionProject(catalog, cwd, sessionId, canonicalCwd, discover, writable);
-    if (!writable) return readCatalog(read, { mode: "resolve-paths" });
+    if (!writable) return readCatalog(read, opts?.requireReadableCatalog ? undefined : { mode: "resolve-paths" });
     const catalog = openGlobal();
     // The upsert upgrades this snapshot to a writer. If another publisher
     // changes it first, retry the selection as well as the upsert.
@@ -545,7 +547,7 @@ export function openRepoReadOnly(repo: ProjectInfo | string, options: StoreOpenO
     const target = repoLocator(catalog, repo, discover, options);
     if (!target) return undefined;
     return target.link ? openLinkedStore(catalog!, target.link, file => openDbReadOnly(file, options)) : openDbReadOnly(target.file, options);
-  }, options));
+  }, typeof repo !== "string" && repo.storage === "native" && !repo.storeKeys ? { ...options, mode: "resolve-paths" } : options));
 }
 
 type ExplicitDbOptions = { checkpointOnClose?: boolean; allowRoamStoreCreation?: boolean; busyTimeoutMs?: number };

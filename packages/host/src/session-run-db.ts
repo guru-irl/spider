@@ -23,9 +23,10 @@ export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { d
 }
 
 /** Resolve a session-owned project; a child always uses its own explicit cwd. */
-export function resolveSessionRunProject(sessionCwd: string, sessionId: string, mode: "register" | "read-only" = "register"): ProjectInfo {
+export function resolveSessionRunProject(sessionCwd: string, sessionId: string, mode: "register" | "read-only" = "register",
+  { requireReadableCatalog }: { requireReadableCatalog?: boolean } = {}): ProjectInfo {
   if (!cutoverBeforePiResolution(paths.globalRoot, sessionId)) throw new Error("legacy-record-unconverted: session run store");
-  return resolveProject(sessionCwd, { sessionId, explicitCwd: process.env.PI_SUBAGENT_CHILD === "1", mode });
+  return resolveProject(sessionCwd, { sessionId, explicitCwd: process.env.PI_SUBAGENT_CHILD === "1", mode, requireReadableCatalog });
 }
 
 /** Local config and transcript files follow private placement, not a native memory binding. */

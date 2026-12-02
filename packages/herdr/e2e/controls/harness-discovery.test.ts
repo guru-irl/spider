@@ -1,28 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { configDefaults } from 'vitest/config';
+import { loadConfigFromFile } from 'vite';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 // @ts-ignore Configuration-time JavaScript helper is also tested at runtime.
 import { harnessIncludes, harnessPending, harnessExcludes, assertHarnessCoverage, auditHarnessFiles } from './harness-discovery.mjs';
 
 describe('harness file coverage', () => {
+  afterEach(() => vi.unstubAllEnvs());
   it('only shrinks the pending list: each entry is an original pending file that still exists, with a reason', () => {
-    // CI couldn't run these 14 files when the list began. Entries come off as CI gains what
-    // they need; parking any other harness file here would hide it from CI.
+    // Each removal from harnessPending must also remove the entry here, so this set only shrinks.
     const original = new Set([
-      'fixtures/payloads/destinations.test.ts',
-      'fixtures/payloads/fresh-negative.test.ts',
-      'fixtures/payloads/inventory.test.ts',
-      'fixtures/payloads/payload.test.ts',
-      'fixtures/payloads/via-fence.test.ts',
       'harness/__tests__/app.test.ts',
-      'harness/__tests__/core-env.test.ts',
-      'harness/__tests__/fake-app.test.ts',
-      'harness/__tests__/fake-app-version.test.ts',
-      'harness/__tests__/hc.test.ts',
-      'harness/__tests__/pi.test.ts',
-      'harness/__tests__/processes.test.ts',
-      'harness/__tests__/remote.test.ts',
-      'harness/__tests__/resources.test.ts',
     ].map(file => `packages/herdr/e2e/${file}`));
     for (const [file, reason] of Object.entries(harnessPending)) {
       expect(original.has(file), file).toBe(true);
@@ -35,6 +24,25 @@ describe('harness file coverage', () => {
     expect(harnessExcludes({})).toEqual([]);
     expect(harnessExcludes({ SPIDER_HERDR_HARNESS_CI: '1' })).toEqual(Object.keys(harnessPending));
     expect(harnessExcludes({ SPIDER_HERDR_HARNESS_CI: '1', SPIDER_HERDR_E2E_RUN_ROOT: '/story' })).toEqual([]);
+  });
+  it('preserves default excludes alongside pending files only in standalone CI', async () => {
+    // Load the config afresh for each mode because it reads the environment at evaluation time.
+    const configPath = join(process.cwd(), 'packages/herdr/e2e/vitest.config.ts');
+    const loadExcludes = async () => {
+      const loaded = await loadConfigFromFile({ command: 'serve', mode: 'test' }, configPath);
+      const test = (loaded?.config as { test?: { exclude?: string[] } } | undefined)?.test;
+      expect(test).toBeDefined();
+      return test?.exclude;
+    };
+    vi.stubEnv('SPIDER_HERDR_E2E_OPTIONS', undefined);
+    vi.stubEnv('SPIDER_HERDR_E2E_RUN_ROOT', undefined);
+    vi.stubEnv('SPIDER_HERDR_HARNESS_CI', '1');
+    expect(await loadExcludes()).toEqual(expect.arrayContaining([...configDefaults.exclude, ...Object.keys(harnessPending)]));
+    vi.stubEnv('SPIDER_HERDR_HARNESS_CI', undefined);
+    expect(await loadExcludes()).toBeUndefined();
+    vi.stubEnv('SPIDER_HERDR_HARNESS_CI', '1');
+    vi.stubEnv('SPIDER_HERDR_E2E_RUN_ROOT', '/story');
+    expect(await loadExcludes()).toBeUndefined();
   });
   it('includes fixture tests at any depth alongside foundation and confidence tests', () => {
     expect(harnessIncludes).toContain('packages/herdr/e2e/fixtures/**/*.test.ts');

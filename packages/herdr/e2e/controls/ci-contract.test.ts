@@ -13,6 +13,13 @@ type Workflow = { on: Record<string, unknown>; permissions?: Record<string, stri
 const source = (name: string): string => readFileSync(join(process.cwd(), '.github/workflows', `${name}.yml`), 'utf8');
 const workflow = (name: string): Workflow => parse(source(name)) as Workflow;
 const step = (job: Job, name: string): Step => job.steps.find(item => item.name === name)!;
+const harnessStep = 'Herdr harness tests (pinned core, no app or SSH)';
+const coreAssignment = 'SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc"';
+const expectCoreInstallBefore = (job: Job, run: Step): void => {
+  const install = step(job, 'Install the pinned Linux core');
+  expect(install?.run).toBe('bash scripts/ci/install-herdr-core.sh');
+  expect(job.steps.indexOf(install)).toBeLessThan(job.steps.indexOf(run));
+};
 // The Herdr harness command in a workflow step, without its log redirection.
 const harnessCommand = (run: string): string => {
   const match = /env -u [^\n|]*?node node_modules\/vitest\/vitest\.mjs run[^\n|]*?(?=\s+2>&1|\s*\||\s*$)/m.exec(run);
@@ -22,6 +29,7 @@ const harnessCommand = (run: string): string => {
 // CI harness runs cover the whole config: the CI flag, a clean environment and no file list.
 const expectWholeHarnessRun = (command: string): void => {
   expect(command).toContain('SPIDER_HERDR_HARNESS_CI=1');
+  expect(command).toContain(` ${coreAssignment} node `);
   for (const key of ['PI_SUBAGENT_CHILD', 'PI_SUBAGENT_RUN_ID', 'PI_SPIDER_DB_PATH', 'PI_SPIDER_SESSION_ID', 'SPIDER_HERDR_E2E', 'SPIDER_HERDR_APP_TESTS', 'SPIDER_HERDR_E2E_RUN_ROOT', 'SPIDER_HERDR_E2E_OPTIONS', 'XDG_RUNTIME_DIR']) expect(command).toContain(`-u ${key} `);
   expect(command.split('vitest.mjs run')[1]!.trim().split(/\s+/)).toEqual(['--config', 'packages/herdr/e2e/vitest.config.ts', '--maxWorkers', '2']);
 };
@@ -816,14 +824,14 @@ describe('PR roaming story gate', () => {
 });
 
 describe('CI acceptance contract', () => {
-  it('builds before confidence utilities, runs the packed subset next and keeps failure artifacts in the same job', () => {
+  it('builds before the Herdr harness, runs the packed subset next and keeps failure artifacts in the same job', () => {
     for (const name of ['ci', 'release']) {
       const selected = workflow(name);
       if (name === 'release') expect(selected.jobs.verify!.uses).toBe('./.github/workflows/ci.yml');
       const jobs = name === 'release' ? workflow('ci').jobs : selected.jobs;
       const job = jobs['herdr-acceptance']!;
       const install = job.steps.findIndex(item => item.name === 'Install');
-      const utilities = job.steps.findIndex(item => item.name === 'Herdr confidence utilities (no hc, app or SSH)');
+      const utilities = job.steps.findIndex(item => item.name === harnessStep);
       const subset = job.steps.findIndex(item => item.name === 'Herdr packed acceptance (no hc, app or SSH)');
       const artifacts = job.steps.findIndex(item => item.name === 'Herdr acceptance failure artifacts');
       expect(install).toBeGreaterThan(-1); expect(utilities).toBeGreaterThan(install); expect(subset).toBeGreaterThan(utilities); expect(artifacts).toBeGreaterThan(subset);
@@ -834,11 +842,26 @@ describe('CI acceptance contract', () => {
       expect(checks.steps.findIndex(item => item.name === 'Install')).toBeLessThan(checks.steps.indexOf(typecheck));
       const command = harnessCommand(job.steps[utilities]!.run!);
       expectWholeHarnessRun(command);
+      expectCoreInstallBefore(job, job.steps[utilities]!);
       expect(job.steps.indexOf(step(job, 'Remove runner runtime directory'))).toBeLessThan(utilities);
       expect(job.steps[subset]!.run).toContain('npm run test:herdr:e2e:ci -- --built');
+      expect(job.steps[subset]!.run).not.toContain('SPIDER_HERDR_E2E_HC');
       expect(job.steps[artifacts]!.if).toBe('failure()');
       expect(job.steps[artifacts]!.uses).toBe('actions/upload-artifact@v4');
     }
+  });
+
+  it.each([['ci', 'herdr-acceptance'], ['pr', 'compile'], ['test-files', 'run']])(
+    'keeps the core out of GITHUB_ENV in %s/%s', (name, id) => {
+      for (const item of workflow(name).jobs[id]!.steps) {
+        const run = item.run ?? '';
+        expect(run.includes('GITHUB_ENV') && run.includes('SPIDER_HERDR_E2E_HC'), item.name).toBe(false);
+      }
+    },
+  );
+
+  it('keeps the installer out of GITHUB_ENV', () => {
+    expect(readFileSync(join(process.cwd(), 'scripts/ci/install-herdr-core.sh'), 'utf8')).not.toContain('GITHUB_ENV');
   });
 
   it('requires every full CI job except the audit to pass', () => {
@@ -889,14 +912,15 @@ describe('CI acceptance contract', () => {
     expect(pr.jobs.compile!.if).toBeUndefined();
     expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('npm run typecheck:herdr:e2e');
     const compile = pr.jobs.compile!;
-    const confidence = step(compile, 'Herdr confidence utilities (no hc, app or SSH)');
+    const confidence = step(compile, harnessStep);
     const removal = step(compile, 'Remove runner runtime directory');
     expect(compile.steps.indexOf(confidence)).toBeGreaterThan(compile.steps.findIndex(item => item.name === 'Install'));
     expect(removal.run).toContain('"/run/user/$(id -u)"');
     expect(compile.steps.indexOf(removal)).toBeLessThan(compile.steps.indexOf(confidence));
     expectWholeHarnessRun(harnessCommand(confidence.run!));
+    expectCoreInstallBefore(compile, confidence);
     // Pull requests run exactly what main's push run runs.
-    expect(harnessCommand(confidence.run!)).toBe(harnessCommand(step(workflow('ci').jobs['herdr-acceptance']!, 'Herdr confidence utilities (no hc, app or SSH)').run!));
+    expect(harnessCommand(confidence.run!)).toBe(harnessCommand(step(workflow('ci').jobs['herdr-acceptance']!, harnessStep).run!));
     expect(pr.jobs.tests!.strategy!.matrix.group).toEqual([1, 2, 3, 4, 5]);
     expect(pr.jobs.tests!.name).toBeUndefined();
     expect(pr.jobs.tests!.if).toBeUndefined();
@@ -909,8 +933,19 @@ describe('CI acceptance contract', () => {
     expect(pr.jobs['save-selection']!.needs).toEqual(['select', 'tests']);
     for (const job of Object.values(pr.jobs)) for (const item of job.steps ?? []) {
       expect(item.run ?? '').not.toMatch(/npm run (?:-s )?(?:test:e2e|test:herdr:e2e:ci)/);
-      if (item.name !== 'Herdr confidence utilities (no hc, app or SSH)') expect(item.run ?? '').not.toContain('--config packages/herdr/e2e/vitest.config.ts');
+      if (item.name !== harnessStep) expect(item.run ?? '').not.toContain('--config packages/herdr/e2e/vitest.config.ts');
     }
+  });
+
+  it('installs the core for named Herdr files only and passes it only to their runner', () => {
+    const job = workflow('test-files').jobs.run!;
+    const run = step(job, 'Run test files');
+    expectCoreInstallBefore(job, run);
+    expect(step(job, 'Install the pinned Linux core').if).toBe("steps.inputs.outputs.herdr == 'true'");
+    const commands = run.run!.split('\n').filter(line => line.includes('vitest'));
+    expect(commands).toHaveLength(2);
+    expect(commands[0]).not.toContain('SPIDER_HERDR_E2E_HC');
+    expect(commands[1]).toContain(` ${coreAssignment} node `);
   });
 
   it('runs the named-input sweep on main pushes and for PR selection or policy changes', () => {
@@ -1051,8 +1086,8 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     for (const name of ['ci', 'pr', 'release', 'publish']) for (const job of Object.values(workflow(name).jobs)) {
       if (!job.uses) expect(job['timeout-minutes']).toBeGreaterThan(0);
     }
-    const expected = { ci: { checks: 2, compile: 10, test: 25, 'herdr-acceptance': 10, chrome: 10, audit: 5 },
-      pr: { compile: 10, select: 10, tests: 30, checks: 5, 'save-selection': 5 } };
+    const expected = { ci: { checks: 2, compile: 10, test: 25, 'herdr-acceptance': 15, chrome: 10, audit: 5 },
+      pr: { compile: 11, select: 10, tests: 30, checks: 5, 'save-selection': 5 } };
     for (const [name, jobs] of Object.entries(expected)) for (const [id, timeout] of Object.entries(jobs)) {
       expect(workflow(name).jobs[id]!['timeout-minutes'], `${name}:${id}`).toBe(timeout);
     }

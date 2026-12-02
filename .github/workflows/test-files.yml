@@ -38,6 +38,7 @@ jobs:
           cache: npm
 
       - name: Check inputs
+        id: inputs
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
@@ -45,15 +46,18 @@ jobs:
           case "$REPEAT" in 1|2|3|4|5) ;; *) echo "repeat must be 1 to 5"; exit 1;; esac
           set -f
           count=0
+          herdr=false
           for f in $FILES; do
             if ! printf '%s' "$f" | grep -Eq '^packages/[A-Za-z0-9_./-]+\.test\.(ts|mjs|js)$'; then
               echo "not a test file path: $f"; exit 1
             fi
             case "$f" in *..*) echo "path must not contain ..: $f"; exit 1;; esac
             test -f "$f" || { echo "missing: $f"; exit 1; }
+            case "$f" in packages/herdr/e2e/*) herdr=true;; esac
             count=$((count + 1))
           done
           test "$count" -gt 0 || { echo "no files given"; exit 1; }
+          echo "herdr=$herdr" >> "$GITHUB_OUTPUT"
 
       - name: Prepare isolated scratch
         run: mkdir -p "$PWD/.spider/scratch/tmp"
@@ -73,6 +77,22 @@ jobs:
           sudo rm -rf "$rundir"
           test ! -e "$rundir"
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
+
+      - name: Read pinned core checksum
+        if: steps.inputs.outputs.herdr == 'true'
+        id: herdr-core
+        run: sha=$(bash scripts/ci/install-herdr-core.sh --archive-sha256) && echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned core archive
+        if: steps.inputs.outputs.herdr == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .spider/scratch/herdr-ci/core.tar.gz
+          key: herdr-core-linux-x64-${{ steps.herdr-core.outputs.sha256 }}
+
+      - name: Install the pinned Linux core
+        if: steps.inputs.outputs.herdr == 'true'
+        run: bash scripts/ci/install-herdr-core.sh
 
       - name: Run test files
         env:
@@ -96,7 +116,7 @@ jobs:
             fi
             if ((${#herdr_files[@]})); then
               # Same runner as CI's Herdr harness steps; the config sets two workers.
-              "${clean_env[@]}" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
+              "${clean_env[@]}" SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
             fi
             echo "::endgroup::"
           done

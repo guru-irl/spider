@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync, realpathSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
-import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
+import { resolveProject, resolveProjectReadOnlyIn, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
 import { paths, projectRoot, repoRoot, worktreeRoot } from "../paths";
 import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
@@ -965,4 +965,28 @@ it.each(["a box", "an unreadable role"] as const)("refuses stale native fallback
     expect(() => resolveProject(cwd, { mode: "read-only", sessionId: "managed", explicitCwd: false })).toThrow(/box.*native/i);
     expect(existsSync(worktree.file)).toBe(false);
   } finally { fault?.mockRestore(); }
+});
+
+function markCatalogAsBox(catalog: ReturnType<typeof openGlobal>, root: string): string {
+  const machineId = catalog.prepare("SELECT machine_id FROM roam_meta").pluck().get() as string;
+  claimMachineIdentity(root, machineId);
+  writeRoamMachineRole(catalog, { version: 1, role: "box", machineId, hubMachineId: "22222222-2222-4222-8222-222222222222" });
+  return machineId;
+}
+
+it("refuses stale native folder and placement links in a box catalog opened from a different root", () => {
+  const { catalog, cwd, root, worktree } = linkedProjectFixture("native");
+  const machineId = markCatalogAsBox(catalog, root);
+  writeLocal(catalog, "relocate-managed", "managed", { version: 1, sessionId: "managed", machineId, cwd, stores: [worktreeKey, repoKey] });
+  const source = openDb(catalog.raw.name, { fileMustExist: true, checkpointOnClose: false });
+  try {
+    const other = scratchDbPath("non-roaming-default");
+    paths.globalRoot = dirname(other);
+    setGlobalDbPathForTests(other);
+    openGlobal();
+    renameSync(worktree.file, worktree.file + ".old");
+    expect(() => resolveProjectReadOnlyIn(source, cwd)).toThrow(/box.*native/i);
+    expect(() => resolveProjectReadOnlyIn(source, cwd, "managed")).toThrow(/box.*native/i);
+    expect(existsSync(worktree.file)).toBe(false);
+  } finally { source.close(); }
 });

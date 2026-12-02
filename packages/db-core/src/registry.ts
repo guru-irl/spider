@@ -147,8 +147,9 @@ export function readLocalRoamMachineRole(root: string = paths.globalRoot): Retur
   } catch { return "box"; }
 }
 
-function assertNativeFallbackAllowed(): void {
-  if (readLocalRoamMachineRole() === "box") throw new StoreProofError("A box cannot fall back to a stale native store link");
+function assertNativeFallbackAllowed(catalog: Db): void {
+  if (readRoamMachineRole(catalog, dirname(catalog.raw.name)) === "box" || readLocalRoamMachineRole() === "box")
+    throw new StoreProofError("A box cannot fall back to a stale native store link");
 }
 
 export const openRoamingCatalogReadOnly = (): Db | undefined => openRegistryReadOnly();
@@ -285,7 +286,7 @@ function resolveFolder(catalog: Db | undefined, cwd: string, discover: DiscoverG
         const stateRoot = worktree.storage === "private" ? privateStateRoot(catalog, folder.worktreeKey) : dirname(worktree.file);
         return linkedProject(folder.path, realPath, context.actualCwd ?? realPath, discover(cwd).common, worktree, repo, stateRoot);
       }
-      assertNativeFallbackAllowed();
+      assertNativeFallbackAllowed(catalog);
       return { ...nativeProject(cwd, context, discover), staleNativeAssociation: true as const };
     }
   }
@@ -324,7 +325,7 @@ function resolvePlacement(catalog: Db, placement: LinkedStorePlacement, cwd: str
     return provePlacement(catalog, placement.cwd, cwd, worktree, repo, discover, options);
   } catch (error) {
     if (worktree.storage !== "native" || !(error instanceof StoreProofError)) throw error;
-    assertNativeFallbackAllowed();
+    assertNativeFallbackAllowed(catalog);
     const target = binding || (statSync(placement.cwd, { throwIfNoEntry: false })?.isDirectory() ? placement.cwd : cwd);
     return staleNativePlacement(target, cwd, discover);
   }

@@ -11,6 +11,7 @@ import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { RunStore } from "../../../subagents/src/run-store";
 import { openSessionHistoryDb } from "../session-run-db";
+import * as cutover from "@spider/roam/relocate/context-cutover";
 import { createHerdrDataSource } from "../herdr/data-source";
 import { createRunTranscriptSource } from "../herdr/run-transcript";
 import type { RunViewFrame } from "../../../herdr/src/contracts";
@@ -27,7 +28,23 @@ vi.mock("@spider/db-core", async importOriginal => {
 
 const machine = "11111111-1111-4111-8111-111111111111";
 const fixtures: ReturnType<typeof createReplica>[] = [];
-afterEach(() => { setGlobalDbPathForTests(null); for (const probe of probes.splice(0)) if (probe.raw.open) probe.close(); for (const f of fixtures.splice(0)) f.close(); });
+afterEach(() => { vi.unstubAllEnvs(); setGlobalDbPathForTests(null); for (const probe of probes.splice(0)) if (probe.raw.open) probe.close(); for (const f of fixtures.splice(0)) f.close(); });
+
+it("checks local cutover once per history open", () => {
+  const global = createReplica("global", machine);
+  fixtures.push(global);
+  setGlobalDbPathForTests(global.db.raw.name);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", global.root);
+  const cwd = join(global.root, "checkout"), file = join(cwd, ".spider", "project.db");
+  mkdirSync(join(cwd, ".spider"), { recursive: true });
+  openDbAt(file, "worktree").close();
+  const check = vi.spyOn(cutover, "cutoverBeforePiResolution");
+  try {
+    const opened = openSessionHistoryDb(cwd, "ordinary-session");
+    try { expect(opened.dbPath).toBe(file); } finally { opened.db.close(); }
+    expect(check).toHaveBeenCalledTimes(1);
+  } finally { check.mockRestore(); }
+});
 
 it("unavailable historical locators display their origin instead of a matching local file", async () => {
   const global = createReplica("global", machine);

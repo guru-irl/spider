@@ -18,7 +18,7 @@ function isAuthoritativeHub(db: Db, config: RoamConfig): boolean {
   return config.role === "hub" && config.machineId === config.hubMachineId && hasLocalDbIdentity(db, config);
 }
 
-export type LocalHomeAdmission = HomeAdmission | { kind: "virgin-local" };
+export type LocalHomeAdmission = HomeAdmission | { kind: "virgin-local" } | { kind: "legacy-record-unconverted" };
 
 export async function loadRelocateAdmission(sessionId: SessionId, root: string): Promise<LocalHomeAdmission> {
   let db: Db | undefined, fence: AwayHomeFence | null = null;

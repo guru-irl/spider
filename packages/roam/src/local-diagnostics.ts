@@ -1,4 +1,4 @@
-import { inspectContextCutover } from "./relocate/context-cutover";
+import { inspectContextCutover, oldHoldsGuide, type CutoverCause } from "./relocate/context-cutover";
 import { readMoveSetupDiagnostics } from "./setup-diagnostics";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
 import { addRowSkips, readPeerRowSkips, type RowSkipCounts } from "@spider/db-core/roam/apply";
@@ -628,6 +628,18 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
     ...routes.linkTo.filter(id => !reported.has(id)).map(id => link("out", id))];
 }
 
+const cutoverAdvice: Record<CutoverCause, string> = {
+  "move-unsettled": "Verify the saved move on the hub and box. Finish or undo it with the previous release if it is still open.",
+  "arrival-unproved": "Restore the committed arrival's install evidence before trying Start again.",
+  "config-hold": `See Resolve old holds in ${oldHoldsGuide}.`,
+  "placement-unproved": "Verify the local placement against the saved upgrade backup. Do not remove its records to force conversion.",
+  "home-unproved": "Verify the authoritative home and move history. Do not force a new home to convert these records.",
+  "writers-unproved": "Close Pi sessions and stop other writers for these stores. Wait for their locks to clear. Do not delete the locks.",
+  "transcript-unproved": "Restore the exact local transcript and working folder from the upgrade backup.",
+  "store-unproved": "Verify the original project and repo database files and their mappings. Restore the original stores if they are missing.",
+  "inventory-unproved": "Verify the local enrollment and resolve the other inventory blockers before retrying.",
+};
+
 /** Inspect registered local stores without modifying them. */
 export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; currentCore?: () => Promise<string | null>; inspectIntercomDoctor?: boolean;
   inspectUpgrade?: boolean;
@@ -651,8 +663,10 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     const cutover = await inspectContextCutover(root);
     const safe = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);
     for (const reason of cutover.globalBlockers) inventory.push({ severity: "block", reason, repairCommand: null });
-    for (const [id, code] of Object.entries(cutover.sessionBlockers)) inventory.push({ severity: "block",
-      reason: `${code}: session ${safe(id)}. Finish or undo unfinished moves with the previous release before retrying.`, repairCommand: null });
+    for (const [id, code] of Object.entries(cutover.sessionBlockers)) {
+      const cause = cutover.sessionCauses[id];
+      inventory.push({ severity: "block", reason: `${code}: session ${safe(id)} (${cause}). ${cutoverAdvice[cause]}`, repairCommand: null });
+    }
     for (const id of cutover.workspaceArtifacts) inventory.push({ severity: "warning",
       reason: `Retired workspace artifact ${safe(id)}. Keep it until the old move is settled and its references are verified.`, repairCommand: null });
     for (const id of cutover.archivalCandidates) inventory.push({ severity: "info",

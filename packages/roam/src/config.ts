@@ -156,10 +156,17 @@ function readIntercom(value: unknown, role: "hub" | "box", machineId: string, hu
   return enabled ? { ...settings, enabled, machineAlias: machineAlias! } : { ...settings, enabled, machineAlias };
 }
 
+const WORKSPACE_LIMIT_WARNED = Symbol.for("spider.roam.workspace-limit-warned");
+const warnings = globalThis as typeof globalThis & { [WORKSPACE_LIMIT_WARNED]?: boolean };
+
 /** Recognize the retired workspace limit without accepting it as a new limit. */
-export function withoutWorkspaceLimit(input: unknown): unknown {
+export function withoutWorkspaceLimit(input: unknown, warn = false): unknown {
   if (!input || typeof input !== "object" || !("limits" in input) || !input.limits || typeof input.limits !== "object" ||
       Array.isArray(input.limits) || !Object.hasOwn(input.limits, "workspaceBytes")) return input;
+  if (warn && !warnings[WORKSPACE_LIMIT_WARNED]) {
+    warnings[WORKSPACE_LIMIT_WARNED] = true;
+    console.warn("Roaming ignores the retired limits.workspaceBytes setting.");
+  }
   const { workspaceBytes: _retired, ...limits } = input.limits as Record<string, unknown>;
   return { ...input, limits };
 }
@@ -202,7 +209,5 @@ export function loadConfig(file: string): RoamConfig {
   let input: unknown;
   try { input = JSON.parse(readFileSync(file, "utf8")); }
   catch { throw new Error("Cannot read or parse roaming config"); }
-  const cleaned = withoutWorkspaceLimit(input);
-  if (cleaned !== input) console.warn("Roaming ignores the retired limits.workspaceBytes setting.");
-  return parseConfig(cleaned);
+  return parseConfig(withoutWorkspaceLimit(input, true));
 }

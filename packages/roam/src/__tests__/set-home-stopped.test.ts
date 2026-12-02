@@ -1,10 +1,10 @@
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { openDb, paths } from "@spider/db-core";
+import { migrate, openDb, paths, writeRoamMachineRole } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { associateFolder, linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { createReplica } from "@spider/db-core/testutil";
 import * as hc from "@spider/herdr/client/hc";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
@@ -12,6 +12,8 @@ import { main } from "../cli";
 import { DEFAULT_LIMITS, disabledIntercom, type Clock, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { readAwayHomeFence, withAwayHomeFenceLock, publishAwayHomeFence } from "../relocate/away-home";
 import { createRelocateJournal } from "../relocate/journal";
+import { openJournal } from "../journal";
+import { nativeOriginRecord } from "../relocate/ordinary-source";
 import { createLocalIO, createLocalRuntime } from "../relocate/local";
 import * as processes from "../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
@@ -20,7 +22,7 @@ import { createSessionStopStore } from "../relocate/session-stop-store";
 import type { StopObservation } from "../relocate/session-stop-types";
 import { setHome } from "../relocate/set-home";
 import { requestV0Services, serveV0Control } from "../relocate/service";
-import type { MovingHome, RelocateHome, RelocateId, SessionId, LegacySessionPlacement, StoppedHome, V0Result } from "../relocate/types";
+import type { ContextRelocatePlan, PlacementV1, MovingHome, RelocateHome, RelocateId, SessionId, LegacySessionPlacement, StoppedHome, V0Result } from "../relocate/types";
 import { deferred } from "./relocate-fakes";
 
 const macId = "11111111-1111-4111-8111-111111111111";
@@ -63,7 +65,7 @@ function useSyntheticTerminals() {
   return launched;
 }
 
-function fixture(initial: RelocateHome = running, enabled = true) {
+function fixture(initial: RelocateHome = running, enabled = true, nativeOrigin?: string) {
   const time = clockFixture();
   const global = [macId, aId, bId, cId].map(machine => createReplica("global", machine));
   const worktrees = global.map(node => createReplica("worktree", node.machineId));
@@ -86,7 +88,8 @@ function fixture(initial: RelocateHome = running, enabled = true) {
     writeLocal(node.db, "mapping-redirect", key, worktree.db.raw.name);
     writeLocal(node.db, "relocate-managed", id, placement);
     recordLocation(node.db, { sessionId: id, stores: placement.stores, file, cwd, home: null });
-    worktree.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
+    if (nativeOrigin) worktree.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(id, nativeOrigin);
+    else worktree.db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,1)").run(id);
     worktree.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,?)")
       .run(id, initial.epoch, node.machineId === initial.machineId && initial.state === "running" ? "active" : "frozen");
     node.db.exec("UPDATE roam_meta SET capture_enabled=1");
@@ -133,7 +136,7 @@ function fixture(initial: RelocateHome = running, enabled = true) {
   }
   const runtime = agents.get(macId)!;
   const store = createSessionStopStore(hub.db);
-  return { hub, runtime, store, membership, config, offline, launched, confirming, replies,
+  return { hub, hubWorktree: worktrees[0], runtime, store, membership, config, offline, launched, confirming, replies,
     agent: (machine: string) => agents.get(machine)!,
     status: () => runtime.sessionStatus(id), force: (machine: string) => runtime.services.setHome(request(machine)),
     stopOnA: () => runtime.stopSession({ operationId: "stop-on-a", sessionId: id, machineId: aId, homeEpoch: 7, mode: "graceful" }),
@@ -409,7 +412,7 @@ it.each(["ahead", "equal"] as const)("refuses repeated stopped force while a dur
 });
 
 it("recovers a moving home as stopped on the Mac without the disabled hub", async () => {
-  const f = fixture(moving, false);
+  const f = fixture(moving, false, macId);
   // Production one-shot recovery opens spider.db and checks the private identity files.
   const runtimeRoot = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "sf-"));
   cleanup.push(() => rmSync(runtimeRoot, { force: true, recursive: true }));
@@ -420,9 +423,42 @@ it("recovers a moving home as stopped on the Mac without the disabled hub", asyn
   const sqlite = join(runtimeRoot, "spider.db");
   f.hub.db.exec(`VACUUM INTO '${sqlite.replaceAll("'", "''")}'`);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", runtimeRoot);
+  vi.stubEnv("HOME", f.hub.root);
+  vi.spyOn(processes, "locklessPiInCheckout").mockResolvedValue([]);
+
+  // A move started by this release already has a linked native copy and a
+  // versioned checkpoint. An unfinished legacy move is deliberately refused.
+  const cwd = join(f.hub.root, "checkout"), file = join(f.hub.root, "session.jsonl");
+  const identity = (path: string) => {
+    const st = lstatSync(path, { bigint: true });
+    return { dev: String(st.dev), ino: String(st.ino) };
+  };
+  const folder = { path: cwd, ...identity(cwd) }, origin = { machineId: macId, folder, file };
+  const stores = ["worktree:fixture-repo:fixture-workspace", "repo:fixture-repo"] as const;
+  const parked: PlacementV1 = { version: 1, sessionId: id, machineId: macId, historyMachine: macId,
+    cwd, file, stores, logicalPath: ["checkout"], nativeOrigin: origin };
+  const sourceRoot = f.agent(aId).options.root;
+  mkdirSync(join(cwd, ".spider"));
+  const catalog = openDb(sqlite, { fileMustExist: true });
+  const repo = openDb(join(cwd, ".spider", "repo.db"));
+  try {
+    writeRoamMachineRole(catalog, { version: 1, role: "hub", machineId: macId, hubMachineId: macId });
+    migrate(repo, "repo", { machineId: macId, globalRoot: runtimeRoot });
+    repo.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(stores[1]);
+    for (const [db, key] of [[f.hubWorktree.db, stores[0]], [repo, stores[1]]] as const) {
+      const file = db.raw.name, streamId = db.prepare("SELECT stream_id FROM roam_meta WHERE id=1").pluck().get() as string;
+      linkVerifiedStore(catalog, { key, file, streamId, machineId: macId, storage: "native", ...identity(file) });
+    }
+    associateFolder(catalog, { ...folder, worktreeKey: stores[0], repoKey: stores[1] });
+    writeLocal(catalog, nativeOriginRecord, id, origin);
+    writeLocal(catalog, "relocate-managed", id, parked);
+  } finally { repo.close(); catalog.close(); }
+  const journal = createRelocateJournal(openJournal(join(roam, "journal.db")), macId);
+  const plan: ContextRelocatePlan = { version: 1, moveId, source: { ...running, moveId: null }, startedAt: moving.updatedAt,
+    sourcePlacement: { ...parked, machineId: aId, cwd: join(sourceRoot, "checkout"), file: join(sourceRoot, "session.jsonl"), nativeOrigin: null },
+    destinationPlacement: parked };
+  await journal.save({ version: 1, plan, completed: ["check", "mark-moving"], captured: null, installed: null, terminal: null, result: null, destinationCuts: [] });
   const out = vi.fn(), err = vi.fn();
-  // The mapped checkout fixture has no Git metadata yet. The local stop check reads the real root.
-  execFileSync("git", ["init", join(f.hub.root, "checkout")], { stdio: "ignore" });
   const code = await main(["roam", "set-home", id, "mac", "--force"], { out, err }, { v0: {
     catalog: [{ id, name: null }], confirmation: async () => request(macId).confirmation,
   } });

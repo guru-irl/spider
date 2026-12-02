@@ -10,7 +10,8 @@ import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
 import { parsePrivateLinkRequest, samePinnedEndpoint, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
 import { openResidentFences } from "./resident-fences.js";
 import { createRemoteInbound, hasOriginCapacity, openRemoteAttemptLog, type RemoteAttempt } from "./remote-inbound.js";
-import { createRelayLinks } from "./relay-links.js";
+import { createRelayLinks, type NegotiatedPollReply } from "./relay-links.js";
+import { INTERCOM_LINK_POLL_FEATURE, parseNegotiatedBrokerPoll } from "./roam-relay-client.js";
 import { MOVE_FENCE_FEATURE, type IntercomIntakeAction, type IntercomIntakeFence } from "../protocol.js";
 import { isIntercomIntakeAction, isIntercomIntakeFence } from "./protocol.js";
 import { RECEIPT_ACK_FEATURE, RECEIPT_EVIDENCE_FEATURE, compatibleReceipt, FEDERATION_FEATURE, FREEZE_BLOCKERS_FEATURE, FEDERATION_NOTICE_ACK_FEATURE, HELPER_EXCHANGE_FEATURE, isHelperExchangeError, addressKey, sessionAddress, type SessionAddress, type RemoteSessionInfo, type FederationDispatchResult, type FederationBrokerMessage, type SessionEndpoint, type LocalSessionInfo } from "../protocol.js";
@@ -301,6 +302,18 @@ function ensurePendingAskRecordDir(): void {
   }
 }
 
+function readPrivateBrokerJson(file: string): Record<string, unknown> {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.nlink !== 1 || info.size > 1024 * 1024 || (info.mode & 0o7777) !== 0o600 ||
+        typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error("Unsafe private broker file");
+    const value: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    if (!isRecord(value)) throw new Error("Invalid private broker file");
+    return value;
+  } finally { closeSync(fd); }
+}
+
 class IntercomBroker {
   private authorizeBridge(claim: Record<string, unknown>): void {
     const privateDirectory = (directory: string) => {
@@ -308,24 +321,13 @@ class IntercomBroker {
       if (!info.isDirectory() || info.isSymbolicLink() || realpathSync(directory) !== directory ||
           typeof process.getuid === "function" && info.uid !== process.getuid() || (info.mode & 0o7777) !== 0o700) throw new Error("bridge-unauthorized");
     };
-    const privateJson = (file: string): Record<string, unknown> => {
-      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const info = fstatSync(fd);
-        if (!info.isFile() || info.nlink !== 1 || info.size > 1024 * 1024 || (info.mode & 0o7777) !== 0o600 ||
-            typeof process.getuid === "function" && info.uid !== process.getuid()) throw new Error("bridge-unauthorized");
-        const value: unknown = JSON.parse(readFileSync(fd, "utf8"));
-        if (!isRecord(value)) throw new Error("bridge-unauthorized");
-        return value;
-      } finally { closeSync(fd); }
-    };
     try {
       privateDirectory(INTERCOM_DIR);
-      const authority = privateJson(join(INTERCOM_DIR, "bridge-authority.json"));
+      const authority = readPrivateBrokerJson(join(INTERCOM_DIR, "bridge-authority.json"));
       if (authority.version !== 1 || authority.machineId !== claim.machineId || typeof authority.root !== "string" ||
           !isAbsolute(authority.root) || resolve(authority.root) !== realpathSync(authority.root)) throw new Error("bridge-unauthorized");
       privateDirectory(join(authority.root, "roam"));
-      const config = privateJson(join(authority.root, "roam", "config.json"));
+      const config = readPrivateBrokerJson(join(authority.root, "roam", "config.json"));
       if (config.machineId !== claim.machineId || !isRecord(config.intercom) || config.intercom.enabled !== true) throw new Error("federation-disabled");
       if (typeof claim.credential !== "string" || !/^[0-9a-f]{64}$/.test(claim.credential) ||
           typeof authority.credential !== "string" || !/^[0-9a-f]{64}$/.test(authority.credential) ||
@@ -966,6 +968,58 @@ class IntercomBroker {
     }
   }
 
+  private enrolledPollBox(): { machineId: string; hubId: string } | null {
+    const root = INTERCOM_GLOBAL_ROOT;
+    if (!root) return null;
+    try {
+      const config = readPrivateBrokerJson(join(root, "roam", "config.json"));
+      if (config.enabled !== true || config.role !== "box" || !isLinkIdentifier(config.hubMachineId) ||
+          config.hubMachineId === config.machineId || isRecord(config.intercom) && config.intercom.enabled === true) return null;
+      const machineId = readIntercomMachineId(root);
+      return machineId && config.machineId === machineId ? { machineId, hubId: config.hubMachineId } : null;
+    } catch { return null; }
+  }
+
+  private async handleLinkPoll(socket: net.Socket, request: NonNullable<ReturnType<typeof parseNegotiatedBrokerPoll>>,
+    signal: AbortSignal): Promise<void> {
+    const { requestId, poll } = request;
+    const { holdMs: _holdMs, result: _result, ...identity } = poll;
+    let replied = false;
+    const writeReply = (reply: NegotiatedPollReply) => {
+      replied = true;
+      return writeRelayFrames(socket, signal, [
+        { type: "roam_link_poll_ready", requestId, ...identity, ok: reply.ok,
+          ...(reply.ok ? {} : { code: reply.code }), count: reply.submissions.length },
+        ...reply.submissions.map(operation => ({ type: "roam_link_poll_submission", requestId, operation })),
+      ]);
+    };
+    if (poll.brokerInstanceId !== BROKER_INSTANCE_ID) {
+      await writeReply({ ok: false, code: "changed", submissions: [] });
+      return;
+    }
+    const box = this.enrolledPollBox();
+    if (!box || box.machineId !== poll.machineId || box.hubId !== poll.hubId) {
+      await writeReply({ ok: false, code: "unauthorized", submissions: [] });
+      return;
+    }
+    const reply = await this.relayLinks.pollLink(poll, { signal, writeReply,
+      beforePickup: () => {
+        const enrolled = this.enrolledPollBox();
+        return enrolled?.machineId === box.machineId && enrolled.hubId === box.hubId ? true : "changed";
+      },
+      recheck: async (operation, checking) => {
+        const check = await this.prepareLinkEndpoint(operation.from, box.machineId, () => checking.aborted, () => true as const);
+        if (typeof check !== "function") return check.code;
+        return () => {
+          const checked = check();
+          return checked === true ? true : checked.code;
+        };
+      },
+    });
+    if (!replied && !signal.aborted) await writeReply(reply);
+    if (!socket.writableEnded) socket.destroy();
+  }
+
   private linkCandidates(scopeId: string | null): ConnectedSession[] {
     return [...this.sessions.values()].filter(session => session.link && session.info.address &&
       session.info.address.scopeId === scopeId && isLinkIdentifier(session.info.address.sessionId) &&
@@ -990,6 +1044,12 @@ class IntercomBroker {
 
   private async withCheckedLinkEndpoint<T>(target: PinnedEndpoint, machineId: string, expired: () => boolean,
     accept: (session: ConnectedSession) => T): Promise<T | LinkRefusal> {
+    const check = await this.prepareLinkEndpoint(target, machineId, expired, accept);
+    return typeof check === "function" ? check() : check;
+  }
+
+  private async prepareLinkEndpoint<T>(target: PinnedEndpoint, machineId: string, expired: () => boolean,
+    accept: (session: ConnectedSession) => T): Promise<LinkRefusal | (() => T | LinkRefusal)> {
     if (target.machineId !== machineId) return { kind: "refused", code: "changed" };
     const candidates = this.linkCandidates(target.scopeId).filter(session => session.info.address!.sessionId === target.sessionId);
     if (candidates.length !== 1) return { kind: "refused", code: candidates.length ? "changed" : "offline" };
@@ -998,13 +1058,16 @@ class IntercomBroker {
     const row = await this.linkRow(candidate, machineId);
     if (expired()) return { kind: "refused", code: "incomplete" };
     if (row === "unavailable") return { kind: "refused", code: "home-unreadable" };
-    if (!row || row === "changed" || row.endpointEpoch !== target.endpointEpoch || !sameLinkPin(row.pin, target.pin) ||
-        this.sessions.get(candidate.key) !== candidate || candidate.socket.destroyed || candidate.socket.writableEnded ||
-        !candidate.socket.writable || (target.pin.kind === "resident" && this.residentFences.has(target.sessionId)))
+    if (!row || row === "changed" || row.endpointEpoch !== target.endpointEpoch || !sameLinkPin(row.pin, target.pin))
       return { kind: "refused", code: "changed" };
-    // Fence writes and this callback are synchronous broker turns. There is
-    // no await between the final fence check and the write to the live socket.
-    return accept(candidate);
+    // Run this last check in the same broker turn that writes the delivery or batch.
+    return () => {
+      if (expired()) return { kind: "refused", code: "incomplete" };
+      if (this.sessions.get(candidate.key) !== candidate || candidate.socket.destroyed || candidate.socket.writableEnded ||
+          !candidate.socket.writable || (target.pin.kind === "resident" && this.residentFences.has(target.sessionId)))
+        return { kind: "refused", code: "changed" };
+      return accept(candidate);
+    };
   }
 
   private finishLinkAsk(id: string, outcome?: LinkAskOutcome): boolean {
@@ -1032,8 +1095,9 @@ class IntercomBroker {
     }
   }
 
-  private dropResidentLinkThreads(sessionId: string): void {
+  private dropResidentLinkWork(sessionId: string): void {
     const fenced = (endpoint: PinnedEndpoint) => endpoint.sessionId === sessionId && endpoint.pin.kind === "resident";
+    this.relayLinks.refuseQueued(operation => fenced(operation.from));
     for (const [id, waiter] of this.linkAskWaiters) {
       if (fenced(waiter.asker)) this.finishLinkAsk(id, { kind: "unknown", id });
     }
@@ -1137,12 +1201,12 @@ class IntercomBroker {
       try {
         if (request.kind === "fenceResident") {
           this.residentFences.set(sessionId, fenceId);
-          this.dropResidentLinkThreads(sessionId);
+          this.dropResidentLinkWork(sessionId);
         }
         const ok = request.kind === "fenceResident" || this.residentFences.clear(sessionId, fenceId);
         return { kind: "residentFence", sessionId, fenceId, ok };
       } catch {
-        if (request.kind === "fenceResident" && this.residentFences.has(sessionId)) this.dropResidentLinkThreads(sessionId);
+        if (request.kind === "fenceResident" && this.residentFences.has(sessionId)) this.dropResidentLinkWork(sessionId);
         return { kind: "refused", code: "unreachable" };
       }
     }
@@ -1254,6 +1318,14 @@ class IntercomBroker {
       void this.resolveLinkRequest(request, signal).then(result =>
         writeRelayFrames(socket, signal, [{ type: "roam_link_result", requestId: request.requestId, ...result }]),
       ).catch(() => socket.destroy());
+      return;
+    }
+    if (clientMessage.type === "roam_link_poll") {
+      if (typeof LISTEN_TARGET !== "string" || currentKey !== null || !this.helperNegotiated.has(socket)) throw new Error("roam-link-private-socket-required");
+      this.v0Requests.add(socket);
+      const request = parseNegotiatedBrokerPoll(msg);
+      if (!request) throw new Error("invalid-roam-link-poll");
+      void this.handleLinkPoll(socket, request, holdRelayConnection()).catch(() => socket.destroy());
       return;
     }
     if (clientMessage.type === "roam_v0_relay") {
@@ -1374,7 +1446,7 @@ class IntercomBroker {
         version: INTERCOM_PROTOCOL_VERSION,
         ...(typeof LISTEN_TARGET === "string" ? { implementation: "spider", brokerInstanceId: BROKER_INSTANCE_ID,
           features: [HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE, FEDERATION_FEATURE, V0_INTERCOM_FEATURE, RELAY_BROKER_FEATURE,
-            ...(supportsIntercomCatalog() ? [INTERCOM_LINK_FEATURE] : [])] } : {}),
+            ...(supportsIntercomCatalog() ? [INTERCOM_LINK_FEATURE, ...(clientMessage.probePoll === true && this.enrolledPollBox() ? [INTERCOM_LINK_POLL_FEATURE] : [])] : [])] } : {}),
       });
       return;
     }

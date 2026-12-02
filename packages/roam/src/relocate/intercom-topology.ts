@@ -7,7 +7,7 @@ export interface TopologyWarning {
 
 export type TopologyVerdict =
   | { ok: true; warnings: TopologyWarning[] }
-  | { ok: false; code: "topology-unavailable" | "box-route-to-hub"; warnings: TopologyWarning[] };
+  | { ok: false; code: "topology-unavailable" | "box-route-to-hub"; warnings: TopologyWarning[]; unmatchedCore?: true };
 
 // Match the enrolled core identity rules without normalizing IDs for comparison.
 function validCoreId(value: unknown): value is string {
@@ -27,6 +27,8 @@ function record(value: unknown): value is Record<string, unknown> {
 export async function checkLinkTopology(input: {
   hubCoreIds: ReadonlySet<string>;
   otherEnrolledCoreIds: ReadonlySet<string>;
+  hasUnknownEnrolledCores?: boolean;
+  ownCoreId?: string;
   readBoxMachines(): Promise<unknown>;
 }): Promise<TopologyVerdict> {
   let incomplete = input.hubCoreIds.size === 0;
@@ -48,7 +50,7 @@ export async function checkLinkTopology(input: {
   }
   if (!Array.isArray(rows)) return { ok: false, code: "topology-unavailable", warnings: [] };
 
-  let hubRoute = false;
+  let hubRoute = false, unmatchedCore = false;
   const warnedCores = new Set<string>();
   for (let index = 0; index < rows.length; index++) {
     let id: unknown;
@@ -65,10 +67,12 @@ export async function checkLinkTopology(input: {
     }
     if (input.hubCoreIds.has(id)) hubRoute = true;
     else if (otherCores.has(id)) warnedCores.add(id);
+    else if (input.hasUnknownEnrolledCores && id !== input.ownCoreId) unmatchedCore = true;
   }
   const warnings: TopologyWarning[] = [...warnedCores].sort().map(coreId => ({ code: "box-route-to-box", coreId }));
   // A known hub route remains the most specific refusal even if another row is incomplete.
   if (hubRoute) return { ok: false, code: "box-route-to-hub", warnings };
+  if (unmatchedCore) return { ok: false, code: "topology-unavailable", warnings, unmatchedCore: true };
   if (incomplete) return { ok: false, code: "topology-unavailable", warnings };
   return { ok: true, warnings };
 }

@@ -10,6 +10,9 @@ import { withClickExpansion } from "./message-click-expansion.js";
 import { stripVTControlCharacters } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { bootUsageWorker } from "./usage/worker-entry.js";
+import { bootConversationWorker } from "./conversations/worker-entry.js";
+import { resolveTarget } from "./conversations/target.js";
+import { registerConversations } from "./conversations/runtime.js";
 import { isUsageServerMain, runUsageServerEntry } from "./usage/server-entry.js";
 import { startUsageServerIngest } from "./usage/server-ingest.js";
 export { runUsageServerEntry } from "./usage/server-entry.js";
@@ -77,7 +80,7 @@ import { registerRouting, DEFAULT_ROUTING_CONFIG, type RoutingConfig } from "./r
 import { ContentStore } from "@spider/context";
 import { enqueueEmbed } from "@spider/memory";
 import * as models from "@spider/models";
-import { resolveProject, getBinding, openGlobal, openGlobalReadOnly, openProject, openRepo, openDbAt, openDbReadOnlyAt, paths, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import { resolveProject, getBinding, openGlobal, openGlobalReadOnly, openProject, openRepo, openRepoReadOnly, openDbAt, openDbReadOnlyAt, paths, readRoamMachineRole, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 import {
   stageWrite, reviewedWrite, recall, listPending, approvePending, rejectPending, forgetMemory,
   activeCharTotal, listActive, getReadyEmbedder, resolveEmbedder, startEmbedderSession, stopEmbedder,
@@ -130,6 +133,10 @@ if (!isMainThread && workerData?.spiderUsageWorker === 1 && parentPort) {
     try { parentPort?.postMessage({ type: "error", code: "usage-worker-failed" }); } catch { /* parent gone */ }
     parentPort?.close();
   });
+}
+
+if (!isMainThread && workerData?.spiderConversationWorker === 1 && parentPort) {
+  bootConversationWorker(parentPort, { resolveTarget });
 }
 
 if (isUsageServerMain(import.meta.url)) {
@@ -922,19 +929,18 @@ async function dispatchWithDoctorSnapshot(
       ? scheduler.loop(params as LoopArgs, ctx as ExtensionContext)
       : scheduler.schedule(params as ScheduleArgs, ctx as ExtensionContext);
   }
-  if (params.action === "search" && params.session !== undefined) {
+  if (params.action === "search" && params.session !== undefined && params.around === undefined) {
     if (params.on !== undefined) throw new Error("Session search does not support remote execution");
     const global = openGlobalReadOnly();
-    let worktree: Db | undefined;
+    let worktree: Db | undefined, repo: Db | undefined;
     try {
-      return runSessionSearch(params, global, () => {
-        const sessionId = sessionIdOf(ctx), cwd = String(params.cwd ?? cwdOf(ctx) ?? process.cwd());
-        const hasBindings = global?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'").get();
-        const bound = !params.cwd && sessionId && hasBindings ? getBinding(global!, sessionId) : undefined;
-        worktree = openDbReadOnlyAt(path.join(paths.projectRoot(bound || cwd), "project.db"));
-        return worktree;
-      });
-    } finally { worktree?.close(); global?.close(); }
+      const sessionId = sessionIdOf(ctx), cwd = String(params.cwd ?? cwdOf(ctx) ?? process.cwd());
+      const hasBindings = global?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'").get();
+      const bound = !params.cwd && sessionId && hasBindings ? getBinding(global!, sessionId) : undefined;
+      const openWorktree = () => worktree = openDbReadOnlyAt(path.join(paths.projectRoot(bound || cwd), "project.db"));
+      if (controlConfig("get", cwd, "conversations.enabled") === false) return runSessionSearch(params, global, openWorktree);
+      return runSessionSearch(params, global, openWorktree, () => repo = openRepoReadOnly(resolveProject(bound || cwd, { mode: "read-only" })));
+    } finally { worktree?.close(); repo?.close(); global?.close(); }
   }
   const sessionId = sessionIdOf(ctx);
   if (params.action === "todo" && params.op === "view" && typeof params.session === "string" && params.session.trim() !== "all") {
@@ -996,6 +1002,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
   let activationContext: ExtensionContext | undefined;
   let moveActivation: Awaited<ReturnType<typeof createMoveActivation>>;
+  let conversations: ReturnType<typeof registerConversations> = false;
   const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts), readyAdmission = admissionPorts.ready?.bind(admissionPorts);
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
   const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request);
@@ -1007,7 +1014,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       moveActivation = await createMoveActivation({ root: paths.globalRoot, sessionId, file, context: () => activationContext, gate: admission, requestStop: stopIntent.request,
         ...(ports.bootId ? { bootId: ports.bootId } : {}), usage: usageService, embeddings, organism,
         activity: { busy: () => activity.ordinaryCommandActive!() || activity.overlayActive(), bashRunning: () => { const ctx = activationContext; if (!ctx) throw new Error("context-unavailable"); return autoReload.activity.bashRunning(ctx); }, promptOpen: () => autoReload.activity.promptOpen() },
-        others: [{ async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }] });
+        others: [{ async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }, ...(conversations ? [conversations] : [])] });
       const mounted = moveActivation;
       return async () => { try { await mounted?.close(); } finally { if (moveActivation === mounted) moveActivation = null; await release(); } };
     } catch (error) {
@@ -1562,6 +1569,14 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   if (pi.registerCommand) registerWarningsCommand(pi as unknown as ExtensionAPI);
   const usageCommand = registerUsageDashboardCommand(pi as unknown as ExtensionAPI, loadedBundle.url);
   const usageService = registerUsage(pi as unknown as ExtensionAPI, loadedBundle.url, ordinaryWorkAllowed);
+  conversations = registerConversations(pi as unknown as ExtensionAPI, {
+    bundleUrl: loadedBundle.url, admitted: ordinaryWorkAllowed,
+    machineRole() {
+      const handle = openGlobalReadOnly();
+      try { return readRoamMachineRole(handle, paths.globalRoot); }
+      finally { handle?.close(); }
+    },
+  });
   setForHost(usageServices, usageService);
   const viewerCreditFactor = () => {
     const calibration = usageServices.get(pi)?.snapshot()?.calibration;

@@ -14,7 +14,7 @@ import { createRelocateJournal, json, parseMoveStoreLinks, parseContextCapture, 
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
 import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
-import { inspectNativeMoveSource, bindNativeMoveSource, verifiedHubProjectPath } from "./ordinary-source";
+import { inspectNativeMoveSource, bindNativeMoveSource, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
 import type { MoveTargetRequest } from "./folder-registry";
@@ -129,7 +129,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       } else {
         if (request.destinationMachine !== hubMachineId)
           return refusal("home-conflict", "Return the session to its original hub folder before moving it to another box.", "Relocate the session to mac first.");
-        const reply = await rpc(source.machineId, { version: 1, kind: "source", hubMachineId, moveId, source }); if (!reply.ok) return reply;
+        const logicalPath = nativeReturnLogicalPath(source.sessionId, options);
+        const reply = await rpc(source.machineId, { version: 1, kind: "source", hubMachineId, moveId, source, ...(logicalPath && { logicalPath }) }); if (!reply.ok) return reply;
         placement = parsePlacementV1(reply.value.placement);
         if (placement.nativeOrigin !== null || placement.machineId !== source.machineId || placement.sessionId !== source.sessionId)
           return refusal("home-conflict", "The box source placement has a different identity.");

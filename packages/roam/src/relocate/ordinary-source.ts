@@ -71,6 +71,14 @@ async function nativeTranscripts(id: SessionId): Promise<string[]> {
 }
 
 export const nativeOriginRecord = "relocate-native-origin";
+
+export function nativeReturnLogicalPath(id: SessionId, options: RelocateAdapterOptions): NativeMoveSource["logicalPath"] | undefined {
+  const saved = readLocal(options.globalDb, nativeOriginRecord, id);
+  if (saved === undefined) return undefined;
+  const origin = parseNativeOrigin(saved);
+  if (origin.machineId !== options.config.machineId) throw new MoveRefusal("home-conflict", "The original native folder belongs to a different machine.");
+  return nativeLogicalPath(verifyNativeReturn(origin).path, homedir());
+}
 const bindingUnproved = () => refusal("source-binding-unproved", "The source transcript does not resolve to one verified project and repo store.",
   "Restore the session's project binding and its local databases, then retry.");
 

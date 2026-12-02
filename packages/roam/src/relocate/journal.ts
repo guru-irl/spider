@@ -333,6 +333,7 @@ interface CutoverJournalInventory {
   globalBlockers: string[];
   pendingArrivals: Set<string>;
   settledLegacy: Map<string, LegacySessionPlacement>;
+  nativeSources: Map<SessionId, { epoch: number; placement: LegacySessionPlacement | null }>;
   archivalCandidates: string[];
 }
 
@@ -341,7 +342,8 @@ interface CutoverJournalInventory {
 export function readCutoverJournal(global: Db, journal: Db | undefined, machine: MachineId): CutoverJournalInventory {
   const blocked = new Set<string>(), globalBlockers: string[] = [], pendingArrivals = new Set<string>();
   const settledLegacy = new Map<string, LegacySessionPlacement>(), archivalCandidates: string[] = [];
-  const result = { blocked, globalBlockers, pendingArrivals, settledLegacy, archivalCandidates };
+  const nativeSources: CutoverJournalInventory["nativeSources"] = new Map();
+  const result = { blocked, globalBlockers, pendingArrivals, settledLegacy, nativeSources, archivalCandidates };
   const owners = new Map<string, Set<string>>();
   for (const row of global.prepare("SELECT session_id,move_id FROM session_homes WHERE move_id IS NOT NULL OR state='moving'").all() as { session_id: string; move_id: string | null }[]) {
     if (!row.move_id) { blocked.add(row.session_id); continue; }
@@ -349,9 +351,9 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
   }
   if (!journal?.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_operations' AND type='table'").get()) return result;
   const actions = journal.prepare("SELECT action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq");
-  const operations = journal.prepare("SELECT operation_id,kind,result_json FROM roam_operations WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
-    .all() as { operation_id: string; kind: string; result_json: string | null }[];
-  for (const { operation_id: id, kind, result_json } of operations) {
+  const operations = journal.prepare("SELECT operation_id,kind,machine_id,result_json FROM roam_operations WHERE kind IN ('move','relocate-v0') ORDER BY operation_id")
+    .all() as { operation_id: string; kind: string; machine_id: string; result_json: string | null }[];
+  for (const { operation_id: id, kind, machine_id, result_json } of operations) {
     const ids = new Set(owners.get(id));
     const refused = () => {
       if (!ids.size) globalBlockers.push("unattributed-move-record");
@@ -417,6 +419,13 @@ export function readCutoverJournal(global: Db, journal: Db | undefined, machine:
         if (saved.result.home.machineId !== placement.machineId || saved.result.home.sessionId !== placement.sessionId ||
             saved.result.home.epoch !== saved.plan.source.epoch + 2 || saved.result.home.moveId !== id) { refused(); continue; }
         settledLegacy.set(id, placement);
+        const native = saved.plan.sourcePlacement, epoch = saved.plan.source.epoch;
+        if (native.machineId === machine && native.machineId === native.historyMachine && machine_id === machine) {
+          const first = nativeSources.get(native.sessionId);
+          if (!first || epoch < first.epoch) nativeSources.set(native.sessionId, { epoch, placement: native });
+          else if (epoch === first.epoch && !isDeepStrictEqual(first.placement, native))
+            nativeSources.set(native.sessionId, { epoch, placement: null });
+        }
       } else if (incoming && install && !receipt) {
         // Destination journals did not record the hub's done row. Only the
         // exact committed home plus matching old install may settle this copy.

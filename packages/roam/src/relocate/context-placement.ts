@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
@@ -14,10 +14,10 @@ import type { MoveSyncFence } from "../move-store-cuts";
 import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
 import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
-import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
+import { MoveRefusal, nativeLogicalPath, type FolderIdentity, type LogicalPath } from "./logical-path";
 import { readMovePolicy, policyMissing, withPolicyWrite } from "./move-policy";
 import { nativeOriginRecord } from "./ordinary-source";
-import { convertedLegacyArrival } from "./context-cutover";
+import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLogicalPath } from "./context-cutover";
 import { readManagedPlacementValue } from "./local-records";
 import { assertBoxDepartureSpace } from "./box-departure";
 import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
@@ -171,8 +171,11 @@ function boxSourceFolder(placement: PlacementV1, options: RelocateAdapterOptions
 }
 function boxSourceFile(placement: PlacementV1, options: RelocateAdapterOptions): FolderIdentity {
   try {
-    const path = boxSessionFile(placement.sessionId, options);
-    if (path !== placement.file) throw new Error("Different agent directory");
+    const expected = boxSessionFile(placement.sessionId, options), path = placement.file;
+    // The old release used a different leaf name. Preserve the exact converted
+    // file within the enrolled agent's sessions directory.
+    if (expected !== path && (!isConvertedLegacyPlacement(options.globalDb, placement) ||
+        !containsPath(dirname(dirname(expected)), path) || realpathSync(path) !== path)) throw new Error("Different agent directory");
     const st = lstatSync(path, { bigint: true });
     if (!st.isFile() || st.uid !== BigInt(process.getuid!()) || st.ino === 0n) throw new Error("Different transcript");
     return { path, dev: String(st.dev), ino: String(st.ino) };
@@ -189,13 +192,17 @@ function proveBoxDeparture(decision: BoxDecision, options: RelocateAdapterOption
     throw conflict("The box's source folder or transcript no longer matches the move decision.");
 }
 
-export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateId, source: SettledHome, options: RelocateAdapterOptions): Promise<PlacementV1> {
+export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateId, source: SettledHome, options: RelocateAdapterOptions,
+  logicalPath?: LogicalPath): Promise<PlacementV1> {
   assertBoxHub(hubMachineId, options);
   assertBoxDepartureSpace(options.root);
   if (!sameManagedHome(await options.homes.read(source.sessionId), source)) throw conflict("The box has not observed the exact source home.");
-  const placement = localContextPlacement(source.sessionId, options);
-  if (!placement || !placement.logicalPath)
-    throw new MoveRefusal("legacy-record-unconverted", "The box needs a proved context placement before returning this session.");
+  let placement = localContextPlacement(source.sessionId, options);
+  if (placement?.logicalPath === null && logicalPath && convertedLegacyArrival(options.globalDb, source, placement))
+    placement = recoverBoxLegacyLogicalPath(options.globalDb, source, placement, logicalPath);
+  if (!placement?.logicalPath)
+    throw new MoveRefusal("legacy-record-unconverted", "The box needs a proved native logical path before returning this session.");
+  if (logicalPath && !isDeepStrictEqual(placement.logicalPath, logicalPath)) throw conflict("The return path differs from the saved source placement.");
   const folder = boxSourceFolder(placement, options), sourceFile = boxSourceFile(placement, options);
   const request: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId, expectedEpoch: source.epoch,
     logicalPath: placement.logicalPath, stores: placement.stores };

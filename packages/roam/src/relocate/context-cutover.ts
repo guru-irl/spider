@@ -19,10 +19,11 @@ import { inspectSessionSync } from "../session-file";
 import { parseConfig, withoutWorkspaceLimit } from "../config";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { parseMoveStores } from "./folder-registry";
-import { readManagedHome } from "./home";
+import { readManagedHome, sameManagedHome } from "./home";
 import { object, parseLegacyPlacement, parseNativeOrigin, parsePlacementV1, readCutoverJournal } from "./journal";
-import { nativeLogicalPath } from "./logical-path";
+import { nativeLogicalPath, type LogicalPath } from "./logical-path";
 import { hasLocalRecord, localRecordRows, readLocalRecord, writeLocalRecord } from "./local-records";
+import { nativeOriginRecord } from "./ordinary-source";
 import { readMovePolicy } from "./move-policy";
 import type { LegacySessionPlacement, PlacementV1, SessionId, SettledHome } from "./types";
 
@@ -154,33 +155,67 @@ export function assertBoxWritersQuiescent(files: readonly string[], cwd: string,
   }
 }
 
-function provedNativeOrigin(db: Db, old: LegacySessionPlacement, role: "hub" | "box") {
-  if (role !== "hub") return null;
+function provedNativeOrigin(db: Db, config: RoamConfig, old: LegacySessionPlacement, native: LegacySessionPlacement | null | undefined) {
+  if (config.role !== "hub" || config.machineId !== old.historyMachine || old.machineId !== old.historyMachine) return null;
   try {
-    const proof = parseNativeOrigin(readLocal(db, "relocate-native-origin", old.sessionId));
-    if (proof.machineId !== old.historyMachine || proof.machineId !== old.machineId || proof.file !== old.file ||
-        !isDeepStrictEqual(folderIdentity(old.cwd), proof.folder)) return null;
+    const saved = readLocal(db, nativeOriginRecord, old.sessionId);
+    const folder = folderIdentity(old.cwd);
+    if (native !== undefined && (!native || native.cwd !== old.cwd || native.file !== old.file ||
+        !isDeepStrictEqual(legacyPlacementStores(native), legacyPlacementStores(old)))) return null;
+    if (saved === undefined && !native) return null;
+    const proof = saved === undefined ? { machineId: old.machineId, folder, file: old.file } : parseNativeOrigin(saved);
+    if (proof.machineId !== old.machineId || proof.file !== old.file || !isDeepStrictEqual(folder, proof.folder)) return null;
     return { nativeOrigin: proof, logicalPath: nativeLogicalPath(old.cwd, homedir()) };
   } catch { return null; }
 }
 
+const legacyPlacementReceipt = (db: Db, placement: PlacementV1) =>
+  readLocal<{ home: SettledHome; placement: PlacementV1; old: LegacySessionPlacement }>(db, legacyReceipt, placement.sessionId);
+
+export function isConvertedLegacyPlacement(db: Db, placement: PlacementV1): boolean {
+  return isDeepStrictEqual(legacyPlacementReceipt(db, placement)?.placement, placement);
+}
+
 export function convertedLegacyArrival(db: Db, home: SettledHome, placement: PlacementV1): boolean {
-  const saved = readLocal<{ home: SettledHome; placement: PlacementV1 }>(db, legacyReceipt, home.sessionId);
+  const saved = legacyPlacementReceipt(db, placement);
   return !!saved && saved.home.moveId === home.moveId && saved.home.machineId === home.machineId && saved.home.epoch <= home.epoch &&
     isDeepStrictEqual(saved.placement, placement);
 }
 
+/** An enrolled hub can supply the missing relative path, never a new local file or store. */
+export function recoverBoxLegacyLogicalPath(db: Db, home: SettledHome, placement: PlacementV1, logicalPath: LogicalPath): PlacementV1 {
+  return db.raw.transaction(() => {
+    const saved = legacyPlacementReceipt(db, placement);
+    if (placement.logicalPath !== null || !saved || !convertedLegacyArrival(db, home, placement) ||
+        !sameManagedHome(readManagedHome(db, home.sessionId), home) ||
+        !isDeepStrictEqual(readLocalRecord(db, managed, home.sessionId).value, placement))
+      throw new Error("The legacy box placement changed before its logical path could be recovered");
+    const recovered = { ...placement, logicalPath };
+    writeLocal(db, legacyReceipt, home.sessionId, { ...saved, placement: recovered });
+    writeLocalRecord(db, managed, home.sessionId, recovered);
+    return recovered;
+  }).immediate();
+}
+
+function legacyPlacementStores(old: LegacySessionPlacement) {
+  const stores = parseMoveStores([`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`]);
+  if (!old.stores.includes(stores[0]) || old.stores.some(key => key !== "global" && !stores.some(store => store === key)))
+    throw new Error("Conflicting old store roster");
+  return stores;
+}
+
 type PendingMaps = ReadonlyMap<StoreKey, NonNullable<Parameters<typeof legacyCutoverLocator>[2]>>;
 
-function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement, pending: PendingMaps,
+function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome | null, old: LegacySessionPlacement, pending: PendingMaps,
   source: RoamCatalogSource = db, open: typeof openRoamPathReadOnly = openRoamPathReadOnly) {
-  const stores = parseMoveStores([`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`]);
-  if (!old.stores.includes(stores[0]) || old.stores.some(key => key !== "global" && !stores.some(store => store === key))) throw new Error("Conflicting old store roster");
+  const stores = legacyPlacementStores(old);
   if (ownerNotQuiescent(root, old.sessionId) || leaseNotQuiescent(root, old.file) || resolve(old.file) !== old.file || realpathSync(old.file) !== old.file ||
       inspectSessionSync(old.file, old.sessionId, config.limits).cwd !== old.cwd) throw new Error("The exact old transcript is not quiescent or cannot be proved");
   const folder = folderIdentity(old.cwd);
-  const location = db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(old.sessionId) as { file: string | null; cwd: string | null } | undefined;
-  if (location && (location.file !== null && location.file !== old.file || location.cwd !== null && location.cwd !== old.cwd)) throw new Error("The old local location differs");
+  if (home) {
+    const location = db.prepare("SELECT file,cwd FROM roam_locations WHERE session_id=?").get(old.sessionId) as { file: string | null; cwd: string | null } | undefined;
+    if (location && (location.file !== null && location.file !== old.file || location.cwd !== null && location.cwd !== old.cwd)) throw new Error("The old local location differs");
+  }
   const locator = (key: StoreKey) => {
     const link = readStoreLink(source, key);
     if (!link) return legacyCutoverLocator(db, key, pending.get(key), source);
@@ -202,14 +237,14 @@ function proveLegacyPlacement(root: string, db: Db, config: RoamConfig, home: Se
   try {
     const row = project.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(old.sessionId);
     const member = project.prepare("SELECT state,epoch FROM roam_sessions WHERE session_id=?").get(old.sessionId) as { state: string; epoch: number } | undefined;
-    if (row !== old.historyMachine || member?.epoch !== home.epoch || member.state !== (home.state === "running" ? "active" : "frozen"))
+    if (row !== old.historyMachine || home && (member?.epoch !== home.epoch || member.state !== (home.state === "running" ? "active" : "frozen")))
       throw new Error("Old store does not prove this session generation and origin");
   } finally { project.close(); }
   return { stores, folder, projectPath, repoPath };
 }
 
 function convertPlacement(root: string, db: Db, config: RoamConfig, home: SettledHome, old: LegacySessionPlacement,
-  role: "hub" | "box", pending: PendingMaps, blocked: Readonly<Record<string, string>>, options?: CutoverOptions): void {
+  role: "hub" | "box", pending: PendingMaps, blocked: Readonly<Record<string, string>>, native: LegacySessionPlacement | null | undefined, options?: CutoverOptions): void {
   const { stores, folder, projectPath, repoPath } = proveLegacyPlacement(root, db, config, home, old, pending);
   // Box writers in the same project must be quiescent too, even when they
   // are not the session whose old placement prompted this conversion.
@@ -224,12 +259,36 @@ function convertPlacement(root: string, db: Db, config: RoamConfig, home: Settle
   const repo = linkLegacyCutoverStore(db, stores[1], role, pending.get(stores[1]), options?.afterPrivateCopy);
   const worktree = linkLegacyCutoverStore(db, stores[0], role, pending.get(stores[0]), options?.afterPrivateCopy);
   if (!repo || !worktree || repo.storage !== (role === "hub" ? "native" : "private") || worktree.storage !== repo.storage) throw new Error("Required mapped stores are unavailable");
-  const origin = provedNativeOrigin(db, old, role);
+  const origin = provedNativeOrigin(db, config, old, native);
   const placement = parsePlacementV1({ version: 1, sessionId: old.sessionId, machineId: old.machineId, historyMachine: old.historyMachine,
     cwd: old.cwd, file: old.file, stores, logicalPath: origin?.logicalPath ?? null, nativeOrigin: origin?.nativeOrigin ?? null });
   associateFolder(db, { ...folder, worktreeKey: stores[0], repoKey: stores[1] });
+  if (origin) writeLocal(db, nativeOriginRecord, old.sessionId, origin.nativeOrigin);
   writeLocal(db, legacyReceipt, old.sessionId, { home, placement, old });
   writeLocalRecord(db, managed, old.sessionId, placement);
+}
+
+/** Park the native proof while the authoritative home stays on its box. */
+function parkLegacyNativeReturn(db: Db, root: string, config: RoamConfig, home: SettledHome, native: LegacySessionPlacement, pending: PendingMaps) {
+  return db.raw.transaction(() => {
+    const saved = readLocalRecord(db, managed, home.sessionId);
+    if ((saved.own && (saved.ownCorrupt || !isDeepStrictEqual(saved.value, native))) ||
+        !sameManagedHome(readManagedHome(db, home.sessionId), home)) return;
+    const origin = provedNativeOrigin(db, config, native, native);
+    if (!origin) return;
+    // The local session row and both native files must still match. The local
+    // membership epoch, unlike the parked transcript, belongs to the old home.
+    const { stores, folder } = proveLegacyPlacement(root, db, config, null, native, pending);
+    if (!isDeepStrictEqual(folder, origin.nativeOrigin.folder)) return;
+    for (const key of stores) if (linkLegacyCutoverStore(db, key, "hub", pending.get(key))?.storage !== "native")
+      throw new Error("Missing native return store");
+    const placement = parsePlacementV1({ version: 1, sessionId: native.sessionId, machineId: native.machineId, historyMachine: native.historyMachine,
+      logicalPath: origin.logicalPath, cwd: native.cwd, file: native.file, stores, nativeOrigin: origin.nativeOrigin });
+    associateFolder(db, { ...folder, worktreeKey: stores[0], repoKey: stores[1] });
+    writeLocal(db, nativeOriginRecord, native.sessionId, origin.nativeOrigin);
+    writeLocalRecord(db, managed, native.sessionId, placement);
+    return true;
+  }).immediate();
 }
 
 /** Run the local cutover with writers quiescent, before opening project stores. */
@@ -274,6 +333,9 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           pending.set(store_key, { kind: value.kind, identity: value.identity, target_path: value.target_path, store_key, command_json: value.command_json });
         } catch { result.globalBlockers.push("unattributed-checkout-map"); }
       }
+      const isSettledAway = (home: SettledHome) => home.machineId !== config.machineId && !!home.moveId &&
+        evidence.settledLegacy.get(home.moveId)?.machineId === home.machineId &&
+        evidence.settledLegacy.get(home.moveId)?.sessionId === home.sessionId;
       const rows = localRecordRows(db, managed);
       const counts = new Map<string, number>();
       for (const { key } of rows) if (key !== null) counts.set(key, (counts.get(key) ?? 0) + 1);
@@ -293,6 +355,8 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           const old = parseLegacyPlacement(row);
           keys = [`worktree:${old.repoKey}:${old.workspaceId}`, `repo:${old.repoKey}`];
           const home = readManagedHome(db, id);
+          if (config.role === "hub" && old.sessionId === key && old.machineId === config.machineId && home && home.state !== "moving" && isSettledAway(home))
+            continue; // An idle hub copy must not block Start or Stop on the box.
           if (holds.has(keys[0]) || result.sessionBlockers[key] || old.sessionId !== key || old.machineId !== config.machineId ||
               !home || home.state === "moving" || home.machineId !== old.machineId ||
               home.moveId && !isDeepStrictEqual(evidence.settledLegacy.get(home.moveId), old)) throw new Error("Unsettled or ambiguous legacy home");
@@ -305,13 +369,23 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
         db.raw.transaction(() => {
           if (!isDeepStrictEqual(readManagedHome(db, id), home) || !isDeepStrictEqual(readLocalRecord(db, managed, id).value, old))
             throw new Error("Old home or placement changed during cutover");
-          convertPlacement(root, db, config, home, old, role, pending, result.sessionBlockers, options);
+          convertPlacement(root, db, config, home, old, role, pending, result.sessionBlockers, evidence.nativeSources.get(id)?.placement, options);
         }).immediate();
         result.converted.push(id);
       } catch (cause) {
         block(id);
         for (const store of keys) blockedKeys.add(store);
         options?.onConversionRefused?.(id, cause);
+      }
+      if (write && role === "hub" && config.role === role && !result.globalBlockers.length) {
+        for (const [id, { placement }] of evidence.nativeSources) {
+          if (!placement || Object.hasOwn(result.sessionBlockers, id)) continue;
+          try {
+            const home = readManagedHome(db, id);
+            if (home && home.state !== "moving" && isSettledAway(home) && parkLegacyNativeReturn(db, root, config, home, placement, pending))
+              result.converted.push(id);
+          } catch { /* No proved return path. The current box home can still Start or Stop. */ }
+        }
       }
       const mapped = new Map<StoreKey, string>();
       for (const { repo_key, path } of db.prepare("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key").all() as { repo_key: string; path: string }[])

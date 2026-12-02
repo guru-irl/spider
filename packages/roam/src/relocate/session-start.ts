@@ -8,9 +8,9 @@ import type { SessionOperations } from "./session-operations";
 import { hasStopProof, projectSessionStatus } from "./session-stop-store";
 import { isConfigReviewGeneration } from "./project-config";
 import type { OperationBinding, SessionOutcome, SessionStopStore, SessionTransition, StartRequest, StopObservation } from "./session-stop-types";
-import type { RelocateHome, RunningHome, SessionId, SessionMachinePorts, SessionPlacement, SettledHome, StoppedHome, V0Result } from "./types";
+import type { ArrivalFinalizer, RelocateHome, RunningHome, SessionId, SessionMachinePorts, SessionPlacement, SettledHome, StoppedHome, V0Result } from "./types";
 
-export interface StartMachinePorts extends Pick<SessionMachinePorts, "locate" | "publishHome" | "activate" | "start"> {
+export interface StartMachinePorts extends Pick<SessionMachinePorts, "locate" | "publishHome" | "activate" | "start">, Partial<ArrivalFinalizer> {
   checkStart(home: SettledHome): Promise<V0Result<SessionPlacement>>;
   observe(machine: MachineId, home: StoppedHome): Promise<V0Result<StopObservation>>;
   reviewConfig?(home: StoppedHome, generation: string): Promise<V0Result<void>>;
@@ -119,6 +119,10 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
         const reviewed = await ports.reviewConfig?.(home, review.generation);
         if (!reviewed?.ok) return refuse("The home machine could not acknowledge the config review. Check spider roam status before retrying Start.");
       }
+      if (checked.value.version === 1 && home.moveId) {
+        const finished = await ports.finalizeArrival?.(home, checked.value);
+        if (!finished?.ok) return { reply: status(request, home, "pending", finished?.refusal.message ?? "The committed arrival note is pending.") };
+      }
     }
     if (closing || !ports.enabled()) return refuse("Roaming is disabled or the hub is closing.");
     // Checks can yield while another session binds this ID. The CAS hook also
@@ -172,6 +176,11 @@ export function createStartCommand(ports: StartCommandPorts): StartCommand {
       const located = await ports.locate(home.machineId, home.sessionId);
       if (!located.ok) { await save(home, null, "The session transcript or checkout cannot be verified."); return; }
       placement = located.value;
+    }
+    if (canLaunch && placement.version === 1 && home.moveId) {
+      if (!await stillPending(home)) return;
+      const finished = await ports.finalizeArrival?.(home, placement);
+      if (!finished?.ok) { await save(home, null, finished?.refusal.message ?? "The committed arrival note is pending."); return; }
     }
     if (canLaunch && await stillPending(home) && await ports.ownerFree(home, placement)) {
       if (!await stillPending(home)) return;

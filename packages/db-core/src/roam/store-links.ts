@@ -121,7 +121,7 @@ function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
       (storage === "private" ? file !== join(privateRoamRoot(catalog), "stores", `${keyHash(key)}.db`)
         : isPrivateStorePath(catalog, file))) throw new StoreProofError(`Store link does not match the local file: ${key}`);
   const requireSafeMode = (path: string, mode: bigint) => {
-    if ((mode & 0o022n) !== 0n) throw new Error(`Store link path is writable by other users: ${path}. Restrict its permissions and retry.`);
+    if ((mode & 0o022n) !== 0n) throw new Error(`Cannot use linked store ${key}: ${path} is writable by other users. Restrict its permissions and retry.`);
   };
   requireSafeMode(parent, directory.mode);
   requireSafeMode(file, stat.mode);

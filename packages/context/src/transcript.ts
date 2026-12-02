@@ -164,6 +164,20 @@ function defaultProjectDir(base: string, cwd: string): string {
   return join(resolve(base), encoded);
 }
 
+function customSessionDir(base: string, selected: string | undefined, cwd: string): string | undefined {
+  return selected
+    ? resolve(piPath(selected)) === defaultProjectDir(base, cwd) ? undefined : selected
+    : process.env.PI_CODING_AGENT_SESSION_DIR;
+}
+
+/** List candidate files; the caller checks each session's header for membership. */
+export function listSessionFiles(directories: string[], options: { cwd: string; sessionDirectory?: string }): string[] {
+  const base = join(getAgentDir(), "sessions");
+  const customDir = customSessionDir(base, options.sessionDirectory, options.cwd);
+  const dirs = customDir ? [piPath(customDir)] : directories.map(cwd => defaultProjectDir(base, cwd));
+  return [...new Set(dirs.flatMap(dir => walk(dir, !customDir)))];
+}
+
 export function selectSessionFiles(opts: {
   project?: string;
   all?: boolean;
@@ -174,10 +188,7 @@ export function selectSessionFiles(opts: {
   sessionDirectoryCwd?: string;
 }): string[] {
   const base = join(getAgentDir(), "sessions");
-  const selected = opts.sessionDirectory;
-  const customDir = selected
-    ? resolve(piPath(selected)) === defaultProjectDir(base, opts.sessionDirectoryCwd ?? opts.cwd) ? undefined : selected
-    : process.env.PI_CODING_AGENT_SESSION_DIR;
+  const customDir = customSessionDir(base, opts.sessionDirectory, opts.sessionDirectoryCwd ?? opts.cwd);
   const cwd = opts.project ?? opts.cwd;
 
   let dirs: string[] = [];

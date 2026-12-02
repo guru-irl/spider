@@ -17,6 +17,7 @@ export interface ConversationRuntimeOptions {
   warn?(ctx: WarningContext, text: string): void;
   sweepDelayMs?: number;
   idleMs?: number;
+  pauseLimitMs?: number;
 }
 
 // Keep warnings and stop decisions for the session across extension reloads.
@@ -114,7 +115,15 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
       paused = true;
       clearSweep();
       terminate();
-      await Promise.all(terminating);
+      // A move waits for this with no deadline of its own. A worker inside a
+      // SQLite busy wait can't stop until that call returns, so give up loudly
+      // and let the move back out instead of holding it.
+      let limit: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([Promise.all(terminating), new Promise<never>((_, reject) => {
+          limit = setTimeout(() => reject(new Error("conversation indexer did not stop")), options.pauseLimitMs ?? 10_000);
+        })]);
+      } finally { clearTimeout(limit); }
     },
     resume() { paused = false; },
   };

@@ -97,7 +97,7 @@ describe("conversation runtime", () => {
     expect(worker.terminate).not.toHaveBeenCalled();
   });
   it("waits for the worker to exit on both pause calls and resumes without posting", async () => {
-    const h = harness(); const producer = registerConversations(h.pi, h.options);
+    const h = harness({ pauseLimitMs: 120_000 }); const producer = registerConversations(h.pi, h.options);
     expect(producer).toMatchObject({ pause: expect.any(Function), resume: expect.any(Function) });
     if (!producer) throw new Error("Runtime did not register");
     h.fire("session_start", { reason: "startup" }); h.fire("session_compact");
@@ -137,6 +137,26 @@ describe("conversation runtime", () => {
     finishExit();
     await pausing;
     expect(paused).toHaveBeenCalledOnce();
+  });
+  it("rejects a pause that can't show the worker stopped, and pauses again once it has", async () => {
+    const h = harness(); const producer = registerConversations(h.pi, h.options);
+    if (!producer) throw new Error("Runtime did not register");
+    h.fire("session_compact");
+    const finishExit = h.workers[0]!.holdExit();
+    const first = Promise.resolve(producer.pause()).then(() => "stopped", (error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(9_999);
+    const pending = vi.fn(); void first.then(pending); await vi.advanceTimersByTimeAsync(0);
+    expect(pending).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await first).toBe("conversation indexer did not stop");
+    await producer.resume();
+    const second = Promise.resolve(producer.pause()).then(() => "stopped", (error: Error) => error.message);
+    finishExit();
+    expect(await second).toBe("stopped");
+    await producer.resume();
+    h.fire("session_compact");
+    expect(h.factory).toHaveBeenCalledTimes(2);
+    expect(h.workers[1]!.postMessage).toHaveBeenCalledOnce();
   });
   it("cancels a pending sweep even if the runtime resumes before it is due", async () => {
     const h = harness(); const producer = registerConversations(h.pi, h.options);

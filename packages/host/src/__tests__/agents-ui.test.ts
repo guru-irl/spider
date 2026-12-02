@@ -4,7 +4,9 @@ import { dirname, join } from "node:path";
 import { mkdtempSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { controlConfig } from "../control";
-import { mountAgentsUI } from "../agents/mount";
+import { mountAgentsUI, registerDockItems } from "../agents/mount";
+import { EventEmitter } from "node:events";
+import { createEventBus, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { openDb, migrate, bus, type Db } from "@spider/db-core";
 import { stripTerminalSequences, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { scratchDbPath, cleanupScratch } from "@spider/db-core/testutil";
@@ -299,18 +301,104 @@ it("opens the table from /agents with the dock disabled", async () => {
   expect(h.focused()).toBe(h.view.editor);
 });
 
-it("production mount suppresses the active agents footer when ui.footer is false", () => {
-  const root = dirname(scratchDbPath("footer-config-root"));
-  const cwd = mkdtempSync(join(root, "footer-"));
+function dockFixtureCwd() {
+  const root = dirname(scratchDbPath("dock-config-root"));
+  const cwd = mkdtempSync(join(root, "dock-"));
   execFileSync("git", ["init", "-q"], { cwd });
+  return cwd;
+}
+
+function dockHost() {
+  const lifecycle = new EventEmitter();
+  const pi = {
+    events: createEventBus(),
+    on: lifecycle.on.bind(lifecycle) as unknown as ExtensionAPI["on"],
+    registerShortcut: vi.fn(), registerCommand: vi.fn(),
+  };
+  const dockItems = registerDockItems(pi);
+  if (!dockItems) throw new Error("Dock events did not register");
+  return { pi, lifecycle, dockItems };
+}
+
+it("syncs publishers at session_start and mounts their items without active agents", () => {
+  const { pi, lifecycle, dockItems } = dockHost();
+  const db = seededDb("aui-dock-events", 0);
+  const h = agentsHostFixture();
+  const cwd = dockFixtureCwd();
+  const dispose = mountAgentsUI(pi, { ui: h.ui } as never, { db, sessionId: "s", cwd, dockItems });
+  try {
+    expect(h.ui.widgets.has("spider-agents")).toBe(false);
+    const synced = vi.fn((_payload: unknown) => {
+      pi.events.emit("spider:dock-item", { key: "mail", text: "mail · 3 unread" });
+    });
+    pi.events.on("spider:dock-sync", synced);
+    lifecycle.emit("session_start", { reason: "startup" });
+    expect(synced).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(h.ui.widgets.get("spider-agents")?.render(120).map(stripTerminalSequences)).toEqual(["mail · 3 unread"]);
+
+    const repaint = vi.spyOn(h.view.tui, "requestRender");
+    pi.events.emit("spider:dock-item", "mail");
+    pi.events.emit("spider:dock-item", { key: "mail", text: " mail ·  3 unread " });
+    try {
+      expect(repaint).not.toHaveBeenCalled();
+      expect(h.ui.widgets.get("spider-agents")?.render(120).map(stripTerminalSequences)).toEqual(["mail · 3 unread"]);
+      pi.events.emit("spider:dock-item", { key: "mail", text: "mail · 4 unread" });
+      expect(repaint).toHaveBeenCalledTimes(1);
+    } finally { repaint.mockRestore(); }
+    expect(h.ui.widgets.get("spider-agents")?.render(120).map(stripTerminalSequences)).toEqual(["mail · 4 unread"]);
+    pi.events.emit("spider:dock-item", { key: "mail", text: null });
+    expect(h.ui.widgets.has("spider-agents")).toBe(false);
+  } finally {
+    dispose(); lifecycle.emit("session_shutdown", { reason: "quit" }); h.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it("preserves items across replacement sessions but clears them on reload", () => {
+  const first = dockHost();
+  first.lifecycle.emit("session_start", { reason: "startup" });
+  first.pi.events.emit("spider:dock-item", { key: "mail", text: "pending mail" });
+  first.lifecycle.emit("session_shutdown", { reason: "new" });
+  first.pi.events.emit("spider:dock-item", { key: "mail", text: "stale event" });
+
+  const db = seededDb("aui-dock-replacement", 0);
+  const second = dockHost();
+  const h = agentsHostFixture();
+  const cwd = dockFixtureCwd();
+  const dispose = mountAgentsUI(second.pi, { ui: h.ui } as never, {
+    db, sessionId: "s2", cwd, dockItems: second.dockItems,
+  });
+  try {
+    const sync = vi.fn();
+    second.pi.events.on("spider:dock-sync", sync);
+    second.lifecycle.emit("session_start", { reason: "new" });
+    expect(sync).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(h.ui.widgets.get("spider-agents")?.render(120).map(stripTerminalSequences)).toEqual(["pending mail"]);
+  } finally {
+    dispose(); second.lifecycle.emit("session_shutdown", { reason: "reload" }); h.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+
+  const reloaded = dockHost();
+  try {
+    reloaded.lifecycle.emit("session_start", { reason: "reload" });
+    expect(reloaded.dockItems.snapshot()).toEqual([]);
+  } finally { reloaded.lifecycle.emit("session_shutdown", { reason: "quit" }); }
+});
+
+it("production mount suppresses the agents and items when ui.footer is false", () => {
+  const cwd = dockFixtureCwd();
   const db = openDb(scratchDbPath("footer-config")); opened.push(db); migrate(db, "project");
   db.prepare(`INSERT INTO runs (id, session_id, agent, status, step_count, token_count, started_at)
               VALUES ('r1','footer','worker','running',1,0,0)`).run();
   try {
     controlConfig("set", cwd, "ui.footer", false);
-    const pi = { registerShortcut: vi.fn(), registerCommand: vi.fn() };
+    const { pi, lifecycle, dockItems } = dockHost();
+    lifecycle.emit("session_start", { reason: "startup" });
     const ui = fakeUi();
-    const dispose = mountAgentsUI(pi, { ui }, { db, sessionId: "footer", cwd });
+    const dispose = mountAgentsUI(pi, { ui }, { db, sessionId: "footer", cwd, dockItems });
+    pi.events.emit("spider:dock-item", { key: "mail", text: "unread mail" });
+    lifecycle.emit("session_shutdown", { reason: "quit" });
     expect(ui.widgets.has("spider-agents")).toBe(false);
     dispose();
     controlConfig("set", cwd, "ui.footer", true);

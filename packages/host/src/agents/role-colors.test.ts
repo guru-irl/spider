@@ -1,6 +1,6 @@
 import { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { AgentFooter, AgentList, AgentStore, AgentsTable, renderAgentStatus, renderGridCell, type AgentSnapshot, type RunEvent, type RunRow } from "@spider/ui";
+import { AgentFooter, AgentList, AgentStore, AgentsTable, DockItems, renderAgentStatus, renderGridCell, type AgentSnapshot, type RunEvent, type RunRow } from "@spider/ui";
 import { describe, expect, it } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { piTheme } from "./theme-adapter.js";
@@ -35,6 +35,21 @@ function views(a: AgentSnapshot, mode: "truecolor" | "256color" = "truecolor", a
   store.stop();
   return { footer, table, list, grid };
 }
+
+it.each([
+  ["truecolor", "\x1b[38;2;130;170;255m"],
+  ["256color", "\x1b[38;5;111m"],
+] as const)("keeps a fixed dock icon colour under a different accent in %s", (mode, blue) => {
+  const t = theme(mode, "#ff5555");
+  const store = storeFor(snapshot("worker"));
+  try {
+    const dockItems = new DockItems();
+    dockItems.update({ key: "mail", text: "mail", icon: "*", color: "#82aaff" });
+    dockItems.update({ key: "clock", text: "clock", icon: "+", color: "accent" });
+    const footer = new AgentFooter(store, t, { dockItems, showAgents: false });
+    expect(footer.render(80)[0]).toBe(`${t.fg("accent", "+")} ${t.fg("muted", "clock")}   ${blue}*\x1b[39m ${t.fg("muted", "mail")}`);
+  } finally { store.stop(); }
+});
 
 describe("agent role presentation", () => {
   it.each([

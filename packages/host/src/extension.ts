@@ -106,7 +106,7 @@ import * as path from "node:path";
 import { openSessionHistoryDb, openSessionRunDb } from "./session-run-db";
 import { registerIntro } from "./intro/index.js";
 export { openSessionRunDb } from "./session-run-db";
-import { mountAgentsUI } from "./agents/mount";
+import { mountAgentsUI, registerDockItems } from "./agents/mount";
 import { registerAgentsUI, type RunViewHost } from "./agents/agents-ui";
 import { STALE_SHIM_NOTICE } from "./shim-version";
 import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
@@ -1116,6 +1116,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     registerGlobalAction(name, ownedHandler, true);
   };
   const agentsUI = registerAgentsUI(pi as any);
+  const dockItems = registerDockItems(pi as unknown as ExtensionAPI);
   // Only error results need this backstop: empty successful reads are valid, and rewriting
   // them makes pi replace the message list, disrupting prompt caching for ordinary sessions.
   pi.on("context", (event: unknown) => {
@@ -1610,6 +1611,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         sessionId,
         cwd,
         registration: agentsUI,
+        dockItems,
         decisionDock: decisionScreens.ready() && typeof ctx.ui?.setWidget === "function" ? decisionScreens : undefined,
         admitted: ordinaryWorkAllowed,
         piVersion: ports.piVersion,

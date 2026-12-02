@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { applyBatch } from "@spider/db-core/roam/apply";
 import { validateBatch } from "@spider/db-core/roam/codec";
-import { DEFAULT_LIMITS } from "../contracts";
+import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import type { CallOptions, Journal, Limits, Operation, Peer, Transport } from "../contracts";
 import { openJournal } from "../journal";
 import { defaultStagingRoot, openStaging, sourceChunk } from "../staging";
@@ -149,8 +149,18 @@ it.each(["session", "workspace", "release", "agent", "auth"] as const)("a box re
   try {
     const journal = memoryJournal();
     const begin = vi.spyOn(journal, "begin");
-    const options = { root, config: { machineId: boxId, hubMachineId: hubId, role: "box", enabled: true, limits: DEFAULT_LIMITS, peers: [] },
-      globalDb: replica.db, limits: DEFAULT_LIMITS, journal } as RelocateAdapterOptions;
+    const unexpected = (): never => { throw new Error("An unscoped artifact must not use a move port"); };
+    const git = { run: unexpected, journal, limits: DEFAULT_LIMITS, scratch: root, worktreeCommand: null };
+    const options: RelocateAdapterOptions = {
+      root, globalDb: replica.db, limits: DEFAULT_LIMITS, journal, git,
+      config: { machineId: boxId, hubMachineId: hubId, role: "box", enabled: true, limits: DEFAULT_LIMITS, peers: [],
+        discoveryRoots: [], coreUnit: "fixture.service", syncMs: 120_000, intercom: disabledIntercom() },
+      homes: { read: unexpected, initialize: unexpected, compareAndSwap: unexpected, list: unexpected },
+      sync: { start: unexpected, stop: unexpected, sync: unexpected, barriers: unexpected },
+      transport: { bootstrapProbe: unexpected, resolve: unexpected, exec: unexpected, run: unexpected, read: unexpected, write: unexpected },
+      clock: { now: unexpected, later: unexpected },
+      workspaceImport: { ...git, resolveCommonRepository: unexpected, lastExportedSnapshot: unexpected, verifiedArtifactPath: unexpected },
+    };
     const { manifest, head } = oneByteManifest(kind);
     const operation = { id: "unscoped-artifact", machineId: boxId, expectedEpoch: null, kind: "artifact-transfer",
       args: { artifactId: manifest.id, kind, byteLength: manifest.byteLength, sha256: manifest.sha256,

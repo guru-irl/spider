@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { deferred } from "./relocate-fakes";
 import { openDb } from "@spider/db-core";
+import * as dbCore from "@spider/db-core";
 import { readLocal } from "@spider/db-core/roam/local-state";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { runSessionAction, runV0Control } from "../relocate/cli";
@@ -232,6 +233,7 @@ it("rechecks the enrolled agent's session directories before installing", async 
   expect(f.launches).toEqual([]);
 });
 
+const hubAlias = "arrival-hub.invalid";
 const sessionBody = (bytes: Buffer) => bytes.subarray(bytes.indexOf(10) + 1);
 async function continueOnBox(f: Awaited<ReturnType<typeof contextRelocateFixture>>) {
   const parent = await inspectSession(f.boxTranscript, id);
@@ -246,7 +248,7 @@ async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocat
   const notes = arrivalNotes(f.file);
   expect(notes).toHaveLength(2);
   expect(notes[1]).toMatchObject({ parentId: boxLeaf,
-    content: `Moved to ${mac} in ${f.cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` });
+    content: `Moved to ${hubAlias} in ${f.cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` });
   expect(await inspectSession(f.file, id)).toMatchObject({ leaf: notes[1].id, cwd: f.cwd });
   const bytes = readFileSync(f.file);
   expect(bytes.subarray(0, bytes.indexOf(10))).toEqual(original.subarray(0, original.indexOf(10)));
@@ -259,6 +261,10 @@ async function expectContinuedReturn(f: Awaited<ReturnType<typeof contextRelocat
 
 it("moves a bound non-Git session out and back without a checkout map or bundle", async () => {
   const f = await contextRelocateFixture({ stopped: true });
+  const config = f.runtime.options.config;
+  config.intercom = { ...config.intercom, machineAlias: hubAlias };
+  // The receiving hub catalog is explicit; the ambient catalog may be a box.
+  vi.spyOn(dbCore, "readLocalRoamMachineRole").mockReturnValue("box");
   const before = (await f.runtime.homes.read(id))!;
   const original = readFileSync(f.file), sourceLeaf = (await inspectSession(f.file, id)).leaf;
   const originalProject = f.project.raw.name, originalRepo = f.repo.raw.name;
@@ -482,6 +488,8 @@ function expectCleanArrival(folder: string) {
 
 it("returns to the original Mac folder without replacing its Pi settings", async () => {
   const f = await contextRelocateFixture();
+  const config = f.runtime.options.config;
+  config.intercom = { ...config.intercom, machineAlias: hubAlias };
   const path = ".pi/settings.json";
   mkdirSync(join(f.cwd, ".pi"));
   const originalSettings = join(f.cwd, path), originalTranscript = readFileSync(f.file);

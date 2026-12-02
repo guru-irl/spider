@@ -1,7 +1,8 @@
 import { join, dirname, relative, isAbsolute } from "node:path";
 import { existsSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { openDbReadOnly, readLocalRoamMachineRole } from "@spider/db-core";
+import { openDbReadOnly } from "@spider/db-core";
+import { localMachineLabel } from "../../../herdr/src/machine-label";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { openLinkedStore, withStoreLinkFence } from "@spider/db-core/roam/store-links";
@@ -30,7 +31,7 @@ import { writeLocalRecord } from "./local-records";
 import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
 import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, boxSessionFile, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
-  withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
+  moveMachineRole, withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
 import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
 import type { ArrivalNote, ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
@@ -449,12 +450,11 @@ export async function finalizeContextArrival(plan: ContextRelocatePlan, installe
   });
 }
 
-function createArrivalNote(plan: ContextRelocatePlan, home: SettledHome, leaf: string): ArrivalNote {
+function createArrivalNote(plan: ContextRelocatePlan, home: SettledHome, leaf: string, options: RelocateAdapterOptions): ArrivalNote {
   const { cwd, sessionId } = plan.destinationPlacement;
-  let isHub = false;
-  try { isHub = readLocalRoamMachineRole() === "hub"; } catch { /* Treat an unproved role as a box. */ }
-  const text = `Moved to ${home.machineId} in ${cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
-    (isHub ? "" : " See the box agent instructions before setting up the workspace.");
+  const alias = options.config.intercom.machineAlias ?? localMachineLabel();
+  const text = `Moved to ${alias} in ${cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
+    (moveMachineRole(options) === "hub" ? "" : " See the box agent instructions before setting up the workspace.");
   const timestamp = new Date(plan.startedAt).toISOString(), epoch = home.epoch;
   return { epoch, timestamp, text, bytes: arrivalNoteBytes({ moveId: plan.moveId, sessionId, epoch, timestamp, text, leaf }) };
 }
@@ -469,7 +469,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
       const session = await checkInstalledTranscript(plan, captured, options);
       const prior = readArrivalInstall(options.journal, plan);
       if (prior && !isDeepStrictEqual(prior.session, session)) throw new Error("The preflight transcript changed on install retry");
-      const arrival = prior?.arrival ?? createArrivalNote(plan, home, session.leaf);
+      const arrival = prior?.arrival ?? createArrivalNote(plan, home, session.leaf, options);
       const bytes = 64n * 1024n + BigInt(session.size + arrival.bytes);
       await checkArrivalNote({ manifest: session, moveId: plan.moveId, sessionId: home.sessionId,
         cwd: placement.cwd, file: placement.file, ...arrival }, {

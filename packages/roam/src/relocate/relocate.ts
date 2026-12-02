@@ -242,9 +242,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           await save(checkedFirst, checkTiming);
           firstMarkTiming = beginTiming("mark-moving");
         }
-        // PR A: acquire the intercom first-home fence here, inside withSession
-        // after both move capability checks, and hold it through initialization.
-        const initialize = checkedFirst && ports.initializeMoveHome ? ports.initializeMoveHome : ports.homes.initialize;
+        // The intercom first-home fence must cover both local adoption and
+        // moves to another machine. Keep this join inside withSession.
+        const initialize = ports.initializeMoveHome ?? ports.homes.initialize;
         home = await initialize(request.sessionId, machineId);
         if (!sameHome({ ...home, updatedAt: candidate.updatedAt }, candidate)) {
           refuse("home-conflict", "The initial session home changed during check.");

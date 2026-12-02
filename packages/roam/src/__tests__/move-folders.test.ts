@@ -44,6 +44,14 @@ vi.mock('node:fs/promises', async importOriginal => {
       }
       const h = await (real.open as any)(p, ...args);
       if (typeof p === 'string') fake.fds.set(h.fd, p);
+      if (typeof p === 'string' && basename(p) === 'src' && fake.fault === 'foreign-parent-owner') {
+        const stat = h.stat.bind(h);
+        h.stat = async (...args: any[]) => {
+          const info = await stat(...args);
+          info.uid += 1n;
+          return info;
+        };
+      }
       if (leaf && fake.fault === 'swap-after-open') {
         fake.fault = ''; await real.rename(p, p + '-old'); await real.mkdir(p, { mode: 0o700 });
       } else if (leaf && fake.fault === 'move-parent-after-leaf-open') {
@@ -203,6 +211,30 @@ it('does not publish a leaf replaced during the post-create parent listing', asy
   expect(JSON.parse(readFileSync(f.record, 'utf8')).state).toBe('reserved');
   expect(readdirSync(f.leaf)).toEqual([]);
   expect(readdirSync(f.leaf + '-old')).toEqual([]);
+});
+it('refuses a setgid parent before reserving or creating its leaf', async () => {
+  const f = fixture();
+  chmodSync(f.parent, 0o2700);
+  expect(statSync(f.parent).mode & 0o7777).toBe(0o2700);
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-setgid' });
+  expect(readdirSync(f.parent)).toEqual([]);
+  expect(() => lstatSync(f.record)).toThrow(code('ENOENT'));
+});
+it('refuses a parent owned by another user', async () => {
+  const f = fixture(); fake.fault = 'foreign-parent-owner';
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-foreign' });
+  expect(readdirSync(f.parent)).toEqual([]);
+  expect(() => lstatSync(f.record)).toThrow(code('ENOENT'));
+});
+it.each([
+  { writer: 'group', mode: 0o770 },
+  { writer: 'others', mode: 0o707 },
+])('refuses a parent writable by $writer', async ({ mode }) => {
+  const f = fixture();
+  chmodSync(f.parent, mode);
+  await expect(claimMoveFolder(f.input)).rejects.toMatchObject({ code: 'destination-parent-foreign' });
+  expect(readdirSync(f.parent)).toEqual([]);
+  expect(() => lstatSync(f.record)).toThrow(code('ENOENT'));
 });
 it('does not fall back when a more specific approved parent is unpinned', async () => {
   const f = fixture(); const nested = join(f.parent, 'nested'); mkdirSync(nested);

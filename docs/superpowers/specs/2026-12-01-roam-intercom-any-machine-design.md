@@ -108,14 +108,14 @@ Remove the legacy hub replies-only policy from target selection, forwarding, and
 
 ## Check the topology
 
-Before enabling a link, the hub compares its core ID from `hc server status --json` with the core IDs in the box's `hc machine ls --json`. The existing transport uses [these IDs to identify the local and remote cores](../../../packages/roam/src/transport.ts#L106-L123). Recheck the topology when the route changes, whenever the hub reopens a link after a failure, and at least once a day while a link is up. If a check cannot run, or a machine row has no core ID, leave the link disabled. Report both checks in `roam doctor`:
+Before enabling a link, the hub compares every Herdr core ID of the hub account with the core IDs in the box's `hc machine ls --json`. Each session namespace has its own core ID, and every such core counts as the hub. The existing transport uses [these IDs to identify the local and remote cores](../../../packages/roam/src/transport.ts#L106-L123). Recheck the topology when the route changes, whenever the hub reopens a link after a failure, and at least once a day while a link is up. If a check cannot run, or a machine row has no core ID, leave the link disabled. Report both checks in `roam doctor`:
 
 | Check | Result |
 | --- | --- |
-| A box lists the hub's core ID | The box has a route to the hub and can run commands as the hub account. Refuse the link for that box and report why. |
+| A box lists a hub core ID | The box has a route to the hub and can run commands as the hub account. Refuse the link for that box and report why. |
 | A box lists the core ID of another enrolled box | Warn that the box has a route to another enrolled box. The hub does not use this route for intercom. |
 
-These checks find Herdr machine entries on an honest box. They do not detect SSH access from a box to the hub account, a route added between checks, or a compromised box that hides a route.
+The check covers one hop. The activation step refuses a box whose route leads to a refused box. These checks find Herdr machine entries on an honest box. They do not detect SSH access from a box to the hub account, a route added between checks, or a compromised box that hides a route.
 
 ## Safety
 

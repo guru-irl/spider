@@ -4,7 +4,7 @@ import { CONFIG_SCHEMA, createConfigSchema, getField, coerce } from "../config-s
 describe("config schema", () => {
 	it("declares groups with working or explicitly reserved settings", () => {
 		const ids = CONFIG_SCHEMA.map((g) => g.id).sort();
-		expect(ids).toEqual(["auxiliary", "compaction", "copyButtons", "curator", "decisions", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
+		expect(ids).toEqual(["auxiliary", "compaction", "conversations", "copyButtons", "curator", "decisions", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
 	});
 	it("accepts positive active minutes for status reminders", () => {
 		const field = getField("decisions.statusNudgeMinutes")!;

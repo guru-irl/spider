@@ -11,7 +11,7 @@ function keyError(key: string, scope: "local" | "global", op: "set" | "unset"): 
 	if (key === "exec.enforce") {
 		return "exec.enforce is protected and can only be changed by the user via the /exec-enforce slash command";
 	}
-	if (GLOBAL_ONLY_CONFIG_KEYS.includes(key) && key !== ACCENT_KEY && !REVIEWER_CONFIG_KEYS.includes(key)) {
+	if (GLOBAL_ONLY_CONFIG_KEYS.includes(key) && key !== ACCENT_KEY && key !== "conversations.enabled" && !REVIEWER_CONFIG_KEYS.includes(key)) {
 		return `${key} is protected and can only be changed by the user in ~/.pi/agent/spider/config.json, or config.json under SPIDER_GLOBAL_ROOT`;
 	}
 	if ((REVIEWER_CONFIG_KEYS.includes(key) || getField(key, UI_CONFIG_SCHEMA)?.scope === "global") && scope !== "global" && !(op === "unset" && (isUsageConfigKey(key) || REVIEWER_CONFIG_KEYS.includes(key)))) return `${key} is global-only; use scope:"global"`;

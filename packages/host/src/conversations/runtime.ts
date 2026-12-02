@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isSubagentChild } from "@spider/subagents";
 import { Worker, type WorkerOptions } from "node:worker_threads";
 import { controlConfig } from "../control.js";
+import type { PausableProducer } from "../roam/producers.js";
 import { backgroundWarning } from "../warnings/index.js";
 import type { ConversationEvent, ConversationJob } from "./protocol.js";
 
@@ -18,17 +19,27 @@ export interface ConversationRuntimeOptions {
   idleMs?: number;
 }
 
-export function registerConversations(pi: ExtensionAPI, options: ConversationRuntimeOptions): boolean {
+// Keep warnings and stop decisions for the session across extension reloads.
+const stopped = new Set<string>();
+const warnings = new Map<string, Set<string>>();
+
+export function registerConversations(pi: ExtensionAPI, options: ConversationRuntimeOptions): PausableProducer | false {
   if (isSubagentChild()) return false;
-  try { if (options.machineRole() === "box") return false; } catch { return false; }
+  let entry: URL;
+  try {
+    if (options.machineRole() === "box") return false;
+    entry = new URL(options.bundleUrl);
+    if (entry.protocol !== "file:" || !/\.m?js$/.test(entry.pathname)) return false;
+  } catch { return false; }
   let worker: ConversationWorker | undefined;
+  let posted = 0;
+  let paused = false;
+  const terminating = new Set<Promise<void>>();
   let sweepTimer: ReturnType<typeof setTimeout> | undefined;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let current: ExtensionContext | undefined;
-  const stopped = new Set<string>();
-  const warnings = new Map<string, Set<string>>();
   const id = (ctx: ExtensionContext) => ctx.sessionManager.getSessionId();
-  const allowed = (ctx: ExtensionContext) => !stopped.has(id(ctx)) && options.admitted() &&
+  const allowed = (ctx: ExtensionContext) => !paused && !stopped.has(id(ctx)) && options.admitted() &&
     (options.enabled?.() ?? (controlConfig("get", process.cwd(), "conversations.enabled") !== false));
   function warn(ctx: ExtensionContext, reason: string): void {
     const sessionId = id(ctx), seen = warnings.get(sessionId) ?? new Set<string>();
@@ -37,10 +48,18 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
     try { (options.warn ?? ((c, text) => backgroundWarning(c, text, "conversations")))(ctx, `Conversation index: ${reason}`); } catch { /* warnings must not interrupt pi */ }
   }
   function clearIdle(): void { if (idleTimer) clearTimeout(idleTimer); idleTimer = undefined; }
+  function clearSweep(): void { if (sweepTimer) clearTimeout(sweepTimer); sweepTimer = undefined; }
+  async function waitForExit(previous: ConversationWorker): Promise<void> {
+    try { await previous.terminate(); } catch { /* already stopped */ }
+  }
   function terminate(): void {
     clearIdle();
     const previous = worker; worker = undefined;
-    if (previous) { try { void previous.terminate().catch(() => {}); } catch { /* already stopped */ } }
+    if (!previous) return;
+    // A roaming pause must also wait for workers that an earlier idle timeout stopped.
+    const done = waitForExit(previous);
+    terminating.add(done);
+    void done.then(() => terminating.delete(done));
   }
   function post(ctx: ExtensionContext, job: ConversationJob): void {
     if (!allowed(ctx)) return;
@@ -48,24 +67,27 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
     try {
       if (!worker) {
         const env = { ...process.env }; delete env.NODE_OPTIONS;
-        const created = (options.workerFactory ?? ((url, opts) => new Worker(url, opts)))(new URL(options.bundleUrl), {
+        const created = (options.workerFactory ?? ((url, opts) => new Worker(url, opts)))(entry, {
           workerData: { spiderConversationWorker: 1 }, execArgv: [], env,
+          resourceLimits: { maxOldGenerationSizeMb: 512, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 },
         });
         worker = created;
+        posted = 0;
         created.on("message", (event: ConversationEvent) => {
           if (worker !== created || !current) return;
           if (event.type === "warning") {
-            warn(current, event.reason);
             if (event.stop) stopped.add(id(current));
-          } else if (event.type === "idle") {
+            warn(current, event.reason);
+          } else if (event.type === "idle" && event.received === posted) {
             clearIdle(); idleTimer = setTimeout(terminate, options.idleMs ?? 60_000); idleTimer.unref?.();
           }
         });
-        created.on("error", () => { if (worker === created) { const ctx = current; worker = undefined; clearIdle(); if (ctx) warn(ctx, "worker failed"); } });
+        created.on("error", () => { if (worker === created) { const ctx = current; terminate(); if (ctx) warn(ctx, "worker failed"); } });
         created.on("exit", () => { if (worker === created) { worker = undefined; clearIdle(); } });
         created.unref();
       }
       worker.postMessage(job);
+      posted++;
     } catch { terminate(); warn(ctx, "worker failed"); }
   }
   pi.on("session_compact", (_event, ctx) => {
@@ -77,7 +99,7 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
     if (!allowed(ctx)) return;
     current = ctx;
     if (event.reason === "reload") return;
-    if (sweepTimer) clearTimeout(sweepTimer);
+    clearSweep();
     sweepTimer = setTimeout(() => {
       sweepTimer = undefined;
       post(ctx, { type: "sweep", cwd: ctx.cwd, sessionDirectory: ctx.sessionManager.getSessionDir?.() });
@@ -85,8 +107,15 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
     sweepTimer.unref?.();
   });
   pi.on("session_shutdown", () => {
-    if (sweepTimer) clearTimeout(sweepTimer);
-    sweepTimer = undefined; terminate(); current = undefined;
+    clearSweep(); terminate(); current = undefined;
   });
-  return true;
+  return {
+    async pause() {
+      paused = true;
+      clearSweep();
+      terminate();
+      await Promise.all(terminating);
+    },
+    resume() { paused = false; },
+  };
 }

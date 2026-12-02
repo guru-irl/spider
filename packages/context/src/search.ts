@@ -102,7 +102,8 @@ export async function unifiedSearch(
   const kinds = opts.kinds ?? (["memory", "content", "session", "todo", "conversation"] as SearchKind[]);
   const limit = opts.limit ?? 10;
   if (kinds.length === 1 && kinds[0] === "conversation") {
-    return opts.conversations === false ? [] : conversationHits(ctx.repoDb, { query: opts.query, limit });
+    const conversationLimit = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 100) : 10;
+    return opts.conversations === false ? [] : conversationHits(ctx.repoDb, { query: opts.query, limit: conversationLimit });
   }
   const m = sanitizeQuery(opts.query, "OR");
   if (!m.trim()) return [];
@@ -118,8 +119,12 @@ export async function unifiedSearch(
   const ftsLists: Item[][] = [];
 
   if (opts.conversations !== false && kinds.includes("conversation")) {
-    const hits = conversationHits(ctx.repoDb, { query: opts.query, limit: opts.kinds ? limit : DEFAULT_CONVERSATION_HITS });
-    ftsLists.push(hits.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
+    try {
+      const hits = conversationHits(ctx.repoDb, { query: opts.query, limit: opts.kinds ? limit : DEFAULT_CONVERSATION_HITS });
+      ftsLists.push(hits.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
+    } catch {
+      ftsLists.push([]);
+    }
   }
 
   if (kinds.includes("content")) {

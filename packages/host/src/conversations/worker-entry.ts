@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { MessagePort } from "node:worker_threads";
 import type { ConversationEvent, ConversationJob, ConversationTarget } from "./protocol.js";
 
-export interface ConversationWorkerDeps { resolveTarget(cwd: string): ConversationTarget }
+export interface ConversationWorkerDeps { resolveTarget(cwd: string): ConversationTarget | undefined }
 
 type Warning = Extract<ConversationEvent, { type: "warning" }>;
 
@@ -21,10 +21,12 @@ export function bootConversationWorker(port: MessagePort, deps: ConversationWork
   const owner = randomUUID();
   const queued = new Map<string, ConversationJob>();
   let running = false;
+  let received = 0;
   const post = (event: ConversationEvent) => port.postMessage(event);
 
   async function run(job: ConversationJob): Promise<void> {
     const target = deps.resolveTarget(job.cwd);
+    if (!target) return;
     const db = target.open();
     try {
       if (job.type === "catch-up") {
@@ -47,10 +49,11 @@ export function bootConversationWorker(port: MessagePort, deps: ConversationWork
       try { await run(job); } catch (error) { post(warningFor(error)); }
     }
     running = false;
-    post({ type: "idle" });
+    post({ type: "idle", received });
   }
 
   port.on("message", (job: ConversationJob) => {
+    received++;
     const key = JSON.stringify([job.type, job.cwd, job.type === "catch-up" ? job.file : null]);
     if (queued.has(key)) return;
     queued.set(key, job);

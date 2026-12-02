@@ -180,11 +180,11 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 
 Spider stores text from top-level user and assistant messages, short tool call lines, and visible custom messages. It excludes tool output, private reasoning, images, summaries, and subagent sessions. Credentials are removed before storage.
 
-Rows live in the repository's spider database and are included in database backups. Spider updates them at compaction and catches up shortly after a session starts. A session belongs to a repository when pi started in a worktree's top folder. Sessions started in a subfolder are not stored.
+Rows live in the repository's spider database and are included in database backups. Spider updates them at compaction and catches up shortly after a session starts. A session belongs to the repository when pi started in the top folder of the repository or one of its worktrees, including worktrees that spider recorded before they were removed. Sessions started in a subfolder are not stored.
 
-Search with `kinds:["conversation"]` to find past messages. Pass a hit ID as `around` to read nearby messages in the same session. `limit` sets the number of messages, 11 by default and at most 41. When `around` is set, the query is ignored.
+A search without `kinds` includes up to 3 conversation hits, while `kinds: ["conversation"]` returns up to `limit` hits (10 by default and at most 100). Pass a hit ID as `around` to read nearby messages in the same session. `limit` sets the number of messages, 11 by default and at most 41. When `around` is set, the query is ignored.
 
-The global-only `conversations.enabled` setting defaults to `true`. When it is off, indexing and conversation hits stop, but stored rows remain and `around` can still read them. Roaming boxes do not receive copies yet.
+The global-only `conversations.enabled` setting defaults to `true`. To turn it off, run `/spider config set conversations.enabled false --global`. When it is off, indexing and conversation hits stop, but stored rows remain and `around` can still read them. Roaming boxes do not receive copies yet.
 
 ### `spider control` commands
 

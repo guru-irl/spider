@@ -43,6 +43,18 @@ describe("applyConfigEdit round-trip", () => {
     expect(r.ok).toBe(true);
     expect(controlConfig("get", dir, "ui.footer")).toBe(false);
   });
+  it("allows disabling conversation indexing only at global scope", () => {
+    const dir = fixture();
+    const previous = paths.globalRoot;
+    paths.globalRoot = join(dir, "global");
+    try {
+      expect(applyConfigEdit(dir, "conversations.enabled", "false")).toEqual({
+        ok: false, error: 'conversations.enabled is global-only; use scope:"global"',
+      });
+      expect(applyConfigEdit(dir, "conversations.enabled", "false", "global")).toMatchObject({ ok: true, scope: "global" });
+      expect(controlConfig("get", dir, "conversations.enabled")).toBe(false);
+    } finally { paths.globalRoot = previous; }
+  });
   it("rejects an out-of-range number without writing", () => {
     const dir = fixture();
     const r = applyConfigEdit(dir, "memory.snapshotCharCap", "999999999");

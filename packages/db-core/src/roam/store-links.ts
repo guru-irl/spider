@@ -89,6 +89,12 @@ export function readStoreLink(catalog: RoamCatalogSource, key: StoreKey): StoreL
 
 export class StoreProofError extends Error {}
 
+export class NativeStoreFenceError extends StoreProofError {
+  constructor(file: string) {
+    super(`Cannot open fenced native store on a box: ${file}. Use the linked private store.`);
+  }
+}
+
 function catalogMachine(catalog: RoamCatalogSource): MachineId {
   const machine = "raw" in catalog ? catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1 AND (store_key IS NULL OR store_key='global')").pluck().get() : catalog.machine;
   if (!text(machine)) throw new Error("Invalid roaming catalog machine identity");

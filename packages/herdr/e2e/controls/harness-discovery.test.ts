@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { harnessIncludes, harnessPending, harnessExcludes, assertHarnessCoverage, auditHarnessFiles } from './harness-discovery.mjs';
 
 describe('harness file coverage', () => {
-  it('only lists existing included files with reasons as pending', () => {
-    // Remove the corresponding entry here when a pending file becomes runnable.
-    const reviewedPending = [
+  it('only shrinks the pending list: each entry is an original pending file that still exists, with a reason', () => {
+    // CI couldn't run these 14 files when the list began. Entries come off as CI gains what
+    // they need; parking any other harness file here would hide it from CI.
+    const original = new Set([
       'fixtures/payloads/destinations.test.ts',
       'fixtures/payloads/fresh-negative.test.ts',
       'fixtures/payloads/inventory.test.ts',
@@ -22,9 +23,9 @@ describe('harness file coverage', () => {
       'harness/__tests__/processes.test.ts',
       'harness/__tests__/remote.test.ts',
       'harness/__tests__/resources.test.ts',
-    ].map(file => `packages/herdr/e2e/${file}`);
-    expect(Object.keys(harnessPending).sort()).toEqual(reviewedPending.sort());
+    ].map(file => `packages/herdr/e2e/${file}`));
     for (const [file, reason] of Object.entries(harnessPending)) {
+      expect(original.has(file), file).toBe(true);
       expect(existsSync(join(process.cwd(), file)), file).toBe(true);
       expect(() => assertHarnessCoverage([file])).not.toThrow();
       expect(typeof reason === 'string' && reason.trim().length > 0 && !reason.includes('\n'), file).toBe(true);

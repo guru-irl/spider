@@ -87,17 +87,16 @@ jobs:
               *) root_files+=("$f") ;;
             esac
           done
-          run_vitest() {
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run "$@" --maxWorkers=3
-          }
+          clean_env=(env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp")
           status=0
           for ((i = 1; i <= REPEAT; i++)); do
             echo "::group::run $i of $REPEAT"
             if ((${#root_files[@]})); then
-              run_vitest --config vitest.config.ts --reporter=verbose "${root_files[@]}" || status=1
+              "${clean_env[@]}" npx vitest run --config vitest.config.ts --reporter=verbose --maxWorkers=3 "${root_files[@]}" || status=1
             fi
             if ((${#herdr_files[@]})); then
-              run_vitest --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
+              # Same runner as CI's Herdr harness steps; the config sets two workers.
+              "${clean_env[@]}" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
             fi
             echo "::endgroup::"
           done

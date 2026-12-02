@@ -13,6 +13,18 @@ type Workflow = { on: Record<string, unknown>; permissions?: Record<string, stri
 const source = (name: string): string => readFileSync(join(process.cwd(), '.github/workflows', `${name}.yml`), 'utf8');
 const workflow = (name: string): Workflow => parse(source(name)) as Workflow;
 const step = (job: Job, name: string): Step => job.steps.find(item => item.name === name)!;
+// The Herdr harness command in a workflow step, without its log redirection.
+const harnessCommand = (run: string): string => {
+  const match = /env -u [^\n|]*?node node_modules\/vitest\/vitest\.mjs run[^\n|]*?(?=\s+2>&1|\s*\||\s*$)/m.exec(run);
+  expect(match, run).not.toBeNull();
+  return match![0];
+};
+// CI harness runs cover the whole config: the CI flag, a clean environment and no file list.
+const expectWholeHarnessRun = (command: string): void => {
+  expect(command).toContain('SPIDER_HERDR_HARNESS_CI=1');
+  for (const key of ['PI_SUBAGENT_CHILD', 'PI_SUBAGENT_RUN_ID', 'PI_SPIDER_DB_PATH', 'PI_SPIDER_SESSION_ID', 'SPIDER_HERDR_E2E', 'SPIDER_HERDR_APP_TESTS', 'SPIDER_HERDR_E2E_RUN_ROOT', 'SPIDER_HERDR_E2E_OPTIONS', 'XDG_RUNTIME_DIR']) expect(command).toContain(`-u ${key} `);
+  expect(command.split('vitest.mjs run')[1]!.trim().split(/\s+/)).toEqual(['--config', 'packages/herdr/e2e/vitest.config.ts', '--maxWorkers', '2']);
+};
 const gitAt = (cwd: string, ...args: string[]): string => execFileSync('git', [
   '-c', 'user.name=Workflow Fixture', '-c', 'user.email=workflow@example.invalid', '-c', 'commit.gpgsign=false', ...args,
 ], { cwd, encoding: 'utf8' }).trim();
@@ -695,11 +707,9 @@ describe('CI acceptance contract', () => {
       const typecheck = step(checks, 'Herdr acceptance typecheck');
       expect(typecheck.run).toContain('npm run typecheck:herdr:e2e');
       expect(checks.steps.findIndex(item => item.name === 'Install')).toBeLessThan(checks.steps.indexOf(typecheck));
-      const command = job.steps[utilities]!.run!;
-      expect(command).toContain('SPIDER_HERDR_HARNESS_CI=1');
-      expect(command).toContain('--config packages/herdr/e2e/vitest.config.ts');
-      expect(command).toMatch(/--maxWorkers(?:=|\s+)2\s+2>&1/);
-      expect(command).toContain('-u SPIDER_HERDR_APP_TESTS');
+      const command = harnessCommand(job.steps[utilities]!.run!);
+      expectWholeHarnessRun(command);
+      expect(job.steps.indexOf(step(job, 'Remove runner runtime directory'))).toBeLessThan(utilities);
       expect(job.steps[subset]!.run).toContain('npm run test:herdr:e2e:ci -- --built');
       expect(job.steps[artifacts]!.if).toBe('failure()');
       expect(job.steps[artifacts]!.uses).toBe('actions/upload-artifact@v4');
@@ -753,12 +763,15 @@ describe('CI acceptance contract', () => {
     expect(oldPath.if).toBeUndefined();
     expect(pr.jobs.compile!.if).toBeUndefined();
     expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('npm run typecheck:herdr:e2e');
-    const confidence = step(pr.jobs.compile!, 'Herdr confidence utilities (no hc, app or SSH)');
-    const confidenceCommand = confidence.run!;
-    expect(pr.jobs.compile!.steps.indexOf(confidence)).toBeGreaterThan(pr.jobs.compile!.steps.findIndex(item => item.name === 'Install'));
-    expect(confidenceCommand).toContain('SPIDER_HERDR_HARNESS_CI=1');
-    expect(confidenceCommand).toContain('--config packages/herdr/e2e/vitest.config.ts');
-    expect(confidenceCommand).toMatch(/--maxWorkers(?:=|\s+)2\s*$/);
+    const compile = pr.jobs.compile!;
+    const confidence = step(compile, 'Herdr confidence utilities (no hc, app or SSH)');
+    const removal = step(compile, 'Remove runner runtime directory');
+    expect(compile.steps.indexOf(confidence)).toBeGreaterThan(compile.steps.findIndex(item => item.name === 'Install'));
+    expect(removal.run).toContain('"/run/user/$(id -u)"');
+    expect(compile.steps.indexOf(removal)).toBeLessThan(compile.steps.indexOf(confidence));
+    expectWholeHarnessRun(harnessCommand(confidence.run!));
+    // Pull requests run exactly what main's push run runs.
+    expect(harnessCommand(confidence.run!)).toBe(harnessCommand(step(workflow('ci').jobs['herdr-acceptance']!, 'Herdr confidence utilities (no hc, app or SSH)').run!));
     expect(pr.jobs.tests!.strategy!.matrix.group).toEqual([1, 2, 3, 4, 5]);
     expect(pr.jobs.tests!.name).toBeUndefined();
     expect(pr.jobs.tests!.if).toBeUndefined();

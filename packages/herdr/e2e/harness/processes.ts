@@ -4,7 +4,7 @@
 import { spawn, execFileSync, type ChildProcess, type StdioOptions } from 'node:child_process';
 import { openSync, closeSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { processStart, spawnedIdentity, type LedgerHandle, type ProcessIdentity } from './resources.js';
+import { processStart, registerOwnedProcess, spawnedIdentity, type LedgerHandle, type ProcessIdentity } from './resources.js';
 import { HarnessError } from './environment.js';
 import { waitFor, deadline as makeDeadline, type Deadline } from './wait.js';
 
@@ -15,7 +15,7 @@ export interface OwnedProcess {
 }
 export interface SpawnOwnedOptions {
   label: string; command: string; args: readonly string[]; env: Record<string, string>; cwd: string;
-  /** Apps and other actors that can start a core must opt in to the first teardown phase. */
+  /** Opt in to the first teardown phase when the environment has no HC_SOCKET. */
   startsCores?: boolean;
   /** 'pipe' keeps stdin/stdout piped (RPC); a log path sends stdout and stderr to that file. */
   stdio: 'pipe' | { log: string }; stderrLog?: string;
@@ -56,7 +56,7 @@ export function spawnOwned(ledger: LedgerHandle, options: SpawnOwnedOptions): Ow
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
   let identity: ProcessIdentity;
   try { identity = spawnedIdentity(child.pid); } catch (error) { child.kill('SIGKILL'); throw error; }
-  ledger.update(l => { l.processes.push({ ...identity, label: options.label, group: true, ...(options.startsCores ? { startsCores: true } : {}) }); });
+  registerOwnedProcess(ledger, identity, options.label, options);
   return {
     label: options.label, identity, child, exited,
     async stop(limit = makeDeadline(5000)) {

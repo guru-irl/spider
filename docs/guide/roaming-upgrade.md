@@ -68,6 +68,19 @@ release and evidence, and do not run the affected copies. It does not mean
 moving data to a clean root, clearing flags, rewriting rows, or skipping a
 fence. Do not use `spider roam disable` as a cleanup tool.
 
+## Resolve old holds
+
+An older checkout move could import changes to project configuration that Pi loads automatically. It recorded a hold with the affected paths so the owner could inspect them before starting the stopped session. Context-only moves do not import checkout configuration, but an unresolved old hold still blocks conversion of the affected session.
+
+Run the candidate release's `spider roam doctor --json` on each affected machine. Doctor reports `legacy-record-unconverted` with the session ID for a blocked placement. Other unresolved records can produce the same diagnostic. If doctor cannot attribute a hold to a worktree, it reports `unattributed-config-hold` as a global blocker.
+
+1. Keep the saved release that created the hold and its configuration on the hub and the affected home machine. Do not start an old hub for inspection without approval for its possible effects.
+2. With the saved release and its authorized hub, check `spider roam status` for the stopped session. Inspect the listed paths in the destination checkout and approve the configuration before starting it.
+3. When the exact stopped home and its owner are verified, run the saved release's `spider roam start <session>` on the hub. Start acknowledges the matching hold and starts the session. Check status for confirmation. If the hold changed or Start is pending, check status before retrying.
+4. Stop and quiesce the affected session again before upgrading. Run the candidate release's doctor on the affected machines and confirm the blocker is gone.
+
+If the old release, the listed paths, or the exact home cannot be verified, defer the affected session. Do not edit the database, remove the hold, or force a home to clear the diagnostic.
+
 ## Stop an owned legacy supervisor
 
 On the box, inspect the legacy unit with `systemctl --user cat spider-roam-supervisor.service`.

@@ -13,8 +13,7 @@ not transferred, and consumers check run origin before operating or charging.
 
 Usage databases, registries, bindings, routes, leases, ownership, broker state,
 skills, indexed content, native indexes, journals, and backups remain local.
-Transcript text is not replicated. A session replica can match metadata, but
-transcript text stays on its origin unless independently imported locally.
+Transcript text is not continuously replicated. A session replica can match metadata, but transcript text stays on its origin unless a move or a separate import copies it.
 
 The Herdr sidebar uses the owner feed for run activity. See the [Herdr guide](../guide/herdr.md#the-left-sidebar) for status and retention behavior.
 
@@ -457,20 +456,22 @@ Check cached `spider roam status`, then run `spider roam start <session>` after 
 
 ## Relocate a session
 
-1. Provision the destination and run `spider roam enable` locally there. The destination needs its own Pi sign-in and a mapped Git repository. Use `spider roam repo map <repo-key> <path>` on the machine with the checkout.
+1. Provision the destination and run `spider roam enable` locally there. The box needs its own Pi sign-in and an approved parent in its [move policy](../guide/roaming.md#approve-a-box-move-policy). An ordinary move needs no repository map or destination checkout.
 2. On the Mac, run `spider roam relocate <session> <machine>`. Use the session ID or an unambiguous selector. Use `mac` to return the session to the Mac. Keep the source and destination reachable.
 3. If interrupted, retry with the same destination. Before the new home is committed, retry with the source as the destination to undo the partial relocation. After commit, a move back is a new relocation. Do not start a copied transcript to bypass a moving or away home.
 
-The hub records a moving home, stops the source, and waits for the source ID lock to be free. It transfers the session and Git work to the mapped checkout before committing the destination home. A dirty unrelated checkout refuses. For a running home, completion confirms the destination owns the same session ID. Relocation of a stopped home leaves it stopped. A relocation leaves the source files in place. Replication does not continuously copy the transcript.
+The hub records a moving home, stops the source, and waits for the source ID lock to be free. The move transfers the transcript and synchronizes eligible rows in the linked project and repo stores before committing the destination home. It does not transfer a checkout, Git objects, index, or local file changes. The box uses the same home-relative folder as the source, with private linked stores outside the working folder. The agent follows the box instructions and clones the repository itself if it needs one. A move back does not copy box file changes to the hub.
 
-If the source cannot be recovered, verify the transcript and mapped workspace at the intended destination. Ensure the old machine cannot run the session. On the Mac, run `spider roam set-home <session> <machine> --force` and type the confirmation. The command verifies the destination copy before assigning home, but cannot restore files or conversation that existed only on the lost source. See [recover a v0 home after global database loss](#recover-a-v0-home-after-global-database-loss) if the current global database is missing.
+For a running home, completion confirms the destination owns the same session ID. Relocation of a stopped home leaves it stopped. A relocation leaves the source files in place. Replication does not continuously copy the transcript.
+
+If the source cannot be recovered, verify the transcript and linked stores at the intended destination. Ensure the old machine cannot run the session. On the Mac, run `spider roam set-home <session> <machine> --force` and type the confirmation. The command verifies the destination copy before assigning home, but cannot restore files or conversation that existed only on the lost source. See [recover a v0 home after global database loss](#recover-a-v0-home-after-global-database-loss) if the current global database is missing.
 
 ### Isolated relocation and admission checks
 
 | Story | Required observations |
 | --- | --- |
 | R10 | A copy of an away-homed session refuses prompts and tools while the box keeps the only owner. |
-| R18 | A session relocates out and back with its ID, transcript, and Git trees preserved and one ID-lock owner at each arrival. |
+| R18 | A session relocates out and back with its ID and transcript preserved, workspace files left on each machine, and one ID-lock owner at each arrival. |
 
 ## Intercom across machines
 

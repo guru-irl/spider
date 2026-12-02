@@ -90,6 +90,8 @@ export interface CallOptions {
   timeoutMs: number; maxBytes: number; stdin?: Buffer;
   remoteTimeoutMs?: number; postReserveMs?: number; signal?: AbortSignal;
   stdinForTimeout?: (remoteTimeoutMs: number) => Buffer;
+  /** Called once after the child has spawned and the complete stdin has been handed to its pipe. */
+  onStdinHandoff?: () => void;
   onConnected?: (connected: boolean) => void;
 }
 export interface Transport {

@@ -73,6 +73,8 @@ export interface HcCallOptions { signal?: AbortSignal; timeoutMs?: number }
 export interface HcByteOptions {
   timeoutMs: number; maxBytes: number; stdin?: Buffer; signal?: AbortSignal;
   remoteTimeoutMs?: number; postReserveMs?: number; stdinForTimeout?: (remoteTimeoutMs: number) => Buffer;
+  /** Called once after the child has spawned and the complete stdin has been handed to its pipe. */
+  onStdinHandoff?: () => void;
 }
 export interface HcArgvClient {
   exec(on: string, argv: readonly string[], options: HcByteOptions): Promise<Buffer>;

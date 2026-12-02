@@ -132,10 +132,14 @@ IFS= read -r state <&3 || exit 2
     mkdirSync(cwd);
     const originalCwd = process.cwd();
     const writeError = new Error('test write failed');
+    // The held case never enters run, so use the lock file's identity there.
+    let lockIdentity = statSync(installLock, { bigint: true });
     try {
       process.chdir(cwd);
       const write = withPolicyWrite({ ...f.policy, installLock }, 0n, f.home, async () => {
-        expect(fstatSync(lockFd()).ino).toBe(statSync(installLock).ino);
+        const opened = fstatSync(lockFd(), { bigint: true });
+        expect([opened.dev, opened.ino]).toEqual([lockIdentity.dev, lockIdentity.ino]);
+        lockIdentity = opened;
         if (state === 'write fails') throw writeError;
         mkdirSync(target, { mode: 0o700 });
       }, flockPath);
@@ -146,14 +150,21 @@ IFS= read -r state <&3 || exit 2
       expect(existsSync(join(f.base, 'flock-args'))).toBe(true);
       expect(readFileSync(join(f.base, 'flock-args'), 'utf8')).toBe('-n\n3\n');
       expect(readdirSync(cwd)).toEqual([]);
-      expect(() => fstatSync(lockFd())).toThrow(code('EBADF'));
+      let after: typeof lockIdentity | undefined;
+      try { after = fstatSync(lockFd(), { bigint: true }); }
+      catch (error) { expect(error).toMatchObject({ code: 'EBADF' }); }
+      if (after) expect([after.dev, after.ino]).not.toEqual([lockIdentity.dev, lockIdentity.ino]);
     } finally { process.chdir(originalCwd); }
   });
   it.skipIf(process.platform !== 'linux')('does not write while the install lock is held', async () => {
     const f = fixture(); const lock = join(f.home, 'install.lock');
     writeFileSync(lock, '', { mode: 0o600 });
+    const cwd = join(f.base, 'cwd');
+    mkdirSync(cwd);
+    const originalCwd = process.cwd();
     const owner = spawn('/usr/bin/flock', ['-n', lock, process.execPath, '-e', "process.stdout.write('ready\\n'); process.stdin.resume()"], { stdio: ['pipe', 'pipe', 'pipe'] });
     try {
+      process.chdir(cwd);
       await once(owner.stdout, 'data');
       const tryLock = () => spawnSync('/usr/bin/flock', ['-n', lock, '/bin/true']).status;
       const run = vi.fn(async () => {
@@ -162,10 +173,12 @@ IFS= read -r state <&3 || exit 2
       });
       await expect(withPolicyWrite({ ...f.policy, installLock: lock }, 0n, f.home, run)).rejects.toThrow(code('destination-install-locked'));
       expect(run).not.toHaveBeenCalled();
+      expect(readdirSync(cwd)).toEqual([]);
       owner.stdin.end(); await once(owner, 'close');
       await expect(withPolicyWrite({ ...f.policy, installLock: lock }, 0n, f.home, run)).resolves.toBe('written');
+      expect(readdirSync(cwd)).toEqual([]);
       expect(tryLock()).toBe(0);
-    } finally { owner.kill(); }
+    } finally { process.chdir(originalCwd); owner.kill(); }
   });
   it.skipIf(process.platform !== 'linux')('refuses a real native name with invalid UTF-8 bytes', () => {
     const f = fixture();

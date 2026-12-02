@@ -304,8 +304,9 @@ describe('headless story matrix', () => {
       const bin = join(root, 'bin'), cache = join(root, 'cache with spaces'), logs = join(cache, '_logs');
       mkdirSync(bin); mkdirSync(logs, { recursive: true });
       writeFileSync(join(bin, 'npm'), '#!/bin/sh\nprintf "%s\\n" "$CACHE"\n', { mode: 0o700 });
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/i.test(key)));
       const run = () => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CACHE: cache }, encoding: 'utf8',
+        env: { ...env, PATH: `${bin}:${process.env.PATH}`, CACHE: cache }, encoding: 'utf8',
       });
       const empty = run();
       expect(empty.status, empty.stderr).toBe(0);
@@ -319,7 +320,7 @@ describe('headless story matrix', () => {
       const expected = Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n';
       expect(result.stdout).toBe(expected);
       const realNpm = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
-        env: { ...process.env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
+        env: { ...env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
       });
       expect(realNpm.status, realNpm.stderr).toBe(0);
       expect(realNpm.stdout).toBe(expected);

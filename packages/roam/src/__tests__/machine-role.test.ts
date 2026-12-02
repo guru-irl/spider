@@ -6,7 +6,7 @@ import { readLocal } from "@spider/db-core/roam/local-state";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { retireParticipantSessions } from "../participant-supervisor";
 import { startV0Hub, startV0Supervisor } from "../relocate/runtime";
-import { openLocalRuntime } from "../runtime";
+import { openLocalCore, openLocalRuntime } from "../runtime";
 
 const HUB = "10000000-0000-4000-8000-000000000001", BOX = "10000000-0000-4000-8000-000000000002";
 const roots: string[] = [];
@@ -53,6 +53,19 @@ it("the box supervisor publishes a missing role on start", async () => {
     finally { db.close(); }
   } finally { await service.stop(); }
 });
+
+it("opens an unchanged store while another connection holds its write lock", () => {
+  const f = fixture("hub");
+  openLocalCore(f.root).close();
+  const writer = openDb(f.database);
+  try {
+    writer.raw.transaction(() => {
+      const started = openLocalCore(f.root);
+      try { expect(readRoamMachineRole(started.db, f.root)).toBe("hub"); }
+      finally { started.close(); }
+    }).immediate();
+  } finally { writer.close(); }
+}, 45_000);
 
 it("the hub does not publish when its database identity disagrees", async () => {
   const f = fixture("hub", BOX);

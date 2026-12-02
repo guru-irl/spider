@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { migrate, openDb, openDbReadOnly, readRoamMachineRole } from "@spider/db-core";
-import { readLocal } from "@spider/db-core/roam/local-state";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { claimMachineIdentity, loadMachineIdentity } from "@spider/db-core/roam/machine";
@@ -33,6 +33,21 @@ function assertDb(file: string, machineId: string) {
     expect(db.pragma("user_version")).toBe(14);
     expect(db.prepare("SELECT machine_id, store_key, capture_enabled FROM roam_meta").all()).toEqual([{ machine_id: machineId, store_key: null, capture_enabled: 0 }]);
     expect(db.prepare("SELECT state FROM session_homes").all()).toEqual([]);
+  } finally { db.close(); }
+}
+function dumpDbWithoutRole(file: string, machineId: string) {
+  const db = openDb(file, { fileMustExist: true });
+  try {
+    const schema = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name").all() as { type: string; name: string }[];
+    const roleStream = `spider-local:machine-role:${JSON.stringify(["local", { version: 1, role: "hub", machineId, hubMachineId: machineId }])}`;
+    const tables = schema.filter(entry => entry.type === "table").map(({ name }) => {
+      const table = `"${name.replaceAll('"', '""')}"`;
+      const rows = name === "roam_cursors"
+        ? db.prepare(`SELECT * FROM ${table} WHERE NOT (peer_machine = '' AND peer_stream = ?)`).all(roleStream)
+        : db.prepare(`SELECT * FROM ${table}`).all();
+      return { name, rows };
+    });
+    return { version: db.pragma("user_version"), schema, tables };
   } finally { db.close(); }
 }
 const files = ["roam/machine.json", "roam/config.json", "roam/intercom-v0.json", "herdr/config.json", "spider.db"];
@@ -154,6 +169,7 @@ it("preserves existing Pi settings, machine identity, and a populated 0644 datab
   try {
     migrate(db, "global", { globalRoot: f.root, machineId });
     db.prepare("INSERT INTO message_mirror (to_session, body, created_at) VALUES (?, ?, ?)").run("recipient", "keep this mail", 1);
+    writeLocal(db, "artifact-sweep", "last", 1);
   } finally { db.close(); }
   chmodSync(file, 0o644);
   const settings = f.file("config.json");
@@ -165,16 +181,15 @@ it("preserves existing Pi settings, machine identity, and a populated 0644 datab
   const sidecars = [`${file}-wal`, `${file}-shm`];
   expect(sidecars.map(existsSync)).toEqual([false, false]);
   const before = existing.slice(1).map(path => readFileSync(path));
+  const beforeDb = dumpDbWithoutRole(file, machineId);
   expect(await setupHub(f.root, { hc: f.binary }, f.env)).toMatchObject({ code: 0, reason: "setup-complete", value: { machineId } });
   expect(existing.slice(1).map(path => readFileSync(path))).toEqual(before);
+  expect(dumpDbWithoutRole(file, machineId)).toEqual(beforeDb);
   const afterSetup = bytes();
   expect(await setupHub(f.root, {}, f.env)).toMatchObject({ code: 0, reason: "setup-complete", value: { machineId } });
   expect(sidecars.map(existsSync)).toEqual([false, false]);
   expect(bytes()).toEqual(afterSetup);
   expect(modes()).toEqual([0o644, 0o644, 0o600]);
-  const dbAfterSetup = openDbReadOnly(file)!;
-  try { expect(dbAfterSetup.prepare("SELECT body FROM message_mirror").all()).toEqual([{ body: "keep this mail" }]); }
-  finally { dbAfterSetup.close(); }
 });
 
 it("prepares only the claimed box and verifies enabled replay without rewriting it", async () => {

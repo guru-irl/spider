@@ -1,10 +1,11 @@
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as core from "../index";
 import { createReplica, type ReplicaFixture } from "../testutil";
 import { exportBatch } from "./export";
 import { readLocal, writeLocal } from "./local-state";
+import { claimMachineIdentity } from "./machine";
 
 const HUB = "10000000-0000-4000-8000-000000000001";
 const BOX = "10000000-0000-4000-8000-000000000002";
@@ -12,7 +13,10 @@ const hub: core.RoamMachineRoleRecord = { version: 1, role: "hub", machineId: HU
 const box: core.RoamMachineRoleRecord = { version: 1, role: "box", machineId: BOX, hubMachineId: HUB };
 let fixture: ReplicaFixture;
 
-beforeEach(() => { fixture = createReplica("global", HUB); });
+beforeEach(() => {
+  fixture = createReplica("global", HUB);
+  claimMachineIdentity(fixture.root, HUB);
+});
 afterEach(() => { vi.unstubAllEnvs(); fixture.close(); });
 
 const read = () => core.readRoamMachineRole(fixture.db, fixture.root);
@@ -21,6 +25,42 @@ const write = (record: core.RoamMachineRoleRecord | undefined) => core.writeRoam
 it("reports hub for a self-identifying record bound to the database", () => {
   write(hub);
   expect(read()).toBe("hub");
+});
+
+it("reports box when an enrolled box has a byte-for-byte copy of the hub database", () => {
+  write(hub);
+  expect(read()).toBe("hub");
+  fixture.db.pragma("wal_checkpoint(TRUNCATE)");
+  const root = join(fixture.root, "enrolled");
+  claimMachineIdentity(root, BOX);
+  writeFileSync(join(root, "roam", "config.json"), JSON.stringify(box));
+  const file = join(root, "spider.db");
+  copyFileSync(fixture.db.raw.name, file);
+  const db = core.openDbReadOnly(file)!;
+  try { expect(core.readRoamMachineRole(db, root)).toBe("box"); }
+  finally { db.close(); }
+});
+
+it("reports box when a hub backup is restored on a machine that never enrolled", () => {
+  write(hub);
+  const root = join(fixture.root, "unenrolled");
+  mkdirSync(root);
+  const file = join(root, "spider.db");
+  fixture.db.prepare("VACUUM INTO ?").run(file);
+  const db = core.openDb(file);
+  try {
+    core.migrate(db, "global");
+    expect(core.readRoamMachineRole(db, root)).toBe("box");
+  } finally { db.close(); }
+});
+
+it("reports box when the machine identity file cannot be read as an identity", () => {
+  write(hub);
+  const file = join(fixture.root, "roam", "machine.json");
+  writeFileSync(file, "not JSON");
+  expect(read()).toBe("box");
+  unlinkSync(file);
+  expect(read()).toBe("box");
 });
 
 it("reports box for a distinct hub ID bound to the box database", () => {
@@ -83,7 +123,7 @@ it("counts a dangling config symlink without following it", () => {
 
 it("treats a linked roaming directory as uncertain enrollment without inspecting its target", () => {
   const target = join(fixture.root, "target");
-  mkdirSync(target);
+  renameSync(join(fixture.root, "roam"), target);
   symlinkSync(target, join(fixture.root, "roam"));
   expect(read()).toBe("box");
 });
@@ -111,17 +151,33 @@ it("reports box when config exists but there is no database", () => {
   expect(core.readRoamMachineRole(undefined, root)).toBe("box");
 });
 
-it("uses SPIDER_GLOBAL_ROOT only to select a folder, not a role", () => {
+it("reports box when the selected root is not the database folder", () => {
   const root = join(fixture.root, "selected");
   mkdirSync(root);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
-  expect(core.readRoamMachineRole(fixture.db, root)).toBe("neither");
-  mkdirSync(join(root, "roam"));
-  writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ role: "box" }));
   expect(core.readRoamMachineRole(fixture.db, root)).toBe("box");
+});
+
+it("uses SPIDER_GLOBAL_ROOT only to select a folder, not a role", () => {
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", fixture.root);
   expect(read()).toBe("neither");
+  writeFileSync(join(fixture.root, "roam", "config.json"), JSON.stringify({ role: "hub" }));
+  expect(read()).toBe("box");
   write(hub);
   expect(read()).toBe("hub");
+});
+
+it("accepts a root alias that resolves to the database folder", () => {
+  const root = join(fixture.root, "alias");
+  symlinkSync(fixture.root, root);
+  write(hub);
+  expect(core.readRoamMachineRole(fixture.db, root)).toBe("hub");
+});
+
+it("reports box for a retired box without a role record or config", () => {
+  fixture.db.prepare("UPDATE roam_meta SET machine_id = ? WHERE id = 1").run(BOX);
+  writeLocal(fixture.db, "supervisor-revoked", BOX, true);
+  expect(read()).toBe("box");
 });
 
 it("clears the record and falls back to local enrollment evidence", () => {

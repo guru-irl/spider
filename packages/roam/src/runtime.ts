@@ -1,8 +1,9 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { assertTestConfigPath, openDb, writeRoamMachineRole, type Db } from "@spider/db-core";
+import { assertTestConfigPath, openDb, type Db } from "@spider/db-core";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { roamMachineRoleMatches, writeRoamMachineRole, type RoamMachineRoleRecord } from "@spider/db-core/roam/machine-role";
 import { sweepStoreArtifacts } from "./cleanup";
 import { createAgentPorts } from "./agent";
 import { readLocalRoamIdentity } from "./local-identity";
@@ -36,13 +37,19 @@ export function openLocalCore(root: string): LocalCore {
   const db = openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 });
   try {
     if (Number(db.pragma("user_version")) !== 14) throw new Error("Unsupported global store schema");
-    db.raw.transaction(() => {
+    const record: RoamMachineRoleRecord = { version: 1, role: config.role, machineId: config.machineId, hubMachineId: config.hubMachineId };
+    function needsRole(): boolean {
       const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
       if (!meta || meta.machine_id !== config.machineId) throw new Error("Global store identity does not match configuration");
-      // Revocation and role clearing commit together. Do not republish on restart.
-      if (config.role === "box" && readLocal(db, "supervisor-revoked", config.machineId)) return;
-      writeRoamMachineRole(db, { version: 1, role: config.role, machineId: config.machineId, hubMachineId: config.hubMachineId });
-    }).immediate();
+      if (config.role === "box" && readLocal(db, "supervisor-revoked", config.machineId)) return false;
+      return !roamMachineRoleMatches(db, record);
+    }
+    if (db.raw.transaction(needsRole)()) {
+      db.raw.transaction(() => {
+        // Retirement may have cleared the role while we waited for the lock.
+        if (needsRole()) writeRoamMachineRole(db, record);
+      }).immediate();
+    }
     return { root, config, db, close() { db.close(); } };
   } catch (error) { db.close(); throw error; }
 }

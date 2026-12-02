@@ -354,6 +354,7 @@ class IntercomBroker {
     return () => clearTimeout(timer);
   } });
   private v0Asks = new Map<string, V0AskRoute>();
+  private boxReceipts: { generation: string; ids: Set<string> } | undefined;
   private readonly linkAskWaiters = new Map<string, LinkAskWaiter>();
   private readonly linkReplyGrants = new Map<string, PinnedReplyGrant>();
   private readonly residentFences = openResidentFences(INTERCOM_DIR);
@@ -1174,7 +1175,7 @@ class IntercomBroker {
     } catch { return { kind: "unknown", id }; }
   }
 
-  private async receiveLinkDelivery(delivery: HubLinkDelivery, machineId: string | null, expired: () => boolean): Promise<LinkOutcome> {
+  private async receiveLinkDelivery(delivery: HubLinkDelivery, machineId: string | null, expired: () => boolean, relayId?: string): Promise<LinkOutcome> {
     const { message, from, target } = delivery;
     const bytes = Buffer.byteLength(message.text, "utf8");
     const record = (outcome: RemoteAttempt["outcome"]): boolean => {
@@ -1187,13 +1188,32 @@ class IntercomBroker {
     const outcome: LinkOutcome | LinkRefusal = !machineId ? { kind: "refused", code: "home-unreadable" }
       : from.machineId === machineId ? { kind: "refused", code: "unauthorized" }
       : await this.withCheckedLinkEndpoint(target, machineId, expired,
-        local => this.acceptLinkDelivery(local, delivery, bytes, record));
+        local => {
+          if (relayId !== undefined) {
+            if (!this.isCurrentBoxRequest(relayId, delivery)) return { kind: "refused", code: "changed", id: message.id };
+            if (this.boxReceipts?.generation !== delivery.generation) this.boxReceipts = { generation: delivery.generation, ids: new Set() };
+            const { ids } = this.boxReceipts;
+            if (ids.has(delivery.operationId)) return { kind: "refused", code: "changed", id: message.id };
+            if (ids.size >= 4096) {
+              this.relayLinks.retire(delivery.generation);
+              return { kind: "refused", code: "changed", id: message.id };
+            }
+            ids.add(delivery.operationId);
+          }
+          return this.acceptLinkDelivery(local, delivery, bytes, record);
+        });
     if (outcome.kind === "refused") record(outcome.code);
     return { ...outcome, id: message.id };
   }
 
+  private isCurrentBoxRequest(hubId: string, operation: { toMachineId: string; from: PinnedEndpoint; generation: string }): boolean {
+    const box = this.enrolledPollBox();
+    return box?.machineId === operation.toMachineId && box.hubId === hubId && operation.from.machineId !== box.machineId &&
+      this.relayLinks.currentGeneration(hubId) === operation.generation;
+  }
+
   private async resolveLinkRequest(request: Exclude<LinkBrokerFrame, { kind: "waitAsk" }>, signal: AbortSignal): Promise<LinkBrokerReply> {
-    const deadline = performance.now() + request.deadlineMs;
+    const started = performance.now(), deadline = started + request.deadlineMs;
     const expired = () => signal.aborted || performance.now() >= deadline;
     if (request.kind === "fenceResident" || request.kind === "unfenceResident") {
       if (expired()) return { kind: "refused", code: "incomplete" };
@@ -1213,7 +1233,31 @@ class IntercomBroker {
     const root = INTERCOM_GLOBAL_ROOT;
     const machineId = root && readIntercomMachineId(root);
     if (request.kind === "deliver") {
-      return { kind: "delivery", outcome: await this.receiveLinkDelivery(request.delivery, machineId, expired) };
+      return { kind: "delivery", outcome: await this.receiveLinkDelivery(request.delivery, machineId, expired, request.relayId) };
+    }
+    if (request.kind === "boxLookup") {
+      const { relayId, lookup } = request;
+      if (!this.isCurrentBoxRequest(relayId, lookup)) return { kind: "refused", code: "changed" };
+      const result = await this.resolveLinkRequest({ type: "roam_link", kind: "lookup", scopeId: lookup.from.scopeId,
+        selector: lookup.selector, deadlineMs: request.deadlineMs, requestId: request.requestId }, signal);
+      return !expired() && this.isCurrentBoxRequest(relayId, lookup) ? result : { kind: "refused", code: "changed" };
+    }
+    if (request.kind === "linkGeneration") {
+      const box = this.enrolledPollBox();
+      return { kind: "linkGeneration", generation: box?.hubId === request.hubId ? this.relayLinks.currentGeneration(request.hubId) : null };
+    }
+    if (request.kind === "submitLink") {
+      const { hubId, operation, remainingMs } = request;
+      const box = this.enrolledPollBox();
+      if (!box || box.hubId !== hubId || box.machineId !== operation.from.machineId) return { kind: "refused", code: "unauthorized" };
+      const admitted = await this.withCheckedLinkEndpoint(operation.from, box.machineId, expired, local => {
+        if (operation.kind === "lookup") return operation;
+        const { fromName: _callerName, ...checked } = operation;
+        const name = v0ExplicitName(local.info);
+        return { ...checked, ...(isLinkIdentifier(name) && { fromName: name }) };
+      });
+      if (admitted.kind === "refused") return admitted;
+      return { kind: "submitted", result: await this.relayLinks.submitLink(hubId, admitted, started + remainingMs, signal) };
     }
     if (!machineId) return { kind: "refused", code: "home-unreadable" };
     if (request.kind === "getReplyGrant") {

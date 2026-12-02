@@ -320,7 +320,7 @@ it("runs the negotiated manager only for the lifetime of the locked hub", async 
       startIntercomLinks: start });
     try {
       expect(start).toHaveBeenCalledOnce();
-      expect(start).toHaveBeenCalledWith(root, hubId, expect.objectContaining({ later: expect.any(Function) }));
+      expect(start).toHaveBeenCalledWith(root, hubId, expect.objectContaining({ later: expect.any(Function) }), expect.any(Function));
       expect(running.intercomLinks).toBe(service);
       expect(service.stop).not.toHaveBeenCalled();
     } finally { await running.stop(); }

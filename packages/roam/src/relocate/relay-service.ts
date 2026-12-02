@@ -11,7 +11,7 @@ import { object, parseCore } from "@spider/herdr/client/parse";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { readManagedLinkObservation, writeManagedLinkObservation, writeRelayObservation, type ManagedLinkStatus } from "@spider/intercom/broker/relay-observations";
 import { RELAY_POLL_CALL_MS, type RelayPeer } from "@spider/intercom/relay-protocol";
-import { DEFAULT_LIMITS, type Clock, type Peer } from "../contracts";
+import { DEFAULT_LIMITS, type Clock, type Peer, type Transport } from "../contracts";
 import { readLocalIdentity } from "../runtime";
 import { createIntercomLinkTransport, createTransport, readIntercomHubCoreIds, type IntercomRoutePin } from "../transport";
 import { createV0RelayForwarder } from "./intercom";
@@ -114,6 +114,8 @@ export interface ManagedIntercomLinks {
   currentLink(machineId: string): NegotiatedLink | null;
   checkCurrent(link: NegotiatedLink): Promise<boolean>;
   refresh(): Promise<void>;
+  retireLink?(link: NegotiatedLink): void;
+  exec?: Transport["exec"];
   stop(): Promise<void>;
 }
 interface ManagedPeer {
@@ -260,6 +262,10 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
       const link = entry?.attempt?.link;
       return link && entry.status.state === "up" && current(entry, link) ? link : null;
     },
+    retireLink(link) {
+      const entry = cohort.find(candidate => candidate.attempt?.link === link);
+      if (entry) { entry.retryAt = ports.now(); retire(entry, "changed"); }
+    },
     async checkCurrent(link) {
       const entry = cohort.find(candidate => candidate.peer.machineId === link.peer.machineId);
       return !!entry && entry.status.state === "up" && check(entry, link);
@@ -313,5 +319,5 @@ export function startManagedIntercomLinks(root: string, hubId: string, localCloc
     cancel = localClock.later(1000, tick);
   };
   tick();
-  return { ...service, stop() { stopped = true; cancel(); return service.stop(); } };
+  return { ...service, exec: ports.transport.exec, stop() { stopped = true; cancel(); return service.stop(); } };
 }

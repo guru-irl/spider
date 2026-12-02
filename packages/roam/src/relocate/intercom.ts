@@ -1,3 +1,11 @@
+import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeLinkFrame, identifier, label, linkDeliveryFits,
+  type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkLookupOutcome, type LinkOperation, type LinkRefusalCode, type LinkResult, type PinnedEndpoint,
+} from "@spider/intercom/roam-link";
+import { requestLinkBroker, samePinnedEndpoint, type LinkBrokerReply } from "@spider/intercom/broker/roam-link-client";
+import { submissionFailure } from "@spider/intercom/broker/relay-links";
+import type { ManagedIntercomLinks, NegotiatedLink } from "./relay-service";
+import { readPeerRevocation } from "../revocation";
+import { createIntercomForwardBudget } from "./intercom-forward-budget";
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -19,11 +27,11 @@ import { isMachineId } from "../machine-id";
 import { filterRevokedHubPeers, PeerRouteJournalError } from "../peer-publication";
 import { readLocalIdentity } from "../runtime";
 import { createTransport } from "../transport";
-import { createHomeStore } from "./home";
+import { createHomeStore, readExactHome } from "./home";
 import { localHerdrConnection } from "./local";
-import { isV0Alias, readV0Routes, type V0Routes } from "./intercom-routes";
+import { isV0Alias, readIntercomBoxAgentDir, readManagedIntercomRoutes, readV0Routes, sameIntercomRoute, type V0Routes } from "./intercom-routes";
 import { configuredRelayLinks, routeV0Relay } from "./intercom-relay-route";
-import { observeV0HerdrRoutes } from "./relay-poll";
+import { observeV0HerdrRoutes, type PolledOrigin } from "./relay-poll";
 import type { RelocateHome, SessionId } from "./types";
 
 export interface V0IntercomDeps {
@@ -700,4 +708,195 @@ export function createV0RelayForwarder(root: string, deps: V0IntercomDeps = {}):
       return relayUnknown(message.id);
     } catch { return attempted ? relayUnknown(message.id) : refuse("unreachable"); }
   };
+}
+
+
+// The daemon derives local origin from a checked broker registration. The
+// polled path derives it from the route that supplied the frame.
+export type LinkDispatchOperation = LinkLookup | LinkDelivery;
+export interface LinkDispatcherPorts extends Pick<ManagedIntercomLinks, "currentLink" | "checkCurrent"> {
+  retireLink(link: NegotiatedLink): void;
+  exec: Transport["exec"];
+  broker?: typeof requestLinkBroker;
+}
+
+function checkLinkHomes(root: string, config: RoamConfig, endpoints: readonly PinnedEndpoint[]): LinkRefusalCode | null {
+  try {
+    const db = openRoamPathReadOnly(join(root, "spider.db"));
+    if (!db) return "home-unreadable";
+    try {
+      const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id?: unknown; store_key?: unknown } | undefined;
+      if (meta?.machine_id !== config.machineId || meta.store_key !== "global" && meta.store_key !== null) return "home-unreadable";
+      for (const endpoint of endpoints) {
+        const row = readExactHome(db, endpoint.sessionId as SessionId);
+        if (endpoint.pin.kind === "resident") {
+          if (row.kind !== "absent") return "changed";
+        } else {
+          const code = homeCode(row.kind === "present" ? row.home : null, endpoint.machineId, endpoint.pin.homeEpoch);
+          if (code) return code;
+        }
+      }
+      return null;
+    } finally { db.close(); }
+  } catch { return "home-unreadable"; }
+}
+
+function linkHeader(machineId: string, operation: LinkDispatchOperation) {
+  return { kind: "result", machineId, generation: operation.generation, operationId: operation.operationId } as const;
+}
+function linkFailure(machineId: string, operation: LinkDispatchOperation, code: LinkRefusalCode): LinkResult {
+  const header = linkHeader(machineId, operation);
+  return operation.kind === "deliver"
+    ? { ...header, for: "deliver", outcome: { kind: "refused", id: operation.message.id, code } }
+    : { ...header, for: "lookup", outcome: { kind: "refused", code } };
+}
+function lookupOutcome(result: LinkBrokerReply): LinkLookupOutcome {
+  if (result.kind === "refused") return result;
+  if (result.kind !== "matches") return { kind: "refused", code: "incomplete" };
+  const [first, ...rest] = result.rows;
+  return first ? { kind: "matches", rows: [first, ...rest] } : { kind: "refused", code: "no-match" };
+}
+function resultMatches(result: LinkResult, machineId: string, op: LinkDispatchOperation): boolean {
+  return result.machineId === machineId && result.generation === op.generation && result.operationId === op.operationId &&
+    result.for === op.kind && (result.for !== "deliver" || op.kind === "deliver" && result.outcome.id === op.message.id);
+}
+
+/** Raw helper ingress is a box-only entry point, even when it names the hub as relay. */
+export async function runIntercomLinkReceive(root: string, relayId: string, instanceId: string, bytes: Buffer,
+  signal?: AbortSignal): Promise<Buffer | null> {
+  const operation = decodeLinkFrame(bytes, decodeHubToBoxLinkOperation);
+  if (!operation || operation.kind !== "deliver" && operation.kind !== "lookup" || !identifier(instanceId)) return null;
+  const config = readLocalIdentity(root);
+  const response = (result: LinkResult) => Buffer.from(`${JSON.stringify(result)}\n`);
+  const refuse = (code: LinkRefusalCode) => response(linkFailure(config.machineId, operation, code));
+  const dir = readIntercomBoxAgentDir(root, config, operation.toMachineId, relayId);
+  if (!dir || !isMachineId(relayId) || !isMachineId(operation.from.machineId) || operation.from.machineId === config.machineId ||
+      readPeerRevocation(root, relayId) || operation.from.machineId !== relayId && readPeerRevocation(root, operation.from.machineId))
+    return refuse("unauthorized");
+  const result = await requestLinkBroker(dir, operation.kind === "deliver"
+    ? { kind: "deliver", delivery: operation, relayId, expectedBrokerInstanceId: instanceId }
+    : { kind: "boxLookup", lookup: operation, relayId, expectedBrokerInstanceId: instanceId }, signal);
+  const header = linkHeader(config.machineId, operation);
+  if (operation.kind === "lookup") return response({ ...header, for: "lookup", outcome: lookupOutcome(result) });
+  return result.kind === "delivery" ? response({ ...header, for: "deliver", outcome: result.outcome })
+    : refuse(result.kind === "refused" ? result.code : "incomplete");
+}
+
+export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts) {
+  const hubId = readLocalIdentity(root).machineId;
+  const broker = ports.broker ?? requestLinkBroker;
+  const budget = createIntercomForwardBudget();
+  const admitted = new WeakMap<NegotiatedLink, Set<string>>();
+  async function dispatch(origin: PolledOrigin | null, op: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult> {
+    const refuse = (code: LinkRefusalCode) => linkFailure(hubId, op, code);
+    const unknown = (): LinkResult => op.kind === "deliver"
+      ? { ...linkHeader(hubId, op), for: "deliver", outcome: { kind: "unknown", id: op.message.id } } : refuse("unreachable");
+    const fromMachineId = origin?.machineId ?? hubId;
+    let config: RoamConfig;
+    try { config = readLocalIdentity(root); } catch { return refuse("invalid-config"); }
+    if (config.machineId !== hubId || config.role !== "hub" || hubId !== config.hubMachineId || !config.enabled || config.intercom.enabled ||
+        fromMachineId !== op.from.machineId || (origin ? op.toMachineId !== hubId : op.toMachineId === hubId)) return refuse("unauthorized");
+    if (op.kind === "deliver") {
+      if (!linkDeliveryFits(op)) return refuse("invalid");
+      if (op.target.machineId !== op.toMachineId || op.target.scopeId !== op.from.scopeId) return refuse("unauthorized");
+      if (op.target.sessionId === op.from.sessionId) return refuse("self");
+      if (op.delivery !== "send") return refuse("unsupported");
+    }
+    const boxId = origin ? fromMachineId : op.toMachineId;
+    const link = ports.currentLink(boxId);
+    if (!link || link.generation !== op.generation || origin && origin.generation !== op.generation) return refuse("changed");
+    const active = () => !signal.aborted && ports.currentLink(boxId) === link;
+    const route = () => readManagedIntercomRoutes(root, readLocalIdentity(root)).find(peer => sameIntercomRoute(link.peer, peer));
+    let peer: Peer | undefined;
+    try { peer = route(); } catch { return refuse("invalid-config"); }
+    if (!peer) return refuse("unauthorized");
+    const originLabel = origin ? peer.alias : config.intercom.machineAlias ?? "hub";
+    if (!label(originLabel)) return refuse("invalid-config");
+    const endpoints = op.kind === "deliver" ? [op.from, op.target] : [op.from];
+    let release: (() => void) | null = null, attempted = false;
+    try {
+      if (!active()) return refuse("changed");
+      if (op.kind === "deliver") {
+        const ids = admitted.get(link) ?? new Set<string>();
+        if (ids.has(op.operationId)) return refuse("changed");
+        if (ids.size >= 4096) { ports.retireLink(link); return refuse("changed"); }
+        admitted.set(link, ids);
+        ids.add(op.operationId);
+        release = budget.tryReserveDelivery(origin ? fromMachineId : null, op.toMachineId);
+        if (!release) return refuse("rate-limited");
+        signal.addEventListener("abort", release, { once: true });
+      }
+      if (!await ports.checkCurrent(link) || !active() || !route()) return refuse("changed");
+      const { agentDir } = readV0Routes(root, config);
+      let fromName: string | undefined;
+      if (!origin) {
+        const rechecked = await broker(agentDir, { kind: "lookup", scopeId: op.from.scopeId,
+          selector: { by: "id", value: op.from.sessionId }, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+        if (rechecked.kind !== "matches") return refuse(rechecked.kind === "refused" ? rechecked.code : "changed");
+        const [row] = rechecked.rows;
+        if (rechecked.rows.length !== 1 || !samePinnedEndpoint(op.from, { ...op.from, sessionId: row.sessionId,
+          pin: row.pin, endpointEpoch: row.endpointEpoch })) return refuse("changed");
+        fromName = row.name;
+        if (!active() || !route()) return refuse("changed");
+      }
+      const homeCode = checkLinkHomes(root, config, endpoints);
+      if (homeCode) return refuse(homeCode);
+      if (origin) {
+        // Rewrite the broker-facing machine from the independently polled route.
+        const delivery = op.kind === "deliver" ? { ...op, from: { ...op.from, machineId: fromMachineId }, originLabel } : null;
+        attempted = delivery !== null;
+        const result = await broker(agentDir, delivery
+          ? { kind: "deliver", delivery, expectedBrokerInstanceId: link.hubBrokerInstanceId }
+          : { kind: "lookup", scopeId: op.from.scopeId, selector: (op as LinkLookup).selector, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+        if (!active()) return unknown();
+        if (op.kind === "deliver") return result.kind === "delivery" && result.outcome.id === op.message.id
+          ? { ...linkHeader(hubId, op), for: "deliver", outcome: result.outcome }
+          : result.kind === "refused" ? refuse(result.code) : unknown();
+        return checkedLookup(op, lookupOutcome(result));
+      }
+      let outbound: LinkLookup | HubLinkDelivery = op as LinkLookup;
+      if (op.kind === "deliver") {
+        const { fromName: _callerName, ...delivery } = op;
+        outbound = { ...delivery, originLabel, ...(fromName === undefined ? {} : { fromName }) };
+      }
+      const body = Buffer.from(`${JSON.stringify(outbound)}\n`);
+      let refusedAtHandoff: LinkRefusalCode = "unreachable";
+      let output: Buffer;
+      try {
+        output = await ports.exec(link.pin.handle, ["roam", "agent", "--v0", "intercom-link", "receive", hubId, link.brokerInstanceId], {
+          signal, timeoutMs: V0_INTERCOM_MS, maxBytes: V0_INTERCOM_BYTES, postReserveMs: POST_CHECK_MS,
+          stdinForTimeout() {
+            refusedAtHandoff = !active() || !route() ? "changed" : checkLinkHomes(root, config, endpoints) ?? "unreachable";
+            if (refusedAtHandoff !== "unreachable") throw new Error("Intercom route or endpoint changed");
+            attempted = op.kind === "deliver";
+            return body;
+          },
+        });
+      } catch { return attempted ? unknown() : refuse(refusedAtHandoff); }
+      const result = decodeLinkFrame(output, decodeBoxToHubLinkOperation);
+      if (!active() || !result || result.kind !== "result" || !resultMatches(result, boxId, op)) return unknown();
+      if (op.kind === "lookup" && result.for === "lookup") return checkedLookup(op, result.outcome);
+      return { ...result, machineId: hubId };
+    } catch { return attempted ? unknown() : refuse("unreachable"); }
+    finally {
+      if (release) { signal.removeEventListener("abort", release); release(); }
+    }
+    function checkedLookup(request: LinkLookup, outcome: LinkLookupOutcome): LinkResult {
+      if (outcome.kind === "matches") {
+        if (outcome.rows.length !== 1) return refuse("ambiguous");
+        for (const row of outcome.rows) {
+          if (request.selector.by === "id" ? row.sessionId !== request.selector.value
+            : row.name?.toLowerCase() !== request.selector.value.toLowerCase()) return refuse("incomplete");
+          const code = checkLinkHomes(root, config, [{ machineId: request.toMachineId, scopeId: request.from.scopeId,
+            sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin }]);
+          if (code) return refuse(code);
+        }
+      }
+      return { ...linkHeader(hubId, request), for: "lookup", outcome };
+    }
+  }
+  return { forward(origin: PolledOrigin, operation: LinkOperation, signal: AbortSignal) {
+    if (operation.kind === "deliver" || operation.kind === "lookup") return dispatch(origin, operation, signal);
+    return Promise.resolve(submissionFailure(hubId, origin.generation, operation.operationId, "roster", null, "unsupported"));
+  }, local(operation: LinkDispatchOperation, signal: AbortSignal) { return dispatch(null, operation, signal); } };
 }

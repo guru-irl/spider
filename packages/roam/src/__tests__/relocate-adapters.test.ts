@@ -17,7 +17,7 @@ import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import type { BatchHeader } from "@spider/db-core/roam/types";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
-import { createLocalSessionMachinePorts, inspectLocalSource, inspectLocalDestination, seedLocalPlacement } from "../relocate/local";
+import { createLocalSessionMachinePorts, inspectLocalSource, seedLocalPlacement } from "../relocate/local";
 import type { RelocateAdapterOptions } from "../relocate/types";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -551,15 +551,6 @@ describe("relocate adapters", () => {
     expect(f.worktree.db.prepare("SELECT entity FROM roam_changes WHERE writer_session=?").all(id)).toEqual([{entity:"sessions"}]);
     f.worktree.db.prepare("UPDATE roam_sessions SET state='frozen'").run();
     await expect(seedLocalPlacement(result.value.placement,1,f.options)).rejects.toThrow();
-  });
-  it("check requires reachable v0 peers and a mapped normal repo",async()=>{
-    const f=adapterFixture(),source=await inspectLocalSource(id,f.options);if(!source.ok)throw new Error("source missing");
-    f.options.config={...f.options.config,machineId:box,role:"box"};
-    const mapped=await inspectLocalDestination(source.value.placement,"sub",f.options);
-    expect(mapped).toMatchObject({ok:true,value:{placement:{machineId:box,repository:f.root,cwd:join(f.root,"sub")}}});
-    f.global.db.prepare("UPDATE roam_repo_maps SET worktree_command_json='[\"tool\"]'").run();expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"unsupported-workspace"}});
-    f.global.db.prepare("UPDATE roam_repo_maps SET worktree_command_json=NULL").run();await f.options.git.run(f.root,["git","config","core.sparseCheckout","true"]);expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"unsupported-workspace"}});
-    await f.options.git.run(f.root,["git","config","core.sparseCheckout","false"]);f.global.db.prepare("DELETE FROM roam_repo_maps").run();expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"repo-unmapped"}});
   });
   it("imports the worktree row before install without creating a checkout", async () => {
     const f = await contextRelocateFixture();

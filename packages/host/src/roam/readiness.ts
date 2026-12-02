@@ -1,11 +1,9 @@
-import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import type { SessionHeader } from "@earendil-works/pi-coding-agent";
 import { dirname, join, resolve } from "node:path";
-import { SCHEMA_VERSION, openDb, openDbAt, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { SCHEMA_VERSION, openDb, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
-import { mapWorkspace, resolveRepositoryKey } from "@spider/db-core/roam/repo-map";
 import { createHcClient } from "@spider/herdr/client/hc";
 import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { loadHerdrConfig } from "@spider/roam/production-hub";
@@ -227,27 +225,12 @@ export function productionParticipantAdmission(cwd: () => string | undefined): P
       const runtime = openAdmissionRuntime(paths.globalRoot, async (global, sessionId) => {
         const current = cwd(); if (!current) throw new Error("Participant cwd unavailable");
         const project = resolveProjectReadOnlyIn(global, current, sessionId);
-        if (project.storeKeys) {
-          const key = project.storeKeys.worktree, link = verifyStoreLink(global, key);
-          if (link.file !== project.dbPath || link.storage !== project.storage) throw new Error("Project store link changed before participant setup");
-          const db = openLinkedStore(global, link, file => openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION }));
-          opened.push(db);
-          return [{ db, key }];
-        }
-        if (project.storage === "private") throw new Error("Private participant store has no verified link");
-        const root = project.worktreeRoot;
-        const db = openDbAt(project.dbPath, "worktree"); opened.push(db);
-        const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: StoreKey | null };
-        let key = meta.store_key;
-        if (!key) {
-          try {
-            const repoKey = resolveRepositoryKey(global, root);
-            let workspaceId = readLocal<string>(db, "workspace", "id");
-            if (!workspaceId) { workspaceId = randomUUID(); db.raw.transaction(() => writeLocal(db, "workspace", "id", workspaceId)).immediate(); }
-            key = `worktree:${repoKey}:${workspaceId}`;
-            await mapWorkspace(global, { repoKey, workspaceId, path: root });
-          } catch { throw new MoveCompositionError("participant-store-mapping-failed"); }
-        }
+        if (project.storage !== "private" || !project.storeKeys)
+          throw new MoveCompositionError("participant-store-mapping-failed");
+        const key = project.storeKeys.worktree, link = verifyStoreLink(global, key);
+        if (link.file !== project.dbPath || link.storage !== project.storage) throw new Error("Project store link changed before participant setup");
+        const db = openLinkedStore(global, link, file => openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: SCHEMA_VERSION }));
+        opened.push(db);
         return [{ db, key }];
       });
       if (!runtime) return null;

@@ -1,10 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 // @ts-ignore Configuration-time JavaScript helper is also tested at runtime.
-import { harnessIncludes, assertHarnessCoverage, auditHarnessFiles } from './harness-discovery.mjs';
+import { harnessIncludes, harnessPending, harnessExcludes, assertHarnessCoverage, auditHarnessFiles } from './harness-discovery.mjs';
 
 describe('harness file coverage', () => {
+  it('only lists existing included files with reasons as pending', () => {
+    for (const [file, reason] of Object.entries(harnessPending)) {
+      expect(existsSync(join(process.cwd(), file)), file).toBe(true);
+      expect(() => assertHarnessCoverage([file])).not.toThrow();
+      expect(typeof reason === 'string' && reason.trim().length > 0 && !reason.includes('\n'), file).toBe(true);
+    }
+  });
+  it('excludes pending files only for standalone CI runs', () => {
+    expect(harnessExcludes({})).toEqual([]);
+    expect(harnessExcludes({ SPIDER_HERDR_HARNESS_CI: '1' })).toEqual(Object.keys(harnessPending));
+    expect(harnessExcludes({ SPIDER_HERDR_HARNESS_CI: '1', SPIDER_HERDR_E2E_RUN_ROOT: '/story' })).toEqual([]);
+  });
   it('includes fixture tests at any depth alongside foundation and confidence tests', () => {
     expect(harnessIncludes).toContain('packages/herdr/e2e/fixtures/**/*.test.ts');
     expect(() => assertHarnessCoverage(['packages/herdr/e2e/fixtures/payloads/example.test.ts'])).not.toThrow();

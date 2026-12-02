@@ -1,6 +1,6 @@
 import { defineConfig, type ViteUserConfig } from 'vitest/config';
 // @ts-ignore Configuration-time JavaScript helper is exercised by focused tests.
-import { harnessIncludes, auditHarnessFiles } from './controls/harness-discovery.mjs';
+import { harnessIncludes, harnessExcludes, auditHarnessFiles } from './controls/harness-discovery.mjs';
 
 auditHarnessFiles(process.cwd());
 const invocation = Boolean(process.env.SPIDER_HERDR_E2E_RUN_ROOT);
@@ -11,6 +11,7 @@ const config: ViteUserConfig = defineConfig({
     include: invocation
       ? ['packages/herdr/e2e/scenarios/runner-stories.test.ts', ...(options.harness ? harnessIncludes : [])]
       : harnessIncludes,
+    ...(harnessExcludes(process.env).length ? { exclude: harnessExcludes(process.env) } : {}),
     pool: 'forks',
     maxWorkers: 2,
     fileParallelism: options.tier !== 'app',

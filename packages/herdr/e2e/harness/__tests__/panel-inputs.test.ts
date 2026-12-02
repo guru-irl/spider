@@ -20,7 +20,7 @@ it('joins only live exact-owner native viewer identities without rewriting the f
     expect(() => nativeViewerRuns(scope, [run], [viewer, { ...viewer, address: 't5' as TerminalAddress }])).toThrow(/duplicate.*viewer/);
 });
 it('runs the external gate payload with real output and a real exit 23', async () => {
-    const suite = await createSuite({ tier: 'headless', story: storyId('H-panel-input') });
+    const suite = await createSuite({ tier: 'ci', story: storyId('H-panel-input') });
     try {
         const input = await payloadGate(suite, 'input');
         const process = spawnOwned(suite.ledger, { label: 'fixture-payload', command: globalThis.process.execPath, args: ['--input-type=module', '-e', input.code], env: { ...suite.env }, cwd: suite.root, stdio: 'pipe' });

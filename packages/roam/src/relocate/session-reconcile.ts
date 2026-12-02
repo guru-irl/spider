@@ -141,7 +141,9 @@ export function createSessionReconciler(ports: SessionReconcilePorts): SessionRe
       return "poll";
     }
 
-    const published = intent === "publish" && active() ? await machines.publishStopped(home, observer) : null;
+    const record = intent === "publish" && active() && saved(home);
+    const published = record ? await (record.action === "relocate" ? machines.publishStopped(home, observer, true)
+      : machines.publishStopped(home, observer)) : null;
     if (!active()) return;
     // For initial contact the targeted publication includes an exact v0 home
     // read-back. On sync completion observe the replica without starting sync.

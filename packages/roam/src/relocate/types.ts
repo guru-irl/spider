@@ -1,5 +1,9 @@
 import type { Db } from "@spider/db-core";
 import type { Home, MachineId, StoreKey } from "@spider/db-core/roam/types";
+import type { StoreLink } from "@spider/db-core/roam/store-links";
+import type { StoreCut } from "../move-store-cuts";
+import type { MoveStores, NativeOrigin } from "./folder-registry";
+import type { LogicalPath } from "./logical-path";
 import type {
   ArtifactManifest, Clock, GitPorts, Journal, Limits, RoamConfig,
   SessionManifest, SyncService, Transport, WorkspaceImportPorts,
@@ -39,6 +43,13 @@ export type V0RefusalCode =
   | "home-unavailable" | "home-conflict" | "move-in-progress"
   | "source-unreachable" | "destination-unreachable"
   | "destination-not-provisioned" | "repo-unmapped"
+  | "source-upgrade-required" | "destination-upgrade-required"
+  | "source-binding-unproved" | "source-outside-home" | "return-folder-missing"
+  | "legacy-record-unconverted" | "store-link-conflict"
+  | "destination-parent-missing" | "destination-parent-foreign" | "destination-parent-setgid"
+  | "destination-folder-exists" | "destination-folder-similar" | "destination-folder-create-failed"
+  | "destination-override-required" | "destination-name-unsafe" | "destination-policy-missing"
+  | "destination-install-locked" | "destination-window-blocked" | "destination-space-low" | "source-space-low"
   | "unsupported-workspace" | "destination-dirty"
   | "confirmation-required" | "destination-copy-missing"
   | "stop-timeout" | "stop-check-failed" | "stop-pending" | "sync-failed" | "transfer-failed"
@@ -66,7 +77,9 @@ export interface HomeStore {
 }
 export interface HomeStoreOptions { db: Db; hubMachineId: MachineId; localMachineId: MachineId }
 
-export interface SessionPlacement {
+/** Retained for old Start/Stop and the cutover reader, never a live move input. */
+export interface LegacySessionPlacement {
+  version?: undefined;
   sessionId: SessionId;
   machineId: MachineId;
   repoKey: string;
@@ -77,24 +90,59 @@ export interface SessionPlacement {
   stores: readonly StoreKey[];
   historyMachine: MachineId;
 }
+export interface PlacementV1 {
+  version: 1;
+  sessionId: SessionId;
+  machineId: MachineId;
+  historyMachine: MachineId;
+  logicalPath: LogicalPath | null;
+  cwd: string;
+  file: string;
+  stores: MoveStores;
+  nativeOrigin: NativeOrigin | null;
+}
+export type SessionPlacement = LegacySessionPlacement | PlacementV1;
 export interface RelocateRequest { sessionId: SessionId; destinationMachine: MachineId }
-export interface RelocatePlan {
+export interface LegacyRelocatePlan {
+  version?: undefined;
   moveId: RelocateId;
   source: SettledHome;
-  sourcePlacement: SessionPlacement;
-  destinationPlacement: SessionPlacement;
+  sourcePlacement: LegacySessionPlacement;
+  destinationPlacement: LegacySessionPlacement;
   destinationPrerequisites: readonly string[];
   startedAt: number;
 }
+export interface ContextRelocatePlan {
+  version: 1;
+  moveId: RelocateId;
+  source: SettledHome;
+  sourcePlacement: PlacementV1;
+  destinationPlacement: PlacementV1;
+  startedAt: number;
+}
+export type RelocatePlan = LegacyRelocatePlan | ContextRelocatePlan;
+/** Legacy capture evidence; live moves have no workspace artifact. */
 export interface CapturedSession {
   session: SessionManifest;
   workspace: WorkspaceSnapshot & { bundle: { kind: "ready"; artifactId: string; byteLength: number } };
   transcriptArtifact: ArtifactManifest;
   bundleArtifact: ArtifactManifest;
 }
+export interface ContextCapturedSession {
+  session: SessionManifest;
+  transcriptArtifact: ArtifactManifest & { kind: "session" };
+  sourceCuts: readonly StoreCut[];
+}
+export type MoveCapture = CapturedSession | ContextCapturedSession;
+export interface ArrivalStoreProof {
+  stores: readonly [StoreLink & { cursor: StoreCut }, StoreLink & { cursor: StoreCut }];
+  sessionId: SessionId;
+  originMachine: MachineId;
+}
 export interface InstalledSession {
   placement: SessionPlacement;
   session: SessionManifest;
+  proof?: ArrivalStoreProof;
   // lane 3: adapters-I3
   branchDetached?: true;
 }
@@ -120,9 +168,12 @@ export type RelocateOutcome =
   | { ok: false; refusal: V0Refusal; step: RelocateStep; home: RelocateHome | null; moveId: RelocateId | null };
 
 export interface RelocateCheckpoint {
+  // Old checkpoints remain readable for repair and cutover.
+  version?: 1;
+  destinationCuts?: readonly StoreCut[];
   plan: RelocatePlan;
   completed: readonly RelocateStep[];
-  captured: CapturedSession | null;
+  captured: MoveCapture | null;
   installed: InstalledSession | null;
   terminal: string | null;
   result: RelocateSuccess | StoppedRelocateResult | null;
@@ -153,11 +204,11 @@ export interface RelocatePorts extends SessionMachinePorts {
   initialEpoch?(sessionId: SessionId): number;
   // lane 3: move-10
   unlabelledLocalRunner?(home: RunningHome): Promise<number | null>;
-  check(request: RelocateRequest, source: SettledHome, moveId: RelocateId): Promise<V0Result<RelocatePlan>>;
+  check(request: RelocateRequest, source: SettledHome, moveId: RelocateId, verifyStopped?: (home: StoppedHome) => Promise<V0Result<void>>): Promise<V0Result<RelocatePlan>>;
   stopSource(plan: RelocatePlan, moving: MovingHome): Promise<V0Result<void>>;
-  pullSource(plan: RelocatePlan): Promise<V0Result<CapturedSession>>;
-  pushDestination(plan: RelocatePlan, captured: CapturedSession): Promise<V0Result<void>>;
-  installDestination(plan: RelocatePlan, captured: CapturedSession, home: RunningHome): Promise<V0Result<InstalledSession>>;
+  pullSource(plan: RelocatePlan): Promise<V0Result<MoveCapture>>;
+  pushDestination(plan: RelocatePlan, captured: MoveCapture, cuts?: readonly StoreCut[]): Promise<V0Result<void>>;
+  installDestination(plan: RelocatePlan, captured: MoveCapture, home: RunningHome, cuts?: readonly StoreCut[]): Promise<V0Result<InstalledSession>>;
 }
 
 export interface SetHomeRequest {

@@ -1,11 +1,8 @@
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, chmodSync } from "node:fs";
-import { ensurePrivateStoreLink, mapWorkspace } from "@spider/db-core/roam/repo-map";
-import { openDbAt } from "@spider/db-core";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, writeFileSync, readFileSync } from "node:fs";
+import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
+import { openDbAt, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { contextRelocateFixture, mac as origin, destination as receiver, id as movingSession, source as otherPeer } from "./fixtures/stopped-relocate";
-import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
-import { replicaPath } from "@spider/db-core/roam/catalog";
-import { createSync } from "../sync";
-import { captureLocalSession } from "../relocate/transfer";
+import type { BatchHeader, MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { execFileSync } from "node:child_process";
 import { afterEach } from "vitest";
 import * as spawn from "@spider/intercom/broker/spawn";
@@ -16,8 +13,9 @@ import * as hostConfig from "../host-config";
 import { createReplica } from "@spider/db-core/testutil";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createHomeStore } from "../relocate/home";
+import * as codec from "@spider/db-core/roam/codec";
+import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { recordLocation } from "@spider/db-core/roam/catalog";
-import { createStorePort } from "../stores";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { inspectLocalSource, inspectLocalDestination, seedLocalPlacement } from "../relocate/local";
 import type { RelocateAdapterOptions } from "../relocate/types";
@@ -26,13 +24,31 @@ import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { openJournal } from "../journal";
 import { createRelocateJournal } from "../relocate/journal";
+import { contextMovingHome } from "../relocate/context-placement";
 import { relocate } from "../relocate/relocate";
 import { createV0SyncTransport, handleRelocateAgent } from "../relocate/remote";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { assignInitialHome, casHome } from "../homes";
 import type { Peer, Transport } from "../contracts";
-import type { CapturedSession, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
+import type { CapturedSession, LegacyRelocatePlan, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
 import { assertSafeHistories, deferred, destination as fakeDestination, ports as fakePorts, request as fakeRequest, state as fakeState } from "./relocate-fakes";
+it("refuses an overlapping in-process box call before changing the environment", async () => {
+  const f = await contextRelocateFixture();
+  const entered = deferred(), release = deferred();
+  const hubHome = process.env.HOME;
+  f.target.homes.read = async () => {
+    entered.resolve();
+    await release.promise;
+    return null;
+  };
+  const pending = f.boxCall({ version: 1, kind: "home", sessionId: movingSession });
+  try {
+    expect(await Promise.race([entered.promise.then(() => "held"), pending])).toBe("held");
+    await expect(f.boxCall({ version: 1, kind: "hello" })).rejects.toThrow("box calls overlap; process.env is shared");
+  } finally { release.resolve(); await pending; }
+  expect(process.env.HOME).toBe(hubHome);
+});
+
 it("does not commit or start while the linked store lacks the session row", async () => {
   const f = await contextRelocateFixture();
   const required = deferred(), release = deferred();
@@ -50,6 +66,11 @@ it("does not commit or start while the linked store lacks the session row", asyn
     expect(home).toMatchObject({ state: "moving", machineId: origin, epoch: 2 });
     expect(f.launches).toHaveLength(0);
     expect(f.artifactKinds()).toEqual(["session"]);
+    expect(readFileSync(f.boxTranscript, "utf8").split("\n").slice(1).join("\n")).toBe(f.body);
+    f.withPiStores(true, (project, repo) => {
+      expect(project.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(movingSession)).toBeUndefined();
+      expect(repo.prepare("SELECT content FROM memory WHERE uuid='hub-memory'").pluck().get()).toBe("hub memory");
+    });
   } finally { release.resolve(); await call; }
   expect(await call).toMatchObject({ ok: true, value: { home: { state: "running", machineId: receiver, epoch: 3 } } });
   expect(f.launches).toEqual([receiver]);
@@ -68,25 +89,31 @@ it.each(["decoy", "wrong origin"] as const)("keeps the home moving with a coveri
     f.box.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
       .run(f.arrival, f.arrival, join(f.box.root, "decoy.db"));
   }
-  let edited = false;
+  let edited = false, editFailure: unknown;
   f.hooks(async (input, run) => {
     const reply = await run();
     if (input.kind === "data" && input.operation.kind === "import") {
       const args = input.operation.args;
       if (String(args.storeKey).startsWith("worktree:")) {
-        f.boxStore(args.storeKey as StoreKey, db => {
+        try { f.boxStore(args.storeKey as StoreKey, db => {
           const { senderStream, through } = args.header as { senderStream: string; through: number };
           expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(origin, senderStream)).toBe(through);
-          const statement = fault === "decoy" ? "DELETE FROM sessions WHERE id=?" : "UPDATE sessions SET origin_machine=? WHERE id=?";
-          const result = db.prepare(statement).run(...(fault === "decoy" ? [movingSession] : [otherPeer, movingSession]));
-          expect(result.changes).toBe(1);
+          db.raw.transaction(() => {
+            db.prepare("UPDATE roam_meta SET importing=1 WHERE id=1").run();
+            // Identity is immutable under UPDATE. Model a corrupt replica while leaving the cursor committed.
+            expect(db.prepare("DELETE FROM sessions WHERE id=?").run(movingSession).changes).toBe(1);
+            if (fault === "wrong origin") db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(movingSession, otherPeer);
+            db.prepare("UPDATE roam_meta SET importing=0 WHERE id=1").run();
+          }).immediate();
           edited = true;
-        });
+        }); } catch (error) { editFailure = error; throw error; }
       }
     }
     return reply;
   });
-  expect(await f.relocate()).toMatchObject({ ok: false, home: { state: "moving", epoch: 2 }, refusal: { code: "install-failed" } });
+  const result = await f.relocate();
+  if (editFailure) throw editFailure;
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, home: { state: "moving", epoch: 2 }, refusal: { code: "install-failed" } });
   expect(edited).toBe(true);
   expect(f.launches).toEqual([]);
 });
@@ -97,10 +124,10 @@ it("rejects an unrelated repo key, wrong moving epoch, and wrong hub for a keyed
   ensurePrivateStoreLink(f.box.db, rogue, receiver);
   const refusals: unknown[] = [];
   f.hooks(async (input, run) => {
-    const move = (input as unknown as { move?: { hubMachineId: string; moveId: string; movingEpoch: number } }).move;
-    if (input.kind === "data" && input.operation.kind === "cursor" && move && !refusals.length) {
+    if (input.kind === "data" && input.operation.kind === "cursor" && input.move && !refusals.length) {
+      const { move } = input;
       for (const [args, context] of [
-        [{ ...input.operation.args, storeKey: rogue }, move],
+        [{ ...input.operation.args, storeKey: rogue }, { ...move, storeKey: rogue }],
         [input.operation.args, { ...move, movingEpoch: move.movingEpoch + 1 }],
         [input.operation.args, { ...move, hubMachineId: otherPeer }],
       ] as const) {
@@ -109,15 +136,135 @@ it("rejects an unrelated repo key, wrong moving epoch, and wrong hub for a keyed
     }
     return run();
   });
-  expect(await f.relocate()).toMatchObject({ ok: true });
+  const moved = await f.relocate();
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true });
   expect(refusals).toHaveLength(3);
   for (const reply of refusals) expect(reply).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+});
+
+// Change both rows so the new locator is itself valid. Reopening the link is
+// not enough: apply must compare it with the one pinned for this move.
+function replaceStoreLink(catalog: Db, key: StoreKey, store: Db) {
+  const stream = "44444444-4444-4444-8444-444444444444";
+  store.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run(stream);
+  expect(catalog.prepare("UPDATE roam_store_links SET stream_id=? WHERE store_key=?").run(stream, key).changes).toBe(1);
+  expect(verifyStoreLink(catalog, key).streamId).toBe(stream);
+}
+
+function holdValidatedBatch(sender: string, scope: "repo:" | "worktree:") {
+  const release = deferred();
+  let enter!: (header: BatchHeader) => void;
+  const entered = new Promise<BatchHeader>(resolve => { enter = resolve; });
+  const validate = codec.validateBatch;
+  vi.spyOn(codec, "validateBatch").mockImplementation(async (...args) => {
+    const result = await validate(...args);
+    const { header } = result;
+    if (header.senderMachine === sender && header.storeKey.startsWith(scope)) {
+      enter(header);
+      await release.promise;
+    }
+    return result;
+  });
+  return { entered, release: release.resolve };
+}
+
+function expectNoCursor(db: Db, header: BatchHeader) {
+  expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?")
+    .get(header.senderMachine, header.senderStream)).toBeUndefined();
+}
+
+it("refuses a scoped import if the receiving box link changes after admission", async () => {
+  const f = await contextRelocateFixture();
+  const gate = holdValidatedBatch(origin, "worktree:");
+  const move = f.relocate();
+  try {
+    const header = await Promise.race([gate.entered, move.then(reply => { throw new Error(JSON.stringify(reply)); })]);
+    const moving = await f.runtime.homes.read(movingSession);
+    expect(moving).toMatchObject({ machineId: origin, state: "moving", epoch: 2 });
+    f.boxStore(header.storeKey, db => replaceStoreLink(f.box.db, header.storeKey, db));
+    gate.release();
+    expect(await move).toMatchObject({ ok: false, step: "push-destination", home: moving,
+      refusal: { code: "transfer-failed" } });
+    f.boxStore(header.storeKey, db => {
+      expect(db.prepare("SELECT id FROM sessions WHERE id=?").get(movingSession)).toBeUndefined();
+      expectNoCursor(db, header);
+    });
+    expect(await f.runtime.homes.read(movingSession)).toEqual(moving);
+    expect(f.launches).toEqual([]);
+  } finally { gate.release(); await move; }
+});
+
+it("refuses a scoped pull if the hub link changes after admission", async () => {
+  const f = await contextRelocateFixture();
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  f.writeBoxMemory();
+  const gate = holdValidatedBatch(receiver, "repo:");
+  const move = f.relocate(origin);
+  try {
+    const header = await Promise.race([gate.entered, move.then(reply => { throw new Error(JSON.stringify(reply)); })]);
+    const moving = await f.runtime.homes.read(movingSession);
+    expect(moving).toMatchObject({ machineId: receiver, state: "moving", epoch: 4 });
+    replaceStoreLink(f.hub.db, header.storeKey, f.repo);
+    gate.release();
+    expect(await move).toMatchObject({ ok: false, step: "pull-source", home: moving,
+      refusal: { code: "store-link-conflict" } });
+    expect(f.repo.prepare("SELECT uuid FROM memory WHERE uuid='box-memory'").get()).toBeUndefined();
+    expectNoCursor(f.repo, header);
+    expect(await f.runtime.homes.read(movingSession)).toEqual(moving);
+    expect(f.launches).toEqual([receiver]);
+  } finally { gate.release(); await move; }
+});
+
+it.each(["cursor", "foreign locator", "revoked policy"] as const)("keeps arrival uncommitted after %s", async fault => {
+  const f = await contextRelocateFixture();
+  let installed: unknown;
+  f.hooks(async (input, run) => {
+    if (input.kind !== "install") return run();
+    if (fault === "cursor") {
+      const [cut] = input.cuts;
+      expect(cut.through).toBeGreaterThan(0);
+      f.boxStore(cut.key, db => {
+        expect(db.prepare("DELETE FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").run(cut.sender, cut.streamId).changes).toBe(1);
+      });
+    }
+    if (fault === "revoked policy") f.approve({ freeBytesFloor: 1 });
+    installed = await run();
+    if (fault === "foreign locator") {
+      const reply = installed as { ok: true; value: { installed: { proof: { stores: [{ ino: string }] } } } };
+      expect(reply.ok).toBe(true);
+      const [store] = reply.value.installed.proof.stores;
+      store.ino = (BigInt(store.ino) + 1n).toString();
+    }
+    return installed;
+  });
+  const result = await f.relocate();
+  const code = fault === "revoked policy" ? "destination-policy-missing" : "install-failed";
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "install-destination", home: { state: "moving", epoch: 2 }, refusal: { code } });
+  expect(installed).toMatchObject(fault === "foreign locator" ? { ok: true } : { ok: false, refusal: { code } });
+  expect(f.launches).toEqual([]);
+});
+
+it("keeps a boxed session moving while its private background writer is unresolved", async () => {
+  const f = await contextRelocateFixture();
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  const project = resolveProjectReadOnlyIn(f.box.db, f.arrival, movingSession);
+  const jobId = "20261201T000000Z-deadbeef";
+  const job = join(paths.scratch("project", project), "bg", jobId);
+  mkdirSync(job, { mode: 0o700, recursive: true });
+  writeFileSync(join(job, "job.json"), JSON.stringify({ schema: 1, id: jobId, ownerSessionId: movingSession,
+    argv: ["fixture-job"] }), { mode: 0o600 });
+  const reply = await f.relocate(origin);
+  expect(reply, JSON.stringify(reply)).toMatchObject({ ok: false, step: "stop-source", home: { state: "moving", machineId: receiver },
+    refusal: { code: "session-busy", message: expect.stringContaining(jobId) } });
+  expect(f.membership(true)).toEqual({ epoch: 3, state: "active" });
+  expect(f.launches).toEqual([receiver]);
+  expect(readdirSync(f.arrival)).toEqual([]);
 });
 
 const hub = "11111111-1111-4111-8111-111111111111" as MachineId;
 const box = "22222222-2222-4222-8222-222222222222" as MachineId;
 const id = "33333333-3333-4333-8333-333333333333" as SessionId;
-function checkpoint(): RelocateCheckpoint {
+function checkpoint(): RelocateCheckpoint & { plan: LegacyRelocatePlan } {
   const source = {sessionId:id,machineId:hub,epoch:1,moveId:null,updatedAt:1,state:"running" as const,destination:null};
   const placement = {sessionId:id,machineId:hub,repoKey:"repo",workspaceId:"workspace",repository:"/source",cwd:"/source/sub",file:"/sessions/source.jsonl",stores:["global" as const],historyMachine:hub};
   return {plan:{moveId:"v0-journal" as RelocateId,source,sourcePlacement:placement,destinationPlacement:{...placement,machineId:box,repository:"/destination",cwd:"/destination/sub",file:"/sessions/destination.jsonl"},destinationPrerequisites:[],startedAt:1},completed:["check"],captured:null,installed:null,terminal:null,result:null};
@@ -361,21 +508,37 @@ describe("relocate adapters", () => {
     expect(received).toMatchObject({version:1,kind:"confirm",exact:true,home,placement});
     expect(await adapters.ports.confirmPending(home,placement)).toMatchObject(expected);
   });
-  it("authorizes a revisit past a stale moving replica but rejects newer homes",async()=>{
-    const f=adapterFixture(),source=await inspectLocalSource(id,f.options);if(!source.ok)throw new Error("source missing");
-    const target=createReplica("global",box);fixtures.push(target);
-    target.db.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)").run(f.root);
-    f.options={...f.options,root:target.root,globalDb:target.db,journal:openJournal(join(target.root,"journal.db")),config:{...f.options.config,machineId:box,role:"box"}};
-    const plan={...checkpoint().plan,source:{...checkpoint().plan.source,epoch:9},sourcePlacement:source.value.placement,destinationPlacement:{...source.value.placement,machineId:box}};
-    const stale={...plan.source,machineId:box,epoch:8,state:"moving" as const,destination:hub,moveId:"v0-prior" as RelocateId};
-    f.options.homes.read=async()=>stale;
-    expect(await handleRelocateAgent({version:1,kind:"authorize",plan},f.options)).toEqual({ok:true,value:{version:1}});
-    expect(await f.options.homes.read(id)).toEqual(stale);
-    expect(await handleRelocateAgent({version:1,kind:"data",operation:{id:"stale-home-inventory",machineId:box,expectedEpoch:null,kind:"inventory",args:{storeKey:"worktree:fixture-repo:fixture-workspace"}}},f.options)).toMatchObject({ok:true});
-    f.options.homes.read=async()=>({...stale,epoch:9});
-    expect(await handleRelocateAgent({version:1,kind:"authorize",plan},f.options)).toMatchObject({ok:false,refusal:{code:"home-conflict"}});
-    f.options.homes.read=async()=>({...stale,epoch:11});
-    expect(await handleRelocateAgent({version:1,kind:"authorize",plan},f.options)).toMatchObject({ok:false,refusal:{code:"home-conflict"}});
+  it("selects a revisit on a stale replica but authorizes only the exact moving home", async () => {
+    const f = await contextRelocateFixture();
+    const first = await f.prepare("v0-00000000-0000-4000-8000-000000000001" as RelocateId);
+    const priorMoving = contextMovingHome(first);
+    // The folder was claimed, but only the hub has settled that attempt.
+    // Seed these home generations directly: this case tests selection and authorization, not batch exchange.
+    expect(await f.runtime.homes.compareAndSwap(first.source, priorMoving)).toMatchObject({ kind: "applied" });
+    const settled = { ...first.source, epoch: 3, moveId: first.moveId, updatedAt: first.startedAt };
+    expect(await f.runtime.homes.compareAndSwap(priorMoving, settled)).toMatchObject({ kind: "applied" });
+    const priorHome = { ...priorMoving, machineId: receiver, destination: origin };
+    f.writeBoxHome(priorHome);
+    const chosen = await f.prepare("v0-00000000-0000-4000-8000-000000000002" as RelocateId);
+    const selected = f.calls.findLast(({ input }) => input.kind === "destination")!.input;
+    expect(selected).toMatchObject({ kind: "destination", target: { expectedEpoch: 3 } });
+    expect(chosen.destinationPlacement.cwd).toBe(f.arrival);
+    expect(await f.target.homes.read(movingSession)).toEqual(priorHome);
+    const moving = contextMovingHome(chosen);
+    const request = { version: 1, kind: "authorize", hubMachineId: origin, plan: { ...chosen,
+      sourcePlacement: { ...chosen.sourcePlacement, nativeOrigin: null } } };
+    expect(await f.boxCall(request)).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+    f.writeBoxHome(moving);
+    expect(await f.boxCall({ ...request, hubMachineId: otherPeer })).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+    expect(await f.boxCall(request)).toMatchObject({ ok: true, value: { version: 1, links: [
+      { key: chosen.destinationPlacement.stores[0], machineId: receiver }, { key: chosen.destinationPlacement.stores[1], machineId: receiver },
+    ] } });
+    expect(await f.target.homes.read(movingSession)).toEqual(moving);
+    for (const epoch of [moving.epoch, moving.epoch + 2]) {
+      f.writeBoxHome({ ...priorHome, epoch });
+      expect(await f.boxCall(selected)).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+      expect(await f.boxCall(request)).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+    }
   });
   it("remote forced activation first delivers the authoritative home",async()=>{
     const f=adapterFixture(),global=createReplica("global",box),repo=createReplica("repo",box),worktree=createReplica("worktree",box);fixtures.push(global,repo,worktree);
@@ -419,17 +582,34 @@ describe("relocate adapters", () => {
     f.worktree.db.prepare("DELETE FROM roam_sessions").run();expect((await inspectLocalSource(id,f.options)).ok).toBe(false);
     f.global.db.prepare("DELETE FROM roam_locations").run();expect(await inspectLocalSource(id,f.options)).toMatchObject({ok:false,refusal:{code:"session-not-found"}});
   });
-  it.each(["check", "private seed"])("reports retryable capture contention through %s", async route => {
-    const f=adapterFixture(), source=await inspectLocalSource(id,f.options);
-    if(!source.ok)throw new Error(JSON.stringify(source));
-    vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
-    f.worktree.db.prepare("INSERT INTO runs (id,session_id,agent,status,task) VALUES ('busy-run',?,'worker','running',?)")
-      .run(id,"x".repeat(16*1024*1024+1));
-    const result=route === "check"
-      ? await createRelocateAdapters(f.options).ports.check({sessionId:id,destinationMachine:hub},checkpoint().plan.source,"v0-busy" as RelocateId)
-      : await handleRelocateAgent({version:1,kind:"seed",placement:source.value.placement,epoch:1},f.options);
-    expect(result).toMatchObject({ok:false,refusal:{code:"session-busy",nextStep:"Close running subagents, then rerun relocate."}});
-    expect(f.worktree.db.prepare("SELECT * FROM roam_seed_progress").all()).toEqual([]);
+  it.each(["local Stop", "private Stop"])("reports retryable capture contention through %s", async route => {
+    const f = await contextRelocateFixture();
+    const away = route === "private Stop";
+    if (away) expect(await f.relocate()).toMatchObject({ ok: true });
+    // The first seed has a fixed 16 MiB ceiling independent of the transfer target.
+    // Make only the unseeded row oversized.
+    const seedCeiling = 16 * 1024 * 1024;
+    function oversizeUnseededSession(db: Db) {
+      db.raw.transaction(() => {
+        db.prepare("UPDATE roam_meta SET importing=1 WHERE id=1").run();
+        db.prepare("DELETE FROM roam_seed_progress WHERE session_id=?").run(movingSession);
+        db.prepare("DELETE FROM roam_versions WHERE entity='sessions' AND row_key=?").run(movingSession);
+        db.prepare("UPDATE sessions SET name=? WHERE id=?").run("x".repeat(seedCeiling + 1), movingSession);
+        db.prepare("UPDATE roam_meta SET importing=0 WHERE id=1").run();
+      }).immediate();
+    }
+    if (away) f.withPiStores(true, oversizeUnseededSession, true);
+    else oversizeUnseededSession(f.project);
+    const expected = { ok: false, refusal: { code: "session-busy", nextStep: "Close running subagents, then rerun relocate." } };
+    let privateStop: unknown;
+    f.hooks(async (input, run) => {
+      const result = await run();
+      if (input.kind === "stop") privateStop = result;
+      return result;
+    });
+    expect(await f.relocate(away ? origin : receiver)).toMatchObject({ ...expected, step: "stop-source", home: { state: "moving" } });
+    if (away) expect(privateStop).toMatchObject(expected);
+    f.withPiStores(away, db => expect(db.prepare("SELECT * FROM roam_seed_progress WHERE session_id=?").all(movingSession)).toEqual([]));
   });
   it("source is seeded while active and not during final pull",async()=>{
     const f=adapterFixture(),result=await inspectLocalSource(id,f.options);
@@ -450,52 +630,66 @@ describe("relocate adapters", () => {
     f.global.db.prepare("UPDATE roam_repo_maps SET worktree_command_json=NULL").run();await f.options.git.run(f.root,["git","config","core.sparseCheckout","true"]);expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"unsupported-workspace"}});
     await f.options.git.run(f.root,["git","config","core.sparseCheckout","false"]);f.global.db.prepare("DELETE FROM roam_repo_maps").run();expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"repo-unmapped"}});
   });
-  it("incoming worktree rows arrive before checkout install",async()=>{
-    const f=adapterFixture(),global=createReplica("global",box),repo=createReplica("repo",box);fixtures.push(global,repo);
-    const repository=join(global.root,"repo");execFileSync("git",["clone",f.root,repository],{stdio:"pipe"});
-    global.db.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)").run(repository);writeLocal(global.db,"mapping-redirect",repo.storeKey,repo.db.raw.name);
-    const peer:Peer={machineId:box,alias:"peer",node:"node",pi:"pi",cli:"cli",core:"core",globalRoot:global.root};f.options.config={...f.options.config,peers:[peer]};
-    const localSource=await inspectLocalSource(id,f.options);if(!localSource.ok)throw new Error(JSON.stringify(localSource));
-    const destination:RelocateAdapterOptions={...f.options,root:global.root,globalDb:global.db,config:{...f.options.config,role:"box",machineId:box,peers:[{...peer,machineId:hub,globalRoot:f.options.root}]},journal:openJournal(join(global.root,"journal.db"))};
-    const localDestination=await inspectLocalDestination(localSource.value.placement,"sub",destination);if(!localDestination.ok)throw new Error(JSON.stringify(localDestination));
-    const plan={moveId:"v0-incoming" as RelocateId,source:checkpoint().plan.source,sourcePlacement:localSource.value.placement,destinationPlacement:localDestination.value.placement,destinationPrerequisites:[localDestination.value.head],startedAt:1};
-    const moving={...plan.source,state:"moving" as const,epoch:2,moveId:plan.moveId,destination:box};f.options.homes.read=destination.homes.read=async()=>moving;f.options.homes.list=destination.homes.list=async()=>[moving];
-    await seedLocalPlacement(localSource.value.placement,1,f.options);f.global.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?,?,2,?,1)").run(id,hub,plan.moveId);
-    f.worktree.db.prepare("UPDATE roam_sessions SET state='frozen'").run();
-    const raw:Transport={...f.options.transport,exec:async(_peer,argv,options)=>{
-      if(argv[1]==="agent")return Buffer.from(JSON.stringify(await handleRelocateAgent(JSON.parse(options.stdin!.toString()),destination)));
-      if(argv[1]==="artifact"){const result=await handleRelocateAgent({version:1,kind:"artifact",sourceMachine:hub,input:JSON.parse(argv[3]),bytes:options.stdin?.toString("base64")??null},destination);if(!result.ok)throw new Error(JSON.stringify(result));return Buffer.from(JSON.stringify((result.value as {wire:unknown}).wire));}
-      throw new Error("unexpected private command");
-    },read:async(_peer,file)=>readFileSync(file)};
-    f.options.transport=raw;
-    const stores=createStorePort(f.options.config,f.global.db);fixtures.push(stores);
-    const sync=createSync({config:f.options.config,globalDb:f.global.db,transport:createV0SyncTransport(raw),journal:f.options.journal,clock:f.options.clock,stores});f.options.sync=sync;
-    const adapters=createRelocateAdapters(f.options),captured=await captureLocalSession(plan,f.options,async()=>({kind:"free"}));if(!captured.ok)throw new Error(JSON.stringify(captured));
-    const sourceBytes=readFileSync(join(f.root,"file.txt")),targetBytes=readFileSync(join(repository,"file.txt"));
-    expect(await adapters.ports.pushDestination(plan,captured.value)).toEqual({ok:true,value:undefined});
-    const key="worktree:fixture-repo:fixture-workspace" as const;
-    expect(existsSync(replicaPath(global.db,key))).toBe(true);expect(existsSync(join(localDestination.value.placement.cwd,".."))).toBe(false);
-    const incoming=createStorePort(destination.config,global.db,{unmappedWorktree:key});
-    try{expect(incoming.openStore(key).db.prepare("SELECT id FROM sessions WHERE id=?").all(id)).toEqual([{id}]);}finally{incoming.close();}
-    expect(await handleRelocateAgent({version:1,kind:"data",operation:{id:"unrelated",machineId:box,expectedEpoch:null,kind:"inventory",args:{storeKey:"worktree:unrelated:other"}}},destination)).toMatchObject({ok:false,refusal:{code:"repo-unmapped"}});
-    expect(readFileSync(join(f.root,"file.txt"))).toEqual(sourceBytes);expect(readFileSync(join(repository,"file.txt"))).toEqual(targetBytes);
-    const checkout=join(localDestination.value.placement.cwd,"..");execFileSync("git",["-C",repository,"worktree","add","--detach",checkout],{stdio:"pipe"});
-    await mapWorkspace(global.db,{repoKey:"fixture-repo",workspaceId:"fixture-workspace",path:checkout});
-    const attached=createStorePort(destination.config,global.db);try{expect(attached.openStore(key).db.prepare("SELECT id FROM sessions WHERE id=?").all(id)).toEqual([{id}]);}finally{attached.close();}
-    await adapters.dispose();sync.stop();await sync.drain();
+  it("imports the worktree row before install without creating a checkout", async () => {
+    const f = await contextRelocateFixture();
+    writeFileSync(join(f.cwd, "source-only.txt"), "not moved\n");
+    let checked = false, checkFailure: unknown;
+    f.hooks(async (input, run) => {
+      if (input.kind === "install") try {
+        expect(readdirSync(f.arrival)).toEqual([]);
+        expect(f.launches).toEqual([]);
+        expect(await f.runtime.homes.read(movingSession)).toMatchObject({ state: "moving", epoch: 2 });
+        f.withPiStores(true, db => expect(db.prepare("SELECT id,origin_machine FROM sessions WHERE id=?").get(movingSession))
+          .toEqual({ id: movingSession, origin_machine: origin }));
+        const earlyActivation = { version: 1, kind: "activate", home: input.home, placement: input.plan.destinationPlacement };
+        expect(await f.boxCall(earlyActivation)).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+        expect(f.membership(true)).toEqual({ epoch: input.plan.source.epoch, state: "retired" });
+        const unrelated = { version: 1, kind: "data", operation: { id: "unrelated", machineId: receiver, expectedEpoch: null,
+          kind: "inventory", args: { storeKey: "worktree:unrelated:other" } } };
+        expect(await f.boxCall(unrelated)).toMatchObject({ ok: false, refusal: { code: "repo-unmapped" } });
+        checked = true;
+      } catch (error) { checkFailure = error; throw error; }
+      return run();
+    });
+    const result = await f.relocate();
+    if (checkFailure) throw checkFailure;
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true });
+    expect(checked).toBe(true);
+    expect(readdirSync(f.arrival)).toEqual([]);
+    expect(readFileSync(join(f.cwd, "source-only.txt"), "utf8")).toBe("not moved\n");
+    // Cloning later cannot choose a different DB for this session.
+    const projectPath = f.withPiStores(true, db => db.raw.name);
+    await f.git(f.arrival, "init", "-b", "main");
+    f.withPiStores(true, db => {
+      expect(db.raw.name).toBe(projectPath);
+      expect(db.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(movingSession)).toBe(movingSession);
+    });
+    expect(readdirSync(f.arrival)).toEqual([".git"]);
   });
-  it("remote prerequisites are advertised only when source objects exist",async()=>{
-    const f=adapterFixture(),head=(await f.options.git.run(f.root,["git","rev-parse","HEAD"])).toString().trim();
-    expect(await handleRelocateAgent({version:1,kind:"prerequisite",sessionId:id,candidate:head},f.options)).toMatchObject({ok:true,value:{version:1,available:true}});
-    expect(await handleRelocateAgent({version:1,kind:"prerequisite",sessionId:id,candidate:"0".repeat(40)},f.options)).toMatchObject({ok:true,value:{version:1,available:false}});
+  it("does not advertise Git prerequisites, even if the source commit exists", async () => {
+    const f = await contextRelocateFixture();
+    await f.git(f.cwd, "init", "-b", "main");
+    await f.git(f.cwd, "commit", "--allow-empty", "-m", "Fixture base");
+    const head = (await f.git(f.cwd, "rev-parse", "HEAD")).toString().trim();
+    for (const candidate of [head, "0".repeat(40)]) {
+      expect(await handleRelocateAgent({ version: 1, kind: "prerequisite", sessionId: movingSession, candidate }, f.runtime.options))
+        .toMatchObject({ ok: false, refusal: { code: "invalid-arguments" } });
+    }
+    expect(await f.relocate()).toMatchObject({ ok: true });
+    expect(f.artifactKinds()).toEqual(["session"]);
   });
-  it("refuses stopped-source seeding without reactivating frozen membership",async()=>{
-    const f=adapterFixture(),source=await inspectLocalSource(id,f.options);if(!source.ok)throw new Error("source missing");
-    f.worktree.db.prepare("UPDATE roam_sessions SET state='frozen'").run();f.options.homes.read=async()=>({...checkpoint().plan.source,state:"stopped"});
-    expect(await handleRelocateAgent({version:1,kind:"seed",placement:source.value.placement,epoch:1,allowStopped:true},f.options)).toEqual({ok:false,refusal:{
-      code:"home-conflict",message:"A stopped source cannot be seeded.",nextStep:"Retry spider roam relocate with the same session and target.",
-    }});
-    expect(f.worktree.db.prepare("SELECT epoch,state FROM roam_sessions").get()).toEqual({epoch:1,state:"frozen"});
+  it("refuses the old seed RPC and moves a stopped source without reactivation", async () => {
+    const f = await contextRelocateFixture({ stopped: true });
+    const out = await f.relocate();
+    expect(out).toMatchObject({ ok: true, value: { home: { state: "stopped", epoch: 4 } } });
+    if (!out.ok || out.value.home.state !== "stopped") throw new Error("Expected a stopped home");
+    const placement = await f.target.adapters.ports.locate(receiver, movingSession);
+    expect(placement).toMatchObject({ ok: true, value: { version: 1 } });
+    if (!placement.ok) throw new Error("Expected linked placement");
+    expect(await f.boxCall({ version: 1, kind: "seed", placement: placement.value, epoch: 4, allowStopped: true }))
+      .toMatchObject({ ok: false, refusal: { code: "invalid-arguments" } });
+    expect(f.membership(true)).toEqual({ epoch: 4, state: "frozen" });
+    expect(f.launches).toEqual([]);
   });
   it("private data handler excludes legacy move and recovery",async()=>{
     const f=adapterFixture();
@@ -511,30 +705,31 @@ describe("relocate adapters", () => {
     let observed:unknown=wanted;
     f.options.transport.exec=async(_peer,_argv,options)=>{const input=JSON.parse(options.stdin!.toString());expect(input.kind).toBe("home");return Buffer.from(JSON.stringify({ok:true,value:{version:1,home:observed}}));};
     f.options.homes.read=async()=>wanted;
+    f.options.sync.syncGlobal = async () => {};
     const adapters=createRelocateAdapters(f.options);
     expect(await adapters.ports.publishHome(wanted,hub)).toEqual({ok:true,value:undefined});
-    for(const delta of [{epoch:1},{state:"running",destination:null},{destination:hub},{moveId:"v0-other"},{machineId:box},{sessionId:"other"}]){
+    for(const delta of [{epoch:1},{updatedAt:2},{state:"running",destination:null},{destination:hub},{moveId:"v0-other"},{machineId:box},{sessionId:"other"}]){
       observed={...wanted,...delta};expect(await adapters.ports.publishHome(wanted,box)).toMatchObject({ok:false,refusal:{code:"sync-failed"}});
     }
     observed=wanted;expect(await adapters.ports.publishHome(wanted,box)).toEqual({ok:true,value:undefined});await adapters.dispose();
   });
-  it("factory preflight refuses unreachable or unprovisioned destinations without effects",async()=>{
-    const f=adapterFixture(),peer:Peer={machineId:box,alias:"peer",node:"node",pi:"pi",cli:"cli",core:"core",globalRoot:"/peer"};f.options.config={...f.options.config,peers:[peer]};
-    const adapters=createRelocateAdapters(f.options);
-    expect(await adapters.ports.initialSource(id)).toEqual({ok:true,value:hub});
-    f.options.transport.resolve=async()=>{throw new Error("unreachable");};
-    expect(await adapters.ports.check({sessionId:id,destinationMachine:box},checkpoint().plan.source,"v0-check" as RelocateId)).toMatchObject({ok:false,refusal:{code:"destination-unreachable"}});
-    f.options.transport.resolve=async p=>p;f.options.transport.exec=async()=>Buffer.from(JSON.stringify({ok:true,value:{version:1,machineId:box,pi:false,spider:true}}));
-    expect(await adapters.ports.check({sessionId:id,destinationMachine:box},checkpoint().plan.source,"v0-check" as RelocateId)).toMatchObject({ok:false,refusal:{code:"destination-not-provisioned"}});
-    const calls: string[] = [];
-    f.options.transport.exec = async (_peer, _argv, options) => {
-      calls.push(JSON.parse(options.stdin!.toString()).kind);
-      return Buffer.from(JSON.stringify({ok:true,value:{version:1,machineId:box,pi:true,spider:true}}));
-    };
-    expect(await adapters.ports.check({sessionId:id,destinationMachine:box},checkpoint().plan.source,"v0-check" as RelocateId))
-      .toMatchObject({ok:false,refusal:{code:"destination-not-provisioned",nextStep:expect.stringContaining("Update roaming on the destination")}});
-    expect(calls).toEqual(["hello"]);
-    expect(f.options.journal.read("v0-check")).toEqual([]);await adapters.dispose();
+  it("factory preflight refuses unreachable and unprovisioned destinations without effects", async () => {
+    const f = await contextRelocateFixture();
+    const options = f.runtime.options, resolve = options.transport.resolve;
+    expect(await f.runtime.adapters.ports.initialSource(movingSession)).toEqual({ ok: true, value: origin });
+    options.transport.resolve = async () => { throw new Error("unreachable"); };
+    try { expect(await f.relocate()).toMatchObject({ ok: false, refusal: { code: "destination-unreachable" } }); }
+    finally { options.transport.resolve = resolve; }
+    f.hooks(async (input, run) => input.kind === "hello" ? { ok: true, value: { version: 1, machineId: receiver, pi: false,
+      spider: true, contextOnlyMove: 1 } } : run());
+    expect(await f.relocate()).toMatchObject({ ok: false, refusal: { code: "destination-not-provisioned" } });
+    f.hooks(undefined);
+    f.oldBox();
+    expect(await f.relocate()).toMatchObject({ ok: false, refusal: { code: "destination-upgrade-required",
+      nextStep: "Upgrade the destination box to a release that supports context-only moves, then retry." } });
+    expect(f.calls.map(({ input }) => input.kind)).toEqual(["hello", "hello"]);
+    expect(await f.runtime.homes.read(movingSession)).toBeNull();
+    expect(f.arrivalExists()).toBe(false);
   });
   it("v0 sync uses data-only private dispatch", async () => {
     const calls: {argv:readonly string[];options:unknown}[] = [];

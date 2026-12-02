@@ -6,7 +6,10 @@ import type { StoreKey } from "@spider/db-core/roam/types";
 import { groupHasLiveMembers, readManifestSafe, readReceiptSafe } from "../../../context/src/background-job";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { ensurePrivateDirectory } from "@spider/herdr/jobs/store";
-import type { RelocateAdapterOptions, SessionId } from "./types";
+import { openDbReadOnly, paths } from "@spider/db-core";
+import { openLinkedStore } from "@spider/db-core/roam/store-links";
+import { contextStoreLinks } from "./context-placement";
+import type { PlacementV1, RelocateAdapterOptions, SessionId } from "./types";
 
 export async function localWriterBlockers(id: SessionId, checkout: string, stores: readonly StoreKey[], options: RelocateAdapterOptions): Promise<readonly string[]> {
   // An ordinary local project's run rows need not exist in its replica yet.
@@ -22,6 +25,17 @@ export async function localWriterBlockers(id: SessionId, checkout: string, store
   }
   blockers.push(...(await inspectLocalBackgroundJobs(id, checkout)).map(job => job.description));
   return [...new Set(blockers)];
+}
+
+export async function contextWriterBlockers(placement: PlacementV1, options: RelocateAdapterOptions): Promise<readonly string[]> {
+  const { project, links } = contextStoreLinks(placement, options), id = placement.sessionId;
+  const db = openLinkedStore(options.globalDb, links[0], openDbReadOnly);
+  let runs: { id: string; pid: number | null }[];
+  try {
+    runs = db.prepare(`SELECT r.id,r.pid FROM runs r WHERE r.session_id=? AND r.status IN ('queued','running','paused') AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as typeof runs;
+  } finally { db.close(); }
+  const jobs = await inspectBackgroundScratch(id, paths.scratch("project", project), true);
+  return [...runs.map(run => run.pid ? `PID ${run.pid} (pi)` : `subagent run ${safeName(run.id)} (pi; no PID yet)`), ...jobs.map(job => job.description)];
 }
 
 function safeName(value: string): string { return value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 96); }
@@ -45,7 +59,10 @@ interface BackgroundJobEvidence {
 
 /** Only live or unverified jobs. Their PIDs can exclude trees, never identify a signal target. */
 export async function inspectLocalBackgroundJobs(id: SessionId, checkout: string, strict = false): Promise<readonly BackgroundJobEvidence[]> {
-  const directory = join(checkout, ".spider", "scratch", "bg");
+  return inspectBackgroundScratch(id, join(checkout, ".spider", "scratch"), strict);
+}
+export async function inspectBackgroundScratch(id: SessionId, scratch: string, strict: boolean): Promise<readonly BackgroundJobEvidence[]> {
+  const directory = join(scratch, "bg");
   if (strict) {
     try { await ensurePrivateDirectory(directory, true); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }

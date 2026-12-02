@@ -11,6 +11,15 @@ const protocol = (effects: string[]) => effects.filter(e => !e.startsWith("save-
 afterEach(assertSafeHistories);
 
 describe("relocate", () => {
+  it.each([source, destination])("honors the first-home fence when relocating a fresh session to %s", async target => {
+    const s = state(); s.home = null;
+    const p = ports(s);
+    expect(await relocate({ ...request, destinationMachine: target }, {
+      ...p, async initializeMoveHome() { throw new Error("First home is fenced"); },
+    })).toMatchObject({ ok: false, home: null });
+    expect(s.home).toBeNull();
+  });
+
   it("records the elapsed work for each step of a first move", async () => {
     const s = state(); s.home = null;
     const p = ports(s);

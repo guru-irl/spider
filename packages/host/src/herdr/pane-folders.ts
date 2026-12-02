@@ -3,7 +3,8 @@
 import { PANE_ENDPOINT_BOOTSTRAP } from '../../../herdr/src/panes/bootstrap.js';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, posix, relative, resolve, sep, win32 } from 'node:path';
-import type { Db } from '@spider/db-core';
+import { resolveProjectReadOnlyIn, type Db } from '@spider/db-core';
+import { hasStoreLinkSchema, readFolderAssociation, verifyAssociatedFolder, type FolderAssociation } from '@spider/db-core/roam/store-links';
 import { resolveWorkspace } from '@spider/db-core/roam/repo-map';
 import type { CoreId, CoreIdentity, HcArgvClient } from '../../../herdr/src/contracts.js';
 import { HerdrError, parseJson } from '../../../herdr/src/client/parse.js';
@@ -63,12 +64,18 @@ function inside(root: string, child: string): boolean {
   const suffix = relative(root, child); return suffix !== '..' && !suffix.startsWith('..' + sep) && !isAbsolute(suffix);
 }
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT' || (error as NodeJS.ErrnoException).code === 'ENOTDIR'; }
-/** Read the existing roaming workspace map; this never creates a mapping or a database. */
+const hasLegacyMaps = (db: Db) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_workspace_maps'").get();
+function proveLinkedFolder(db: Db, folder: FolderAssociation): void {
+  verifyAssociatedFolder(folder);
+  const resolved = resolveProjectReadOnlyIn(db, folder.path);
+  if (resolved.storeKeys?.worktree !== folder.worktreeKey || resolved.storeKeys.repo !== folder.repoKey)
+    throw new HerdrError('pane-folder-unavailable', 'The linked folder stores do not match');
+}
+/** Read local associations or retained legacy maps; never create a folder or store. */
 export function createSourcePaneFolderPorts(openGlobal: () => Db | undefined): SourcePaneFolders {
   const withDb = async <T>(fallback: T, read: (db: Db) => Promise<T>): Promise<T> => {
     const db = openGlobal(); if (!db) return fallback;
     try {
-      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_workspace_maps'").get()) return fallback;
       return await read(db);
     } finally { db.close(); }
   };
@@ -76,7 +83,15 @@ export function createSourcePaneFolderPorts(openGlobal: () => Db | undefined): S
     async locateFolder(cwd) {
       panePath(cwd);
       return withDb(null, async db => {
+        const linked = readFolderAssociation(db, cwd);
         const current = await realpath(cwd);
+        if (linked) {
+          proveLinkedFolder(db, linked);
+          if (!inside(linked.path, current)) throw new HerdrError('invalid-pane-folder', 'Resolved folder is outside its association');
+          return { repoKey: linked.repoKey.slice(5), workspaceId: linked.worktreeKey.slice(linked.worktreeKey.lastIndexOf(':') + 1),
+            relativeCwd: relative(linked.path, current).split(sep).join('/') };
+        }
+        if (!hasLegacyMaps(db)) return null;
         const mappings = db.prepare('SELECT repo_key,workspace_id,path FROM roam_workspace_maps').all() as { repo_key: string; workspace_id: string; path: string }[];
         const matches: PortablePaneFolder[] = [];
         for (const mapping of mappings) {
@@ -92,7 +107,22 @@ export function createSourcePaneFolderPorts(openGlobal: () => Db | undefined): S
     async resolveFolder(repoKey, workspaceId, relativeCwd) {
       paneText(repoKey); paneText(workspaceId); const parts = relativeParts(relativeCwd);
       return withDb({ cwd: null, exists: null } as { cwd: string | null; exists: boolean | null }, async db => {
-        const mapped = resolveWorkspace(db, repoKey, workspaceId); if (mapped === null) return { cwd: null, exists: null };
+        let mapped: string | null = null;
+        if (hasStoreLinkSchema(db)) {
+          const worktreeKey = `worktree:${repoKey}:${workspaceId}`, key = `repo:${repoKey}`;
+          const matches = db.prepare(`SELECT path FROM roam_folder_associations WHERE worktree_key=? AND repo_key=? ORDER BY path LIMIT 2`)
+            .pluck().all(worktreeKey, key) as string[];
+          if (matches.length > 1) throw new HerdrError('pane-folder-unavailable', 'More than one folder has these linked stores');
+          if (matches.length === 1) {
+            const linked = readFolderAssociation(db, matches[0]);
+            if (!linked || linked.path !== matches[0] || linked.worktreeKey !== worktreeKey || linked.repoKey !== key)
+              throw new HerdrError('pane-folder-unavailable', 'The linked folder mapping changed');
+            proveLinkedFolder(db, linked);
+            mapped = linked.path;
+          }
+        }
+        mapped ??= hasLegacyMaps(db) ? resolveWorkspace(db, repoKey, workspaceId) : null;
+        if (mapped === null) return { cwd: null, exists: null };
         panePath(mapped); const cwd = resolve(mapped, ...parts);
         if (!inside(resolve(mapped), cwd)) throw new HerdrError('invalid-pane-folder', 'Folder escapes its workspace');
         try {

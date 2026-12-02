@@ -4,6 +4,9 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { getBinding, openDbReadOnly, projectRoot } from "@spider/db-core";
+import { realpathSync } from "node:fs";
+import { openLinkedStore } from "@spider/db-core/roam/store-links";
+import { contextStoreLinks, localContextPlacement } from "./context-placement";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
 import { discoverOrdinarySource } from "./ordinary-source";
 import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalog";
@@ -13,7 +16,7 @@ import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roa
 import { inspectSession } from "../session-file";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { createStorePort } from "../stores";
-import { parsePlacement, object, text, readInstalledPlacement, errorDiagnostic, type Diagnostic } from "./journal";
+import { parseLegacyPlacement, parsePlacement, parseArrivalProof, object, text, readInstalledPlacement, errorDiagnostic, type Diagnostic } from "./journal";
 import { homedir } from "node:os";
 import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
 import { inspectIdLock, claimIdLock, bootIdChanged, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
@@ -32,10 +35,10 @@ import { createLocalStop, queueStopMode } from "./local-stop";
 import type { StopMode, StopObservation } from "./session-stop-types";
 import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
-import type { MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, StoppedHome, SupervisorEntry, V0Result, RelocatePlan } from "./types";
+import type { MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, StoppedHome, SupervisorEntry, V0Result, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1 } from "./types";
 import { refusal } from "./remote";
 import { insideDirectory, isPiTitle, localProcessTree, localGroupBlockers, locklessPiInCheckout, processName, type SessionProcessTree, type StopTreeCheck } from "./local-process";
-import { localWriterBlockers } from "./local-writers";
+import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
 import { piLaunchArgv, toolPath } from "./launch-environment";
 
 type LocalLaunch = { sessionId: string; machineId: string; epoch: number; cwd: string; file: string };
@@ -134,6 +137,7 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
     async writerBlockers(id, placement, requireCheckout) {
       const saved = placement ? undefined : readLocal<unknown>(options.globalDb,"relocate-managed",id);
       const known = placement ?? (saved === undefined ? undefined : parsePlacement(saved));
+      if (known?.version === 1) return [...await locklessPiInCheckout(known.cwd), ...await contextWriterBlockers(known, options)];
       const row = known ? undefined : options.globalDb.prepare("SELECT file,cwd,stores_json FROM roam_locations WHERE session_id=?").get(id) as {file:string|null;cwd:string|null;stores_json:string} | undefined;
       const cwd = known?.cwd ?? row?.cwd;
       if (!cwd && options.config.role === "hub") {
@@ -268,7 +272,8 @@ const terminalName = (t: LocalTerminal): string => t.pid === null ? `terminal ${
 
 /** A free lock alone cannot clear an ordinary pi or a detached Spider job. */
 export async function stopLocalSession(sessionId: SessionId, moving: MovingHome | null, io: LocalIO, clock: Clock, timeoutMs: number,
-  beforeSignal?: () => Promise<V0Result<void> | undefined>, onFailure?: (diagnostic: StopCheckDiagnostic) => void): Promise<V0Result<void>> {
+  beforeSignal?: () => Promise<V0Result<void> | undefined>, onFailure?: (diagnostic: StopCheckDiagnostic) => void,
+  placement?: PlacementV1): Promise<V0Result<void>> {
   let substep = "inspect-lock";
   let target: { pid: number; startIdentity: string | null } | null = null;
   const trace: StopTrace = {};
@@ -344,6 +349,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       target = root;
       if (observed && moving) {
         substep = "shutdown";
+        if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
         trace.shutdown = await io.shutdown({id:`${moving.moveId}-shutdown`,machineId:moving.machineId,expectedEpoch:moving.epoch,kind:"session-shutdown",args:{sessionId,moveId:moving.moveId,v0:true}});
       }
       substep = "fallback-signal";
@@ -404,8 +410,8 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     }
     target = null;
     substep = "writer-blockers";
-    const blockers = await io.writerBlockers(sessionId,undefined,moving !== null);
-    if (blockers.length) return busy(blockers, "relocate", "checkout");
+    const blockers = await io.writerBlockers(sessionId, placement, moving !== null);
+    if (blockers.length) return busy(blockers, "relocate", placement ? "session" : "checkout");
     substep = "inspect-lock";
     const held = await io.inspect(sessionId);
     if (held) return busy([`PID ${held.identity.pid} (pi)`]);
@@ -435,7 +441,7 @@ async function normalRepository(root: string, options: RelocateAdapterOptions): 
     for (let i=2;i<fields.length;i+=3) if (fields[i] === "lfs") throw new Error("LFS is unsupported");
   }
 }
-export interface LocalSource {placement:SessionPlacement;epoch:number;state:"active"|"frozen";root:string;relativeCwd:string;head:string}
+export interface LocalSource {placement:LegacySessionPlacement;epoch:number;state:"active"|"frozen";root:string;relativeCwd:string;head:string}
 export async function inspectLocalSource(id: SessionId, options: RelocateAdapterOptions, allowStopped = false): Promise<V0Result<LocalSource>> {
   try {
     const row = options.globalDb.prepare("SELECT stores_json,home_json,file,cwd FROM roam_locations WHERE session_id=?").get(id) as {stores_json:string;home_json:string|null;file:string|null;cwd:string|null}|undefined;
@@ -471,11 +477,11 @@ export async function inspectLocalSource(id: SessionId, options: RelocateAdapter
     const knownHome = row.home_json ? object(JSON.parse(row.home_json)) : null;
     const knownPlacement = readLocal<unknown>(options.globalDb,"relocate-managed",id);
     const historyMachine = knownPlacement ? parsePlacement(knownPlacement).historyMachine : typeof knownHome?.historyMachine === "string" ? knownHome.historyMachine : options.config.machineId;
-    const placement = parsePlacement({sessionId:id,machineId:options.config.machineId,repoKey,workspaceId,repository:map.path,cwd:row.cwd,file:row.file,stores:[...new Set(["global",`repo:${repoKey}`,...keys])],historyMachine});
+    const placement = parseLegacyPlacement({sessionId:id,machineId:options.config.machineId,repoKey,workspaceId,repository:map.path,cwd:row.cwd,file:row.file,stores:[...new Set(["global",`repo:${repoKey}`,...keys])],historyMachine});
     return {ok:true,value:{placement,epoch,state,root,relativeCwd,head}};
   } catch { return refusal("unsupported-workspace","The source checkout or membership could not be inspected safely."); }
 }
-export async function inspectLocalDestination(source: SessionPlacement, relativeCwd: string, options: RelocateAdapterOptions): Promise<V0Result<{placement:SessionPlacement;head:string}>> {
+export async function inspectLocalDestination(source: LegacySessionPlacement, relativeCwd: string, options: RelocateAdapterOptions): Promise<V0Result<{placement:LegacySessionPlacement;head:string}>> {
   try {
     parsePlacement(source);
     if (isAbsolute(relativeCwd) || relativeCwd.split(/[\\/]/).includes("..")) return refusal("invalid-arguments","The relative session cwd is invalid.");
@@ -493,7 +499,7 @@ export async function inspectLocalDestination(source: SessionPlacement, relative
       if (info?.isFile() && !info.isSymbolicLink() && await realpath(existing.file) === existing.file) file=existing.file;
     }
     const head = (await options.git.run(map.path,["git","rev-parse","--verify","HEAD^{commit}"])).toString().trim();
-    const placement = parsePlacement({...source,machineId:options.config.machineId,repository:map.path,cwd:join(checkout,relativeCwd),file});
+    const placement = parseLegacyPlacement({...source,machineId:options.config.machineId,repository:map.path,cwd:join(checkout,relativeCwd),file});
     return {ok:true,value:{placement,head}};
   } catch {return refusal("unsupported-workspace","The destination is not a supported normal checkout.");}
 }
@@ -524,7 +530,7 @@ export async function seedLocalPlacement(placement: SessionPlacement, epoch: num
     }
   } finally {stores.close();}
 }
-export async function captureOrdinarySource(plan: RelocatePlan, options: RelocateAdapterOptions): Promise<void> {
+export async function captureOrdinarySource(plan: LegacyRelocatePlan, options: RelocateAdapterOptions): Promise<void> {
   if (options.globalDb.prepare("SELECT 1 FROM roam_locations WHERE session_id=? AND file IS NOT NULL AND cwd IS NOT NULL").get(plan.source.sessionId)) return;
   const home = await options.homes.read(plan.source.sessionId);
   if (!home || home.state !== "moving" || home.machineId !== options.config.machineId || home.moveId !== plan.moveId || home.epoch !== plan.source.epoch + 1 || home.destination !== plan.destinationPlacement.machineId) throw new Error("Ordinary capture requires the moving home");
@@ -554,7 +560,7 @@ export function requestLocalStop(home: StoppedHome, mode: StopMode, options: Rel
 export interface LocalRuntime extends SessionMachinePorts {
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
   owner(id: SessionId, placement?: SessionPlacement): Promise<SessionOwner>;
-  stop(id: SessionId, moving?: MovingHome | null, beforeOrdinaryCapture?: boolean): Promise<V0Result<void>>;
+  stop(id: SessionId, moving?: MovingHome | null, beforeOrdinaryCapture?: boolean, placement?: PlacementV1, seedStopped?: () => Promise<void>): Promise<V0Result<void>>;
   entries(): Promise<readonly SupervisorEntry[]>;
   enforceStopped(home: StoppedHome): Promise<StopObservation>;
   observeStopped(home: StoppedHome): Promise<StopObservation>;
@@ -636,6 +642,32 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
   }
   function checkLaunchReady(home: RunningHome, placement: SessionPlacement, cwd = placement.cwd): V0Result<void> {
     const ready = {ok:true,value:undefined} as const;
+    if (placement.version === 1) {
+      try {
+        if (realpathSync(cwd) !== placement.cwd) return refusal("home-conflict", "Pi must open the installed working folder.", `Open it from ${placement.cwd}.`);
+        const known = localContextPlacement(home.sessionId, options);
+        if (known && !isDeepStrictEqual(known, placement)) return refusal("home-conflict", "The local launch differs from the saved context placement.");
+        const { links } = contextStoreLinks(placement, options);
+        const saved = home.moveId && options.journal.read(home.moveId).findLast(row => row.action === "relocate-installed");
+        if (saved) {
+          const installed = object(saved.result.installed);
+          const proof = parseArrivalProof(installed.proof, placement);
+          if (!isDeepStrictEqual(parsePlacement(installed.placement), placement) || proof.stores.some(({ cursor: _cursor, ...link }, i) => !isDeepStrictEqual(link, links[i])))
+            return refusal("home-conflict", "The installed store locators changed before launch.");
+        }
+        const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs: 1_000 }));
+        try {
+          if (db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(home.sessionId) !== placement.historyMachine)
+            return refusal("home-conflict", "The linked project no longer contains the session with its installed origin.");
+        } finally { db.close(); }
+        return ready;
+      } catch (error) {
+        const code = (error as { code?: string } | null)?.code;
+        return code?.startsWith("SQLITE_BUSY") || code?.startsWith("SQLITE_LOCKED")
+          ? refusal("start-pending", "The linked project or repo is busy.", "Try again shortly.")
+          : refusal("destination-copy-missing", "The installed context could not be verified.", "Run spider roam doctor on the destination before retrying.");
+      }
+    }
     if (!home.moveId) return ready;
     const doctor = "Run spider roam doctor on the destination before retrying.";
     const restore = "Restore the installed checkout before trying again.";
@@ -646,11 +678,11 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     // Reassignment changes the move ID without installing another copy. The
     // existing placement still names the origin on a previously used box.
     if (!installed && placement.historyMachine === home.machineId) return ready;
-    if (installed && (installed.sessionId !== home.sessionId || installed.machineId !== home.machineId ||
+    if (installed && (installed.version === 1 || installed.sessionId !== home.sessionId || installed.machineId !== home.machineId ||
         installed.repoKey !== placement.repoKey || installed.workspaceId !== placement.workspaceId || installed.cwd !== placement.cwd)) {
       return refusal("home-conflict","The launch does not match the installed session checkout.",restore);
     }
-    const expected = installed ?? placement;
+    const expected = installed?.version === undefined ? installed ?? placement : placement;
     let file: string;
     try {
       const mapped = options.globalDb.prepare("SELECT path FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?")
@@ -693,7 +725,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     try { return await withSessionState(home.sessionId,async()=>{
       if (!await runnable(home,placement)) return refusal("start-pending","The local running home does not authorize launch.");
       const {owner:current,blockers} = await inspectOwner(home.sessionId,placement);
-      if (blockers) return busy(blockers, "relocate", "checkout");
+      if (blockers) return busy(blockers, "relocate", placement.version === 1 ? "session" : "checkout");
       if (current.kind === "live") return current.terminal ? {ok:true,value:{terminal:current.terminal}} : refusal("start-pending","The running pi terminal cannot be located.");
       if (current.kind !== "free") return refusal("start-pending","A session owner or pending terminal is still present.");
       // Reread before checking readiness and starting the only spawn path.
@@ -710,6 +742,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
             throw new Error("The exact session file is still leased.");
         }
         await verifyLocalTranscript(placement, options);
+        if (placement.version === 1 && !checkLaunchReady(home, placement).ok)
+          throw new Error("The linked context changed before launch.");
         if ((await io.terminals(home.sessionId)).some(terminal => terminal.state === "live") ||
             await io.inspect(home.sessionId) || !sameManagedHome(await options.homes.read(home.sessionId), home))
           throw new Error("The session owner or home changed before the native spawn.");
@@ -739,12 +773,16 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       async function authorized() {
         const current = await options.homes.read(home.sessionId);
         return sameManagedHome(current, home) || current?.state === "moving" && current.moveId === home.moveId &&
-          current.epoch + 1 === home.epoch && (current.machineId === home.machineId || current.destination === home.machineId);
+          current.epoch + 1 === home.epoch && placement.version !== 1 && (current.machineId === home.machineId || current.destination === home.machineId);
       }
       const checkHome = async () => {
         if (!await authorized()) throw new Error("The home changed during local activation.");
       };
       if (!await authorized() || home.state !== "running" || home.destination !== null || home.machineId !== options.config.machineId || placement.machineId !== home.machineId || home.sessionId !== placement.sessionId) return refusal("home-conflict","The home does not authorize this local activation.");
+      if (placement.version === 1) {
+        const ready = checkLaunchReady(home, placement);
+        if (!ready.ok) return ready;
+      }
       const stores=createStorePort(options.config,options.globalDb);
       try { for(const key of placement.stores) if(key.startsWith("worktree:")) {
         await checkHome();
@@ -792,7 +830,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       return { ok: true, value: undefined };
     }); } catch { return refusal("install-failed", "Local stopped membership could not be frozen."); }
   }
-  async function stop(id: SessionId,moving: MovingHome|null=null,beforeOrdinaryCapture=false): Promise<V0Result<void>> {
+  async function stop(id: SessionId,moving: MovingHome|null=null,beforeOrdinaryCapture=false,placement?: PlacementV1,seedStopped?: () => Promise<void>): Promise<V0Result<void>> {
     async function checkGenericStop(): Promise<V0Result<void> | undefined> {
       // An unreadable home does not authorize a managed pi to run.
       const current = await options.homes.read(id).catch(() => null);
@@ -814,7 +852,25 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       } else {
         const blocked = await checkGenericStop(); if (blocked) return blocked;
       }
-      const stopped=await stopLocalSession(id,moving,io,options.clock,options.limits.readyMs,moving ? undefined : checkGenericStop,onFailure);if(!stopped.ok)return stopped;
+      const checkMoving = async () => {
+        if (moving && !sameManagedHome(await options.homes.read(id), moving)) return refusal("home-conflict", "The source moving home changed during Stop.");
+      };
+      const stopped=await stopLocalSession(id,moving,io,options.clock,options.limits.readyMs,
+        moving ? placement && checkMoving : checkGenericStop,onFailure,placement);if(!stopped.ok)return stopped;
+      if (placement) {
+        const changed = await checkMoving(); if (changed) return changed;
+        const { links } = contextStoreLinks(placement, options);
+        const stores = createStorePort(options.config, options.globalDb);
+        try {
+          const db = stores.openStore(links[0].key).db;
+          if (seedStopped && moving && !db.prepare("SELECT 1 FROM roam_sessions WHERE session_id=? AND epoch=? AND state='frozen'").get(id, moving.epoch - 1))
+            await seedStopped();
+          const changedBeforeFreeze = await checkMoving(); if (changedBeforeFreeze) return changedBeforeFreeze;
+          if (!moving || db.prepare("UPDATE roam_sessions SET state='frozen' WHERE session_id=? AND epoch=? AND state IN ('active','frozen')")
+              .run(id, moving.epoch - 1).changes !== 1) return unverifiedStop();
+        } finally { stores.close(); }
+        return stopped;
+      }
       const known=readLocal<unknown>(options.globalDb,"relocate-managed",id);
       const row=options.globalDb.prepare("SELECT stores_json,file,cwd FROM roam_locations WHERE session_id=?").get(id) as {stores_json:string;file:string|null;cwd:string|null}|undefined;
       // A first-time ordinary source may be cataloged by mapWorkspace before
@@ -827,6 +883,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       finally {stores.close();}
       return stopped;
     }); } catch (error) {
+      if (error instanceof SessionSeedBusy) return seedBusyRefusal(error);
       if ((error as {code?:string}|null)?.code === "lock-occupied") {
         return refusal("session-busy","Another local launch or state change is in progress for this session.","Wait for it to finish, then rerun relocate.");
       }

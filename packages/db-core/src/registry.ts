@@ -8,7 +8,7 @@ import { paths, type Scope } from "./paths";
 import { getBinding, bindSession } from "./bindings";
 import {
   containsPath, findFolderAssociation, hasFolderAssociations, hasStoreLinkSchema, isPrivateStorePath, openLinkedStore, privateStateRoot,
-  readFolderAssociation, readLocalStorePlacement, readStoreLink, StoreProofError, verifyAssociatedFolder,
+  NativeStoreFenceError, readFolderAssociation, readLocalStorePlacement, readStoreLink, StoreProofError, verifyAssociatedFolder,
   verifyStoreLink, withStoreLinkFence, type FolderAssociation, type LinkedStorePlacement, type StoreLink,
 } from "./roam/store-links";
 import { readRoamMachineRole } from "./roam/machine-role";
@@ -202,7 +202,7 @@ function assertNativeStoresUnfenced(catalog: Db | undefined, options: StoreOpenO
     try {
       if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_cursors'").get() &&
           db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM)) {
-        throw new StoreProofError(`Cannot open fenced native store on a box: ${file}. Use the linked private store.`);
+        throw new NativeStoreFenceError(file);
       }
     } finally { db.close(); }
   }

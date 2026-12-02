@@ -21,7 +21,7 @@ import * as codec from "@spider/db-core/roam/codec";
 import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
-import { createLocalSessionMachinePorts, inspectLocalSource, inspectLocalDestination, seedLocalPlacement } from "../relocate/local";
+import { createLocalRuntime, createLocalSessionMachinePorts, inspectLocalSource, seedLocalPlacement } from "../relocate/local";
 import type { RelocateAdapterOptions } from "../relocate/types";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -110,15 +110,39 @@ it("does not admit a native reopen while the exact committed note is pending", a
   expect(f.launches).toEqual([]);
 });
 
-it("refuses to spawn when a committed cursor is lost after activation", async () => {
+it("admits a finalized arrival through the current verified repo link", async () => {
+  const f = await contextRelocateFixture();
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
+  if (!moved.ok || moved.value.home.state !== "running") throw new Error("Expected a running box home");
+  const { home } = moved.value;
+  const notes = arrivalNotes(f.boxTranscript);
+  expect(notes).toHaveLength(1);
+  const key = resolveProjectReadOnlyIn(f.box.db, f.arrival, movingSession).storeKeys!.repo;
+  f.boxStore(key, db => replaceStoreLink(f.box.db, key, db));
+  await f.onBox(async () => {
+    const ports = createLocalSessionMachinePorts(f.target.options);
+    await expect(prepareRelocateAdmission(home, f.boxTranscript, ports, f.arrival)).resolves.toBeUndefined();
+    const placement = await ports.locate(home.machineId, movingSession);
+    if (!placement.ok) throw new Error("Expected the saved arrival placement");
+    await expect(createLocalRuntime(f.target.options).finalizeArrival(home, placement.value)).resolves.toMatchObject({ ok: true });
+  });
+  expect(arrivalNotes(f.boxTranscript)).toEqual(notes);
+});
+
+it("refuses to publish the arrival or spawn when an installed cursor is lost before the note", async () => {
   const f = await contextRelocateFixture({ nativeEffects: true });
   let dropped = 0;
-  f.beforeSpawn(() => f.withPiStores(true, project => {
-    dropped = project.prepare("DELETE FROM roam_cursors WHERE peer_machine=?").run(origin).changes;
-  }, true));
+  f.hooks(async (input, run) => {
+    if (input.kind === "finalize-arrival") f.withPiStores(true, project => {
+      dropped = project.prepare("DELETE FROM roam_cursors WHERE peer_machine=?").run(origin).changes;
+    }, true);
+    return run();
+  });
   const result = await f.relocate();
   expect(dropped).toBeGreaterThan(0);
   expect(f.launches).toEqual([]);
+  expect(arrivalNotes(f.boxTranscript)).toEqual([]);
   expect(result).toMatchObject({ ok: false, home: { state: "running", machineId: receiver, epoch: 3 },
     refusal: { code: "home-conflict" } });
 });
@@ -129,7 +153,7 @@ it.each(["recover", "supersede"] as const)("rechecks exact home and store proof 
   let busy = false, faulted = false, inStart = false;
   const prepare = Database.prototype.prepare;
   vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, sql) {
-    if (busy && this.name.startsWith(join(f.box.root, "roam", "stores") + "/") && sql.startsWith("SELECT last_seq FROM roam_cursors")) {
+    if (busy && this.name.startsWith(join(f.box.root, "roam", "stores") + "/") && sql.startsWith("SELECT origin_machine FROM sessions")) {
       faulted = true;
       throw new Database.SqliteError("Busy receiving store", "SQLITE_BUSY");
     }
@@ -761,15 +785,6 @@ describe("relocate adapters", () => {
     expect(f.worktree.db.prepare("SELECT entity FROM roam_changes WHERE writer_session=?").all(id)).toEqual([{entity:"sessions"}]);
     f.worktree.db.prepare("UPDATE roam_sessions SET state='frozen'").run();
     await expect(seedLocalPlacement(result.value.placement,1,f.options)).rejects.toThrow();
-  });
-  it("check requires reachable v0 peers and a mapped normal repo",async()=>{
-    const f=adapterFixture(),source=await inspectLocalSource(id,f.options);if(!source.ok)throw new Error("source missing");
-    f.options.config={...f.options.config,machineId:box,role:"box"};
-    const mapped=await inspectLocalDestination(source.value.placement,"sub",f.options);
-    expect(mapped).toMatchObject({ok:true,value:{placement:{machineId:box,repository:f.root,cwd:join(f.root,"sub")}}});
-    f.global.db.prepare("UPDATE roam_repo_maps SET worktree_command_json='[\"tool\"]'").run();expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"unsupported-workspace"}});
-    f.global.db.prepare("UPDATE roam_repo_maps SET worktree_command_json=NULL").run();await f.options.git.run(f.root,["git","config","core.sparseCheckout","true"]);expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"unsupported-workspace"}});
-    await f.options.git.run(f.root,["git","config","core.sparseCheckout","false"]);f.global.db.prepare("DELETE FROM roam_repo_maps").run();expect(await inspectLocalDestination(source.value.placement,"sub",f.options)).toMatchObject({ok:false,refusal:{code:"repo-unmapped"}});
   });
   it("imports the worktree row before install without creating a checkout", async () => {
     const f = await contextRelocateFixture();

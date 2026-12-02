@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { openDb } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { exportBatch } from "@spider/db-core/roam/export";
@@ -683,7 +683,7 @@ it("retries a lost notification reply with the same durable identity", async () 
 it("recovery precedes catalog repair, cleanup, and sync construction and shutdown drains before closing stores", async () => {
   const h = fixture(); const order: string[] = [];
   const resume = mappingApi.resumePendingMappings;
-  vi.spyOn(mappingApi, "resumePendingMappings").mockImplementation(async db => { order.push("resume"); await resume(db); });
+  vi.spyOn(mappingApi, "resumePendingMappings").mockImplementation(async (...args) => { order.push("resume"); await resume(...args); });
   const makeStores = storeApi.createStorePort;
   vi.spyOn(storeApi, "createStorePort").mockImplementation((config, db) => {
     order.push("stores"); const stores = makeStores(config, db);
@@ -709,20 +709,18 @@ it("recovery precedes catalog repair, cleanup, and sync construction and shutdow
   expect(order).toEqual(["resume", "stores", "catalog", "sweep", "create-sync", "start", "stop", "drain", "close"]);
 }, 5000);
 
-it("startup records failed mappings but resumes other intents before sync", async () => {
-  const h = fixture(); const db = h.f.global.db;
-  const goodPath = join(h.f.global.root, "checkout"); mkdirSync(goodPath);
-  const intent = (repo: string, target: string) => ({ kind: "workspace", identity: JSON.stringify([repo, "workspace"]), target_path: target,
-    store_key: `worktree:${repo}:workspace`, command_json: null, attempt_id: `attempt-${repo}` });
-  const bad = intent("bad-repo", join(h.f.global.root, "missing")), good = intent("good-repo", goodPath);
-  const key = (repo: string) => JSON.stringify(["workspace", JSON.stringify([repo, "workspace"])]);
-  writeLocal(db, "mapping-intent", key("bad-repo"), bad);
-  writeLocal(db, "mapping-intent", key("good-repo"), good);
+it("startup retains old mapping evidence without resuming the mapping", async () => {
+  const h = fixture(), db = h.f.global.db;
+  const checkout = join(h.f.global.root, "checkout"); mkdirSync(checkout);
+  const identity = JSON.stringify(["old-repo", "workspace"]), key = JSON.stringify(["workspace", identity]);
+  const intent = { kind: "workspace", identity, target_path: checkout,
+    store_key: "worktree:old-repo:workspace", command_json: null, attempt_id: "old-attempt" };
+  writeLocal(db, "mapping-intent", key, intent);
   await h.start();
-  expect(readLocal(db, "mapping-intent", key("bad-repo"))).toMatchObject(bad);
-  expect(readLocal(db, "mapping-failure", key("bad-repo"))).toMatchObject({ storeKey: bad.store_key });
-  expect(readLocal(db, "mapping-intent", key("good-repo"))).toBeUndefined();
-  expect(db.prepare("SELECT repo_key FROM roam_workspace_maps").all()).toEqual([{ repo_key: "good-repo" }]);
+  expect(readLocal(db, "mapping-intent", key)).toEqual(intent);
+  expect(readLocal(db, "mapping-failure", key)).toBeUndefined();
+  expect(db.prepare("SELECT repo_key FROM roam_workspace_maps").all()).toEqual([]);
+  expect(existsSync(join(checkout, ".spider"))).toBe(false);
   expect((await h.request("status")).code).toBe(0);
 }, 5000);
 
@@ -829,12 +827,10 @@ it("one corrupt peer staging database is reported without blocking hub startup",
   expect((await h.request("status")).code).toBe(0);
   expect(readLocal(h.f.global.db, "artifact-sweep-problem", directory)).toBeDefined();
 }, 5000);
-it("startup sweeps snapshots inside a registered checkout before opening its store", async () => {
+it("startup sweeps snapshots beside a linked store before opening it for sync", async () => {
   const h = fixture(), local = h.f.remotes.get(BOX)!.worktree;
-  const checkout = join(h.f.global.root, "checkout"); mkdirSync(checkout, { mode: 0o700 });
-  h.f.stores.openStore(local.storeKey);
-  await mappingApi.mapWorkspace(h.f.global.db, { repoKey: "fixture-repo", workspaceId: "workspace-0", path: checkout });
-  const directory = join(checkout, ".spider", ".roam-batches"); mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const link = mappingApi.ensurePrivateStoreLink(h.f.global.db, local.storeKey, h.f.config.machineId);
+  const directory = join(dirname(link.file), ".roam-batches"); mkdirSync(directory, { mode: 0o700 });
   const file = join(directory, "88888888-8888-4888-8888-888888888888.ndjson");
   writeFileSync(file, "orphan", { mode: 0o600 }); utimesSync(file, 1, 1); h.setNow(Date.now());
   await h.start();

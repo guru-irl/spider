@@ -22,8 +22,14 @@ import { createReplicaEffects } from "../roam/effects";
 import { createExportPolicy } from "../roam/event-policy";
 import { exportBatch } from "../roam/export";
 import { seedSession } from "../roam/seed";
-import { cancelMapping, discoverRepository, ensureNativeStoreLinks, ensurePrivateStoreLink, mapLegacyRepositoryCheckout, mapRepository, mapWorkspace, resolveRepositoryKey, resolveWorkspace, resumePendingMappings } from "../roam/repo-map";
+import { cancelMapping, discoverRepository, ensureNativeStoreLinks, ensurePrivateStoreLink, mapLegacyRepositoryCheckout, mapRepository, mapWorkspace, resolveRepositoryKey, resumePendingMappings } from "../roam/repo-map";
 import { localEntries, readLocal, writeLocal } from "../roam/local-state";
+
+function savedLegacyPath(db: ReturnType<typeof createReplica>["db"], repoKey: string, workspaceId: string): string | null {
+  const row = db.prepare("SELECT path FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?")
+    .get(repoKey, workspaceId) as { path: string } | undefined;
+  return row?.path ?? null;
+}
 
 const local = "11111111-1111-4111-8111-111111111111";
 const remote = "22222222-2222-4222-8222-222222222222";
@@ -140,8 +146,8 @@ it("linked worktrees retain distinct workspace IDs and share repo memory", async
   await expect(mapWorkspace(global.db, { repoKey: key, workspaceId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", path: linked })).rejects.toThrow(/already mapped/i);
   await expect(mapLegacyRepositoryCheckout(global.db, { repoKey: "different-repo", path: linked })).rejects.toThrow(/already mapped/i);
   await expect(resumePendingMappings(global.db)).resolves.toBeUndefined();
-  expect(resolveWorkspace(global.db, key, first)).toBe(repo.dir);
-  expect(resolveWorkspace(global.db, key, second)).toBe(linked);
+  expect(savedLegacyPath(global.db, key, first)).toBe(repo.dir);
+  expect(savedLegacyPath(global.db, key, second)).toBe(linked);
   const repoDb = openDbAt(join(repoRoot(repo.dir)!, "repo.db"), "repo");
   try { repoDb.exec("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('shared','insight','shared note','active','user',1)"); }
   finally { repoDb.close(); }
@@ -208,7 +214,7 @@ it("mapping merges versions tombstones and retains redirect", async () => {
     catalogReplica(global.db, key, replica);
     const versions = replica.prepare("SELECT * FROM roam_versions ORDER BY entity,row_key").all();
     await mapWorkspace(global.db, { repoKey: "fixture-repo", workspaceId: "fixture-workspace", path: workspace });
-    expect(resolveWorkspace(global.db, "fixture-repo", "fixture-workspace")).toBe(workspace);
+    expect(savedLegacyPath(global.db, "fixture-repo", "fixture-workspace")).toBe(workspace);
     const resolved = resolveSessionReplica(global.db, "remote-session");
     expect(resolved?.db.raw.readonly).toBe(true);
     expect(resolved?.db.prepare("SELECT * FROM roam_versions ORDER BY entity,row_key").all()).toEqual(versions);
@@ -280,7 +286,7 @@ it("resumes after the target commit but before the global publication commit", a
       expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
       expect(target.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]);
     } finally { target.close(); }
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeDefined();
     f.global.db.exec("DROP TRIGGER fail_mapping");
@@ -290,7 +296,7 @@ it("resumes after the target commit but before the global publication commit", a
       expect(published.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
       expect(published.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]);
     } finally { published.close(); }
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
   } finally { f.source.close(); }
 }, 5000);
 
@@ -300,7 +306,7 @@ it("rolls back the global mapping if redirect publication fails", async () => {
     f.global.db.exec("DROP TRIGGER fail_mapping");
     f.global.db.exec("CREATE TRIGGER fail_redirect BEFORE INSERT ON roam_cursors WHEN NEW.peer_stream LIKE 'spider-local:mapping-redirect:%' BEGIN SELECT RAISE(ABORT, 'redirect failed'); END");
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("redirect failed");
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     expect(mappingRedirect(f.global.db, key)).toBeNull();
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
     const target = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
@@ -308,7 +314,7 @@ it("rolls back the global mapping if redirect publication fails", async () => {
     finally { target.close(); }
     f.global.db.exec("DROP TRIGGER fail_redirect");
     await resumePendingMappings(f.global.db);
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
     expect(mappingRedirect(f.global.db, key)).toBe(join(f.workspace, ".spider", "project.db"));
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
   } finally { f.source.close(); }
@@ -334,7 +340,7 @@ it("cancels a pending mapping and its fence, allowing imports and a different ta
     const other = join(f.global.root, "alternate"); mkdirSync(other);
     f.global.db.exec("DROP TRIGGER fail_mapping");
     await mapWorkspace(f.global.db, { ...f.input, path: other });
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(other);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(other);
     expect(() => cancelMapping(f.global.db, key)).toThrow(/published|redirect/i);
     await resumePendingMappings(f.global.db);
     expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeDefined();
@@ -352,7 +358,7 @@ it("does not publish an in-flight mapping after cancellation and remapping", asy
     const next = mapWorkspace(f.global.db, { ...f.input, path: other });
     const oldError = await old;
     await next;
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(other);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(other);
     const previous = openDbAt(join(f.workspace, ".spider", "project.db"), "worktree");
     try { expect(previous.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: null }); }
     finally { previous.close(); }
@@ -389,7 +395,7 @@ it("does not publish an older attempt after cancellation and a same-path retry",
     };
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/pending mapping.*changed|conflicting pending/i);
     expect(replaced).toBe(true);
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
   } finally { f.global.db.prepare = originalPrepare; target.close(); f.source.close(); }
 }, 5000);
@@ -461,7 +467,7 @@ it("cleans an orphan target identity and fence at startup after the cancellation
       target.exec("CREATE TRIGGER fail_unstamp BEFORE UPDATE OF store_key ON roam_meta WHEN NEW.store_key IS NULL BEGIN SELECT RAISE(ABORT, 'unstamp failed'); END");
       expect(() => cancelMapping(f.global.db, key)).toThrow("unstamp failed");
       expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
-      expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+      expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
       expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
       expect(f.source.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine='' AND peer_stream='mapping-fence'").get()).toBeDefined();
       target.exec("DROP TRIGGER fail_unstamp");
@@ -532,7 +538,7 @@ it("recovers an interrupted target identity when no replica existed before mappi
     global.db.exec("CREATE TRIGGER fail_mapping BEFORE INSERT ON roam_workspace_maps BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
     await expect(mapWorkspace(global.db, input)).rejects.toThrow("interrupted");
     expect(target.prepare("SELECT store_key FROM roam_meta").get()).toEqual({ store_key: key });
-    expect(resolveWorkspace(global.db, input.repoKey, input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(global.db, input.repoKey, input.workspaceId)).toBeNull();
     target.exec("CREATE TRIGGER fail_unstamp BEFORE UPDATE OF store_key ON roam_meta WHEN NEW.store_key IS NULL BEGIN SELECT RAISE(ABORT, 'unstamp failed'); END");
     expect(() => cancelMapping(global.db, key)).toThrow("unstamp failed");
     expect(localEntries(global.db, "mapping-intent")).toEqual([]);
@@ -668,8 +674,8 @@ it("records a failed resume and continues resuming other pending mappings", asyn
     renameSync(f.workspace, join(f.global.root, "missing-checkout"));
     f.global.db.exec("DROP TRIGGER fail_mapping");
     await expect(resumePendingMappings(f.global.db)).resolves.toBeUndefined();
-    expect(resolveWorkspace(f.global.db, other.repoKey, other.workspaceId)).toBe(second);
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(f.global.db, other.repoKey, other.workspaceId)).toBe(second);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     const failures = localEntries<{ storeKey: string; error: string }>(f.global.db, "mapping-failure");
     expect(failures).toHaveLength(1);
     expect(failures[0].value.storeKey).toBe(key);
@@ -677,7 +683,7 @@ it("records a failed resume and continues resuming other pending mappings", asyn
     expect(localEntries(f.global.db, "mapping-intent")).toHaveLength(1);
     renameSync(join(f.global.root, "missing-checkout"), f.workspace);
     await resumePendingMappings(f.global.db);
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
     expect(localEntries(f.global.db, "mapping-failure")).toEqual([]);
     expect(localEntries(f.global.db, "mapping-intent")).toEqual([]);
   } finally { secondSource.close(); f.source.close(); }
@@ -690,7 +696,7 @@ it("skips a malformed pending intent while resuming a healthy one", async () => 
     writeLocal(f.global.db, "mapping-intent", "invalid", null);
     f.global.db.exec("DROP TRIGGER fail_mapping");
     await expect(resumePendingMappings(f.global.db)).resolves.toBeUndefined();
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
     const failures = localEntries<{ error: string }>(f.global.db, "mapping-failure");
     expect(failures).toHaveLength(1);
     expect(failures[0].value.error).toMatch(/invalid pending mapping/i);
@@ -753,7 +759,7 @@ it("local writes during mapping keep verification valid", async () => {
       expect(target.prepare("SELECT id FROM sessions WHERE id = 'local-session'").get()).toEqual({ id: "local-session" });
       const replicaVersion = f.source.prepare("SELECT change_id FROM roam_versions WHERE entity = 'sessions' AND row_key = 'remote-session'").get();
       expect(target.prepare("SELECT change_id FROM roam_versions WHERE entity = 'sessions' AND row_key = 'remote-session'").get()).not.toEqual(replicaVersion);
-      expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
+      expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
     } finally { target.close(); }
   } finally { f.source.close(); }
 }, 5000);
@@ -767,7 +773,7 @@ it("mapping refuses publication if target no longer contains a replica version",
     finally { target.close(); }
     f.global.db.exec("DROP TRIGGER fail_mapping");
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow(/not contained/i);
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
   } finally { f.source.close(); }
 }, 5000);
 
@@ -779,7 +785,7 @@ it("pending mappings resume after reopening the global store", async () => {
     const reopened = openDbAt(f.global.db.raw.name, "global");
     try {
       await resumePendingMappings(reopened);
-      expect(resolveWorkspace(reopened, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
+      expect(savedLegacyPath(reopened, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
       const resolved = resolveSessionReplica(reopened, "remote-session")!;
       try { expect(resolved.db.prepare("SELECT text FROM todos").all()).toEqual([{ text: "keep" }]); }
       finally { resolved.db.close(); }
@@ -828,7 +834,7 @@ it("mapping is invisible until verification commits", async () => {
   const f = interruptedFixture();
   try {
     await expect(mapWorkspace(f.global.db, f.input)).rejects.toThrow("interrupted");
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
     const resolved = resolveSessionReplica(f.global.db, "remote-session")!;
     try { expect(resolved.db.raw.name).toBe(replicaPath(f.global.db, key)); }
     finally { resolved.db.close(); }
@@ -843,7 +849,7 @@ it("conflicting pending mapping is refused", async () => {
     mkdirSync(other);
     await expect(mapWorkspace(f.global.db, { ...f.input, path: other })).rejects.toThrow(/pending/i);
     expect(existsSync(join(other, ".spider", "project.db"))).toBe(false);
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBeNull();
   } finally { f.source.close(); }
 }, 5000);
 
@@ -855,7 +861,7 @@ it("repeated completed mapping is a no-op", async () => {
     const changes = f.global.db.prepare("SELECT total_changes() AS n").get();
     await mapWorkspace(f.global.db, f.input);
     expect(f.global.db.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
-    expect(resolveWorkspace(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
+    expect(savedLegacyPath(f.global.db, f.input.repoKey, f.input.workspaceId)).toBe(f.workspace);
   } finally { f.source.close(); }
 }, 5000);
 

@@ -98,7 +98,10 @@ it("retries a failed private copy without changing the saved home or stream", as
   source.close();
   const before = readManagedHome(f.db, stopped);
   const interrupt = vi.fn((key: string) => { if (key === worktree) throw new Error("interrupted"); });
-  expect((await cutoverContextRecords(f.root, { afterPrivateCopy: interrupt })).sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  const reasons = vi.fn<(sessionId: string, cause: unknown) => void>();
+  const blocked = await cutoverContextRecords(f.root, { afterPrivateCopy: interrupt, onConversionRefused: reasons });
+  expect(blocked.sessionBlockers[stopped]).toBe("legacy-record-unconverted");
+  expect(reasons).toHaveBeenCalledExactlyOnceWith(stopped, expect.objectContaining({ message: "interrupted" }));
   expect(interrupt).toHaveBeenCalledWith(worktree);
   expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
   expect((await cutoverContextRecords(f.root)).converted).toEqual([stopped]);

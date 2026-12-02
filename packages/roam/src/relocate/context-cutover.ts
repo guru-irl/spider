@@ -38,7 +38,10 @@ export interface CutoverInventory {
   staleNativeLinks: StoreKey[];
   policy: { sha256: string; permittedPaths: readonly string[] } | null;
 }
-export interface CutoverOptions { afterPrivateCopy?(key: StoreKey): void }
+export interface CutoverOptions {
+  afterPrivateCopy?(key: StoreKey): void;
+  onConversionRefused?(sessionId: string, cause: unknown): void;
+}
 
 const empty = (): CutoverInventory => ({ globalBlockers: [], sessionBlockers: Object.create(null), converted: [], archivalCandidates: [],
   workspaceArtifacts: [], pendingArrivals: [], blockedStores: [], staleNativeLinks: [], policy: null });
@@ -283,7 +286,11 @@ export function runContextCutover(root: string, db: Db, config: RoamConfig, writ
           convertPlacement(root, db, config, home, old, role, pending, result.sessionBlockers, options);
         }).immediate();
         result.converted.push(id);
-      } catch { block(id); for (const store of keys) blockedKeys.add(store); }
+      } catch (cause) {
+        block(id);
+        for (const store of keys) blockedKeys.add(store);
+        options?.onConversionRefused?.(id, cause);
+      }
       if (onlySession === undefined) {
         const mapped = new Map<StoreKey, string>();
         for (const { repo_key, path } of db.prepare("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key").all() as { repo_key: string; path: string }[])

@@ -1,7 +1,10 @@
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, writeFileSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, writeFileSync, readFileSync, unlinkSync } from "node:fs";
+import * as processLocks from "@spider/herdr/sessions/registry";
+import Database from "better-sqlite3";
+import { prepareRelocateAdmission, RelocateLaunchRefused } from "../../../host/src/roam/relocate-admission";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { openDbAt, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
-import { contextRelocateFixture, mac as origin, destination as receiver, id as movingSession, source as otherPeer } from "./fixtures/stopped-relocate";
+import { arrivalNotes, contextRelocateFixture, mac as origin, destination as receiver, id as movingSession, source as otherPeer } from "./fixtures/stopped-relocate";
 import type { BatchHeader, MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { execFileSync } from "node:child_process";
 import { afterEach } from "vitest";
@@ -17,7 +20,7 @@ import * as codec from "@spider/db-core/roam/codec";
 import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
-import { inspectLocalSource, inspectLocalDestination, seedLocalPlacement } from "../relocate/local";
+import { createLocalSessionMachinePorts, inspectLocalSource, inspectLocalDestination, seedLocalPlacement } from "../relocate/local";
 import type { RelocateAdapterOptions } from "../relocate/types";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -32,6 +35,136 @@ import { assignInitialHome, casHome } from "../homes";
 import type { Peer, Transport } from "../contracts";
 import type { CapturedSession, LegacyRelocatePlan, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
 import { assertSafeHistories, deferred, destination as fakeDestination, ports as fakePorts, request as fakeRequest, state as fakeState } from "./relocate-fakes";
+it.each(["release", "expire", "supersede"] as const)(
+  "returns immediately after arrival while Stop waits for the state lock: %s", async action => {
+    const f = await contextRelocateFixture({ nativeEffects: true });
+    const original = await f.runtime.homes.initialize(movingSession, origin);
+    expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: receiver, epoch: original.epoch + 2 } } });
+    unlinkSync(join(f.box.root, "roam", "move-policy.json"));
+    const root = join(f.box.root, "herdr"), key = `v0-state:${movingSession}`;
+    const entered = deferred(), release = deferred(), queued = deferred();
+    // The lock still takes its real tickets. A single clock advances both its
+    // acquisition deadline and the move deadline without waiting five seconds.
+    vi.spyOn(Date, "now").mockImplementation(f.now);
+    const lock = processLocks.withProcessLock;
+    const holding = lock(root, key, async () => { entered.resolve(); await release.promise; });
+    let returning: ReturnType<typeof f.relocate> | undefined;
+    try {
+      await Promise.race([entered.promise, holding.then(() => { throw new Error("The competing lock was not held"); })]);
+      let stopRpc = false;
+      f.hooks(async (input, run) => {
+        if (input.kind !== "stop") return run();
+        stopRpc = true;
+        try { return await run(); } finally { stopRpc = false; }
+      });
+      vi.spyOn(processLocks, "withProcessLock").mockImplementation((r, k, run, opts) => {
+        if (stopRpc && r === join(f.box.root, "roam") && k === "v0-home-lifecycle") f.advance(1_000);
+        const waiting = lock(r, k, run, opts);
+        if (r === root && k === key) queued.resolve();
+        return waiting;
+      });
+      returning = f.relocate(origin);
+      expect(await Promise.race([queued.promise.then(() => "queued"), returning])).toBe("queued");
+      const moving = await f.target.homes.read(movingSession);
+      expect(moving).toMatchObject({ machineId: receiver, epoch: original.epoch + 3, state: "moving" });
+      expect(f.stops).toEqual([]);
+      expect(f.launches).toEqual([receiver]);
+      expect(f.membership(true)).toEqual({ epoch: original.epoch + 2, state: "active" });
+      const { readyMs, controlMs } = f.config.limits;
+      f.advance(action === "expire" ? readyMs : 5_001);
+      if (action === "supersede" && moving) f.writeBoxHome({ ...moving, state: "running", destination: null, epoch: moving.epoch + 1 });
+      release.resolve();
+      const result = await returning;
+      if (action === "release") {
+        expect(result).toMatchObject({ ok: true, value: { home: { machineId: origin, epoch: original.epoch + 4, state: "running" } } });
+        expect(f.stops).toEqual([{ machine: receiver, timeoutMs: readyMs - 6_001 }]);
+        expect(f.launches).toEqual([receiver, origin]);
+      } else {
+        expect(result).toMatchObject({ ok: false, step: "stop-source", home: moving,
+          refusal: { code: action === "expire" ? "stop-timeout" : "home-conflict" } });
+        expect(f.stops).toEqual([]);
+        expect(f.launches).toEqual([receiver]);
+        expect(f.membership(true)).toEqual({ epoch: original.epoch + 2, state: "active" });
+      }
+      expect(f.calls.filter(call => call.input.kind === "stop").map(call => call.timeoutMs)).toEqual([readyMs + controlMs]);
+    } finally { release.resolve(); await holding; await returning; }
+  });
+
+it("does not admit a native reopen while the exact committed note is pending", async () => {
+  const f = await contextRelocateFixture();
+  f.faultAtCommit("after");
+  const result = await f.relocate();
+  expect(result).toMatchObject({ ok: false, home: { state: "running", machineId: receiver, epoch: 3 } });
+  if (result.ok || result.home?.state !== "running") throw new Error("Expected a committed running home");
+  const home = result.home;
+  expect(await f.runtime.adapters.ports.publishHome(home, receiver)).toMatchObject({ ok: true });
+  await f.onBox(async () => {
+    const ports = createLocalSessionMachinePorts(f.target.options);
+    await expect(prepareRelocateAdmission(home, f.boxTranscript, ports, f.arrival)).rejects.toBeInstanceOf(RelocateLaunchRefused);
+  });
+  expect(arrivalNotes(f.boxTranscript)).toEqual([]);
+  expect(f.membership(true)).toBeUndefined();
+  expect(f.launches).toEqual([]);
+});
+
+it("refuses to spawn when a committed cursor is lost after activation", async () => {
+  const f = await contextRelocateFixture({ nativeEffects: true });
+  let dropped = 0;
+  f.beforeSpawn(() => f.withPiStores(true, project => {
+    dropped = project.prepare("DELETE FROM roam_cursors WHERE peer_machine=?").run(origin).changes;
+  }, true));
+  const result = await f.relocate();
+  expect(dropped).toBeGreaterThan(0);
+  expect(f.launches).toEqual([]);
+  expect(result).toMatchObject({ ok: false, home: { state: "running", machineId: receiver, epoch: 3 },
+    refusal: { code: "home-conflict" } });
+});
+
+it.each(["recover", "supersede"] as const)("rechecks exact home and store proof after a busy Start read: %s", async action => {
+  const f = await contextRelocateFixture({ nativeEffects: true });
+  const waiting = deferred();
+  let busy = false, faulted = false;
+  const prepare = Database.prototype.prepare;
+  vi.spyOn(Database.prototype, "prepare").mockImplementation(function (this: Database.Database, sql) {
+    if (busy && this.name.startsWith(join(f.box.root, "roam", "stores") + "/") && sql.startsWith("SELECT last_seq FROM roam_cursors")) {
+      faulted = true;
+      throw new Database.SqliteError("Busy receiving store", "SQLITE_BUSY");
+    }
+    return prepare.call(this, sql);
+  });
+  const clock = f.target.options.clock, later = clock.later;
+  vi.spyOn(clock, "later").mockImplementation((ms, fn) => {
+    const cancel = later(ms, fn);
+    if (faulted && ms > 0) waiting.resolve();
+    return cancel;
+  });
+  f.hooks(async (input, run) => {
+    if (input.kind === "start") busy = true;
+    return run();
+  });
+  const move = f.relocate();
+  try {
+    expect(await Promise.race([waiting.promise.then(() => "busy"), move])).toBe("busy");
+    expect(f.launches).toEqual([]);
+    if (action === "supersede") {
+      const home = await f.target.homes.read(movingSession);
+      if (home?.state !== "running") throw new Error("Expected a running box home");
+      f.writeBoxHome({ ...home, state: "stopped", epoch: home.epoch + 1 });
+    }
+    busy = false;
+    f.advance(1_000);
+    const result = await move;
+    if (action === "recover") {
+      expect(result).toMatchObject({ ok: true, value: { home: { epoch: 3, machineId: receiver } } });
+      expect(f.launches).toEqual([receiver]);
+    } else {
+      expect(result).toMatchObject({ ok: false, home: { epoch: 3, machineId: receiver }, refusal: { code: "home-conflict" } });
+      expect(f.launches).toEqual([]);
+    }
+    expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+  } finally { busy = false; f.advance(f.config.limits.readyMs); await move; }
+});
+
 it("refuses an overlapping in-process box call before changing the environment", async () => {
   const f = await contextRelocateFixture();
   const entered = deferred(), release = deferred();

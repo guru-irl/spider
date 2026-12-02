@@ -7,7 +7,7 @@ import { parseRelayBrokerRequest, relayRefused, RELAY_BROKER_FEATURE, type Relay
 import { INTERCOM_LINK_FEATURE, type EndpointPin, type HubLinkDelivery, type LinkOutcome, type LinkRefusal, type PinnedEndpoint, type RosterRow } from "../roam-link.js";
 import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
 import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
-import { parsePrivateLinkRequest, samePinnedEndpoint, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
+import { linkThreadOf, parsePrivateLinkRequest, samePinnedEndpoint, type LinkThread, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
 import { openResidentFences } from "./resident-fences.js";
 import { createRemoteInbound, hasOriginCapacity, openRemoteAttemptLog, type RemoteAttempt } from "./remote-inbound.js";
 import { createRelayLinks, type NegotiatedPollReply } from "./relay-links.js";
@@ -154,11 +154,9 @@ type V0AskRoute = {
   | { state: "closed"; closedAt: number }
 );
 
-interface LinkAskWaiter {
+interface LinkAskWaiter extends Omit<LinkThread, "askId"> {
   /** The remote peer the waiting broker has reserved this slot for. */
   originMachineId: string;
-  asker: PinnedEndpoint;
-  recipient: PinnedEndpoint;
   local: ConnectedSession;
   socket: net.Socket;
   requestId: string;
@@ -166,10 +164,8 @@ interface LinkAskWaiter {
   timer: NodeJS.Timeout;
 }
 
-interface PinnedReplyGrant {
+interface PinnedReplyGrant extends Omit<LinkThread, "askId"> {
   originMachineId: string;
-  asker: PinnedEndpoint;
-  recipient: PinnedEndpoint;
   local: ConnectedSession;
   deadline: number;
 }
@@ -1009,7 +1005,14 @@ class IntercomBroker {
         return enrolled?.machineId === box.machineId && enrolled.hubId === box.hubId ? true : "changed";
       },
       recheck: async (operation, checking) => {
-        const check = await this.prepareLinkEndpoint(operation.from, box.machineId, () => checking.aborted, () => true as const);
+        const check = await this.prepareLinkEndpoint(operation.from, box.machineId, () => checking.aborted, local => {
+          const thread = operation.kind === "deliver" ? linkThreadOf(operation) : null;
+          if (!thread) return true as const;
+          const allowed = this.authorizeThread(thread, local, true);
+          if (typeof allowed !== "number") return allowed;
+          if (operation.kind === "deliver" && operation.delivery === "ask") operation.timeoutMs = Math.min(operation.timeoutMs, allowed);
+          return true as const;
+        });
         if (typeof check !== "function") return check.code;
         return () => {
           const checked = check();
@@ -1108,11 +1111,13 @@ class IntercomBroker {
   }
 
   private async beginLinkAsk(socket: net.Socket, request: Extract<LinkBrokerFrame, { kind: "waitAsk" }>, signal: AbortSignal): Promise<void> {
-    const { askId, asker, recipient, requestId, timeoutMs } = request;
+    const { askId, asker, recipient, generation, requestId, timeoutMs } = request;
     const deadline = performance.now() + request.deadlineMs;
     const machineId = INTERCOM_GLOBAL_ROOT && readIntercomMachineId(INTERCOM_GLOBAL_ROOT);
     const result = machineId ? await this.withCheckedLinkEndpoint(asker, machineId,
       () => signal.aborted || performance.now() >= deadline, local => {
+        const box = this.enrolledPollBox();
+        if (box && this.relayLinks.currentGeneration(box.hubId) !== generation) return { kind: "refused", code: "changed" } as const;
         const now = performance.now();
         for (const [id, waiter] of this.linkAskWaiters) {
           if (now >= waiter.deadline) this.finishLinkAsk(id, { kind: "no_reply", id });
@@ -1124,7 +1129,7 @@ class IntercomBroker {
         const deadline = performance.now() + timeoutMs;
         const timer = setTimeout(() => this.finishLinkAsk(askId, { kind: "no_reply", id: askId }), timeoutMs);
         timer.unref();
-        this.linkAskWaiters.set(askId, { originMachineId: recipient.machineId, asker, recipient, local, socket, requestId, deadline, timer });
+        this.linkAskWaiters.set(askId, { originMachineId: recipient.machineId, asker, recipient, generation, local, socket, requestId, deadline, timer });
         writeMessage(socket, { type: "roam_link_result", requestId, kind: "waiting", id: askId });
         return null;
       }) : { kind: "refused", code: "home-unreadable" };
@@ -1144,7 +1149,7 @@ class IntercomBroker {
         this.finishLinkAsk(askId, { kind: "no_reply", id: askId });
         return { kind: "refused", code: "asker-no-longer-waiting", id };
       }
-      if (waiter.local !== target || !samePinnedEndpoint(waiter.asker, delivery.target) || !samePinnedEndpoint(waiter.recipient, from))
+      if (waiter.generation !== delivery.generation || waiter.local !== target || !samePinnedEndpoint(waiter.asker, delivery.target) || !samePinnedEndpoint(waiter.recipient, from))
         return { kind: "refused", code: "changed", id };
       return this.finishLinkAsk(askId, { kind: "replied", id: askId, replyId: id, text: message.text, originLabel })
         ? { kind: "socket_delivered", id } : { kind: "refused", code: "offline", id };
@@ -1169,7 +1174,7 @@ class IntercomBroker {
         brokerReceivedAt: Date.now(), brokerDeliveredAt: Date.now(),
       } });
       if (delivery.delivery === "ask") this.linkReplyGrants.set(id, {
-        originMachineId: from.machineId, asker: from, recipient: delivery.target, local: target, deadline: now + delivery.timeoutMs,
+        originMachineId: from.machineId, asker: from, recipient: delivery.target, generation: delivery.generation, local: target, deadline: now + delivery.timeoutMs,
       });
       return { kind: "socket_delivered", id };
     } catch { return { kind: "unknown", id }; }
@@ -1204,6 +1209,19 @@ class IntercomBroker {
         });
     if (outcome.kind === "refused") record(outcome.code);
     return { ...outcome, id: message.id };
+  }
+
+  /** Before forwarding, match both original endpoints on this broker and consume an outgoing reply grant once. */
+  private authorizeThread(thread: LinkThread & { delivery: "ask" | "reply" }, local: ConnectedSession, consume: boolean): number | LinkRefusal {
+    const { askId, delivery, asker, recipient, generation } = thread;
+    const record = delivery === "ask" ? this.linkAskWaiters.get(askId) : this.linkReplyGrants.get(askId);
+    const refusal = (): LinkRefusal => ({ kind: "refused", code: delivery === "ask" ? "asker-no-longer-waiting" : "changed" });
+    if (!record || record.local !== local || record.generation !== generation ||
+        !samePinnedEndpoint(record.asker, asker) || !samePinnedEndpoint(record.recipient, recipient)) return refusal();
+    const remaining = Math.floor(record.deadline - performance.now());
+    if (remaining <= 0) return refusal();
+    if (delivery === "reply" && consume) this.linkReplyGrants.delete(askId);
+    return remaining;
   }
 
   private isCurrentBoxRequest(hubId: string, operation: { toMachineId: string; from: PinnedEndpoint; generation: string }): boolean {
@@ -1252,6 +1270,11 @@ class IntercomBroker {
       if (!box || box.hubId !== hubId || box.machineId !== operation.from.machineId) return { kind: "refused", code: "unauthorized" };
       const admitted = await this.withCheckedLinkEndpoint(operation.from, box.machineId, expired, local => {
         if (operation.kind === "lookup") return operation;
+        const thread = linkThreadOf(operation);
+        if (thread) {
+          const allowed = this.authorizeThread(thread, local, false);
+          if (typeof allowed !== "number") return allowed;
+        }
         const { fromName: _callerName, ...checked } = operation;
         const name = v0ExplicitName(local.info);
         return { ...checked, ...(isLinkIdentifier(name) && { fromName: name }) };
@@ -1260,10 +1283,19 @@ class IntercomBroker {
       return { kind: "submitted", result: await this.relayLinks.submitLink(hubId, admitted, started + remainingMs, signal) };
     }
     if (!machineId) return { kind: "refused", code: "home-unreadable" };
+    if (request.kind === "authorizeThread") {
+      const endpoint = request.delivery === "ask" ? request.asker : request.recipient;
+      return this.withCheckedLinkEndpoint(endpoint, machineId, expired, (local): LinkBrokerReply => {
+        const remainingMs = this.authorizeThread(request, local, true);
+        return typeof remainingMs === "number" ? { kind: "threadAuthorized", remainingMs } : remainingMs;
+      });
+    }
     if (request.kind === "getReplyGrant") {
       return this.withCheckedLinkEndpoint(request.recipient, machineId, expired, (local): LinkBrokerReply => {
         const grant = this.linkReplyGrants.get(request.askId);
-        if (!grant || grant.local !== local || !samePinnedEndpoint(grant.recipient, request.recipient))
+        const box = this.enrolledPollBox();
+        if (!grant || grant.local !== local || !samePinnedEndpoint(grant.recipient, request.recipient) ||
+            box && this.relayLinks.currentGeneration(box.hubId) !== grant.generation)
           return { kind: "refused", code: "changed" };
         const remainingMs = Math.floor(grant.deadline - performance.now());
         if (remainingMs <= 0) {
@@ -1271,7 +1303,7 @@ class IntercomBroker {
           return { kind: "refused", code: "changed" };
         }
         if (request.consume) this.linkReplyGrants.delete(request.askId);
-        return { kind: "replyGrant", asker: grant.asker, recipient: grant.recipient, remainingMs };
+        return { kind: "replyGrant", asker: grant.asker, recipient: grant.recipient, generation: grant.generation, remainingMs };
       });
     }
     if (request.kind === "recheck") {

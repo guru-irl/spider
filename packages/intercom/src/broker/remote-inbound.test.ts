@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import type { PinnedEndpoint } from "../roam-link.js";
 import { getConfigPath } from "../config.js";
 import { testTmpDir } from "../test-support.js";
@@ -98,7 +98,7 @@ it("reserves actual broker waiters by remote peer and frees a settled slot", asy
   const begin = (n: number, tag: string, remote = recipient) => {
     const waiting = waitingSignal();
     const abort = new AbortController();
-    const pending = waitForLinkReply(fx.agentDir, { askId: `ask-${tag}`, asker: askers[n], recipient: remote, timeoutMs: 20_000 },
+    const pending = waitForLinkReply(fx.agentDir, { generation: "fixture-generation", askId: `ask-${tag}`, asker: askers[n], recipient: remote, timeoutMs: 20_000 },
       waiting.ready, abort.signal);
     return { pending, abort, state: Promise.race([waiting.promise, pending]) };
   };
@@ -128,41 +128,49 @@ it("reserves actual broker waiters by remote peer and frees a settled slot", asy
 });
 
 it("consumes a pinned reply grant only when the trusted handoff takes it", async () => {
-  const peer = await fx.register("target");
-  const recipient = await fx.lookup("target");
-  const asker = remoteEndpoint("asker");
-  expect(await fx.request({ kind: "deliver", delivery: { ...linkDelivery(recipient, "incoming", asker), delivery: "ask", timeoutMs: 2000 } }))
-    .toMatchObject({ outcome: { kind: "socket_delivered" } });
-  await peer.take("message");
-  const request = { kind: "getReplyGrant" as const, askId: "incoming", recipient };
-  expect(await fx.request(request)).toMatchObject({ kind: "replyGrant", asker, recipient });
-  expect(await fx.request({ ...request, consume: true })).toMatchObject({ kind: "replyGrant", asker, recipient });
-  expect(await fx.request(request)).toEqual({ kind: "refused", code: "changed" });
-  expect(await fx.request({ ...request, consume: true })).toEqual({ kind: "refused", code: "changed" });
+  const abort = new AbortController();
+  onTestFinished(() => { abort.abort(); });
+  try {
+    const peer = await fx.register("target");
+    const recipient = await fx.lookup("target");
+    const asker = remoteEndpoint("asker");
+    expect(await fx.request({ kind: "deliver", delivery: { ...linkDelivery(recipient, "incoming", asker), delivery: "ask", timeoutMs: 60_000 } }, abort.signal))
+      .toMatchObject({ outcome: { kind: "socket_delivered" } });
+    await peer.take("message");
+    const request = { kind: "getReplyGrant" as const, askId: "incoming", recipient };
+    expect(await fx.request(request)).toMatchObject({ kind: "replyGrant", asker, recipient });
+    expect(await fx.request({ ...request, consume: true })).toMatchObject({ kind: "replyGrant", asker, recipient });
+    expect(await fx.request(request)).toEqual({ kind: "refused", code: "changed" });
+    expect(await fx.request({ ...request, consume: true })).toEqual({ kind: "refused", code: "changed" });
+  } finally { abort.abort(); }
 });
 
 it("refuses unsolicited traffic under replies but completes an exact matched reply", async () => {
-  writeFileSync(getConfigPath(fx.intercomDir), JSON.stringify({ remoteInbound: "replies", inboundTrigger: "never" }));
-  const peer = await fx.register("asker");
-  const asker = await fx.lookup("asker");
-  const recipient = remoteEndpoint("recipient");
-  const waiting = waitingSignal();
-  const pending = waitForLinkReply(fx.agentDir, { askId: "reply-to-me", asker, recipient, timeoutMs: 2000 }, waiting.ready);
-  expect(await Promise.race([waiting.promise, pending])).toBe("waiting");
-  expect(await fx.request({ kind: "deliver", delivery: linkDelivery(asker, "unsolicited") }))
-    .toMatchObject({ kind: "delivery", outcome: { kind: "refused", code: "reply-only" } });
-  const reply = { ...linkDelivery(asker, "reply", recipient), delivery: "reply" as const, replyTo: "reply-to-me" };
-  expect(await fx.request({ kind: "deliver", delivery: { ...reply, from: { ...recipient, endpointEpoch: "different" } } }))
-    .toMatchObject({ kind: "delivery", outcome: { kind: "refused", code: "changed" } });
-  expect(await fx.request({ kind: "deliver", delivery: reply })).toEqual({ kind: "delivery", outcome: { kind: "socket_delivered", id: "reply" } });
-  expect(await pending).toEqual({ kind: "askResult", outcome: { kind: "replied", id: "reply-to-me", replyId: "reply",
-    text: "private fixture text", originLabel: "Enrolled origin" } });
-  expect(peer.frames.filter(frame => frame.type === "message")).toEqual([]);
-  const events = readFileSync(join(fx.intercomDir, refusalFile), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
-  expect(events).toEqual([expect.objectContaining({ outcome: "reply-only" }), {
-    time: expect.any(Number), originMachineId: originId, senderId: "recipient", recipientId: "asker",
-    bytes: 20, outcome: "changed",
-  }]);
+  const abort = new AbortController();
+  onTestFinished(() => { abort.abort(); });
+  try {
+    writeFileSync(getConfigPath(fx.intercomDir), JSON.stringify({ remoteInbound: "replies", inboundTrigger: "never" }));
+    const peer = await fx.register("asker");
+    const asker = await fx.lookup("asker");
+    const recipient = remoteEndpoint("recipient");
+    const waiting = waitingSignal();
+    const pending = waitForLinkReply(fx.agentDir, { generation: "fixture-generation", askId: "reply-to-me", asker, recipient, timeoutMs: 60_000 }, waiting.ready, abort.signal);
+    expect(await Promise.race([waiting.promise, pending])).toBe("waiting");
+    expect(await fx.request({ kind: "deliver", delivery: linkDelivery(asker, "unsolicited") }))
+      .toMatchObject({ kind: "delivery", outcome: { kind: "refused", code: "reply-only" } });
+    const reply = { ...linkDelivery(asker, "reply", recipient), delivery: "reply" as const, replyTo: "reply-to-me" };
+    expect(await fx.request({ kind: "deliver", delivery: { ...reply, from: { ...recipient, endpointEpoch: "different" } } }))
+      .toMatchObject({ kind: "delivery", outcome: { kind: "refused", code: "changed" } });
+    expect(await fx.request({ kind: "deliver", delivery: reply })).toEqual({ kind: "delivery", outcome: { kind: "socket_delivered", id: "reply" } });
+    expect(await pending).toEqual({ kind: "askResult", outcome: { kind: "replied", id: "reply-to-me", replyId: "reply",
+      text: "private fixture text", originLabel: "Enrolled origin" } });
+    expect(peer.frames.filter(frame => frame.type === "message")).toEqual([]);
+    const events = readFileSync(join(fx.intercomDir, refusalFile), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    expect(events).toEqual([expect.objectContaining({ outcome: "reply-only" }), {
+      time: expect.any(Number), originMachineId: originId, senderId: "recipient", recipientId: "asker",
+      bytes: 20, outcome: "changed",
+    }]);
+  } finally { abort.abort(); }
 });
 
 it("refuses invalid policy and records the refusal without body text", async () => {

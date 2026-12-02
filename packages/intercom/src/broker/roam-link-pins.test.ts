@@ -23,6 +23,7 @@ import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomLocalPin } fro
 import { LINK_BROKER_MS, parseLinkBrokerRequest } from "./protocol.js";
 import { frameInbox } from "./roam-link-fixture.js";
 import { requestLinkBroker } from "./roam-link-client.js";
+import { IntercomClient } from "./client.js";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111" as MachineId;
 const OTHER = "22222222-2222-4222-8222-222222222222" as MachineId;
@@ -661,11 +662,8 @@ it.each([true, false])("refuses broker-only negotiated ask metadata from a sessi
 });
 
 it("routes only production client registrations with the host flag", async () => {
-  const { IntercomClient } = await import("./client.js");
-  const previous = process.env.PI_CODING_AGENT_DIR;
-  const previousScope = process.env.PI_INTERCOM_SCOPE_ID;
-  process.env.PI_CODING_AGENT_DIR = agentDir;
-  process.env.PI_INTERCOM_SCOPE_ID = SCOPE;
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  vi.stubEnv("PI_INTERCOM_SCOPE_ID", SCOPE);
   const optedIn = new IntercomClient(), old = new IntercomClient();
   try {
     const registration = { cwd: process.cwd(), model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 };
@@ -679,9 +677,5 @@ it("routes only production client registrations with the host flag", async () =>
       endpointEpoch: expect.any(String), pin: { kind: "resident" } }]);
   } finally {
     await Promise.all([optedIn.disconnect(), old.disconnect()]);
-    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-    else process.env.PI_CODING_AGENT_DIR = previous;
-    if (previousScope === undefined) delete process.env.PI_INTERCOM_SCOPE_ID;
-    else process.env.PI_INTERCOM_SCOPE_ID = previousScope;
   }
 });

@@ -1,20 +1,21 @@
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { assertOwnedDirectoryChain, openDbReadOnly, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
+import { openDbReadOnly, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { associateFolder, containsPath, openLinkedStore, readFolderAssociation, readStoreLink, verifyAssociatedFolder, verifyStoreLink,
   type StoreLink } from "@spider/db-core/roam/store-links";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { inspectSession } from "../session-file";
+import { loadHerdrConfig } from "../host-config";
 import type { MoveSyncFence } from "../move-store-cuts";
 import { claimMoveFolder, verifyNativeReturn, withProvedMoveFolder, type MoveTargetRequest } from "./folder-registry";
 import { readManagedHome, sameManagedHome } from "./home";
 import { incomingMoveAction, json, parseContextPlan, parseFolderIdentity, parseMoveTarget, parseNativeOrigin, parsePlacementV1, readLocalArrival, object } from "./journal";
 import { MoveRefusal, nativeLogicalPath, type FolderIdentity } from "./logical-path";
-import { readMovePolicy, policyMissing, withPolicyWrite } from "./move-policy";
+import { assertMoveSpace, readMovePolicy, readMoveSpaceFloor, policyMissing, withPolicyWrite } from "./move-policy";
 import { nativeOriginRecord } from "./ordinary-source";
 import { convertedLegacyArrival } from "./context-cutover";
 import { readManagedPlacementValue } from "./local-records";
@@ -81,14 +82,38 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
   return project;
 }
 
-function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): string {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
-  if (!agentDir || resolve(agentDir) !== agentDir || agentDir === options.root || !containsPath(options.root, agentDir))
-    throw new MoveRefusal("destination-not-provisioned", "The destination needs its own Pi agent directory inside its roaming root.");
-  // Enrollment owns the agent directory. No box transcript may land in a global Pi profile.
-  assertOwnedDirectoryChain(options.root, agentDir);
-  if (realpathSync(agentDir) !== agentDir) throw policyMissing();
-  return join(agentDir, "sessions", "roaming", `${id}.jsonl`);
+/** Recheck the enrollment and every existing directory used by a box transcript. */
+export function boxSessionFile(id: SessionId, options: RelocateAdapterOptions): string {
+  try {
+    const home = homedir(), agentDir = loadHerdrConfig(options.root).agentDirectory;
+    const selected = process.env.PI_CODING_AGENT_DIR;
+    if (!isAbsolute(home) || resolve(home) !== home || realpathSync(home) !== home ||
+        !isAbsolute(agentDir) || resolve(agentDir) !== agentDir || agentDir === home || agentDir === options.root ||
+        !containsPath(home, agentDir) || selected !== undefined && selected !== agentDir || realpathSync(agentDir) !== agentDir)
+      throw new Error("Unsafe enrolled agent path");
+    // Like enrollment, trust neither symlinks nor writable or foreign-owned parents.
+    const check = (path: string, agent = false) => {
+      const stat = lstatSync(path);
+      if (!stat.isDirectory() || stat.isSymbolicLink() || typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+          (agent ? (stat.mode & 0o7777) !== 0o700 : (stat.mode & 0o022) !== 0)) throw new Error("Unsafe agent directory chain");
+    };
+    let current = home;
+    check(current);
+    for (const component of relative(home, agentDir).split(sep)) {
+      current = join(current, component);
+      check(current, current === agentDir);
+    }
+    // Pi may not have made these yet. Check existing suffixes before any move write.
+    for (const component of ["sessions", "roaming"]) {
+      current = join(current, component);
+      if (!lstatSync(current, { throwIfNoEntry: false })) break;
+      check(current);
+    }
+    return join(agentDir, "sessions", "roaming", `${id}.jsonl`);
+  } catch {
+    throw new MoveRefusal("destination-not-provisioned", "Use the enrolled Pi agent directory, owned by this account and set to mode 0700. " +
+      "Its parent and session directories must be owned by this account and not writable by group or others.");
+  }
 }
 
 function approvedPolicy(options: RelocateAdapterOptions, home: string, expected?: string) {
@@ -149,11 +174,13 @@ function boxSourceFile(placement: PlacementV1, options: RelocateAdapterOptions):
   try {
     const path = boxSessionFile(placement.sessionId, options);
     if (path !== placement.file) throw new Error("Different agent directory");
-    assertOwnedDirectoryChain(options.root, dirname(path));
     const st = lstatSync(path, { bigint: true });
     if (!st.isFile() || st.uid !== BigInt(process.getuid!()) || st.ino === 0n) throw new Error("Different transcript");
     return { path, dev: String(st.dev), ino: String(st.ino) };
-  } catch { throw conflict("The box's Pi agent directory or exact source transcript changed."); }
+  } catch (error) {
+    if (error instanceof MoveRefusal && error.code === "destination-not-provisioned") throw error;
+    throw conflict("The box's Pi agent directory or exact source transcript changed.");
+  }
 }
 function proveBoxDeparture(decision: BoxDecision, options: RelocateAdapterOptions): void {
   assertBoxDepartureSpace(options.root);
@@ -214,15 +241,41 @@ export function withLocalMovePlacement<T>(plan: ContextRelocatePlan, side: "sour
   return withAuthorizedMovePlacement(plan, side, options, bytes, () => assertContextMoving(plan, options), run);
 }
 
-/** A committed note uses arrival policy even though the moving home is gone. */
-export function withCommittedArrivalWrite<T>(plan: ContextRelocatePlan, home: SettledHome, options: RelocateAdapterOptions,
+export async function withCommittedArrivalWrite<T>(plan: ContextRelocatePlan, home: SettledHome, options: RelocateAdapterOptions,
   bytes: bigint, run: (recheck: () => Promise<void>) => Promise<T>): Promise<T> {
-  const assertHome = () => {
-    if (!options.config.enabled || !sameManagedHome(readManagedHome(options.globalDb, home.sessionId), home))
+  const placement = plan.destinationPlacement;
+  const recheck = async () => {
+    if (!options.config.enabled || placement.machineId !== options.config.machineId ||
+        !sameManagedHome(readManagedHome(options.globalDb, home.sessionId), home))
       throw conflict("The committed arrival home changed before publishing its note.");
+    if (moveMachineRole(options) === "hub") {
+      proveNativePlacement(placement, options);
+      return;
+    }
+    const { folder } = boxPlanDecision(plan, placement, options);
+    if (boxSessionFile(placement.sessionId, options) !== placement.file) throw conflict("The destination Pi agent directory changed.");
+    try { verifyAssociatedFolder({ ...folder, worktreeKey: placement.stores[0], repoKey: placement.stores[1] }); }
+    catch { throw new MoveRefusal("destination-folder-exists", "The approved move folder no longer matches its saved identity."); }
+    // The box already accepted this move. The current policy supplies only the space floor.
+    const floor = readMoveSpaceFloor(options.root);
+    assertMoveSpace(floor, bytes, options.root);
+    assertMoveSpace(floor, bytes, dirname(placement.file));
   };
-  return withAuthorizedMovePlacement(plan, "destination", options, bytes, assertHome,
-    () => run(() => checkPlacementSpace(plan, options, bytes, assertHome)));
+  await recheck();
+  return run(recheck);
+}
+
+function proveNativePlacement(placement: PlacementV1, options: RelocateAdapterOptions): void {
+  const saved = parseNativeOrigin(readLocal(options.globalDb, nativeOriginRecord, placement.sessionId));
+  if (!isDeepStrictEqual(saved, placement.nativeOrigin)) throw conflict("The move does not match the original native proof.");
+  verifyNativeReturn(saved);
+}
+
+function boxPlanDecision(plan: ContextRelocatePlan, placement: PlacementV1, options: RelocateAdapterOptions): BoxDecision {
+  const decision = readDecision(plan.moveId, options);
+  if (!isDeepStrictEqual(decision.placement, placement) || decision.request.sourceMachine !== plan.source.machineId ||
+      decision.request.expectedEpoch !== plan.source.epoch) throw conflict("The move does not match the box's original decision.");
+  return decision;
 }
 
 async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "source" | "destination", options: RelocateAdapterOptions,
@@ -231,14 +284,10 @@ async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "
   if (placement.machineId !== options.config.machineId) throw conflict("This move does not name this machine for the requested step.");
   assertHome();
   if (moveMachineRole(options) === "hub") {
-    const saved = parseNativeOrigin(readLocal(options.globalDb, nativeOriginRecord, placement.sessionId));
-    if (!isDeepStrictEqual(saved, placement.nativeOrigin)) throw conflict("The move does not match the original native proof.");
-    verifyNativeReturn(saved);
+    proveNativePlacement(placement, options);
     return run();
   }
-  const decision = readDecision(plan.moveId, options);
-  if (!isDeepStrictEqual(decision.placement, placement) || decision.request.sourceMachine !== plan.source.machineId ||
-      decision.request.expectedEpoch !== plan.source.epoch) throw conflict("The move does not match the box's original decision.");
+  const decision = boxPlanDecision(plan, placement, options);
   if (side === "source") {
     proveBoxDeparture(decision, options);
     return run();

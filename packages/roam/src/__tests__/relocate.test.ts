@@ -17,6 +17,9 @@ describe("relocate", () => {
   it.each(["before transcript", "after transcript", "before CAS", "after CAS", "before note", "after note"] as const)(
     "retries a committed arrival without a second note or source restart: %s", async fault => {
       const f = await contextRelocateFixture();
+      const alias = "arriving-box.invalid";
+      const config = f.target.options.config;
+      config.intercom = { ...config.intercom, machineAlias: alias };
       const sourceBytes = fs.readFileSync(f.file);
       const original = await f.runtime.homes.initialize(id, mac);
       let hit = false;
@@ -50,7 +53,7 @@ describe("relocate", () => {
       const notes = arrivalNotes(f.boxTranscript);
       expect(notes).toHaveLength(1);
       expect(notes[0]).toMatchObject({ parentId: "entry", details: { moveId: !result.ok && result.moveId, sessionId: id, epoch: 3 },
-        content: `Moved to ${box} in ${f.arrival}. Only the session and Spider context moved. Workspace files stayed on the previous machine. See the box agent instructions before setting up the workspace.` });
+        content: `Moved to ${alias} in ${f.arrival}. Only the session and Spider context moved. Workspace files stayed on the previous machine. See the box agent instructions before setting up the workspace.` });
       const bytes = fs.readFileSync(f.boxTranscript);
       const body = bytes.subarray(bytes.indexOf(10) + 1);
       expect(body.subarray(0, Buffer.byteLength(f.body))).toEqual(Buffer.from(f.body));

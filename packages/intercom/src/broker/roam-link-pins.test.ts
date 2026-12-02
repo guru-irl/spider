@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { migrate, openDb } from "@spider/db-core";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { DEFAULT_LIMITS, disabledIntercom } from "@spider/roam/contracts";
@@ -14,17 +14,19 @@ import { healthyInventory } from "@spider/roam/__tests__/bootstrap-fixture";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { publishAwayHomeFence, readAwayHomeFence } from "@spider/roam/relocate/away-home";
 import type { RelocateId, SessionId } from "@spider/roam/relocate/types";
-import { buildIntercom } from "../../../../scripts/build-intercom.mjs";
+import { buildIntercomFixture } from "../../../../scripts/test-bundle-fixtures.mjs";
 import { INTERCOM_LINK_FEATURE, type EndpointPin, type PinnedEndpoint, type RosterRow } from "../roam-link.js";
 import { V0_INTERCOM_FEATURE } from "../roam-v0.js";
 import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../test-support.js";
 import { createMessageReader, writeMessage } from "./framing.js";
 import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomLocalPin } from "./resident-admission.js";
-import { parseLinkBrokerRequest } from "./protocol.js";
+import { LINK_BROKER_MS, parseLinkBrokerRequest } from "./protocol.js";
+import { frameInbox } from "./roam-link-fixture.js";
+import { requestLinkBroker } from "./roam-link-client.js";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111" as MachineId;
 const OTHER = "22222222-2222-4222-8222-222222222222" as MachineId;
-const SCOPE = "scope-1";
+let SCOPE: string;
 const root = mkdtempSync(join(testTmpDir(), "pin-root-"));
 const agentDir = mkdtempSync(join(testTmpDir(), "pin-agent-"));
 const buildDir = mkdtempSync(join(testTmpDir(), "pin-build-"));
@@ -35,20 +37,8 @@ let broker: ReturnType<typeof startTestBroker>;
 function connection(dir = agentDir): { socket: net.Socket; send(value: unknown): void; take(...types: string[]): Promise<Record<string, unknown>> } {
   const socket = net.connect(join(dir, "intercom", "broker.sock"));
   sockets.push(socket);
-  const frames: Record<string, unknown>[] = [];
-  socket.on("error", () => {});
-  socket.on("data", createMessageReader(value => frames.push(value as Record<string, unknown>), error => socket.destroy(error)));
-  return {
-    socket,
-    send(value) { writeMessage(socket, value); },
-    async take(...types) {
-      return vi.waitFor(() => {
-        const index = frames.findIndex(frame => typeof frame.type === "string" && types.includes(frame.type));
-        if (index < 0) throw new Error(`Missing broker frame: ${types.join(" or ")}`);
-        return frames.splice(index, 1)[0];
-      }, { timeout: 3000, interval: 5 });
-    },
-  };
+  const inbox = frameInbox(socket);
+  return { socket, send(value) { writeMessage(socket, value); }, take: inbox.take };
 }
 
 async function register(id: string, options: { scope?: string | null; name?: string; epoch?: number; feature?: boolean; liveId?: string; fallback?: boolean; agentDir?: string } = {}) {
@@ -72,7 +62,7 @@ async function request(op: Record<string, unknown>, dir = agentDir): Promise<Rec
     const health = await peer.take("health_ok");
     if (!Array.isArray(health.features) || !health.features.includes(INTERCOM_LINK_FEATURE))
       return { kind: "refused", code: "unsupported" };
-    peer.send({ type: "roam_link", requestId: "request", deadlineMs: 1500, ...op });
+    peer.send({ type: "roam_link", requestId: "request", deadlineMs: LINK_BROKER_MS, ...op });
     const { type: _type, requestId: _requestId, ...result } = await peer.take("roam_link_result");
     return result;
   } finally { peer.socket.destroy(); }
@@ -86,12 +76,6 @@ async function lookup(id: string, scopeId: string | null = SCOPE): Promise<Roste
 
 function endpoint(row: RosterRow, scopeId = SCOPE): PinnedEndpoint {
   return { machineId: MACHINE, scopeId, sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin };
-}
-
-async function linkClient() {
-  const api = await vi.importActual<typeof import("./roam-link-client.js")>("./roam-link-client.js").catch(() => undefined);
-  expect(api?.requestLinkBroker).toBeTypeOf("function");
-  return api!.requestLinkBroker;
 }
 
 async function fakeBroker(onFrame: (socket: net.Socket, frame: Record<string, unknown>) => void) {
@@ -123,7 +107,7 @@ beforeAll(async () => {
     coreUnit: "core", syncMs: 10_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom(),
   }), { mode: 0o600 });
   writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: MACHINE }), { mode: 0o600 });
-  await buildIntercom(buildDir);
+  await buildIntercomFixture(buildDir);
   broker = startTestBroker(process.execPath, [join(buildDir, "broker.mjs")], {
     env: { ...testBrokerEnv(), PI_CODING_AGENT_DIR: agentDir, SPIDER_GLOBAL_ROOT: root },
     stdio: ["ignore", "pipe", "pipe"],
@@ -132,7 +116,9 @@ beforeAll(async () => {
   expect(String(line)).toContain("Intercom broker started");
 }, 30_000);
 
+beforeEach(() => { SCOPE = randomUUID(); });
 afterEach(async () => {
+  vi.unstubAllEnvs();
   for (const socket of sockets.splice(0)) socket.destroy();
   db.prepare("DELETE FROM session_homes").run();
   db.prepare("DELETE FROM roam_cursors WHERE peer_machine=''").run();
@@ -148,7 +134,6 @@ afterAll(async () => {
 });
 
 it("negotiates the private broker client before looking up and rechecking an endpoint", async () => {
-  const requestLinkBroker = await linkClient();
   await register("client-target", { name: "Client target" });
   expect(await requestLinkBroker(agentDir, { kind: "ready" }))
     .toEqual({ kind: "ready", brokerInstanceId: expect.any(String) });
@@ -161,7 +146,6 @@ it("negotiates the private broker client before looking up and rechecking an end
 });
 
 it("does not submit to an old broker or trust readiness without an instance ID", async () => {
-  const requestLinkBroker = await linkClient();
   for (const [feature, instance] of [[false, true], [true, false]] as const) {
     let submissions = 0;
     const fake = await fakeBroker((socket, frame) => {
@@ -186,7 +170,6 @@ it("does not submit to an old broker or trust readiness without an instance ID",
 });
 
 it("does not submit a pinned operation to a replacement broker instance", async () => {
-  const requestLinkBroker = await linkClient();
   let submissions = 0;
   const fake = await fakeBroker((socket, frame) => {
     if (frame.type === "health") fakeHealth(socket, frame);
@@ -201,7 +184,6 @@ it("does not submit a pinned operation to a replacement broker instance", async 
 });
 
 it("rejects uncorrelated, extra-field, and non-advancing broker replies", async () => {
-  const requestLinkBroker = await linkClient();
   const row = { sessionId: "alpha", endpointEpoch: "epoch", pin: { kind: "resident" } };
   for (const kind of ["wrong-request", "extra-row", "non-advancing", "unsorted", "oversize"] as const) {
     const fake = await fakeBroker((socket, frame) => {
@@ -221,7 +203,6 @@ it("rejects uncorrelated, extra-field, and non-advancing broker replies", async 
 });
 
 it("reports an uncorrelated submission receipt as unknown after sending a delivery", async () => {
-  const requestLinkBroker = await linkClient();
   const from = { machineId: MACHINE, scopeId: SCOPE, sessionId: "sender", endpointEpoch: "sender-epoch", pin: { kind: "resident" as const } };
   const target = { machineId: OTHER, scopeId: SCOPE, sessionId: "target", endpointEpoch: "target-epoch", pin: { kind: "resident" as const } };
   const operation = { kind: "deliver" as const, delivery: "send" as const, from, target, toMachineId: OTHER,
@@ -244,7 +225,6 @@ it("reports an uncorrelated submission receipt as unknown after sending a delive
 });
 
 it("stops an empty incomplete page after a cursor rather than restarting", async () => {
-  const requestLinkBroker = await linkClient();
   const fake = await fakeBroker((socket, frame) => {
     if (frame.type === "health") fakeHealth(socket, frame);
     else writeMessage(socket, { type: "roam_link_result", requestId: frame.requestId, kind: "page", rows: [], nextCursor: null, complete: false });
@@ -258,7 +238,6 @@ it("stops an empty incomplete page after a cursor rather than restarting", async
 });
 
 it("honors a short deadline and a caller abort during health negotiation", async () => {
-  const requestLinkBroker = await linkClient();
   let submissions = 0;
   const fake = await fakeBroker((_socket, frame) => { if (frame.type !== "health") submissions++; });
   try {
@@ -271,10 +250,10 @@ it("honors a short deadline and a caller abort during health negotiation", async
 });
 
 it("does not contact the broker after the local deadline has already elapsed", async () => {
-  const requestLinkBroker = await linkClient();
   let healthChecks = 0;
   const fake = await fakeBroker((socket, frame) => { if (frame.type === "health") { healthChecks++; fakeHealth(socket, frame); } });
   const clock = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(2500);
+  onTestFinished(() => { clock.mockRestore(); });
   try {
     expect(await requestLinkBroker(fake.dir, { kind: "lookup", scopeId: SCOPE, selector: { by: "id", value: "anything" } }))
       .toEqual({ kind: "refused", code: "unreachable" });
@@ -326,7 +305,7 @@ it("lists each eligible child in its exact scope and excludes old registrations"
   expect(await request({ kind: "lookup", scopeId: SCOPE, selector: { by: "name", value: "generated" } }))
     .toEqual({ kind: "matches", rows: [] });
   child.socket.destroy();
-  await vi.waitFor(async () => expect(await lookup("child")).toEqual([]));
+  while ((await lookup("child")).length !== 0) { /* Wait for the broker to observe the close. */ }
 });
 
 it("lists safe rows when a name or ID violates link Unicode rules", async () => {
@@ -450,6 +429,8 @@ it("excludes a damaged fence without hiding healthy peers", async () => {
 });
 
 it("ignores away-home directory mode on Windows but keeps the fence", async () => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  onTestFinished(() => { Object.defineProperty(process, "platform", platform); });
   await publishAwayHomeFence(root, "windows-fenced" as SessionId, {
     machineId: OTHER, epoch: 3, moveId: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" as RelocateId,
   });
@@ -457,7 +438,6 @@ it("ignores away-home directory mode on Windows but keeps the fence", async () =
   const file = join(directory, `${createHash("sha256").update("windows-fenced").digest("hex")}.json`);
   chmodSync(directory, 0o755);
   chmodSync(file, 0o644);
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
   try {
     if (platform.value !== "win32")
       expect(await inspectIntercomLocalPin(root, "windows-healthy", MACHINE)).toEqual({ kind: "unavailable" });
@@ -522,7 +502,6 @@ it.each([
     const health = await peer.take("health_ok");
     expect(health.features).toContain(V0_INTERCOM_FEATURE);
     expect((health.features as string[]).includes(INTERCOM_LINK_FEATURE)).toBe(ready);
-    const requestLinkBroker = await linkClient();
     expect(await requestLinkBroker(dir, { kind: "ready" })).toMatchObject(ready
       ? { kind: "ready", brokerInstanceId: expect.any(String) }
       : { kind: "refused", code: "unsupported" });
@@ -563,7 +542,6 @@ it("advertises a broker instance ID distinct from its endpoint credential", asyn
 
 it("retires broker readiness and live pins across a broker restart", async () => {
   const dir = mkdtempSync(join(testTmpDir(), "pin-restart-"));
-  const requestLinkBroker = await linkClient();
   const launch = async () => {
     const child = startTestBroker(process.execPath, [join(buildDir, "broker.mjs")], {
       env: { ...testBrokerEnv(), PI_CODING_AGENT_DIR: dir, SPIDER_GLOBAL_ROOT: root },
@@ -607,7 +585,6 @@ it("reads a live resident through the selected Node executable", async () => {
     const [line] = await once(child.stdout!, "data");
     expect(String(line)).toContain("Intercom broker started");
     await register("runtime-resident", { agentDir: dir });
-    const requestLinkBroker = await linkClient();
     expect(await requestLinkBroker(dir, { kind: "ready" })).toMatchObject({ kind: "ready" });
     expect(await requestLinkBroker(dir, { kind: "lookup", scopeId: SCOPE, selector: { by: "id", value: "runtime-resident" } }))
       .toMatchObject({ kind: "matches", rows: [{ sessionId: "runtime-resident", pin: { kind: "resident" } }] });
@@ -636,12 +613,12 @@ it("reports an incomplete page when its monotonic call deadline expires", async 
 
 it("honors the page byte cap even for a long private correlation ID", async () => {
   const boundaryId = "漢".repeat(48);
-  const boundary = { type: "roam_link", requestId: boundaryId, kind: "rosterPage", deadlineMs: 1500, scopeId: SCOPE, maxBytes: 256 };
+  const boundary = { type: "roam_link", requestId: boundaryId, kind: "rosterPage", deadlineMs: LINK_BROKER_MS, scopeId: SCOPE, maxBytes: 256 };
   expect(parseLinkBrokerRequest(boundary)).not.toBeNull();
   const page = await request(boundary);
   expect(Buffer.byteLength(JSON.stringify({ type: "roam_link_result", requestId: boundaryId, ...page }), "utf8") + 4).toBeLessThanOrEqual(256);
   const requestId = "漢".repeat(64);
-  const op = { type: "roam_link", requestId, kind: "rosterPage", deadlineMs: 1500, scopeId: SCOPE, maxBytes: 256 };
+  const op = { type: "roam_link", requestId, kind: "rosterPage", deadlineMs: LINK_BROKER_MS, scopeId: SCOPE, maxBytes: 256 };
   if (parseLinkBrokerRequest(op)) {
     const result = await request(op);
     expect(Buffer.byteLength(JSON.stringify({ type: "roam_link_result", requestId, ...result }), "utf8") + 4).toBeLessThanOrEqual(256);

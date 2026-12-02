@@ -69,8 +69,9 @@ it.each([false, true])("omits restart advice for existing homes and completed mo
     const f = fixture();
     const result = await f.services.relocate({ sessionId: home.sessionId, destinationMachine: box });
     if (!result.ok || "stop" in result.value) throw new Error("Expected a running home");
+    const running = result.value;
     const services = { ...f.services, relocate: async () => ({ ok: true as const,
-      value: { ...result.value, home: { ...home, moveId: moveId as RelocateId | null }, disposition } }) };
+      value: { ...running, home: { ...home, moveId: moveId as RelocateId | null }, disposition } }) };
     expect(await runV0Control({ kind: "relocate", session: home.sessionId, machine: "box-a.invalid" },
       config, catalog, services, f.io, { json })).toBe(0);
     expect(f.out.join("")).not.toContain("restart it before it can receive intercom messages from other machines");

@@ -1,14 +1,20 @@
 import { createHash } from "node:crypto";
-import { readdir, realpath } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
-import { readLocal } from "@spider/db-core/roam/local-state";
+import { SCHEMA_VERSION, getBinding, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
+import { storeScope } from "@spider/db-core/roam/codec";
+import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { inspectSession } from "../session-file";
-import { parsePlacement } from "./journal";
+import { parseLegacyPlacement, parseNativeOrigin, parsePlacementV1 } from "./journal";
 import { refusal } from "./remote";
 import { readAvailableProjectDb, skippedProjectDbNotice } from "./session-catalog";
 import type { LocalSource } from "./local";
-import type { RelocateAdapterOptions, SessionId, V0Result } from "./types";
+import { isDeepStrictEqual } from "node:util";
+import { MoveRefusal, nativeLogicalPath } from "./logical-path";
+import { parseMoveStores, verifyNativeReturn, type NativeOrigin } from "./folder-registry";
+import type { PlacementV1, RelocateAdapterOptions, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
 
 /** Ordinary Mac startup registers a project but does not enable box capture. */
 export async function discoverOrdinarySource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<LocalSource>> {
@@ -34,16 +40,7 @@ export async function discoverOrdinarySource(id: SessionId, options: RelocateAda
   }
   if (projects.length === 0 && skipped > 0) return refusal("session-not-found", `No registered local project contains the session. ${skippedProjectDbNotice(skipped)}`, "Restore the session's project database, then retry.");
   if (projects.length !== 1) return refusal(projects.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one registered local project.");
-  const sessions = join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "sessions");
-  const files: string[] = []; let visited = 0;
-  for (const directory of await readdir(sessions, { withFileTypes: true })) {
-    if (++visited > 10000) throw new Error("Session discovery limit exceeded");
-    if (!directory.isDirectory() || directory.isSymbolicLink()) continue;
-    for (const file of await readdir(join(sessions, directory.name), { withFileTypes: true })) {
-      if (++visited > 10000) throw new Error("Session discovery limit exceeded");
-      if (file.isFile() && !file.isSymbolicLink() && file.name.endsWith(`_${id}.jsonl`)) files.push(join(sessions, directory.name, file.name));
-    }
-  }
+  const files = await nativeTranscripts(id);
   if (files.length !== 1) return refusal(files.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one native transcript.");
   const transcript = await inspectSession(files[0], id, undefined, options.limits), cwd = await realpath(transcript.cwd);
   const root = await realpath((await options.git.run(cwd, ["git", "rev-parse", "--show-toplevel"])).toString().trim());
@@ -54,7 +51,102 @@ export async function discoverOrdinarySource(id: SessionId, options: RelocateAda
   if (maps[0].worktree_command_json !== null) return refusal("unsupported-workspace", "Configured worktree commands are not supported by v0.");
   const mapped = options.globalDb.prepare("SELECT workspace_id FROM roam_workspace_maps WHERE repo_key=? AND path=?").get(maps[0].repo_key, root) as { workspace_id: string } | undefined;
   const workspaceId = mapped?.workspace_id ?? projects[0].workspaceId ?? `v0-${createHash("sha256").update(root).digest("hex").slice(0, 32)}`;
-  const placement = parsePlacement({ sessionId: id, machineId: options.config.machineId, repoKey: maps[0].repo_key, workspaceId, repository: maps[0].path, cwd, file: files[0], stores: ["global", `repo:${maps[0].repo_key}`, `worktree:${maps[0].repo_key}:${workspaceId}`], historyMachine: options.config.machineId });
+  const placement = parseLegacyPlacement({ sessionId: id, machineId: options.config.machineId, repoKey: maps[0].repo_key, workspaceId, repository: maps[0].path, cwd, file: files[0], stores: ["global", `repo:${maps[0].repo_key}`, `worktree:${maps[0].repo_key}:${workspaceId}`], historyMachine: options.config.machineId });
   const head = (await options.git.run(root, ["git", "rev-parse", "--verify", "HEAD^{commit}"])).toString().trim();
   return { ok: true, value: { placement, epoch: 1, state: "active", root, relativeCwd, head } };
+}
+
+async function nativeTranscripts(id: SessionId): Promise<string[]> {
+  const sessions = join(process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent"), "sessions");
+  const files: string[] = []; let visited = 0;
+  for (const directory of await readdir(sessions, { withFileTypes: true })) {
+    if (++visited > 10000) throw new Error("Session discovery limit exceeded");
+    if (!directory.isDirectory() || directory.isSymbolicLink()) continue;
+    for (const file of await readdir(join(sessions, directory.name), { withFileTypes: true })) {
+      if (++visited > 10000) throw new Error("Session discovery limit exceeded");
+      if (file.isFile() && !file.isSymbolicLink() && file.name.endsWith(`_${id}.jsonl`)) files.push(join(sessions, directory.name, file.name));
+    }
+  }
+  return files;
+}
+
+export const nativeOriginRecord = "relocate-native-origin";
+const bindingUnproved = () => refusal("source-binding-unproved", "The source transcript does not resolve to one verified project and repo store.",
+  "Restore the session's project binding and its local databases, then retry.");
+
+type NativeMoveSource = {
+  project: ProjectInfo;
+  origin: NativeOrigin;
+  logicalPath: NonNullable<PlacementV1["logicalPath"]>;
+  verifiedHubProject?: NonNullable<PlacementV1["logicalPath"]>;
+  member: { epoch: number; state: string } | undefined;
+};
+
+export function verifiedHubProjectPath(project: ProjectInfo): NativeMoveSource["verifiedHubProject"] {
+  try { return nativeLogicalPath(project.worktreeRoot, homedir()); }
+  catch (error) { if (!(error instanceof MoveRefusal) || error.code !== "source-outside-home") throw error; }
+}
+
+/** First contact proves the current effective binding, not merely a row found by scanning DBs. */
+export async function inspectNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeMoveSource>> {
+  const { globalDb, config } = options;
+  if (config.machineId !== config.hubMachineId || readRoamMachineRole(globalDb, options.root) !== "hub")
+    return refusal("session-not-found", "No native hub source is available.");
+  try {
+    const files = await nativeTranscripts(id).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    if (files.length !== 1) return refusal(files.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one native transcript.");
+    const file = files[0];
+    if (await realpath(file) !== file) return bindingUnproved();
+    const session = await inspectSession(file, id, undefined, options.limits);
+    const cwd = await realpath(session.cwd);
+    const folder = await lstat(cwd, { bigint: true });
+    if (session.cwd !== cwd || !folder.isDirectory() || folder.ino === 0n) return bindingUnproved();
+    const logicalPath = nativeLogicalPath(cwd, homedir());
+    const binding = getBinding(globalDb, id);
+    const project = resolveProjectReadOnlyIn(globalDb, cwd, id);
+    const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
+    if (project.storage !== "native" || registered !== project.dbPath || binding && await realpath(binding) !== binding)
+      return bindingUnproved();
+    for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
+      const valid = readAvailableProjectDb(file, db => {
+        const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
+        return Number(db.pragma("user_version")) === SCHEMA_VERSION && meta?.machine_id === config.machineId &&
+          (meta.store_key === null || storeScope(meta.store_key) === scope);
+      });
+      if (!valid) return bindingUnproved();
+    }
+    const match = readAvailableProjectDb(project.dbPath, db => ({
+      session: db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(id),
+      member: db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id) as NativeMoveSource["member"],
+    }));
+    if (!match || match.session !== config.machineId) return bindingUnproved();
+    const origin: NativeOrigin = { machineId: config.machineId, folder: { path: cwd, dev: String(folder.dev), ino: String(folder.ino) }, file };
+    return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: match.member } };
+  } catch (error) {
+    return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message) : bindingUnproved();
+  }
+}
+
+/** Native files stay in place. The return proof stays in this catalog. */
+export function bindNativeMoveSource(source: NativeMoveSource, home: SettledHome, options: RelocateAdapterOptions): PlacementV1 {
+  const { globalDb } = options, { origin, project, logicalPath } = source;
+  const { member } = source;
+  if (member ? member.epoch !== home.epoch || member.state !== (home.state === "stopped" ? "frozen" : "active") : home.state === "stopped")
+    throw new MoveRefusal("home-conflict", "The native session's capture membership does not match its home.");
+  return globalDb.raw.transaction(() => {
+    const saved = readLocal<unknown>(globalDb, nativeOriginRecord, home.sessionId);
+    if (saved !== undefined && !isDeepStrictEqual(parseNativeOrigin(saved), origin))
+      throw new MoveRefusal("return-folder-missing", `The original folder ${origin.folder.path} on ${origin.machineId} no longer matches. No workspace files were changed.`);
+    verifyNativeReturn(origin);
+    const current = resolveProjectReadOnlyIn(globalDb, origin.folder.path, home.sessionId);
+    if (current.dbPath !== project.dbPath || current.repoDbPath !== project.repoDbPath || current.storage !== "native")
+      throw new MoveRefusal("source-binding-unproved", "The source's project binding changed before linking.");
+    const keys = ensureNativeStoreLinks(globalDb, current, home.machineId);
+    writeLocal(globalDb, nativeOriginRecord, home.sessionId, origin);
+    return parsePlacementV1({ version: 1, sessionId: home.sessionId, machineId: home.machineId, historyMachine: home.machineId,
+      logicalPath, cwd: origin.folder.path, file: origin.file, stores: parseMoveStores([keys.worktree, keys.repo]), nativeOrigin: origin });
+  }).immediate();
 }

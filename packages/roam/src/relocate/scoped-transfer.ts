@@ -13,8 +13,8 @@ import { readScopedReceipt, type ScopedReceipt } from "@spider/db-core/roam/scop
 import type { ScopedCursor, ScopedFrame, ScopedHome, ScopedIntent, ScopedPhase, ScopedPresentReceiver, ScopedRole, ScopedStream } from "@spider/db-core/roam/scoped-types";
 import type { ExportPolicy, MachineId, ReplicaEffects, ReplicationHome, StoreKey } from "@spider/db-core/roam/types";
 import type { ScopedRelocatePorts } from "./adapters";
-import { parsePlan } from "./journal";
-import type { RelocatePlan, SessionPlacement } from "./types";
+import { parseLegacyPlan } from "./journal";
+import type { LegacyRelocatePlan as RelocatePlan, LegacySessionPlacement as SessionPlacement } from "./types";
 
 export type ScopedTransferRequest = {
   plan: RelocatePlan; phase: ScopedPhase; expectedHome: ScopedHome;
@@ -74,7 +74,7 @@ function checkMemory(request: ScopedTransferRequest, ports: ScopedRelocatePorts)
 }
 
 function intentRoster(request: ScopedTransferRequest, hubMachine: MachineId): ScopedIntent[] {
-  const plan = parsePlan(request.plan);
+  const plan = parseLegacyPlan(request.plan);
   const { phase } = request;
   const { moveId, source, sourcePlacement, destinationPlacement, startedAt } = plan;
   if (source.state !== "running" || !isRoamUuid(hubMachine) || !isRoamUuid(moveId.slice(3)) || !Number.isSafeInteger(source.epoch + 2)) {

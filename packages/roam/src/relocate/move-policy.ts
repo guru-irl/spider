@@ -100,13 +100,27 @@ function privateFile(file: string): Buffer {
     return readFileSync(fd);
   } finally { closeSync(fd); }
 }
+function policyDirectory(root: string): string {
+  const roaming = join(root, 'roam');
+  for (const dir of [root, roaming]) {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0 || realpathSync(dir) !== resolve(dir)) throw policyMissing();
+  }
+  return roaming;
+}
+
+/** A leave may observe this lock, but its result cannot admit or refuse a move. */
+export function departureInstallLock(root: string, accountHome: string): string | undefined {
+  try {
+    const bytes = privateFile(join(policyDirectory(root), 'move-policy.json'));
+    const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    return underHome(raw.installLock, realpathSync(accountHome));
+  } catch { return undefined; }
+}
+
 export function readMovePolicy(root: string, accountHome: string): { policy: MovePolicyV1; sha256: string } {
   try {
-    const home = realpathSync(accountHome); const roaming = join(root, 'roam');
-    for (const dir of [root, roaming]) {
-      const st = lstatSync(dir);
-      if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0 || realpathSync(dir) !== resolve(dir)) throw policyMissing();
-    }
+    const home = realpathSync(accountHome); const roaming = policyDirectory(root);
     const bytes = privateFile(join(roaming, 'move-policy.json'));
     const approved = new TextDecoder('utf-8', { fatal: true }).decode(privateFile(join(roaming, 'move-policy.sha256')));
     const sha256 = createHash('sha256').update(bytes).digest('hex');

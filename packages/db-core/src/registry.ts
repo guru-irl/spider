@@ -366,6 +366,44 @@ function cwdBeforeBinding(cwd: string): string {
   }
 }
 
+function selectSessionProject(catalog: Db | undefined, cwd: string, sessionId: string | undefined,
+  canonicalCwd: string | undefined, discover: DiscoverGit, writable: boolean): ProjectInfo {
+  const binding = sessionId && catalog && (writable || catalog.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'").get())
+    ? getBinding(catalog, sessionId) : undefined;
+  const placement = catalog && sessionId ? readLocalStorePlacement(catalog, sessionId) : undefined;
+  let project: EffectiveProject;
+  if (catalog && placement?.kind === "linked") {
+    project = resolvePlacement(catalog, placement, cwdBeforeBinding(cwd), binding, discover);
+  } else if (placement?.kind === "legacy") {
+    // Old rows are not locator proof. Until they are converted, honor the
+    // same binding or launch cwd as before linked placements existed.
+    project = staleNativePlacement(binding || cwd, cwdBeforeBinding(cwd), discover);
+  } else {
+    const effectiveCwd = binding || cwd;
+    const canonical = canonicalCwd ?? realpathSync(effectiveCwd);
+    const actualCwd = binding ? cwdBeforeBinding(cwd) : canonical;
+    project = requireProject(resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }), effectiveCwd);
+  }
+  if (catalog && writable) {
+    // Unlinked native projects with unchanged locators need no write to
+    // resolve. If contended, only their last-seen timestamp may be skipped.
+    const autoBind = sessionId && placement?.kind !== "linked" && !binding && !project.worktree && !project.info.gitCommonDir;
+    if (autoBind) bindSession(catalog, sessionId, project.info.worktreeRoot);
+    try { saveProject(catalog, project.info); }
+    catch (error) {
+      if (autoBind || project.worktree || project.repo || !(error as { code?: string }).code?.startsWith("SQLITE_BUSY") ||
+          !sameRegistration(catalog, project.info)) throw error;
+    }
+  }
+  return project.info;
+}
+
+/** Inspect the same selection Pi makes, using this machine's explicit catalog. */
+export function resolveProjectReadOnlyIn(catalog: Db, cwd: string, sessionId?: string): ProjectInfo {
+  return withGitDiscovery(discover => catalog.raw.transaction(() =>
+    selectSessionProject(catalog, cwd, sessionId, undefined, discover, false)).deferred());
+}
+
 /** Read-only resolution can use native paths if the catalog cannot be opened
  * and the global root has no roam entry. Registration still requires the catalog. */
 export function resolveProject(cwd: string, opts?: ResolveProjectOptions): ProjectInfo {
@@ -373,36 +411,7 @@ export function resolveProject(cwd: string, opts?: ResolveProjectOptions): Proje
   const canonicalCwd = sessionId ? undefined : realpathSync(cwd);
   const writable = opts?.mode !== "read-only";
   return withGitDiscovery(discover => {
-    const read = (catalog?: Db): ProjectInfo => {
-      const binding = sessionId && catalog && (writable || catalog.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'").get())
-        ? getBinding(catalog, sessionId) : undefined;
-      const placement = catalog && sessionId ? readLocalStorePlacement(catalog, sessionId) : undefined;
-      let project: EffectiveProject;
-      if (catalog && placement?.kind === "linked") {
-        project = resolvePlacement(catalog, placement, cwdBeforeBinding(cwd), binding, discover);
-      } else if (placement?.kind === "legacy") {
-        // Old rows are not locator proof. Until they are converted, honor the
-        // same binding or launch cwd as before linked placements existed.
-        project = staleNativePlacement(binding || cwd, cwdBeforeBinding(cwd), discover);
-      } else {
-        const effectiveCwd = binding || cwd;
-        const canonical = canonicalCwd ?? realpathSync(effectiveCwd);
-        const actualCwd = binding ? cwdBeforeBinding(cwd) : canonical;
-        project = requireProject(resolveFolder(catalog, effectiveCwd, discover, { canonical, actualCwd }), effectiveCwd);
-      }
-      if (catalog && writable) {
-        // Unlinked native projects with unchanged locators need no write to
-        // resolve. If contended, only their last-seen timestamp may be skipped.
-        const autoBind = sessionId && placement?.kind !== "linked" && !binding && !project.worktree && !project.info.gitCommonDir;
-        if (autoBind) bindSession(catalog, sessionId, project.info.worktreeRoot);
-        try { saveProject(catalog, project.info); }
-        catch (error) {
-          if (autoBind || project.worktree || project.repo || !(error as { code?: string }).code?.startsWith("SQLITE_BUSY") ||
-              !sameRegistration(catalog, project.info)) throw error;
-        }
-      }
-      return project.info;
-    };
+    const read = (catalog?: Db) => selectSessionProject(catalog, cwd, sessionId, canonicalCwd, discover, writable);
     if (!writable) return readCatalog(read, { mode: "resolve-paths" });
     const catalog = openGlobal();
     // The upsert upgrades this snapshot to a writer. If another publisher

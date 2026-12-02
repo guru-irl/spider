@@ -2,7 +2,7 @@ import type { JsonObject, MachineId, StoreKey } from "@spider/db-core/roam/types
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
-import { createAgentPorts, handleAgentOperation, handleAgentArtifactRequest } from "../agent";
+import { createAgentPorts, handleAgentOperation, handleAgentArtifactRequest, UNSCOPED_BOX_ARTIFACT_REFUSAL } from "../agent";
 import { createStorePort } from "../stores";
 import { resolveParticipantPi } from "../launcher";
 import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./local";
@@ -346,8 +346,12 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
             return { ok: true, value: { version: 1, wire: JSON.parse(wire.toString("utf8")) } } as const;
           } finally { stores.close(); }
         };
-        if (!r.move) return await dispatch();
         const args = object(operation.args);
+        if (!r.move) {
+          if (options.config.role === "box" && args.kind !== "batch")
+            return refusal("invalid-arguments", UNSCOPED_BOX_ARTIFACT_REFUSAL);
+          return await dispatch();
+        }
         if (r.sourceMachine !== r.move.hubMachineId || !Number.isSafeInteger(args.byteLength) || (args.byteLength as number) < 0 ||
             (r.move.storeKey ? args.kind !== "batch" : args.kind !== "session" || args.artifactId !== sessionArtifactForMove(r.move.moveId)))
           return refusal("home-conflict", "The artifact does not match an authorized context move.");

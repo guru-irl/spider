@@ -5,7 +5,7 @@ import { mkdirSync, renameSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createReplica } from '@spider/db-core/testutil';
 import { openDbReadOnly } from '@spider/db-core';
-import { ensurePrivateStoreLink, mapWorkspace } from '@spider/db-core/roam/repo-map';
+import { ensurePrivateStoreLink } from '@spider/db-core/roam/repo-map';
 import { associateFolder } from '@spider/db-core/roam/store-links';
 import * as nativePaths from '../../../db-core/src/native-paths';
 import type { CoreId } from '../../../herdr/src/contracts.js';
@@ -50,23 +50,14 @@ test('unavailable mapping and escaping relative cwd refuse', async () => {
   await expect(choosePaneFolder({ focused: source, chosen: remote }, createPaneFolderMap(p))).rejects.toThrow();
   expect(p.resolve).not.toHaveBeenCalled();
 });
-test('existing workspace mappings supply source locators and destination checks', async () => {
+test('a legacy checkout row cannot select a pane folder', async () => {
   const f = createReplica('global', '11111111-1111-4111-8111-111111111111'); fixtures.push(f);
-  const first = join(f.root, 'checkout-a'), second = join(f.root, 'checkout-b');
-  mkdirSync(join(first, 'src'), { recursive: true }); mkdirSync(join(second, 'src'), { recursive: true });
-  await mapWorkspace(f.db, { repoKey: 'repo-1', workspaceId: 'workspace-1', path: first });
-  await mapWorkspace(f.db, { repoKey: 'repo-1', workspaceId: 'workspace-2', path: second });
+  const checkout = join(f.root, 'checkout'), cwd = join(checkout, 'src');
+  mkdirSync(cwd, { recursive: true });
+  f.db.prepare('INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)').run('repo-1', 'workspace-1', checkout);
   const access = createSourcePaneFolderPorts(() => openDbReadOnly(f.db.raw.name));
-  expect(await access.locateFolder(join(first, 'src'))).toEqual({ repoKey: 'repo-1', workspaceId: 'workspace-1', relativeCwd: 'src' });
-  expect(await access.locateFolder(join(second, 'src'))).toEqual({ repoKey: 'repo-1', workspaceId: 'workspace-2', relativeCwd: 'src' });
-  expect(await access.resolveFolder('repo-1', 'workspace-1', 'src')).toEqual({ cwd: join(first, 'src'), exists: true });
-  renameSync(join(first, 'src'), join(first, 'renamed'));
-  expect(await access.resolveFolder('repo-1', 'workspace-1', 'src')).toEqual({ cwd: join(first, 'src'), exists: false });
-  expect(await access.resolveFolder('repo-1', 'missing', 'src')).toEqual({ cwd: null, exists: null });
-  mkdirSync(join(f.root, 'outside')); symlinkSync(join(f.root, 'outside'), join(first, 'escape'));
-  expect(await access.resolveFolder('repo-1', 'workspace-1', 'escape')).toEqual({ cwd: join(first, 'escape'), exists: false });
-  expect(await access.locateFolder(join(first, 'escape'))).toBeNull();
-  expect(await access.locateFolder(f.root)).toBeNull();
+  expect(await access.locateFolder(cwd)).toBeNull();
+  expect(await access.resolveFolder('repo-1', 'workspace-1', 'src')).toEqual({ cwd: null, exists: null });
 });
 test('a linked arrival without a workspace map is portable and refuses a replaced folder', async () => {
   const discovery = vi.spyOn(nativePaths, 'discoverGit').mockImplementation(root => ({ root, checkedAt: 0, fingerprint: 'fixture' }));
@@ -81,17 +72,16 @@ test('a linked arrival without a workspace map is portable and refuses a replace
   const access = createSourcePaneFolderPorts(() => openDbReadOnly(f.db.raw.name));
   expect(await access.locateFolder(sub)).toEqual({ repoKey: 'linked-repo', workspaceId: 'arrival', relativeCwd: 'src' });
   expect(await access.resolveFolder('linked-repo', 'arrival', 'src')).toEqual({ cwd: sub, exists: true });
+  expect(await access.resolveFolder('linked-repo', 'missing', 'src')).toEqual({ cwd: null, exists: null });
+  expect(await access.locateFolder(f.root)).toBeNull();
+  mkdirSync(join(f.root, 'outside')); symlinkSync(join(f.root, 'outside'), join(arrival, 'escape'));
+  expect(await access.resolveFolder('linked-repo', 'arrival', 'escape')).toEqual({ cwd: join(arrival, 'escape'), exists: false });
+  await expect(access.locateFolder(join(arrival, 'escape'))).rejects.toThrow(/outside its association/i);
+  renameSync(sub, join(arrival, 'renamed'));
+  expect(await access.resolveFolder('linked-repo', 'arrival', 'src')).toEqual({ cwd: sub, exists: false });
   renameSync(arrival, join(f.root, 'old')); mkdirSync(sub, { recursive: true });
   await expect(access.locateFolder(sub)).rejects.toThrow(`Folder association no longer matches ${arrival}`);
   await expect(access.resolveFolder('linked-repo', 'arrival', 'src')).rejects.toThrow(`Folder association no longer matches ${arrival}`);
-});
-test('nested overlapping mappings are ambiguous rather than guessed', async () => {
-  const f = createReplica('global', '11111111-1111-4111-8111-111111111111'); fixtures.push(f);
-  const parent = join(f.root, 'parent'), nested = join(parent, 'nested'); mkdirSync(nested, { recursive: true });
-  await mapWorkspace(f.db, { repoKey: 'repo-1', workspaceId: 'parent', path: parent });
-  await mapWorkspace(f.db, { repoKey: 'repo-1', workspaceId: 'nested', path: nested });
-  const access = createSourcePaneFolderPorts(() => openDbReadOnly(f.db.raw.name));
-  expect(await access.locateFolder(nested)).toBeNull();
 });
 test('Windows checkout paths are handled lexically without local filesystem access', async () => {
   const p = port(); vi.mocked(p.resolve).mockResolvedValue('C:\\work\\checkout\\src');

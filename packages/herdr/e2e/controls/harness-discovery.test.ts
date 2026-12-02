@@ -6,6 +6,24 @@ import { harnessIncludes, harnessPending, harnessExcludes, assertHarnessCoverage
 
 describe('harness file coverage', () => {
   it('only lists existing included files with reasons as pending', () => {
+    // Remove the corresponding entry here when a pending file becomes runnable.
+    const reviewedPending = [
+      'fixtures/payloads/destinations.test.ts',
+      'fixtures/payloads/fresh-negative.test.ts',
+      'fixtures/payloads/inventory.test.ts',
+      'fixtures/payloads/payload.test.ts',
+      'fixtures/payloads/via-fence.test.ts',
+      'harness/__tests__/app.test.ts',
+      'harness/__tests__/core-env.test.ts',
+      'harness/__tests__/fake-app.test.ts',
+      'harness/__tests__/fake-app-version.test.ts',
+      'harness/__tests__/hc.test.ts',
+      'harness/__tests__/pi.test.ts',
+      'harness/__tests__/processes.test.ts',
+      'harness/__tests__/remote.test.ts',
+      'harness/__tests__/resources.test.ts',
+    ].map(file => `packages/herdr/e2e/${file}`);
+    expect(Object.keys(harnessPending).sort()).toEqual(reviewedPending.sort());
     for (const [file, reason] of Object.entries(harnessPending)) {
       expect(existsSync(join(process.cwd(), file)), file).toBe(true);
       expect(() => assertHarnessCoverage([file])).not.toThrow();

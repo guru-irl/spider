@@ -317,6 +317,7 @@ interface NegotiatedOutbox {
   submitLink(hubId: string, operation: LinkOperation, deadlineMs: number, signal?: AbortSignal): Promise<SubmissionResult>;
   refuseQueued(matches: (operation: LinkSubmission) => boolean): void;
   retire(generation: LinkGeneration): void;
+  currentGeneration(hubId: string): LinkGeneration | null;
   close(): void;
 }
 interface OutboxEntry {
@@ -525,7 +526,10 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
       }
     });
   }
-  return { pollLink, submitLink, retire,
+  return { pollLink, submitLink, retire, currentGeneration(hubId) {
+    const link = live();
+    return link?.identity.hubId === hubId ? link.identity.generation : null;
+  },
     refuseQueued(matches) {
       if (!current) return;
       for (const [id, entry] of current.pending) if (entry.waiting && matches(entry.waiting.operation)) settle(current, id, entry, "changed");

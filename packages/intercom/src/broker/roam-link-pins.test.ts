@@ -220,6 +220,29 @@ it("rejects uncorrelated, extra-field, and non-advancing broker replies", async 
   }
 });
 
+it("reports an uncorrelated submission receipt as unknown after sending a delivery", async () => {
+  const requestLinkBroker = await linkClient();
+  const from = { machineId: MACHINE, scopeId: SCOPE, sessionId: "sender", endpointEpoch: "sender-epoch", pin: { kind: "resident" as const } };
+  const target = { machineId: OTHER, scopeId: SCOPE, sessionId: "target", endpointEpoch: "target-epoch", pin: { kind: "resident" as const } };
+  const operation = { kind: "deliver" as const, delivery: "send" as const, from, target, toMachineId: OTHER,
+    generation: "generation", operationId: "operation", message: { id: "message", text: "hello", timestamp: 1 } };
+  let submitted = false;
+  const fake = await fakeBroker((socket, frame) => {
+    if (frame.type === "health") { fakeHealth(socket, frame); return; }
+    submitted = frame.kind === "submitLink";
+    writeMessage(socket, { type: "roam_link_result", requestId: frame.requestId, kind: "submitted", result: {
+      kind: "result", for: "deliver", operationId: "different-operation", machineId: OTHER,
+      generation: operation.generation, outcome: { kind: "socket_delivered", id: operation.message.id },
+    } });
+  });
+  try {
+    const result = await requestLinkBroker(fake.dir, { kind: "submitLink", hubId: OTHER, operation, remainingMs: 10_000 });
+    expect(submitted).toBe(true);
+    expect(result).toEqual({ kind: "submitted", result: { kind: "result", for: "deliver", operationId: "operation", machineId: OTHER,
+        generation: "generation", outcome: { kind: "unknown", id: "message" } } });
+  } finally { await fake.close(); }
+});
+
 it("stops an empty incomplete page after a cursor rather than restarting", async () => {
   const requestLinkBroker = await linkClient();
   const fake = await fakeBroker((socket, frame) => {

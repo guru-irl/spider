@@ -1,4 +1,9 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
+import { identifier } from "@spider/intercom/roam-link";
+import { readExactHome } from "./relocate/home";
+import type { SessionId } from "./relocate/types";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FEDERATION_NOTICE_ACK_FEATURE, HELPER_EXCHANGE_FEATURE } from "@spider/intercom/protocol";
@@ -54,9 +59,50 @@ export function inspectIntercomMigrationDiscards(file: string): Diagnostic[] {
   }
 }
 
+/** Inspect local markers. Only the hub can prove that a home is absent. */
+function inspectResidentFences({ root, config, agentDir }: DoctorOptions): Diagnostic[] {
+  const directory = join(agentDir, "intercom", "resident-fences");
+  const warning = (reason: string, repairCommand: string | null = null): Diagnostic => ({ severity: "warning", reason, repairCommand });
+  const unavailable = () => warning("intercom-resident-fence-inspection-unavailable");
+  try { lstatSync(directory); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : [unavailable()]; }
+  try {
+    for (const path of [join(agentDir, "intercom"), directory]) {
+      const info = lstatSync(path);
+      if (!info.isDirectory() || (info.mode & 0o7777) !== 0o700 || info.uid !== process.getuid?.())
+        return [warning("intercom-resident-fence-folder-not-private")];
+    }
+    if (config.role !== "hub" || config.machineId !== config.hubMachineId) return [];
+    const db = openRoamPathReadOnly(join(root, "spider.db"));
+    if (!db) return [unavailable()];
+    try {
+      const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id?: unknown; store_key?: unknown } | undefined;
+      if (meta?.machine_id !== config.machineId || meta.store_key !== "global" && meta.store_key !== null) return [unavailable()];
+      const diagnostics: Diagnostic[] = [];
+      for (const name of readdirSync(directory).sort()) {
+        if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+        try {
+          const file = join(directory, name);
+          if ((lstatSync(file).mode & 0o7777) !== 0o600) throw new Error("Unsafe fence marker");
+          const marker: unknown = JSON.parse(readOwned(file, 4096));
+          if (!record(marker) || Object.keys(marker).length !== 3 || marker.version !== 1 ||
+              !identifier(marker.sessionId, 256) || !identifier(marker.fenceId, 256) ||
+              createHash("sha256").update(marker.sessionId).digest("hex") + ".json" !== name) throw new Error("Invalid fence marker");
+          if (readExactHome(db, marker.sessionId as SessionId).kind === "absent") {
+            const command = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(marker.sessionId)
+              ? `retry spider roam relocate ${marker.sessionId} <machine>` : null;
+            diagnostics.push(warning(`intercom-resident-fence-without-home: ${marker.sessionId}`, command));
+          }
+        } catch { diagnostics.push(unavailable()); }
+      }
+      return diagnostics;
+    } finally { db.close(); }
+  } catch { return [unavailable()]; }
+}
+
 /** An explicit doctor action may run only the operator's read-only connector check. */
 export async function inspectLocalIntercomDoctor(input: DoctorOptions): Promise<Diagnostic[]> {
-  const diagnostics = inspectIntercomMigrationDiscards(join(input.root, 'roam', 'intercom', 'queue.db'));
+  const diagnostics = [...inspectIntercomMigrationDiscards(join(input.root, 'roam', 'intercom', 'queue.db')), ...inspectResidentFences(input)];
   if (!input.config.intercom.enabled) return diagnostics;
   const add = (reason: string, detail: string) => diagnostics.push({ severity: "warning", reason: `${reason}: ${detail}`, repairCommand: null });
   const run = input.run ?? runForeground, recipe = input.config.intercom.connector;

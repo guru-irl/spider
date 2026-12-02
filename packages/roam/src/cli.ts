@@ -1,3 +1,4 @@
+import { runIntercomLinkReceive } from "./relocate/intercom";
 import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
 import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
@@ -261,7 +262,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       const reply = argv[4] === "probe" && argv.length === 6
         ? await runIntercomLinkProbe(root, argv[5], await readArtifactInput(V0_INTERCOM_BYTES, options?.stdin))
         : argv[4] === "poll" && argv.length === 5
-        ? await runIntercomLinkPoll(root, await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin)) : null;
+        ? await runIntercomLinkPoll(root, await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin))
+        : argv[4] === "receive" && argv.length === 7
+        ? await runIntercomLinkReceive(root, argv[5], argv[6], await readArtifactInput(V0_INTERCOM_BYTES, options?.stdin)) : null;
       if (!reply) throw new Error("Invalid private intercom link arguments");
       io.out(reply.toString("utf8"));
       return 0;

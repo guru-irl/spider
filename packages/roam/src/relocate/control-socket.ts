@@ -22,20 +22,24 @@ export class V0ReadInvalidArguments extends Error {
 }
 
 const MAX_READ_FRAME = 128 * 1024;
-export async function requestV0Read(root: string, kind: string, request: object, signal?: AbortSignal): Promise<unknown> {
+export async function requestV0Read(root: string, kind: string, request: object, signal?: AbortSignal,
+  limits: { timeoutMs: number; replyBytes: number; onSend?(): void } = { timeoutMs: 1_000, replyBytes: MAX_READ_FRAME }): Promise<unknown> {
   const path = v0SocketPath(root);
   assertPrivateV0Socket(path);
   return new Promise((resolve, reject) => {
     const socket = createConnection({ path, signal });
     const chunks: Buffer[] = [];
     let size = 0;
-    const deadline = setTimeout(() => socket.destroy(new Error(`V0 ${kind} unavailable`)), 1_000);
+    const deadline = setTimeout(() => socket.destroy(new Error(`V0 ${kind} unavailable`)), limits.timeoutMs);
     socket.once("close", () => { clearTimeout(deadline); reject(new Error(`V0 ${kind} socket closed`)); });
     socket.once("error", reject);
-    socket.once("connect", () => socket.write(`${JSON.stringify({ version: 1, kind, request })}\n`));
+    socket.once("connect", () => {
+      limits.onSend?.();
+      socket.write(`${JSON.stringify({ version: 1, kind, request })}\n`);
+    });
     socket.on("data", (bytes: Buffer) => {
       size += bytes.length;
-      if (size > MAX_READ_FRAME) socket.destroy(new Error(`V0 ${kind} reply too large`));
+      if (size > limits.replyBytes) socket.destroy(new Error(`V0 ${kind} reply too large`));
       else chunks.push(bytes);
     });
     socket.once("end", () => {

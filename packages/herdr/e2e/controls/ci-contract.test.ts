@@ -194,6 +194,13 @@ describe('headless story matrix', () => {
     expect(matrixFor('').map(row => row.story)).not.toContain('R22');
   });
 
+  it('selects one job per requested intercom case with a separate latency job', () => {
+    expect(matrixFor('R24,R24-latency,R24-old-hub,R24-old-box')).toEqual([
+      { story: 'R24', timeout: 3 }, { story: 'R24-latency', timeout: 5 },
+      { story: 'R24-old-hub', timeout: 3 }, { story: 'R24-old-box', timeout: 3 },
+    ]);
+  });
+
   it('uploads R23 evidence after either explicit story outcome without adding it to the default matrix', () => {
     expect(matrixFor('R23').map(row => row.story)).toEqual(['R23']);
     expect(matrixFor('').map(row => row.story)).not.toContain('R23');
@@ -415,6 +422,9 @@ describe('PR relay story gate', () => {
   const starts = [
     'packages/herdr/e2e/scenarios/roam-relays.test.ts',
     'packages/herdr/e2e/scenarios/roam-v0-intercom.test.ts',
+    'packages/herdr/e2e/scenarios/roam-intercom-link.test.ts',
+    'packages/herdr/e2e/fixtures/roam-intercom-poll-hook.mjs',
+    'packages/herdr/e2e/fixtures/roam-intercom-timing.mjs',
     'packages/herdr/e2e/fixtures/roam-v0-ack.mjs',
     'packages/herdr/e2e/fixtures/scripted-provider.ts',
     'packages/herdr/e2e/fixtures/pi-observer.ts',

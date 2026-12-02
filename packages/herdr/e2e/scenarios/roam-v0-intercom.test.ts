@@ -114,7 +114,7 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
   logs.add(faultLog);
   const peer = (machine: typeof first) => ({ machineId: machine.machineId, alias: machine.alias, cli: machine.cli,
     globalRoot: machine.root, agentDir: machine.agent, core: cores.wrapper, pi: suite.pi.launcher, node: machine === first ? node : process.execPath });
-  const configs = machines.map(machine => ({ version: 1,
+  const configs = machines.map(machine => ({ version: 2, relays: [], linkTo: [],
     sendTo: machine === hub ? [peer(first), peer(second)] : [],
     acceptFrom: machine === hub ? [] : [{ machineId: hub.machineId, alias: hub.alias }],
   }));

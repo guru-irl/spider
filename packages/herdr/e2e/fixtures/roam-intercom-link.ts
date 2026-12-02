@@ -13,7 +13,8 @@ import { INTERCOM_LINK_FEATURE, type LinkDelivery, type PinnedEndpoint } from '@
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import type { Peer } from '@spider/roam/contracts';
 import { mark, parentTurns } from './child-scripts.js';
-import { configureMachine, launchFixturePi, previousIntercomBuild, stageMachine, startFixtureBroker, type RelayEndpoint, type V0FixtureMachine } from './roam-relays.js';
+import { configureMachine, launchFixturePi, previousIntercomBuild, stageMachine, stageV0Homes, startFixtureBroker,
+  type RelayEndpoint, type V0FixtureMachine } from './roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
 import type { PackedBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
@@ -36,11 +37,14 @@ export async function receiptsById(endpoint: LinkEndpoint, id: string): Promise<
   return (await transcript(endpoint.file)).filter(row => row.customType === 'intercom_message' && row.details?.message?.id === id);
 }
 
-export async function waitForReceipt(endpoint: LinkEndpoint, id: string): Promise<SessionEntry[]> {
-  return waitFor('intercom receipt is persisted', () => receiptsById(endpoint, id), rows => rows.length > 0, deadline(30_000), {
+export async function waitForMessage(endpoint: LinkEndpoint, predicate: (message: LinkReceipt) => boolean, signal?: AbortSignal): Promise<SessionEntry[]> {
+  return waitFor('intercom receipt is persisted', async () => (await transcript(endpoint.file)).filter(row =>
+    row.customType === 'intercom_message' && row.details?.message && predicate(row.details.message)), rows => rows.length > 0, deadline(30_000, signal), {
     subscribe: wake => { const watcher = watch(dirname(endpoint.file), wake); return () => watcher.close(); },
   });
 }
+
+export const waitForReceipt = (endpoint: LinkEndpoint, id: string) => waitForMessage(endpoint, message => message.id === id);
 
 export async function runLinkTool(suite: Suite, pi: RpcDriver, marker: string, args: Record<string, unknown>): Promise<ToolResult> {
   const script = JSON.parse(await readFile(suite.pi.scriptPath, 'utf8')) as Parameters<typeof writeScript>[1];
@@ -79,7 +83,7 @@ export async function socketPeer(machine: V0FixtureMachine) {
       const message = frame as Record<string, unknown>;
       if (message.type === 'registered' && message.sessionId === id) resolve();
       else if (message.type === 'error') reject(new Error('Broker refused fixture registration'));
-      else if (message.type === 'message') frames.push(message);
+      else if (message.type === 'message' || message.type === 'sessions') frames.push(message);
     }, reject));
   });
   const now = Date.now();
@@ -87,7 +91,20 @@ export async function socketPeer(machine: V0FixtureMachine) {
     session: { cwd: machine.root, model: 'fixture', pid: process.pid, startedAt: now, lastActivity: now,
       address: { sessionId: id, scopeId: null } } }));
   await ready;
-  return { id, agent: machine.agent, machineId: machine.machineId, frames };
+  async function registeredPin(sessionId: string): Promise<PinnedEndpoint> {
+    const roster = async () => {
+      const requestId = randomUUID();
+      writeMessage(socket, { type: 'list', requestId });
+      const response = await waitFor('broker session roster', () => frames.find(row => row.requestId === requestId), Boolean, deadline(10_000));
+      const found = (response!.sessions as { address?: { sessionId: string }; endpointEpoch?: string }[])
+        .find(row => row.address?.sessionId === sessionId);
+      frames.splice(frames.indexOf(response!), 1);
+      return found?.endpointEpoch;
+    };
+    const endpointEpoch = await waitFor('active recipient registration', roster, Boolean, deadline(15_000));
+    return { sessionId, endpointEpoch: endpointEpoch!, machineId: machine.machineId, scopeId: null, pin: { kind: 'resident' } };
+  }
+  return { id, agent: machine.agent, machineId: machine.machineId, frames, registeredPin, close: () => socket.destroy() };
 }
 
 type TimingPhase = 'admitted' | 'pickedUp' | 'accepted' | 'acknowledged';
@@ -104,9 +121,12 @@ export async function deliveryEvents(file: string, messageIds: readonly string[]
 }
 
 const timingPreload = fileURLToPath(new URL('./roam-intercom-timing.mjs', import.meta.url));
-export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true } = {}) {
+const pollHook = fileURLToPath(new URL('./roam-intercom-poll-hook.mjs', import.meta.url));
+const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+
+export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true; pollFault?: true } = {}) {
   if (process.platform !== 'linux' || !suite.cores) throw new HarnessError('missing-prerequisite', 'The intercom link story needs two owned Linux cores');
-  const { local, dest, machine: boxAlias, wrapper } = suite.cores;
+  const { local, dest, machine: boxAlias, wrapper, hc } = suite.cores;
   const dir = suite.ownPath(mkdtempSync(join(suite.root, 'i')));
   onTestFinished(async () => {
     // The story runner stops processes before this hook. Leave state for its
@@ -124,8 +144,19 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
   const machines = { hub, box };
   await configureMachine(suite, hub, 'hub', hub.machineId);
   await configureMachine(suite, box, 'box', hub.machineId);
+  const faultFile = join(dir, 'poll-fault.json');
+  let node = process.execPath;
+  if (options.pollFault) {
+    node = join(dir, 'box-node');
+    await writeFile(node, `#!/bin/sh
+if [ "$#" -eq 8 ] && [ "$7" = intercom-link ] && [ "$8" = poll ]; then
+  exec ${quote(process.execPath)} ${quote(pollHook)} ${quote(faultFile)} "$@"
+fi
+exec ${quote(process.execPath)} "$@"
+`, { mode: 0o700 });
+  }
   const peer: Peer = { machineId: box.machineId, alias: box.alias, globalRoot: box.root, agentDir: box.agent,
-    node: process.execPath, pi: suite.pi.launcher, cli: box.cli, core: wrapper };
+    node, pi: suite.pi.launcher, cli: box.cli, core: wrapper };
   const hubConfig = join(hub.root, 'roam', 'config.json');
   const config = JSON.parse(await readFile(hubConfig, 'utf8'));
   await writeFile(hubConfig, JSON.stringify({ ...config, peers: [peer] }), { mode: 0o600 });
@@ -161,6 +192,12 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
     ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
     return launch(machine, { id, cwd, file }, name);
   }
+  async function homed() {
+    const { ids, files, cwds, homes } = await stageV0Homes(suite, 'link', hub, [hub, box], [hub, box]);
+    const endpoints = await Promise.all([hub, box].map((machine, i) => launch(machine,
+      { id: ids[i], file: files[i], cwd: cwds[i] }, i === 0 ? 'hub-home' : 'box-home')));
+    return { hub: endpoints[0], box: endpoints[1], homes };
+  }
   async function startHub(): Promise<OwnedProcess> {
     const log = suite.ownPath(join(suite.root, 'hub-service.log'));
     const processHandle = spawnOwned(suite.ledger, { label: 'intercom-hub', command: process.execPath,
@@ -179,15 +216,32 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
     expect(rows).toEqual([]);
     return rows.filter(row => row.id === local.coreId);
   }
+  async function boxHelper(side: Side, operation: string[], input: unknown) {
+    const machine = machines[side];
+    return hc(['exec', ...(side === 'box' ? ['--on', box.alias] : []), '--timeout', '15', '--stdin', '--',
+      '/usr/bin/env', `PI_CODING_AGENT_DIR=${machine.agent}`, process.execPath, machine.cli, '--global-root', machine.root,
+      'roam', 'agent', '--v0', ...operation], 'local', { input: JSON.stringify(input) + '\n' });
+  }
+  async function changeRoute(connected: boolean): Promise<void> {
+    const argv = connected ? ['machine', 'add', '--via', join(suite.root, 'bin', 'via-d'), '--name', box.alias, '--session', dest.namespace, '--json']
+      : ['machine', 'rm', box.alias, '--json'];
+    const result = await hc(argv, 'local');
+    expect(result.exitCode, result.stderr).toBe(0);
+    const listing = await hc(['machine', 'ls', '--json'], 'local');
+    expect(listing.exitCode, listing.stderr).toBe(0);
+    expect(listing.json).toMatchObject({ machines: connected ? [expect.objectContaining({ name: box.alias, id: dest.coreId })] : [] });
+  }
   // The box broker has an open hold before the hub has a result from it. A
   // real lookup wakes that first hold instead of waiting for a hold to expire.
-  async function negotiate(source: PinnedEndpoint, target: PinnedEndpoint): Promise<string> {
-    const generation = await waitFor('box broker has a held poll', () => currentBoxLinkGeneration(box.agent, hub.machineId), Boolean, deadline(30_000));
+  async function negotiate(source: PinnedEndpoint, target: PinnedEndpoint, retired?: string): Promise<string> {
+    const generation = await waitFor('box broker has a current held poll', () => currentBoxLinkGeneration(box.agent, hub.machineId),
+      value => value !== null && value !== retired, deadline(30_000));
     const result = await submitBoxLinkOperation(box.agent, hub.machineId, { kind: 'lookup', from: source, generation: generation!,
       toMachineId: hub.machineId, operationId: randomUUID(), selector: { by: 'id', value: target.sessionId } });
     expect(result).toMatchObject({ for: 'lookup', outcome: { kind: 'matches', rows: [{ sessionId: target.sessionId }] } });
     expect(await currentHubLinkGeneration(hub.root, box.machineId)).toBe(generation);
     return generation!;
   }
-  return { hub, box, peer, dir, launch, resident, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub, timingFile };
+  return { hub, box, peer, dir, launch, resident, homed, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub,
+    timingFile, faultFile, boxHelper, changeRoute };
 }

@@ -9,7 +9,7 @@ import roamEntries from './roam-entries.json' with { type: 'json' };
 export const storyIds = Array.from({ length: 56 }, (_, i) => `S${String(i + 1).padStart(2, '0')}`);
 export const roamStoryIds = ['R04', 'R10', 'R11', 'R12', 'R13', 'R14', 'R14local', 'R18', 'R19'];
 export const paneStoryIds = ['B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08'];
-const intercomLinkStoryIds = ['R24', 'R24-latency'];
+const intercomLinkStoryIds = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub', 'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
 const allStoryIds = [...storyIds, ...roamStoryIds, ...paneStoryIds, 'R20', 'R22', 'R23', ...intercomLinkStoryIds];
 const validStoryId = id => typeof id === 'string' && (allStoryIds.includes(id) || id === 'B00' || /^H-[a-z0-9-]+$/.test(id));
 export const profileIds = {

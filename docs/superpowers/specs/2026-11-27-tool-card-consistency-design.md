@@ -90,8 +90,8 @@ organism reports.
 
 ```
 🕸 spider · exec
- ⎿ sqlite3 /Users/guru/src/spider/.spider/project.db "SELECT seq, done, sub…
- ⎿ T=$(bash /Users/guru/src/spider/.spider/scratch/bin/now.sh)
+ ⎿ sqlite3 ~/src/app/.spider/project.db "SELECT seq, done, sub…
+ ⎿ T=$(bash ~/src/app/.spider/scratch/bin/now.sh)
  ⎿ … +6 more lines
 
  ✓ exit 0 · 4 lines

@@ -43,7 +43,7 @@ superpowers skills above; they replace none of them.
 Prefer \`spider\` verbs over raw built-ins:
 
 - \`spider ask\` with \`op: "post"\`: Post a decision instead of asking the same question in chat. Write \`why\` and each \`effect\` so the user can decide without scrolling. Keep working if you can. If not, set \`waiting\` and end your turn with one line saying what you are waiting on.
-- \`spider search\` — search memory, content, sessions and todos before re-reading files.
+- \`spider search\` — search memory, content, sessions, todos and past conversations before re-reading files.
 - \`spider exec\` / \`spider exec_file\` / \`spider batch\` — sandboxed shell and file analysis. \`bash\` is blocked. Use \`read\` only to match exact text before \`edit\`.
 - \`spider index\` / \`spider fetch\` — make files and URLs searchable.
 - \`spider run\` — dispatch subagents (single / chain / parallel / pipeline,

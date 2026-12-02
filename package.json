@@ -184,7 +184,8 @@
     "undici": "^8.13.1",
     "tar": "^7.5.22",
     "fastembed": {},
-    "source-map-js": "^1.2.2"
+    "source-map-js": "^1.2.2",
+    "minimatch": "^11.0.8"
   },
   "dependencies": {
     "better-sqlite3": "^12.9.0",

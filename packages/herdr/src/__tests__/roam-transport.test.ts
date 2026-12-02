@@ -489,14 +489,49 @@ test.each(['agent', 'intercom'] as const)('%s helper receives configured pi and 
     const globalRoot = join(fixture.root, 'remote'), agentDir = join(fixture.root, 'agent');
     const cli = join(fixture.root, 'environment.mjs');
     await mkdir(globalRoot); await mkdir(agentDir);
-    await writeFile(cli, 'console.log(JSON.stringify({ pi: process.env.SPIDER_ROAM_PI, agentDir: process.env.PI_CODING_AGENT_DIR, globalRoot: process.env.SPIDER_GLOBAL_ROOT }));\n');
+    const env = { ...fixture.localEnv };
+    let closeStdin = '';
+    if (kind === 'intercom') {
+      const marker = join(fixture.root, 'stdin-closed');
+      const preload = join(fixture.root, 'wait-for-stdin-close.cjs');
+      closeStdin = `import { closeSync, writeFileSync } from 'node:fs';
+closeSync(0);
+writeFileSync(${JSON.stringify(marker)}, 'closed');
+`;
+      // Make fake hc observe the closed pipe before it can call stdin.end().
+      await writeFile(preload, `
+const childProcess = require('node:child_process');
+const { existsSync } = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
+const spawn = childProcess.spawn;
+childProcess.spawn = function (command, args, options) {
+  const child = spawn.call(this, command, args, options);
+  if (args.includes(${JSON.stringify(cli)})) {
+    const until = Date.now() + 2000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (!existsSync(${JSON.stringify(marker)})) {
+      if (Date.now() >= until) throw new Error('helper did not close stdin');
+      Atomics.wait(wait, 0, 0, 5);
+    }
+  }
+  return child;
+};
+syncBuiltinESMExports();
+`);
+      env.NODE_OPTIONS = `--require ${JSON.stringify(preload)}`;
+    }
+    await writeFile(cli, closeStdin + 'console.log(JSON.stringify({ pi: process.env.SPIDER_ROAM_PI, agentDir: process.env.PI_CODING_AGENT_DIR, globalRoot: process.env.SPIDER_GLOBAL_ROOT }));\n');
     const target = { ...peer, node: process.execPath, pi: "/fixture/pi with ' literal", cli, globalRoot, agentDir };
     await fixture.configure({ machines: [machine], roamFixture: { [kind === 'agent' ? 'executeAgentFixture' : 'executeIntercomFixture']: true } });
     await fixture.writeRoamFile(target.alias, join(globalRoot, 'roam', 'machine.json'), Buffer.from(JSON.stringify({ machineId: target.machineId })));
-    const transport = createTransport({ binary: fixture.hcBinary, env: fixture.localEnv, enrolled: [target] });
+    const transport = createTransport({ binary: fixture.hcBinary, env, enrolled: [target] });
     const resolved = await transport.resolve(target);
     const argv = kind === 'agent' ? ['roam', 'agent', '{}'] : ['roam', 'intercom', 'exchange'];
-    const reply = await transport.exec(resolved, argv, { timeoutMs: 3000, maxBytes: 1024 });
+    const reply = await transport.exec(resolved, argv, { timeoutMs: 3000, maxBytes: 1024 }).catch(error => {
+      const stderr = error.details?.stderr;
+      if (!stderr) throw error;
+      throw new Error(`${error.message}\n${stderr}`, { cause: error });
+    });
     expect(JSON.parse(reply.toString('utf8'))).toEqual({ pi: "/fixture/pi with ' literal", agentDir, globalRoot });
   } finally { await fixture.close(); }
 }, 5000);

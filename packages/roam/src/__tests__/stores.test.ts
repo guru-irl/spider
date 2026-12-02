@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { renameSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDb, WORKTREE_SCHEMA } from "@spider/db-core";
 import * as dbApi from "@spider/db-core";
@@ -8,6 +8,7 @@ import { addTodo } from "../../../todo/src/store";
 import { createReplica } from "@spider/db-core/testutil";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
+import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import * as catalogApi from "@spider/db-core/roam/catalog";
 import * as applyApi from "@spider/db-core/roam/apply";
@@ -336,3 +337,18 @@ it("orphan sweeps retain active and journal-referenced snapshots", () => {
   expect(() => sweepBatchFiles([directory], { ...options, maxAgeMs: Number.NaN })).toThrow(/age|sweep/i);
   expect(readdirSync(directory).sort()).toEqual(names.slice(1));
 }, 5000);
+
+
+it("replication re-proves a native link before using its cached writable handle", () => {
+  const { global, stores } = fixture();
+  const repo = createReplica("repo", HUB); fixtures.push(repo);
+  const file = repo.db.raw.name, stat = lstatSync(file, { bigint: true });
+  const streamId = repo.db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  linkVerifiedStore(global.db, { key: repo.storeKey, file, storage: "native", machineId: HUB,
+    streamId, dev: String(stat.dev), ino: String(stat.ino) });
+  expect(stores.openStore(repo.storeKey).db.raw.name).toBe(file);
+  renameSync(file, file + ".old");
+  expect(() => stores.openStore(repo.storeKey)).toThrow(/store link/i);
+  expect(existsSync(file)).toBe(false);
+  expect(existsSync(replicaPath(global.db, repo.storeKey))).toBe(false);
+});

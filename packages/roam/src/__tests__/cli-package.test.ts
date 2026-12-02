@@ -469,3 +469,11 @@ it("packed entries have no pi imports", async () => {
   expect(supervisor.stderr).toMatch(/hosting.*unavailable/i);
   expect(existsSync(join(root, "global"))).toBe(false);
 }, 5000);
+
+
+it("repo map refuses a directory before opening the catalog", async () => {
+  const root = fixture();
+  const output = capture();
+  expect(await main(["roam", "repo", "map", "fixture", root], output.io)).toBe(1);
+  expect(output.err.join("").trim()).toBe("Pass a repo DB file: spider roam repo map <repo-key> <local-store>.");
+});

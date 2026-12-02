@@ -6,6 +6,8 @@ import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { resolveProject, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
 import { paths, projectRoot, repoRoot, worktreeRoot } from "../paths";
+import { claimMachineIdentity } from "../roam/machine";
+import { writeRoamMachineRole } from "../roam/machine-role";
 import { writeLocal } from "../roam/local-state";
 import { verifyStoreLink } from "../roam/store-links";
 import { registerLinkedFolder, repoKey, worktreeKey } from "./fixtures/store-links";
@@ -15,8 +17,13 @@ import { assertTestDbPath, assertTestConfigPath, openDb, openDbReadOnly } from "
 import * as dbCore from "../db";
 import { ensureStoreLinkSchema } from "../roam/schema";
 
-beforeEach(() => setGlobalDbPathForTests(scratchDbPath("global-registry")));
-afterEach(() => { setGlobalDbPathForTests(null); vi.unstubAllEnvs(); cleanupScratch(); });
+const defaultGlobalRoot = paths.globalRoot;
+beforeEach(() => {
+  const file = scratchDbPath("global-registry");
+  setGlobalDbPathForTests(file);
+  paths.globalRoot = dirname(file);
+});
+afterEach(() => { setGlobalDbPathForTests(null); paths.globalRoot = defaultGlobalRoot; vi.unstubAllEnvs(); cleanupScratch(); });
 
 describe("projects registry", () => {
   const insertBinding = (db: ReturnType<typeof openGlobal>, id: string) =>
@@ -932,4 +939,28 @@ it("does not derive a database filename from an unverified repo identity", () =>
   expect(() => openRepo(bogus).close()).toThrow(/repo identity/i);
   expect(openRepoReadOnly(bogus)).toBeUndefined();
   expect(readdirSync(bogus)).toEqual([]);
+});
+
+
+it.each(["box", "unreadable role"] as const)("refuses stale native fallback on a %s", condition => {
+  const { catalog, cwd, root, worktree } = linkedProjectFixture("native");
+  const machineId = catalog.prepare("SELECT machine_id FROM roam_meta").pluck().get() as string;
+  if (condition === "box") {
+    claimMachineIdentity(root, machineId);
+    writeRoamMachineRole(catalog, { version: 1, role: "box", machineId, hubMachineId: "22222222-2222-4222-8222-222222222222" });
+  }
+  writeLocal(catalog, "relocate-managed", "managed", { version: 1, sessionId: "managed", machineId, cwd, stores: [worktreeKey, repoKey] });
+  renameSync(worktree.file, worktree.file + ".old");
+  // The role read is a second read-only open after the resolver's snapshot.
+  const open = dbCore.openDbReadOnly;
+  let calls = 0;
+  const fault = condition === "unreadable role" ? vi.spyOn(dbCore, "openDbReadOnly").mockImplementation(file => {
+    if (file === catalog.raw.name && ++calls % 2 === 0) throw new Error("role read failed");
+    return open(file);
+  }) : undefined;
+  try {
+    expect(() => resolveProject(cwd, { mode: "read-only" })).toThrow(/box.*native/i);
+    expect(() => resolveProject(cwd, { mode: "read-only", sessionId: "managed", explicitCwd: false })).toThrow(/box.*native/i);
+    expect(existsSync(worktree.file)).toBe(false);
+  } finally { fault?.mockRestore(); }
 });

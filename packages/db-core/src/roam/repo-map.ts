@@ -508,12 +508,21 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
     }
     const file = replicaPath(catalog, key);
     checkLegacyLocator(catalog, key, file);
-    privateStoreDirectory(catalog);
+    const directory = privateStoreDirectory(catalog);
     if (!exists(file)) {
-      closeSync(openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
-      const store = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
-      try { migrate(store, scope, { machineId, globalRoot: dirname(catalog.raw.name) }); }
-      finally { store.close(); }
+      const temp = join(directory, `.store-${randomUUID()}.db`);
+      closeSync(openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+      try {
+        const store = openDb(temp, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
+        try {
+          migrate(store, scope, { machineId, globalRoot: dirname(catalog.raw.name) });
+          if (Number(store.pragma("wal_checkpoint(TRUNCATE)")) !== 0) throw new Error("Could not checkpoint private store");
+        } finally { store.close(); }
+        syncStorePath(temp);
+        syncStorePath(directory, true);
+        linkSync(temp, file);
+      } finally { unlinkSync(temp); }
+      syncStorePath(directory, true);
     }
     return publishStore(catalog, file, key, "private", nativeStoreCandidate(file, scope, machineId));
   });

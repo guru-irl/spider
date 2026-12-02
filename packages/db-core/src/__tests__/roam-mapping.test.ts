@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { openDbAt, openRoamStoreReadOnly, resolveProject, setGlobalDbPathForTests } from "../registry";
 import { paths } from "../paths";
+import * as migration from "../migrate";
 import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
 import { readStoreLink, verifyStoreLink } from "../roam/store-links";
@@ -934,6 +935,21 @@ it("links only a private snapshot for an explicitly mapped box DB file", async (
     finally { read?.close(); }
     expect(global.db.prepare("SELECT count(*) FROM roam_folder_associations").pluck().get()).toBe(0);
   } finally { source.close(); }
+});
+
+it("retries private store creation after an interrupted migration", () => {
+  const global = locatorFixture();
+  const key = "repo:interrupted";
+  vi.spyOn(migration, "migrate").mockImplementationOnce(() => { throw new Error("migration interrupted"); });
+  expect(() => ensurePrivateStoreLink(global.db, key, local)).toThrow("migration interrupted");
+  expect(readStoreLink(global.db, key)).toBeUndefined();
+  const link = ensurePrivateStoreLink(global.db, key, local);
+  expect(verifyStoreLink(global.db, key)).toEqual(link);
+  const store = openDbAt(link.file, "repo");
+  try {
+    store.exec("INSERT INTO memory(uuid,category,content,status,source,created_at) VALUES ('retry','insight','usable','active','user',1)");
+    expect(store.prepare("SELECT content FROM memory WHERE uuid='retry'").pluck().get()).toBe("usable");
+  } finally { store.close(); }
 });
 
 it("reuses an existing private replica without changing its stream", async () => {

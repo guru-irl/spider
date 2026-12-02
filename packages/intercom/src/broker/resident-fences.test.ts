@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import net from "node:net";
 import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { linkDelivery, machineId, remoteEndpoint, scopeId, useLinkBroker, waitingSignal } from "./roam-link-fixture.js";
 
 import { createMessageReader, writeMessage } from "./framing.js";
@@ -109,32 +109,40 @@ it("allows an admitted homed endpoint while its old resident fence remains", asy
 
 
 it("settles a resident asker before acknowledging its fence and does not restore the waiter on clear", async () => {
-  await fx.register(sessionId);
-  const asker = await fx.lookup(sessionId);
-  const recipient = remoteEndpoint("recipient");
-  const waiting = waitingSignal();
-  expect(waitForLinkReply).toBeTypeOf("function");
-  const pending = waitForLinkReply(fx.agentDir, { generation: "fixture-generation", askId: "pending", asker, recipient, timeoutMs: 2000 }, waiting.ready);
-  expect(await Promise.race([waiting.promise, pending])).toBe("waiting");
-  expect(await fence()).toEqual(ack());
-  expect(await pending).toEqual({ kind: "askResult", outcome: { kind: "unknown", id: "pending" } });
-  expect(await unfence()).toEqual(ack());
-  expect(await fx.request({ kind: "deliver", delivery: { ...linkDelivery(asker, "late-reply", recipient), delivery: "reply", replyTo: "pending" } }))
-    .toEqual(result({ kind: "refused", code: "asker-no-longer-waiting", id: "late-reply" }));
+  const abort = new AbortController();
+  onTestFinished(() => { abort.abort(); });
+  try {
+    await fx.register(sessionId);
+    const asker = await fx.lookup(sessionId);
+    const recipient = remoteEndpoint("recipient");
+    const waiting = waitingSignal();
+    expect(waitForLinkReply).toBeTypeOf("function");
+    const pending = waitForLinkReply(fx.agentDir, { generation: "fixture-generation", askId: "pending", asker, recipient, timeoutMs: 60_000 }, waiting.ready, abort.signal);
+    expect(await Promise.race([waiting.promise, pending])).toBe("waiting");
+    expect(await fence()).toEqual(ack());
+    expect(await pending).toEqual({ kind: "askResult", outcome: { kind: "unknown", id: "pending" } });
+    expect(await unfence()).toEqual(ack());
+    expect(await fx.request({ kind: "deliver", delivery: { ...linkDelivery(asker, "late-reply", recipient), delivery: "reply", replyTo: "pending" } }))
+      .toEqual(result({ kind: "refused", code: "asker-no-longer-waiting", id: "late-reply" }));
+  } finally { abort.abort(); }
 });
 
 it("removes a resident recipient's reply grant instead of letting it survive fence and clear", async () => {
-  const peer = await fx.register(sessionId);
-  const recipient = await fx.lookup(sessionId);
-  const asker = remoteEndpoint("asker");
-  expect(await fx.request({ kind: "deliver", delivery: { ...linkDelivery(recipient, "incoming-ask", asker), delivery: "ask", timeoutMs: 5000 } }))
-    .toEqual(result({ kind: "socket_delivered", id: "incoming-ask" }));
-  expect((await peer.take("message")).message).toMatchObject({ id: "incoming-ask", expectsReply: true });
-  const getGrant = () => fx.request({ kind: "getReplyGrant", askId: "incoming-ask", recipient });
-  expect(await getGrant()).toMatchObject({ kind: "replyGrant", asker, recipient, remainingMs: expect.any(Number) });
-  expect(await fence()).toEqual(ack());
-  expect(await unfence()).toEqual(ack());
-  expect(await getGrant()).toEqual({ kind: "refused", code: "changed" });
+  const abort = new AbortController();
+  onTestFinished(() => { abort.abort(); });
+  try {
+    const peer = await fx.register(sessionId);
+    const recipient = await fx.lookup(sessionId);
+    const asker = remoteEndpoint("asker");
+    expect(await fx.request({ kind: "deliver", delivery: { ...linkDelivery(recipient, "incoming-ask", asker), delivery: "ask", timeoutMs: 60_000 } }, abort.signal))
+      .toEqual(result({ kind: "socket_delivered", id: "incoming-ask" }));
+    expect((await peer.take("message")).message).toMatchObject({ id: "incoming-ask", expectsReply: true });
+    const getGrant = () => fx.request({ kind: "getReplyGrant", askId: "incoming-ask", recipient });
+    expect(await getGrant()).toMatchObject({ kind: "replyGrant", asker, recipient, remainingMs: expect.any(Number) });
+    expect(await fence()).toEqual(ack());
+    expect(await unfence()).toEqual(ack());
+    expect(await getGrant()).toEqual({ kind: "refused", code: "changed" });
+  } finally { abort.abort(); }
 });
 
 it("does not process a fence before private negotiation", async () => {

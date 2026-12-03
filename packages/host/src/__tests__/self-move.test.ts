@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:
 import { join } from "node:path";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { openDbAt, paths, setGlobalDbPathForTests } from "@spider/db-core";
-import * as nativePaths from "@spider/db-core/native-paths";
+import * as nativePaths from "../../../db-core/src/native-paths";
 import * as jobIdentity from "@spider/herdr/jobs/handoff";
 import { jobJournalRoot } from "@spider/herdr/jobs/store";
 import * as hub from "@spider/roam/relocate/service";

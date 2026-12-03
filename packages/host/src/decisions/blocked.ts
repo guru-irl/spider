@@ -72,7 +72,7 @@ export function installDecisionBlocked(
       if (!session || !hasDecisionUi(session.ctx)) return;
       const state: Activation = {
         session, settled: session.ctx.isIdle(),
-        unsubscribe: session.subscribe(change => { if (change.kind !== "status") refresh(state); }),
+        unsubscribe: session.subscribe(change => { if (change.kind !== "status" && change.kind !== "pull-requests") refresh(state); }),
       };
       activation = state;
       refresh(state);

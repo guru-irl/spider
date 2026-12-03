@@ -31,13 +31,15 @@ function fixture(options: {
   height?: number;
   sessionName?: string;
   shortcutHint?: string;
+  pullRequests?: readonly import("./status-pull-request.js").StatusPullRequest[];
 } = {}) {
   let reports = options.reports ?? [report];
   let decisions: readonly { id: DecisionId; title: string }[] = waiting;
   const height = options.height ?? 38;
   const effects: string[] = [];
   const screen = new StatusScreen({
-    readStatus: () => reports, readOpen: () => decisions, currentSessionId: "stock", previousView: options.previousView,
+    readStatus: () => reports, readOpen: () => decisions, readPullRequests: () => options.pullRequests ?? [],
+    currentSessionId: "stock", previousView: options.previousView,
     openDecision: id => effects.push(id), close: () => effects.push("closed"), height: () => height, now: () => now, requestRender() {},
     theme: { fg: (_, text) => text, bg: (_, text) => text, bold: text => text, glyph: "*" },
     projectPath: "~/code/shop-api", sessionName: options.sessionName ?? "spiderman", shortcutHint: options.shortcutHint,
@@ -45,7 +47,7 @@ function fixture(options: {
   cleanups.push(() => screen.dispose());
   const rows = (width = 80) => screen.render(width).map(stripTerminalSequences);
   return {
-    rows, effects, key: (data: string) => screen.handleInput(data),
+    rows, rawRows: (width: number) => screen.render(width), effects, key: (data: string) => screen.handleInput(data),
     change(next: readonly StatusView[], open: { id: DecisionId; title: string }[]) {
       reports = next;
       decisions = open;
@@ -118,6 +120,27 @@ it("shows the current report and new items since the last view", () => {
     expect(rows.every(row => visibleWidth(row) <= width)).toBe(true);
   }
   expect(fixture().rows().join("\n")).not.toMatch(/  new\b/u);
+});
+
+it("links PR titles below the headline and truncates by cell width, preserving the draft tag", () => {
+  const url = "https://github.com/example/repo/pull/42";
+  const app = fixture({ pullRequests: [
+    { label: "#42", title: "A title with wide characters 界界界界界".repeat(3), url, draft: true },
+    { label: "!17", title: "repo", url: "https://dev.azure.com/example/sample/_git/repo/pullrequest/17", draft: false },
+  ] });
+  const raw = app.rawRows(60), text = raw.map(stripTerminalSequences).map(row => row.trim());
+  const section = text.indexOf("Pull requests");
+  expect(section).toBe(text.indexOf(report.report.headline) + 2);
+  expect(text[section + 1]).toMatch(/^#42 A title with wide characters .*… draft$/u);
+  expect(text[section + 2]).toBe("!17 repo");
+  expect(text[section + 4]).toBe("Done");
+  const row = raw[section + 1]!;
+  expect(visibleWidth(row)).toBeLessThanOrEqual(60);
+  const [, target, linkedTitle, tail] = /\x1b\]8;;([^\x1b]+)\x1b\\([^\n]*?)\x1b\]8;;\x1b\\(.*)/u.exec(row) ?? [];
+  expect(target).toBe(url);
+  expect(stripTerminalSequences(linkedTitle ?? "")).toMatch(/^A title with wide characters .*…$/u);
+  expect(stripTerminalSequences(tail ?? "").trim()).toBe("draft");
+  expect(fixture().rows().join("\n")).not.toContain("Pull requests");
 });
 
 it("keeps peer reports in order without using a peer's name or age in the header", () => {
@@ -264,4 +287,26 @@ it("captures the staged README decisions demo", () => {
   expect(plain(rows.status).match(/^\s*Risks\s*$/gm)).toHaveLength(1);
   const path = process.env.SPIDER_DECISIONS_CAPTURE;
   if (path) writeFileSync(path, JSON.stringify(rows));
+});
+
+
+it("distinguishes dim pending and unavailable linked fallback rows", () => {
+  const url = "https://github.com/example/repo/pull/42";
+  const adoUrl = "https://dev.azure.com/example/sample/_git/repo/pullrequest/17";
+  const colors: string[] = [];
+  const app = new StatusScreen({ height: () => 20, now: () => now,
+    theme: { fg: (color, text) => { colors.push(`${color}:${text}`); return text; }, bg: (_, text) => text, bold: text => text, glyph: "*" },
+    projectPath: "", sessionName: "test", currentSessionId: "stock", close() {}, openDecision() {}, requestRender() {},
+    readOpen: () => [], readStatus: () => [report], readPullRequests: () => [
+      { label: "#42", title: null, fallback: "example/repo", pending: true, url, draft: false },
+      { label: "!17", title: null, fallback: "repo", pending: false, url: adoUrl, draft: false },
+    ],
+  });
+  cleanups.push(() => app.dispose());
+  const rows = app.render(80);
+  const plain = rows.map(stripTerminalSequences).join("\n");
+  expect(plain).toContain("#42 example/repo · title pending");
+  expect(plain).toContain("!17 repo · title unavailable");
+  expect(rows.join("\n")).toContain(`\x1b]8;;${adoUrl}\x1b\\repo\x1b]8;;\x1b\\`);
+  expect(colors).toEqual(expect.arrayContaining(["dim:#42 ", "dim:repo", "dim: · title unavailable"]));
 });

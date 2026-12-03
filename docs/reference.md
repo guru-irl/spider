@@ -171,10 +171,16 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 | `import` | Import local pi session transcripts. |
 | `message` | Send text to a peer session, or steer an RPC child that this session owns. |
 | `ask` | Post, update, withdraw, or list decisions. Posting needs an interactive session with a Decisions screen. |
-| `status` | Set or view the session's progress report. |
+| `status` | Set or view the session's progress report. Use `op:"pr"` to manage its pull request list separately. |
 | `loop` | Define a named interval, zoned `cron`, or self-paced trigger. Cron has no immediate first prompt. Omit definition fields to list triggers. `stop:true` stops only the named loop and its re-arm, not an independent one-shot. |
 | `schedule` | Define a named one-shot with `delaySeconds` or offset-bearing `at`. Relative delays clamp to 60 through 3600 seconds. Replace or cancel only that name. Re-arm a self-paced loop with its exact name and prompt. |
 | `control` | Run the administrative commands below. |
+
+### Pull requests in Status
+
+`spider status op:"pr"` lists the session's tracked pull requests. The optional `add` and `remove` fields take arrays of strings. Each string is a PR number for the session's GitHub `origin`, a GitHub PR URL, or an Azure DevOps PR URL on `dev.azure.com` or `<org>.visualstudio.com`. The session can track up to 20 pull requests.
+
+`/status` shows links under the report headline. Spider reads titles and draft states using `gh` for GitHub and `az` for Azure DevOps. It shows the repository name until it has a title and drops PRs when they merge, close, or are abandoned. Editing the PR list neither creates a report version nor sends a status notification.
 
 ### Conversation search
 

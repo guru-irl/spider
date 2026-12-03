@@ -929,7 +929,7 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     } else if (isExecAction(action) && typeof args?.on === "string") {
       // The command goes below the title; remote calls also name their destination.
       suffix += subjectLine(`on ${args.on}`);
-    } else if ((action === "ask" || action === "status") && ["post", "update", "withdraw", "list", "set", "view"].includes(args?.op)) {
+    } else if ((action === "ask" || action === "status") && ["post", "update", "withdraw", "list", "set", "view", "pr"].includes(args?.op)) {
       suffix += subjectLine(args.op);
     } else if (args?.sub || args?.command) {
       const subject = action === "control" && args.command === "memory" && args.sub ? `memory · ${args.sub}` : args.sub ?? args.command;

@@ -1,4 +1,7 @@
+import { stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
 import type { SpiderArgs } from "../dispatch";
+import type { StatusPullRequest } from "@spider/ui";
+import { PR_INPUT_HELP, parsePullRequest, pullRequestLabel, pullRequestView } from "./pull-requests";
 import { DECISION_FIELD_NAMES, DecisionDatabaseError, DecisionInputError, decisionText, validateDecisionFields, type DecisionStore } from "./store";
 import type { AnsweredDecision, Decision, DecisionAnswer, DecisionId, DecisionPatch, OpenDecision, StatusReport, StoredStatus, WithdrawnDecision } from "./types";
 
@@ -6,8 +9,14 @@ export type DecisionChange =
   | { kind: "posted" | "updated"; decision: OpenDecision }
   | { kind: "withdrawn"; decision: WithdrawnDecision }
   | { kind: "answered"; decision: AnsweredDecision }
-  | { kind: "status"; status: StoredStatus };
-export type DecisionAccess = { store: DecisionStore; canPost: boolean; onChange(change: DecisionChange): void };
+  | { kind: "status"; status: StoredStatus }
+  | { kind: "pull-requests" };
+export type DecisionAccess = {
+  store: DecisionStore;
+  canPost: boolean;
+  onChange(change: DecisionChange): void;
+  pullRequests?: { origin?: string; edited(added: boolean): void; refresh(): void };
+};
 type ClosedDecisionSummary =
   | Pick<AnsweredDecision, "id" | "title" | "state" | "answer" | "note">
   | Pick<WithdrawnDecision, "id" | "title" | "state" | "withdrawReason">;
@@ -19,7 +28,8 @@ function openReceipt({ id, state, title, waiting, options, recommended }: OpenDe
   return { id, state, title, waiting, options, ...(recommended ? { recommended } : {}) };
 }
 export type DecisionRefusal = { error: string; field?: string };
-export type DecisionToolResult = DecisionRefusal | { text: string; details: DecisionReceipt | DecisionList | StoredStatus | null };
+type PullRequestsDetails = { pullRequests: StatusPullRequest[] };
+export type DecisionToolResult = DecisionRefusal | { text: string; details: DecisionReceipt | DecisionList | StoredStatus | PullRequestsDetails | null };
 
 export const DECISION_NO_UI = "Nobody can answer a decision here. Ask in your final reply instead.";
 export const DECISION_DB_UNAVAILABLE = "Session database unavailable. Run /doctor.";
@@ -28,7 +38,7 @@ export function isDecisionDatabaseError(error: unknown): boolean {
     (error.name === "SqliteError" || /^SQLITE_BUSY after \d+ retries:/.test(error.message)));
 }
 const ASK_FIELDS = { post: DECISION_FIELD_NAMES, update: ["id", ...DECISION_FIELD_NAMES], withdraw: ["id", "reason"], list: [] } as const;
-const STATUS_FIELDS = { set: ["headline", "done", "now", "next", "risks"], view: [] } as const;
+const STATUS_FIELDS = { set: ["headline", "done", "now", "next", "risks"], view: [], pr: ["add", "remove"] } as const;
 
 export function presentDecisionArgs({ action, ...args }: SpiderArgs): SpiderArgs {
   const clearsRecommendation = action === "ask" && args.op === "update";
@@ -65,9 +75,34 @@ function statusBullets(value: unknown, field: string, requiredItem: boolean): st
   return value.map((item, index) => decisionText(item, `${field}[${index}]`, { singleLine: true }));
 }
 
-function statusText({ report }: StoredStatus): string {
-  const sections = [["Done", report.done], ["Now", report.now], ["Next", report.next], ["Risks", report.risks]] as const;
-  return [report.headline, ...sections.flatMap(([label, items]) => items?.length ? [`${label}:`, ...items.map(item => `- ${item}`)] : [])].join("\n");
+const modelTitle = (title: string) => stripTerminalSequences(truncateToWidth(title, 120, "…"));
+const viewTitle = ({ title, fallback, pending }: StatusPullRequest) => title === null
+  ? `${fallback ?? ""} · title ${pending ? "pending" : "unavailable"}` : modelTitle(title);
+
+function statusText(status: StoredStatus | null, pullRequests: readonly StatusPullRequest[]): string {
+  const report = status?.report;
+  const sections = [["Done", report?.done], ["Now", report?.now], ["Next", report?.next], ["Risks", report?.risks]] as const;
+  return [report?.headline ?? "No status report yet.",
+    ...(pullRequests.length ? ["Pull requests:", ...pullRequests.map(row => `- ${row.label} ${viewTitle(row)} ${row.url}`)] : []),
+    ...sections.flatMap(([label, items]) => items?.length ? [`${label}:`, ...items.map(item => `- ${item}`)] : [])].join("\n");
+}
+
+function editStatusPullRequests(args: SpiderArgs, { store, pullRequests }: DecisionAccess): DecisionToolResult {
+  const refs = (field: "add" | "remove") => {
+    const values = args[field];
+    if (values === undefined) return [];
+    if (!Array.isArray(values)) throw new DecisionInputError(field, `Provide a list. ${PR_INPUT_HELP}`);
+    return values.map((value, i) => {
+      const ref = parsePullRequest(value, pullRequests?.origin);
+      if (!ref) throw new DecisionInputError(`${field}[${i}]`, PR_INPUT_HELP);
+      return ref;
+    });
+  };
+  const add = refs("add"), remove = refs("remove");
+  const editing = add.length > 0 || remove.length > 0;
+  const rows = editing ? store.editPullRequests(add, remove) : store.listPullRequests();
+  if (editing) pullRequests?.edited(add.length > 0);
+  return { details: null, text: rows.map(({ ref, title, state, lastAttempt }) => `${pullRequestLabel(ref)} ${title ? modelTitle(title) : `title ${lastAttempt === null ? "pending" : "unavailable"}`} (${state ?? "unknown"})`).join("\n") || "No pull requests." };
 }
 
 function summaryOf(row: Exclude<Decision, OpenDecision>): ClosedDecisionSummary {
@@ -113,9 +148,13 @@ export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess):
   const { store, canPost, onChange } = access;
   try {
     if (args.action === "status") {
+      if (args.op === "pr") return editStatusPullRequests(args, access);
+      const pullRequests = store.listPullRequests().map(pullRequestView);
       if (args.op === "view") {
-        const details = store.viewStatus();
-        return { details, text: details ? statusText(details) : "No status report yet." };
+        const status = store.viewStatus();
+        access.pullRequests?.refresh();
+        const details = pullRequests.length ? { ...status, pullRequests } : status;
+        return { details, text: statusText(status, pullRequests) };
       }
       const report: StatusReport = {
         headline: decisionText(args.headline, "headline", { singleLine: true }),
@@ -124,7 +163,7 @@ export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess):
       };
       const status = store.setStatus(report);
       onChange({ kind: "status", status });
-      return { text: `Saved status report ${status.version}.\n${statusText(status)}`, details: status };
+      return { text: `Saved status report ${status.version}.\n${statusText(status, [])}${pullRequests.length ? `\nPull requests: ${pullRequests.length} tracked.` : ""}`, details: pullRequests.length ? { ...status, pullRequests } : status };
     }
     switch (args.op) {
       case "list": return listDecisions(store);

@@ -62,7 +62,7 @@ superpowers skills above; they replace none of them.
 
   it("guides subagent names in the managed run instructions", () => {
     const runBullet = buildSpiderBlock().split("- `spider run`")[1].split("- `spider todo`")[0].replace(/\s+/g, " ");
-    expect(runBullet).toContain("Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).");
+    expect(runBullet).toContain("Use one or two words describing the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).");
   });
 
   it("guides asynchronous decisions in the tool section", () => {
@@ -74,8 +74,10 @@ superpowers skills above; they replace none of them.
 
   it("directs agents to update status after milestones instead of calling notify", () => {
     const instructions = buildSpiderBlock().replace(/\s+/g, " ");
-    expect(instructions).toMatch(/update the status report.*after each milestone.*asked for progress/i);
+    expect(instructions).toMatch(/update the status report when a long task starts.*after each milestone.*asked for progress/i);
     expect(instructions).toMatch(/answer progress questions from the report/i);
+    expect(instructions).toMatch(/status.*op: "pr".*add.*when you open.*merged or closed.*drop/i);
+    expect(instructions).toContain("Use plain words and short bullets, without hashes or jargon.");
     expect(instructions).not.toContain("`spider notify`");
     expect(Buffer.byteLength(buildSpiderBlock())).toBeLessThanOrEqual(8500);
   });

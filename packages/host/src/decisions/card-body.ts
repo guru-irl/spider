@@ -1,4 +1,5 @@
-import { cardDetailIndent, fitResultLines, statusAge, terminalOutput, type Component, type ThemeAdapter } from "@spider/ui";
+import { cardDetailIndent, fitResultLines, renderStatusPullRequest, statusAge, terminalOutput, type Component, type ThemeAdapter } from "@spider/ui";
+import { parsePullRequest, pullRequestLabel } from "./pull-requests.js";
 import type { StatusReport } from "./types.js";
 
 const SECTIONS = [["done", "Done"], ["now", "Now"], ["next", "Next"], ["risks", "Risks"]] as const;
@@ -106,14 +107,22 @@ export function renderDecisionResult(
   const bullet = (text: string) => `${muted("·")} ${text}`;
   const text = resultText(content);
   const data = record(details);
-  const rows = (): string[] | undefined => {
+  const rows = (width: number): string[] | undefined => {
     if (action === "status" && (op === "set" || op === "view")) {
       const saved = reportDetails(details) ?? reportText(text, op === "set");
-      if (!saved) return;
+      const pullRequests = expanded && Array.isArray(data?.pullRequests) ? data.pullRequests.flatMap(raw => {
+        const row = record(raw), ref = parsePullRequest(row?.url);
+        if (!row || !ref || (row.title !== null && !line(row.title))) return [];
+        const title = row.title === null ? null : line(row.title);
+        return [bullet(renderStatusPullRequest({ label: pullRequestLabel(ref), title, url: ref.url, draft: row.draft === true,
+          fallback: ref.provider === "github" ? `${ref.owner}/${ref.repo}` : ref.repo, pending: row.pending === true }, width - indent.length - 2, theme))];
+      }) : [];
+      const prSection = pullRequests.length ? [muted("Pull requests"), ...pullRequests] : [];
+      if (!saved) return prSection.length ? ["No status report yet.", ...prSection] : undefined;
       const { version, report, createdAt } = saved;
       const age = op === "view" && createdAt !== undefined ? muted(` · ${statusAge(createdAt, Date.now()).label}`) : "";
       const summary = [`report${version === undefined ? "" : ` ${version}`} · ${report.headline}${age}`,
-        muted(`${report.done.length} done · ${report.now.length} now · ${report.next.length} next`)];
+        muted(`${report.done.length} done · ${report.now.length} now · ${report.next.length} next`), ...prSection];
       if (expanded) for (const [key, name] of SECTIONS) {
         const items = report[key];
         if (items?.length) summary.push(muted(name), ...items.map(bullet));
@@ -149,8 +158,10 @@ export function renderDecisionResult(
         `${row.id} ${row.state} · ${row.title}${row.waiting ? muted(" · waiting") : ""}`) : [muted("No open decisions.")];
     }
   };
-  const formatted = rows();
-  const body = (formatted ?? text.split("\n").filter(row => row.trim())).map(row => indent + row);
-  const wrap = expanded && !(formatted && action === "ask" && op === "list");
-  return { render: width => fitResultLines(body, width, wrap), invalidate() {} };
+  return { render(width) {
+    const formatted = rows(width);
+    const body = (formatted ?? text.split("\n").filter(row => row.trim())).map(row => indent + row);
+    const wrap = expanded && !(formatted && action === "ask" && op === "list");
+    return fitResultLines(body, width, wrap);
+  }, invalidate() {} };
 }

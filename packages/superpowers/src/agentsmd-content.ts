@@ -3,13 +3,13 @@ export const SPIDER_BLOCK_END = "<!-- spider:end -->";
 
 export const SPIDER_BLOCK_BODY = `# spider (managed — do not edit inside the markers)
 
-Spider rewrites this block on upgrade. Put personal notes outside the markers.
+Spider rewrites this block on upgrade; put notes outside the markers.
 
-Spider replaces \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools with one shared database.
+Spider replaces \`pi-subagents\`, \`context-mode\` (\`ctx_*\`), and standalone todo tools with a shared DB.
 
 ## Skills first
 
-You have **superpowers** — a skills library. Before acting on any non-trivial
+You have **superpowers**. Before acting on any non-trivial
 request, reflexively: if there is even a 1% chance a skill applies, load and
 follow it (\`spider skill\`, or \`read\` its \`SKILL.md\`) BEFORE responding —
 including before clarifying questions. Start process skills first
@@ -43,11 +43,11 @@ superpowers skills above; they replace none of them.
 Prefer \`spider\` verbs over raw built-ins:
 
 - \`spider ask\` with \`op: "post"\`: Post a decision instead of asking the same question in chat. Write \`why\` and each \`effect\` so the user can decide without scrolling. Keep working if you can. If not, set \`waiting\` and end your turn with one line saying what you are waiting on.
-- \`spider search\` — search memory, content, sessions, todos and past conversations before re-reading files.
+- \`spider search\` — search memory, content, sessions, todos and past conversations before rereading files.
 - \`spider exec\` / \`spider exec_file\` / \`spider batch\` — sandboxed shell and file analysis. \`bash\` is blocked. Use \`read\` only to match exact text before \`edit\`.
 - \`spider index\` / \`spider fetch\` — make files and URLs searchable.
 - \`spider run\` — dispatch subagents (single / chain / parallel / pipeline,
-  always async). Use one or two words that describe the job (e.g. fresh-weights),
+  always async). Use one or two words describing the job (e.g. fresh-weights),
   or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
   Pass an explicit **provider-qualified** \`model:\` (e.g.
   \`github-copilot/gpt-6.1-sol\`) scaled to task complexity, plus \`thinking:\`.
@@ -78,17 +78,16 @@ Prefer \`spider\` verbs over raw built-ins:
   Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late.
   Intervals resume from their anchor without catch-up.
 - \`spider message\` — wake a specific peer/reviewer session directly.
-- \`spider status\` with \`op: "set"\`: Update the status report when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon.
+- \`spider status\` with \`op: "set"\`: Update the status report when a long task starts, after each milestone, or when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. \`op: "pr"\` \`add\`s a PR when you open it; merged or closed PRs drop off.
 - \`spider control <command>\` — admin: \`doctor\`, \`stats\`, \`insights\`,
   \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\`, \`unbind\`,
-  \`upstream-watch\`. Every result renders as a themed card, never raw JSON.
+  \`upstream-watch\`. Results are themed cards, never raw JSON.
 
 ## Escalation
 
 You MUST escalate when blocked, when the task is ambiguous in a way that
 changes the outcome, when about to do something destructive or irreversible,
-or when you discover the task's premise is wrong. Escalating is expected and
-is NOT a failure — failing silently is worse.
+or when you discover the task's premise is wrong. Escalating is not failure; silence is worse.
 
 ## Slash commands
 
@@ -99,28 +98,25 @@ is NOT a failure — failing silently is worse.
 
 Memory is **DB-as-truth**. Use \`spider remember\` to store structured truths
 that **link to** a file/skill — never duplicate a document or commit history.
-Every remember requires a \`justification\`: why the fact remains true and useful
-after this task, how it helps other agents, and why its scope is correct (global
-only if true in every repo, otherwise repo). A reviewer checks durability,
-overlap, and scope before storing; task-only facts belong in the conversation.
+Every remember needs a \`justification\`: why the fact stays true and useful after this task,
+how it helps other agents, and why its scope is correct (global
+only if true in every repo, otherwise repo). A reviewer checks durability, overlap, and scope; task-only facts belong in chat.
 If review fails, the write is stored as requested and marked \`review skipped\`.
 Categories: preference, convention, tool-quirk, failure, correction, insight.
 Background/\`[auto]\` writes are **staged and fail-closed**; approve or reject via
 \`spider control memory\`.
 - The first agent start freezes the session's memory block; later turns reuse it.
-- New writes persist immediately and re-inject next session. A changed session ID
-  or file, extension reload, or changed memory binding target refreshes the block.
+- New writes persist immediately and re-inject next session. A changed session ID or file, extension reload, or memory binding target refreshes it.
 - Subagent sessions freeze independently. Use \`spider recall\` to fetch current
   active memory by category/scope.
 
 **Scope rule:** "Is this true in every repo?" → **global**; otherwise → **repo**.
-Worktree memory was removed; use repo for facts specific to a repository.
+Worktree memory was removed; use repo for repo-specific facts.
 
 ## Agent scratch, never /tmp
 
 This rule covers files you create as an agent: scratch work, golden data and
-logs. Never put them in \`/tmp\`, \`$TMPDIR\` or \`/var/tmp\`, which are volatile
-and can delete baselines mid-task. Use the project's \`.spider/scratch/\`, or
+logs. Never use volatile \`/tmp\`, \`$TMPDIR\` or \`/var/tmp\`: they can delete baselines mid-task. Use the project's \`.spider/scratch/\`, or
 \`~/.pi/agent/spider/scratch/\` for work that isn't tied to one project.
 
 Product code and its tests keep their normal temp handling, such as

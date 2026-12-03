@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
+import { randomUUID } from "node:crypto";
+import { parsePullRequest, type PullRequestRef, type PullRequestResult, type PullRequestState, type StoredPullRequest } from "./pull-requests";
 import type { Db } from "@spider/db-core";
 import type { SessionNeeds } from "@spider/herdr";
 import { readSessionNeeds } from "./needs";
@@ -112,6 +114,9 @@ export interface DecisionStore {
   markDelivered(id: DecisionId): void;
   setStatus(report: StatusReport): StoredStatus;
   viewStatus(): StoredStatus | null;
+  listPullRequests(): StoredPullRequest[];
+  editPullRequests(add: readonly PullRequestRef[], remove: readonly PullRequestRef[]): StoredPullRequest[];
+  savePullRequestResult(row: StoredPullRequest, result: PullRequestResult, at: number): boolean;
   readNeeds(): SessionNeeds | undefined;
 }
 
@@ -172,6 +177,19 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
   }
   const latestStatus = () => db.prepare("SELECT version, report_json, created_at FROM status_reports WHERE session_id = ? ORDER BY version DESC LIMIT 1")
     .get(sessionId) as StatusRow | undefined;
+  function listPullRequests(): StoredPullRequest[] {
+    const rows = db.prepare(`SELECT key, url, generation, title, state, last_attempt, rate_limited
+      FROM status_pull_requests WHERE session_id = ? ORDER BY rowid`).all(sessionId) as {
+        key: string; url: string; generation: string; title: string | null; state: PullRequestState | null;
+        last_attempt: number | null; rate_limited: number;
+      }[];
+    return rows.flatMap(row => {
+      const ref = parsePullRequest(row.url);
+      if (!ref || ref.key !== row.key) return [];
+      return [{ ref, generation: row.generation, title: row.title, state: row.state,
+        lastAttempt: row.last_attempt, rateLimited: row.rate_limited === 1 }];
+    });
+  }
   return {
     readNeeds: () => readSessionNeeds(db, sessionId),
     list() {
@@ -258,6 +276,39 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     viewStatus() {
       const row = latestStatus();
       return row ? statusFromRow(row) : null;
+    },
+    listPullRequests,
+    editPullRequests(add, remove) {
+      return write(() => {
+        const existing = new Set(listPullRequests().map(row => row.ref.key));
+        const additions = new Map(add.map(ref => [ref.key, ref]));
+        const deletions = new Set(remove.map(ref => ref.key));
+        const wanted = new Set([...existing].filter(key => !deletions.has(key)));
+        for (const key of additions.keys()) wanted.add(key);
+        if (wanted.size > 20) throw new DecisionInputError("add", "Keep at most 20 pull requests in this session.");
+        const drop = db.prepare("DELETE FROM status_pull_requests WHERE session_id = ? AND key = ?");
+        const insert = db.prepare("INSERT INTO status_pull_requests (session_id, key, url, generation) VALUES (?, ?, ?, ?)");
+        for (const key of existing) if (!wanted.has(key)) drop.run(sessionId, key);
+        for (const [key, ref] of additions) if (!existing.has(key)) insert.run(sessionId, key, ref.url, randomUUID());
+        return listPullRequests();
+      });
+    },
+    savePullRequestResult(row, result, at) {
+      return write(() => {
+        const identity = [sessionId, row.ref.key, row.generation];
+        const guard = "WHERE session_id = ? AND key = ? AND generation = ?";
+        if (result.kind === "closed") return db.prepare(`DELETE FROM status_pull_requests ${guard}`).run(...identity).changes > 0;
+        if (result.kind === "rate-limited") return db.prepare(`UPDATE status_pull_requests SET last_attempt = ?, rate_limited = 1 ${guard}`)
+          .run(at, ...identity).changes > 0;
+        if (result.kind === "unavailable") return db.prepare(`UPDATE status_pull_requests SET last_attempt = ?, rate_limited = 0 ${guard}`)
+          .run(at, ...identity).changes > 0;
+        if (!("title" in result)) return false;
+        const title = result.title;
+        const state = result.kind;
+        const url = "url" in result ? parsePullRequest(result.url) : undefined;
+        return db.prepare(`UPDATE status_pull_requests SET title = ?, state = ?, url = ?, last_attempt = ?, rate_limited = 0 ${guard}`)
+          .run(title, state, url?.key === row.ref.key ? url.url : row.ref.url, at, ...identity).changes > 0;
+      });
     },
   };
 }

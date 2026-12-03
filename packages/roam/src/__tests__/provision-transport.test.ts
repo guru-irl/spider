@@ -427,14 +427,14 @@ it("launches both provisioning paths as JavaScript modules", async () => {
   await port.launchRelease(handle, "op-1", requestFile);
   const launch = f.controlCalls.find(call => call[0] === "run")!;
   expect(launch.slice(launch.indexOf("--") + 1)).toEqual([
-    "nice", "-n", "19", "ionice", "-c3", bootstrapPeer.node, "--input-type=module", "-e", expect.any(String), requestFile,
+    "/bin/sh", "-c", expect.any(String), "sh", bootstrapPeer.node, "--input-type=module", "-e", expect.any(String), requestFile,
   ]);
 
   await port.executeProvision(handle, { action: "clear-secrets", operationId: "op-1", machineId: bootstrapPeer.machineId,
     globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi });
   const exec = f.calls.at(-1)!.argv;
   expect(exec.slice(exec.indexOf("--") + 1)).toEqual([
-    "nice", "-n", "19", "ionice", "-c3", bootstrapPeer.node, "--input-type=module", "-e", expect.any(String),
+    "/bin/sh", "-c", expect.any(String), "sh", bootstrapPeer.node, "--input-type=module", "-e", expect.any(String),
   ]);
 });
 

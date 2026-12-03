@@ -37,7 +37,7 @@ import { inspectSession } from "../session-file";
 import { sessionHome } from "../homes";
 import { relocate } from "../relocate/relocate";
 import { handleRelocateAgent } from "../relocate/remote";
-import { assertSafeHistories, destination, ports, request, state } from "./relocate-fakes";
+import { assertSafeHistories, deferred, destination, ports, request, state } from "./relocate-fakes";
 const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
 const id = "33333333-3333-4333-8333-333333333333" as SessionId;
 const fixtures: {close():void}[] = [];
@@ -200,6 +200,31 @@ describe("v0 local runtime",()=>{
   await loop.tick();
   expect(f.launches).toHaveLength(1);
   expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
+ });
+ it.each(["import", "deadline"] as const)("keeps the same start request pending until the checkout %s", async event => {
+  const {f,local,placement,sessionRow,importSession} = await launchGateFixture();
+  const waiting = deferred();
+  let expire: (() => void) | undefined;
+  f.options.limits = {...f.options.limits, readyMs:5_000};
+  f.options.clock = { ...readyClock, later(ms, fn) { expire = fn; waiting.resolve(); return readyClock.later(ms, fn); } };
+  const started = local.start(f.home,placement,{ waitForSessionRow:true });
+  try {
+   const first = await Promise.race([started, waiting.promise]);
+   expect(first).toBeUndefined();
+   expect(f.launches).toHaveLength(0);
+   expect(sessionRow()).toBeUndefined();
+   if (event === "deadline") {
+    expire!();
+    expect(await started).toMatchObject({ok:false,refusal:{code:"start-pending"}});
+    expect(f.launches).toHaveLength(0);
+    expect(sessionRow()).toBeUndefined();
+    return;
+   }
+   await importSession();
+   expect(await started).toEqual({ok:true,value:{terminal:"core:t"}});
+   expect(f.launches).toHaveLength(1);
+   expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
+  } finally { expire?.(); await started; }
  });
  it("starts a session returned to the origin on the first attempt when its row is already there", async () => {
   const {f,local,placement,project,sessionRow} = await launchGateFixture("returned");

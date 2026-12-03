@@ -1,19 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdtempSync } from 'node:fs';
+import fs, { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { join, sep } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import { paths } from '@spider/db-core';
 import { projectNavigation } from '../../../herdr/assets/shared/navigation.js';
 import { createHerdrHarness, type FakeStep } from '../../../herdr/src/__tests__/isolated.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
-import { HerdrLabelContract } from '../../../herdr/src/contracts.js';
-import { encodeRemotePaneRequest, parsePaneTerminal } from '../../../herdr/src/panes/codec.js';
+import * as appCli from '../../../herdr/src/client/cli-transport.js';
+import * as argvClient from '../../../herdr/src/client/argv-client.js';
+import * as hcCli from '../../../herdr/src/client/hc.js';
+import * as liveness from '../../../herdr/src/client/liveness.js';
+import { HerdrError } from '../../../herdr/src/client/parse.js';
+import { HERDR_LABELS, HerdrLabelContract, type CoreIdentity, type HcClient, type TerminalAddress, type TerminalSummary } from '../../../herdr/src/contracts.js';
+import { encodeRemotePaneRequest, paneAddress, parsePaneInventoryPage, parsePaneTerminal, parseRemotePaneRequest } from '../../../herdr/src/panes/codec.js';
 import * as paneHc from '../../../herdr/src/panes/hc.js';
 import { createPaneInventoryCache } from '../../../herdr/src/panes/inventory.js';
 import { readPaneBinding } from '../../../herdr/src/panes/store.js';
+import * as processIdentity from '../../../subagents/src/process-identity.js';
 import type { PaneAgentRow, PanePresentation, PaneServiceSnapshot, RemotePaneReply, RemotePaneRequest } from '../../../herdr/src/panes/types.js';
-import { createPaneRuntime } from '../herdr/pane-runtime.js';
+import { handleRemotePaneRequest, type PaneEndpointPorts } from '../herdr/pane-endpoint.js';
+import { createPaneRuntime, type PaneRuntime } from '../herdr/pane-runtime.js';
 import { createPaneSourceEffects } from '../herdr/pane-source.js';
 
 const endpointBytes = Buffer.from('fake pane endpoint');
@@ -21,9 +31,8 @@ const buildDigest = createHash('sha256').update(endpointBytes).digest('hex');
 const machineKey = 'remote.invalid';
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  vi.restoreAllMocks();
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
-  finally { vi.useRealTimers(); }
+  finally { vi.restoreAllMocks(); vi.useRealTimers(); }
 });
 
 async function fixture(paneSource: boolean, { localSource = true } = {}) {
@@ -179,88 +188,280 @@ test('startup with an opt-out drops the previous helper’s cache and owner bind
   expect.soft((await f.remoteCalls()).slice(calls)).toEqual([]);
 });
 
-test('opt-out releases a live display’s local owner and lease without remote cleanup or renewal', async () => {
-  const now = Date.now.bind(Date);
-  let advance = 0;
-  vi.spyOn(Date, 'now').mockImplementation(() => now() + advance);
-  const f = await fixture(true, { localSource: false });
-  // Drive renewal through reconcile. The only source's inventory settles
-  // before its lease tick, so no unrelated list can cross the call snapshot.
-  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-  const { service, runtime } = f.start();
+async function displayFixture() {
+  const base = paths.scratch('global');
+  await mkdir(base, { recursive: true });
+  const root = mkdtempSync(join(base, 'pane-optout-'));
+  let runtime: PaneRuntime | undefined, disposal: Promise<void> | undefined;
+  const dispose = () => disposal ??= runtime?.dispose() ?? Promise.resolve();
+  // Keep the writes, locks and atomic renames. No case tests crash durability.
+  const openFile = fs.open;
+  const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+    const handle = await openFile(...args);
+    if (typeof args[0] === 'string' && args[0].startsWith(root + sep)) handle.sync = async () => {};
+    return handle;
+  });
+  cleanup.push(async () => {
+    try { await dispose(); }
+    finally {
+      openSpy.mockRestore();
+      syncBuiltinESMExports();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  syncBuiltinESMExports();
+
+  const local: CoreIdentity = { coreId: 'core-local' as CoreIdentity['coreId'], socket: join(root, 'local.sock'), sessionNamespace: 'local' };
+  const remote: CoreIdentity = { coreId: 'core-remote' as CoreIdentity['coreId'], socket: join(root, 'remote.sock'), sessionNamespace: 'remote' };
+  const env = { HC_SOCKET: local.socket, HC_SESSION: local.sessionNamespace };
+  const config = parseHerdrConfig({ mode: 'full', app: { binary: join(root, 'app'), home: join(root, 'app-home') },
+    core: { binary: join(root, 'hc'), config: join(root, 'core.toml') }, globalRoot: root, agentDirectory: join(root, 'agent'),
+    shellRc: join(root, 'shellrc'), automaticSubagentPanes: true, paneSource: false, spaces: [], machines: [
+      { name: machineKey, paneSource: true, nodePath: join(root, 'node'), runtime: { directory: root, commands: {} } },
+    ] });
+  let sourceEnabled = true;
+  const readSourceConfig = async () => ({ ...config, machines: [{ ...config.machines[0], paneSource: sourceEnabled }] });
+
+  const ownerProxy = paneAddress('t1'), waiter = paneAddress('t2');
+  const slot = { space: 's1', tab: 'tb1', pane: 'p1' } as NonNullable<PanePresentation['slot']>;
+  const sessionId = 'remote-session', generation = 'remote-generation', runId = 'viewer-1';
+  const terminal = (address: TerminalAddress, labels: TerminalSummary['labels'] = {}): TerminalSummary => ({
+    address, labels, state: 'live', cols: 80, rows: 24, parent: null, status: null, exitCode: null, reason: null, signal: null, finishedAt: null,
+  });
+  const execution = terminal(paneAddress(`${remote.coreId}/agent`));
+  const viewer = terminal(paneAddress(`${remote.coreId}/viewer`), { 'spider.view-generation': generation });
+  const target = { coreId: remote.coreId, createdMs: 1, alias: null, machineId: null, homeEpoch: 0,
+    consoleId: null, sessionId, generation, name: 'Remote session', cwd: root };
+  const page = parsePaneInventoryPage({ version: 1, next: null, complete: true, rows: [{
+    sessionId, generation, name: target.name, status: 'working', machineKey: remote.coreId, unavailableReason: null, updatedAt: 1, children: [], consoles: [],
+    owner: { sessionId, generation, name: target.name, cwd: root, sessionFile: null,
+      terminal: { ...remote, terminalId: 'agent', address: execution.address } },
+    target: { ...target, kind: 'session', runId: null, terminalId: 'agent', address: execution.address, identityLabels: execution.labels },
+  }] });
+  const row = page.rows[0];
+  if (!row.owner || !row.target) throw new Error('Fixture session must be available');
+  const owner = row.owner;
+  const viewerTarget = { ...row.target, kind: 'subagent' as const, runId: runId as NonNullable<typeof row.target.runId>, terminalId: 'viewer' as typeof row.target.terminalId,
+    address: viewer.address, identityLabels: viewer.labels };
+  const calls: (RemotePaneRequest | { op: 'get' | 'kill' | 'rm'; address: TerminalAddress })[] = [];
+  const terminals = new Map([[ownerProxy, terminal(ownerProxy)], [execution.address, execution]]);
+  const get = (address: TerminalAddress) => {
+    const found = terminals.get(address);
+    if (!found) throw new HerdrError('not_found', `No fixture terminal ${address}`);
+    return found;
+  };
+  const ready = { status: 'complete' as const, reason: 'complete', presentation: null };
+  const unexpected = () => { throw new Error('Unexpected fixture operation'); };
+  let leaseId: string | null = null;
+  const endpoint: PaneEndpointPorts = {
+    protocol: 1, buildDigest, resolveOwner: async () => owner,
+    async listRows(cursor, consoleCores) {
+      expect(cursor).toBeNull();
+      expect(consoleCores).toEqual([]);
+      return page;
+    },
+    async launchViewer(_owner, request) {
+      expect(request.runId).toBe(runId);
+      if (leaseId !== null && request.leaseId !== leaseId) throw new Error('Fixture viewer already has a lease');
+      leaseId = request.leaseId;
+      terminals.set(viewer.address, viewer);
+      return viewerTarget;
+    },
+    async renewViewers(leases) {
+      expect(leases).toEqual([{ leaseId, generation }]);
+      return ready;
+    },
+    async stopViewer(id) {
+      expect(id).toBe(leaseId);
+      leaseId = null;
+      terminals.set(viewer.address, { ...viewer, state: 'finished' });
+      return ready;
+    },
+    locateFolder: unexpected, resolveFolder: unexpected, openConsole: unexpected, closeSession: unexpected,
+  };
+  vi.spyOn(argvClient, 'createArgvClient').mockReturnValue({ run: unexpected, async exec(on, argv) {
+    expect(on).toBe(remote.coreId);
+    const request = parseRemotePaneRequest(JSON.parse(argv.at(-1)!));
+    calls.push(request);
+    return Buffer.from(JSON.stringify(await handleRemotePaneRequest(request, endpoint)));
+  } });
+  vi.spyOn(liveness, 'isCoreAvailable').mockResolvedValue(true);
+  vi.spyOn(processIdentity, 'processStartTime').mockImplementation(pid => pid === process.pid ? 'fixture-process' : null);
+  vi.spyOn(hcCli, 'invokeCli').mockImplementation(async (_binary, args) => {
+    if (args[0] === 'machine' && args[1] === 'ls') return { machines: [{ id: remote.coreId, name: machineKey, state: 'connected' }] };
+    if (args[0] === 'server' && args[1] === 'status') return { core: { id: local.coreId }, version: '0.1.16' };
+    if (args[0] !== 'get') return unexpected();
+    const address = paneAddress(args[1]);
+    calls.push({ op: 'get', address });
+    const row = get(address);
+    return { ...row, exit_code: row.exitCode, finished_ms: row.finishedAt, created_ms: 1 };
+  });
+
+  // Model the app's acknowledgement of placement labels and parking. Keep the
+  // real app client, so placement still has to read and match its layout.
+  const placed = new Map([[ownerProxy, slot.pane]]);
+  vi.spyOn(appCli, 'invokeCli').mockImplementation(async (_binary, args) => {
+    if (args[0] === 'ls') return { spaces: [{ id: slot.space, tabs: [{ id: slot.tab,
+      terminals: [...placed].map(([terminal, pane]) => ({ terminal, pane })),
+    }] }] };
+    if (args[0] === 'do' && args[1] === 'terminal.park' && args[2] === '--terminal') {
+      expect(args[3]).toBe(waiter);
+      placed.delete(waiter);
+      return {};
+    }
+    return unexpected();
+  });
+  const hc: HcClient = {
+    identity: async () => local, caller: unexpected, machines: unexpected, read: unexpected, fileRead: unexpected, fileWrite: unexpected,
+    async run({ labels, on }) {
+      expect(on).toBeUndefined();
+      if (terminals.has(waiter)) throw new Error('Fixture waiter already exists');
+      terminals.set(waiter, terminal(waiter, labels));
+      return { coreId: local.coreId, address: waiter };
+    },
+    async get(address) { if (address.includes('/')) calls.push({ op: 'get', address }); return get(address); },
+    async kill(address) {
+      if (address.includes('/')) calls.push({ op: 'kill', address });
+      terminals.set(address, { ...get(address), state: 'finished' });
+    },
+    async rm(address) {
+      if (address.includes('/')) calls.push({ op: 'rm', address });
+      terminals.delete(address);
+    },
+    async setLabels(address, labels) {
+      const current = get(address), next = { ...current.labels };
+      for (const [key, value] of Object.entries(labels)) {
+        if (value === null) delete next[key]; else next[key] = value;
+      }
+      terminals.set(address, { ...current, labels: next });
+      if (address === waiter && next[HERDR_LABELS.space] === slot.space && next[HERDR_LABELS.tab] === slot.tab) {
+        placed.set(waiter, 'p2' as typeof slot.pane);
+      }
+    },
+    events() {
+      // Observers get the state at subscription. These cases drive explicit
+      // command acknowledgements, not the independent removal event stream.
+      let disposed = false;
+      return {
+        ready: Promise.resolve(), lookup: async address => terminals.get(address) ?? null,
+        subscribe(listener) {
+          let subscribed = true;
+          queueMicrotask(() => { if (subscribed && !disposed) listener({ type: 'snapshot', seq: 0, terminals: [...terminals.values()] }); });
+          return () => { subscribed = false; };
+        },
+        dispose() { disposed = true; },
+      };
+    },
+  };
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+  runtime = createPaneRuntime({ config, hc, env, packageRoot: root, endpointBytes, readSourceConfig });
+  const service = runtime.createService();
   await service.reconcile();
   const [registration] = (await runtime.store.read()).presentations;
-  const ownerProxy = f.h.owner!.terminal.address;
-  const waiter = 't2'; // The fixture starts with a single local terminal, t1.
-  const slot = { space: 's1', tab: 'tb1', pane: 'p1' } as NonNullable<PanePresentation['slot']>;
+  expect(registration?.target.sessionId).toBe(sessionId);
   await runtime.store.update(state => ({ ...state, presentations: [{ ...registration, proxy: ownerProxy, slot, launch: 'acknowledged' }] }));
-  await writeFile(join(f.h.directories.local, 'app.json'), JSON.stringify({ spaces: [{ id: 's1', name: 'Fixture', tabs: [{ id: 'tb1', name: 'Owner',
-    terminals: [{ terminal: ownerProxy, pane: 'p1' }, { terminal: waiter, pane: 'p2' }] }] }] }));
-  const runId = 'viewer-1' as never;
-  const viewer = await f.run('remote', { 'spider.view-generation': f.row.generation });
-  const facts = parsePaneTerminal(await f.h.cli(['get', viewer.address, '--json'], 'remote'));
-  const target = { ...f.row.target, kind: 'subagent' as const, terminalId: viewer.address as never,
-    address: `${f.remoteCore}/${viewer.address}` as never, createdMs: facts.createdMs, identityLabels: facts.identityLabels, runId };
-  const ready = { status: 'complete' as const, reason: 'complete', presentation: null };
-  await f.h.scenario({ steps: [
-    ...f.list(),
-    // Lease IDs are opaque and generated by the service; the fake supplies endpoint replies.
-    { argvPrefix: ['exec'], reply: { version: 1, op: 'launch-viewer', target }, once: true },
-    { argvPrefix: ['exec'], reply: { version: 1, op: 'renew-viewers', outcome: ready } },
-  ] });
-  const open = await service.request({ version: 1, op: 'open-auxiliary', operationId: 'open-viewer', sessionId: f.row.sessionId,
-    generation: f.row.generation, view: { kind: 'subagent', runId }, mode: 'automatic' });
-  expect(open, JSON.stringify(open)).toMatchObject({ outcome: { status: 'complete', presentation: { proxy: waiter, target: { terminalId: viewer.address } } } });
-  const auxiliary = (await runtime.store.read()).presentations.find(item => item.role === 'subagent')!;
-  const launch = (await f.remoteCalls()).find(({ argv }) => argv.at(-1)?.includes('"op":"launch-viewer"'))!;
-  const { leaseId } = JSON.parse(launch.argv.at(-1)!);
-  await f.h.scenario({ steps: [
-    ...f.list(),
-    f.reply({ version: 1, op: 'renew-viewers', leases: [{ leaseId, generation: f.row.generation }] }, { version: 1, op: 'renew-viewers', outcome: ready }),
-    f.reply({ version: 1, op: 'stop-viewer', leaseId }, { version: 1, op: 'stop-viewer', outcome: ready }),
-  ] });
-  advance += 6000;
-  await service.reconcile();
-  advance += 6000;
-  await service.reconcile();
-  const remoteOps = (await f.remoteCalls()).map(({ argv }) => argv[0] === 'exec' ? JSON.parse(argv.at(-1)!).op : argv[0]);
-  expect(remoteOps).toContain('renew-viewers');
+  const request = { version: 1, op: 'open-auxiliary', operationId: 'open-viewer', sessionId: owner.sessionId,
+    generation: owner.generation, view: { kind: 'subagent', runId: viewerTarget.runId }, mode: 'automatic' } as const;
+  return { runtime, service, dispose, calls, viewer, waiter, get, paneRoot: join(root, 'herdr/panes'),
+    open: () => service.request(request), disableSource: () => { sourceEnabled = false; },
+    nextLeaseTick: () => vi.setSystemTime(Date.now() + 6000), waiterExists: () => terminals.has(waiter), waiterPlaced: () => placed.has(waiter),
+  };
+}
 
-  let markProbeStarted!: () => void, finishProbe!: () => void;
-  const probeStarted = new Promise<void>(resolve => { markProbeStarted = resolve; });
-  const probeReleased = new Promise<void>(resolve => { finishProbe = resolve; });
+function holdViewerProbe(address: TerminalAddress) {
+  let markStarted!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { markStarted = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
   const readTerminal = paneHc.readPaneTerminal;
-  let held = false;
-  vi.spyOn(paneHc, 'readPaneTerminal').mockImplementation(async (route, ports) => {
-    if (!held && route.address === target.address) {
-      held = true;
-      markProbeStarted();
-      await probeReleased;
+  const spy = vi.spyOn(paneHc, 'readPaneTerminal').mockImplementation(async (route, ports) => {
+    if (route.address === address) {
+      spy.mockRestore();
+      markStarted();
+      await held;
     }
     return readTerminal(route, ports);
   });
-  advance += 6000;
-  const renewal = service.reconcile();
+  cleanup.push(async () => { spy.mockRestore(); release(); });
+  return { started, release };
+}
+
+test('opt-out releases a live display’s local owner and lease without remote cleanup or renewal', async () => {
+  const f = await displayFixture();
+  const open = await f.open();
+  expect(open, JSON.stringify(open)).toMatchObject({ outcome: { status: 'complete', presentation: { proxy: f.waiter, target: { terminalId: 'viewer' } } } });
+  // Open queues a refresh. Drain it before moving the clock used by store locks.
+  await f.service.reconcile();
+  const auxiliary = (await f.runtime.store.read()).presentations.find(item => item.role === 'subagent')!;
+  f.nextLeaseTick();
+  await f.service.reconcile();
+  f.nextLeaseTick();
+  await f.service.reconcile();
+  expect(f.calls.map(({ op }) => op)).toContain('renew-viewers');
+
+  const probe = holdViewerProbe(f.viewer.address);
+  f.nextLeaseTick();
+  const renewal = f.service.reconcile();
   let calls: number;
   try {
-    // The viewer probe already resolved its destination while the source was enabled.
-    await Promise.race([probeStarted, renewal.then(() => {
-      if (!held) throw new Error('Expected the enabled viewer to be probed');
-    })]);
-    await f.setSource(false);
-    calls = (await f.remoteCalls()).length;
+    await Promise.race([probe.started, renewal.then(() => { throw new Error('Expected the enabled viewer to be probed'); })]);
+    f.disableSource();
+    calls = f.calls.length;
   } finally {
-    finishProbe();
+    probe.release();
     await renewal;
   }
-  advance += 6000;
-  await service.reconcile();
-  advance += 6000;
-  await service.reconcile();
-  await runtime.dispose();
-  expect.soft((await f.remoteCalls()).slice(calls)).toEqual([]);
-  expect.soft((await runtime.store.read()).presentations).toEqual([]);
+  f.nextLeaseTick();
+  await f.service.reconcile();
+  f.nextLeaseTick();
+  await f.service.reconcile();
+  await f.dispose();
+  expect.soft(f.calls.slice(calls)).toEqual([]);
+  expect.soft((await f.runtime.store.read()).presentations).toEqual([]);
   expect.soft(await readPaneBinding(f.paneRoot, auxiliary.id)).toBeNull();
   expect.soft(await readdir(join(f.paneRoot, 'waiting'))).toEqual([]);
-  expect.soft(await f.h.remoteHc.get(viewer.address)).toMatchObject({ state: 'live' });
+  expect.soft(f.get(f.viewer.address)).toMatchObject({ state: 'live' });
+});
+
+test.each(['enabled', 'opted out'] as const)('dispose drains a pending viewer open when its source is %s', async source => {
+  const f = await displayFixture();
+  const probe = holdViewerProbe(f.viewer.address);
+  const opening = f.open();
+  let disposal: Promise<void> | undefined;
+  let calls: number;
+  let waitingId: string;
+  let launch: Extract<RemotePaneRequest, { op: 'launch-viewer' }>;
+  try {
+    await Promise.race([probe.started, opening.then(reply => { throw new Error(`Open settled before viewer probe: ${JSON.stringify(reply)}`); })]);
+    // The source has launched the lease but the local display is not bound yet.
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(await opening).toMatchObject({ outcome: { status: 'pending', reason: 'operation-in-progress', presentation: null } });
+    const launchCall = f.calls.find(call => call.op === 'launch-viewer');
+    if (!launchCall) throw new Error('Pending open did not launch a viewer lease');
+    launch = launchCall;
+    expect(f.waiterPlaced()).toBe(true);
+    const waiting = await readdir(join(f.paneRoot, 'waiting'));
+    expect(waiting).toHaveLength(1);
+    waitingId = waiting[0].replace(/\.json$/, '');
+    if (source === 'opted out') f.disableSource();
+    calls = f.calls.length;
+    disposal = f.dispose();
+    expect(f.calls.slice(calls)).toEqual([]);
+  } finally {
+    probe.release();
+    await disposal;
+  }
+  const after = f.calls.slice(calls);
+  if (source === 'enabled') {
+    expect(after.map(({ op }) => op)).toEqual(['get', 'handshake', 'stop-viewer']);
+    expect(after.at(-1)).toMatchObject({ op: 'stop-viewer', leaseId: launch.leaseId });
+    expect(f.get(f.viewer.address)).toMatchObject({ state: 'finished' });
+  } else {
+    expect(after).toEqual([]);
+    expect(f.get(f.viewer.address)).toMatchObject({ state: 'live' });
+    expect((await f.runtime.store.read()).presentations.some(row => row.role === 'subagent')).toBe(false);
+    expect(await readPaneBinding(f.paneRoot, waitingId)).toBeNull();
+  }
+  expect(f.waiterPlaced()).toBe(false);
+  expect(f.waiterExists()).toBe(false);
+  expect(await readdir(join(f.paneRoot, 'waiting'))).toEqual([]);
 });

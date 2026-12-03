@@ -1,6 +1,6 @@
 import { createHalfBox } from "./input-band/box.js";
 import { cardTitleSeparator, isShippedToolCard, renderCardTitle } from "./input-band/card-title.js";
-import { renderIntercomPill, type IntercomAccentLookup } from "./intercom-pill.js";
+import { renderIntercomPill, type IntercomAccentLookup, type IntercomPillBackground } from "./intercom-pill.js";
 import { cleanTargetLabel, type SessionTargetName } from "./intercom-session-names.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import type { ExtensionAPI, MessageRenderer, Theme } from "@earendil-works/pi-coding-agent";
@@ -18,10 +18,32 @@ function previewText(value: unknown): string | undefined {
 }
 
 type IntercomCommand = "intercom" | "contact_supervisor";
+interface IntercomTarget { machine: string | null; name: string | null; id: string }
+const RESOLVED_TARGET = Symbol("intercom-target");
+interface IntercomRenderState { [RESOLVED_TARGET]?: IntercomTarget }
+
+function readTarget(value: unknown): IntercomTarget | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { machine, name, id } = value as Partial<Record<keyof IntercomTarget, unknown>>;
+  const clean = (text: unknown): text is string => typeof text === "string" && text.trim() !== ""
+    && !/\p{Cc}/u.test(text) && intercomTerminalText(text) === text;
+  if ((machine === null || clean(machine)) && (name === null || clean(name)) && clean(id)) return { machine, name, id };
+}
+
+function renderResolvedTarget(theme: Theme, background: IntercomPillBackground, target: IntercomTarget,
+  ink: (text: string) => string, accentOf?: IntercomAccentLookup): string {
+  const { machine, id } = target;
+  const name = target.name ?? id.slice(0, 8);
+  const prefix = machine === null ? "" : `${machine}/`;
+  // Structured names are literal, unlike the URI-encoded legacy addresses.
+  const pill = renderIntercomPill(theme, background, name, { name, id, remote: machine !== null }, accentOf);
+  return pill === name ? ink(prefix + name) : (prefix ? ink(prefix) : "") + pill;
+}
 
 function callCard(
   command: IntercomCommand, args: Record<string, unknown>, theme: Theme,
   style: IconStyle, supervisor: string | undefined, sessionTargetName?: SessionTargetName, accentOf?: IntercomAccentLookup,
+  resolvedTarget?: IntercomTarget,
 ): Component {
   const action = command === "intercom"
     ? typeof args.action === "string" ? args.action : "intercom"
@@ -30,7 +52,7 @@ function callCard(
     ? typeof args.to === "string" ? args.to.trim() : undefined
     : supervisor;
   const targetLabel = target ? sessionTargetName?.(target) ?? cleanTargetLabel(target) : undefined;
-  const targetText = targetLabel ? ` ${icon("text", "arrowRight")} ` : "";
+  const targetText = resolvedTarget || targetLabel ? ` ${icon("text", "arrowRight")} ` : "";
   let suffix = "";
   const interview = args.interview && typeof args.interview === "object"
     ? args.interview as { title?: unknown } : undefined;
@@ -42,7 +64,8 @@ function callCard(
   const preview = previewText(args.message);
   const { title, pill } = renderCardTitle(theme, command, command, style, { color: "dim", background: "toolPendingBg" });
   const muted = (text: string) => theme.fg("muted", text);
-  const peer = targetLabel && renderIntercomPill(theme, "toolPendingBg", targetLabel, { id: target, name: targetLabel }, accentOf, { ink: muted });
+  const peer = resolvedTarget ? renderResolvedTarget(theme, "toolPendingBg", resolvedTarget, muted, accentOf)
+    : targetLabel && renderIntercomPill(theme, "toolPendingBg", targetLabel, { id: target, name: targetLabel }, accentOf, { ink: muted });
   const details = peer && peer !== targetLabel
     ? muted(action + targetText) + peer + (suffix ? muted(suffix) : "")
     : muted(action + targetText + (targetLabel ?? "") + suffix);
@@ -60,9 +83,14 @@ interface ResultDetails {
   structuredReplyParseError?: string;
   path?: "local" | "direct" | `relay ${string}`;
   replyPeer?: { remote: boolean; accent?: string };
+  target?: unknown;
   relaySkips?: readonly { relay: string; reason: "down" | "cannot reach the target" | "busy" }[];
 }
 interface ResultContent { content?: Array<{ type: string; text?: string }>; details?: unknown }
+
+function failedResult(details: ResultDetails | undefined, isError: boolean): boolean {
+  return isError || details?.error === true || details?.delivered === false;
+}
 
 function routeFromDetails(details: ResultDetails | undefined) {
   const path = details?.path;
@@ -131,14 +159,14 @@ function sessionListName(line: string, style: IconStyle, expanded: boolean): Nam
 function resultCard(
   command: IntercomCommand, result: ResultContent, partial: boolean, expanded: boolean,
   isError: boolean, action: string | undefined, theme: Theme, style: IconStyle,
-  target?: string, displayTarget?: string, accentOf?: IntercomAccentLookup,
+  target?: string, displayTarget?: string, accentOf?: IntercomAccentLookup, resolvedTarget?: IntercomTarget,
 ): Component {
   if (partial) {
     const text = command === "intercom" ? "Intercom working..." : "Waiting for supervisor...";
     return { render: width => [truncateToWidth(cardDetailIndent() + theme.fg("warning", text), width, "…")], invalidate() {} };
   }
   const details = result.details as ResultDetails | undefined;
-  const failed = isError || details?.error === true || details?.delivered === false;
+  const failed = failedResult(details, isError);
   const parseMessage = details?.structuredReplyParseError;
   const parseWarning = typeof parseMessage === "string";
   const role = failed ? "failure" : parseWarning ? "warning" : "success";
@@ -166,13 +194,16 @@ function resultCard(
     const span = list ? sessionListName(line, style, expanded) : index === 0 ? receiptName(line, action, target, displayTarget) : undefined;
     if (!span) return gutter + ink(line);
     const [before, name, after, peer] = span;
+    const quoted = before.endsWith('"') && after.startsWith('"');
+    if (resolvedTarget && !quoted) {
+      return gutter + ink(before) + renderResolvedTarget(theme, background, resolvedTarget, ink, accentOf) + (after ? ink(after) : "");
+    }
     const remoteReceipt = !list && (details?.path === "direct" || route?.alias !== undefined);
     const replyPeer = action === "reply" ? details?.replyPeer : undefined;
     const pill = renderIntercomPill(theme, background, name, { ...peer, ...replyPeer,
       ...(remoteReceipt ? { remote: true } : {}) }, accentOf, { ink });
     if (pill === name) return gutter + ink(before + name + after);
     // The pill marks where the name starts and ends, so quotes around it are redundant on screen.
-    const quoted = before.endsWith('"') && after.startsWith('"');
     const [lead, rest] = quoted ? [before.slice(0, -1), after.slice(1)] : [before, after];
     return gutter + ink(lead) + pill + (rest ? ink(rest) : "");
   });
@@ -262,16 +293,27 @@ export function withIntercomCards(pi: ExtensionAPI, iconStyle: () => IconStyle, 
       const supervisor = process.env.PI_SUBAGENT_ORCHESTRATOR_TARGET?.trim();
       const wrapped: RegisteredTool = {
         ...tool,
-        renderCall: (args, theme) => {
+        renderCall: (args, theme, context) => {
           const params = args && typeof args === "object" ? args as Record<string, unknown> : {};
-          return flushLeft(callCard(command, params, theme, iconStyle(), supervisor, sessionTargetName, accentOf));
+          const state = context?.state as IntercomRenderState | undefined;
+          return flushLeft(callCard(command, params, theme, iconStyle(), supervisor, sessionTargetName, accentOf, state?.[RESOLVED_TARGET]));
         },
         renderResult: (result, options, theme, context) => {
           const args = context.args as Record<string, unknown> | undefined;
           const action = typeof args?.action === "string" ? args.action : undefined;
           const to = typeof args?.to === "string" ? args.to.trim() : undefined;
+          const details = result.details as ResultDetails | undefined;
+          const resolvedTarget = command === "intercom" && (action === "send" || action === "ask" || action === "reply")
+            && !options.isPartial && !failedResult(details, context.isError) ? readTarget(details?.target) : undefined;
+          const state = context.state as IntercomRenderState | undefined;
+          const previous = state?.[RESOLVED_TARGET];
+          if (state && (previous?.id !== resolvedTarget?.id || previous?.name !== resolvedTarget?.name || previous?.machine !== resolvedTarget?.machine)) {
+            state[RESOLVED_TARGET] = resolvedTarget;
+            // Pi rebuilds the row synchronously; let the current result finish attaching first.
+            queueMicrotask(() => context.invalidate());
+          }
           return flushLeft(resultCard(command, result, options.isPartial, context.expanded ?? options.expanded,
-            context.isError, action, theme, iconStyle(), to, to ? sessionTargetName?.(to) : undefined, accentOf));
+            context.isError, action, theme, iconStyle(), to, to ? sessionTargetName?.(to) : undefined, accentOf, resolvedTarget));
         },
       };
       return target.registerTool(wrapped);

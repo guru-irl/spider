@@ -454,10 +454,10 @@ it("redraws a Pi tool row once for a resolved target without duplicating its rec
     renderShell: "self",
     renderCall: (args, _theme, ctx) => tool.renderCall!(args, plain as unknown as Theme, ctx),
     renderResult: (value, options, _theme, ctx) => tool.renderResult!(value, options, plain as unknown as Theme, ctx),
-  }, { requestRender } as ConstructorParameters<typeof ToolExecutionComponent>[5], "/project");
+  }, { requestRender } as unknown as ConstructorParameters<typeof ToolExecutionComponent>[5], "/project");
   expect(row.render(160)).toContain("◆  intercom · send → relay.invalid/legacy-id");
   const value = { content: [{ type: "text" as const, text: "Sent to old.invalid/legacy-id (broker accepted the message)." }],
-    details: { target: { machine: "relay.invalid", name: "tern", id: "12345678-9abc" } } };
+    details: { target: { machine: "relay.invalid", name: "tern", id: "12345678-9abc" } }, isError: false };
   row.updateResult(value);
   await Promise.resolve();
   const expected = ["", "◆  intercom · send → relay.invalid/tern", "✓  Sent to relay.invalid/tern (broker accepted the message)."];

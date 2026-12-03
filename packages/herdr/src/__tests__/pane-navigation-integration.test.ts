@@ -67,6 +67,18 @@ test('a leftover native row groups by its session home but keeps local focus and
   expect(groupWithPane(input)).toBe('box-2.invalid');
 });
 
+test.each([
+  ['a newer terminal', 91, {}, null],
+  ['a different session label', 80, { 'spider.session': 'replacement' }, null],
+  ['a matching label at the close time', 90, { 'spider.session': 'moved' }, movedHome.machine],
+  ['an older terminal with no session label', 80, {}, movedHome.machine],
+  ['an older terminal with a matching label', 80, { 'spider.session': 'moved' }, movedHome.machine],
+] as const)('uses the closed feed only for an eligible terminal: %s', (_case, created_ms, labels, machine) => {
+  const input = leftoverSnapshot();
+  input.terminals = [{ ...input.terminals[0], created_ms, labels: { ...labels } }];
+  expect(groupWithPane(input)).toBe(machine);
+});
+
 const localExecution = parsePaneTarget({ ...execution, address: 'core-local/t-left', terminalId: 't-left',
   coreId: 'core-local', alias: null, machineId: null });
 const liveOwner = leftoverFeed('writer', 95, 'core-local', 'live').owner;

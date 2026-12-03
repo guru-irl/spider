@@ -265,6 +265,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           value(await ports.fenceResident(machineId, id, fenceId));
           const initialize = ports.initializeMoveHome ?? ports.homes.initialize;
           home = await initialize(id, machineId);
+          // The session is homed now, and its home governs admission.
+          firstHomeFencePending = false;
         } catch (error) {
           // Either acknowledgement could be lost after the write committed.
           // An unreadable or legacy row is not evidence of raw absence.

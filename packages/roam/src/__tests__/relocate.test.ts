@@ -58,6 +58,30 @@ describe("relocate", () => {
       expect(f.runtime.options.journal.lookupOperation?.(result.moveId)?.state).toBe("pending");
     });
 
+  it("closes a first move refused after its home was assigned", async () => {
+    const f = await contextRelocateFixture();
+    const s = state(); s.home = null;
+    const p = ports(s), check = p.check;
+    p.journal = f.moveJournal;
+    p.initialSource = async () => ({ ok: true, value: mac });
+    p.check = async (...args) => {
+      const checked = await check(...args);
+      if (!checked.ok) return checked;
+      if (checked.value.version === 1) throw new Error("Expected a legacy fake plan");
+      const plan = checked.value;
+      return { ok: true, value: { ...plan,
+        sourcePlacement: { ...plan.sourcePlacement, historyMachine: mac, stores: ["global"] },
+        destinationPlacement: { ...plan.destinationPlacement, historyMachine: mac, stores: ["global"] } } };
+    };
+    p.fenceResident = async () => ({ ok: true, value: undefined });
+    // Another writer assigned a different first home, so the move refuses before marking it moving.
+    p.homes.initialize = async () => ({ ...running(), machineId: mac, epoch: 9 });
+    const result = await relocate({ sessionId, destinationMachine: box }, p);
+    expect(result).toMatchObject({ ok: false, refusal: { code: "home-conflict" }, moveId: expect.any(String) });
+    if (result.ok || !result.moveId) throw new Error("Expected a refused move with a checkpoint");
+    expect(f.runtime.options.journal.lookupOperation?.(result.moveId)?.state).toBe("done");
+  });
+
   it.each(["before transcript", "after transcript", "before CAS", "after CAS", "before note", "after note"] as const)(
     "retries a committed arrival without a second note or source restart: %s", async fault => {
       const f = await contextRelocateFixture();

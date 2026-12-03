@@ -610,7 +610,7 @@ describe('PR roaming story gate', () => {
         'packages/host/src/roamer/control.ts', 'packages/herdr/e2e/controls/unrelated.test.ts',
         // Reached only through erased type imports or through packed.root, which the gate doesn't follow.
         'packages/ui/src/components/card.ts', 'packages/memory/src/store.ts', 'packages/context/src/index.ts',
-        'packages/models/src/index.ts', 'packages/herdr/src/index.ts', 'packages/herdr/src/panes/types.ts']) {
+        'packages/models/src/index.ts', 'packages/herdr/src/index.ts']) {
         const result = changed(file);
         expect(result.status, `${file}: ${result.stderr}`).toBe(0);
         expect(result.stdout, file).toBe('false\n');

@@ -1,5 +1,6 @@
 import { hostingWarningDiagnostic, readHostingWarnings, validHostingWarnings } from "./hosting-warning";
 import { parseSourceCleanup } from "./move";
+import { verifiedHistoricalProvision } from "./journal";
 import { SCHEMA_VERSION, validateRoamLayout, type Db } from "@spider/db-core";
 import type { Home, Scope } from "@spider/db-core/roam/types";
 import { localEntries, readLocal } from "@spider/db-core/roam/local-state";
@@ -291,6 +292,7 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
     incompleteOperations = (ports.journalDb.prepare(
       "SELECT operation_id,machine_id,kind,expected_epoch FROM roam_operations WHERE result_json IS NULL ORDER BY operation_id",
     ).all() as { operation_id: string; machine_id: string; kind: string; expected_epoch: number | null }[])
+      .filter(row => row.kind !== "provision-cli" || !verifiedHistoricalProvision(ports.journalDb!, row.operation_id))
       .map(row => ({ id: row.operation_id, machineId: row.machine_id, kind: row.kind, expectedEpoch: row.expected_epoch }));
   } catch { incompleteOperations = null; }
   if (ports.journalDb) try {

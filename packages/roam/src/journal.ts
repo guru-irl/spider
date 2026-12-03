@@ -227,6 +227,15 @@ function provisionSuccess(db: Db, outer: ProvisionRow, marker: NonNullable<Retur
       value.privateModeRepairs !== undefined && !isAgentModeRepairs(value.privateModeRepairs)) return null;
   return { code: 0, reason: child.reason, ...marker };
 }
+/** Verify a marker-only historical success without changing the journal. */
+export function verifiedHistoricalProvision(db: Db, id: string): Extract<ProvisionTerminalReceipt, { code: 0 }> | null {
+  const row = provisionRow(db, id);
+  if (!row || row.kind !== "provision-cli" || row.result_json !== null || row.completed_at !== null || row.expected_epoch !== null ||
+      !provisionId.test(id) || !isMachineId(row.machine_id) || provisionAction(db, id, "done") !== undefined) return null;
+  const marker = provisionMarker(provisionAction(db, id, "provision-completed"), id);
+  return marker ? provisionSuccess(db, row, marker) : null;
+}
+
 function writeOperationDone(db: Db, id: string, encoded: string): void {
   db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,'done',?)").run(id, encoded);
   db.prepare("UPDATE roam_operations SET result_json=?,completed_at=? WHERE operation_id=?").run(encoded, Date.now(), id);
@@ -248,9 +257,7 @@ function repairCompletedProvisions(db: Db): void {
     AND NOT EXISTS (SELECT 1 FROM roam_operation_actions a WHERE a.operation_id=o.operation_id AND action='done')`).all() as ProvisionRow[];
   for (const row of rows) {
     const id = row.operation_id;
-    if (!provisionId.test(id) || !isMachineId(row.machine_id)) continue;
-    const marker = provisionMarker(provisionAction(db, id, "provision-completed"), id);
-    const receipt = marker && provisionSuccess(db, row, marker);
+    const receipt = verifiedHistoricalProvision(db, id);
     if (receipt) writeProvisionDone(db, id, receipt);
   }
 }

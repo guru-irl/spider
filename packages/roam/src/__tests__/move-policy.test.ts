@@ -92,8 +92,10 @@ describe('move policy', () => {
     await expect(withPolicyWrite(blocked, 0n, f.home, run)).rejects.toThrow(code('destination-window-blocked'));
     expect(run).not.toHaveBeenCalled();
     vi.useRealTimers();
-    const fs = statfsSync(f.home, { bigint: true }); const available = fs.bavail * fs.bsize;
-    await expect(withPolicyWrite(f.policy, available + 1n, f.home, run)).rejects.toThrow(code('destination-space-low'));
+    // Pinned: a real read here and the policy's own read can differ when
+    // other work frees disk space in between, and then the write fits.
+    vi.mocked(statfsSync).mockReturnValueOnce({ bavail: 100n, bsize: 1n } as ReturnType<typeof statfsSync>);
+    await expect(withPolicyWrite({ ...f.policy, freeBytesFloor: 0 }, 101n, f.home, run)).rejects.toThrow(code('destination-space-low'));
     await expect(withPolicyWrite({ ...f.policy, installLock: join(f.home, 'missing.lock') }, 0n, f.home, run)).rejects.toThrow(code('destination-install-locked'));
     expect(run).not.toHaveBeenCalled();
     vi.mocked(statfsSync).mockReturnValueOnce({ bavail: 100n, bsize: 1n } as ReturnType<typeof statfsSync>);

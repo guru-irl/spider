@@ -82,6 +82,13 @@ async function readInstallation(registry: string): Promise<Installation | null> 
   } catch { /* Do not expose private registry contents or paths. */ }
   throw unsafeRegistry();
 }
+/** Publishers take the package lock first; stage takes the registry lock itself. */
+export async function withPanePackageLock<T>(globalRoot: string, kind: 'publish' | 'registry', work: (packageRoot: string | null) => Promise<T>): Promise<T> {
+  const root = join(globalRoot, 'herdr');
+  await ensureStateDirectory(root);
+  if (kind === 'publish') return withProcessLock(root, 'pane-package-publish', () => work(null));
+  return withProcessLock(root, 'pane-installation', async () => work((await readInstallation(join(root, 'installation.json')))?.packageRoot ?? null));
+}
 function recordedDigest(entry: Installation | null): string | undefined {
   const digest = entry?.endpoint?.digest;
   return typeof digest === 'string' && digestPattern.test(digest) && entry?.endpoint?.file === endpointFile(digest) ? digest : undefined;

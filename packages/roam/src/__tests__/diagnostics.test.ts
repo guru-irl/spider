@@ -171,14 +171,15 @@ it("unreadable presence inventory and legacy live usage workers cannot authorize
   await expect((await guard())(config(), q)).rejects.toThrow(/usage|reload/i);
 }, 5000);
 
-it("doctor checks bundled and CLI SQLite floors", async () => {
+it("requires bundled SQLite for capture but not the sqlite3 CLI", async () => {
   const p = ports();
-  p.sqlite.set(HUB, { bundled: "3.41.9", cli: "3.42.0" });
-  await expect((await guard())(config(), p)).rejects.toThrow(/sqlite.*3\.42/i);
-  p.sqlite.set(HUB, { bundled: "3.42.0", cli: "3.41.9" });
-  await expect((await guard())(config(), p)).rejects.toThrow(/sqlite.*3\.42/i);
-  p.sqlite.set(HUB, { bundled: "3.42.0", cli: "3.42.0" });
+  p.sqlite.set(HUB, { bundled: "3.41.9", cli: null });
+  await expect((await guard())(config(), p)).rejects.toThrow(/Bundled SQLite.*3\.42/i);
+  p.sqlite.set(HUB, { bundled: "3.42.0", cli: null });
+  p.sqlite.set(BOX, { bundled: "3.42.0", cli: null });
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
+  const rows = await diagnostics.doctorLocal(config({ enabled: true }), p);
+  expect(rows.filter(row => /sqlite3 CLI/i.test(row.reason))).toEqual([]);
 }, 5000);
 
 it("a missing service executable blocks enable", async () => {
@@ -194,24 +195,11 @@ async function doctor() {
   return fn!;
 }
 
-it("reports the SQLite 3.38 disabled-store floor separately from the capture floor", async () => {
-  const p = ports();
-  p.sqlite.set(HUB, { bundled: "3.42.0", cli: "3.37.9" });
-  const old = await (await doctor())(config(), p);
-  expect(old.some(d => /sqlite3.*3\.38.*migrated/i.test(d.reason))).toBe(true);
-  p.sqlite.set(HUB, { bundled: "3.42.0", cli: "3.38.0" });
-  const disabled = await (await doctor())(config(), p);
-  expect(disabled.some(d => /sqlite3.*3\.38.*migrated/i.test(d.reason))).toBe(false);
-  const enabled = await (await doctor())(config({ enabled: true }), p);
-  expect(enabled.some(d => d.severity === "block" && /sqlite3.*3\.42.*capture/i.test(d.reason))).toBe(true);
-}, 5000);
-
 it("a box with hub scheduling disabled still reports capture prerequisites as blocking", async () => {
   const p = ports(); p.sqlite.set(BOX, { bundled: "3.41.9", cli: "3.41.9" });
   const rows = await diagnostics.doctorLocal(config({ enabled: false, role: "box", machineId: BOX, hubMachineId: HUB, peers: [] }), p);
   expect(rows).toEqual(expect.arrayContaining([
     expect.objectContaining({ severity: "block", reason: expect.stringMatching(/Bundled SQLite.*3\.42/) }),
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/sqlite3 CLI.*3\.42.*capture/) }),
   ]));
 }, 5000);
 
@@ -423,7 +411,7 @@ it.each(["missing", "directory"] as const)("doctor gives a runnable pending-snap
   } finally { global.close(); }
 });
 
-it("local doctor reports the sqlite3 CLI floor when roaming is enabled", async () => {
+it("local doctor does not require the sqlite3 CLI", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("roam-cli-sqlite")), "roam-cli-sqlite-"));
   roots.push(root);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
@@ -434,7 +422,7 @@ it("local doctor reports the sqlite3 CLI floor when roaming is enabled", async (
   const out: string[] = [], err: string[] = [];
   const exit = await main(["roam", "doctor"], { out: text => out.push(text), err: text => err.push(text) });
   expect(exit).toBe(1);
-  expect(out.join("")).toMatch(/sqlite3.*3\.38.*migrated/i);
+  expect(out.join("")).not.toMatch(/sqlite3 CLI/i);
   expect(err).toEqual([]);
   expect(existsSync(join(root, "roam", "journal.db"))).toBe(false);
 }, 5000);

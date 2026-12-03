@@ -891,7 +891,7 @@
           "id": "b-navigation-list",
           "file": "main.js",
           "anchor": "const list = filterTopLevelAgents(snapshot.agents, snapshot.terminals, p.labelContract);",
-          "replacement": "const paneNavigation = paneIndex ? this.spiderProjectNavigation(snapshot, paneIndex, input.focus, now) : null;\n    if (paneNavigation) snapshot.paneNavigation = paneNavigation;\n    /* spider-look:b-native-list-fallback */const list = paneNavigation?.list ?? filterTopLevelAgents(snapshot.agents, snapshot.terminals, p.labelContract);"
+          "replacement": "const paneNavigation = paneIndex ? this.spiderProjectNavigation(snapshot, paneIndex, input.focus, now) : null;\n    if (paneNavigation) {\n      // Publish only the home hints that survived presentation and inventory matching.\n      paneNavigation.leftoverHomes = Object.fromEntries(paneNavigation.list.flatMap(a => a.navigation?.groupMachine ? [[a.address, a.navigation.groupMachine]] : []));\n      snapshot.paneNavigation = paneNavigation;\n    }\n    /* spider-look:b-native-list-fallback */const list = paneNavigation?.list ?? filterTopLevelAgents(snapshot.agents, snapshot.terminals, p.labelContract);"
         },
         {
           "id": "b-navigation-collapse",
@@ -987,7 +987,7 @@
           "id": "b-move-feed-tick",
           "file": "main.js",
           "anchor": "watchFeeds(cx);\n      cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed || this.spiderLoading) return;",
-          "replacement": "this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,\n        getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });\n      this.spiderMoveDisplays.tick();\n      watchFeeds(cx);\n      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays.tick();\n        if (window()?.visible === false || this.spiderLoading || !moveFeedDue(this)) return;"
+          "replacement": "this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,\n        getLeftoverHomes: () => this.spiderModel?.snapshot.paneNavigation?.leftoverHomes ?? {},\n        getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });\n      this.spiderMoveDisplays.tick();\n      watchFeeds(cx);\n      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays.tick();\n        if (window()?.visible === false || this.spiderLoading || !moveFeedDue(this)) return;"
         },
         {
           "id": "b-move-feed-interval",
@@ -1123,7 +1123,7 @@
       },
       "helperHashes": {
         "pane/actions.js": "1a6ae37283b7622a245ac01fdbbe47b6fcff5589568728b3fa7d784fb5a380b9",
-        "pane/machine.js": "f7a27c3d7a07f1db71ca3b90d3dfb46f6091c7e09457d993e85c07e907c756f5",
+        "pane/machine.js": "7613c441883642024468c39a6bf3095ff29659a04c6d74f470a0453a94a26bab",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
         "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
       }
@@ -1174,13 +1174,13 @@
       },
       "helperHashes": {
         "pane/actions.js": "1a6ae37283b7622a245ac01fdbbe47b6fcff5589568728b3fa7d784fb5a380b9",
-        "pane/machine.js": "f7a27c3d7a07f1db71ca3b90d3dfb46f6091c7e09457d993e85c07e907c756f5",
+        "pane/machine.js": "7613c441883642024468c39a6bf3095ff29659a04c6d74f470a0453a94a26bab",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
         "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
       }
     },
     "0.1.18": {
-      "recordsHash": "c8392969eb389a11ead4735140ddf5de51dbde152a42b9deda332142f1869540",
+      "recordsHash": "f6cb3d5428fc190801d69005a22eeebad540c20297b07fe3851849ed0ac1a391",
       "inputHashes": {
         "agents/main.js": "c0f9cd54fe81156375c8e3b83b3e3426defb45b6234aaea55651609ed73a3744",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1203,7 +1203,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "74d3536a00fe1dc5e0e9fa338da274b97371d32d0ff395b5a0ffe79bd1bac9bf",
+        "agents/main.js": "962e3d092477f10a0e9d46cb241d0374a41e1edcfd6f1c0b87c9dfdac70b83aa",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "4f034fb7375a7f920758b31893799b4c52dcafd81ff147f4860d7022d50c3400",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1225,7 +1225,7 @@
       },
       "helperHashes": {
         "pane/actions.js": "1a6ae37283b7622a245ac01fdbbe47b6fcff5589568728b3fa7d784fb5a380b9",
-        "pane/machine.js": "f7a27c3d7a07f1db71ca3b90d3dfb46f6091c7e09457d993e85c07e907c756f5",
+        "pane/machine.js": "7613c441883642024468c39a6bf3095ff29659a04c6d74f470a0453a94a26bab",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
         "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
       }

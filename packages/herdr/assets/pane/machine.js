@@ -119,7 +119,13 @@ export function renderMachinePill(fact, theme, font, control) {
   const confirmed = feedback?.kind === 'complete' && feedback.epoch !== display?.homeEpoch && feedback.epoch >= (homeEpoch ?? 0);
   const locked = pending || ['queued', 'active', 'stale', 'interrupted'].includes(move?.kind);
   const arrivalElsewhere = move?.arrivalMachine && (!fact.known || fact.label !== move.arrivalMachine || (homeEpoch != null && homeEpoch !== move.arrivalEpoch));
-  const label = move ? (arrivalElsewhere ? `Moved to ${move.arrivalMachine}` : move.paneLabel) : pending || confirmed ? feedback.label : fact.label;
+  const address = control?.header.address;
+  const homes = address && !address.includes('/') && host?.shared?.('spider.leftover-homes');
+  const age = typeof homes?.at === 'number' ? Date.now() - homes.at : Infinity;
+  const home = age >= 0 && age <= 15_000 && homes.byAddress && Object.hasOwn(homes.byAddress, address)
+    ? homes.byAddress[address] : null;
+  const homeLabel = typeof home === 'string' && home.length > 0 ? home : null;
+  const label = move ? (arrivalElsewhere ? `Moved to ${move.arrivalMachine}` : move.paneLabel) : pending || confirmed ? feedback.label : (homeLabel ?? fact.label);
   const pill = div().id('spider-machine-pill').flex_shrink_1().min_w(0).max_w(pending || move ? 220 : 150).truncate().px(8).h(18).flex().items_center()
     .rounded(0).bg(move?.accent ? '#202633' : '#ffffff14').font_family(font).text_size(11)
     .text_color(move?.accent ?? theme.muted ?? theme.dim ?? theme.foreground).tooltip(arrivalElsewhere ? `${label}. Reopen the session to connect.` : move?.tooltip ?? label);

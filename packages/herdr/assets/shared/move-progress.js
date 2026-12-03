@@ -162,7 +162,7 @@ export function dismissMoveToast(id, shared, setShared, closeOverlay) {
 }
 
 /** The latest request owns the row and pill. Its window has its own lifetime. */
-export function createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage, getBounds, platform = () => 'macos' }) {
+export function createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage, getBounds, getLeftoverHomes = null, platform = () => 'macos' }) {
   // Herdr reloads a view under the same policy, but starts a fresh JS object.
   // Keep the model there in memory so overlay IDs can't survive an app restart.
   let saved = sessionStorage?.getItem(MOVE_MODEL_KEY);
@@ -190,6 +190,7 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
     if (nextPopup !== popupStamp) { setShared(MOVE_POPUPS_KEY, popups); popupStamp = nextPopup; }
   };
   const tick = (now = Date.now()) => {
+    if (getLeftoverHomes) setShared('spider.leftover-homes', { at: now, byAddress: getLeftoverHomes() });
     if (!records.size && !results.size && displayStamp === 'null' && popupStamp === 'null') {
       live = false; persist(); return;
     }
@@ -307,6 +308,7 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
       records.clear(); results.clear(); retired.clear(); value = null; live = false;
       sessionStorage?.removeItem(MOVE_MODEL_KEY);
       publish(null, null);
+      if (getLeftoverHomes) setShared('spider.leftover-homes', null);
     },
   };
 }

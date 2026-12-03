@@ -459,6 +459,36 @@ test('publishes private files, reuses their inodes and quarantines invalid packa
   expect(await readFile(f.imports, 'utf8')).toBe(`// ${viewerPath}\n`.repeat(2));
 });
 
+test('sweeps old quarantines without following links and keeps the new one', async () => {
+  const f = await installerFixture(true);
+  receipt(f.run());
+  await replaceBytes(join(f.dir, viewerPath), 'corrupt companion\n');
+  const quarantine = (tag: number) => join(f.packages, `.quarantine-${f.pkg.header.packageKey}-00000000-0000-0000-0000-00000000000${tag}`);
+  const old = quarantine(1), oldLink = quarantine(2), unsafe = quarantine(3);
+  await mkdir(old, { mode: 0o700 });
+  await writeFile(join(old, 'corrupt'), 'old bytes');
+  const sentinel = join(f.root, 'quarantine-target');
+  await mkdir(sentinel);
+  await writeFile(join(sentinel, 'sentinel'), 'retained');
+  await symlink(sentinel, oldLink);
+  await mkdir(unsafe, { mode: 0o700 });
+  const writable = join(unsafe, 'writable');
+  await mkdir(writable);
+  await chmod(writable, 0o770);
+  await writeFile(join(writable, 'sentinel'), 'unsafe entry retained');
+
+  expect(receipt(f.run())).toMatchObject({ reused: false, pruned: 2 });
+  for (const removed of [old, oldLink]) await expect(lstat(removed)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readdir(sentinel)).toEqual(['sentinel']);
+  expect(await readFile(join(sentinel, 'sentinel'), 'utf8')).toBe('retained');
+  const newest = (await readdir(f.packages)).filter(name => name.startsWith('.quarantine-') && join(f.packages, name) !== unsafe);
+  expect(newest).toHaveLength(1);
+  expect(await readFile(join(f.packages, newest[0], viewerPath), 'utf8')).toBe('corrupt companion\n');
+  expect(receipt(f.run())).toMatchObject({ reused: true, pruned: 1 });
+  await expect(lstat(join(f.packages, newest[0]))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(join(writable, 'sentinel'), 'utf8')).toBe('unsafe entry retained');
+});
+
 test.each([
   ['bad path', 'pane-package-invalid'], ['duplicate path', 'pane-package-invalid'],
   ['out of order', 'pane-package-invalid'], ['truncated frame', 'pane-package-invalid'],

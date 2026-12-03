@@ -38,6 +38,9 @@ it('metadata fixture cleanup still closes its core after mount cleanup fails', a
 it.each(['top-level', 'nested', 'rpc', 'gone', 'file', 'blocked', 'invalid-header', 'legacy'] as const)('the production viewer launch uses run metadata with a safe %s cwd', async mode => {
   const core = process.env.SPIDER_HERDR_E2E === '1' && process.env.SPIDER_HERDR_HEADER_CORE === 'hc' ? 'hc' : 'fake';
   const realProcess = core === 'hc' || mode === 'top-level';
+  const packageRoot = resolve('.');
+  const viewerBundle = join(packageRoot, 'dist/herdr/viewer.mjs');
+  if (realProcess && !existsSync(viewerBundle)) throw new Error(`${viewerBundle}: run npm run build first`);
   const h = realProcess ? await createHerdrHarness(core) : await createMemoryViewerHarness();
   cleanups.push(() => h.close());
   if (realProcess) await h.start();
@@ -107,7 +110,7 @@ it.each(['top-level', 'nested', 'rpc', 'gone', 'file', 'blocked', 'invalid-heade
   const pi = { on(name: string, handler: Function) { if (!hooks.has(name)) hooks.set(name, new Set()); hooks.get(name)!.add(handler); return () => hooks.get(name)!.delete(handler); }, sendMessage() {}, registerTool() {}, registerShortcut() {}, getSessionName: () => 'Parent Session' } as unknown as ExtensionAPI;
   const sessionId = 'viewer-context-session';
   const ctx = { cwd, mode: 'rpc', hasUI: false, isIdle: () => true, ui: { notify(message: string) { warnings.push(message); } }, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined, getBranch: () => [], getEntries: () => [] } } as unknown as ExtensionContext;
-  const mount = mountHerdr(pi, { packageRoot: resolve('.'), actionContext: () => ({ db, globalDb, sessionId, pi }) as never,
+  const mount = mountHerdr(pi, { packageRoot, actionContext: () => ({ db, globalDb, sessionId, pi }) as never,
     views: { agents: { open: async () => {} }, todos: { handler: async () => {} }, usage: { handler: async () => {} }, memory: async () => {}, loop: { handler: async () => {} } },
     dataSource: { resolveRunDb: () => ({ db: openDbAt(dbPath, 'worktree'), dbPath }), openApprovalDbs: () => ({ global: openDbAt(globalPath, 'global'), repo: null }), scheduler: { listTriggers: () => [], subscribe: () => () => {} }, readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }) },
   });

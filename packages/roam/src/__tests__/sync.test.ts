@@ -16,7 +16,7 @@ import * as storeApi from "../stores";
 import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
-import { openDb } from "@spider/db-core";
+import { openDb, openDbReadOnly } from "@spider/db-core";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { StoreCut } from "../move-store-cuts";
@@ -35,8 +35,10 @@ import { createTransport } from "../transport";
 import { network, HUB, BOX, BOX2, BOX3 } from "./sync-fixture";
 const fixtures: ReturnType<typeof network>[] = [];
 const extraReplicas: ReturnType<typeof createReplica>[] = [];
+const journalReaders: ReturnType<typeof openDb>[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const reader of journalReaders.splice(0)) reader.close();
   for (const f of fixtures.splice(0)) f.close();
   for (const replica of extraReplicas.splice(0)) replica.close();
 });
@@ -966,12 +968,44 @@ it("an unsafe unrelated box registration is skipped and reported without blockin
   expect(problems).toContainEqual({ entry: link, reason: "Unsafe or unreadable store skipped" });
 }, 5000);
 it("a quarantined store does not block a healthy store or trim a singleton row", async () => {
-  const f = fixture([BOX, BOX2]); f.seed(BOX); f.seed(BOX2, "session-b", "x".repeat(16_384));
+  const f = fixture([BOX, BOX2]);
+  const journalFiles = [f.global, ...[...f.remotes.values()].map(peer => peer.global)]
+    .map(replica => join(replica.root, "roam", "journal.db"));
+  // The in-process peers use real journals, but this case does not test reopening them.
+  // An idle reader prevents automatic WAL checkpoints every time a writer closes.
+  for (const file of journalFiles) {
+    const reader = openDbReadOnly(file);
+    if (!reader) throw new Error("Missing fixture journal");
+    journalReaders.push(reader);
+    reader.prepare("SELECT 1 FROM roam_operations LIMIT 1").get();
+  }
+  f.seed(BOX); f.seed(BOX2, "session-b", "x".repeat(16_384));
   f.config.limits.targetBatchBytes = 1024;
   f.remotes.get(BOX)!.worktree.db.prepare("UPDATE roam_meta SET roamable=0,problem='quarantined'").run();
-  const result = await service(f).sync();
+
+  const key = f.remotes.get(BOX2)!.worktree.storeKey;
+  let enter!: (id: string) => void, release!: () => void;
+  const entered = new Promise<string>(resolve => { enter = resolve; });
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  f.hook((peer, op) => {
+    if (peer.machineId !== BOX2 || op.kind !== "export" || op.args.storeKey !== key) return;
+    enter(op.id);
+    return waiting;
+  });
+  const round = service(f).sync();
+  try {
+    const id = await Promise.race([entered, round.then(() => { throw new Error("Healthy export did not reach the gate"); })]);
+    const db = openDb(journalFiles[0], { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
+    try {
+      const kind = db.raw.transaction(() => db.prepare("SELECT kind FROM roam_operations WHERE operation_id=?").pluck().get(id)).immediate();
+      expect(kind).toBe("export");
+    } finally { db.close(); }
+    expect(journalFiles.map(file => `${file}-wal`).filter(file => !existsSync(file))).toEqual([]);
+  } finally { release(); await round; }
+
+  const result = await round;
   expect(result.some(row => row.code === 1)).toBe(true);
-  expect(f.stores.openStore(f.remotes.get(BOX2)!.worktree.storeKey).db.prepare("SELECT length(text) AS n FROM todos").get()).toEqual({ n: 16_384 });
+  expect(f.stores.openStore(key).db.prepare("SELECT length(text) AS n FROM todos").get()).toEqual({ n: 16_384 });
 }, 5000);
 it.each(["sha256", "stream", "through", "applyMs"])("invalid peer receipt %s cannot authorize cleanup", async field => {
   const f = fixture(); f.seed();

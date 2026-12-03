@@ -4,7 +4,7 @@
 // functions as `spider control memory sub=approve|reject`, behind the CLI.
 import { openGlobal, openGlobalReadOnly, openRepo, openRepoReadOnly, type Db } from '@spider/db-core';
 import { resolveSessionRunProject } from '../session-run-db.js';
-import { approvePending, getMemory, rejectPending, MemoryOverflowError, type MemoryScope } from '@spider/memory';
+import { approvePending, getMemory, rejectPending, MemoryOverflowError, PeerMemoryApprovalError, type MemoryApprovalRequester, type MemoryScope } from '@spider/memory';
 import { listPendingWithOrigin, memoryOriginLabels } from '../pending-memory.js';
 
 export interface MemoryReviewDbs {
@@ -16,7 +16,7 @@ export interface MemoryReviewDbs {
 }
 export interface MemoryReviewItem { scope: MemoryScope; repoKey: string | null; uuid: string; category: string; content: string; createdAt: number; origin?: string }
 export type MemoryReviewTarget = { scope: 'global'; repoKey: null; uuid: string } | { scope: 'repo'; repoKey: string; uuid: string };
-export type MemoryReviewFailure = { ok: false; code: 'unknown-repo' | 'not-pending' | 'memory-full' | 'unavailable'; message: string };
+export type MemoryReviewFailure = { ok: false; code: 'unknown-repo' | 'not-pending' | 'memory-full' | 'unavailable' | 'peer-approval-required'; message: string };
 export type MemoryReviewDecision = { ok: true; op: 'approve' | 'reject'; uuid: string } | MemoryReviewFailure;
 
 /** Repo keys come from the panel; only repos spider registered may be opened. */
@@ -70,7 +70,7 @@ export function listMemoryReview(dbs: MemoryReviewDbs, repoKeys: readonly string
 }
 
 /** Approve or reject one staged memory; anything not waiting for review is left alone. */
-export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject', target: MemoryReviewTarget): MemoryReviewDecision {
+export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject', target: MemoryReviewTarget, requester: MemoryApprovalRequester = 'agent'): MemoryReviewDecision {
   const db = target.scope === 'global' ? dbs.openGlobal() : dbs.writeRepo(target.repoKey);
   if (!db) return { ok: false, code: 'unknown-repo', message: "Spider doesn't know this memory's repo." };
   try {
@@ -79,11 +79,12 @@ export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject
       if (getMemory(db, target.scope, target.uuid)?.status !== 'staged')
         return { ok: false, code: 'not-pending', message: 'This memory is no longer waiting for review.' };
       if (op === 'approve') {
-        if (!approvePending(db, target.scope, target.uuid, 'user')) return { ok: false, code: 'not-pending', message: 'This memory is no longer waiting for review.' };
+        if (!approvePending(db, target.scope, target.uuid, requester)) return { ok: false, code: 'not-pending', message: 'This memory is no longer waiting for review.' };
       } else rejectPending(db, target.scope, target.uuid);
       return { ok: true, op, uuid: target.uuid };
     });
   } catch (error) {
+    if (error instanceof PeerMemoryApprovalError) return { ok: false, code: 'peer-approval-required', message: 'Ask the user to approve this memory in the Herdr memory review panel.' };
     if (error instanceof MemoryOverflowError) return { ok: false, code: 'memory-full', message: 'Memory is full. In pi, forget an entry with spider control memory, then approve again.' };
     throw error;
   } finally { db.close(); }

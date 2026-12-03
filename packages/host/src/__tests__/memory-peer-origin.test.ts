@@ -173,7 +173,7 @@ it("lists the persisted origin for Herdr and lets the user approve that memory",
   const uuid = await receiveMemory(hub, onTestFinished);
   const dbs = createMemoryReviewDbs();
   expect(listMemoryReview(dbs, []).items).toMatchObject([{ uuid, content: CONTENT, origin: ALIAS }]);
-  expect(decideMemoryReview(dbs, "approve", { scope: "global", repoKey: null, uuid })).toEqual({ ok: true, op: "approve", uuid });
+  expect(decideMemoryReview(dbs, "approve", { scope: "global", repoKey: null, uuid }, "user")).toEqual({ ok: true, op: "approve", uuid });
   expect(getMemory(hub.db, "global", uuid)?.status).toBe("active");
 });
 
@@ -208,7 +208,7 @@ it("reads the repository memory origin from the repository store", async ({ onTe
   };
   const repoKey = "fixture-repo";
   expect(listMemoryReview(dbs, [repoKey]).items).toMatchObject([{ uuid, scope: "repo", repoKey, origin: ALIAS }]);
-  expect(decideMemoryReview(dbs, "approve", { scope: "repo", repoKey, uuid })).toEqual({ ok: true, op: "approve", uuid });
+  expect(decideMemoryReview(dbs, "approve", { scope: "repo", repoKey, uuid }, "user")).toEqual({ ok: true, op: "approve", uuid });
   expect(getMemory(repo.db, "repo", uuid)?.status).toBe("active");
 });
 

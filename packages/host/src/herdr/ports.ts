@@ -1497,7 +1497,14 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     }, doctorParts,
     memoryReview: {
       list: repoKeys => listMemoryReview(createMemoryReviewDbs(), repoKeys),
-      decide: (op, target) => decideMemoryReview(createMemoryReviewDbs(), op, target.scope === 'global' ? { scope: 'global', repoKey: null, uuid: target.uuid } : { scope: 'repo', repoKey: target.repoKey!, uuid: target.uuid }),
+      decide: (op, target) => {
+        // Guard against mistakes and steering in pi tool shells. This is not a
+        // sandbox: anything with a shell can still change the database directly.
+        const requester = env.PI_CODING_AGENT === 'true' || env.PI_SUBAGENT_CHILD === '1' || env.PI_SPIDER_TOP_SESSION_ID ? 'agent' : 'user';
+        return decideMemoryReview(createMemoryReviewDbs(), op, target.scope === 'global'
+          ? { scope: 'global', repoKey: null, uuid: target.uuid }
+          : { scope: 'repo', repoKey: target.repoKey!, uuid: target.uuid }, requester);
+      },
     },
     ipc: async (descriptor, request) => { const ipc = createSessionIpcClient(descriptor); try { if (request.op === 'subscribeRun') throw new HerdrError('ipc-stream-unavailable', 'Use the external viewer for transcript subscriptions'); return await ipc.request(request); } finally { ipc.dispose(); } },
     sshShim: argv => runSshShim(argv, env),

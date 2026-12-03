@@ -19,6 +19,7 @@ import { isMoveSetupDiagnostic } from "./setup-diagnostics";
 import { controlRefusal, controlText, sourceCleanupStatusText, parseProvisionOptions, parsePublicControl, parseSessionAction, resolveControlMachine, safeControlOutcome, type ControlOutcomeScope } from "./commands";
 import type { RunDisabledForget } from "./disabled-forget-contract";
 import { ReadinessParseError } from "@spider/db-core/roam/readiness";
+import { readLocalRoamMachineRole } from "@spider/db-core";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
 import { setupBox, setupFailureText, setupHub } from "./setup";
@@ -184,6 +185,10 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       io.err("Invalid arguments. Run spider --help for usage.\n"); return 2;
     }
     root = argv[1]; argv = argv.slice(2);
+  }
+  if (argv[0] === "roam" && ["agent", "artifact", "observe", "intercom"].includes(argv[1]) &&
+      (argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "setup" || readLocalRoamMachineRole(root) === "box")) {
+    process.umask(0o077);
   }
   if (argv.length === 0 || argv.length === 1 && ["--help", "-h", "help"].includes(argv[0]) ||
       argv.length === 2 && argv[0] === "roam" && ["--help", "-h", "help"].includes(argv[1])) {

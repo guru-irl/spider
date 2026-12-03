@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { readLocalRoamMachineRole } from "@spider/db-core";
 import { accessSync, constants, statSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { delimiter, isAbsolute, resolve } from "node:path";
@@ -137,7 +138,10 @@ export function createLocalExactHc(input: {
       }
       const argv = ["run", "--json", "--bg", "--no-notify", "--outlive-parent", "--no-parent", "--cwd", request.cwd];
       for (const [key, value] of Object.entries(terminal.labels)) argv.push("--label", `${key}=${value}`);
-      argv.push("--", ...request.argv);
+      const root = request.env.SPIDER_GLOBAL_ROOT;
+      const command = root && readLocalRoamMachineRole(root) === "box"
+        ? ["/bin/sh", "-c", 'umask 077; exec "$@"', "sh", ...request.argv] : request.argv;
+      argv.push("--", ...command);
       const result = object(await input.invokeTracked(argv, request.env, observer));
       const address = replyText(result.address);
       if (!text(address)) throw new HerdrError("invalid-reply", "The local terminal address is invalid");

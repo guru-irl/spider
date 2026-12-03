@@ -1529,10 +1529,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         v0!.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) return { kind: "refused", code: "changed" };
     if (signal?.aborted) return { kind: "refused", code: "changed" };
     onDispatch?.();
-    let result: V0RouteResult = await plan.send(sent, signal).catch(() => ({ kind: "unknown" as const, id: sent.id }));
+    const result: V0RouteResult = await plan.send(sent, signal).catch(() => ({ kind: "unknown" as const, id: sent.id }));
+    if (result.kind === "refused") return result;
     const route = v0RouteDetails(result);
-    if (!getLiveContext(ctx, generation) || v0!.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) result = { kind: "unknown", id: sent.id, ...route };
-    return result;
+    try {
+      if (getLiveContext(ctx, generation) && v0!.homeEpoch(from.address!.sessionId) === from.v0HomeEpoch) return result;
+    } catch { /* The send was dispatched, but its source can no longer be checked. */ }
+    return { kind: "unknown", id: sent.id, ...route };
   }
   function roamLookupRefusal(plan: Extract<V0SendPlan | LinkTargetPlan, { kind: "refused" }>, to: string) {
     if (link && !to.includes("/") && plan.code === "no-match") return {

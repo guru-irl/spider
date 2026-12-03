@@ -83,7 +83,8 @@ function catalogRoutes(root) {
   const file = join(root, "spider.db"), suffixes = ["", "-wal", "-shm", "-journal"];
   const info = suffixes.map(suffix => { try { return lstatSync(file + suffix, { bigint: true }); }
     catch (error) { if (error.code === "ENOENT") return null; throw error; } });
-  if (!info[0]) { if (info.slice(1).some(Boolean)) throw new Error("Orphan store sidecar"); return { files: [], rows: [] }; }
+  if (!info[0]) { if (info.slice(1).some(Boolean)) throw new Error("Orphan store sidecar");
+    return { files: [], rows: [], global: inspectLegacyPairRouteLedger(file) }; }
   if (info[3] || info.some(stat => stat && (!stat.isFile() || stat.isSymbolicLink() || !owned(stat) || stat.nlink !== 1n ||
       (stat.mode & 0o022n) !== 0n))) throw new Error("Unsafe global store");
   if (info.some(stat => stat && stat.size > 268435456n)) throw new Error("legacy-upgrade-unverified-store-size-limit-256-mib");
@@ -141,14 +142,15 @@ function catalogRoutes(root) {
       files.push(join(directory, ".spider", "repo.db"));
     }
     files.push(...locators.values());
-    return { files, rows: [projects, worktrees, repos, redirects, linked] };
+    return { files, rows: [projects, worktrees, repos, redirects, linked], global: inspectLegacyPairRouteLedger(file, db) };
   } finally { db.close(); }
 }
 function inspectPairEvidence(root, home) {
-  const observations = [inspectLegacyPairUpgrade(root, { home })];
+  const observations = [inspectLegacyPairUpgrade(root, { home, skipGlobalLedger: true })];
   const journal = openLegacyJournalSnapshot(root);
   if (journal) try { observations.push(inspectLegacyPairJournal(journal)); } finally { journal.close(); }
   const catalog = catalogRoutes(root), parents = new Set([root]);
+  observations.push(catalog.global);
   for (const file of [join(root, "roam", "stores", "replica.db"), ...catalog.files]) {
     const parent = dirname(file);
     if (!parents.has(parent)) { parents.add(parent); observations.push(inspectLegacyPairRouteLedger(file)); }

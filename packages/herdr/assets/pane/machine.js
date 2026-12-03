@@ -30,7 +30,12 @@ export function paneMachineFact(pane, presentations, localMachineName = '(unknow
     (item.mode === 'proxy' ? item.proxy === pane.address : item.target.address === pane.address)))
     return { label: 'Machine unavailable', known: false };
   if (!pane.programIsAgent && !agentKind(pane.labels)) return null;
-  return pane.address && !pane.address.includes('/') ? { label: localMachineName, known: true } : { label: 'Machine unavailable', known: false };
+  if (pane.address && !pane.address.includes('/')) return { label: localMachineName, known: true };
+  // A native remote pane shows its own terminal, so a session or plain agent runs on the machine its
+  // address names. Viewers and consoles run apart from the agent they show.
+  const remote = /^([^/]+)\/[^/]+$/.exec(pane.address ?? '');
+  const kind = pane.labels['spider.kind'];
+  return remote && (kind === undefined || kind === 'session') ? { label: remote[1], known: true } : { label: 'Machine unavailable', known: false };
 }
 
 export function paneTargetFacts(pane, presentations, targetFacts) {

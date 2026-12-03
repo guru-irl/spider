@@ -106,13 +106,25 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens session controls fo
   expect(openOverlay).toHaveBeenCalledWith(expect.objectContaining({ mod: 'spider-agent-machine-menu', kind: 'popup', props: { pane: 'pane-1', terminal: 'local-t1', sessionId: 'session-1', labels: sessionLabels } }));
 });
 
-test('a native remote terminal cannot open controls for a Mac session', () => {
+test('a native remote agent pane names its machine but cannot open controls for a Mac session', () => {
   const openOverlay = vi.fn();
-  const root = render('0.1.18', { openOverlay, p: { terminal: 'box-1.invalid/t7', program: pi }, labels: sessionLabels, presentations: [], targetFacts: {} });
+  const root = render('0.1.18', { openOverlay, p: { terminal: 'box-1.invalid/t7', title: 'π - Builder - work', program: pi }, labels: sessionLabels, presentations: [], targetFacts: {} });
   const pill = byId(root, 'spider-machine-pill');
-  expect(texts(pill)).toEqual(['Machine unavailable']);
+  expect(texts(pill)).toEqual(['box-1.invalid']);
+  expect(namePill(root, 'Builder')).toBeDefined();
   expect(pill.events.on_click).toBeUndefined();
   expect(openOverlay).not.toHaveBeenCalled();
+});
+
+test('only a session or plain agent in a remote terminal takes its machine from the address', () => {
+  const m = machine();
+  const remote = (labels: any, patch: any = {}) => m.paneMachineFact({ ...header, address: 'box-1.invalid/t7', programIsAgent: true, labels, ...patch }, [], 'desk-fixture');
+  expect(remote(sessionLabels)).toEqual({ label: 'box-1.invalid', known: true });
+  expect(remote({})).toEqual({ label: 'box-1.invalid', known: true });
+  expect(remote({}, { programIsAgent: false })).toBeNull();
+  for (const kind of ['subagent-viewer', 'remote-console', 'remote-observer'])
+    expect(remote({ 'spider.kind': kind })).toEqual({ label: 'Machine unavailable', known: false });
+  expect(remote(sessionLabels, { address: 'box-1.invalid/nested/t7' })).toEqual({ label: 'Machine unavailable', known: false });
 });
 
 test('a proxy binding and its target facts do not prove the roaming home', () => {
@@ -200,7 +212,8 @@ test('a qualified terminal ignores the shared home hint', ({ onTestFinished }) =
   const address = 'box-1.invalid/t1';
   const feedback = new Map<string, unknown>([['spider.leftover-homes', { at: now, byAddress: { [address]: 'box-2.invalid' } }]]);
   const root = render('0.1.18', { p: { terminal: address, program: pi }, labels: {}, presentations: [], feedback });
-  expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['Machine unavailable']);
+  // Its own address names the machine; the hint for that address is never read.
+  expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['box-1.invalid']);
 });
 
 test('an active move and pending feedback both take precedence over a fresh home', ({ onTestFinished }) => {

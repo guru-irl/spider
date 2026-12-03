@@ -39,6 +39,8 @@ export interface NavigationTarget {
   sessionId: string | null; terminal: string | null; pane: string | null;
   space: string | null; tab: string | null; name: string; path: string | null;
   status: string; machine: string | null; retained: boolean; action: NavigationAction | null; disabledReason?: string;
+  /** Sidebar group only; execution and availability still use machine. */
+  groupMachine?: string;
 }
 export interface PaneNavigationIndex {
   snapshot: PaneNavigationSnapshot; sources: ReadonlyMap<string, PaneAgentRow>; hidden: ReadonlyMap<string, number>; key: string;

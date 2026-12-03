@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { paneEndpointArgv, type PaneEndpointRoute } from './pane-transport.js';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, posix, relative, resolve, sep, win32 } from 'node:path';
 import { resolveProjectReadOnlyIn, type Db } from '@spider/db-core';
 import { hasStoreLinkSchema, readFolderAssociation, verifyAssociatedFolder, type FolderAssociation } from '@spider/db-core/roam/store-links';
-import type { CoreId, CoreIdentity, HcArgvClient } from '../../../herdr/src/contracts.js';
-import { HerdrError, parseJson } from '../../../herdr/src/client/parse.js';
-import { panePath, paneText, parseRemotePaneReply, PANE_REPLY_LIMIT } from '../../../herdr/src/panes/codec.js';
+import type { CoreId, CoreIdentity } from '../../../herdr/src/contracts.js';
+import { HerdrError } from '../../../herdr/src/client/parse.js';
+import { panePath, paneText, parseRemotePaneReply } from '../../../herdr/src/panes/codec.js';
 import type { FolderChoice, FolderMapPort, MachineChoice, PaneTarget, PortablePaneFolder, RemotePaneRequest } from '../../../herdr/src/panes/types.js';
 
 export interface PaneFolderMapPorts {
@@ -173,40 +172,5 @@ export function createPaneFolderPorts(ports: PaneFolderTransport): PaneFolderMap
       if (--entry.count === 0) resolved.delete(key);
       return await destination({ ...machine, coreId: machine.coreId }, entry.ref) === path;
     },
-  };
-}
-export interface PaneFolderRemoteTransport {
-  exec: HcArgvClient['exec']; buildDigest: string; timeoutMs?: number;
-  resolveMachine(machine: PaneFolderMachine): Promise<PaneEndpointRoute>;
-}
-/** Invoke only the installed endpoint, with a build handshake and core checks around the read. */
-export function createPaneFolderRemoteRequest(ports: PaneFolderRemoteTransport): PaneFolderTransport['request'] {
-  return async (machine, request) => {
-    if (request.op !== 'locate-folder' && request.op !== 'resolve-folder') throw new HerdrError('invalid-pane-folder', 'Only folder reads are permitted');
-    const timeout = ports.timeoutMs ?? 5000;
-    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > 5000) throw new HerdrError('invalid-pane-folder', 'Invalid folder request timeout');
-    const deadline = performance.now() + timeout;
-    const bounded = async <T>(work: () => Promise<T>): Promise<T> => {
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new HerdrError('pane-folder-unavailable', 'Folder request timed out');
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try { return await Promise.race([Promise.resolve().then(work), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new HerdrError('pane-folder-unavailable', 'Folder request timed out')), remaining); })]); }
-      finally { if (timer) clearTimeout(timer); }
-    };
-    const destination = await bounded(() => ports.resolveMachine(machine));
-    if (destination.coreId !== machine.coreId || !destination.on || !/^[a-f0-9]{64}$/.test(ports.buildDigest)) throw new HerdrError('pane-machine-mismatch', 'Machine identity changed');
-    panePath(destination.nodePath);
-    const invoke = async (value: RemotePaneRequest) => {
-      const remaining = Math.floor(deadline - performance.now());
-      if (remaining <= 0) throw new HerdrError('pane-folder-unavailable', 'Folder request timed out');
-      const bytes = await bounded(() => ports.exec(destination.on, paneEndpointArgv(destination, ports.buildDigest, value), { timeoutMs: remaining, maxBytes: PANE_REPLY_LIMIT }));
-      if (bytes.length > PANE_REPLY_LIMIT) throw new HerdrError('invalid-pane-folder', 'Folder reply is too large');
-      return parseRemotePaneReply(parseJson(bytes));
-    };
-    const hello = await invoke({ version: 1, op: 'handshake', protocol: 1, buildDigest: ports.buildDigest });
-    if (hello.op !== 'handshake' || hello.protocol !== 1 || hello.buildDigest !== ports.buildDigest) throw new HerdrError('pane-build-mismatch', 'Pane endpoint build or protocol differs');
-    const reply = await invoke(request), current = await bounded(() => ports.resolveMachine(machine));
-    if (current.coreId !== machine.coreId || current.on !== destination.on || current.nodePath !== destination.nodePath || current.globalRoot !== destination.globalRoot || performance.now() > deadline) throw new HerdrError('pane-machine-mismatch', 'Machine identity changed during folder read');
-    return reply;
   };
 }

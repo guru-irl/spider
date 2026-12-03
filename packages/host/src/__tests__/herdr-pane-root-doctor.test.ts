@@ -15,8 +15,8 @@ vi.mock('@spider/herdr/client/hc', async importOriginal => ({ ...await importOri
 test('doctor passes the machine root to the remote endpoint handshake', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pane-root-doctor-'));
   onTestFinished(() => { rmSync(root, { recursive: true, force: true }); vi.clearAllMocks(); });
-  mkdirSync(join(root, 'dist/herdr'), { recursive: true });
-  writeFileSync(join(root, 'dist/herdr/pane-endpoint.mjs'), 'endpoint fixture');
+  mkdirSync(join(root, 'dist', 'herdr'), { recursive: true });
+  writeFileSync(join(root, 'dist', 'herdr', 'pane-endpoint.mjs'), 'endpoint fixture');
   fake.machines.mockResolvedValue([{ id: 'core-1.invalid', name: 'box-1.invalid', aliases: [], state: 'connected' }]);
   fake.exec.mockImplementation(async (_on: string, argv: string[]) => {
     const request = JSON.parse(argv.at(-1)!);

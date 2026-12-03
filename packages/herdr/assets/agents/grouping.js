@@ -15,7 +15,7 @@ export function agentMachine(agent, terminals, contract, terminalIndex) {
   return addressMachine(agent.address);
 }
 
-export function groupAgentsByMachine(agents, terminals, contract, knownMachines, terminalIndex, localMachineName = '(unknown machine)') {
+export function groupAgentsByMachine(agents, terminals, contract, knownMachines, terminalIndex, localMachineName = '(unknown machine)', connectionFor) {
   const groups = new Map();
   const addMachine = machine => {
     if (!groups.has(machine)) groups.set(machine, {
@@ -26,7 +26,13 @@ export function groupAgentsByMachine(agents, terminals, contract, knownMachines,
   addMachine(null);
   for (const { name } of knownMachines) addMachine(name);
   for (const agent of agents) addMachine(agentMachine(agent, terminals, contract, terminalIndex)).members.push(agent);
-  const ordered = [...groups.values()].sort((a, b) => a.machine === null ? -1 : b.machine === null ? 1 : a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0);
+  const connected = new Set();
+  if (connectionFor) for (const machine of groups.keys()) {
+    if (machine !== null && connectionFor(machine) === 'connected') connected.add(machine);
+  }
+  const rank = machine => machine === null ? 0 : connected.has(machine) ? 1 : 2;
+  const ordered = [...groups.values()].sort((a, b) =>
+    rank(a.machine) - rank(b.machine) || (a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0));
   for (const group of ordered) {
     group.members = [...group.members.filter(agent => agent.pinned), ...group.members.filter(agent => !agent.pinned)];
   }

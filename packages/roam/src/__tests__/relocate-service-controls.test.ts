@@ -232,7 +232,7 @@ it.each(["hub", "box"] as const)("%s enable refuses each freeze-only and map-onl
     const doctorCode = await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } });
     const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
     expect(report.value.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
-    if (role === "hub") expect(doctorCode).toBe(0);
+    expect(doctorCode, `${role}: ${kind}`).toBe(role === "box" ? 1 : 0);
     expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
     expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "legacy-upgrade-blocked" });
     expect(files.map(file => readFileSync(file))).toEqual(before);
@@ -653,7 +653,7 @@ function evidenceBytes(files: readonly string[]): EvidenceBytes[] {
   });
 }
 
-async function expectPairRefusal(f: ReturnType<typeof fixture>, expected: "legacy-upgrade-blocked" | "legacy-upgrade-unverified", extra: readonly string[]) {
+async function expectPairRefusal(f: ReturnType<typeof fixture>, expected: "legacy-upgrade-blocked" | "legacy-upgrade-unverified", extra: readonly string[], expectedDoctorCode: 0 | 1) {
   const config = join(f.root, "roam", "config.json"), journal = join(f.root, "roam", "journal.db"), global = join(f.root, "spider.db");
   const legacy = hubServiceFile(f.root, f.launchd.plistDir);
   await installHubService({ node: process.execPath, cli: f.cli, globalRoot: f.root, pi: process.execPath }, f.launchd);
@@ -668,7 +668,7 @@ async function expectPairRefusal(f: ReturnType<typeof fixture>, expected: "legac
     expect((await legacyUpgrade.inspectLegacyUpgrade(f.root)).status).toBe(expected);
     expect(registry).not.toHaveBeenCalled();
     expect(snapshot.mock.calls.some(([file]) => file === queue)).toBe(false);
-    await main(["roam", "doctor", "--json"], io, options);
+    expect(await main(["roam", "doctor", "--json"], io, options)).toBe(expectedDoctorCode);
     const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
     expect(report.value.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
     expect(JSON.stringify(report)).not.toContain("private fixture body");
@@ -695,7 +695,7 @@ it.each<PairEvidence>(["enabled block", "disabled routes", "disabled peer mode",
   "corrupt queue", "queue sidecars", "runtime marker", "route ledger"])(
   "enable refuses %s and doctor preserves the evidence", async kind => {
     const f = fixture("hub"), evidence = seedPairEvidence(f, kind);
-    await expectPairRefusal(f, "legacy-upgrade-blocked", evidence);
+    await expectPairRefusal(f, "legacy-upgrade-blocked", evidence, 0);
     expect(f.enabled()).toBe(false);
   },
 );
@@ -704,7 +704,7 @@ it("an already-enabled root with pair evidence refuses without starting old inte
   const f = fixture("hub"), evidence = seedPairEvidence(f, "terminal queue"), config = join(f.root, "roam", "config.json");
   const value = JSON.parse(readFileSync(config, "utf8")); value.enabled = true;
   value.intercom = { enabled: true, machineAlias: "hub.invalid" }; writeFileSync(config, JSON.stringify(value), { mode: 0o600 });
-  await expectPairRefusal(f, "legacy-upgrade-blocked", evidence);
+  await expectPairRefusal(f, "legacy-upgrade-blocked", evidence, 1);
   expect(f.enabled()).toBe(true);
 });
 
@@ -724,7 +724,8 @@ it.each(["symlink", "orphan sidecar", "inaccessible directory", "malformed confi
         writeFileSync(join(state, "queue.db-shm"), "orphan sidecar", { mode: 0o600 }); files.push(join(state, "queue.db-shm"));
       } else chmodSync(state, 0o000);
     }
-    try { await expectPairRefusal(f, "legacy-upgrade-unverified", files); }
+    const expectedDoctorCode = kind === "malformed config" || kind === "unreadable config" ? 1 : 0;
+    try { await expectPairRefusal(f, "legacy-upgrade-unverified", files, expectedDoctorCode); }
     finally {
       if (kind === "unreadable config") { chmodSync(config, 0o600); expect(readFileSync(config)).toEqual(originalConfig); }
       if (kind === "inaccessible directory") chmodSync(state, 0o700);
@@ -791,7 +792,7 @@ it("refuses an owned legacy move socket without connecting to or unlinking it", 
   await new Promise<void>((done, reject) => { server.once("error", reject); server.listen(file, () => { server.off("error", reject); done(); }); });
   chmodSync(file, 0o600);
   try {
-    await expectPairRefusal(f, "legacy-upgrade-blocked", [file]);
+    await expectPairRefusal(f, "legacy-upgrade-blocked", [file], 0);
     expect(connections).not.toHaveBeenCalled();
     expect(lstatSync(file).isSocket()).toBe(true);
   } finally { await new Promise<void>(done => server.close(() => done())); }

@@ -1,5 +1,6 @@
 import { arrivalNotes, contextRelocateFixture, destination as arrivalBox, id as arrivalSession } from "./fixtures/stopped-relocate";
 import * as processApi from "node:child_process";
+import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -22,6 +23,7 @@ import { readAwayHomeFence } from "../relocate/away-home";
 import { runV0Control } from "../relocate/cli";
 import { recordInstalledSession } from "../relocate/journal";
 import * as processes from "../relocate/local-process";
+import * as local from "../relocate/local";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import { createV0Runtime } from "../relocate/runtime";
 import { requestV0Services, serveV0Control } from "../relocate/service";
@@ -277,6 +279,59 @@ it.each([false, true])("public Start finishes a pending arrival without changing
     .toMatchObject({ outcome: "complete", homeEpoch: launchEpoch + 2 });
   expect(readFileSync(f.boxTranscript)).toEqual(before);
   expect(f.launches).toEqual([arrivalBox, arrivalBox]);
+});
+
+it("waits without launching until the linked project session row arrives", async () => {
+  const createRuntime = local.createLocalRuntime;
+  const f = await contextRelocateFixture();
+  await f.runtime.homes.initialize(arrivalSession, mac);
+  const moved = await f.relocate();
+  if (!moved.ok || !("placement" in moved.value) || moved.value.placement.version !== 1)
+    throw new Error(`Expected a linked placement: ${JSON.stringify(moved)}`);
+  const { home, placement } = moved.value;
+  if (home.state !== "running") throw new Error("Expected a running home");
+  const row = f.boxStore(placement.stores[0], db => {
+    const found = db.prepare("SELECT started_at,origin_machine FROM sessions WHERE id=?").get(arrivalSession) as
+      { started_at: number; origin_machine: string } | undefined;
+    if (!found) throw new Error("Expected an imported session row");
+    db.prepare("DELETE FROM sessions WHERE id=?").run(arrivalSession);
+    return found;
+  });
+  const launches: string[] = [], watching = deferred();
+  const watch = fs.watch;
+  vi.spyOn(fs, "watch").mockImplementation((...args) => {
+    const result = Reflect.apply(watch, fs, args) as ReturnType<typeof fs.watch>;
+    watching.resolve();
+    return result;
+  });
+  let expire: (() => void) | undefined;
+  const options = { ...f.target.options, clock: { now: Date.now, later(ms: number, fn: () => void) {
+    expire = fn;
+    const timer = setTimeout(fn, ms);
+    return () => clearTimeout(timer);
+  } } };
+  const io: local.LocalIO = {
+    inspect: async () => null, probe: async () => ({ kind: "absent" }), claimFree: async () => {},
+    tree: async () => ({ descendants: [], groups: [] }), groupBlockers: async () => [], writerBlockers: async () => [],
+    signal: async () => {}, shutdown: async () => ({ delivered: false }), pause: async () => {},
+    terminals: async () => [], fileLease: async () => null,
+    launch: async (_request, guard) => { await guard?.(); launches.push("launched"); return { terminal: "fixture-terminal" }; },
+  };
+  await f.onBox(async () => {
+    const runtime = createRuntime(options, io);
+    const started = runtime.start(home, placement, { waitForSessionRow: true });
+    try {
+      const beforeRow = await Promise.race([
+        started.then(result => ({ status: "settled", result, launches: [...launches] })),
+        watching.promise.then(() => ({ status: "waiting", launches: [...launches] })),
+      ]);
+      expect(beforeRow).toEqual({ status: "waiting", launches: [] });
+      f.boxStore(placement.stores[0], db => db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,?,?)")
+        .run(arrivalSession, row.started_at, row.origin_machine));
+      expect(await started).toEqual({ ok: true, value: { terminal: "fixture-terminal" } });
+      expect(launches).toEqual(["launched"]);
+    } finally { expire?.(); await started; }
+  });
 });
 
 it("keeps moveId and publishes before activation", async () => {

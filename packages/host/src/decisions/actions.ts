@@ -99,8 +99,7 @@ function statusText(status: StoredStatus | null, pullRequests: readonly StatusPu
 }
 
 function editStatusPullRequests(args: SpiderArgs, { store, pullRequests }: DecisionAccess): DecisionToolResult {
-  const refs = (field: "add" | "remove") => {
-    const values = args[field];
+  const refs = (field: "add" | "remove", values: unknown) => {
     if (values === undefined) return [];
     if (!Array.isArray(values)) throw new DecisionInputError(field, `Provide a list. ${PR_INPUT_HELP}`);
     return values.map((value, i) => {
@@ -109,7 +108,7 @@ function editStatusPullRequests(args: SpiderArgs, { store, pullRequests }: Decis
       return ref;
     });
   };
-  const add = refs("add"), remove = refs("remove");
+  const add = refs("add", args.add), remove = refs("remove", args.remove);
   const editing = add.length > 0 || remove.length > 0;
   const rows = editing ? store.editPullRequests(add, remove) : store.listPullRequests();
   if (editing) pullRequests?.edited(add.length > 0);

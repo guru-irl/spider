@@ -37,11 +37,12 @@ export async function createMoveActivation(input: MoveActivationInput): Promise<
   try { config = readLocalIdentity(input.root); } catch { return null; }
   // Never let an outgoing activation adopt a replacement, even for the same session ID.
   let startedWith = input.context();
-  if (!startedWith) return null;
+  if (!startedWith) throw new Error("participant-context-unavailable");
   const context = () => startedWith && input.context() === startedWith ? startedWith : undefined;
   // V0 admission has its own home check, capture and shutdown control.
   const v0 = await loadRelocateAdmission(input.sessionId as SessionId, input.root);
-  if (v0.kind === "managed" || v0.kind === "virgin-local" || !context()) return null;
+  if (!context()) throw new Error("participant-context-unavailable");
+  if (v0.kind === "managed" || v0.kind === "virgin-local") return null;
   if (!(config.role === "hub" && config.enabled || config.role === "box" && participantCaptureReady(input.root, config.machineId))) return null;
   let mounted: Awaited<ReturnType<typeof createHostMoveBindings>> | undefined;
   let closeCore: (() => void) | undefined;

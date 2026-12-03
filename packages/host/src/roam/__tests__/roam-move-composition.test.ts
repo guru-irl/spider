@@ -20,6 +20,7 @@ import { createPanePlacementStore } from "@spider/herdr/panes/store";
 import { createRoamPresentationOperations } from "@spider/herdr/roam-placement";
 import * as runtime from "@spider/roam/runtime";
 import { createMoveActivation } from "../move-activation";
+import { createHostSessionFixture } from "../../__tests__/fixtures/pi-events";
 import { createHostRoamPresentationPorts } from "../readiness";
 import { openDb } from "@spider/db-core";
 import { revokeMachine } from "@spider/roam/revocation";
@@ -33,7 +34,8 @@ it("a disabled hub does not open a move runtime or control socket", async () => 
   writeFileSync(join(global.root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
   writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
   const open = vi.spyOn(runtime, "openLocalCore").mockImplementation(() => { throw new Error("unexpected runtime open"); });
-  const activation = await createMoveActivation({ root: global.root, sessionId: "ordinary", file: "/fixture/session.jsonl", context: () => undefined } as never).catch(() => "opened");
+  const host = createHostSessionFixture({ cwd: global.root, sessionId: "ordinary", sessionFile: "/fixture/session.jsonl" });
+  const activation = await createMoveActivation({ root: global.root, sessionId: "ordinary", file: "/fixture/session.jsonl", context: () => host.ctx } as never).catch(() => "opened");
   expect(open).not.toHaveBeenCalled();
   expect(activation).toBeNull();
 }, 5000);

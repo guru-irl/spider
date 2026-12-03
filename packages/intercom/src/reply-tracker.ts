@@ -120,8 +120,9 @@ export class ReplyTracker {
     if (this.promptTarget) {
       return this.promptTarget;
     }
-    if (!this.promptHasMessages && !this.turnHasIncoming && pending.length === 1) {
-      return pending[0]!;
+    const solePending = pending.length === 1 ? pending[0] : undefined;
+    if (!this.promptHasMessages && !this.turnHasIncoming && solePending && !solePending.from.remote) {
+      return solePending;
     }
 
     const reason = pending.length > 1 ? "Multiple pending asks \u2014 specify `to` or" : "No active intercom context to reply to unambiguously;";
@@ -133,7 +134,8 @@ export class ReplyTracker {
       if (now - context.receivedAt > this.askTimeoutMs) {
         return false;
       }
-      return context.from.id === to || qualifiedName(context.from).toLowerCase() === to.toLowerCase() || context.from.name?.toLowerCase() === to.toLowerCase();
+      return qualifiedName(context.from).toLowerCase() === to.toLowerCase()
+        || (!context.from.remote && (context.from.id === to || context.from.name?.toLowerCase() === to.toLowerCase()));
     });
     return candidates.length === 1 ? candidates[0]! : null;
   }

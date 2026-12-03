@@ -3,6 +3,7 @@ import type { LocalSessionInfo, RemoteSessionInfo } from "./types.js";
 import { isRemoteSessionInfo } from "./broker/protocol.js";
 import type { RelayTarget } from "./relay-protocol.js";
 import { V0_INTERCOM_BYTES } from "./roam-v0-constants.js";
+import { hasIntercomInvisibleCharacters } from "./terminal-text.js";
 
 export { V0_INTERCOM_BYTES };
 export const V0_TEXT_BYTES: number = V0_INTERCOM_BYTES - 8 * 1024;
@@ -116,7 +117,7 @@ function fields(value: Record<string, unknown>, expected: readonly string[]): bo
 
 function identifier(value: unknown, limit = 256): value is string {
   return typeof value === "string" && value.length <= limit && value.trim().length > 0
-    && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
+    && !/[\u0000-\u001f\u007f-\u009f]/.test(value) && !hasIntercomInvisibleCharacters(value);
 }
 
 export function v0ExplicitName(session: Pick<LocalSessionInfo, "name" | "runtimeFallbackAlias">): string | null {

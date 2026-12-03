@@ -16,6 +16,7 @@ import {
   parseV0BrokerReply,
   parseV0BrokerRequest,
   parseV0RelayAgentRequest,
+  v0ExplicitName,
   V0_INTERCOM_FEATURE,
   type V0Endpoint,
 } from "../roam-v0.js";
@@ -103,6 +104,16 @@ describe("roaming intercom envelopes", () => {
     expect(parseV0BrokerRequest({ ...brokerAsk, message: { ...message, attachments: [] } })).toBeNull();
     expect(parseV0AgentRequest({ ...agentAsk, target: { ...endpoint, extra: true } })).toBeNull();
     expect(parseV0AgentReply({ version: 1, requestId: "request-1", machineId: "machine-2", kind: "no_reply", id: "question-1", extra: true })).toBeNull();
+  });
+
+  it.each([["zero-width space", "\u200b"], ["tag character", "\u{e0061}"]])("drops explicit names containing a %s", (_label, character) => {
+    expect(v0ExplicitName({ name: `sen${character}der` })).toBeNull();
+  });
+
+  it.each([["zero-width space", "\u200b"], ["tag character", "\u{e0061}"]])("rejects v0 message IDs containing a %s", (_label, character) => {
+    const invalidMessage = { ...message, id: `question${character}-1` };
+    expect(parseV0BrokerRequest({ ...brokerAsk, message: invalidMessage })).toBeNull();
+    expect(parseV0AgentRequest({ ...agentAsk, message: invalidMessage })).toBeNull();
   });
 
   it("rejects invalid identifiers, scopes, epochs, and ask timeouts", () => {

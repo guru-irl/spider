@@ -108,6 +108,10 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     const entries = writes.filter(path => /^spider-[^/]+\/main\.js$/.test(relative(mods, path)));
     expect(entries.length).toBeGreaterThan(5);
     expect(incomplete).toEqual([]);
+    const agentMenu = join(mods, 'spider-agent-machine-menu'), agentMenuFeed = join(agentMenu, 'shared/feed.js');
+    expect(writes.filter(path => path === agentMenuFeed)).toEqual([agentMenuFeed]);
+    expect(await readFile(join(agentMenu, 'roam-actions.js'), 'utf8')).toContain("from './shared/feed.js'");
+    expect(await readFile(agentMenuFeed, 'utf8')).toBe(await readFile(join(f.root, 'packages/herdr/assets/shared/feed.js'), 'utf8'));
     expect(published.sort()).toEqual(entries.map(entry => basename(dirname(entry))).sort());
     for (const entry of entries) {
       expect(writes).toContain(join(dirname(entry), 'mod.json'));

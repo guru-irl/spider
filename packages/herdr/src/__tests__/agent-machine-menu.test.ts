@@ -7,6 +7,7 @@ import { bindSession, migrate, openDb } from '@spider/db-core';
 import { main as roamMain } from '../../../roam/src/cli';
 import { writeEnabledConfig } from '../../../roam/src/__tests__/fixtures/enabled-config';
 import { createUiModules, initView, strictInit } from './strict-mod-api.mjs';
+import { cleanDisplayName } from '../../assets/shared/feed.js';
 import { planPaneModFiles } from '../setup/pane-assets.js';
 
 const assetsRoot = new URL('../../assets/', import.meta.url).pathname;
@@ -25,7 +26,7 @@ const byId = (root: any, id: string) => flat(root).find(node => node.styles?.id?
 const source = (path: string) => readFileSync(`${assetsRoot}/${path}`, 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export (default )?/g, '');
 
 function adapterModule() {
-  return new Function(`${source('agent-machine/roam-actions.js')}; return { createAgentRoamActions, AGENT_ROAM_ACTION_TIMEOUT_MS };`)();
+  return new Function('cleanDisplayName', `${source('agent-machine/roam-actions.js')}; return { createAgentRoamActions, AGENT_ROAM_ACTION_TIMEOUT_MS };`)(cleanDisplayName);
 }
 function fixture(options: { projected?: ReturnType<typeof home>; enabled?: boolean; response?: Promise<ReturnType<typeof result>>; checking?: boolean; statusReply?: unknown } = {}) {
   const ui = createUiModules();
@@ -69,10 +70,24 @@ test('setup stages the popup and absolute local CLI configuration with the exist
   const files = await planPaneModFiles({ assetsRoot, appHome: '/fixture/agent-machine-test', nodePath: config.nodePath, cliPath: '/fixture/herdr-cli.mjs',
     roamCliPath: config.roamCliPath, modIds: ['spider-machine-picker', 'spider-agent-machine-menu'], fonts: config.fonts });
   const installed = files.filter(({ path }) => path.includes('/spider-agent-machine-menu/'));
-  expect(installed.map(({ path }) => path.split('/').at(-1)).sort()).toEqual(['config.json', 'machine.js', 'main.js', 'mod.json', 'roam-actions.js']);
+  expect(installed.map(({ path }) => path.split('/').at(-1)).sort()).toEqual(['config.json', 'feed.js', 'machine.js', 'main.js', 'mod.json', 'roam-actions.js']);
+  expect(installed.find(({ path }) => path.endsWith('/shared/feed.js'))?.bytes.toString()).toBe(readFileSync(`${assetsRoot}/shared/feed.js`, 'utf8'));
   const settings = installed.find(({ path }) => path.endsWith('/config.json'))!;
   expect(settings.mode).toBe(0o600);
   expect(JSON.parse(settings.bytes.toString())).toEqual(config);
+});
+
+test('cleans remote names and refusal text without changing action IDs', async () => {
+  const alias = '  build\u202e.invalid  ';
+  const reply = result(1, { ok: false, refusal: { code: 'repo-unmapped', message: '  Map\u2028repository.  ', nextStep: 'Run\u2060 setup.' } });
+  const actions = adapterModule().createAgentRoamActions(config, async (_node: string, args: string[]) => {
+    if (args[2] === 'status') return result(0, { enabled: true, role: 'hub', available: true, hubMachineId: hub,
+      peers: [{ machineId: box, alias }], sessions: [home(box)] });
+    expect(args).toEqual([config.roamCliPath, 'roam', 'relocate', sessionId, box, '--json']);
+    return reply;
+  });
+  expect.soft(await actions.status(sessionId)).toMatchObject({ kind: 'ready', home: { id: box, selector: box, label: 'build.invalid' } });
+  expect.soft(await actions.run(sessionId, { kind: 'move', machine: box })).toEqual({ kind: 'refused', code: 'repo-unmapped', message: 'Map repository.', nextStep: 'Run setup.' });
 });
 
 test.each([

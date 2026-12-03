@@ -134,6 +134,25 @@ it('cleans the owner name in move progress without rewriting request IDs', async
   expect(invalid.dialogs.size).toBe(0);
 });
 
+it('does not use a cleaned session ID as the move name', async () => {
+  for (const prefix of ['\u200b', '\u034f']) {
+    const h = displayFixture('macos', prefix + sessionId);
+    await h.observe();
+    expect.soft(text(h.toast())).toContain('Moving session');
+  }
+});
+
+it('bounds move names by code points and drops a joiner left at the cut', async () => {
+  for (const [name, expected] of [
+    ['x'.repeat(99) + '😀y', 'x'.repeat(99) + '😀'],
+    ['x'.repeat(98) + '👩\u200d💻', 'x'.repeat(98) + '👩'],
+  ]) {
+    const h = displayFixture('macos', name);
+    await h.observe();
+    expect.soft(text(h.toast())).toContain(`Moving ${expected}`);
+  }
+});
+
 it.each([
   ['Waiting to move', { state: 'queued', startedAt: null, phase: null, phaseStartedAt: null, elapsedMs: null, completedPhases: [] }, null],
   ['Preparing · 0 s', { phase: 'preparing', elapsedMs: 0, completedPhases: [] }, '◆ Preparing'],

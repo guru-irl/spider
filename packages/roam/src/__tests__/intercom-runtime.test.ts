@@ -1,13 +1,13 @@
 import { withHopRequest } from "./intercom-hop-fixture";
 import { withHopExchange } from "./intercom-hop-fixture";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { EventEmitter, once } from "node:events";
 import { createServer, type Socket } from "node:net";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing";
 import { HELPER_EXCHANGE_FEATURE } from "@spider/intercom/protocol";
 import { copyFileSync, renameSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { openDb } from "@spider/db-core";
+import { openDb, paths } from "@spider/db-core";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { createReplica } from "@spider/db-core/testutil";
 import { writeLocal } from "@spider/db-core/roam/local-state";
@@ -20,11 +20,34 @@ import { recordIntercomGeneration } from "../intercom-exclusion";
 import type { FederationBridge, RemoteSessionInfo, SessionAddress } from "@spider/intercom/protocol";
 import type { Clock, Journal, Transport } from "../contracts";
 
-import { scenario, cleanupPairScenarios } from "./intercom-pair-fixture";
+import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom-pair-fixture";
+
 import { createProductionIntercomMaintenance } from "../intercom-production";
 import { provisionIntercomEnrollment } from "../intercom-enrollment";
 import { createIntercomRegistry } from "../intercom-registry";
 import { inspectPairUnit } from "../intercom-pair-resources";
+
+// The helper cases keep real writes and renames, but do not test crash durability.
+const fixtureFlush = vi.hoisted(() => ({ skip: false }));
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, async open(...args: Parameters<typeof fs.open>) {
+    const handle = await fs.open(...args);
+    if (fixtureFlush.skip && typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) handle.sync = async () => {};
+    return handle;
+  } };
+});
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const fixtureFds = new Set<number>();
+  return { ...fs, openSync(...args: Parameters<typeof fs.openSync>) {
+    const fd = fs.openSync(...args);
+    if (fixtureFlush.skip && typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) fixtureFds.add(fd);
+    return fd;
+  }, fsyncSync(fd: number) {
+    if (!fixtureFds.has(fd)) fs.fsyncSync(fd);
+  }, closeSync(fd: number) { fixtureFds.delete(fd); fs.closeSync(fd); } };
+});
 
 const HUB = "00000000-0000-4000-8000-000000000001";
 const BOX = "00000000-0000-4000-8000-000000000002";
@@ -33,7 +56,9 @@ const peer = (machineId: string, alias: string) => ({ machineId, alias, node: "/
 const resources: Array<{ stop(): Promise<void> }> = [];
 const roots: string[] = [];
 const replicas: Array<{ close(): void }> = [];
+let helperCase: Promise<void> | undefined;
 afterEach(async () => {
+  await helperCase?.catch(() => {}); helperCase = undefined;
   for (const resource of resources.splice(0).reverse()) await resource.stop();
   for (const replica of replicas.splice(0).reverse()) replica.close();
   for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
@@ -393,6 +418,16 @@ it.each([
   { side: "connect" as const, state: "pending" }, { side: "connect" as const, state: "active" },
   { side: "host" as const, state: "pending" }, { side: "host" as const, state: "active" },
 ])("publishes the machine helper on its hub route with a missing $state $side unit", async ({ side, state }) => {
+  fixtureFlush.skip = true;
+  const scratch = paths.scratch;
+  const scratchPath = vi.spyOn(paths, "scratch").mockImplementation((scope, cwd) =>
+    scope === "worktree" && cwd === process.cwd() ? resolve(".spider/scratch") : scratch(scope, cwd));
+  onTestFinished(() => { fixtureFlush.skip = false; scratchPath.mockRestore(); });
+  helperCase = runHelperCase(side, state);
+  await helperCase;
+}, 5000);
+
+async function runHelperCase(side: "connect" | "host", state: string): Promise<void> {
   const pair = await scenario();
   const enrollment = state === "pending" ? { ...pair.enrollment, connect: async (...args: Parameters<typeof pair.enrollment.connect>) => {
     await pair.enrollment.connect(...args); return "peer-port-unreachable" as const;
@@ -431,7 +466,7 @@ it.each([
     expect(pair.journal.read("enroll-1").filter(row => row.action === "intercom-peer-consent")).toHaveLength(consentCount);
     expect(f.broker.helper).toBe(helper); expect(f.broker.registrations).toHaveLength(1);
   }
-}, 5000);
+}
 
 it.each(["mode", "symlink"] as const)("still refuses helper startup with a %s-unsafe recorded unit", async failure => {
   const pair = await scenario(); expect((await provisionIntercomEnrollment(pair.request, pair.enrollment)).code).toBe(0);

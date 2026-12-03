@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, it, vi } from 'vitest';
-import { readFile } from 'node:fs/promises';
+import { readFile, rename as renameFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { bus } from '@spider/db-core';
 import { mountedFixture } from './herdr-wiring-fixture.js';
 
 const timing = vi.hoisted(() => ({
   onPublish: undefined as (() => void) | undefined,
+  onHeartbeat: undefined as ((pending: Promise<void>, at: number) => void) | undefined,
   pausePlacement: undefined as (() => Promise<void>) | undefined,
 }));
 
@@ -19,6 +20,10 @@ vi.mock('@spider/herdr/feed/publisher', async importOriginal => {
     const onPublish = timing.onPublish;
     timing.onPublish = undefined;
     onPublish?.();
+    return pending;
+  }, publishSessionHeartbeat: (...args: Parameters<typeof actual.publishSessionHeartbeat>) => {
+    const pending = actual.publishSessionHeartbeat(...args);
+    timing.onHeartbeat?.(pending, args[2]);
     return pending;
   } };
 });
@@ -36,7 +41,14 @@ vi.mock('@spider/herdr/client/app', async importOriginal => {
   } };
 });
 
-afterEach(() => { timing.onPublish = undefined; timing.pausePlacement = undefined; vi.useRealTimers(); vi.unstubAllEnvs(); });
+let cleanupHeartbeat: (() => Promise<void>) | undefined;
+afterEach(async () => {
+  try { await cleanupHeartbeat?.(); }
+  finally {
+    cleanupHeartbeat = undefined; timing.onPublish = undefined; timing.onHeartbeat = undefined; timing.pausePlacement = undefined;
+    vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllEnvs();
+  }
+});
 
 it('publishes name changes promptly and retains heartbeat and later feed updates', async () => {
   const f = await mountedFixture('fake', 'rpc', false);
@@ -84,23 +96,39 @@ it('renews the heartbeat after rename while a snapshot is stalled', async () => 
   let entered!: () => void;
   const snapshotStarted = new Promise<void>(resolve => { entered = resolve; });
   let rename: Promise<unknown> | undefined;
+  let cleanup: Promise<void> | undefined;
+  cleanupHeartbeat = () => cleanup ??= (async () => {
+    timing.pausePlacement = undefined; timing.onHeartbeat = undefined;
+    vi.restoreAllMocks(); release();
+    try { await rename; } finally { await f.close(); }
+  })();
   try {
     const originalOwner = f.mount.owner();
     const heartbeatPath = join(f.config.globalRoot, 'herdr/sessions', f.owner!.sessionId, 'heartbeat.json');
-    const heartbeat = JSON.parse(await readFile(heartbeatPath, 'utf8')).updatedAt;
+    const initial = JSON.parse(await readFile(heartbeatPath, 'utf8'));
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(initial.updatedAt);
     // A stalled snapshot cannot renew the heartbeat through a feed publish.
     timing.pausePlacement = async () => { entered(); await blocked; };
     Reflect.set(f.pi, 'getSessionName', () => 'Sample Session');
     rename = f.emit('session_info_changed');
     await snapshotStarted;
+    // Equal timestamps must not hide a completed renewal.
+    const heartbeat = initial.updatedAt + 2000;
+    const replacement = `${heartbeatPath}.fixture`;
+    await writeFile(replacement, JSON.stringify({ ...initial, updatedAt: heartbeat }), { mode: 0o600 });
+    await renameFile(replacement, heartbeatPath);
+    const before = await stat(heartbeatPath);
+    const heartbeatWritten = new Promise<void>((resolve, reject) => {
+      timing.onHeartbeat = (pending, at) => { if (at === heartbeat) void pending.then(resolve, reject); };
+    });
+    clock.mockReturnValue(heartbeat);
+    await heartbeatWritten;
+    expect((await stat(heartbeatPath)).ino).not.toBe(before.ino);
     expect(f.mount.owner()).toBe(originalOwner);
-    await vi.waitFor(async () => expect(JSON.parse(await readFile(heartbeatPath, 'utf8')).updatedAt).toBeGreaterThan(heartbeat), { timeout: 5000 });
-  } finally {
-    timing.pausePlacement = undefined;
-    release();
-    await rename;
-    await f.close();
-  }
+    expect(JSON.parse(await readFile(heartbeatPath, 'utf8'))).toMatchObject({
+      sessionId: originalOwner!.sessionId, generation: originalOwner!.generation, updatedAt: heartbeat,
+    });
+  } finally { await cleanupHeartbeat(); }
 }, 30000);
 
 it('uses the renamed session for viewers opened from the sidebar', async () => {

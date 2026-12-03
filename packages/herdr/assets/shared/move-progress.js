@@ -103,7 +103,9 @@ function displayMove(record, name, now, platform) {
       return { ...notice('arrival', timed(`Moved to ${destination} · Stopped`), '✓', [title, detail]), paneLabel: `Moved to ${destination} · Stopped` };
     }
     if (!onMachine(record, destination, 'running')) return notice('arrival', `Moved to ${destination}`, '✓', [`Moved to ${destination}.`, checkLocation]);
-    return { ...base, kind: 'arrival', short: destination, paneLabel: `Now on ${destination}`, arrivalMachine: destination, arrivalEpoch: record.availability.homeEpoch, mark: '✓', title, tooltip: title, accent: ACCENT };
+    const detail = record.presentation?.state === 'pending' && record.presentation.reasonCode === 'awaiting-app'
+      ? 'Waiting for Herdr to show the session.' : null;
+    return { ...base, kind: 'arrival', short: destination, paneLabel: `Now on ${destination}`, arrivalMachine: destination, arrivalEpoch: record.availability.homeEpoch, mark: '✓', title, ...(detail ? { detail } : {}), tooltip: detail ? `${title} ${detail}` : title, accent: ACCENT };
   }
   if (outcome === 'failed') return notice('failed', 'Move failed', 'ⓘ', recovery(record, unknown));
   if (outcome === 'undone') return notice('undone', 'Move undone', '↶', recovery(record, reasonCopy.undone(record)));

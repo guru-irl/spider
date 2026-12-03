@@ -1,0 +1,183 @@
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { openDbAt, paths, setGlobalDbPathForTests } from "@spider/db-core";
+import * as nativePaths from "@spider/db-core/native-paths";
+import * as jobIdentity from "@spider/herdr/jobs/handoff";
+import { jobJournalRoot } from "@spider/herdr/jobs/store";
+import * as hub from "@spider/roam/relocate/service";
+import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
+import { RunStore } from "@spider/subagents";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { clearActions } from "../dispatch";
+import spiderExtension from "../extension";
+import * as admission from "../roam/admission";
+import { createHostSessionFixture, hostUnitPorts } from "./fixtures/pi-events";
+
+const sessionId = "self-move-session" as SessionId;
+const mac = "11111111-1111-4111-8111-111111111111";
+const box = "22222222-2222-4222-8222-222222222222";
+const alias = "worker-box.invalid";
+
+function fixture(options: { role?: "hub" | "box"; homeless?: boolean } = {}) {
+  const root = mkdtempSync(join(process.cwd(), ".spider/scratch/self-move-"));
+  const previous = paths.globalRoot;
+  onTestFinished(() => {
+    clearActions();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    setGlobalDbPathForTests(null);
+    paths.globalRoot = previous;
+    rmSync(root, { force: true, recursive: true });
+  });
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
+  vi.spyOn(nativePaths, "discoverGit").mockImplementation(cwd => ({ root: cwd, checkedAt: 0, fingerprint: "fixture" }));
+  const cwd = join(root, "checkout"), file = join(root, "session.jsonl"), dbPath = join(root, "spider.db");
+  const role = options.role ?? "hub", machineId = role === "hub" ? mac : box;
+  paths.globalRoot = root;
+  setGlobalDbPathForTests(dbPath);
+  mkdirSync(cwd);
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  const peer = { machineId: box, alias, node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/state" };
+  writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: true, role, machineId, hubMachineId: mac,
+    peers: role === "hub" ? [peer] : [], coreUnit: "fixture.service", intercom: { machineAlias: role === "hub" ? "mac" : alias } }), { mode: 0o600 });
+  writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
+  const home: RunningHome | null = options.homeless ? null : {
+    sessionId, machineId, epoch: 7, state: "running", destination: null, moveId: null, updatedAt: 1,
+  };
+  const global = openDbAt(dbPath, "global");
+  onTestFinished(() => global.close());
+  global.prepare("UPDATE roam_meta SET machine_id=?, store_key='global' WHERE id=1").run(machineId);
+  if (home) global.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,updated_at,state) VALUES (?,?,7,1,'running')").run(sessionId, machineId);
+  const admitted: admission.Admission = { kind: "ordinary", home, blockers: [] };
+  // Skip admission's Herdr startup. The tool still checks the real local home record.
+  vi.spyOn(admission, "registerAdmission").mockReturnValue({ inspect: () => admitted,
+    refreshInitialHome: async () => admitted, whenSettled: async () => admitted, async close() {}, async freeze() {}, async unfreeze() {} });
+  const relocate = vi.fn<ReturnType<typeof hub.requestV0Services>["relocate"]>(async () => ({ ok: false, step: "check", home, moveId: null,
+    refusal: { code: "destination-unreachable", message: "Destination unavailable.", nextStep: "Check the destination." } }));
+  vi.spyOn(hub, "requestV0Services").mockReturnValue({ relocate } as ReturnType<typeof hub.requestV0Services>);
+  const notices: string[] = [];
+  const host = createHostSessionFixture({ cwd, sessionId, sessionFile: file, notify: notice => notices.push(notice) });
+  const toolContext = Object.assign(host.ctx, { hasPendingMessages: () => false, isIdle: () => false });
+  spiderExtension(host.pi as never, hostUnitPorts);
+  const pi = host.pi as unknown as { getAllTools(): ToolDefinition[] };
+  const tool = pi.getAllTools().find(tool => tool.name === "spider")!;
+  async function emit(type: "agent_start" | "turn_end" | "agent_end" | "agent_settled") {
+    if (type === "agent_start" || type === "agent_settled") toolContext.isIdle = () => type === "agent_settled";
+    for (const handle of host.hooks.get(type) ?? []) await handle({ type, messages: [], aborted: false }, toolContext);
+  }
+  return { root, cwd, global, notices, relocate, emit,
+    async request(to = alias, extra = {}) {
+      return tool.execute("host-move-self", { action: "control", command: "move-self", to, ...extra }, undefined, undefined,
+        toolContext as unknown as ExtensionToolContext);
+    },
+    async finishTurn() { await emit("agent_end"); await emit("agent_settled"); },
+  };
+}
+
+function startSubagent(f: ReturnType<typeof fixture>) {
+  const dbPath = join(f.root, "routed.db");
+  const db = openDbAt(dbPath, "worktree");
+  try {
+    const runs = new RunStore(db), run = runs.create({ sessionId, agent: "worker", name: "Fixture" });
+    runs.start(run.id);
+    f.global.prepare("INSERT INTO run_routes (run_id,session_id,db_path) VALUES (?,?,?)").run(run.id, sessionId, dbPath);
+  } finally { db.close(); }
+}
+
+function startLocalJob(f: ReturnType<typeof fixture>) {
+  // An explicit cwd can put a local job outside the session's own checkout.
+  const project = join(f.root, "elsewhere"), state = join(project, ".spider");
+  const dir = join(state, "scratch", "bg", "fixture-job");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  f.global.prepare("INSERT INTO projects (project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+    .run(project, project, join(state, "project.db"));
+  vi.spyOn(jobIdentity, "processStartIdentity").mockReturnValue("fixture-live");
+  writeFileSync(join(dir, "job.part"), JSON.stringify({ schema: 1, id: "fixture-job", ownerSessionId: sessionId,
+    cwd: project, argv: ["node", "script.js"], childPid: process.pid }), { mode: 0o600 });
+  renameSync(join(dir, "job.part"), join(dir, "job.json"));
+}
+
+function startRemoteJob(f: ReturnType<typeof fixture>) {
+  const dir = join(jobJournalRoot(f.root), "sessions", sessionId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "jobs.part"), JSON.stringify({ version: 1, sessionId, revision: 1, updatedAt: 1, jobs: [{
+    version: 1, id: "remote-job", kind: "exec", machine: alias, owner: { sessionId, generation: "fixture", cwd: f.cwd,
+      sessionFile: null, name: null, terminal: { coreId: "core", terminalId: "term", address: "term", socket: "/fixture.sock", sessionNamespace: "fixture" } },
+    phase: { kind: "running", address: "remote-term", releasedAt: 1 }, viewer: null, remoteDirectory: "/remote", localDirectory: dir,
+    detached: true, noticeMode: "async", notice: "pending", nonce: "fixture", releaseDeadlineAt: 1, originalFinish: null,
+    output: null, callerOwned: true, uncertain: false, evidenceConflict: false, noticeDelivered: false,
+    settledMarked: false, terminalExpired: false, updatedAt: 1,
+  }] }), { mode: 0o600 });
+  renameSync(join(dir, "jobs.part"), join(dir, "jobs.json"));
+}
+
+it("queues a self-move until agent_end and submits it once after Pi settles", async () => {
+  const f = fixture();
+  await f.emit("agent_start");
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true, destinationMachine: box } });
+  await f.emit("turn_end");
+  expect(f.relocate).not.toHaveBeenCalled();
+  await f.emit("agent_end");
+  expect(f.relocate).not.toHaveBeenCalled();
+  // An agent_end can precede a retry or compaction. Settlement is the safe boundary.
+  await f.emit("agent_settled");
+  expect(f.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId, destinationMachine: box });
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["a running subagent", startSubagent, "subagents-running"],
+  ["a local background job", startLocalJob, "background-jobs-running"],
+  ["a remote background job", startRemoteJob, "background-jobs-running"],
+] as const)("refuses and leaves nothing queued with %s", async (_name, start, code) => {
+  const f = fixture();
+  start(f);
+  expect(await f.request()).toMatchObject({ isError: true, details: { code } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("refuses an unhomed session", async () => {
+  const f = fixture({ homeless: true });
+  expect(await f.request()).toMatchObject({ isError: true, details: { code: "not-local-home" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("tells a box-homed session to move from the Mac and queues nothing", async () => {
+  const f = fixture({ role: "box" });
+  const result = await f.request("mac");
+  expect(result).toMatchObject({ isError: true, details: { code: "mac-hub-required" } });
+  expect(result.content).toContainEqual({ type: "text",
+    text: expect.stringContaining(`This session is on ${alias}. Move it from the Mac: spider roam relocate ${sessionId} mac.`) });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("drops a queued request if the authoritative home changes before settlement", async () => {
+  const f = fixture();
+  expect(await f.request()).toMatchObject({ isError: false });
+  f.global.prepare("UPDATE session_homes SET machine_id=?, epoch=8 WHERE session_id=?").run(box, sessionId);
+  await f.finishTurn();
+  expect(f.notices).toEqual([expect.stringMatching(/home changed/i)]);
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("drops a queued request if background work starts later in the same turn", async () => {
+  const f = fixture();
+  expect(await f.request()).toMatchObject({ isError: false });
+  startLocalJob(f);
+  await f.finishTurn();
+  expect(f.notices).toEqual([expect.stringMatching(/background job/i)]);
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("does not accept a session override", async () => {
+  const f = fixture();
+  expect(await f.request(alias, { session: "other-session" })).toMatchObject({ isError: true, details: { code: "invalid-arguments" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});

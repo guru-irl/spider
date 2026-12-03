@@ -19,7 +19,7 @@ export async function planToastFiles(version: string, appHome: string, assets: s
   const manifest = await snapshot(join(appHome, 'mods/toast/mod.json'));
   if (!stock.bytes || stock.hash !== hash || manifest.hash !== manifestHash) throw new HerdrError('upstream-source-mismatch', `The ${version} stock toast differs from the verified source`);
   const moveProgress = version === '0.1.18';
-  const names = ['NOTICE', 'filter.js', 'main.js', 'mod.json', ...(moveProgress ? ['move-progress.js', 'shared/move-progress.js'] : [])];
+  const names = ['NOTICE', 'filter.js', 'main.js', 'mod.json', ...(moveProgress ? ['move-progress.js', 'shared/move-progress.js', 'shared/feed.js'] : [])];
   const files = await Promise.all(names.map(async name => {
     const source = await snapshot(join(assets, name === 'main.js' ? asset : name.startsWith('shared/') ? `../${name}` : name));
     if (!source.bytes) throw new HerdrError('toast-assets-missing', `The packaged toast is missing ${name}`);

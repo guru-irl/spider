@@ -50,6 +50,17 @@ it('accepts matching parent and run actions but rejects foreign or mismatched in
   for (const notice of invalid) expect(parseFeed(JSON.stringify({ ...feed, notifications: [notice] }))).toBeNull();
 });
 
+it('cleans session and run names without changing feed identifiers', async () => {
+  const feed = await fixture();
+  const sessionId = 'plan\u200bner' as SessionFeed['sessionId'];
+  const runs = { total: 1, truncated: false, rows: [{ id: 'run-1', ownerSessionId: sessionId, name: '\u202e\u200b',
+    status: 'running', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, viewer: null, result: null }] };
+  const name = '\u202ePlan\u200bner\u0085 👩\u200d💻 \u200c\u{e0067}\u{e007f}';
+  const decoded = parseFeed(JSON.stringify({ ...feed, sessionId, owner: { ...feed.owner, sessionId, name }, runs }));
+  expect(decoded).toMatchObject({ sessionId, owner: { sessionId, name: 'Planner 👩\u200d💻 \u200c\u{e0067}\u{e007f}' },
+    runs: { rows: [{ id: 'run-1', ownerSessionId: sessionId, name: '' }] } });
+});
+
 it('accepts absent close reasons and known reasons only on closed feeds', async () => {
   const feed = await fixture();
   expect(parseFeed(JSON.stringify(feed))).not.toHaveProperty('closeReason');

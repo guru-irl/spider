@@ -3,6 +3,7 @@
 import type { IpcDescriptor, RunViewFrame, SessionFeed, SessionIpcEnvelope, SessionIpcReply, SessionIpcRequest } from '../../src/contracts.js';
 export const FEED_DISCONNECT_MS: number;
 export const FEED_REFRESH_MS: number;
+export function cleanDisplayName(name: string): string;
 export function parseFeed(text: string): SessionFeed | null;
 export function applyFeedHeartbeat(feed: SessionFeed, text: string | null): SessionFeed;
 export type MovePhase = 'preparing' | 'stopping' | 'copying' | 'starting';

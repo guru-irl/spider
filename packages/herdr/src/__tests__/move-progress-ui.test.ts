@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { cleanDisplayName } from '../../assets/shared/feed.js';
 import { planToastFiles } from '../setup/toast.js';
 import { expect, it } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
@@ -42,7 +43,7 @@ it('stages the move branch and its dependencies with the verified 0.1.18 toast c
   const home = fileURLToPath(new URL('./fixtures/herdr-0.1.18', import.meta.url));
   const files = await planToastFiles('0.1.18', home, fileURLToPath(new URL('../../assets/toast', import.meta.url)));
   expect(files.map(file => file.path.replace(`${home}/mods/spider-toast/`, ''))).toEqual(expect.arrayContaining([
-    'main.js', 'move-progress.js', 'shared/move-progress.js',
+    'main.js', 'move-progress.js', 'shared/move-progress.js', 'shared/feed.js',
   ]));
   const main = files.find(file => file.path.endsWith('/main.js'))!.bytes.toString();
   const view = load('toast/main-0.1.18.js', {
@@ -67,7 +68,7 @@ it('lets the validated move display take precedence over the machine and local s
 
 type Popup = { mod: string; kind: string; props: object; at: { x: number; y: number }; width: number; height: number; key: string };
 
-function displayFixture(platform = 'macos') {
+function displayFixture(platform = 'macos', ownerName = 'spiderman') {
   let now = updatedAt, nextOverlay = 1;
   const dialogs = new Map<string, Popup>();
   const sharedState = new Map<string, any>();
@@ -76,7 +77,7 @@ function displayFixture(platform = 'macos') {
   const overlay = (spec: Popup) => {
     const id = `overlay-${nextOverlay++}`; dialogs.set(id, spec); return id;
   };
-  const progress = load('shared/move-progress.js', {}, '{ MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, createMoveDisplays, dismissMoveToast, movePopupBounds, selectMoveRows }');
+  const progress = load('shared/move-progress.js', { cleanDisplayName }, '{ MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, createMoveDisplays, dismissMoveToast, movePopupBounds, selectMoveRows }');
   const setShared = (key: string, value: any) => sharedState.set(key, value);
   const saved = new Map<string, string>();
   const sessionStorage = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => saved.set(key, value), removeItem: (key: string) => saved.delete(key) };
@@ -95,7 +96,7 @@ function displayFixture(platform = 'macos') {
   const machinePill = load('pane/machine.js', scope, 'renderMachinePill');
   const agentRows = load('agents/move-rows.js', scope, '{ renderMoveStatus, renderMoveRow }');
   const toast = load('toast/move-progress.js', { ...scope, ...progress, shared, setShared, closeOverlay }, 'renderMoveToast');
-  const feedOwner = { sessionId, owner: { name: 'spiderman' } };
+  const feedOwner = { sessionId, owner: { name: ownerName } };
   return {
     dialogs, viewport, reload() { displays = create(); },
     selectRows: (list: any[], parked: any[], terminals: any[]) => progress.selectMoveRows(list, parked, terminals, displays.value()),
@@ -120,6 +121,18 @@ function displayFixture(platform = 'macos') {
     sidebar: (compact = false, width = compact ? 120 : 268) => agentRows.renderMoveRow(shared(progress.MOVE_DISPLAYS_KEY)[sessionId], palette, compact, width) as Element,
   };
 }
+
+it('cleans the owner name in move progress without rewriting request IDs', async () => {
+  const h = displayFixture('macos', '\u202ePlan\u200bner\u001b 👩\u200d💻');
+  await h.observe();
+  expect(text(h.toast())).toContain('Moving Planner 👩\u200d💻');
+  const empty = displayFixture('macos', '\u202e\u200b');
+  await empty.observe();
+  expect(text(empty.toast())).toContain('Moving session');
+  const invalid = displayFixture();
+  await invalid.observe({ requestId: 'request\u200b-1' });
+  expect(invalid.dialogs.size).toBe(0);
+});
 
 it.each([
   ['Waiting to move', { state: 'queued', startedAt: null, phase: null, phaseStartedAt: null, elapsedMs: null, completedPhases: [] }, null],

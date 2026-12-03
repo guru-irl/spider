@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { cleanDisplayName } from './feed.js';
+
 export const MOVE_DISPLAYS_KEY = 'spider.move-displays';
 export const MOVE_POPUPS_KEY = 'spider.move-popups';
 const MOVE_MODEL_KEY = 'spider.move-model';
@@ -75,8 +77,10 @@ function recovery(record, fallback) {
   return Object.hasOwn(reasonCopy, record.reasonCode) ? reasonCopy[record.reasonCode](record) : fallback;
 }
 function namedOwner(record, name) {
-  if (typeof name !== 'string' || name === record.sessionId || name === record.requestId || name === record.moveId) return null;
-  return name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').trim().slice(0, 100) || null;
+  if (typeof name !== 'string') return null;
+  const label = cleanDisplayName(name).replace(/[\u2028\u2029]/g, ' ').trim();
+  if (label === record.sessionId || label === record.requestId || label === record.moveId) return null;
+  return label.slice(0, 100) || null;
 }
 
 function displayMove(record, name, now, platform) {

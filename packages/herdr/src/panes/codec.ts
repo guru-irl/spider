@@ -12,6 +12,12 @@ export function paneText(value: unknown, empty = false): string {
   if (typeof value !== 'string' || (!empty && !value) || /[\x00-\x1f\x7f-\x9f]/.test(value) || Buffer.byteLength(value) > 16384) return invalid('Invalid pane text');
   return value;
 }
+function paneDisplayName(value: unknown): string {
+  if (typeof value !== 'string') return invalid('Invalid pane text');
+  // Preserve joiners and emoji tag sequences.
+  return paneText(value.replace(/(?![\u200c\u200d\u{e0020}-\u{e007f}])[\p{Cc}\p{Cf}]/gu, ''), true);
+}
+const machineLabel = (value: unknown) => paneDisplayName(value) || '(unknown machine)';
 export function paneId(value: unknown): string {
   const id = paneText(value); if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id) || id === '.' || id === '..') return invalid('Invalid pane identifier'); return id;
 }
@@ -22,6 +28,7 @@ export function panePath(value: unknown): string {
   return path;
 }
 const nullable = <T>(value: unknown, parse: (value: unknown) => T): T | null => value === null ? null : parse(value);
+const optionalName = (value: unknown) => nullable(value, paneDisplayName) || null;
 const bool = (value: unknown): boolean => typeof value === 'boolean' ? value : invalid('Expected a boolean');
 export function paneNumber(value: unknown): number { const n = integer(value); return n >= 0 ? n : invalid('Expected a nonnegative integer'); }
 const tag = <T extends string>(value: unknown, tags: readonly T[]): T => tags.includes(value as T) ? value as T : invalid('Unknown pane variant');
@@ -56,7 +63,7 @@ export function parsePaneTerminal(value: unknown): PaneTerminalFacts {
   // Changing /color must not invalidate an already-bound presentation.
   const { [HERDR_LABELS.sessionAccent]: _accent, ...identityLabels } = terminal.labels;
   return { terminal, currentCwd: foreground?.cwd == null ? null : panePath(foreground.cwd), createdMs: paneNumber(raw.created_ms),
-    title: raw.title == null ? '' : paneText(raw.title, true), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels };
+    title: raw.title == null ? '' : paneDisplayName(raw.title), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels };
 }
 export function parseMachineChoices(value: unknown, configured: readonly string[], local: CoreIdentity): MachineChoice[] {
   const coreId = paneId(local.coreId) as CoreId;
@@ -69,25 +76,25 @@ export function parseMachineChoices(value: unknown, configured: readonly string[
     return { name, aliases, state, coreId: row.id == null ? null : paneId(row.id) as CoreId, machineId: row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId) };
   });
   for (const machine of machines) if (machine.state === 'connected' && machine.coreId === null) invalid('Connected machine has no core identity');
-  const choices: MachineChoice[] = [{ key: coreId, alias: null, label: localMachineLabel(), coreId, machineId: null, state: 'connected' }];
+  const choices: MachineChoice[] = [{ key: coreId, alias: null, label: machineLabel(localMachineLabel()), coreId, machineId: null, state: 'connected' }];
   const keys = new Set<string>([coreId]);
   for (const configuredKey of configured) {
     const key = paneText(configuredKey); if (keys.has(key)) return invalid('Duplicate machine key'); keys.add(key);
     const matching = machines.filter(row => row.name === key || row.aliases.includes(key));
     if (matching.length > 1) return invalid('Ambiguous machine alias');
     const machine = matching[0]; if (machine?.coreId === coreId) continue;
-    choices.push({ key, alias: key, label: key, coreId: machine?.coreId ?? null, machineId: machine?.machineId ?? null, state: machine?.state ?? 'disconnected' });
+    choices.push({ key, alias: key, label: machineLabel(key), coreId: machine?.coreId ?? null, machineId: machine?.machineId ?? null, state: machine?.state ?? 'disconnected' });
   }
   return choices;
 }
 export function parseMachineChoice(value: unknown): MachineChoice {
   const r = paneRecord(value, ['key', 'alias', 'label', 'coreId', 'machineId', 'state']);
-  const result: MachineChoice = { key: paneText(r.key), alias: nullable(r.alias, paneText), label: paneText(r.label), coreId: nullable(r.coreId, paneId) as CoreId | null, machineId: nullable(r.machineId, paneId), state: tag(r.state, ['connected', 'disconnected']) };
+  const result: MachineChoice = { key: paneText(r.key), alias: nullable(r.alias, paneText), label: machineLabel(r.label), coreId: nullable(r.coreId, paneId) as CoreId | null, machineId: nullable(r.machineId, paneId), state: tag(r.state, ['connected', 'disconnected']) };
   if (result.state === 'connected' && result.coreId === null) return invalid('Connected machine has no identity'); return result;
 }
 export function parsePaneTarget(value: unknown): PaneTarget {
   const r = paneRecord(value, ['coreId', 'terminalId', 'address', 'createdMs', 'identityLabels', 'alias', 'machineId', 'kind', 'sessionId', 'generation', 'homeEpoch', 'runId', 'consoleId', 'name', 'cwd']);
-  const target: PaneTarget = { coreId: paneId(r.coreId) as CoreId, terminalId: paneId(r.terminalId) as TerminalId, address: paneAddress(r.address), createdMs: paneNumber(r.createdMs), identityLabels: labels(r.identityLabels), alias: nullable(r.alias, paneText), machineId: nullable(r.machineId, paneId), kind: tag(r.kind, ['terminal', 'session', 'subagent', 'console']), sessionId: nullable(r.sessionId, paneId) as SessionId | null, generation: nullable(r.generation, paneId) as Generation | null, homeEpoch: nullable(r.homeEpoch, paneNumber), runId: nullable(r.runId, paneId) as RunId | null, consoleId: nullable(r.consoleId, parseConsoleId), name: nullable(r.name, paneText), cwd: nullable(r.cwd, panePath) };
+  const target: PaneTarget = { coreId: paneId(r.coreId) as CoreId, terminalId: paneId(r.terminalId) as TerminalId, address: paneAddress(r.address), createdMs: paneNumber(r.createdMs), identityLabels: labels(r.identityLabels), alias: nullable(r.alias, paneText), machineId: nullable(r.machineId, paneId), kind: tag(r.kind, ['terminal', 'session', 'subagent', 'console']), sessionId: nullable(r.sessionId, paneId) as SessionId | null, generation: nullable(r.generation, paneId) as Generation | null, homeEpoch: nullable(r.homeEpoch, paneNumber), runId: nullable(r.runId, paneId) as RunId | null, consoleId: nullable(r.consoleId, parseConsoleId), name: optionalName(r.name), cwd: nullable(r.cwd, panePath) };
   if (target.address !== `${target.coreId}/${target.terminalId}` && !(target.alias === null && target.address === String(target.terminalId))) return invalid('Target address differs from core identity');
   if (target.kind !== 'terminal' && target.sessionId === null || target.kind === 'subagent' && target.runId === null || target.kind === 'console' && target.consoleId === null) return invalid('Target lacks source identity');
   return target;
@@ -133,20 +140,20 @@ function owner(value: unknown): Owner {
   const t = paneRecord(r.terminal, ['coreId', 'socket', 'sessionNamespace', 'terminalId', 'address']);
   const coreId = paneId(t.coreId) as CoreId, terminalId = paneId(t.terminalId) as TerminalId, address = paneAddress(t.address);
   if (address !== String(terminalId) && address !== `${coreId}/${terminalId}`) return invalid('Owner address differs from identity');
-  return { sessionId: paneId(r.sessionId) as SessionId, generation: paneId(r.generation) as Generation, terminal: { coreId, terminalId, address, socket: panePath(t.socket), sessionNamespace: paneId(t.sessionNamespace) }, cwd: panePath(r.cwd), sessionFile: nullable(r.sessionFile, panePath), name: nullable(r.name, paneText) };
+  return { sessionId: paneId(r.sessionId) as SessionId, generation: paneId(r.generation) as Generation, terminal: { coreId, terminalId, address, socket: panePath(t.socket), sessionNamespace: paneId(t.sessionNamespace) }, cwd: panePath(r.cwd), sessionFile: nullable(r.sessionFile, panePath), name: optionalName(r.name) };
 }
 export function parsePaneConsoleRow(value: unknown): PaneConsoleRow {
   const r = paneRecord(value, ['consoleId', 'machineKey', 'name', 'target']);
   const consoleId = parseConsoleId(r.consoleId), target = nullable(r.target, parsePaneTarget);
   if (target && (target.kind !== 'console' || target.consoleId !== consoleId)) return invalid('Console descriptor target differs');
-  return { consoleId, machineKey: paneText(r.machineKey), name: nullable(r.name, paneText), target };
+  return { consoleId, machineKey: paneText(r.machineKey), name: optionalName(r.name), target };
 }
 export function parsePaneAgentRow(value: unknown): PaneAgentRow {
   const r = paneRecord(value, ['sessionId', 'generation', 'name', 'owner', 'target', 'status', 'updatedAt', 'machineKey', 'unavailableReason', 'children', 'consoles']);
-  const base = { sessionId: paneId(r.sessionId) as SessionId, name: nullable(r.name, paneText), status: paneText(r.status), updatedAt: paneNumber(r.updatedAt), machineKey: paneText(r.machineKey) };
+  const base = { sessionId: paneId(r.sessionId) as SessionId, name: optionalName(r.name), status: paneText(r.status), updatedAt: paneNumber(r.updatedAt), machineKey: paneText(r.machineKey) };
   const generation = nullable(r.generation, paneId) as Generation | null;
   const sourceOwner = nullable(r.owner, owner), target = nullable(r.target, parsePaneTarget);
-  const children = list(r.children, v => { const c = paneRecord(v, ['runId', 'name', 'status']); return { runId: paneId(c.runId) as RunId, name: nullable(c.name, paneText), status: paneText(c.status) }; });
+  const children = list(r.children, v => { const c = paneRecord(v, ['runId', 'name', 'status']); return { runId: paneId(c.runId) as RunId, name: optionalName(c.name), status: paneText(c.status) }; });
   const consoles = list(r.consoles, parsePaneConsoleRow);
   const unavailableReason = nullable(r.unavailableReason, v => tag(v, ['not-in-hc']));
   if (unavailableReason === 'not-in-hc') {
@@ -237,7 +244,7 @@ export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   for (const [key, value] of Object.entries(object(r.targetFacts))) {
     if (!key.includes('/')) return invalid('Facts key must be core-qualified'); paneAddress(key);
     const f = paneRecord(value, ['terminal', 'currentCwd', 'createdMs', 'title', 'app', 'status', 'identityLabels']);
-    targetFacts[key] = { terminal: summary(f.terminal), currentCwd: nullable(f.currentCwd, panePath), createdMs: paneNumber(f.createdMs), title: paneText(f.title, true), app: nullable(f.app, paneText), status: nullable(f.status, paneText), identityLabels: labels(f.identityLabels) };
+    targetFacts[key] = { terminal: summary(f.terminal), currentCwd: nullable(f.currentCwd, panePath), createdMs: paneNumber(f.createdMs), title: paneDisplayName(f.title), app: nullable(f.app, paneText), status: nullable(f.status, paneText), identityLabels: labels(f.identityLabels) };
   }
   const complete = bool(r.complete), omittedRows = paneNumber(r.omittedRows);
   if (complete && omittedRows !== 0) return invalid('Complete display snapshot cannot omit rows');

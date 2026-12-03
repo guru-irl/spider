@@ -19,6 +19,7 @@
       "playwright.config.ts",
       "scripts/usage-dashboard-playwright.mjs",
       "scripts/usage-dashboard-e2e-server.mjs",
+      "scripts/usage-dashboard-e2e-real-server.mjs",
       "packages/host/src/usage/e2e/**"
     ]
   },

@@ -14,7 +14,7 @@ const cli = fileURLToPath(new URL('./full-run-required.mjs', import.meta.url));
 for (const [area, paths, reason] of [
   ['CI', ['.github/workflows/pr.yml', '.github/actions/setup/action.yml', '.github/actions/.local/config.yml'], 'CI configuration changed'],
   ['Chrome tests', ['package.json', 'playwright.config.ts', 'scripts/usage-dashboard-playwright.mjs',
-    'scripts/usage-dashboard-e2e-server.mjs', 'packages/host/src/usage/e2e/flow.e2e.ts',
+    'scripts/usage-dashboard-e2e-server.mjs', 'scripts/usage-dashboard-e2e-real-server.mjs', 'packages/host/src/usage/e2e/flow.e2e.ts',
     'packages/host/src/usage/e2e/.fixtures/example.json'], 'Chrome test inputs changed'],
   ['packaging and release', ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'vite.dashboard.config.mjs',
     'scripts/assert-bundle.mjs', 'scripts/check-package-files.cjs', 'scripts/build-roam.mjs', 'scripts/release/stamp.mjs'],

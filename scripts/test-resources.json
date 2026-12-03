@@ -338,6 +338,7 @@
       "packages/host/src/__tests__/herdr-job-evidence.test.ts",
       "packages/host/src/__tests__/herdr-minor-notice.test.ts",
       "packages/host/src/__tests__/herdr-mode.test.ts",
+      "packages/host/src/__tests__/herdr-monitor-viewer-context.test.ts",
       "packages/host/src/__tests__/herdr-nodepath.test.ts",
       "packages/host/src/__tests__/herdr-notice.test.ts",
       "packages/host/src/__tests__/herdr-ownership.test.ts",

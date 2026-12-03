@@ -28,6 +28,42 @@ test('target and proxy make one agent row', () => {
   expect(rows[0]).toMatchObject({ name: 'Renamed writer', status: 'blocked', cwd: '/source/current', displayTerminal: 't-proxy', space: 'mac-space', tab: 'mac-tab', machineLabel: 'box-1.invalid' });
   expect(rows[0].execution).toEqual(source.target);
 });
+test.each([
+  ['/source/Mixed Case/', 'Mixed Case'],
+  ['/', '/'],
+  ['C:\\work\\Mixed Case\\', 'Mixed Case'],
+  ['/source/With\\Backslash', 'With\\Backslash'],
+] as const)('uses the folder of unnamed execution %s', (cwd, name) => {
+  const source = agent({ name: null, target: target({ name: null, cwd }) });
+  const rows = projectPanePresentations({ agents: [source], presentations: [], native: [] });
+  expect(rows[0].name).toBe(name);
+});
+test('uses owner cwd when the target has neither a name nor a cwd', () => {
+  const source = agent({ name: null, target: target({ name: null, cwd: null }) });
+  expect(projectPanePresentations({ agents: [source], presentations: [], native: [] })[0].name).toBe('start');
+});
+test('uses the target name before a folder for an unnamed agent', () => {
+  const source = agent({ name: null });
+  expect(projectPanePresentations({ agents: [source], presentations: [], native: [] })[0].name).toBe('Source writer');
+});
+test('uses a matching native terminal title before the folder for an unnamed agent', () => {
+  const source = agent({ name: null, target: target({ alias: null, name: null }) });
+  const fact = { ...native('t7', { name: 'π - current' }), sessionName: 'Old name' };
+  const rows = projectPanePresentations({ agents: [source], presentations: [], native: [fact] });
+  expect(rows.map(row => row.name)).toEqual(['π - current']);
+});
+test('uses the folder on a tracked session after its source inventory goes away', () => {
+  const view = presentation(target({ name: null }), { visibility: 'parked' });
+  expect(projectPanePresentations({ agents: [], presentations: [view], native: [] })[0].name).toBe('current');
+});
+test('uses the folder on a native agent with no title', () => {
+  const fact = { ...native('t-local', { name: null }), cwd: '/source/native' };
+  expect(projectPanePresentations({ agents: [], presentations: [], native: [fact] })[0].name).toBe('native');
+});
+test('uses Agent when neither a name nor a cwd is available', () => {
+  const view = presentation(target({ name: null, cwd: null }));
+  expect(projectPanePresentations({ agents: [], presentations: [view], native: [] })[0].name).toBe('Agent');
+});
 test('parked remote session remains searchable', () => {
   const rows = projectPanePresentations({ agents: [agent()], presentations: [presentation(target(), { visibility: 'parked' })], native: [] });
   expect(rows).toHaveLength(1); expect(rows[0].displayTerminal).toBeNull(); expect(rows[0].machineLabel).toBe('box-1.invalid');

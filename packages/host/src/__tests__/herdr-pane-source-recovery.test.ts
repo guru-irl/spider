@@ -22,10 +22,11 @@ vi.mock('../../../herdr/src/client/hc.js', () => ({ invokeCli: async (_binary: s
 } }));
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); boundary.terminals.clear(); });
-async function fixture(failure: 'absent' | 'lost-reply') {
+async function fixture(failure: 'absent' | 'lost-reply', name: string | null = 'Builder') {
   boundary.title = 'Child';
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-source-recovery'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'f-')); roots.push(root);
-  const owner = { sessionId: 'session-1', generation: 'gen-1', cwd: root, sessionFile: null, name: 'Builder', terminal: { coreId: 'core-local', terminalId: 'owner', address: 'owner', socket: '/owned/core.sock', sessionNamespace: 'fixture' } } as Owner;
+  const cwd = join(root, 'Build Tools'); await mkdir(cwd);
+  const owner = { sessionId: 'session-1', generation: 'gen-1', cwd, sessionFile: null, name, terminal: { coreId: 'core-local', terminalId: 'owner', address: 'owner', socket: '/owned/core.sock', sessionNamespace: 'fixture' } } as Owner;
   let attempts = 0;
   const hc = { identity: async () => ({ coreId: 'core-local', socket: '/owned/core.sock', sessionNamespace: 'fixture' }), machines: async () => [],
     run: vi.fn(async request => {
@@ -47,6 +48,13 @@ async function fixture(failure: 'absent' | 'lost-reply') {
   const request = { version: 1 as const, op: 'launch-viewer' as const, sessionId: owner.sessionId, generation: owner.generation, runId: 'run-1' as never, leaseId: 'lease-1' };
   return { root, owner, effects, request, hc };
 }
+test('a source-side viewer identifies its unnamed parent by folder', async () => {
+  const f = await fixture('lost-reply', null);
+  await f.effects.launchViewer!(f.owner, f.request);
+  expect(f.hc.run).toHaveBeenCalledWith(expect.objectContaining({
+    labels: expect.objectContaining({ 'spider.parent-name': 'Build Tools' }),
+  }));
+});
 test('production recovers from a proved absent launch without stranding the display lease', async () => {
   const f = await fixture('absent');
   await expect(f.effects.launchViewer!(f.owner, f.request)).rejects.toThrow('runtime unavailable');

@@ -10,6 +10,8 @@ import * as look from '../../assets/shared/look.js';
 import * as feed from '../../assets/shared/feed.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import * as navigation from '../../assets/shared/navigation.js';
+import { projectPanePresentations } from '../../assets/shared/presentations.js';
+import { applyModPatches } from '../look/patches.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 import * as moves from '../../assets/agents/move.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
@@ -298,9 +300,9 @@ it('0.1.16: falls back to native remote rows only until a pane snapshot is avail
 it('0.1.16: configured Agents retain service routing across snapshot failures', async () => {
   const patchPath = resolve('packages/herdr/assets/look/native-navigation-0.1.16.json');
   const patches = JSON.parse(readFileSync(patchPath, 'utf8'));
-  const nav = (await import('../look/patches.js')).applyModPatches({ 'navigation.js': readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8') }, patches, 'navigation')['navigation.js']
+  const nav = applyModPatches({ 'navigation.js': readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8') }, patches, 'navigation')['navigation.js']
     .replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
-  const projectNavigation = new Function('filterTopLevelAgents', 'projectAgentChildren', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${nav}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, feed.FEED_DISCONNECT_MS, (await import('../../assets/shared/presentations.js')).projectPanePresentations);
+  const projectNavigation = new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${nav}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, feed.agentDisplayName, feed.FEED_DISCONNECT_MS, projectPanePresentations);
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const test = fixture('0.1.16', { presented: true, ports: { projectNavigation } });
   (test.props as any).paneServiceConfigured = true;

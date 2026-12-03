@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { agentDisplayName } from './feed.js';
 
 const executionKey = target => JSON.stringify([target.coreId, target.terminalId, target.createdMs]);
 const sameExecution = (a, b) => a && b && executionKey(a) === executionKey(b)
@@ -26,7 +27,7 @@ function base(kind, execution, presentation, input, fallbackMachine) {
     execution, displayTerminal: visible ? presentation.mode === 'proxy' ? presentation.proxy : nativeLocal ? presentation.target.address : null : null,
     unavailableReason: presentation?.visibility === 'closing' ? 'closing' : null,
     space: visible ? presentation.slot?.space ?? null : null, tab: visible ? presentation.slot?.tab ?? null : null,
-    name: execution?.name || (kind === 'terminal' ? 'Terminal' : 'Agent'),
+    name: kind === 'terminal' ? 'Terminal' : agentDisplayName(null, execution?.name, execution?.cwd),
     machine, machineLabel: machine ?? input.localMachineName ?? '(unknown machine)', status: 'unknown', cwd: execution?.cwd ?? null, children: [],
   };
 }
@@ -68,12 +69,15 @@ export function projectPanePresentations(input) {
   for (const agent of agents.values()) {
     const presentation = agent.target && presentationFor(agent.target);
     const row = base('session', agent.target, presentation, input, agent.machineKey);
-    row.sessionId = agent.sessionId; row.name = agent.name || agent.target?.name || 'Agent'; row.status = agent.status;
+    const nativeLocal = agent.target && agent.target.alias === null && (input.localCoreId == null || agent.target.coreId === input.localCoreId);
+    const fact = !agent.unavailableReason && nativeLocal && (!presentation || !(agent.name || agent.target.name))
+      ? nativeFor(agent.target) : null;
+    row.sessionId = agent.sessionId; row.status = agent.status;
+    row.name = agentDisplayName(agent.name, agent.target?.name || fact?.name, row.cwd || fact?.cwd || agent.owner?.cwd);
     row.unavailableReason = agent.unavailableReason ?? row.unavailableReason;
     if (agent.unavailableReason) { row.execution = null; row.displayTerminal = null; row.space = null; row.tab = null; }
-    else if (!presentation && agent.target.alias === null && (input.localCoreId == null || agent.target.coreId === input.localCoreId)) {
-      const fact = nativeFor(agent.target);
-      if (fact) { row.displayTerminal = fact.address; row.space = fact.space; row.tab = fact.tab; knownAddresses.add(fact.address); }
+    else if (!presentation && fact) {
+      row.displayTerminal = fact.address; row.space = fact.space; row.tab = fact.tab; knownAddresses.add(fact.address);
     }
     rows.push(row); rowBySession.set(agent.sessionId, row);
     if (agent.unavailableReason || input.includeChildren === false) continue;
@@ -111,15 +115,14 @@ export function projectPanePresentations(input) {
   }
   for (const presentation of tracked.values()) {
     const row = base(presentation.role === 'shell' ? 'terminal' : 'session', presentation.target, presentation, input, null);
-    if (presentation.role === 'shell') row.name = 'Terminal';
-    else { row.status = 'unavailable'; row.unavailableReason = 'source-unavailable'; }
+    if (presentation.role === 'agent') { row.status = 'unavailable'; row.unavailableReason = 'source-unavailable'; }
     rows.push(row);
   }
   for (const fact of input.native) {
     if (!fact.isAgent || !isLocalAddress(fact.address, input.localCoreId) || knownAddresses.has(fact.address)
       || excludedNativeKinds.has(fact.labels['spider.kind']) || fact.labels['spider.session'] && knownSessions.has(fact.labels['spider.session'])) continue;
     const row = base('session', null, null, input, null);
-    row.sessionId = fact.labels['spider.session'] ?? null; row.name = fact.name || 'Agent'; row.displayTerminal = fact.address;
+    row.sessionId = fact.labels['spider.session'] ?? null; row.name = agentDisplayName(fact.sessionName, fact.name, fact.cwd); row.displayTerminal = fact.address;
     row.space = fact.space; row.tab = fact.tab; row.status = 'unknown'; rows.push(row);
     knownAddresses.add(fact.address); if (row.sessionId) knownSessions.add(row.sessionId);
   }

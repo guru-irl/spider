@@ -11,6 +11,7 @@ import { HERDR_LABELS as labels, HERDR_KINDS as kinds } from '../contracts.js';
 import type { Owner, RunId, IpcDescriptor, HcClient, Disposable, TerminalHandle, TerminalAddress, TerminalSummary, PaneReservation, ViewerLauncher, RunSummary, ViewerIntent } from '../contracts.js';
 import type { AuxiliaryPaneActor } from '../jobs/placement.js';
 import { recoverViewer as recoverOwnedViewer, sameRun } from './identity.js';
+import { agentDisplayName } from '../../assets/shared/feed.js';
 export interface ViewerRegistrationPorts {
   owner(): Owner | null;
   ownedRunEvents: { list(owner: Owner): Promise<readonly RunId[]>; subscribe(owner: Owner, listener: (id: RunId) => void): () => void };
@@ -100,7 +101,7 @@ export function createViewerLauncher(ports: Pick<ViewerRegistrationPorts, 'hc' |
         throw new HerdrError('run-finished', 'Automatic viewers do not open finished runs');
       try { if (info.cwd && isAbsolute(info.cwd) && (await stat(info.cwd)).isDirectory()) { await access(info.cwd, constants.X_OK); cwd = info.cwd; } } catch { /* A removed or unusable run directory retains today's viewer cwd. */ }
       if (!current(owner, signal)) throw new HerdrError('wrong-generation', 'Viewer owner is no longer current');
-      const parentName = (info.parentName || owner.name || 'Agent').replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 160);
+      const parentName = (info.parentName || agentDisplayName(owner.name, null, owner.cwd)).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 160);
       const displayName = (info.name || runId).replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 120);
       const handle = await ports.hc.run({ name: `run-${createHash('sha256').update(key).digest('hex').slice(0, 28)}`, argv: [process.execPath, ports.viewerExecutable, '--run', runId, '--session', owner.sessionId, '--feed-root', ports.feedRoot, '--intent', intent, ...(ports.displayLeaseFile ? ['--display-lease', ports.displayLeaseFile, '--generation', owner.generation] : []), ...(info.status ? ['--initial-status', info.status] : []), ...(info.dbPath && isAbsolute(info.dbPath) ? ['--run-db', info.dbPath] : []), ...(ports.piPackageRoot ? ['--pi-root', ports.piPackageRoot] : [])],
         cwd, parent: owner.terminal.address, labels: { [labels.session]: owner.sessionId, [labels.ownerCore]: owner.terminal.coreId,

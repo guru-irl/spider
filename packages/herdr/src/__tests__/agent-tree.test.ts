@@ -282,6 +282,12 @@ test('a console without a machine label remains a console and is not a top-level
   expect(filterTopLevelAgents([{ address: 'agent' }, { address: 'local-console' }], [local], contract)).toEqual([{ address: 'agent' }]);
 });
 
+test('a session console identifies its unnamed owner by folder in the tooltip', () => {
+  const f = feed(); f.owner = { ...f.owner, name: null, cwd: '/fixture/Build Tools/' };
+  const result = projectAgentChildren([consoleTerminal('main-console')], [f], 'agent', contract, { now: 2000 });
+  expect(result.find(row => row.kind === 'console')).toMatchObject({ name: 'remote.invalid', description: 'Build Tools console on remote.invalid' });
+});
+
 test('console names identify machines even when agent names are long', () => {
   const f = feed(); f.runs.rows[0].name = 'A very long worker name that would hide the machine';
   const terminals = [consoleTerminal('a', { 'spider.run': 'run' }), consoleTerminal('b', { 'spider.run': 'run', 'spider.machine': 'box-2.invalid' }), consoleTerminal('c', { 'spider.run': 'run', 'spider.machine': 'box-3.invalid' })];

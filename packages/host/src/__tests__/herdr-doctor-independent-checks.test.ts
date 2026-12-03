@@ -12,7 +12,7 @@ import { applyModPatches } from '../../../herdr/src/look/patches.js';
 import { createProductionHerdrCliPorts, rewriteImportPrefix } from '../herdr/ports.js';
 import { PANE_ENTRY_MODS } from '../../../herdr/src/setup/pane-assets.js';
 import * as children from '../../../herdr/assets/agents/children.js';
-import { FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
+import { agentDisplayName, FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
 import { projectPanePresentations } from '../../../herdr/assets/shared/presentations.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { feedChecks, feedItems } from './herdr-setup-doctor-feed-fixture.js';
@@ -121,7 +121,7 @@ test('0.1.16 generated navigation keeps native remote actions until a snapshot i
   const navigationBytes = files.find(file => file.path === join(f.appHome, 'mods/spider-agents/shared/navigation.js'))!.bytes;
   for (const name of ['panel', 'picker']) expect(files.find(file => file.path === join(f.appHome, `mods/spider-${name}/shared/navigation.js`))!.bytes).toEqual(navigationBytes);
   const source = navigationBytes.toString('utf8').replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
-  const project = new Function('filterTopLevelAgents', 'projectAgentChildren', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${source}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, FEED_DISCONNECT_MS, projectPanePresentations);
+  const project = new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${source}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, agentDisplayName, FEED_DISCONNECT_MS, projectPanePresentations);
   const id = 'parked-one', generation = 'gen-one', address = 'box-1.invalid/owner';
   const owner = { sessionId: id, generation, name: 'Parked', cwd: '/home/fixture', terminal: { address, coreId: 'core-1', terminalId: 'owner' } };
   const feed = { sessionId: id, generation, owner, lifecycle: 'live', updatedAt: Date.now(), status: { effective: 'idle' }, runs: { rows: [], total: 0, truncated: false }, ipc: { address: 'endpoint', capabilityFile: 'cap' }, placement: null };

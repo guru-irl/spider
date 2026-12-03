@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { filterTopLevelAgents, projectAgentChildren } from '../agents/children.js';
-import { FEED_DISCONNECT_MS } from './feed.js';
+import { agentDisplayName, FEED_DISCONNECT_MS } from './feed.js';
 import { projectPanePresentations } from './presentations.js';
 
 const machineOfAddress = address => address?.includes('/') ? address.slice(0, address.indexOf('/')) : null;
@@ -41,9 +41,9 @@ function verifiedFeed(feed, snapshot) {
   return { ...feed, owner: { ...feed.owner, terminal: { ...owner, address } } };
 }
 
-/** Resolve a name only from an owner associated with this terminal. */
-export function sessionDisplayName(agent, terminal, feeds) {
-  const feed = terminal && feeds.find(candidate => {
+/** Use owner details only from a feed associated with this terminal. */
+function sessionOwner(terminal, feeds) {
+  return (terminal && feeds.find(candidate => {
     if (candidate.owner.sessionId !== candidate.sessionId || candidate.owner.generation !== candidate.generation) return false;
     if (terminal.labels['spider.kind'] === 'roam-proxy') {
       return terminal.labels['spider.session'] === candidate.sessionId
@@ -53,8 +53,14 @@ export function sessionDisplayName(agent, terminal, feeds) {
     return candidate.owner.terminal.address === terminal.address
       && (!terminal.labels['spider.session'] || terminal.labels['spider.session'] === candidate.sessionId)
       && (!terminal.labels['spider.owner-core'] || terminal.labels['spider.owner-core'] === candidate.owner.terminal.coreId);
-  });
-  return feed?.owner.name || terminal?.labels?.['spider.display-name'] || agent.title || agent.program?.name || agent.address;
+  }))?.owner;
+}
+
+const terminalDisplayName = (agent, terminal) => terminal?.labels?.['spider.display-name'] || agent.title || terminal?.name;
+
+export function sessionDisplayName(agent, terminal, feeds, cwd) {
+  const owner = sessionOwner(terminal, feeds);
+  return agentDisplayName(owner?.name, terminalDisplayName(agent, terminal), owner?.cwd || cwd);
 }
 
 /** Keep finished pane inventory as source records until a sidebar owner is expanded. */
@@ -156,7 +162,7 @@ export function projectNavigation(snapshot) {
       else if (!machine && ownerAvailable && (childAvailable || savedRun) && child.action?.kind === 'ipc') childAction = child.action;
       targets.push({ id: childId, kind: child.kind === 'native' ? 'agent' : child.kind, ownerId: parentId, sessionId: feed.sessionId,
         terminal: address, pane: childPane, space, tab,
-        name: child.kind === 'console' ? `${parent.name} console` : nativeAgent ? sessionDisplayName(nativeAgent, child.terminal, []) : child.name,
+        name: child.kind === 'console' ? `${parent.name} console` : nativeAgent ? sessionDisplayName(nativeAgent, child.terminal, [], paneFor(address)?.cwd) : child.name,
         path: feed.owner.cwd, status: child.status,
         machine: childMachine, retained: child.retained, action: childAction,
         ...(!childAction ? { disabledReason: !ownerAvailable ? `Owner on ${machine ?? localMachineName} is unreachable` : !childAvailable ? `Machine ${childMachine ?? localMachineName} is unreachable` : 'Owning session unavailable' } : {}) });
@@ -173,10 +179,10 @@ export function projectNavigation(snapshot) {
     if (claimedAgents.has(agent.address)) continue;
     const terminal = terminals.get(agent.address);
     const machine = machineFor(terminal) ?? machineOfAddress(agent.address);
-    const pane = paneFor(agent.address)?.pane ?? agent.pane ?? null;
+    const placement = paneFor(agent.address), pane = placement?.pane ?? agent.pane ?? null;
     targets.push({ id: `agent:${agent.address}`, kind: 'agent', ownerId: null, sessionId: null, terminal: agent.address,
-      pane, space: agent.space ?? null, tab: agent.tab ?? null, name: sessionDisplayName(agent, terminal ?? null, []),
-      path: paneFor(agent.address)?.cwd ?? null, status: agent.status, machine, retained: false,
+      pane, space: agent.space ?? null, tab: agent.tab ?? null, name: sessionDisplayName(agent, terminal, [], placement?.cwd),
+      path: placement?.cwd ?? null, status: agent.status, machine, retained: false,
       action: pane && !pane.includes('/') && (isProxy(terminal, labels) || !machine && available(machine)) ? { kind: 'focus', pane } : null });
     claimedAgents.add(agent.address);
   }
@@ -187,7 +193,7 @@ export function projectNavigation(snapshot) {
     const space = snapshot.spaces.find(item => item.tabs.some(tab => tab.id === pane.tab));
     const fallback = { address: terminal.address, title: '', program: { name: '' } };
     targets.push({ id: `agent:${terminal.address}`, kind: 'agent', ownerId: null, sessionId: null, terminal: terminal.address,
-      pane: pane.pane, space: space?.id ?? null, tab: pane.tab, name: sessionDisplayName(fallback, terminal, []),
+      pane: pane.pane, space: space?.id ?? null, tab: pane.tab, name: sessionDisplayName(fallback, terminal, [], pane.cwd),
       path: pane.cwd, status: statusOf(terminal), machine: machineFor(terminal), retained: false, action: { kind: 'focus', pane: pane.pane } });
   }
   return targets;
@@ -199,8 +205,9 @@ function presentedNavigation(snapshot) {
     const terminal = snapshot.terminals.find(value => value.address === agent.address);
     const pane = snapshot.panes.find(value => value.terminal === agent.address);
     const space = snapshot.spaces.find(value => (value.machine ?? null) === null && value.tabs.some(tab => tab.id === (pane?.tab ?? agent.tab)));
-    return { address: agent.address, name: sessionDisplayName(agent, terminal, snapshot.feeds), isAgent: true,
-      labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null };
+    const owner = sessionOwner(terminal, snapshot.feeds);
+    return { address: agent.address, sessionName: owner?.name ?? null, name: terminalDisplayName(agent, terminal) || null, isAgent: true,
+      cwd: pane?.cwd || owner?.cwd || null, labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null };
   });
   const projected = projectPanePresentations({ agents: service.rows, presentations: service.presentations, native, localCoreId: snapshot.coreId,
     localMachineName: snapshot.localMachineName ?? service.machines?.find(machine => machine.alias === null)?.label,

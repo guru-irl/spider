@@ -13,7 +13,7 @@ import { applyModPatches, hasNativeLookFeatures } from '../look/patches.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { identityPill } from '../../assets/shared/look.js';
-import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
+import { agentDisplayName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import * as data from '../../assets/mods/spider/data.js';
 import * as sound from '../../assets/mods/spider/sound.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
@@ -447,7 +447,7 @@ function patchedPanelSource(version = '0.1.16') {
 function patchedNavigation() {
   const navSource = applyModPatches({ 'navigation.js': readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8') }, JSON.parse(readFileSync(resolve('packages/herdr/assets/look/native-navigation-0.1.16.json'), 'utf8')), 'navigation')['navigation.js']
     .replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
-  return new Function('filterTopLevelAgents', 'projectAgentChildren', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${navSource}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, FEED_DISCONNECT_MS, projectPanePresentations);
+  return new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${navSource}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, agentDisplayName, FEED_DISCONNECT_MS, projectPanePresentations);
 }
 
 it('retries startup core discovery so a qualified local owner is usable during a pane service outage', async () => {

@@ -149,8 +149,15 @@ function installPlacementApp(options: { missingTab?: boolean; startsInDestinatio
       const placement = { ...focused, pane: `pane-${args.terminal}` };
       pending.push(() => { placements.set(args.terminal!, placement); focused = placement; });
       return { pending: true, terminal: args.terminal, tab: placement.tab, pane: placement.pane };
-    } else if (name === 'pane.close') mods.delete(args.pane!);
-    else throw new Error(`Unexpected app command ${name}`);
+    } else if (name === 'pane.close') {
+      const closed = mods.get(args.pane!);
+      if (!closed) throw new Error('Unrecognized mod pane');
+      mods.delete(closed.pane);
+      const space = spaces.find(space => space.id === closed.space)!;
+      if (![...placements.values(), ...mods.values()].some(p => p.tab === closed.tab)) {
+        space.tabs = space.tabs.filter(tab => tab.id !== closed.tab);
+      }
+    } else throw new Error(`Unexpected app command ${name}`);
     return {};
   });
   boundary.layout = ls;
@@ -1428,6 +1435,18 @@ test.each([
   expect(commands).toEqual(['terminal.keep', 'terminal.park']);
   expect(hc.run).not.toHaveBeenCalled();
   if (launch === 'foreign-and-valid') expect(boundary.terminals.get('foreign-proxy')?.labels['spider.pane-operation']).toBe('other-operation');
+});
+
+test('remote program creation closes its waiting tab when ls cannot prove the mod pane', async () => {
+  const { runtime, hc } = await fixture();
+  const app = installPlacementApp();
+  boundary.app.focusedPane = async () => null;
+  const result = await runtime.createService().request({ version: 1, op: 'open', operationId: 'remote-open', machineKey: 'box-1.invalid', coreId: 'core-remote' as never, machineId: 'machine-1' as never,
+    intent: { operationId: 'remote-open', space: 'work' as never, place: 'tab', anchor: null, program: { kind: 'shell' } } });
+  expect(result).toMatchObject({ outcome: { status: 'pending', reason: 'target-launch-uncertain' } });
+  expect(app.command).toHaveBeenCalledWith('tab.new', expect.objectContaining({ mod: 'spider-pane-waiting' }));
+  expect(app.ls().spaces.find(space => space.id === 'work')?.tabs.map(tab => tab.id)).toEqual(['remembered']);
+  expect(hc.run).not.toHaveBeenCalled();
 });
 
 test.each([{ title: '', name: null }, { title: '   ', name: null }, { title: 'Example', name: 'Example' }])('opening a pane with core title "$title" succeeds when the focused program has finished', async ({ title, name }) => {

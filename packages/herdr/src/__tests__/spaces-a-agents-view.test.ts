@@ -348,7 +348,7 @@ it('groups the old pane under its home without changing local focus or Reconnect
   expect(ids(before).indexOf('ag-local')).toBeLessThan(ids(before).indexOf('machine:box-1.invalid'));
   expect(ids(after).indexOf('ag-local')).toBeGreaterThan(ids(after).indexOf('machine:box-1.invalid'));
   expect(ids(after).indexOf('ag-local')).toBeLessThan(ids(after).indexOf('machine:box-4.invalid'));
-  expect(h.notifications).toBeGreaterThan(notifications);
+  expect(h.notifications).toBe(notifications + 1);
 });
 
 it('0.1.16: falls back to native remote rows only until a pane snapshot is available', async () => {

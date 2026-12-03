@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import type { RemoteSessionInfo } from "./protocol.js";
-import { INTERCOM_HOST_EVENT, type LinkSessionPort, type LinkToolOptions } from "./host-api.js";
+import { INTERCOM_HOST_EVENT, type LinkSessionPort, type LinkToolOptions, type RoamIntercomToolOptions } from "./host-api.js";
 const state = vi.hoisted(() => ({ clients: [] as any[], sessions: [] as any[], receipts: [] as any[] }));
 vi.mock("./broker/spawn.js", () => ({ spawnBrokerIfNeeded: async () => undefined }));
 vi.mock("./broker/client.js", async () => {
@@ -27,7 +27,7 @@ const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { session
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; vi.useRealTimers(); vi.unstubAllEnvs(); });
 async function fixture(restored: any[] = [], host?: (request: any) => void,
-  turn?: { trigger: string; idle: boolean; interactive: boolean }, link?: LinkToolOptions) {
+  turn?: { trigger: string; idle: boolean; interactive: boolean }, options?: RoamIntercomToolOptions) {
   const root = mkdtempSync(join(testTmpDir(), "origin-session-"));
   let shutdown: (() => Promise<void>) | undefined;
   cleanups.push(async () => { try { await shutdown?.(); } finally { rmSync(root, { recursive: true, force: true }); } });
@@ -48,11 +48,11 @@ async function fixture(restored: any[] = [], host?: (request: any) => void,
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data, id: `entry-${entries.length}` }) };
   state.sessions = [{ id: "own", name: "own", address: { sessionId: "own", scopeId: null }, endpointEpoch: "own-epoch",
     cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 }, remote];
-  extension(pi as any, undefined, link);
+  extension(pi as any, undefined, options);
   shutdown = () => handlers.get("session_shutdown")({ reason: "reload" }, ctx);
   handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
-  return { client, inbound, entries, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
+  return { client, inbound, entries, handlers, ctx, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
 }
 
 it("asks the production host to reconcile a restored owner before replay", async () => {
@@ -191,6 +191,55 @@ it("explains why a negotiated plain send cannot be replied to and still lets the
   expect(localSend).not.toHaveBeenCalled();
 });
 
+it("answers a negotiated ask using the address printed in its prompt", async () => {
+  const reply = vi.fn<LinkSessionPort["reply"]>(async (id, message) => id === "ask-id"
+    ? { kind: "socket_delivered", id: message.id } : { kind: "refused", code: "changed", id: message.id });
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async () => { throw new Error("A reply must not resolve the sender again"); }, reply,
+  }));
+  f.client.emit("message", remote, { id: "ask-id", expectsReply: true, linkAsk: true, remainingMs: 10000,
+    timestamp: 1, content: { text: "question" } });
+  await vi.advanceTimersByTimeAsync(0);
+  const line = f.inbound[0].message.content.split("\n").find((value: string) => value.startsWith("Sender address: "));
+  expect(line).toBe("Sender address: machine-origin/peer");
+  const address = line.slice("Sender address: ".length);
+  const result = await f.execute({ action: "reply", to: address, replyTo: "ask-id", message: "answer" });
+  expect(result.details).toMatchObject({ delivered: true, replyTo: "ask-id" });
+  expect(reply.mock.calls).toEqual([["ask-id", expect.objectContaining({ text: "answer" }), expect.any(AbortSignal)]]);
+});
+
+it("names an inferred plain message and points to an older pending ask", async () => {
+  const reply = vi.fn<LinkSessionPort["reply"]>(async (_id, message) => ({ kind: "socket_delivered", id: message.id }));
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async () => { throw new Error("A reply must not resolve the sender again"); }, reply,
+  }));
+  f.client.emit("message", remote, { id: "older-ask", expectsReply: true, linkAsk: true, remainingMs: 10000,
+    timestamp: 1, content: { text: "question" } });
+  await vi.advanceTimersByTimeAsync(0);
+  f.handlers.get("turn_end")({}, f.ctx);
+  f.client.emit("message", remote, { id: "current-send", timestamp: 2, content: { text: "update" } });
+  await vi.advanceTimersByTimeAsync(0);
+  const current = { role: "custom", ...f.inbound[1].message };
+  f.handlers.get("before_agent_start")({ messageType: "custom", message: current }, f.ctx);
+  f.handlers.get("context")({ messages: [current] }, f.ctx);
+
+  const advice = "To answer a pending ask, pass its message ID in replyTo.";
+  const inferred = await f.execute({ action: "reply", message: "thanks" });
+  expect(inferred.details).toMatchObject({ error: true, code: "unsupported" });
+  expect(inferred.content[0].text.split("\n")).toContain(advice);
+  expect(inferred.content[0].text).toContain('Message "current-send" was sent without an ask.');
+  expect(reply).not.toHaveBeenCalled();
+
+  const explicit = await f.execute({ action: "reply", replyTo: "current-send", message: "thanks" });
+  expect(explicit.content[0].text).toContain('Message "current-send" was sent without an ask.');
+  expect(explicit.content[0].text).not.toContain(advice);
+  expect((await f.execute({ action: "reply", replyTo: "older-ask", message: "answer" })).details)
+    .toMatchObject({ delivered: true, replyTo: "older-ask" });
+  const noPending = await f.execute({ action: "reply", message: "thanks" });
+  expect(noPending.content[0].text).toContain('Message "current-send" was sent without an ask.');
+  expect(noPending.content[0].text).not.toContain(advice);
+});
+
 it("refuses replyTo on a remote send and accepts the same text without it", async () => {
   const deliveries: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({
@@ -208,6 +257,45 @@ it("refuses replyTo on a remote send and accepts the same text without it", asyn
   expect(deliveries).toEqual([]);
   expect((await f.execute(send)).details).toMatchObject({ delivered: true, path: "negotiated link" });
   expect(deliveries).toEqual(["new update"]);
+});
+
+it.each(["send", "ask"] as const)("names every unsupported option on a remote %s", async action => {
+  const dispatched: string[] = [];
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async () => ({
+      kind: "remote", label: "old.invalid/peer", sessionId: "peer",
+      send: async message => { dispatched.push(message.text); return { kind: "socket_delivered", id: message.id }; },
+      ask: async message => { dispatched.push(message.text); return { kind: "no_reply", id: message.id }; },
+    }),
+    reply: async (_id, message) => ({ kind: "refused", code: "changed", id: message.id }),
+  }));
+  const request = { action, to: "old.invalid/helper", message: "update" };
+  const result = await f.execute({ ...request, cwd: "/workspace", attachments: [], replyTo: "question",
+    supersedes: "old", retryOf: "old", messageId: "new", openProjectPaneIfMissing: true, focus: false });
+  expect(result.details).toMatchObject({ error: true, code: "unsupported" });
+  expect(result.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, attachments, replyTo, supersedes, retryOf, messageId, openProjectPaneIfMissing, focus. Omit replyTo for a fresh remote send. To reply to an ask, use the reply action with the ask's message ID.");
+
+  const noReplyTo = await f.execute({ ...request, cwd: "/workspace", focus: false });
+  expect(noReplyTo.details).toMatchObject({ error: true, code: "unsupported" });
+  expect(noReplyTo.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, focus.");
+  expect(dispatched).toEqual([]);
+});
+
+it.each(["send", "ask"] as const)("names every unsupported option on a legacy remote %s", async action => {
+  const dispatched: string[] = [];
+  const f = await fixture([], undefined, undefined, {
+    homeEpoch: () => 7,
+    prepare: async () => ({
+      kind: "remote", label: "old.invalid/peer",
+      send: async message => { dispatched.push(message.text); return { kind: "socket_delivered", id: message.id }; },
+      ask: async message => { dispatched.push(message.text); return { kind: "no_reply", id: message.id }; },
+    }),
+  });
+  state.sessions[0].v0HomeEpoch = 7;
+  const result = await f.execute({ action, to: "old.invalid/helper", message: "update", cwd: "/workspace", replyTo: "question", focus: false });
+  expect(result.details).toMatchObject({ error: true, code: "unsupported" });
+  expect(result.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, replyTo, focus. Omit replyTo for a fresh remote send. To reply to an ask, use the reply action with the ask's message ID.");
+  expect(dispatched).toEqual([]);
 });
 
 const noOutbound = async () => { throw new Error("An inbound prompt must not send anything"); };

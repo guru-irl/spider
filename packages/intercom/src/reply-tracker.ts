@@ -1,4 +1,5 @@
 import { qualifiedName } from "./protocol.js";
+import { qualifiedLinkSessionId } from "./host-api.js";
 import { getAskTimeoutMs } from "./config.js";
 import type { Message, SessionInfo } from "./types.js";
 
@@ -13,7 +14,8 @@ function matchesPendingSender(context: IntercomContext, to: string): boolean {
     return true;
   }
 
-  return qualifiedName(context.from).toLowerCase() === to.toLowerCase() || context.from.name?.toLowerCase() === to.toLowerCase();
+  return context.from.remote && qualifiedLinkSessionId(context.from.machineId, context.from.address.sessionId) === to ||
+    qualifiedName(context.from).toLowerCase() === to.toLowerCase() || context.from.name?.toLowerCase() === to.toLowerCase();
 }
 
 function resolvePendingSender(pending: IntercomContext[], to: string): IntercomContext {

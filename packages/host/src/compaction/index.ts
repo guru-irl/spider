@@ -562,26 +562,15 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       if (parentAttempt === current) { compacting = false; parentAttempt = undefined; }
       if (deps.status?.current === current) deps.status.current = undefined;
     };
-    // The callbacks run after this turn has ended. A reload or session switch in between retires ctx, and pi
-    // then throws on any access to it, so a notice must never be allowed to escape as an uncaught exception.
-    const notifyLater = (message: string, level: "info" | "error") => {
-      try {
-        if (ctx.hasUI) ctx.ui.notify(message, level);
-      } catch {
-        // The session that asked for this compaction is gone; there is nobody left to tell.
-      }
-    };
     try {
-      ctx.compact({
-        onComplete: finish,
-        onError: (error) => {
-          finish();
-          notifyLater(`Compaction failed: ${error.message}`, "error");
-        },
-      });
+      // Pi reports cancellations and failures via compaction_end. The callbacks only release our gate.
+      ctx.compact({ onComplete: finish, onError: finish });
     } catch (error) {
       finish();
-      notifyLater(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+      // A synchronous throw has no Pi transcript event. The context may already be retired.
+      try {
+        if (ctx.hasUI) ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+      } catch { /* The session is gone. */ }
     }
   });
 }

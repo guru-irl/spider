@@ -17,6 +17,8 @@ one-space pad and let Pi handle clicks outside the actions.
 
 An aborted assistant reply shows a red failure cross followed by Pi's abort message in red. Failed and truncated replies show a red or yellow labelled pill followed by the detail. Text mode omits the icons in those pills.
 
+Manual compaction cancellation uses the red failure cross and `Compaction cancelled`, while manual and automatic failures use the red `error` pill followed by Pi's full detail in normal text. Text mode omits the icons, and automatic cancellation keeps Pi's dim status line.
+
 In fullscreen, mouse selection uses a blue background (`#264f78`) while keeping
 text foregrounds. Hide selected block and bar glyphs so the highlight stays
 rectangular. Keep the original characters for Pi's clipboard copy. If the

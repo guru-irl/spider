@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { rename, symlink, truncate, unlink, writeFile } from 'node:fs/promises';
+import { open, rename, symlink, truncate, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, onTestFinished, test } from 'vitest';
 import { entries } from '../../../../scripts/assert-bundle-herdr.mjs';
@@ -70,6 +70,22 @@ test.each(['file', 'dist', 'dist/herdr'])('refuses a linked %s in the source bui
   await rename(path, moved);
   await symlink(moved, path);
   await expect(readPanePackage(root)).rejects.toMatchObject({ code: 'pane-package-source-invalid' });
+});
+
+test('refuses a source file replaced between opening and reading', async () => {
+  const root = await installedPackage();
+  const viewer = 'dist/herdr/viewer.mjs', replacement = join(root, 'viewer-next');
+  await writeFile(replacement, Buffer.alloc(body(viewer).length, 'x'));
+  let opened = 0;
+  const frame = readPanePackage(root, async (path, flags) => {
+    const handle = await open(path, flags);
+    if (++opened === paths.length) {
+      try { await rename(replacement, join(root, viewer)); }
+      catch (error) { await handle.close(); throw error; }
+    }
+    return handle;
+  });
+  await expect(frame).rejects.toMatchObject({ code: 'pane-package-source-invalid' });
 });
 
 test('rejects a sparse input that would exceed the whole-frame limit', async () => {

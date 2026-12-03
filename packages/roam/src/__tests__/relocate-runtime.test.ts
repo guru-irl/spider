@@ -722,23 +722,33 @@ describe("v0 local runtime",()=>{
   expect(worktree.db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id)).toEqual({epoch:3,state:"active"});
   expect(f.launches).toHaveLength(0);
  });
- it("does not acknowledge a moving source stop while the local launch is in flight", async () => {
+ it.each(["release", "deadline"] as const)("keeps source Stop queued behind an in-flight launch until %s", async event => {
   const f = runtimeFixture(), starter = createLocalRuntime(f.options,f.io), stopper = createLocalRuntime(f.options,f.io);
   const moving = {...f.home,epoch:4,state:"moving" as const,destination:hub,moveId:f.home.moveId!};
-  let entered!: () => void, release!: () => void;
-  const inLaunch = new Promise<void>(resolve => { entered = resolve; });
-  const finish = new Promise<void>(resolve => { release = resolve; });
-  f.io.launch = async () => { entered(); await finish; return {terminal:"core:t"}; };
+  const inLaunch = deferred(), finish = deferred();
+  f.io.launch = async () => { inLaunch.resolve(); await finish.promise; return {terminal:"core:t"}; };
   const started = starter.start(f.home,f.placement);
-  await inLaunch;
-  f.options.homes.read = async () => moving;
-  vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+  let stopped: ReturnType<typeof stopper.stop> | undefined;
   try {
-   const stopped = stopper.stop(id,moving);
-   await vi.advanceTimersByTimeAsync(5000); // Existing process-lock wait, not a real sleep.
-   expect(await stopped).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+   expect(await Promise.race([inLaunch.promise, started])).toBeUndefined();
+   f.options.homes.read = async () => moving;
+   const readyMs = DEFAULT_LIMITS.readyMs;
+   f.options.limits = { ...f.options.limits, readyMs };
+   f.options.clock = { ...readyClock, now: () => Date.now() };
+   vi.useFakeTimers({toFake:["Date","setTimeout","clearTimeout"]});
+   stopped = stopper.stop(id,moving);
+   // Drive past the process lock's default budget while the launch still owns it.
+   await vi.advanceTimersByTimeAsync(5_000);
+   expect(await Promise.race([stopped, Promise.resolve(undefined)])).toBeUndefined();
+   if (event === "release") {
+    finish.resolve();
+    expect(await stopped).toEqual({ok:true,value:undefined});
+   } else {
+    await vi.advanceTimersByTimeAsync(readyMs - 5_000);
+    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout"}});
+   }
   } finally {
-   vi.useRealTimers(); release(); await started;
+   finish.resolve(); await Promise.all([started, stopped]); vi.useRealTimers();
   }
  });
  it("a destination cannot activate from a moving predecessor",async()=>{

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { openDbReadOnly, validateRoamLayout, type Db } from "@spider/db-core";
+import { openDbReadOnly, SCHEMA_VERSION, validateRoamLayout, type Db } from "@spider/db-core";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { catalogPath, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshots, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
 import { listStoreLinks, StoreProofError } from "@spider/db-core/roam/store-links";
@@ -34,6 +34,7 @@ export function parseUngathered(value: unknown): UngatheredStore[] {
   });
 }
 interface InventoryOptions extends ReadStoreOptions {
+  readDiscoveryFacts?(file: string, open: (file: string) => Db | undefined): StoreDiscoveryFacts | undefined;
   onUngathered?(store: UngatheredStore): void;
   onProblem?(entry: string, error?: unknown): void;
   /** A known store or an owned replica could not be observed completely. */
@@ -73,8 +74,18 @@ function ungathered(issue: StoreInventoryError, key: StoreKey | null, options: I
 function foreignMachine(recorded: unknown, local: unknown): boolean {
   return isRoamUuid(recorded) && isRoamUuid(local) && recorded !== local;
 }
+type StoreDiscoveryFacts = { currentSchema: false } | { currentSchema: true; machine_id: string; store_key: StoreKey | null };
+export function readStoreDiscoveryFacts(db: Db): StoreDiscoveryFacts {
+  if (Number(db.pragma("user_version")) !== SCHEMA_VERSION) return { currentSchema: false };
+  const row = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id = 1").get() as { machine_id: string; store_key: StoreKey | null };
+  return { currentSchema: true, machine_id: row.machine_id, store_key: row.store_key };
+}
+function discoverStore(file: string, open: (file: string) => Db | undefined): StoreDiscoveryFacts | undefined {
+  const db = open(file);
+  try { return db && readStoreDiscoveryFacts(db); }
+  finally { db?.close(); }
+}
 function keyAt(file: string, machine: string, open: (file: string) => Db | undefined, options: InventoryOptions, replica = false, scope: "repo" | "worktree" | "replica" = "replica"): StoreKey | null {
-  let db: Db | undefined;
   const problem = (error?: unknown, incomplete = true) => {
     const issue = new StoreInventoryError(file, scope, error);
     options.onProblem?.(file, issue);
@@ -84,13 +95,12 @@ function keyAt(file: string, machine: string, open: (file: string) => Db | undef
   try {
     // An untrusted symlink is not a replica. A registered path is a known store.
     assertOwned(dirname(file), true); assertOwned(file, false);
-    db = open(file);
-    if (!db) {
+    const row = (options.readDiscoveryFacts ?? discoverStore)(file, open);
+    if (!row) {
       try { lstatSync(file); problem(); } catch (error) { problem(error); }
       return null;
     }
-    if (Number(db.pragma("user_version")) !== 14) { if (replica) problem(); return null; }
-    const row = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id = 1").get() as { machine_id: string; store_key: StoreKey | null };
+    if (!row.currentSchema) { if (replica) problem(); return null; }
     if (row.machine_id !== machine || row.store_key === null) {
       if (row.machine_id !== machine || replica) problem(!replica && foreignMachine(row.machine_id, machine) ? { code: "STORE_MACHINE_MISMATCH" } : undefined, !replica || row.store_key === null);
       return null;
@@ -98,7 +108,6 @@ function keyAt(file: string, machine: string, open: (file: string) => Db | undef
     storeScope(row.store_key);
     return row.store_key;
   } catch (error) { problem(error, (error as NodeJS.ErrnoException).code !== "STORE_PATH_SYMLINK"); return null; }
-  finally { db?.close(); }
 }
 
 /** Only local registrations and verified replica identities supply paths. */

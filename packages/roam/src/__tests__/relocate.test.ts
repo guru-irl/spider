@@ -26,6 +26,38 @@ describe("relocate", () => {
     ]);
   });
 
+  it.each(["home present", "unfence refused"] as const)(
+    "keeps the first move pending when cleanup is unproved: %s", async failure => {
+      const f = await contextRelocateFixture();
+      const s = state(); s.home = null;
+      const p = ports(s), check = p.check;
+      p.journal = f.moveJournal;
+      p.initialSource = async () => ({ ok: true, value: mac });
+      p.check = async (...args) => {
+        const checked = await check(...args);
+        if (!checked.ok) return checked;
+        if (checked.value.version === 1) throw new Error("Expected a legacy fake plan");
+        const plan = checked.value;
+        return { ok: true, value: { ...plan,
+          sourcePlacement: { ...plan.sourcePlacement, historyMachine: mac, stores: ["global"] },
+          destinationPlacement: { ...plan.destinationPlacement, historyMachine: mac, stores: ["global"] } } };
+      };
+      let fenced = false, initialized = false, unfenced = false;
+      p.fenceResident = async () => { fenced = true; return { ok: true, value: undefined }; };
+      p.homes.initialize = async () => {
+        initialized = true;
+        if (failure === "home present") s.home = { ...running(), machineId: mac };
+        throw new Error("Initialization reply lost");
+      };
+      p.unfenceResident = async () => { unfenced = true; return { ok: false, refusal: refusal("home-unavailable") }; };
+      const result = await relocate({ sessionId, destinationMachine: box }, p);
+      expect(result).toMatchObject({ ok: false, step: "check", home: null, moveId: expect.any(String) });
+      expect({ fenced, initialized, unfenced }).toEqual({ fenced: true, initialized: true, unfenced: failure === "unfence refused" });
+      if (result.ok || !result.moveId) throw new Error("Expected a refused move with a checkpoint");
+      expect(f.runtime.options.journal.read(result.moveId)).toContainEqual(expect.objectContaining({ action: "relocate-checkpoint" }));
+      expect(f.runtime.options.journal.lookupOperation?.(result.moveId)?.state).toBe("pending");
+    });
+
   it.each(["before transcript", "after transcript", "before CAS", "after CAS", "before note", "after note"] as const)(
     "retries a committed arrival without a second note or source restart: %s", async fault => {
       const f = await contextRelocateFixture();

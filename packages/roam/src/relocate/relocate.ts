@@ -137,6 +137,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
   let unstartedMove: RelocateId | null = null;
+  let firstHomeFencePending = false;
   let step: RelocateStep = "check";
   let entered = false;
   const refusalForError = (error: unknown): V0Refusal => {
@@ -260,6 +261,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         // Replacing a prior attempt's token never reopens resident admission.
         const fenceId = randomUUID();
         try {
+          firstHomeFencePending = true;
           value(await ports.fenceResident(machineId, id, fenceId));
           const initialize = ports.initializeMoveHome ?? ports.homes.initialize;
           home = await initialize(id, machineId);
@@ -267,7 +269,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           // Either acknowledgement could be lost after the write committed.
           // An unreadable or legacy row is not evidence of raw absence.
           try {
-            if ((await ports.readExactHome(id)).kind === "absent") await ports.unfenceResident(machineId, id, fenceId);
+            if ((await ports.readExactHome(id)).kind === "absent" && (await ports.unfenceResident(machineId, id, fenceId)).ok)
+              firstHomeFencePending = false;
           } catch { /* Leave the token in place for a fenced retry. */ }
           throw error;
         }
@@ -540,7 +543,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       try { return await run(); }
       catch (error) {
         const refusal = refusalForError(error);
-        if (unstartedMove) {
+        if (unstartedMove && !firstHomeFencePending) {
           try { await ports.journal.finishRefusal(unstartedMove, refusal); }
           catch { /* Preserve the original refusal if the journal write fails. */ }
         }

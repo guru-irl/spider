@@ -108,12 +108,12 @@ it("runs one constant inventory script through hc without interpolating input", 
     expect(Number(args[timeout + 1])).toBeGreaterThanOrEqual(1);
     expect(Number(args[timeout + 1])).toBeLessThanOrEqual(30);
     const end = args.indexOf("--");
-    expect(args.slice(end + 1, end + 3)).toEqual([bootstrapPeer.node, "-e"]);
-    expect(args.slice(end + 4)).toEqual([]);
+    expect(args.slice(end + 1, end + 8)).toEqual(["nice", "-n", "19", "ionice", "-c3", bootstrapPeer.node, "-e"]);
+    expect(args.slice(end + 9)).toEqual([]);
     const request = JSON.parse(call.stdin!.toString("utf8"));
     expect(request).toEqual({ pi: bootstrapPeer.pi, cli: index === 0 ? bootstrapPeer.cli : second.cli, core: bootstrapPeer.core, coreId: index === 0 ? "remote-core-1" : "remote-core-2", globalRoot: bootstrapPeer.globalRoot, checks: [], coreUnit: null });
     expect(call.maxBytes).toBe(65_536);
-    return args[end + 3];
+    return args[end + 8];
   });
   expect(scripts[0]).toBe(scripts[1]);
   for (const value of [bootstrapPeer.alias, second.alias, bootstrapPeer.pi, bootstrapPeer.cli, second.cli, bootstrapPeer.globalRoot]) {

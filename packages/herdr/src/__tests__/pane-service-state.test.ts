@@ -19,6 +19,14 @@ function fixture(configured = true) {
 const home = { machine: 'box-1.invalid', coreId: 'core-box' };
 const homes = { 'session:one': home };
 
+it('asks for session homes on the sidebar snapshot request', async () => {
+  const h = fixture();
+  await h.state.refresh();
+  expect(h.request.mock.calls.map(([, , request]) => request)).toEqual([
+    { op: 'snapshot', withSessionHomes: true },
+  ]);
+});
+
 it('accepts homes and redraws when only the home machine changes', async () => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), h = fixture();
   h.request.mockResolvedValueOnce({ ...snapshot(), sessionHomes: homes });

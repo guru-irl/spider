@@ -140,6 +140,7 @@ export function ports(s: FakeState): RelocatePorts & {confirmPending: RelocatePo
       },
     },
     journal: {
+      finishRefusal: async () => {},
       load: async id => { before("load"); return structuredClone(s.journal.get(id) ?? null); },
       save: async cp => {
         before("save"); s.journal.set(cp.plan.moveId, structuredClone(cp));

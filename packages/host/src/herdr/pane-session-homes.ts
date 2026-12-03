@@ -22,9 +22,16 @@ const SELECT_HOMES = `SELECT homes.session_id, homes.machine_id, homes.state, ho
 type SessionHome = PaneSessionHomeHints[string];
 type HomeRow = { session_id: unknown; machine_id: unknown; state: unknown; destination: unknown };
 
+// machineAliases throws for a row without a host, or without a target and via. Such a
+// row must not discard every hint, and it still counts by name toward ambiguity.
+function rowAliases(row: Record<string, unknown>): string[] {
+  try { return machineAliases(row); }
+  catch { return typeof row.name === 'string' && row.name ? [row.name.toLowerCase().replace(/\.$/, '')] : []; }
+}
+
 function displayHome(alias: string, localCoreId: CoreId, machines: readonly Record<string, unknown>[], choices: readonly MachineChoice[]): SessionHome | undefined {
   const key = alias.toLowerCase().replace(/\.$/, '');
-  const matches = machines.filter(row => machineAliases(row).includes(key));
+  const matches = machines.filter(row => rowAliases(row).includes(key));
   if (matches.length !== 1) return;
   const [row] = matches;
   if (row.id === localCoreId || machines.some(other => other !== row && other.id === row.id)) return;

@@ -7,7 +7,7 @@ import { storyMatrix } from './ci-matrix.mjs';
 import { parseOptions, profileIds, storyWorkers } from '../../../../scripts/herdr-e2e.mjs';
 
 it('selects R20 as a one-worker opt-in', () => {
-  expect(storyMatrix('R20').include).toEqual([{ stories: 'R20', timeout: 5, legacy: false, name: 'R20' }]);
+  expect(storyMatrix('R20').include).toEqual([{ stories: 'R20', timeout: 5, legacy: false }]);
   const defaults: { stories: string }[] = storyMatrix('').include;
   const defaultIds = defaults.flatMap(group => group.stories.split(','));
   expect(defaultIds).not.toContain('R20');

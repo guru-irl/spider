@@ -10,16 +10,15 @@ export interface IntercomContext {
 }
 
 function matchesPendingSender(context: IntercomContext, to: string): boolean {
-  if (context.from.id === to || context.from.id.startsWith(to)) {
-    return true;
+  if (context.from.remote) {
+    return qualifiedLinkSessionId(context.from.machineId, context.from.address.sessionId) === to ||
+      qualifiedName(context.from).toLowerCase() === to.toLowerCase();
   }
-
-  return context.from.remote && qualifiedLinkSessionId(context.from.machineId, context.from.address.sessionId) === to ||
-    qualifiedName(context.from).toLowerCase() === to.toLowerCase() || context.from.name?.toLowerCase() === to.toLowerCase();
+  return context.from.id === to || context.from.id.startsWith(to) || context.from.name?.toLowerCase() === to.toLowerCase();
 }
 
 function resolvePendingSender(pending: IntercomContext[], to: string): IntercomContext {
-  const exactIdMatches = pending.filter((context) => context.from.id === to);
+  const exactIdMatches = pending.filter((context) => !context.from.remote && context.from.id === to);
   if (exactIdMatches.length === 1) {
     return exactIdMatches[0]!;
   }
@@ -28,7 +27,9 @@ function resolvePendingSender(pending: IntercomContext[], to: string): IntercomC
   }
 
   const lowerTo = to.toLowerCase();
-  const exactNameMatches = pending.filter((context) => context.from.name?.toLowerCase() === lowerTo || qualifiedName(context.from).toLowerCase() === lowerTo);
+  const exactNameMatches = pending.filter((context) => context.from.remote
+    ? qualifiedLinkSessionId(context.from.machineId, context.from.address.sessionId) === to || qualifiedName(context.from).toLowerCase() === lowerTo
+    : context.from.name?.toLowerCase() === lowerTo);
   if (exactNameMatches.length === 1) {
     return exactNameMatches[0]!;
   }
@@ -36,7 +37,7 @@ function resolvePendingSender(pending: IntercomContext[], to: string): IntercomC
     throw new Error(`Multiple pending asks match sender name "${to}" \u2014 specify a full session ID or \`replyTo\``);
   }
 
-  const idPrefixMatches = pending.filter((context) => context.from.id.startsWith(to));
+  const idPrefixMatches = pending.filter((context) => !context.from.remote && context.from.id.startsWith(to));
   if (idPrefixMatches.length === 1) {
     return idPrefixMatches[0]!;
   }

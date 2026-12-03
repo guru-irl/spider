@@ -40,6 +40,38 @@ test("an explicit reply accepts the printed remote sender address", () => {
   assert.throws(() => tracker.resolveReplyTarget({ to: "11111111-1111-4111-8111-111111111111/other", replyTo: "ask-1" }, 1001), /is not from/);
 });
 
+for (const [label, target] of [["ID", "local-session-id"], ["name", "local-helper"], ["ID prefix", "local-session"]] as const) {
+  test(`bare ${label} cannot select a remote pending ask`, () => {
+    const tracker = new ReplyTracker();
+    const local = createSession("local-session-id", "local-helper");
+    const remote: RemoteSessionInfo = {
+      remote: true, id: local.id, name: local.name, cwd: local.cwd, model: local.model,
+      startedAt: 1, lastActivity: 1, address: { sessionId: "remote-session", scopeId: null },
+      machineId: "machine-id", machineAlias: "box.invalid", homeEpoch: 1,
+      activationEpoch: "activation", endpointEpoch: "endpoint",
+    };
+    tracker.recordIncomingMessage(remote, createMessage("remote-ask", "Question"), 1000);
+    assert.throws(() => tracker.resolveReplyTarget({ to: target }, 1001), /No pending ask from/);
+    tracker.recordIncomingMessage(local, createMessage("local-ask", "Question"), 1000);
+    assert.equal(tracker.resolveReplyTarget({ to: target }, 1001).message.id, "local-ask");
+  });
+}
+
+test("remote pending asks resolve by qualified address or message ID", () => {
+  const tracker = new ReplyTracker();
+  const remote: RemoteSessionInfo = {
+    remote: true, id: "peer-id", name: "helper", cwd: "/workspace", model: "test-model",
+    startedAt: 1, lastActivity: 1, address: { sessionId: "peer/session", scopeId: null },
+    machineId: "machine-id", machineAlias: "box.invalid", homeEpoch: 1,
+    activationEpoch: "activation", endpointEpoch: "endpoint",
+  };
+  tracker.recordIncomingMessage(remote, createMessage("remote-ask", "Question"), 1000);
+  assert.equal(tracker.resolveReplyTarget({ to: "machine-id/peer%2Fsession" }, 1001).message.id, "remote-ask");
+  assert.equal(tracker.resolveReplyTarget({ to: "box.invalid/helper" }, 1001).message.id, "remote-ask");
+  assert.equal(tracker.resolveReplyTarget({ replyTo: "remote-ask" }, 1001).message.id, "remote-ask");
+  assert.throws(() => tracker.resolveReplyTarget({ to: "peer-id", replyTo: "remote-ask" }, 1001), /is not from/);
+});
+
 test("reply ignores answered asks when selecting the next message in the same run", () => {
   const tracker = new ReplyTracker();
   tracker.recordIncomingMessage(createSession("planner-id", "planner"), createMessage("ask-1", "First"), 1000);

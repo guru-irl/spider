@@ -99,13 +99,18 @@ function captureAgentMachinePane({ pane, header, binding }) {
 }
 
 export function renderMachinePill(fact, theme, font, control) {
-  const capture = control && captureAgentMachinePane(control), host = control?.host;
-  const displays = capture && host?.shared?.('spider.move-displays');
-  const display = displays && Object.hasOwn(displays, capture.sessionId) ? displays[capture.sessionId] : null;
+  const capture = control && !control.displayOnly && captureAgentMachinePane(control);
+  const { binding, host } = control ?? {};
+  const proxySession = binding?.mode === 'proxy' && binding.role === 'agent' && binding.target.kind === 'session'
+    ? binding.target.sessionId : null;
+  // The binding identifies the display to read. Only a native capture can act.
+  const sessionId = capture?.sessionId ?? (sessionToken(proxySession) ? proxySession : null);
+  const displays = sessionId && host?.shared?.('spider.move-displays');
+  const display = displays && Object.hasOwn(displays, sessionId) ? displays[sessionId] : null;
   const move = display?.kind === 'completed' ? null : display;
-  const feedback = !move && capture && host?.shared ? readAgentRoamFeedback(host, capture.sessionId) : null;
+  const feedback = !move && sessionId && host?.shared ? readAgentRoamFeedback(host, sessionId) : null;
   const pending = feedback?.kind === 'pending';
-  const homeEpoch = control?.binding?.target.homeEpoch;
+  const homeEpoch = binding?.target.homeEpoch;
   const confirmed = feedback?.kind === 'complete' && feedback.epoch !== display?.homeEpoch && feedback.epoch >= (homeEpoch ?? 0);
   const locked = pending || ['queued', 'active', 'stale', 'interrupted'].includes(move?.kind);
   const arrivalElsewhere = move?.arrivalMachine && (!fact.known || fact.label !== move.arrivalMachine || (homeEpoch != null && homeEpoch !== move.arrivalEpoch));
@@ -113,9 +118,9 @@ export function renderMachinePill(fact, theme, font, control) {
   const pill = div().id('spider-machine-pill').flex_shrink_1().min_w(0).max_w(pending || move ? 220 : 150).truncate().px(8).h(18).flex().items_center()
     .rounded(0).bg(move?.accent ? '#202633' : '#ffffff14').font_family(font).text_size(11)
     .text_color(move?.accent ?? theme.muted ?? theme.dim ?? theme.foreground).tooltip(arrivalElsewhere ? `${label}. Reopen the session to connect.` : move?.tooltip ?? label);
-  if (!capture) return pill.child(label);
+  if (!sessionId) return pill.child(label);
   pill.gap(4)
-    .when(Boolean(host?.openOverlay && !locked), el => el.cursor_pointer().hover(style => style.bg(theme.hover ?? '#ffffff12'))
+    .when(Boolean(capture && host?.openOverlay && !locked), el => el.cursor_pointer().hover(style => style.bg(theme.hover ?? '#ffffff12'))
       .on_click((_event, cx) => {
         cx.stop_propagation();
         if (move || readAgentRoamFeedback(host, capture.sessionId)?.kind !== 'pending')

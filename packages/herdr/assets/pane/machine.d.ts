@@ -18,7 +18,7 @@ export function paneMachineFact(pane: PaneHeaderFacts, presentations: readonly P
 export function paneTargetFacts(pane: PaneHeaderFacts, presentations: readonly PanePresentation[], targetFacts: Readonly<Record<string, PaneTerminalFacts>>): PaneTerminalFacts | null;
 export function resolvePaneHeaderFacts(pane: PaneHeaderFacts, presentations: readonly PanePresentation[], targetFacts: Readonly<Record<string, PaneTerminalFacts>>, localMachineName?: string): { name: string; status: string | null; cwd: string | null; machine: MachineFact | null };
 export function renderMachinePill(fact: MachineFact, theme: Record<string, string>, font: string, control?: {
-  pane: string; header: PaneHeaderFacts; binding: PanePresentation | null; host: typeof import('herdr');
+  pane: string; header: PaneHeaderFacts; binding: PanePresentation | null; host: typeof import('herdr'); displayOnly?: boolean;
 }): ReturnType<typeof div>;
 export function initPaneHeaderProjection(view: object, cx: unknown, host: typeof import('herdr')): void;
 export function closePaneHeaderProjection(view: object): void;

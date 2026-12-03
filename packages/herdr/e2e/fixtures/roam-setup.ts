@@ -332,7 +332,7 @@ export async function prepareRoamingFixture(suite: Suite, input: { hubCoreWrappe
     for (const host of [hub, result.box]) {
       const doctor = await run(host, ['roam', 'doctor', '--json']);
       const diagnostics = field(doctor.value, 'diagnostics');
-      expect(diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-ready:/) })]));
+      expect(diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
       expect(diagnostics).not.toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringMatching(/^intercom-move-port-unavailable:/) })]));
     }
     return { hub: { ...hub, id: result.hubId, root: hubRoot, agent: hubAgent },

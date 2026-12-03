@@ -361,6 +361,24 @@ test('a second click before adoption still opens one pane and no waiting tabs', 
   expect(f.waitingTab()).toBeNull();
 });
 
+test('reconciliation remembers a late click adoption without taking focus', async () => {
+  const f = await unplacedLocal(); holdAdoption(f);
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(await service.request(click(f, 'slow-click'))).toMatchObject({ outcome: { status: 'pending', reason: 'awaiting-app' } });
+  expect((await f.runtime.store.read()).presentations[0]).toMatchObject({ adoption: { moveId: null }, slot: null });
+
+  f.setAdoption(true);
+  f.ls();
+  const slot = { space: 'local', tab: 'adopted-tab-1', pane: 'pane-execution' };
+  expect(f.ls().spaces.find(space => space.id === 'local')?.tabs.at(-1)?.terminals).toMatchObject([{ terminal: 'execution', pane: slot.pane }]);
+  await service.reconcile();
+  expect(await f.runtime.store.read()).toMatchObject({ presentations: [{ adoption: null, slot }],
+    slots: [{ session: f.row.sessionId, space: slot.space, tab: slot.tab }] });
+  expect(f.focusedPane()).toEqual(f.originalFocus);
+  expect(f.command).not.toHaveBeenCalled();
+});
+
 async function movedSession(options: { native?: boolean; missingTab?: boolean; startsInDestination?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
   const f = await fixture();
   const row = sessionRow('moved-generation');

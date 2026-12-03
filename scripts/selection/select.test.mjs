@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as selector from './select.mjs';
 import * as manifest from './manifest.mjs';
+import { planRootShards } from './run-root-shard.mjs';
 
 const base = '1'.repeat(40), head = '2'.repeat(40), unrelated = '3'.repeat(40);
 const asOf = '2026-11-27T13:00:00Z';
@@ -162,8 +163,30 @@ test('the temporary serial list is a nonempty, sorted subset of the approved old
   }
 });
 
-test('keeps three ordinary workers for PR test groups', () => {
-  assert.equal(manifest.prWorkers, 3);
+test('keeps four ordinary workers for PR test groups', () => {
+  assert.equal(manifest.prWorkers, 4);
+});
+
+test('the shard CLI passes the selected plan and worker count to the phase runner', t => {
+  const scratch = join(process.cwd(), '.spider/scratch');
+  mkdirSync(scratch, { recursive: true });
+  const dir = mkdtempSync(join(scratch, 'shard-cli-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hook = join(dir, 'hook.mjs');
+  // Replace only the expensive Vitest execution boundary; keep the CLI and planner real.
+  writeFileSync(hook, `import { registerHooks } from 'node:module';
+registerHooks({ load(url, context, nextLoad) {
+  if (url.endsWith('/run-phases.mjs')) return { format: 'module', shortCircuit: true,
+    source: 'export function runPhases(files, oldPath, options) { console.log(JSON.stringify({ files, options })); return true; }' };
+  return nextLoad(url, context);
+} });`);
+  const entry = fileURLToPath(new URL('./run-root-shard.mjs', import.meta.url));
+  for (const [shard, count, args, workers] of [['1/5', 5, ['4'], 4], ['1/6', 6, [], 2]]) {
+    const output = execFileSync(process.execPath, ['--import', hook, entry, shard, join(dir, 'report.json'), ...args], { encoding: 'utf8' });
+    const actual = JSON.parse(output.trim());
+    assert.equal(actual.options.maxWorkers, workers);
+    assert.deepEqual(actual.files, planRootShards(process.cwd(), count, workers).shards[0]);
+  }
 });
 
 test('regroups affected old-path tests without changing selection keys or reasons', async () => {

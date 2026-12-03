@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { readFileSync, existsSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { parse } from "yaml";
 const read = (file: string) => readFileSync(resolve(file), "utf8");
@@ -49,14 +50,33 @@ it("e2e CSP exactly matches the production security policy", async () => {
   const csp = read("scripts/usage-dashboard-e2e-server.mjs").match(/const csp = "([^"]+)";/)![1]!;
   expect(csp).toBe(usageSecurityHeaders()["Content-Security-Policy"]);
 });
-it("CI runs every browser test once, with each states-gallery width in its own job", () => {
+it("CI runs all states-gallery widths together and other browser tests separately", () => {
   const source = read("packages/host/src/usage/e2e/visual-acceptance.e2e.ts");
   const gallery = "states gallery every component and state";
   expect(source).toContain("test(`" + gallery + " ${width}`");
   const widths: number[] = JSON.parse(/^const widths = (\[[\d, ]+\]);$/m.exec(source)![1]!);
   const chrome = parse(read(".github/workflows/ci.yml")).jobs.chrome;
   const parts: { part: string; filter: string }[] = chrome.strategy.matrix.include;
-  expect(parts.map(part => part.filter)).toEqual([...widths.map(width => `--grep '${gallery} ${width}$'`), `--grep-invert '${gallery}'`]);
+  // List mode discovers real Playwright titles without starting the app or browser.
+  const listing = JSON.parse(execFileSync(process.execPath, ["node_modules/@playwright/test/cli.js", "test", "--list", "--reporter=json"], { encoding: "utf8" }));
+  type Spec = { title: string; tests: { projectName: string }[] };
+  type Suite = { title: string; file?: string; specs?: Spec[]; suites?: Suite[] };
+  const discovered: { file: string; title: string; full: string }[] = [];
+  const visit = (suite: Suite, parents: string[] = [], file = suite.file ?? "") => {
+    const path = [...parents, suite.title];
+    for (const spec of suite.specs ?? []) for (const test of spec.tests) {
+      discovered.push({ file, title: spec.title, full: [test.projectName, ...path, spec.title].join(" ") });
+    }
+    for (const child of suite.suites ?? []) visit(child, path, child.file ?? file);
+  };
+  for (const suite of listing.suites as Suite[]) visit(suite);
+  const expectedTitles = widths.map(width => `${gallery} ${width}`);
+  const gallerySpecs = discovered.filter(item => item.file === "visual-acceptance.e2e.ts" && expectedTitles.includes(item.title));
+  expect(gallerySpecs.map(item => item.title).sort()).toEqual([...expectedTitles].sort());
+  const filter = new RegExp(gallery);
+  expect(discovered.filter(item => filter.test(item.full))).toEqual(gallerySpecs);
+  expect(new Set(widths).size).toBe(widths.length);
+  expect(parts.map(part => part.filter)).toEqual([`--grep '${gallery}'`, `--grep-invert '${gallery}'`]);
   expect(new Set(parts.map(part => part.part)).size).toBe(parts.length);
   expect(chrome.strategy["fail-fast"]).toBe(false);
   const smoke = chrome.steps.find((step: { name?: string }) => step.name === "Installed Chrome smoke");

@@ -6,9 +6,10 @@ import { join, matchesGlob, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parse } from 'yaml';
+import { prWorkers } from '../../../../scripts/selection/manifest.mjs';
 
 type Step = { id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
-type Job = { name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
+type Job = { 'runs-on'?: string; name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
 type Workflow = { on: Record<string, unknown>; permissions?: Record<string, string>; env?: Record<string, string>; jobs: Record<string, Job>; concurrency?: unknown };
 const source = (name: string): string => readFileSync(join(process.cwd(), '.github/workflows', `${name}.yml`), 'utf8');
 const workflow = (name: string): Workflow => parse(source(name)) as Workflow;
@@ -851,7 +852,7 @@ describe('CI acceptance contract', () => {
     }
   });
 
-  it.each([['ci', 'herdr-acceptance'], ['pr', 'compile'], ['test-files', 'run']])(
+  it.each([['ci', 'herdr-acceptance'], ['pr', 'compile'], ['test-files', 'root'], ['test-files', 'herdr']])(
     'keeps the core out of GITHUB_ENV in %s/%s', (name, id) => {
       for (const item of workflow(name).jobs[id]!.steps) {
         const run = item.run ?? '';
@@ -889,7 +890,7 @@ describe('CI acceptance contract', () => {
       default: 'true',
     } } });
     expect(ci.on.push).toEqual({ branches: ['main'] });
-    expect(ci.jobs.chrome!.strategy!.matrix.include).toHaveLength(4);
+    expect(ci.jobs.chrome!.strategy!.matrix.include).toHaveLength(2);
     expect(ci.jobs.stories!.uses).toBe('./.github/workflows/herdr-stories.yml');
     expect(ci.jobs.audit!.name).toBe('selection audit');
     expect(ci.jobs.audit!.needs).toEqual(['test']);
@@ -937,15 +938,55 @@ describe('CI acceptance contract', () => {
     }
   });
 
-  it('installs the core for named Herdr files only and passes it only to their runner', () => {
-    const job = workflow('test-files').jobs.run!;
-    const run = step(job, 'Run test files');
-    expectCoreInstallBefore(job, run);
-    expect(step(job, 'Install the pinned Linux core').if).toBe("steps.inputs.outputs.herdr == 'true'");
-    const commands = run.run!.split('\n').filter(line => line.includes('vitest'));
-    expect(commands).toHaveLength(2);
-    expect(commands[0]).not.toContain('SPIDER_HERDR_E2E_HC');
-    expect(commands[1]).toContain(` ${coreAssignment} node `);
+  it('runs named files on their CI runners and gives only Herdr the pinned core', () => {
+    const jobs = workflow('test-files').jobs;
+    const root = jobs.root!, herdr = jobs.herdr!;
+    const rootRun = step(root, 'Run test files'), herdrRun = step(herdr, 'Run test files');
+    expect(root['runs-on']).toBe(workflow('ci').jobs.test!['runs-on']);
+    expect(herdr['runs-on']).toBe(workflow('ci').jobs['herdr-acceptance']!['runs-on']);
+    expect(herdr.if).toBe("contains(inputs.files, 'packages/herdr/e2e/')");
+    expectCoreInstallBefore(herdr, herdrRun);
+    expect(root.steps.some(item => item.name === 'Install the pinned Linux core')).toBe(false);
+    expect(rootRun.run).not.toContain('SPIDER_HERDR_E2E_HC=');
+    expect(rootRun.run).toContain('-u SPIDER_HERDR_E2E_HC');
+    expect(herdrRun.run).toContain(` ${coreAssignment} node `);
+    expect(rootRun.run).toContain("workers=$(node --input-type=module -e \"import { prWorkers } from './scripts/selection/manifest.mjs'; console.log(prWorkers)\")");
+    expect(rootRun.run).toContain('--maxWorkers="$workers"');
+    for (const job of [root, herdr]) {
+      expect(step(job, 'Check inputs').run).toBe('bash scripts/ci/test-files-inputs.sh');
+      expect(step(job, 'Install SQLite CLI').run).toMatch(/^command -v sqlite3 \|\|/);
+    }
+    const afterCheck = root.steps.slice(root.steps.indexOf(step(root, 'Check inputs')) + 1);
+    for (const item of afterCheck) expect(item.if).toBe("steps.inputs.outputs.root == 'true'");
+  });
+
+  it('validates all named files before choosing either runner', () => {
+    const scratch = join(process.cwd(), '.spider/scratch');
+    mkdirSync(scratch, { recursive: true });
+    const dir = mkdtempSync(join(scratch, 'test-files-inputs-'));
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+    for (const file of ['packages/example/a.test.ts', 'packages/herdr/e2e/a.test.ts']) {
+      mkdirSync(join(dir, file, '..'), { recursive: true });
+      writeFileSync(join(dir, file), '');
+    }
+    const output = join(dir, 'output');
+    const check = (files: string, repeat = '1') => {
+      writeFileSync(output, '');
+      const result = spawnSync('bash', [resolve('scripts/ci/test-files-inputs.sh')], {
+        cwd: dir, env: { ...process.env, FILES: files, REPEAT: repeat, GITHUB_OUTPUT: output }, encoding: 'utf8',
+      });
+      return { result, output: readFileSync(output, 'utf8') };
+    };
+    const root = 'packages/example/a.test.ts', herdr = 'packages/herdr/e2e/a.test.ts';
+    for (const [files, outputValue] of [[root, 'true'], [herdr, 'false'], [`${root} ${herdr}`, 'true']]) {
+      const actual = check(files!);
+      expect(actual.result.status, actual.result.stderr).toBe(0);
+      expect(actual.output).toBe(`root=${outputValue}\n`);
+    }
+    for (const [files, repeat] of [['', '1'], [root, '6'], ['packages/example/a.ts', '1'],
+      ['packages/example/../a.test.ts', '1'], ['packages/example/missing.test.ts', '1'], [`${herdr} missing`, '1']]) {
+      expect(check(files!, repeat).result.status, `${files} ${repeat}`).not.toBe(0);
+    }
   });
 
   it('runs the named-input sweep on main pushes and for PR selection or policy changes', () => {
@@ -1117,9 +1158,14 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
   it('matches the shard matrix to the command and saves JSON timing reports from every shard', () => {
     const job = workflow('ci').jobs.test!;
     const matrix = job.strategy!.matrix;
-    expect(matrix.shard).toEqual(Array.from({ length: 6 }, (_, index) => index + 1));
+    expect(matrix.shard.length).toBeGreaterThan(0);
+    expect(matrix.shard).toEqual(Array.from({ length: matrix.shard.length }, (_, index) => index + 1));
+    expect(job['runs-on']).toBe(workflow('pr').jobs.tests!['runs-on']);
     const test = step(job, 'Test shard');
-    expect(test.run).toContain('node scripts/selection/run-root-shard.mjs "${{ matrix.shard }}/6"');
+    const command = /run-root-shard\.mjs "\$\{\{ matrix\.shard \}\}\/(\d+)" [^\n]+? (\d+)(?:\s|$)/.exec(test.run!);
+    expect(command).not.toBeNull();
+    expect(Number(command![1])).toBe(matrix.shard.length);
+    expect(Number(command![2])).toBe(prWorkers);
     expect(test.run).toContain('.spider/scratch/test-results/shard-${{ matrix.shard }}.json');
     for (const key of ['PI_SUBAGENT_CHILD', 'PI_SUBAGENT_RUN_ID', 'PI_SPIDER_DB_PATH', 'PI_SPIDER_SESSION_ID', 'SPIDER_HERDR_E2E', 'SPIDER_HERDR_APP_TESTS', 'SPIDER_HERDR_APP_E2E', 'XDG_RUNTIME_DIR']) expect(test.run).toContain(`-u ${key}`);
     const removal = step(job, 'Remove runner runtime directory');

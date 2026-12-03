@@ -12,7 +12,7 @@ const tests = ['packages/example/src/a.test.ts', 'packages/example/src/b.test.ts
 const selectionPath = '.spider/scratch/test-results/test-selection.json';
 const oldTest = 'packages/roam/src/__tests__/move-ports.test.ts';
 const ordinary = ['a', 'b', 'c', 'd', 'e'].map(name => `packages/example/src/${name}.test.ts`);
-const phasedGroups = [[oldTest, ordinary[4]], ...ordinary.slice(0, 4).map(file => [file])];
+const phasedGroups = [[oldTest], ...ordinary.slice(0, 3).map(file => [file]), ordinary.slice(3)];
 const legacyGroups = [...ordinary.slice(0, 4).map(file => [file]), [ordinary[4], oldTest]];
 const good = { result: 'success' };
 
@@ -49,6 +49,9 @@ function fixture(t, { phaseAware = true } = {}) {
     'run-exact.mjs', 'run-phases.mjs', 'run-root-shard.mjs', 'in-flight-reporter.mjs']) {
     put(`scripts/selection/${file}`, readFileSync(new URL(`./${file}`, import.meta.url)));
   }
+  // Keep the fixture's phase grouping independent of the production setting.
+  const manifest = readFileSync(new URL('./manifest.mjs', import.meta.url), 'utf8');
+  put('scripts/selection/manifest.mjs', manifest.replace(/^export const prWorkers = .*$/m, 'export const prWorkers = 4;'));
   put('scripts/selection/pr-timings.json', '{}');
   if (phaseAware) put('scripts/test-shards.ts', partitioner);
   const base = commit();
@@ -121,6 +124,7 @@ test('all PR shards and the audit receive one selection without transferring tes
   const matrix = workflow.jobs.tests;
   assert.deepEqual(matrix.needs, ['select']);
   assert.deepEqual(matrix.strategy.matrix.group, [1, 2, 3, 4, 5]);
+  assert.equal(matrix['runs-on'], parse(readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')).jobs.test['runs-on']);
   assert.equal(workflow.jobs.select.outputs.manifest, '${{ steps.selection.outputs.manifest }}');
   assert.equal(workflow.jobs.select.steps.find(step => step.id === 'selection').name, 'Select affected tests');
   for (const job of ['tests', 'save-selection']) {

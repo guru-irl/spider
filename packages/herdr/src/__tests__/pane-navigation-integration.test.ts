@@ -156,15 +156,13 @@ test('an expired or remote drop consumes intent without any placement effect', a
 });
 
 
-test('retained auxiliary Move opens its source-owned view then moves the acknowledged presentation', async () => {
-  const target = projectNavigation(snapshot()).find(target => target.kind === 'subagent')!;
-  const auxiliary = { ...presentation, id: 'aux-view', revision: 7, role: 'subagent' as const };
-  const pane = vi.fn(async (_request: unknown) => complete(auxiliary));
-  await moveTarget({ kind: 'subagent', navigation: target, pane: false }, { kind: 'tab', tab: 'tb2' }, { pane, spaces: snapshot().spaces, ipc: vi.fn(), movePlain: vi.fn() });
-  expect(pane.mock.calls.map(call => call[0])).toEqual([
-    expect.objectContaining({ op: 'open-auxiliary', sessionId: 'writer', generation: 'gen-1', view: { kind: 'subagent', runId: 'run-1' } }),
-    { op: 'move', presentationId: 'aux-view', expectedRevision: 7, slot: { space: 's1', tab: 'tb2', pane: null } },
-  ]);
+test.each(['subagent', 'console'] as const)('Move to tab refuses to open an unopened %s', async kind => {
+  const input = snapshot();
+  const target = projectNavigation(input).find(target => target.kind === kind)!;
+  expect(target).toMatchObject({ presentationId: null, action: { kind: 'pane', request: { op: 'open-auxiliary' } } });
+  const pane = vi.fn(async () => complete({ ...presentation, id: 'aux-view', role: 'subagent' as const }));
+  await expect(moveTarget({ kind: kind === 'console' ? 'command' : kind, navigation: target, pane: false }, { kind: 'tab', tab: 'tb2' }, { pane, spaces: input.spaces, ipc: vi.fn(), movePlain: vi.fn() })).rejects.toThrow('Open this view with Go to.');
+  expect(pane).not.toHaveBeenCalled();
 });
 test('drag never reports a pending placement as complete', async () => {
   const values = new Map(), store = { shared: (key: string) => values.get(key), setShared: (key: string, value: unknown) => values.set(key, value), now: () => 100 };

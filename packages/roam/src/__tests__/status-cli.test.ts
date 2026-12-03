@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import { migrate, openDb } from "@spider/db-core";
+import { bindSession, migrate, openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
@@ -504,6 +504,31 @@ it("shows safe inspection causes and legacy guidance in doctor and cached status
       expect(snapshot(root)).toEqual(before);
     }
   } finally { global.close(); }
+});
+
+it("lets the machine menu move a catalog session without a home row", async () => {
+  const root = fixture(); configure(root);
+  const global = openDb(join(root, "spider.db")), project = openDb(join(root, "project.db"));
+  try {
+    migrate(global, "global", { machineId: HUB, globalRoot: root });
+    migrate(project, "worktree", { machineId: HUB, globalRoot: root });
+    global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)").run(root, root, project.raw.name);
+    project.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES ('fresh','Fresh',1,?)").run(HUB);
+    bindSession(global, "fresh", root);
+    const out: string[] = [], err: string[] = [];
+    expect(await main(["roam", "status", "fresh", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
+    expect(err).toEqual([]);
+    const reply = JSON.parse(out.join(""));
+    expect(reply.sessions).toEqual([expect.objectContaining({ sessionId: "fresh", machineId: HUB, homeEpoch: 1, homeState: "running", status: null })]);
+    const source = readFileSync(new URL("../../../herdr/assets/agent-machine/roam-actions.js", import.meta.url), "utf8").replace(/export /g, "");
+    const create = new Function(`${source}; return createAgentRoamActions;`)();
+    const adapter = create({ version: 1, nodePath: "/node", roamCliPath: "/cli" }, async () => ({ code: 0, stdout: out.join("") }));
+    expect(await adapter.status("fresh")).toMatchObject({ kind: "ready", home: { id: HUB }, state: "running", epoch: 1,
+      machines: expect.arrayContaining([expect.objectContaining({ id: BOX, label: "box-1.invalid" })]) });
+    out.length = 0;
+    expect(await main(["roam", "status", "missing", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
+    expect(JSON.parse(out.join("")).sessions).toEqual([]);
+  } finally { project.close(); global.close(); }
 });
 
 it("a session status reads only the global store and that one session", async () => {

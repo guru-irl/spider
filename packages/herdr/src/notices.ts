@@ -93,7 +93,7 @@ export const HERDR_NOTICES: Readonly<Record<NoticeCode, Notice>> = {
   paneFull: { text: 'This tab has no free pane slot. The session still works. Close a pane and try again.', action: 'Close a pane' },
   paneProtected: { text: "Spider couldn't change this session pane because it is protected. The session still works.", action: null },
   viewerClosing: { text: 'The live viewer is still closing. The run is finished. Open the saved view again.', action: 'Open the saved view again' },
-  viewerExited: { text: 'The viewer stopped as it started. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.', action: 'Run doctor' },
+  viewerExited: { text: 'The viewer stopped while starting. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.', action: 'Run doctor' },
   runFinished: { text: 'This run has already finished. Open its saved view instead.', action: 'Open its saved view' },
   remoteFailed: { text: "Spider couldn't update a remote command in Herdr. The command may still be running. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.", action: '/herdr-setup' },
   remoteStart: { text: "Spider couldn't start the remote command. Your session and local commands still work. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.", action: '/herdr-setup' },

@@ -5,7 +5,7 @@ const messages = {
   'not-found': 'Owning session unavailable',
   'unknown-op': 'Run /reload to enable session reopening',
   'pane-timeout': 'Timed out opening the pane',
-  'viewer-exited': 'The viewer stopped as it started. Run doctor to check the install.',
+  'viewer-exited': 'The viewer stopped while starting',
   'The session pane was not acknowledged': 'Timed out opening the pane',
   'view-on-mac': 'This needs the Herdr app on this Mac',
   'This view is available on the Mac.': 'This needs the Herdr app on this Mac',

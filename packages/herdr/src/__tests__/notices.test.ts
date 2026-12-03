@@ -83,7 +83,7 @@ describe('Herdr notices', () => {
   });
 
   it.each([
-    ['viewer-exited', 'The viewer stopped as it started. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.'],
+    ['viewer-exited', 'The viewer stopped while starting. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.'],
     ['pane-not-owned', "Herdr couldn't open or move this pane. The session still works. Try again."],
     ['owner-unplaced', "Herdr couldn't find the session pane, so it couldn't open the viewer. The session still works. Open the session pane and try again."],
     ['owner-tab-changed', 'The session moved while Herdr was opening its pane. The session still works. Try opening the pane again.'],
@@ -99,7 +99,7 @@ describe('Herdr notices', () => {
 
   it('explains a viewer startup failure in the pane opener', () => {
     expect(describeOpenFailure({ ok: false, code: 'unavailable', message: 'viewer-exited' }))
-      .toBe('The viewer stopped as it started. Run doctor to check the install.');
+      .toBe('The viewer stopped while starting');
   });
 
   it('does not catalog the suppressed pane-removal diagnostic', () => {

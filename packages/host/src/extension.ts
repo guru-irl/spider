@@ -1097,6 +1097,15 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   let intercom: ReturnType<typeof registerIntercomOnce> | undefined;
   let intercomSessionNames: ReturnType<typeof registerIntercomSessionNames> | undefined;
   const sessionTargetName = (target: string) => intercomSessionNames?.lookup(target);
+  // Cards outlive their session. Pi retires the context after session_shutdown, then can
+  // still redraw the old transcript while /resume loads the next session or a signal quit
+  // stops. So the accent lookup keeps plain values, never the context.
+  let ownSession: { id: string; accent: string } | undefined;
+  hostPi.on("session_start", (_event, ctx) => {
+    const context = ctx as ExtensionContext;
+    ownSession = { id: sessionIdOf(context), accent: sessionAccent(context.sessionManager).hex };
+  });
+  hostPi.on("session_shutdown", () => { ownSession = undefined; });
   try {
     intercomSessionNames = registerIntercomSessionNames(activity.pi.events);
     const linkFactory = ports.linkIntercom ?? { hasConfig: hasV0IntercomConfig, create: createHostIntercomLink };
@@ -1113,13 +1122,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     } : undefined;
     if (!v0Configured) registerRoamIntercom(activity.pi, createHostIntercomPorts(admission));
     intercom = registerIntercomOnce(withIntercomCards(activity.pi, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
-      const ctx = activationContext;
       if (remote === true) return undefined;
-      if (ctx && id) {
-        const ownId = sessionIdOf(ctx);
-        // List rows marked [self] supply a disambiguated prefix rather than a full ID.
-        if (id === ownId || (remote === false && id.length >= 8 && ownId.startsWith(id))) return sessionAccent(ctx.sessionManager).hex;
-      }
+      const own = ownSession;
+      // List rows marked [self] supply a disambiguated prefix rather than a full ID.
+      if (own && id && (id === own.id || (remote === false && id.length >= 8 && own.id.startsWith(id)))) return own.accent;
       return intercomSessionNames?.accent(id ?? name ?? "");
     }), ports.intercomBroker, link,
       (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
@@ -1137,6 +1143,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     });
   }
   if (pi.registerCommand) registerAccentPicker(pi as unknown as ExtensionAPI, (ctx, hex) => {
+    if (ownSession) ownSession = { ...ownSession, accent: hex };
     intercom?.setAccent(hex);
     return herdr?.publishSessionAccent?.(ctx.sessionManager.getSessionId(), hex);
   });

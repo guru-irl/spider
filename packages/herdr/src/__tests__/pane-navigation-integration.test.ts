@@ -3,7 +3,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as childNavigation from '../../assets/agents/children.js';
-import { agentDisplayName, FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
+import { agentDisplayName, FEED_DISCONNECT_MS, parseFeed } from '../../assets/shared/feed.js';
+import { groupAgentsByMachine } from '../../assets/agents/grouping.js';
+import { disableUnavailableRemoteActions } from '../../assets/shared/pane-service-state.js';
+import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 import { projectPanePresentations } from '../../assets/shared/presentations.js';
 import { applyModPatches } from '../look/patches.js';
 import { pickerRows } from '../../assets/picker/model.js';
@@ -27,6 +30,91 @@ function snapshot(presentations: PanePresentation[] = [presentation], rows: Pane
     feeds: [], machines: [], contract: HerdrLabelContract, now: 100, completedHours: 24, completedRows: 50,
     paneSnapshot: { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, rows, presentations, machines: [], targetFacts: {} } } as NavigationSnapshot;
 }
+const movedHome = { machine: 'box-2.invalid', coreId: 'core-box-2' };
+const nextHome = { machine: 'box-3.invalid', coreId: 'core-box-3' };
+const localFocus = { kind: 'focus', pane: 'p-left' };
+function leftoverFeed(sessionId = 'moved', updatedAt = 90, coreId = 'core-local', lifecycle: 'closed' | 'live' = 'closed') {
+  const parsed = parseFeed(JSON.stringify({ ...emptyRunName, sessionId, updatedAt, lifecycle,
+    ...(lifecycle === 'closed' ? { closeReason: 'quit' } : {}), ipc: null,
+    owner: { ...emptyRunName.owner, sessionId, terminal: { ...emptyRunName.owner.terminal, coreId, address: 't-left', terminalId: 't-left' } },
+    runs: { rows: [], total: 0, truncated: false },
+  }));
+  if (!parsed) throw new Error('Invalid leftover feed fixture');
+  return parsed;
+}
+function leftoverSnapshot() {
+  const input = snapshot([], []);
+  input.agents = [{ ...input.agents[0], address: 't-left', pane: 'p-left', space: 's1', tab: 'tb1' }];
+  input.panes = [{ pane: 'p-left', terminal: 't-left', tab: 'tb1', cwd: null }];
+  input.terminals = [{ address: 't-left', parent: null, labels: {}, state: 'live', status: 'idle' }];
+  input.feeds = [leftoverFeed()];
+  input.paneSnapshot = { ...input.paneSnapshot!, sessionHomes: { moved: movedHome } };
+  return input;
+}
+function groupsFor(input: NavigationSnapshot) {
+  return groupAgentsByMachine(navigationAgents(input), input.terminals, input.contract, [{ name: movedHome.machine }]);
+}
+function groupWithPane(input: NavigationSnapshot) {
+  return groupsFor(input).find(group => group.members.some(member => member.pane === 'p-left'))?.machine;
+}
+
+test('a leftover native row groups by its session home but keeps local focus and no session action identity', () => {
+  const input = leftoverSnapshot();
+  const targets = projectNavigation(input);
+  expect(disableUnavailableRemoteActions(targets, true, input.coreId)).toMatchObject([
+    { terminal: 't-left', machine: null, sessionId: null, action: localFocus },
+  ]);
+  expect(groupWithPane(input)).toBe('box-2.invalid');
+});
+
+const localExecution = parsePaneTarget({ ...execution, address: 'core-local/t-left', terminalId: 't-left',
+  coreId: 'core-local', alias: null, machineId: null });
+const liveOwner = leftoverFeed('writer', 95, 'core-local', 'live').owner;
+test.each<[string, (input: NavigationSnapshot) => void]>([
+  ['a live feed on that terminal', input => { input.feeds = [...input.feeds, leftoverFeed('live', 80, 'core-local', 'live')]; }],
+  ['a presentation on that terminal', input => {
+    input.paneSnapshot = { ...input.paneSnapshot!, presentations: [parsePanePresentation({ ...presentation,
+      mode: 'native', proxy: null, target: localExecution })] };
+  }],
+  ['an inventory row on that terminal', input => {
+    input.paneSnapshot = { ...input.paneSnapshot!, rows: [parsePaneAgentRow({ ...row, owner: { ...liveOwner,
+      generation: row.generation }, target: localExecution, machineKey: 'core-local' })] };
+  }],
+  ['no home entry', input => { input.paneSnapshot = { ...input.paneSnapshot!, sessionHomes: { other: nextHome } }; }],
+  ['a feed from another core', input => { input.feeds = [leftoverFeed('moved', 90, 'core-other')]; }],
+  ['no snapshot', input => { input.paneSnapshot = null; }],
+])('the local group wins with %s, unlike the eligible leftover row', (_label, change) => {
+  const input = leftoverSnapshot();
+  change(input);
+  expect(groupWithPane(input)).toBeNull();
+  expect(groupWithPane(leftoverSnapshot())).toBe('box-2.invalid');
+});
+
+test('the newest closed feed wins even when its machine has no existing group', () => {
+  const input = leftoverSnapshot();
+  input.feeds = [leftoverFeed('newer', 95), ...input.feeds];
+  input.paneSnapshot = { ...input.paneSnapshot!, sessionHomes: { moved: movedHome, newer: nextHome } };
+  for (const feeds of [input.feeds, [...input.feeds].reverse()]) {
+    const group = groupsFor({ ...input, feeds }).find(item => item.id === 'machine:box-3.invalid');
+    expect(group?.members.map(member => member.address)).toEqual(['t-left']);
+  }
+  input.paneSnapshot = { ...input.paneSnapshot, sessionHomes: { moved: movedHome } };
+  expect(groupWithPane(input)).toBeNull();
+});
+
+test('moving the leftover row does not change availability or actions for inventory rows', () => {
+  const input = leftoverSnapshot();
+  input.paneSnapshot = { ...input.paneSnapshot!, rows: [row] };
+  const baseline = projectNavigation({ ...input, paneSnapshot: { ...input.paneSnapshot, sessionHomes: {} } });
+  const current = projectNavigation(input);
+  expect(current.filter(target => target.sessionId === 'writer')).toStrictEqual(baseline.filter(target => target.sessionId === 'writer'));
+  for (const target of disableUnavailableRemoteActions(current, true, input.coreId)) {
+    if (target.sessionId === 'writer') expect(target).toMatchObject({ action: null, disabledReason: 'Pane service unavailable; run doctor' });
+    else expect(target.action).toEqual(localFocus);
+  }
+  expect(groupWithPane(input)).toBe('box-2.invalid');
+});
+
 const complete = (p = presentation) => ({ status: 'complete' as const, reason: 'presented', presentation: p });
 
 test('box layout agent appears once and never focuses a remote pane', () => {

@@ -450,6 +450,20 @@ test('a native arrival stays Unplaced when its last verified tab was deleted', a
   expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'destination-missing' });
 });
 
+test.each(['parked', 'unslotted'] as const)('an outbound proxy stays Unplaced when a %s native pane has a deleted saved tab', async source => {
+  const f = await movedSession({ missingTab: true });
+  const previous = nativeAgent();
+  await f.runtime.store.update(state => ({ ...state, presentations: [{ ...previous,
+    visibility: source === 'parked' ? 'parked' : 'visible',
+    slot: source === 'parked' ? { space: 'work' as never, tab: 'remembered' as never, pane: 'old-native' as never } : null,
+  }] }));
+  await f.runtime.createService().reconcile();
+  expect(f.ls().spaces.find(space => space.id === 'work')?.tabs).toEqual([]);
+  expect(f.observedDisplay()).toBeNull();
+  expect(f.hc.run).not.toHaveBeenCalled();
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'destination-missing' });
+});
+
 test('a returned session attaches without leaving a waiting pane on the installed app', async () => {
   const f = await movedSession({ native: true });
   await f.runtime.createService().reconcile();

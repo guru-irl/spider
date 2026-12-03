@@ -281,7 +281,7 @@ it.each([false, true])("public Start finishes a pending arrival without changing
   expect(f.launches).toEqual([arrivalBox, arrivalBox]);
 });
 
-it("waits without launching until the linked project session row arrives", async () => {
+it.each(["its own", "another"] as const)("waits without launching until the linked project session row arrives with %s origin", async origin => {
   const createRuntime = local.createLocalRuntime;
   const f = await contextRelocateFixture();
   await f.runtime.homes.initialize(arrivalSession, mac);
@@ -326,10 +326,17 @@ it("waits without launching until the linked project session row arrives", async
         watching.promise.then(() => ({ status: "waiting", launches: [...launches] })),
       ]);
       expect(beforeRow).toEqual({ status: "waiting", launches: [] });
+      const arrivedOrigin = origin === "its own" ? row.origin_machine : arrivalBox;
+      if (origin === "another") expect(arrivedOrigin).not.toBe(row.origin_machine);
       f.boxStore(placement.stores[0], db => db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,?,?)")
-        .run(arrivalSession, row.started_at, row.origin_machine));
-      expect(await started).toEqual({ ok: true, value: { terminal: "fixture-terminal" } });
-      expect(launches).toEqual(["launched"]);
+        .run(arrivalSession, row.started_at, arrivedOrigin));
+      if (origin === "its own") {
+        expect(await started).toEqual({ ok: true, value: { terminal: "fixture-terminal" } });
+        expect(launches).toEqual(["launched"]);
+      } else {
+        expect(await started).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+        expect(launches).toEqual([]);
+      }
     } finally { expire?.(); await started; }
   });
 });

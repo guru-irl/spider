@@ -11,7 +11,7 @@ import { indexPaneNavigation, projectNavigation } from '../../assets/shared/navi
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { assignSpaceIdentities } from '../../assets/shared/look.js';
 import { italicName } from '../../assets/shared/italic.js';
-import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
+import { agentDisplayName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 
 const source = resolve('packages/herdr/assets/picker/main.js');
@@ -100,15 +100,15 @@ function host(options: { checking?: boolean; configured?: boolean; config?: 'pro
     const entries = state.feeds.map((item: any) => ({ source: item.sessionId, stamp: item.generation, updatedAt: Date.now() }));
     return { ok: true, json: async () => ({ version: 1, entries, changes: state.feeds.map((item: any) => ({ source: item.sessionId, stamp: item.generation, feed: item })), errors: [] }) };
   };
-  const api = { ...kit, ...base, ...paneServiceState, svg: (path: string) => Object.assign(kit.svg(), { svgPath: path }), InputState: inputState, Input: { new: () => Object.assign(kit.div(), { inputElement: true }) }, herdr, fetch, pickerRows, selectPickerRow, projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, assignSpaceIdentities, italicName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService };
+  const api = { ...kit, ...base, ...paneServiceState, svg: (path: string) => Object.assign(kit.svg(), { svgPath: path }), InputState: inputState, Input: { new: () => Object.assign(kit.div(), { inputElement: true }) }, herdr, fetch, pickerRows, selectPickerRow, projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, assignSpaceIdentities, italicName, agentDisplayName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService };
   const body = (options.pickerSource ?? readFileSync(source, 'utf8')).replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace(/export default class Picker/, 'class Picker').replace(/export class Picker/, 'class Picker').replace(/export default Picker;?/g, '');
   const Picker = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${body}; return Picker;`)(api);
   const view = new Picker(); view.init({}, cx);
   return { view, cx, state, calls, inputs, timers, watches, config, herdr };
 }
 
-function sourceSnapshot(name: string | null) {
-  const target = { coreId: 'remote-core', terminalId: 'remote-owner', address: 'remote-core/remote-owner', createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-generation', homeEpoch: 1, runId: null, consoleId: null, name, cwd: '/project' };
+function sourceSnapshot(name: string | null, cwd: string | null = '/project') {
+  const target = { coreId: 'remote-core', terminalId: 'remote-owner', address: 'remote-core/remote-owner', createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-generation', homeEpoch: 1, runId: null, consoleId: null, name, cwd };
   return { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, presentations: [], rows: [{ sessionId: target.sessionId, generation: target.generation, owner: { terminal: { address: target.address } }, target, name, status: 'working', machineKey: 'box-1.invalid', updatedAt: Date.now(), children: [{ runId: 'remote-child', name: 'Source child', status: 'working' }], consoles: [], unavailableReason: null }] };
 }
 
@@ -262,17 +262,28 @@ it('0.1.16 keeps the picker usable when a pane snapshot has malformed children',
   } finally { await h.view.close(); }
 });
 
-it('hides an unnamed source owner and its children rather than using a generic agent name', async () => {
-  const h = host({ feeds: [] });
+it.each(['base', 'installed'] as const)('shows a folder-named source owner and its child in the %s picker', async variant => {
+  const h = host({ feeds: [], ...(variant === 'installed' ? { configured: true, pickerSource: patchedPickerSource('0.1.18') } : {}) });
   h.state.paneSnapshot = sourceSnapshot(null);
   try {
     await h.view.ready;
-    expect(text(h.view.render())).not.toContain('Agent');
-    expect(text(h.view.render())).not.toContain('Source child');
-    h.state.paneSnapshot.rows[0].name = 'Source writer';
-    await h.view.refresh();
-    expect(text(h.view.render())).toContain('Source writer');
-    expect(text(h.view.render())).toContain('Source child');
+    await h.view.paneService?.refresh();
+    const labels = text(h.view.render());
+    expect.soft(labels).toContain('project');
+    expect.soft(labels).toContain('Source child');
+    expect(labels).not.toContain('Agent');
+  } finally { await h.view.close(); }
+});
+
+it('hides an unnamed source owner and its child without a verified folder', async () => {
+  const h = host({ feeds: [] });
+  h.state.paneSnapshot = sourceSnapshot(null, null);
+  try {
+    await h.view.ready;
+    const labels = text(h.view.render());
+    expect(labels).toContain('Work');
+    expect(labels).not.toContain('Agent');
+    expect(labels).not.toContain('Source child');
   } finally { await h.view.close(); }
 });
 
@@ -494,16 +505,20 @@ it('uses only display labels on an initial feed failure and restores feed names 
   } finally { vi.restoreAllMocks(); await h.view.close(); }
 });
 
-it('hides an unnamed feed owner and its children until a display name is available', async () => {
+it('shows a folder-named feed owner and its child until a display name is available', async () => {
   const value = feed(); (value.owner as any).name = null;
+  value.owner.cwd = '/fixture/feed-project';
   (value.runs.rows as any[]).push({ id: 'run-a', ownerSessionId: 'session', name: 'Child', status: 'running', childMode: 'rpc', canSteer: true, startedAt: Date.now(), finishedAt: null, viewer: null, result: null }); value.runs.total = 1;
-  const h = host({ feeds: [value] }); h.state.agents[0].title = 'π - raw terminal title'; await h.view.ready;
-  expect(text(h.view.render())).not.toContain('π - raw terminal title');
-  expect(text(h.view.render())).not.toContain('Child');
-  h.state.terms[0].labels['spider.display-name'] = 'Linter';
-  expect(text(h.view.render())).toContain('Linter');
-  expect(text(h.view.render())).toContain('Child');
-  await h.view.close();
+  const h = host({ feeds: [value] }); h.state.agents[0].title = '';
+  try {
+    await h.view.ready;
+    const labels = text(h.view.render());
+    expect.soft(labels).toContain('feed-project');
+    expect.soft(labels).toContain('Child');
+    h.state.terms[0].labels['spider.display-name'] = 'Linter';
+    expect(text(h.view.render())).toContain('Linter');
+    expect(text(h.view.render())).toContain('Child');
+  } finally { await h.view.close(); }
 });
 
 it('keeps the current tab as the default after an initial spaces-only frame', async () => {

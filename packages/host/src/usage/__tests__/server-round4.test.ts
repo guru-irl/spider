@@ -103,7 +103,7 @@ it("cold start advertises intent before entering an occupied launch guard", asyn
 it("a stalled newer marker over the full launch deadline mints zero bootstrap nonces", async () => {
   const { h, f } = await setup(); await launched(f); isolate(f);
   // Finish the real executable probe before the clock starts advancing to pending timers.
-  await runtime.usableUsageNode(Infinity);
+  await expect(runtime.usableUsageNode(Infinity)).resolves.toBe(true);
   await marker(f, h.NEW_BUILD);
   const request = vi.spyOn(http, "request");
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });

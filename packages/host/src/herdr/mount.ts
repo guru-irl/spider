@@ -23,7 +23,7 @@ import { createAppClient } from '@spider/herdr/client/app';
 import { parseHerdrConfig } from '@spider/herdr/config';
 import { registerHerdrStatusContribution } from '@spider/herdr/status/register';
 import { publishSessionFeed, publishSessionHeartbeat, sessionFeedWritePending, coalesceFeedWrites } from '@spider/herdr/feed/publisher';
-import { FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
+import { agentDisplayName, FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
 import { startSessionEndpoint, type SessionEndpoint, type SessionEndpointPorts } from '@spider/herdr/feed/ipc-server';
 import { createAuxiliaryPanes, type AuxiliaryPaneActor } from '@spider/herdr/jobs/placement';
 import { openRemoteObserver, type ObserverHandle } from '@spider/herdr/jobs/observer';
@@ -324,7 +324,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       try {
         const store = new RunStore(db), run = store.get(id), parent = run?.parent_run_id ? store.get(run.parent_run_id) : undefined;
         const activeName = owner?.sessionId === o.sessionId && owner.generation === o.generation ? owner.name : o.name;
-        const parentName = parent?.session_id === o.sessionId ? parent.name || parent.id : activeName || 'Agent';
+        const parentName = parent?.session_id === o.sessionId ? parent.name || parent.id : agentDisplayName(activeName, null, o.cwd);
         const recorded = db.prepare(RECORDED_TRANSCRIPT_QUERY).get(id, o.sessionId) as { payload: string | null } | undefined;
         let directory: string | undefined;
         if (!recorded) directory = join(sessionTranscriptRoot(o), 'subagent-sessions', id);

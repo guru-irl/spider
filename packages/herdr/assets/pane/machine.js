@@ -43,14 +43,23 @@ export function paneTargetFacts(pane, presentations, targetFacts) {
   return facts;
 }
 
+// This helper is also installed on its own. Match shared/feed.js's agentDisplayName cwd rule.
+function proxyFolderName(cwd) {
+  if (!cwd) return 'Agent';
+  const separator = /^[A-Za-z]:[\\/]|^\\\\/.test(cwd) ? /[\\/]+/ : /\/+/;
+  return cwd.split(separator).filter(Boolean).at(-1) || cwd[0];
+}
+
 export function resolvePaneHeaderFacts(pane, presentations, targetFacts, localMachineName) {
   const machine = paneMachineFact(pane, presentations, localMachineName);
   const item = panePresentation(pane, presentations);
   const isProxy = proxyKind(pane.labels) || presentations.some(row => row.mode === 'proxy' && row.proxy === pane.address && pane.address !== null);
   if (!isProxy) return { name: pane.nativeTitle, status: pane.nativeStatus, cwd: pane.nativeCwd, machine };
   const facts = paneTargetFacts(pane, presentations, targetFacts);
-  const title = facts?.title || item?.target.name || (item?.role === 'shell' ? 'Terminal' : 'Agent');
-  const name = /^\u03c0 - (.+) - [^/]*$/.exec(title)?.[1] ?? title;
+  const title = facts?.title || item?.target.name;
+  const name = title ? /^\u03c0 - (.+) - [^/]*$/.exec(title)?.[1] ?? title
+    : item?.role === 'shell' ? 'Terminal'
+    : item?.role === 'agent' ? proxyFolderName(facts?.currentCwd || item.target.cwd) : 'Agent';
   return { name, status: facts?.status ?? null, cwd: facts?.currentCwd ?? null, machine };
 }
 

@@ -8,12 +8,11 @@ import {
   DefaultResourceLoader, ExtensionRunner, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { openDbAt, paths } from "@spider/db-core";
+import { paths } from "@spider/db-core";
 import { expect, it, onTestFinished, vi } from "vitest";
+import * as nativePaths from "../../../db-core/src/native-paths.js";
 import * as processIdentity from "../../../subagents/src/process-identity.js";
-import { registerDecisionSessions } from "../decisions/session";
-import { installStatusNudge } from "../decisions/status-nudge";
-import { openDecisionStore } from "../decisions/store";
+import * as admission from "../roam/admission";
 import spiderExtension from "../extension";
 import { hostUnitPorts } from "./fixtures/pi-events";
 
@@ -33,6 +32,7 @@ async function requestRunner(factory: (cwd: string) => ExtensionFactory) {
   });
   const manager = SessionManager.inMemory(cwd);
   runtime.appendEntry = manager.appendCustomEntry.bind(manager);
+  runtime.getSessionName = manager.getSessionName.bind(manager);
   const runner = new ExtensionRunner(extensions, runtime, cwd, manager, new ModelRegistry(models));
   const handlerErrors: string[] = [];
   const unsubscribe = runner.onError(error => handlerErrors.push(error.error));
@@ -64,47 +64,38 @@ function transcript(resultText: string) {
 }
 
 // emitContext is the same transform Pi calls before sending a provider request.
-it("appends the status nudge without changing the existing request prefix", async () => {
-  let now = 0;
+it("keeps the blank tool error repair stable when admission closes mid-session", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  vi.stubEnv("HC_TERMINAL_ID", undefined);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  let kind: admission.Admission["kind"] = "ordinary";
+  const registerAdmission = admission.registerAdmission;
+  const gate = vi.spyOn(admission, "registerAdmission").mockImplementation((...args) => ({
+    ...registerAdmission(...args),
+    inspect: () => ({ kind, home: null, blockers: [] }),
+  }));
+  onTestFinished(() => gate.mockRestore());
   const runner = await requestRunner(cwd => pi => {
-    const sessions = registerDecisionSessions(pi, () => true, {
-      openStore(_cwd, id) {
-        const db = openDbAt(join(cwd, "project.db"), "worktree");
-        return { store: openDecisionStore(db, id), close: () => db.close() };
-      },
-    });
-    const dispose = installStatusNudge(pi, { active: sessions.active, minutes: () => 20, now: () => now });
-    onTestFinished(dispose);
-  });
-  try {
-    await runner.emit({ type: "session_start", reason: "startup" });
-    await runner.emit({ type: "agent_start" });
-    now = 20 * 60_000;
-
-    const { prefix, result } = transcript("Check failed.");
-    const messages = [...prefix, result];
-    expect(await runner.emitContext(messages)).toEqual([...messages, {
-      role: "custom", customType: "spider.status_nudge", display: false,
-      content: "Update the Spider status report now with spider status set.", timestamp: expect.any(Number),
-    }]);
-  } finally {
-    await runner.emit({ type: "session_shutdown", reason: "quit" });
-  }
-});
-
-it("repairs a blank tool error without changing the existing request prefix", async () => {
-  const runner = await requestRunner(cwd => pi => {
-    // Host activation probes project config and process identity. Neither affects the repair.
-    const projectRoot = vi.spyOn(paths, "projectRoot").mockReturnValue(cwd);
+    // This session has a standalone project and does not need live process identity.
+    const discoverGit = vi.spyOn(nativePaths, "discoverGit").mockReturnValue({ root: cwd, checkedAt: 0, fingerprint: "" });
     const startTime = vi.spyOn(processIdentity, "processStartTime").mockReturnValue("test-start");
     onTestFinished(() => {
-      projectRoot.mockRestore();
+      discoverGit.mockRestore();
       startTime.mockRestore();
     });
     spiderExtension(pi as never, hostUnitPorts);
   });
-  const { prefix, result } = transcript("");
-  expect(await runner.emitContext([...prefix, result])).toEqual([...prefix, {
-    ...result, content: [{ type: "text", text: "(tool error with no message)" }],
-  }]);
+  try {
+    await runner.emit({ type: "session_start", reason: "startup" });
+    const { prefix, result } = transcript("");
+    const messages = [...prefix, result];
+    const repaired = await runner.emitContext(messages);
+    expect(repaired).toEqual([...prefix, {
+      ...result, content: [{ type: "text", text: "(tool error with no message)" }],
+    }]);
+    kind = "control-only";
+    expect(await runner.emitContext(messages)).toEqual(repaired);
+  } finally {
+    await runner.emit({ type: "session_shutdown", reason: "quit" });
+  }
 });

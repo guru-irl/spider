@@ -42,6 +42,31 @@ it('groups nonadjacent agents once per machine, including idle machines', () => 
   expect(agents.map(member => member.address)).toEqual(['box-2.invalid/a', 'local-a', 'box-1.invalid/a', 'box-2.invalid/b', 'box-3.invalid/a']);
 });
 
+it('puts this machine first, then connected machines, then the rest by name', () => {
+  const snapshot = [
+    { name: 'box-4.invalid', state: 'connected' },
+    { name: 'box-5.invalid', state: 'disconnected' },
+    { name: null, state: 'disconnected' },
+    { name: 'box-3.invalid', state: 'unknown' },
+    { name: 'box-1.invalid', state: 'needs-login' },
+    { name: 'box-2.invalid', state: 'connected' },
+  ];
+  const groups = groupAgentsByMachine([], [], HerdrLabelContract, snapshot, undefined, 'desk-fixture',
+    (machine: string | null) => machineConnection(machine, snapshot));
+
+  expect(groups.map(group => group.machine)).toEqual([
+    null, 'box-2.invalid', 'box-4.invalid', 'box-1.invalid', 'box-3.invalid', 'box-5.invalid',
+  ]);
+});
+
+it('keeps name order after this machine when no connection lookup is supplied', () => {
+  const groups = groupAgentsByMachine([], [], HerdrLabelContract, [
+    { name: 'box-2.invalid' }, { name: null }, { name: 'box-1.invalid' },
+  ]);
+
+  expect(groups.map(group => group.machine)).toEqual([null, 'box-1.invalid', 'box-2.invalid']);
+});
+
 it('attributes a local roaming proxy to its remote owner', () => {
   const proxy = agent('proxy');
   const labelled = terminal('proxy', { 'spider.kind': 'roam-proxy', 'spider.machine': 'box-1.invalid', 'spider.owner-terminal': 'box-2.invalid/owner' });

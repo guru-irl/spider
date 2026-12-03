@@ -203,6 +203,24 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
 
 for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
   for (const presented of [false, true]) {
+    it(`${version} ${presented ? 'B' : 'A'}: moves a newly connected machine up on the next render`, async ({ onTestFinished }) => {
+      const test = fixture(version, { presented });
+      onTestFinished(() => test.view.close());
+      const headings = (root: unknown) => all(root).map(node => node.id).filter(id => id?.startsWith('machine:'));
+      await test.ready();
+      const before = test.view.render(test.cx);
+      expect(byId(before, 'machine-reconnect-box-2.invalid')).toBeDefined();
+
+      test.inventory.find(machine => machine.name === 'box-2.invalid')!.state = 'connected';
+      await test.ready();
+      const after = test.view.render(test.cx);
+      expect(byId(after, 'machine-reconnect-box-2.invalid')).toBeUndefined();
+      expect({ before: headings(before), after: headings(after) }).toEqual({
+        before: ['machine:', 'machine:box-1.invalid', 'machine:box-4.invalid', 'machine:box-2.invalid', 'machine:box-3.invalid', 'machine:box-5.invalid'],
+        after: ['machine:', 'machine:box-1.invalid', 'machine:box-2.invalid', 'machine:box-4.invalid', 'machine:box-3.invalid', 'machine:box-5.invalid'],
+      });
+    });
+
     it(`${version} ${presented ? 'B' : 'A'}: interleaved spaces render once and preserve navigation order`, async () => {
       const orders: string[][] = [];
       const test = fixture(version, { presented, ports: {

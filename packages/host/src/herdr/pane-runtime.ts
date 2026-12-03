@@ -22,6 +22,8 @@ import { invokeCli as invokeAppCli } from '../../../herdr/src/client/cli-transpo
 import { isCoreAvailable } from '../../../herdr/src/client/liveness.js';
 import { HerdrError, object } from '../../../herdr/src/client/parse.js';
 import { observeFeedWriter } from '../../../herdr/src/feed/writer.js';
+import { MAX_FEED_BYTES, readPrivateText } from '../../../herdr/src/feed/publisher.js';
+import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import type { CoreIdentity, HcClient, HerdrConfig, MachineName, Owner, OwnerPlacement, RunId, ConsoleId, TerminalAddress, TerminalHandle } from '../../../herdr/src/contracts.js';
 import { createPresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliary.js';
 import { readAppPaneCapabilities } from '../../../herdr/src/panes/capabilities.js';
@@ -480,10 +482,20 @@ export function createPaneRuntime(input: {
       const target = presentation.target;
       if (!target.sessionId || !target.generation) return terminalEnded;
       if (!terminalEnded) {
-        if (target.alias !== null || target.coreId !== (await identity()).coreId) return false;
-        // A shell can outlive pi. A missing or live writer is not evidence of exit.
-        const writer = await observeFeedWriter(join(config.globalRoot, 'herdr'), target.sessionId);
-        if (writer.kind !== 'dead' || writer.generation !== target.generation) return false;
+        if (target.alias !== null) return false;
+        const core = await identity();
+        if (target.coreId !== core.coreId) return false;
+        const feedRoot = join(config.globalRoot, 'herdr');
+        const writer = await observeFeedWriter(feedRoot, target.sessionId);
+        if (writer.kind === 'unknown' || writer.generation !== target.generation) return false;
+        // Pi stays alive on replacement. Only its exact closed feed proves the old session ended.
+        if (writer.kind === 'alive') {
+          const feed = await readPrivateText(join(feedRoot, 'sessions', target.sessionId, 'session.json'), MAX_FEED_BYTES).then(parseFeed, () => null);
+          if (!feed || feed.lifecycle !== 'closed' || feed.closeReason !== 'replaced' || feed.sessionId !== target.sessionId || feed.generation !== target.generation) return false;
+          const terminal = feed.owner.terminal;
+          if (terminal.coreId !== core.coreId || terminal.socket !== core.socket || terminal.sessionNamespace !== core.sessionNamespace || terminal.terminalId !== target.terminalId ||
+            (String(terminal.address) !== target.terminalId && terminal.address !== `${core.coreId}/${target.terminalId}`)) return false;
+        }
       }
       const db = openDbReadOnly(join(config.globalRoot, 'spider.db'), { busyTimeoutMs: 100 });
       let home: { state?: string | null } | undefined;

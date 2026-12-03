@@ -9,6 +9,9 @@ import { join } from 'node:path';
 import { openDbAt } from '@spider/db-core';
 import * as hcModule from '@spider/herdr/client/hc';
 import * as processIdentity from '../../../subagents/src/process-identity.js';
+import { detachForReload, registerChild } from '../../../subagents/src/coordinators.js';
+import { emitStatus } from '../../../subagents/src/run-events.js';
+import { RunStore } from '../../../subagents/src/run-store.js';
 import * as hostPorts from '../herdr/ports.js';
 import * as jobHandoff from '@spider/herdr/jobs/handoff';
 import { createClientFixture } from '../../../herdr/src/__tests__/testutil.js';
@@ -67,7 +70,7 @@ async function fixture(options: { admitted?: () => boolean; stopRequested?: () =
   const feedPath = join(globalRoot, 'herdr/sessions/owner-session/session.json');
   const feed = JSON.parse(await readFile(feedPath, 'utf8'));
   const presence = createProcessPresence(join(globalRoot, 'herdr'));
-  return { mount, emit, feedPath, errors, feed, presence, config, h };
+  return { mount, emit, feedPath, errors, feed, presence, config, h, dbPath };
 }
 
 it.each(['new', 'resume', 'fork'] as const)('closes the old feed once on %s after host preparation', async reason => {
@@ -79,6 +82,34 @@ it.each(['new', 'resume', 'fork'] as const)('closes the old feed once on %s afte
   expect(feed).toMatchObject({ sessionId: before.sessionId, generation: before.generation, revision: before.revision + 1, lifecycle: 'closed', closeReason: 'replaced', ipc: null });
   await f.emit('session_shutdown', { reason });
   expect(await readFile(f.feedPath, 'utf8')).toBe(text);
+  expect(f.errors).toEqual([]);
+});
+
+async function runningChild(f: Awaited<ReturnType<typeof fixture>>, cancel: (store: RunStore, id: string) => void) {
+  const sessionId = f.mount.owner()!.sessionId;
+  const db = openDbAt(f.dbPath, 'worktree'), store = new RunStore(db);
+  onTestFinished(async () => { try { await detachForReload(sessionId, { durableOnly: true }); } finally { db.close(); } });
+  const { id } = store.create({ sessionId, agent: 'worker' });
+  store.start(id);
+  const kill = () => cancel(store, id);
+  registerChild(sessionId, id, { pid: 0, wait: () => new Promise(() => {}), detach() {}, kill, killAsync: async () => kill() });
+  emitStatus(db, { runId: id, sessionId, status: 'running' });
+  await f.mount.drainRoamFeeds!();
+  const readFeed = async () => JSON.parse(await readFile(f.feedPath, 'utf8'));
+  expect((await readFeed()).runs.rows).toMatchObject([{ id, status: 'running' }]);
+  return { sessionId, id, store, readFeed };
+}
+
+it.each(['new', 'resume', 'fork'] as const)('saves the cancelled child in the final feed on %s', async reason => {
+  const f = await fixture();
+  const { sessionId, id, store, readFeed } = await runningChild(f, (store, id) => { store.cancel(id); });
+
+  // Host runs these in this order; the real child coordinator commits cancellation.
+  await f.mount.prepareSessionReplacement!();
+  await detachForReload(sessionId, { durableOnly: true });
+  await f.emit('session_shutdown', { reason });
+  expect(store.get(id)?.status).toBe('cancelled');
+  expect(await readFeed()).toMatchObject({ lifecycle: 'closed', closeReason: 'replaced', runs: { rows: [{ id, status: 'cancelled' }] } });
   expect(f.errors).toEqual([]);
 });
 
@@ -124,6 +155,24 @@ it('publishes one final closed feed without IPC when the session quits', async (
   expect(existsSync(f.feed.ipc.address)).toBe(false); expect(await f.presence.list()).toEqual([]);
   await f.emit('session_shutdown', { reason: 'quit' });
   expect(await readFile(f.feedPath, 'utf8')).toBe(text);
+  expect(f.errors).toEqual([]);
+});
+
+it('saves the cancelled child on quit without another live feed update', async () => {
+  // Hold periodic refreshes. The durable child update has no local status event.
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const f = await fixture();
+  const { sessionId, id, store, readFeed } = await runningChild(f, (store, id) => { store.finish(id, { status: 'cancelled' }); });
+  const before = await readFeed();
+  await f.mount.prepareSessionQuit!();
+  await detachForReload(sessionId, { durableOnly: true });
+  expect(store.get(id)?.status).toBe('cancelled');
+  expect(await readFeed()).toEqual(before);
+
+  await f.emit('session_shutdown', { reason: 'quit' });
+  expect(await readFeed()).toMatchObject({ lifecycle: 'closed', closeReason: 'quit', revision: before.revision + 1, ipc: null,
+    runs: { rows: [{ id, status: 'cancelled' }], total: 1, truncated: false } });
   expect(f.errors).toEqual([]);
 });
 

@@ -14,6 +14,7 @@ import { projectPanePresentations } from '../../assets/shared/presentations.js';
 import { applyModPatches } from '../look/patches.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 import * as moves from '../../assets/agents/move.js';
+// @ts-expect-error Herdr loads this asset directly; it has no TypeScript declaration.
 import { createMoveDisplays, movePopupBounds, selectMoveRows } from '../../assets/shared/move-progress.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
 import * as grouping from '../../assets/agents/grouping.js';

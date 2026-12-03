@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 
+import { utf8Size } from './feed.js';
+
+const plainObject = value => {
+  if (value === null || typeof value !== 'object') return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
+// Match paneId and paneText in the Node-only panes/codec.ts.
+const paneId = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value);
+const machineName = value => typeof value === 'string' && value.length > 0
+  && !/[\x00-\x1f\x7f-\x9f]/.test(value) && utf8Size(value) <= 16384;
+
+function validSessionHomes(homes) {
+  if (!plainObject(homes)) return false;
+  const entries = Object.entries(homes);
+  return entries.length <= 128 && entries.every(([id, home]) => paneId(id) && plainObject(home)
+    && Object.keys(home).length === 2 && Object.hasOwn(home, 'machine') && Object.hasOwn(home, 'coreId')
+    && machineName(home.machine) && paneId(home.coreId));
+}
+
 // The wire envelope is checked by requestPaneService. Validate the fields used
 // by the shared presentation projection before accepting a new authority.
 function validateSnapshot(snapshot) {
@@ -14,6 +34,9 @@ function validateSnapshot(snapshot) {
       && (row.unavailableReason ? row.target === null : target(row.target) && object(row.owner?.terminal) && typeof row.owner.terminal.address === 'string'))
     || !snapshot.presentations.every(presentation => object(presentation) && typeof presentation.id === 'string'
       && typeof presentation.revision === 'number' && target(presentation.target))) throw new Error('Invalid pane snapshot');
+  if (!Object.hasOwn(snapshot, 'sessionHomes') || validSessionHomes(snapshot.sessionHomes)) return snapshot;
+  const { sessionHomes, ...rest } = snapshot;
+  return rest;
 }
 
 /** Keep the last validated snapshot; a failed request never selects native mode. */
@@ -32,11 +55,11 @@ export function createPaneServiceState(config, { exec, timer, request, index, re
     pending = (async () => {
       let timeout;
       try {
-        const snapshot = await Promise.race([
+        const reply = await Promise.race([
           request(config, (program, args, options) => exec(program, args, { ...options, timeout: refreshMs }), { op: 'snapshot' }),
           new Promise((_, reject) => { timeout = timer.every(refreshMs, () => reject(new Error('Pane service timed out'))); }),
         ]);
-        validateSnapshot(snapshot);
+        const snapshot = validateSnapshot(reply);
         const parsed = index(snapshot);
         if (closed) return;
         current = { snapshot, index: parsed }; lastSuccess = Date.now(); failures = 0; retryAt = lastSuccess + refreshMs;

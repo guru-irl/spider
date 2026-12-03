@@ -7,30 +7,34 @@ import { createPresentationApp, presentationAppCommand, presentationRows, requir
 describe('cross-machine presentation fixtures', () => {
   it('reserves an explicit mod slot without launching an execution terminal', async () => {
     const calls: readonly string[][] = [];
-    const app = createPresentationApp(async args => { (calls as string[][]).push([...args]); return { address: 't1' }; });
+    const app = createPresentationApp(async args => { (calls as string[][]).push([...args]); return args[0] === 'ls' ? { terminals: [] } : { address: 't1' }; });
     const space = await app('space.new', { name: 'Work', folder: '/home/example', argv: ['/bin/cat'] });
     const slot = await app('tab.new', { space: space.space, mod: 'spider-pane-waiting', props: { operationId: 'open-1' } });
     const world = await app('ls', {});
-    expect(world.spaces[0].tabs[1].panes).toEqual([{ id: slot.pane, mod: 'spider-pane-waiting', props: { operationId: 'open-1' } }]);
+    expect(world.spaces[0].tabs[1]).toMatchObject({ id: slot.tab });
+    expect(world.spaces[0].tabs[1]).not.toHaveProperty('panes');
     expect(world.spaces[0].tabs[1].terminals).toEqual([]);
     expect(calls.filter(args => args[0] === 'run')).toHaveLength(1);
   });
   it('adopts one local proxy beside the captured anchor and refuses a remote app pane', async () => {
-    const app = createPresentationApp(async args => args[0] === 'run' ? { address: 't1' } : { state: 'live', address: args[1] });
+    const app = createPresentationApp(async args => args[0] === 'run' ? { address: 't1' } : args[0] === 'ls' ? { terminals: [] } : { state: 'live', address: args[1] });
     const created = await app('space.new', { name: 'Work', argv: ['/bin/cat'] });
     const split = await app('pane.split', { pane: created.pane, direction: 'down', mod: 'spider-pane-waiting', props: { operationId: 'split-1' } });
     await app('pane.focus', { pane: split.pane });
-    await app('terminal.keep', { terminal: 'proxy-1', place: 'right' });
+    expect(await app('terminal.keep', { terminal: 'proxy-1', place: 'right' })).toMatchObject({ pending: true });
+    expect((await app('status', {})).focused_pane).toBe(split.pane);
+    expect(presentationRows(await app('ls', {}) as PresentationDocument).filter(row => row.terminal === 'proxy-1')).toHaveLength(1);
     await app('terminal.keep', { terminal: 'proxy-1', place: 'right' });
     expect(presentationRows(await app('ls', {}) as PresentationDocument).filter(row => row.terminal === 'proxy-1')).toHaveLength(1);
     expect((await app('status', {})).tab).toBe(created.tab);
     await expect(app('terminal.keep', { terminal: 'box-1.invalid/t1', place: 'right' })).rejects.toThrow('local');
   });
   it('navigates only between owned adjacent panes and reconnects neighbors after removal', async () => {
-    const app = createPresentationApp(async args => args[0] === 'run' ? { address: 't1' } : { state: 'live', address: args[1] });
+    const app = createPresentationApp(async args => args[0] === 'run' ? { address: 't1' } : args[0] === 'ls' ? { terminals: [] } : { state: 'live', address: args[1] });
     const owner = await app('space.new', { argv: ['/bin/cat'] });
     const waiting = await app('pane.split', { pane: owner.pane, direction: 'down', mod: 'spider-pane-waiting' });
     const viewer = await app('terminal.keep', { terminal: 'viewer-1', place: 'down' });
+    await app('ls', {});
     await app('pane.focus', { pane: owner.pane });
     await app('pane.go', { direction: 'down' });
     expect((await app('status', {})).focused_pane).toBe(waiting.pane);
@@ -42,35 +46,47 @@ describe('cross-machine presentation fixtures', () => {
     await app('pane.go', { direction: 'left' });
     expect((await app('status', {})).focused_pane).toBe(owner.pane);
   });
-  it('adopts a live labelled local display into an owned fallback tab without stealing focus', async () => {
+  it('adopts only verified live labels, without moving shown terminals or taking focus', async () => {
     let records: Record<string, any>[] = [];
-    const app = createPresentationApp(async args => args[0] === 'run' ? { address: 't1' } : args[0] === 'ls' ? { terminals: records.map(({ address, state }) => ({ address, state })) } : records.find(row => row.address === args[1])!);
+    const app = createPresentationApp(async args => args[0] === 'run' ? { address: 't1' } : args[0] === 'ls' ? { terminals: records }
+      : args[0] === 'get' ? { ...records.find(row => row.address === args[1]), ...(args[1] === 't4' ? { state: 'finished' } : {}) } : {});
     const owner = await app('space.new', { argv: ['/bin/cat'] });
-    const target = await app('tab.new', { space: owner.space, mod: 'pane' });
-    await app('pane.focus', { pane: owner.pane });
-    const labels = { 'herdr.space': owner.space, 'herdr.tab': target.tab };
-    records = [{ address: 't2', state: 'live', labels }, { address: 'box-1.invalid/t3', state: 'live', labels }, { address: 't4', state: 'finished', labels }, { address: 't5', state: 'live', labels: { ...labels, 'herdr.space': 'foreign-space' } }];
+    const labels = { 'herdr.space': owner.space, 'herdr.tab': owner.tab };
+    records = [
+      { address: 't1', state: 'live', labels: { 'herdr.space': 'ignore-while-shown' } },
+      { address: 't2', state: 'live', labels },
+      { address: 't3', state: 'live', labels: { 'herdr.space': owner.space } },
+      { address: 't4', state: 'live', labels }, // Dies between the listing and the exact get.
+      { address: 't5', state: 'live', labels: { ...labels, 'herdr.tab': 'deleted-tab' } },
+      { address: 't6', state: 'live', labels: { 'herdr.space': 'missing-space', 'herdr.tab': 'missing-tab' } },
+    ];
     const rows = presentationRows(await app('ls', {}) as PresentationDocument);
-    expect(rows.filter(row => row.tab === target.tab)).toEqual([{ space: owner.space, tab: target.tab, pane: expect.any(String), terminal: 't2' }]);
-    expect(rows.find(row => row.terminal === 't2')!.pane).not.toBe(target.pane);
+    expect(rows.map(row => row.terminal).sort()).toEqual(['t1', 't2', 't3', 't5', 't6']);
+    expect(rows.filter(row => row.tab === owner.tab).map(row => row.terminal)).toEqual(['t1', 't2']);
+    expect(rows.find(row => row.terminal === 't3')).toMatchObject({ space: owner.space, tab: expect.not.stringMatching(`^${owner.tab}$`) });
+    expect(rows.find(row => row.terminal === 't5')).toMatchObject({ space: owner.space, tab: 'deleted-tab' });
+    expect(rows.find(row => row.terminal === 't6')).toMatchObject({ space: 'missing-space', tab: 'missing-tab' });
     expect((await app('status', {})).focused_pane).toBe(owner.pane);
     expect(presentationRows(await app('ls', {}) as PresentationDocument)).toEqual(rows);
+    await app('pane.go', { direction: 'right' });
+    expect((await app('status', {})).focused_pane).toBe(rows.find(row => row.terminal === 't2')?.pane);
   });
   it.each([true, false])('removes only a proved exited proxy, with finished inventory rows=%s', async includesFinished => {
     let state = 'live', reason: string | null = null; const calls: string[][] = [];
     const app = createPresentationApp(async args => { calls.push([...args]); return args[0] === 'run' ? { address: 't1' } : args[0] === 'ls' ? { terminals: [{ address: 't1', state: 'live' }, ...(includesFinished || state === 'live' ? [{ address: 't2', state }] : [])] } : { address: args[1], state, reason, labels: { 'spider.kind': 'pane-proxy' } }; });
     const owner = await app('space.new', { argv: ['/bin/cat'] });
     const shown = await app('terminal.keep', { terminal: 't2', place: 'down' });
+    expect(presentationRows(await app('ls', {}) as PresentationDocument).some(row => row.pane === shown.pane)).toBe(true);
     state = 'finished'; reason = 'exited';
     expect(presentationRows(await app('ls', {}) as PresentationDocument)).toEqual([{ space: owner.space, tab: owner.tab, pane: owner.pane, terminal: 't1' }]);
-    expect((await app('ls', {})).spaces[0].tabs[0].panes).not.toContainEqual({ id: shown.pane });
+    await expect(app('pane.focus', { pane: shown.pane })).rejects.toThrow('unknown owned pane');
     expect(calls.some(args => args[0] === 'kill' || args[0] === 'rm')).toBe(false);
   });
   it('decodes the external tab movement index as a number', () => {
     expect(presentationAppCommand(['do', 'tab.move', '--id', 'tab-1', '--index', '2'])).toEqual({ name: 'tab.move', args: { id: 'tab-1', index: 2 } });
   });
   it('moves an owned fallback tab by its one-based index while retaining pane focus', async () => {
-    const app = createPresentationApp(async () => ({ address: 't1' }));
+    const app = createPresentationApp(async args => args[0] === 'ls' ? { terminals: [] } : { address: 't1' });
     const owner = await app('space.new', { argv: ['/bin/cat'] });
     const middle = await app('tab.new', { space: owner.space, mod: 'spider-pane-waiting' });
     const target = await app('tab.new', { space: owner.space, mod: 'spider-pane-waiting' });
@@ -80,7 +96,7 @@ describe('cross-machine presentation fixtures', () => {
   });
   it('Send back removes a display without killing its execution program', async () => {
     const calls: string[][] = [];
-    const app = createPresentationApp(async args => { calls.push([...args]); return { address: 't1', state: 'live' }; });
+    const app = createPresentationApp(async args => { calls.push([...args]); return args[0] === 'ls' ? { terminals: [] } : { address: 't1', state: 'live' }; });
     await app('space.new', { name: 'Work', argv: ['/bin/cat'] });
     await app('terminal.park', { terminal: 't1' });
     expect(presentationRows(await app('ls', {}) as PresentationDocument)).toEqual([]);
@@ -88,7 +104,7 @@ describe('cross-machine presentation fixtures', () => {
   });
   it('closes only the requested owned space and its display terminals', async () => {
     const calls: string[][] = []; let next = 0;
-    const app = createPresentationApp(async args => { calls.push([...args]); return args[0] === 'run' ? { address: `t${++next}` } : { state: 'live', address: args[1] }; });
+    const app = createPresentationApp(async args => { calls.push([...args]); return args[0] === 'run' ? { address: `t${++next}` } : args[0] === 'ls' ? { terminals: [] } : { state: 'live', address: args[1] }; });
     const first = await app('space.new', { name: 'Keep', argv: ['/bin/cat'] });
     const second = await app('space.new', { name: 'Close', argv: ['/bin/cat'] });
     await app('space.close', { id: second.space, confirmed: true });
@@ -120,7 +136,7 @@ describe('cross-machine presentation fixtures', () => {
     expect(effects).toEqual(['native-close']);
   });
   it('projects a disabled non-terminal owner with the installed navigation rules', async () => {
-    const app = createPresentationApp(async () => ({ address: 't1', state: 'live' }));
+    const app = createPresentationApp(async args => args[0] === 'ls' ? { terminals: [] } : { address: 't1', state: 'live' });
     const anchor = await app('space.new', { name: 'Work', argv: ['/bin/cat'] });
     const fixture = { packageRoot: fileURLToPath(new URL('../../../../', import.meta.url)), app, anchor, suite: { cores: { local: { coreId: 'core-local' } } }, snapshot: async () => ({ version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, presentations: [], rows: [{ sessionId: 'unhosted', generation: null, name: 'Unhosted', owner: null, target: null, status: 'unknown', updatedAt: Date.now(), machineKey: 'box-1.invalid', unavailableReason: 'not-in-hc', children: [], consoles: [] }] }) } as unknown as PaneFixture;
     const rows = await paneNavigation(fixture);

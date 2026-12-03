@@ -24,7 +24,7 @@ import { HerdrLabelContract, type OwnerPlacement } from '../../src/contracts.js'
 interface AppPane { id: string; mod?: string; props?: Record<string, unknown> }
 interface AppTab { id: string; name: string; panes: AppPane[]; terminals: { pane: string; terminal: string }[] }
 interface AppSpace { id: string; name: string; machine: null; tabs: AppTab[] }
-export interface PresentationDocument { spaces: AppSpace[]; recent: never[] }
+export interface PresentationDocument { spaces: (Omit<AppSpace, 'tabs'> & { active: boolean; tabs: (Omit<AppTab, 'panes' | 'terminals'> & { active: boolean; settled: boolean; terminals: (AppTab['terminals'][number] & { status: string; app: null; name: null; sub_agents: string[] })[] })[] })[]; recent: never[] }
 type AppReply = Record<string, any>;
 type AppCall = (name: string, args: Record<string, any>) => Promise<AppReply>;
 
@@ -34,6 +34,14 @@ export function createPresentationApp(hc: (args: readonly string[]) => Promise<A
   const spaces: AppSpace[] = [];
   const neighbors = new Map<string, Record<string, string>>();
   const proxyDisplays = new Set<string>();
+  const activeTabs = new Map<string, string>();
+  const pending = new Map<string, () => Promise<void>>();
+  const focus = (place: NonNullable<typeof selected>) => { selected = place; activeTabs.set(place.space, place.tab); };
+  const shown = (address: string) => spaces.flatMap(space => space.tabs).flatMap(tab => tab.terminals).find(row => row.terminal === address);
+  const append = (tab: AppTab, pane: AppPane, address: string, anchor?: string, direction = 'right') => {
+    if (anchor) link(anchor, pane.id, direction);
+    tab.panes.push(pane); tab.terminals.push({ pane: pane.id, terminal: address });
+  };
   const reverse: Record<string, string> = { up: 'down', down: 'up', left: 'right', right: 'left' };
   const link = (anchor: string, pane: string, direction: string) => {
     const before = neighbors.get(anchor) ?? {}, opposite = reverse[direction];
@@ -74,35 +82,45 @@ export function createPresentationApp(hc: (args: readonly string[]) => Promise<A
       { name: 'pane.split', args: [{ name: 'pane', required: true }, { name: 'direction', required: true }, { name: 'mod', required: false }, { name: 'props', required: false }] },
     ] };
     if (name === 'ls') {
-      // Supported apps adopt labelled live terminals into a fresh pane, preserving focus:
-      // herdrdev/herdr-app v0.1.16 src/window.rs, reconcile/start_adoption/adopt.
-      const fallbackTabs = spaces.flatMap(space => space.tabs.filter(tab => tab.panes.some(pane => pane.mod === 'pane')).map(tab => ({ space, tab })));
-      if (fallbackTabs.length || proxyDisplays.size) {
-        const inventory = await hc(['ls', '--json']);
-        if (!Array.isArray(inventory.terminals)) throw new Error('owned core inventory is unavailable');
-        // window.rs checked_closed removes a pane only on a proved exit or kill.
-        for (const address of [...proxyDisplays]) {
-          const listed = inventory.terminals.find(row => row.address === address);
-          if (listed && listed.state !== 'finished') continue;
-          const proof = await hc(['get', address, '--json']);
-          if (proof.address !== address || proof.state !== 'finished' || !['exited', 'killed'].includes(proof.reason)) continue;
-          const pane = spaces.flatMap(space => space.tabs).flatMap(tab => tab.terminals).find(row => row.terminal === address)?.pane;
-          if (pane) erase(pane);
-        }
-        for (const row of inventory.terminals) {
-          if (!fallbackTabs.length || typeof row.address !== 'string' || row.address.includes('/') || row.state !== 'live') continue;
-          if (spaces.some(space => space.tabs.some(tab => tab.terminals.some(item => item.terminal === row.address)))) continue;
-          const proof = await hc(['get', row.address, '--json']);
-          if (proof.address !== row.address || proof.state !== 'live') continue;
-          const destination = fallbackTabs.find(({ space, tab }) => proof.labels?.['herdr.space'] === space.id && proof.labels?.['herdr.tab'] === tab.id);
-          if (!destination) continue;
-          const pane = { id: fresh('pane') }, anchor = destination.tab.panes.at(-1)!;
-          link(anchor.id, pane.id, 'right'); destination.tab.panes.push(pane);
-          destination.tab.terminals.push({ pane: pane.id, terminal: row.address });
-          if (proof.labels?.['spider.kind'] === 'pane-proxy') proxyDisplays.add(row.address);
-        }
+      // A fixture ls advances one Core listing turn. Herdr App v0.1.18
+      // src/window.rs:2417-2520, :4252-4287, :5577-5588. These stories own only a local app document.
+      for (const [address, apply] of pending) { pending.delete(address); await apply(); }
+      const inventory = await hc(['ls', '--json']);
+      if (!Array.isArray(inventory.terminals)) throw new Error('owned core inventory is unavailable');
+      // A missing listing is not proof of exit.
+      for (const address of [...proxyDisplays]) {
+        const listed = inventory.terminals.find(row => row.address === address);
+        if (listed && listed.state !== 'finished') continue;
+        const proof = await hc(['get', address, '--json']).catch(() => null);
+        if (proof?.address !== address || proof.state !== 'finished' || !['exited', 'killed'].includes(proof.reason)) continue;
+        const pane = shown(address)?.pane;
+        if (pane) erase(pane);
       }
-      return structuredClone({ spaces, recent: [] });
+      for (const row of inventory.terminals) {
+        if (typeof row.address !== 'string' || row.address.includes('/') || row.state !== 'live' || shown(row.address)) continue;
+        const spaceId = row.labels?.['herdr.space'], tabId = row.labels?.['herdr.tab'] || null;
+        if (typeof spaceId !== 'string' || !spaceId) continue;
+        const proof = await hc(['get', row.address, '--json']).catch(() => null);
+        if (proof?.address !== row.address || proof.state !== 'live' || proof.labels?.['herdr.space'] !== spaceId || (proof.labels?.['herdr.tab'] || null) !== tabId) continue;
+        if (proof.keep !== true) await hc(['keep', row.address, '--json']);
+        let space = spaces.find(space => space.id === spaceId);
+        const pane = { id: fresh('pane') };
+        if (!space) { space = { id: spaceId, name: '', machine: null, tabs: [] }; spaces.push(space); }
+        const tab = tabId ? tabFor(tabId) : undefined;
+        if (tab) append(tab, pane, row.address, tab.panes.at(-1)?.id);
+        else {
+          const newTab = { id: tabId ?? fresh('tab'), name: '', panes: [], terminals: [] };
+          append(newTab, pane, row.address); space.tabs.push(newTab);
+          if (!selected) focus({ space: spaceId, tab: newTab.id, focused_pane: pane.id });
+        }
+        if (proof.labels?.['spider.kind'] === 'pane-proxy') proxyDisplays.add(row.address);
+      }
+      const world: PresentationDocument = { spaces: spaces.map(space => ({ ...space, active: selected?.space === space.id,
+        tabs: space.tabs.map(({ id, name, terminals }) => ({ id, name, active: activeTabs.get(space.id) === id, settled: false,
+          terminals: terminals.map(row => ({ ...row, status: 'idle', app: null, name: null, sub_agents: [] })),
+        })),
+      })), recent: [] };
+      return world;
     }
     if (name === 'status') return { ...selected, errors: [], layout: 'synthetic-presentations' };
     if (name === 'space.new' || name === 'tab.new') {
@@ -118,7 +136,7 @@ export function createPresentationApp(hc: (args: readonly string[]) => Promise<A
         tab.terminals.push({ pane: pane.id, terminal });
       }
       tab.panes.push(pane); space.tabs.push(tab); if (name === 'space.new') spaces.push(space);
-      selected = { space: space.id, tab: tab.id, focused_pane: pane.id };
+      if (args.focus !== false) focus({ space: space.id, tab: tab.id, focused_pane: pane.id });
       return { space: space.id, tab: tab.id, pane: pane.id, ...(terminal ? { terminal } : {}) };
     }
     if (name === 'pane.split') {
@@ -126,37 +144,57 @@ export function createPresentationApp(hc: (args: readonly string[]) => Promise<A
       const anchor = locate(args.pane), tab = tabFor(anchor.tab)!;
       const pane = { id: fresh('pane'), mod: String(args.mod), props: structuredClone(args.props ?? {}) };
       link(anchor.focused_pane, pane.id, args.direction);
-      tab.panes.push(pane); selected = { ...anchor, focused_pane: pane.id }; return { pane: pane.id };
+      tab.panes.push(pane); focus({ ...anchor, focused_pane: pane.id }); return { pane: pane.id };
     }
     if (name === 'pane.go') {
       if (!selected || !reverse[args.direction]) throw new Error('an owned pane and direction are required');
       const adjacent = neighbors.get(selected.focused_pane)?.[args.direction];
-      if (adjacent) selected = locate(adjacent);
+      if (adjacent) focus(locate(adjacent));
       return { pane: selected.focused_pane };
     }
     if (name === 'pane.focus') {
       const id = args.pane ?? spaces.flatMap(space => space.tabs).flatMap(tab => tab.terminals).find(row => row.terminal === args.terminal)?.pane;
-      selected = locate(String(id)); return { ok: true };
+      focus(locate(String(id))); return { ok: true };
     }
     if (name === 'terminal.keep') {
       const address = String(args.terminal);
       if (address.includes('/')) throw new Error('only local presentation terminals can enter app panes');
+      const existing = shown(address);
+      if (existing) { focus(locate(existing.pane)); return { pane: existing.pane }; }
+      if (!selected || pending.has(address)) throw new Error('no available selected pane');
       const target = await hc(['get', address, '--json']);
       if (target.state !== 'live') throw new Error('presentation is not live');
-      if (target.labels?.['spider.kind'] === 'pane-proxy') proxyDisplays.add(address);
-      const existing = spaces.flatMap(space => space.tabs).flatMap(tab => tab.terminals).find(row => row.terminal === address);
-      if (existing) { selected = locate(existing.pane); return { pane: existing.pane }; }
-      if (!selected) throw new Error('no selected owned tab');
-      const tab = tabFor(selected.tab)!, pane = { id: fresh('pane') };
-      if (!['right', 'down'].includes(args.place)) throw new Error('an explicit synthetic split direction is required');
-      link(selected.focused_pane, pane.id, args.place);
-      tab.panes.push(pane); tab.terminals.push({ pane: pane.id, terminal: address });
-      selected = { ...selected, focused_pane: pane.id };
-      return { pane: pane.id, tab: tab.id, terminal: address };
+      const captured = selected, split = ['right', 'down'].includes(args.place);
+      const tabId = split ? captured.tab : fresh('tab'), pane = { id: fresh('pane') };
+      // v0.1.18 src/window.rs:2863-2968. An accepted keep is not a layout or focus acknowledgement.
+      pending.set(address, async () => {
+        await hc(['label', address, `herdr.space=${captured.space}`, `herdr.tab=${tabId}`, '--json']);
+        await hc(['keep', address, '--json']);
+        const space = spaces.find(space => space.id === captured.space);
+        if (!space) return;
+        if (split) {
+          const tab = tabFor(tabId);
+          if (!tab) return;
+          append(tab, pane, address, captured.focused_pane, args.place);
+        } else {
+          const tab = { id: tabId, name: '', panes: [], terminals: [] };
+          append(tab, pane, address); space.tabs.push(tab);
+        }
+        if (target.labels?.['spider.kind'] === 'pane-proxy') proxyDisplays.add(address);
+        focus({ ...captured, tab: tabId, focused_pane: pane.id });
+      });
+      return { pending: true, pane: pane.id, tab: tabId, terminal: address };
     }
     if (name === 'terminal.park') {
-      const row = spaces.flatMap(space => space.tabs).flatMap(tab => tab.terminals).find(row => row.terminal === args.terminal);
-      if (row) erase(row.pane); return { ok: true };
+      const address = String(args.terminal);
+      if (pending.has(address)) throw new Error('terminal change in progress');
+      pending.set(address, async () => {
+        await hc(['label', address, 'herdr.space=', 'herdr.tab=', '--json']);
+        await hc(['keep', address, '--off', '--json']);
+        const row = shown(address);
+        if (row) erase(row.pane);
+      });
+      return { pending: true, terminal: address };
     }
     if (name === 'pane.close') {
       const id = String(args.pane ?? selected?.focused_pane);
@@ -188,7 +226,7 @@ export function createPresentationApp(hc: (args: readonly string[]) => Promise<A
 }
 
 export function presentationRows(world: PresentationDocument): { space: string; tab: string; pane: string; terminal: string }[] {
-  return world.spaces.flatMap(space => space.tabs.flatMap(tab => tab.terminals.map(row => ({ space: space.id, tab: tab.id, ...row }))));
+  return world.spaces.flatMap(space => space.tabs.flatMap(tab => tab.terminals.map(({ pane, terminal }) => ({ space: space.id, tab: tab.id, pane, terminal }))));
 }
 export function stableTerminal(row: Record<string, any>): Record<string, unknown> {
   return { address: row.address, state: row.state, created_ms: row.created_ms, pid: row.pid, labels: row.labels,
@@ -513,7 +551,7 @@ export async function mountPanePicker(f: PaneFixture, intent: PaneOpenIntent, ma
   const host: any = {
     props: () => ({ overlay: 'owned-picker', intent, machineKey, continuation }),
     focused: () => ({ ...status, pane: status.focused_pane, terminal: presentationRows(world as PresentationDocument).find(row => row.pane === status.focused_pane)?.terminal ?? null }),
-    panes: () => world.spaces.flatMap((space: AppSpace) => space.tabs.flatMap(tab => tab.panes.map(pane => ({ pane: pane.id, tab: tab.id, terminal: tab.terminals.find(row => row.pane === pane.id)?.terminal ?? null })))),
+    panes: () => presentationRows(world as PresentationDocument),
     spaces: () => world.spaces, settings: () => ({ zoom: 1 }), appHome: () => f.suite.directories.HERDR_APP_HOME,
     readTextFile: async () => JSON.stringify(config), shared: (key: string) => state.get(key), setShared: (key: string, value: unknown) => state.set(key, value),
     openOverlay: (overlay: unknown) => { overlays.push(overlay); }, closeOverlay() {}, notify: (value: { title: string }) => { notices.push(value.title); },

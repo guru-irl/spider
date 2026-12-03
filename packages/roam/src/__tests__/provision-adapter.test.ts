@@ -54,19 +54,15 @@ function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnC
   const calls = join(root, "systemctl-calls"), writes: { path: string; bytes: Buffer }[] = [], requests: { action: string; argv: string[] }[] = [], launches: string[] = [];
   const launchIO: { stdout: string; stderr: string }[] = [];
   const launchState = { loseReply: false, dropBefore: 0, terminalOnly: false, prelude: "", workerPrelude: "" }, terminalFile = join(root, "release-terminals.json"), coreLists = join(root, "core-lists");
-  const fakeCore = `#!${process.execPath}\nimport fs from 'node:fs';
-const args = process.argv.slice(2);
-fs.appendFileSync(${JSON.stringify(join(root, "core-spawns"))}, JSON.stringify(args) + '\\n');
-if (args[0] === 'server') console.log(JSON.stringify({core:{id:'fixture-core'},pid:4321,version:'0.1.16'}));
-else {
+  // The executable and in-process core must return the same terminal evidence.
+  const coreListReply = `function coreListReply(fs, args) {
   const file = ${JSON.stringify(terminalFile)};
   const data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {terminals:[]};
   const filters = args.flatMap((arg, index) => arg === '--label' ? [args[index + 1]] : []);
   fs.appendFileSync(${JSON.stringify(coreLists)}, JSON.stringify(args) + '\\n');
   if (data.probeFailure && !filters.includes('spider.operation=op-1')) {
-    if (data.probeFailure === 'exit') process.exit(1);
-    console.log(data.probeFailure === 'json' ? 'invalid' : JSON.stringify({terminals:null}));
-    process.exit(0);
+    if (data.probeFailure === 'exit') return {status:1, stdout:'', stderr:''};
+    return {status:0, stdout:(data.probeFailure === 'json' ? 'invalid' : JSON.stringify({terminals:null})) + '\\n', stderr:''};
   }
   const matches = (item, filter) => {
     const split = filter.indexOf('=');
@@ -78,7 +74,16 @@ else {
     ...(item.state === 'finished' ? {exit_code:0, reason:'exit'} : {}),
     ...(Object.hasOwn(item, 'returnedLabels') ? {labels:item.returnedLabels} : {}),
   }));
-  console.log(JSON.stringify({terminals}));
+  return {status:0, stdout:JSON.stringify({terminals}) + '\\n', stderr:''};
+}`;
+  const fakeCore = `#!${process.execPath}\nimport fs from 'node:fs';
+${coreListReply}
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(join(root, "core-spawns"))}, JSON.stringify(args) + '\\n');
+if (args[0] === 'server') console.log(JSON.stringify({core:{id:'fixture-core'},pid:4321,version:'0.1.16'}));
+else {
+  const reply = coreListReply(fs, args);
+  process.stdout.write(reply.stdout); process.stderr.write(reply.stderr); process.exitCode = reply.status;
 }\n`;
   const fakeCoreScript = join(bin, "hc-terminal.mjs");
   writeFileSync(fakeCoreScript, fakeCore, { mode: 0o700 });
@@ -100,17 +105,14 @@ fi
       writes.push({ path, bytes: Buffer.from(bytes) }); mkdirSync(dirname(path), { recursive: true, mode: 0o700 }); writeFileSync(path, bytes);
     },
   };
-  // Most scenarios only need an idle core. Spawn the fake executable when
-  // there is terminal evidence, the binary changes, or the test requests it.
+  // Spawn the real launcher only when requested or when its binary changes.
   const corePrelude = spawnCore ? "" : `import paCp from 'node:child_process'; import paFs from 'node:fs'; import {syncBuiltinESMExports as paSync} from 'node:module';
+${coreListReply}
 { const original = paCp.spawnSync; paCp.spawnSync = function(file, args, options) {
-  const empty = file === ${JSON.stringify(peer.core)} && !paFs.existsSync(${JSON.stringify(terminalFile)}) &&
+  const fixtureCore = file === ${JSON.stringify(peer.core)} &&
     paFs.existsSync(file) && paFs.readFileSync(file, 'utf8') === ${JSON.stringify(fakeCoreLauncher)};
-  if (empty && args[0] === 'server') return {status:0, stdout:JSON.stringify({core:{id:'fixture-core'},pid:4321,version:'0.1.16'}), stderr:''};
-  if (empty && args[0] === 'ls') {
-    paFs.appendFileSync(${JSON.stringify(coreLists)}, JSON.stringify(args)+'\\n');
-    return {status:0, stdout:'{"terminals":[]}', stderr:''};
-  }
+  if (fixtureCore && args[0] === 'server') return {status:0, stdout:JSON.stringify({core:{id:'fixture-core'},pid:4321,version:'0.1.16'}), stderr:''};
+  if (fixtureCore && args[0] === 'ls') return coreListReply(paFs, args);
   return original.apply(this, arguments);
 }; paSync(); }
 `;

@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import { planRootShards } from './run-root-shard.mjs';
 
 const workflow = file => parse(readFileSync(new URL(`../../.github/workflows/${file}`, import.meta.url), 'utf8'));
 const map = workflow('selection-map.yml');
@@ -81,7 +82,8 @@ test('manual main maps share the main queue and record only the current commit',
 
 test('the recorder wraps the same root shard runner and reduces only a complete report', t => {
   const job = map.jobs.record;
-  assert.deepEqual(job.strategy.matrix.shard, workflow('ci.yml').jobs.test.strategy.matrix.shard);
+  assert.deepEqual(job.strategy.matrix.shard, [1, 2, 3, 4, 5, 6]);
+  assert.equal(planRootShards(process.cwd(), job.strategy.matrix.shard.length).maxWorkers, 2);
   const inventory = job.steps.find(step => step.name?.startsWith('Test recorder'));
   assert.match(inventory.run, /vitest list --filesOnly --json/);
   assert.doesNotMatch(inventory.run, /--shard|old-path/);

@@ -1,7 +1,7 @@
 name: test files
 
-# Runs named test files on one runner, with the same setup as a CI test
-# shard. Use it to check slow test files without running the whole suite.
+# Runs named root files on ARM like CI shards and Herdr e2e files on x64
+# with the pinned core. Use it to check files without running the whole suite.
 
 on:
   workflow_dispatch:
@@ -26,50 +26,92 @@ env:
   NPM_CONFIG_FUND: 'false'
 
 jobs:
-  run:
-    name: test files
-    runs-on: ubuntu-latest
+  root:
+    name: root files
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26.4.0'
-          cache: npm
-
       - name: Check inputs
         id: inputs
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
+        run: bash scripts/ci/test-files-inputs.sh
+      - uses: actions/setup-node@v4
+        if: steps.inputs.outputs.root == 'true'
+        with:
+          node-version: '26.4.0'
+          cache: npm
+
+      - name: Prepare isolated scratch
+        if: steps.inputs.outputs.root == 'true'
+        run: mkdir -p "$PWD/.spider/scratch/tmp"
+
+      - name: Install SQLite CLI
+        if: steps.inputs.outputs.root == 'true'
+        run: command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
+
+      - name: Install
+        if: steps.inputs.outputs.root == 'true'
+        run: npm ci
+
+      - name: Remove runner runtime directory
+        if: steps.inputs.outputs.root == 'true'
         run: |
-          case "$REPEAT" in 1|2|3|4|5) ;; *) echo "repeat must be 1 to 5"; exit 1;; esac
+          rundir="/run/user/$(id -u)"
+          if mountpoint -q "$rundir"; then sudo umount -l "$rundir"; fi
+          sudo rm -rf "$rundir"
+          test ! -e "$rundir"
+          echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
+
+      - name: Run test files
+        if: steps.inputs.outputs.root == 'true'
+        env:
+          FILES: ${{ inputs.files }}
+          REPEAT: ${{ inputs.repeat }}
+        run: |
           set -f
-          count=0
-          herdr=false
+          root_files=()
           for f in $FILES; do
-            if ! printf '%s' "$f" | grep -Eq '^packages/[A-Za-z0-9_./-]+\.test\.(ts|mjs|js)$'; then
-              echo "not a test file path: $f"; exit 1
-            fi
-            case "$f" in *..*) echo "path must not contain ..: $f"; exit 1;; esac
-            test -f "$f" || { echo "missing: $f"; exit 1; }
-            case "$f" in packages/herdr/e2e/*) herdr=true;; esac
-            count=$((count + 1))
+            case "$f" in packages/herdr/e2e/*) ;; *) root_files+=("$f") ;; esac
           done
-          test "$count" -gt 0 || { echo "no files given"; exit 1; }
-          echo "herdr=$herdr" >> "$GITHUB_OUTPUT"
+          workers=$(node --input-type=module -e "import { prWorkers } from './scripts/selection/manifest.mjs'; console.log(prWorkers)")
+          status=0
+          for ((i = 1; i <= REPEAT; i++)); do
+            echo "::group::run $i of $REPEAT"
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_E2E_HC -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" npx vitest run --config vitest.config.ts --reporter=verbose --maxWorkers="$workers" "${root_files[@]}" || status=1
+            echo "::endgroup::"
+          done
+          exit "$status"
+
+  herdr:
+    name: herdr files
+    if: contains(inputs.files, 'packages/herdr/e2e/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check inputs
+        id: inputs
+        env:
+          FILES: ${{ inputs.files }}
+          REPEAT: ${{ inputs.repeat }}
+        run: bash scripts/ci/test-files-inputs.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26.4.0'
+          cache: npm
 
       - name: Prepare isolated scratch
         run: mkdir -p "$PWD/.spider/scratch/tmp"
 
       - name: Install SQLite CLI
-        run: sudo apt-get update && sudo apt-get install -y sqlite3
+        run: command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
 
       - name: Install
         run: npm ci
 
-      # Same as the CI test shards: keep hc sockets inside the tests' own
-      # state homes by removing the runner's runtime directory.
       - name: Remove runner runtime directory
         run: |
           rundir="/run/user/$(id -u)"
@@ -79,19 +121,16 @@ jobs:
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
 
       - name: Read pinned core checksum
-        if: steps.inputs.outputs.herdr == 'true'
         id: herdr-core
         run: sha=$(bash scripts/ci/install-herdr-core.sh --archive-sha256) && echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Cache pinned core archive
-        if: steps.inputs.outputs.herdr == 'true'
         uses: actions/cache@v4
         with:
           path: .spider/scratch/herdr-ci/core.tar.gz
           key: herdr-core-linux-x64-${{ steps.herdr-core.outputs.sha256 }}
 
       - name: Install the pinned Linux core
-        if: steps.inputs.outputs.herdr == 'true'
         run: bash scripts/ci/install-herdr-core.sh
 
       - name: Run test files
@@ -100,24 +139,14 @@ jobs:
           REPEAT: ${{ inputs.repeat }}
         run: |
           set -f
-          root_files=() herdr_files=()
+          herdr_files=()
           for f in $FILES; do
-            case "$f" in
-              packages/herdr/e2e/*) herdr_files+=("$f") ;;
-              *) root_files+=("$f") ;;
-            esac
+            case "$f" in packages/herdr/e2e/*) herdr_files+=("$f") ;; esac
           done
-          clean_env=(env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp")
           status=0
           for ((i = 1; i <= REPEAT; i++)); do
             echo "::group::run $i of $REPEAT"
-            if ((${#root_files[@]})); then
-              "${clean_env[@]}" npx vitest run --config vitest.config.ts --reporter=verbose --maxWorkers=3 "${root_files[@]}" || status=1
-            fi
-            if ((${#herdr_files[@]})); then
-              # Same runner as CI's Herdr harness steps; the config sets two workers.
-              "${clean_env[@]}" SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
-            fi
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
             echo "::endgroup::"
           done
           exit "$status"

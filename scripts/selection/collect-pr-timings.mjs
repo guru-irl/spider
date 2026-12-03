@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { prWorkers } from './manifest.mjs';
 
 const stripColors = line => line.replace(/(?:\x1b|\^\[)\[[0-9;]*m/g, '');
 
@@ -12,7 +13,7 @@ export function parseGroupLog(log) {
     const start = /Running (ordinary|serial) phase: (\d+) files \(maxWorkers=(\d+)\)/.exec(line);
     if (start) {
       const [, name, count, workers] = start;
-      if (active || phases[name] || Number(workers) !== (name === 'ordinary' ? 3 : 1)) throw new Error('Invalid phase start');
+      if (active || phases[name] || Number(workers) !== (name === 'ordinary' ? prWorkers : 1)) throw new Error('Invalid phase start');
       active = phases[name] = { expected: Number(count), workers: Number(workers), files: {}, duration: null };
       continue;
     }

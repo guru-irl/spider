@@ -59,7 +59,7 @@ npm run build
 
 ### CI checks
 
-Build and test jobs use Node `26.4.0`. On a pull request, `pr.yml` runs `select tests` once beside `compile`. After selection, five test runners receive its manifest as a job output. Each runner validates the manifest and runs its assigned group with three fork workers. The required `typecheck · test · build` check requires successful selection, compile, all five groups, and R24 when selected.
+Build and test jobs use Node `26.4.0`. On a pull request, `pr.yml` runs `select tests` once beside `compile`. After selection, five test runners receive its manifest as a job output. Each ARM runner validates the manifest and runs its assigned group with four fork workers. The required `typecheck · test · build` check requires successful selection, compile, all five groups, and R24 when selected.
 
 The workflow tests the PR merge commit and uses its first parent as the
 base for `select.mjs`, `run.mjs`, and `manifest.mjs`. Before main has the
@@ -92,7 +92,7 @@ groups, and the selection hash. The longest test files are assigned first;
 files with no recorded time get the median. Without a map, CI uses the checked-in
 main shard weights for the full fallback.
 
-`ci.yml` runs the full root suite in six shards with two fork workers each. It also runs Chrome, packed Herdr acceptance, and the default headless stories. Main pushes use the same queue as map recording. A new push does not cancel an active or queued run. Before merging, run full `ci.yml` on the current PR head or merge result and confirm that it passes. The default story set includes both the R19 compatibility control and R24. The non-required `selection audit` compares main failures with the merged PR's selection. On a miss, the audit fails and writes the changed files, failed tests, and their records to the job summary and log. Chrome, acceptance, and stories are not part of PR test selection. R24 runs on PRs that change paths in `packages/herdr/e2e/controls/roam-story-gate.json`.
+`ci.yml` runs the full root suite in five ARM shards with four fork workers each. It also runs Chrome, packed Herdr acceptance, and the default headless stories. Main pushes use the same queue as map recording. A new push does not cancel an active or queued run. Before merging, run full `ci.yml` on the current PR head or merge result and confirm that it passes. The default story set includes both the R19 compatibility control and R24. The non-required `selection audit` compares main failures with the merged PR's selection. On a miss, the audit fails and writes the changed files, failed tests, and their records to the job summary and log. Chrome, acceptance, and stories are not part of PR test selection. R24 runs on PRs that change paths in `packages/herdr/e2e/controls/roam-story-gate.json`.
 
 To run full CI on a branch or commit explicitly, dispatch it:
 

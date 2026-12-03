@@ -10,7 +10,11 @@ import type { Diagnostic, Peer, RoamConfig } from "./contracts";
 
 export const LEGACY_MOVE_UPGRADE_ADVICE = "See the pre-cut release procedure in docs/guide/roaming-upgrade.md#settle-old-work-only-after-approval.";
 
-export interface DiagnosticStore { key: string; scope: Scope; db: Db }
+export interface DiagnosticStore {
+  key: string; scope: Scope; db: Db;
+  /** The project catalog lists this file, but no roaming link or map selects it. */
+  registrationOnly?: boolean;
+}
 export interface DiagnosticMachine { machineId: string; label: string; peer: Peer | null }
 export interface UsageWorker { pid: number; processIdentity: string | null; serverBuild: string | null }
 export interface LoadedConsumer { machine: string; kind: "pi" | "usage"; pid: number; build: string; roamSchema: number | null }
@@ -37,7 +41,7 @@ export function inspectStore(store: DiagnosticStore, enabled: boolean): Diagnost
   const label = safeText(store.key);
   const severity = enabled ? "block" : "warning";
   const version = Number(db.pragma("user_version"));
-  if (version !== SCHEMA_VERSION) return [{ severity: version > SCHEMA_VERSION ? "block" : severity,
+  if (version !== SCHEMA_VERSION) return [{ severity: version > SCHEMA_VERSION ? "block" : store.registrationOnly ? "warning" : severity,
     reason: `${label}: core schema ${version} is ${version > SCHEMA_VERSION ? "newer than" : "older than"} this build's schema ${SCHEMA_VERSION}.`, repairCommand: null }];
   const meta = db.prepare("SELECT capture_enabled, roamable, problem FROM roam_meta WHERE id = 1").get() as
     { capture_enabled: number; roamable: number; problem: string | null };

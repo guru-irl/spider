@@ -16,11 +16,11 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertTestConfigPath, SCHEMA_VERSION, type Db } from "@spider/db-core";
-import { openRoamStoreReadOnly, pendingSnapshotCommand, pendingSnapshotMessage, pendingSnapshots, type RoamCatalog } from "@spider/db-core/roam/reads";
+import { openRoamStoreReadOnly, pendingSnapshotCommand, pendingSnapshotMessage, pendingSnapshots, roamStorePath, type RoamCatalog } from "@spider/db-core/roam/reads";
 import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { readLocal } from "@spider/db-core/roam/local-state";
-import type { Scope } from "@spider/db-core/roam/types";
+import type { Scope, StoreKey } from "@spider/db-core/roam/types";
 import { createProcessPresence, type PresenceBuild, type PresenceRecord } from "@spider/herdr/sessions/presence";
 import { shellQuote } from "@spider/herdr/sessions/launch-environment";
 import { inspectRoamPlacement } from "@spider/herdr/roam-placement";
@@ -273,6 +273,7 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
   const config = existsSync(configFile) ? loadConfig(configFile) : disabledConfig();
   const stores: DiagnosticStore[] = [], opened = new Map<string, Db>(), inventory: Diagnostic[] = [];
   const origins = new WeakMap<Db, string>();
+  let locations: CataloguedPaths | undefined;
   const open = (file: string): Db | undefined => {
     const source = resolve(file), db = openOwned(source);
     if (db) origins.set(db, source);
@@ -293,21 +294,22 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
       const source = origins.get(db)!;
       if (opened.has(source)) { db.close(); return; }
       let key = label;
-      if (Number(db.pragma("user_version")) === 14) {
+      if (Number(db.pragma("user_version")) === SCHEMA_VERSION) {
         const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
         if (meta?.store_key) key = meta.store_key;
       }
       opened.set(source, db);
-      stores.push({ key, scope, db });
+      stores.push({ key, scope, db, registrationOnly: hasOnlyRegistration(locations, source) });
     } catch (error) { db?.close(); inventory.push({ severity: scope === "global" ? severity : "warning", reason: `${label}: cannot inspect the registered store ${file.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512)}.${snapshotProblem(error)}`, repairCommand: null }); }
   };
   try {
     add(join(root, "spider.db"), "global", "global");
     const global = stores.find(store => store.scope === "global")?.db;
-    if (input.projects !== false && global && Number(global.pragma("user_version")) <= 14) {
+    if (input.projects !== false && global && Number(global.pragma("user_version")) <= SCHEMA_VERSION) {
       const projects = global.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as
         { project_key: string; db_path: string; git_common_dir: string | null }[];
-      const catalog = Number(global.pragma("user_version")) === 14 ? readDoctorCatalog(global, projects, readOptions.globalPath) : undefined;
+      const catalog = Number(global.pragma("user_version")) === SCHEMA_VERSION ? readDoctorCatalog(global, projects, readOptions.globalPath) : undefined;
+      if (catalog) locations = cataloguedPaths(catalog);
       addUnlinkedDoctorProjects(projects, catalog, add);
       if (catalog) {
         inventory.push(...pendingSnapshotDiagnostics(catalog, config.enabled));
@@ -334,6 +336,35 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
 
 interface DoctorProject { project_key: string; db_path: string; git_common_dir: string | null }
 type DoctorCatalog = RoamCatalog;
+interface CataloguedPaths { files: ReadonlyMap<string, StoreKey>; complete: boolean }
+
+function hasOnlyRegistration(locations: CataloguedPaths | undefined, source: string): boolean {
+  return locations !== undefined && locations.complete && !locations.files.has(source);
+}
+
+/** Resolve ownership from the catalog, even when an old store has no roaming tables. */
+function cataloguedPaths(catalog: DoctorCatalog): CataloguedPaths {
+  const links = listStoreLinks(catalog), files = new Map<string, StoreKey>();
+  let complete = true;
+  for (const link of links) {
+    if (typeof link.file === "string" && isAbsolute(link.file)) files.set(resolve(link.file), link.key);
+    else complete = false;
+  }
+  const claimed = new Set([...links.map(link => link.key), ...pendingSnapshots(catalog).map(snapshot => snapshot.key)]);
+  const mapped: StoreKey[] = [
+    ...catalog.repos.map(({ repo_key }): StoreKey => `repo:${repo_key}`),
+    ...catalog.worktrees.map(({ repo_key, workspace_id }): StoreKey => `worktree:${repo_key}:${workspace_id}`),
+  ];
+  for (const key of mapped) {
+    if (claimed.has(key)) continue;
+    try {
+      // With linked keys excluded, this is a path lookup, not a SQLite open.
+      const file = resolve(roamStorePath(catalog, key, { open: openOwned }));
+      if (!files.has(file)) files.set(file, key);
+    } catch { complete = false; }
+  }
+  return { files, complete };
+}
 
 function readDoctorCatalog(db: Db, projects: DoctorProject[], globalPath: string): DoctorCatalog {
   const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id: string } | undefined;
@@ -697,6 +728,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     } catch { inventory.push({ severity, reason: `${RUNNING_INTENT_SOURCE_UNAVAILABLE}: Participant intent cannot be read.`, repairCommand: null }); }
   }
   const origins = new WeakMap<Db, string>(), seen = new Set<string>(), problems = new Set<string>();
+  let locations: CataloguedPaths | undefined;
   const open = (file: string): Db | undefined => {
     const source = resolve(file), db = openOwned(source);
     if (db) origins.set(db, source);
@@ -724,12 +756,12 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       db = open(source);
       if (!db) return;
       let key = label;
-      if (Number(db.pragma("user_version")) === 14) {
+      if (Number(db.pragma("user_version")) === SCHEMA_VERSION) {
         const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
         if (meta?.store_key) key = meta.store_key;
       }
       seen.add(source);
-      inspect({ key, scope, db });
+      inspect({ key, scope, db, registrationOnly: hasOnlyRegistration(locations, source) });
     } catch (error) { inventory.push({ severity: scope === "global" ? severity : "warning", reason: `${label}: cannot inspect the registered store ${file.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512)}.${snapshotProblem(error)}`, repairCommand: null }); }
     finally { db?.close(); }
   };
@@ -745,18 +777,19 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     let version: number | undefined, key = "global";
     try {
       version = Number(global.pragma("user_version"));
-      if (version === 14) {
+      if (version === SCHEMA_VERSION) {
         const meta = global.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
         if (meta?.store_key) key = meta.store_key;
       }
       seen.add(resolve(globalPath));
       inspect({ key, scope: "global", db: global });
     } catch (error) { inventory.push({ severity, reason: `global: cannot inspect the registered store.${snapshotProblem(error)}`, repairCommand: null }); }
-    if (version !== undefined && version <= 14) {
+    if (version !== undefined && version <= SCHEMA_VERSION) {
       projects = global.prepare("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key").all() as DoctorProject[];
-      if (version === 14) {
+      if (version === SCHEMA_VERSION) {
         inventory.push(...stopRecordDiagnostics(global));
         catalogData = readDoctorCatalog(global, projects, globalPath);
+        locations = cataloguedPaths(catalogData);
         inventory.push(...pendingSnapshotDiagnostics(catalogData, config.enabled));
       }
     }
@@ -775,7 +808,19 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       const diagnostic = storeInventoryDiagnostic(entry, error, "warning");
       inventory.push({ ...diagnostic, reason: diagnostic.reason + snapshotProblem(error) });
     } };
-    for (const key of listStoreKeys(catalogData, readOptions)) {
+    const keys = listStoreKeys(catalogData, { ...readOptions, open(file) {
+      const db = open(file), source = resolve(file), key = locations?.files.get(source);
+      // Inventory verifies roaming identity with current-schema queries. Report
+      // the old schema before those queries can reject a linked or mapped DB.
+      if (db && key && !seen.has(source)) try {
+        if (Number(db.pragma("user_version")) < SCHEMA_VERSION) {
+          inspect({ key, scope: storeScope(key), db });
+          seen.add(source);
+        }
+      } catch { /* Let inventory report stores it cannot read. */ }
+      return db;
+    } });
+    for (const key of keys) {
       if (key === "global") continue;
       let db: Db | undefined;
       try {
@@ -927,8 +972,10 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
     const severity = localCaptureRequired(local.config) ? "block" : "warning";
     const global = local.stores.find(store => store.scope === "global")?.db;
     const usable = local.stores.filter(store => {
-      if (Number(store.db.pragma("user_version")) === 14) return true;
-      local.inventory.push({ severity, reason: `${store.key}: cannot report cached status for this store schema.`, repairCommand: null });
+      const version = Number(store.db.pragma("user_version"));
+      if (version === SCHEMA_VERSION) return true;
+      local.inventory.push({ severity: version < SCHEMA_VERSION && store.registrationOnly ? "warning" : severity,
+        reason: `${store.key}: cannot report cached status for this store schema.`, repairCommand: null });
       return false;
     });
     const globalDb = global && usable.some(store => store.db === global) ? global : null;

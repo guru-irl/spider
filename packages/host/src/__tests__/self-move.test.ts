@@ -19,7 +19,7 @@ const mac = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
 const alias = "worker-box.invalid";
 
-function fixture(options: { role?: "hub" | "box"; homeless?: boolean } = {}) {
+function fixture(options: { role?: "hub" | "box"; homeless?: boolean; headless?: boolean } = {}) {
   const root = mkdtempSync(join(process.cwd(), ".spider/scratch/self-move-"));
   const previous = paths.globalRoot;
   onTestFinished(() => {
@@ -58,7 +58,8 @@ function fixture(options: { role?: "hub" | "box"; homeless?: boolean } = {}) {
     refusal: { code: "destination-unreachable", message: "Destination unavailable.", nextStep: "Check the destination." } }));
   vi.spyOn(hub, "requestV0Services").mockReturnValue({ relocate } as unknown as ReturnType<typeof hub.requestV0Services>);
   const notices: string[] = [];
-  const host = createHostSessionFixture({ cwd, sessionId, sessionFile: file, notify: notice => notices.push(notice) });
+  const host = createHostSessionFixture({ cwd, sessionId, sessionFile: file, hasUI: !options.headless, notify: notice => notices.push(notice) });
+  if (options.headless) host.ctx.mode = "rpc";
   const toolContext = Object.assign(host.ctx, { hasPendingMessages: () => false, isIdle: (): boolean => false });
   spiderExtension(host.pi as never, hostUnitPorts);
   const pi = host.pi as unknown as { getAllTools(): ToolDefinition[] };
@@ -126,6 +127,15 @@ it("queues a self-move until agent_end and submits it once after Pi settles", as
   expect(f.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId, destinationMachine: box });
   await f.finishTurn();
   expect(f.relocate).toHaveBeenCalledTimes(1);
+});
+
+it("writes a queued move refusal to stderr in a headless session", async () => {
+  const f = fixture({ headless: true });
+  const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true } });
+  await f.finishTurn();
+  expect(stderr).toHaveBeenCalledWith("Destination unavailable. Check the destination.\n");
+  expect(f.notices).toEqual([]);
 });
 
 it.each([

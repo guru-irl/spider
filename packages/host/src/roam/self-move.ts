@@ -32,6 +32,10 @@ const runningSubagents = refusal("subagents-running", "Wait for the session's su
 const runningJobs = refusal("background-jobs-running", "Wait for the session's background jobs before moving.");
 const unavailable = refusal("work-unavailable", "Could not check the session's home or running work. Run spider roam doctor before trying again.");
 const readDb = (file: string) => openRoamPathReadOnly(file, path => openDbReadOnly(path, { busyTimeoutMs: 1_000 }));
+const warnMove = (ctx: ExtensionContext, message: string) => {
+  if (ctx.hasUI) backgroundWarning(ctx, message, "roam");
+  else process.stderr.write(message + "\n");
+};
 
 async function checkWork(catalog: Db, root: string, sessionId: SessionId) {
   if (listPendingPipelines(sessionId).length) return runningSubagents;
@@ -110,7 +114,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
   pi.on("before_agent_start", (_event, ctx) => {
     if (pending?.phase !== "submitting" || !sessionMatches(ctx, pending.home.sessionId, pending.file)) return;
     ctx.abort();
-    backgroundWarning(ctx, "This session is moving. Check spider roam status before starting more work.", "roam");
+    warnMove(ctx, "This session is moving. Check spider roam status before starting more work.");
   });
   pi.on("agent_settled", async (event, ctx) => {
     const move = pending;
@@ -119,7 +123,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     const { sessionId } = home;
     if (event.aborted || move.phase !== "ended" || !sessionMatches(ctx, sessionId, file)) { pending = undefined; return; }
     move.phase = "submitting";
-    const warn = (message: string) => { if (pending === move) backgroundWarning(ctx, message, "roam"); };
+    const warn = (message: string) => { if (pending === move) warnMove(ctx, message); };
     try {
       const config = readLocalIdentity(root);
       const checked = config.enabled && config.role === "hub" && config.machineId === home.machineId &&

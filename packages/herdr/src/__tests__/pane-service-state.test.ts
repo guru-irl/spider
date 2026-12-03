@@ -16,6 +16,62 @@ function fixture(configured = true) {
   return { state, request, changed, timers };
 }
 
+const home = { machine: 'box-1.invalid', coreId: 'core-box' };
+const homes = { 'session:one': home };
+
+it('accepts homes and redraws when only the home machine changes', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), h = fixture();
+  h.request.mockResolvedValueOnce({ ...snapshot(), sessionHomes: homes });
+  await h.state.refresh();
+  const first = h.state.state();
+  expect(first).toMatchObject({ unavailable: false, snapshot: { sessionHomes: homes }, index: { snapshot: { sessionHomes: homes } } });
+
+  const moved = { 'session:one': { machine: 'box-2.invalid', coreId: 'core-box-2' } };
+  clock.mockReturnValue(105000);
+  h.request.mockResolvedValueOnce({ ...snapshot(), sessionHomes: moved });
+  await h.state.refresh();
+  const second = h.state.state();
+  expect(second.index?.snapshot).toMatchObject({ sessionHomes: moved });
+  expect(second.index?.key).not.toBe(first.index?.key);
+});
+
+it('accepts a snapshot without homes and redraws instead of keeping the prior homes', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), h = fixture();
+  h.request.mockResolvedValueOnce({ ...snapshot(), sessionHomes: homes });
+  await h.state.refresh();
+  const first = h.state.state();
+
+  clock.mockReturnValue(105000);
+  await h.state.refresh();
+  const second = h.state.state();
+  expect(second.snapshot).toStrictEqual(snapshot());
+  expect(second.index?.snapshot).not.toHaveProperty('sessionHomes');
+  expect(second.unavailable).toBe(false);
+  expect(second.index?.key).not.toBe(first.index?.key);
+});
+
+it.each([
+  ['a string', 'invalid'],
+  ['an array', [home]],
+  ['a non-plain object', new Map()],
+  ['129 entries', Object.fromEntries(Array.from({ length: 129 }, (_, i) => [`session-${i}`, home]))],
+  ['an invalid session ID', { ...homes, 'bad/id': home }],
+  ['an unexpected value key', { ...homes, other: { ...home, extra: true } }],
+  ['an empty machine name', { ...homes, other: { ...home, machine: '' } }],
+  ['a machine name with a control character', { ...homes, other: { ...home, machine: 'bad\u0085name' } }],
+  ['an oversized UTF-8 machine name', { ...homes, other: { ...home, machine: 'é'.repeat(8193) } }],
+  ['a non-string core ID', { ...homes, other: { ...home, coreId: 1 } }],
+  ['an invalid core ID', { ...homes, other: { ...home, coreId: 'c'.repeat(257) } }],
+] as const)('drops all homes without rejecting the snapshot for %s', async (_label, sessionHomes) => {
+  const h = fixture(), rest = { ...snapshot(), revision: 42, machines: [], targetFacts: {} };
+  h.request.mockResolvedValueOnce({ ...rest, sessionHomes });
+  await h.state.refresh();
+  const current = h.state.state();
+  expect(current.unavailable).toBe(false);
+  expect(current.snapshot).toStrictEqual(rest);
+  expect(current.index?.snapshot).toStrictEqual(rest);
+});
+
 it('does no service work when the capability is not configured', async () => {
   const h = fixture(false);
   expect(h.state.state()).toMatchObject({ configured: false, unavailable: false, snapshot: null, index: null });

@@ -124,6 +124,8 @@ export function projectPanePresentations(input) {
       || excludedNativeKinds.has(fact.labels['spider.kind']) || fact.labels['spider.session'] && knownSessions.has(fact.labels['spider.session'])) continue;
     const row = base('session', null, null, input, null);
     row.sessionId = fact.labels['spider.session'] ?? null; row.name = agentDisplayName(fact.sessionName, fact.name, fact.cwd); row.displayTerminal = fact.address;
+    // A retained feed can name the group, but not the session or its actions.
+    if (fact.groupMachine) row.groupMachine = fact.groupMachine;
     row.space = fact.space; row.tab = fact.tab; row.status = 'unknown';
     if (remote) { row.machine = fact.machine; row.machineLabel = fact.machine; row.machineKey = fact.machine; row.nativeRemotePane = fact.pane; }
     rows.push(row);

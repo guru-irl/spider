@@ -199,8 +199,25 @@ export function projectNavigation(snapshot) {
   return targets;
 }
 
+function leftoverHomeMachines(feeds, homes, localCoreId) {
+  const machines = new Map();
+  if (!homes || !localCoreId) return machines;
+  const closed = new Map(), live = new Set();
+  for (const feed of feeds) {
+    const { address, coreId } = feed.owner.terminal;
+    if (coreId !== localCoreId || address.includes('/')) continue;
+    if (feed.lifecycle === 'live') live.add(address);
+    else if (!closed.has(address) || feed.updatedAt > closed.get(address).updatedAt) closed.set(address, feed);
+  }
+  for (const [address, feed] of closed) {
+    if (!live.has(address) && Object.hasOwn(homes, feed.sessionId)) machines.set(address, homes[feed.sessionId].machine);
+  }
+  return machines;
+}
+
 function presentedNavigation(snapshot) {
   const service = snapshot.paneSnapshot;
+  const leftoverMachines = leftoverHomeMachines(snapshot.feeds, service.sessionHomes, snapshot.coreId);
   // Another machine's agent counts only from its own pane in that machine's space here.
   const facts = snapshot.agents.flatMap(agent => {
     const machine = machineOfAddress(agent.address);
@@ -209,9 +226,10 @@ function presentedNavigation(snapshot) {
     const space = snapshot.spaces.find(value => (value.machine ?? null) === machine && value.tabs.some(tab => tab.id === (pane?.tab ?? agent.tab)));
     if (machine !== null && (!pane || !space)) return [];
     const owner = sessionOwner(terminal, snapshot.feeds);
+    // A session home groups only a local leftover row; another machine's agent keeps its own machine and pane.
     return [{ address: agent.address, sessionName: owner?.name ?? null, name: terminalDisplayName(agent, terminal) || null, isAgent: true,
       cwd: pane?.cwd || owner?.cwd || null, labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null,
-      ...(machine === null ? {} : { machine, pane: pane.pane }) }];
+      ...(machine === null ? { groupMachine: leftoverMachines.get(agent.address) } : { machine, pane: pane.pane }) }];
   });
   // Local facts first: the first fact for a session wins, and a remote pane must never hide a local agent.
   const native = [...facts.filter(fact => !fact.machine), ...facts.filter(fact => fact.machine)];
@@ -242,7 +260,7 @@ function presentedNavigation(snapshot) {
     const target = { id, kind: row.kind === 'session' ? 'agent' : row.kind, ownerId: parent?.id ?? null, sessionId: row.sessionId,
       generation, presentationId: p?.id ?? null, expectedRevision: p?.revision ?? null,
       terminal: row.execution?.address ?? row.displayTerminal, pane: paneId, space: row.space, tab: row.tab, name: row.name, path: row.cwd,
-      status: row.status, machine: row.machine,
+      status: row.status, machine: row.machine, ...(row.groupMachine ? { groupMachine: row.groupMachine } : {}),
       retained: row.kind === 'subagent' && ['done', 'failed', 'cancelled'].includes(row.status), action,
       disabledReason: row.unavailableReason === 'not-in-hc' ? 'Not in an hc terminal' : row.unavailableReason || (!action ? 'Owning session unavailable' : undefined) };
     targets.push(target);

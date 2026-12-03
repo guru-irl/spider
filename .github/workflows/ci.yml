@@ -87,6 +87,9 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: node scripts/selection/sweep.mjs
 
+      - name: Test named input sweep
+        run: node --test scripts/selection/sweep.test.mjs
+
       - name: Check generated roaming SQL
         run: npm run check:roam-sql
 

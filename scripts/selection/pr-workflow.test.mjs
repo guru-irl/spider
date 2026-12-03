@@ -94,6 +94,19 @@ esac
   return { put, commit, base, legacy, checkoutMerge, select, selection, summary, run, published, restore, root };
 }
 
+test('PR compile verifies built artifacts before setting up the harness', () => {
+  const steps = workflow.jobs.compile.steps;
+  const install = steps.findIndex(step => step.name === 'Install');
+  const checks = ['Verify bundle shape', 'Verify package contents'];
+  assert.notEqual(install, -1);
+  assert.deepEqual(steps.slice(install + 1, install + 3).map(step => step.name), checks);
+  for (const step of steps.slice(install + 1, install + 3)) assert.equal(step.if, undefined);
+  for (const name of ['Remove runner runtime directory', 'Read pinned core checksum', 'Cache pinned core archive',
+    'Install the pinned Linux core', 'Herdr harness tests (pinned core, no app or SSH)']) {
+    assert.ok(steps.findIndex(step => step.name === name) > install + 2, name);
+  }
+});
+
 test('the selection upload cannot hold up the required tests for more than two minutes', () => {
   const upload = workflow.jobs.select.steps.find(step => step.name === 'Save test selection');
   assert.equal(upload['timeout-minutes'], 2);

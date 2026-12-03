@@ -114,6 +114,12 @@ test('the newest closed feed wins even when its machine has no existing group', 
   expect(groupWithPane(input)).toBeNull();
 });
 
+test('equal-time closed feeds for different sessions leave the row local in either order', () => {
+  const input = leftoverSnapshot();
+  const feeds = [...input.feeds, leftoverFeed('other', 90)];
+  expect([feeds, [...feeds].reverse()].map(order => groupWithPane({ ...input, feeds: order }))).toEqual([null, null]);
+});
+
 test('moving the leftover row does not change availability or actions for inventory rows', () => {
   const input = leftoverSnapshot();
   input.paneSnapshot = { ...input.paneSnapshot!, rows: [row] };

@@ -865,10 +865,10 @@ ${resumed}
   });
   const record = JSON.parse(JSON.stringify(shard));
   assert.equal(record.stats.kernelTrace, 'unpaired syscall');
-  assert.deepEqual(record.stats.kernelLifecycle, {
-    unpairedSyscalls: [{ pid: 4, lineNumber: 4, name: 'openat' }],
-    unpairedCount: 1,
-  });
+  const { unpairedSyscalls, unpairedCount } = record.stats.kernelLifecycle;
+  assert.deepEqual(unpairedSyscalls.map(({ pid, lineNumber, name }) => ({ pid, lineNumber, name })),
+    [{ pid: 4, lineNumber: 4, name: 'openat' }]);
+  assert.equal(unpairedCount, 1);
   for (const name of [id, other]) {
     assert.equal(record.records[name].incomplete, true);
     assert.deepEqual(record.records[name].capture.kernelGaps, ['unpaired syscall']);
@@ -883,11 +883,13 @@ function parseStrace(t, log, { tracked = [], owners = [[3, id]] } = {}) {
   return readKernelTrace(file, { root, tracked, owners: new Map(owners) });
 }
 
-for (const [label, partial, resumed, leaderLine, expectedGaps] of [
+for (const [label, partial, resumed, leaderLine, leaderResume, expectedGaps] of [
   ['unfinished execve', 'execve("$ROOT/program", ["program"], NULL <unfinished ...>', 'execve',
-    '3 openat(AT_FDCWD, "waiting", O_RDONLY <unfinished ...>\n', ['unfinished syscall']],
+    '3 openat(AT_FDCWD, "waiting", O_RDONLY <unfinished ...>\n', '3 <... openat resumed>) = ?\n', ['unknown syscall result']],
+  ['defensive displaced leader read', 'execve("$ROOT/program", ["program"], NULL <unfinished ...>', 'execve',
+    '3 openat(AT_FDCWD, "waiting", O_RDONLY <unfinished ...>\n', '', ['unfinished syscall']],
   ['PID-change execveat', 'execveat(AT_FDCWD, "$ROOT/program", ["program"], NULL, 0 <pid changed to 3 ...>',
-    'execveat', '', []],
+    'execveat', '', '', []],
 ]) {
   test(`follows a thread taking over the leader after ${label}`, t => {
     const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
@@ -895,7 +897,7 @@ for (const [label, partial, resumed, leaderLine, expectedGaps] of [
 4 open("prior", O_RDONLY) = 3<$ROOT/prior>
 4 clone(child_stack=NULL, flags=SIGCHLD) = 6
 ${leaderLine}4 ${partial}
-${leaderLine ? '6 open("child", O_RDONLY) = 3<$ROOT/child>\n' : ''}3 +++ superseded by execve in pid 4 +++
+${leaderLine ? '6 open("child", O_RDONLY) = 3<$ROOT/child>\n' : ''}${leaderResume}3 +++ superseded by execve in pid 4 +++
 3 <... ${resumed} resumed>) = 0
 3 open("later", O_RDONLY) = 3<$ROOT/later>
 ${leaderLine ? '' : '6 open("child", O_RDONLY) = 3<$ROOT/child>\n'}6 +++ exited with 0 +++
@@ -909,6 +911,31 @@ ${leaderLine ? '' : '6 open("child", O_RDONLY) = 3<$ROOT/child>\n'}6 +++ exited 
     assert.deepEqual([...result.gaps], expectedGaps);
   });
 }
+
+test('records a complete PID-change handoff with the reads from both threads', t => {
+  const shard = fixtureRecords(t, {
+    results: [{ name: id }],
+    snapshots: [{ test: id, worker: true, pid: 3, ended: true, cpuMs: 1, paths: [] }],
+    trackedInputs: ['prior', 'child', 'program', 'later'],
+    kernelStatus: 0,
+    kernelTrace: `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+4 open("prior", O_RDONLY) = 3<$ROOT/prior>
+4 clone(child_stack=NULL, flags=SIGCHLD) = 6
+4 execveat(AT_FDCWD, "$ROOT/program", ["program"], NULL, 0 <pid changed to 3 ...>
+3 +++ superseded by execve in pid 4 +++
+3 <... execveat resumed>) = 0
+3 open("later", O_RDONLY) = 3<$ROOT/later>
+6 open("child", O_RDONLY) = 3<$ROOT/child>
+6 +++ exited with 0 +++
+3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`,
+  });
+  assert.equal(shard.stats.kernelTrace, 'observed');
+  assert.equal(shard.records[id].incomplete, false);
+  assert.deepEqual(shard.records[id].reads, ['child', 'later', 'prior', 'program']);
+});
 
 test('does not trust an exec takeover across test owners', t => {
   const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
@@ -984,7 +1011,8 @@ ${line}
 1 +++ exited with 0 +++
 `);
     assert.equal(trace.error, 'unpaired syscall');
-    assert.deepEqual(trace.lifecycle.unpairedSyscalls, [{ pid: 3, lineNumber: 2, name }]);
+    assert.deepEqual(trace.lifecycle.unpairedSyscalls.map(({ pid, lineNumber, name }) => ({ pid, lineNumber, name })),
+      [{ pid: 3, lineNumber: 2, name }]);
   });
 }
 
@@ -994,7 +1022,7 @@ for (const [label, partial, line, name] of [
   ['different pending call', '3 clone3({flags=0} <unfinished ...>\n', '3 <... openat resumed>) = 3', 'openat'],
   ['exec without a handoff', '', '3 <... execve resumed>) = 0', 'execve'],
   // Model a handoff marker concatenated to the leader's still-open output line.
-  ['run-on exec handoff', `3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+  ['defensive run-on exec handoff', `3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
 4 execve("/bin/sh", ["sh"], NULL <unfinished ...>
 3 openat(AT_FDCWD, "waiting", O_RDONLY3 +++ superseded by execve in pid 4 +++
 `, '3 <... execve resumed>) = 0', 'execve'],
@@ -1006,32 +1034,197 @@ ${partial}${line}
 1 +++ exited with 0 +++
 `);
     assert.equal(trace.error, 'unpaired syscall');
-    assert.deepEqual(trace.lifecycle.unpairedSyscalls, [{ pid: Number(line[0]), lineNumber: partial.split('\n').length + 1, name }]);
+    assert.deepEqual(trace.lifecycle.unpairedSyscalls.map(({ pid, lineNumber, name }) => ({ pid, lineNumber, name })),
+      [{ pid: Number(line[0]), lineNumber: partial.split('\n').length + 1, name }]);
   });
 }
 
-test('keeps only the first unpaired resume before stopping the parse', t => {
+test('keeps the first error while collecting bounded diagnostics from later lines', t => {
+  const noise = '\\'.repeat(500);
+  const unknown = Array.from({ length: 5 }, (_, i) => `format${i}(${noise}`);
+  const orphan = i => `3 <... getdents64 resumed>, "${noise}${i}") = 12`;
+  const trace = parseStrace(t, [
+    '1 clone(child_stack=NULL, flags=SIGCHLD) = 3',
+    `3 ${unknown[0]}`,
+    orphan(0), `3 ${unknown[1]}`, orphan(1), `3 ${unknown[2]}`, orphan(2),
+    `3 ${unknown[3]}`, orphan(3), `3 ${unknown[4]}`, orphan(4), orphan(5),
+    '3 openat(AT_FDCWD, "/safe", O_RDONLY <unfinished ...>',
+    '3 <... openat resumed>) = 4',
+    'not a trace row',
+    '',
+  ].join('\n'));
+  assert.equal(trace.error, 'unpaired syscall');
+  const { unpairedSyscalls, unpairedCount, unrecognizedLines, unrecognizedCount } = trace.lifecycle;
+  assert.equal(unpairedCount, 6);
+  assert.deepEqual(unpairedSyscalls.map(({ pid, lineNumber, name }) => ({ pid, lineNumber, name })), [
+    { pid: 3, lineNumber: 3, name: 'getdents64' }, { pid: 3, lineNumber: 5, name: 'getdents64' },
+    { pid: 3, lineNumber: 7, name: 'getdents64' }, { pid: 3, lineNumber: 9, name: 'getdents64' },
+  ]);
+  assert.equal(unrecognizedCount, 5);
+  assert.deepEqual(unrecognizedLines, unknown.slice(0, 4).map((body, i) => `format${i} [length=${body.length}]`));
+  assert.equal(unpairedSyscalls[0].lineNumber, 3);
+  assert.equal(unpairedSyscalls[0].samePid, `3 format0 [length=${unknown[0].length}]`);
+  assert.deepEqual(unpairedSyscalls[0].before, [
+    '1 clone(child_stack=NULL, flags=SIGCHLD) = 3', `3 format0 [length=${unknown[0].length}]`,
+  ]);
+  for (const row of unpairedSyscalls) {
+    for (const line of [row.line, row.samePid, ...row.before]) {
+      assert.ok(Buffer.byteLength(JSON.stringify(line)) <= 256, `oversized line: ${line}`);
+    }
+  }
+  for (const line of unrecognizedLines) assert.ok(Buffer.byteLength(JSON.stringify(line)) <= 256);
+  assert.ok(unpairedSyscalls[0].line.length < orphan(0).slice(2).length, 'long input was shortened');
+  assert.ok(Buffer.byteLength(JSON.stringify(trace.lifecycle)) <= 8192);
+});
+
+test('keeps file, directory, and fork details in diagnostic context', t => {
   const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
-3 <... getdents64 resumed>, [${'x'.repeat(300)}]) = 12
-3 <... openat resumed>) = 3
-not a trace row
+3 openat(AT_FDCWD, "/safe", O_RDONLY) = 7</safe>
+3 getdents64(7</safe>, [], 4096) = 0
+3 <... openat resumed>, O_RDONLY) = 8</safe>
 `);
   assert.equal(trace.error, 'unpaired syscall');
-  assert.deepEqual(trace.lifecycle, {
-    unpairedSyscalls: [{ pid: 3, lineNumber: 2, name: 'getdents64' }],
-    unpairedCount: 1,
+  assert.deepEqual(trace.lifecycle.unpairedSyscalls[0], {
+    pid: 3, lineNumber: 4, name: 'openat', line: '<... openat resumed>, O_RDONLY) = 8</safe>',
+    samePid: '3 getdents64(7</safe>, [], 4096) = 0',
+    before: ['1 clone(child_stack=NULL, flags=SIGCHLD) = 3',
+      '3 openat(AT_FDCWD, "/safe", O_RDONLY) = 7</safe>', '3 getdents64(7</safe>, [], 4096) = 0'],
   });
 });
 
-test('an unpaired recvmsg diagnostic stores no line text', t => {
+test('keeps only single-call file, directory, and process context', t => {
+  const cases = [
+    ['openat(AT_FDCWD, "/safe", O_RDONLY) = 7', 'openat(AT_FDCWD, "/safe", O_RDONLY) = 7'],
+    [String.raw`openat(AT_FDCWD, "/safe/quote\"call(hidden)", O_RDONLY) = 7`,
+      String.raw`openat(AT_FDCWD, "/safe/quote\"call(hidden)", O_RDONLY) = 7`],
+    ['getdents64(7</safe>, [], 4096) = 0', 'getdents64(7</safe>, [], 4096) = 0'],
+    ['clone3({flags=CLONE_VM, exit_signal=SIGCHLD}, 88) = 4', 'clone3({flags=CLONE_VM, exit_signal=SIGCHLD}, 88) = 4'],
+    [String.raw`openat(AT_FDCWD, "/safe/backslash\\call(hidden)", O_RDONLY) = 7`,
+      String.raw`openat(AT_FDCWD, "/safe/backslash\\call(hidden)", O_RDONLY) = 7`],
+    ['openat(AT_FDCWD, "/safe, O_RDONLY) = 7', 'openat'],
+    ['openat(AT_FDCWD, "/safe", O_RDONLY) = 7 recvmsg(5, "secret", 0) = 1', 'openat'],
+    ['getdents64(7</safe>, [], 4096) = 0 write(1, "secret", 6) = 6', 'getdents64'],
+    ['clone3({flags=CLONE_VM}, 88) = 4 execve("/secret", [], []) = 0', 'clone3'],
+  ];
+  for (const [body, expected] of cases) {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3\n3 ${body}\n3 <... openat resumed>) = 8\n`);
+    assert.equal(trace.error, 'unpaired syscall');
+    const saved = expected === body ? body : `${expected} [length=${body.length}]`;
+    assert.equal(trace.lifecycle.unpairedSyscalls[0].samePid, `3 ${saved}`);
+  }
+  for (const [body, expected] of [
+    ['<... openat resumed>, O_RDONLY) = 8', '<... openat resumed>, O_RDONLY) = 8'],
+    ['<... getdents64 resumed>, [], 4096) = 0 read(0, "secret", 6) = 6', 'getdents64'],
+    ['<... clone3 resumed>, 88) = 4 write(1, "secret", 6) = 6', 'clone3'],
+  ]) {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3\n3 ${body}\n`);
+    assert.equal(trace.error, 'unpaired syscall');
+    assert.equal(trace.lifecycle.unpairedSyscalls[0].line,
+      expected === body ? body : `${expected} [length=${body.length}]`);
+  }
+});
+
+test('stores only short lowercase call-like names from unrecognized lines', t => {
+  for (const [body, expected] of [
+    ['good_42(data', 'good_42'],
+    [`${'a'.repeat(32)}(data`, 'a'.repeat(32)],
+    [`${'a'.repeat(33)}(secret`, '?'],
+    ['private_word without a call', '?'],
+    ['Private(secret', '?'],
+    ['bad-name(secret', '?'],
+  ]) {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3\n3 ${body}\n3 +++ exited with 0 +++\n1 +++ exited with 0 +++\n`);
+    assert.equal(trace.error, undefined);
+    assert.deepEqual(trace.lifecycle.unrecognizedLines, [`${expected} [length=${body.length}]`]);
+    assert.deepEqual([...trace.byTest.get(id).gaps], ['unrecognized syscall']);
+  }
+});
+
+test('keeps exit and signal context readable without signal details', t => {
+  for (const [body, expected] of [
+    ['+++ exited with 0 +++', '+++ exited with 0 +++'],
+    ['+++ killed by SIGKILL +++', '+++ killed by SIGKILL +++'],
+    ['+++ killed by SIGSEGV (core dumped) +++', '+++ killed by SIGSEGV (core dumped) +++'],
+    ['--- SIGCHLD {si_pid=19, si_status=private} ---', '--- SIGCHLD ---'],
+  ]) {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3\n4 ${body}\n3 <... openat resumed>) = 8\n`);
+    assert.equal(trace.error, 'unpaired syscall');
+    assert.equal(trace.lifecycle.unpairedSyscalls[0].before[1], `4 ${expected}`);
+    assert.ok(!JSON.stringify(trace.lifecycle).includes('private'));
+  }
+});
+
+test('keeps an earlier non-resume error while counting a later unpaired resume', t => {
   const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
-3 <... recvmsg resumed>{msg_iov=[{iov_base="message data"}]}, 0) = 12
+3 read(0, 0x1, 1 <unfinished ...>
+3 write(1, 0x2, 1 <unfinished ...>
+3 <... recvmsg resumed>{msg_iov=[]}, 0) = 1
+not a trace row
+`);
+  assert.equal(trace.error, 'overlapping syscalls');
+  assert.ok(trace.lifecycle, 'later diagnostic evidence is present');
+  assert.equal(trace.lifecycle.unpairedCount, 1);
+  assert.equal(trace.lifecycle.unpairedSyscalls[0].name, 'recvmsg');
+});
+
+test('redacts arguments and message data from every stored diagnostic line', t => {
+  const secret = 'ENV_SENTINEL=private-value';
+  const longArgument = `argument-${'z'.repeat(800)}`;
+  const unknown = `mystery("${secret}", "${longArgument}")`;
+  const shard = fixtureRecords(t, {
+    results: [{ name: id }],
+    snapshots: [{ test: id, worker: true, pid: 3, ended: true, cpuMs: 1, paths: [] }],
+    kernelTrace: `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 execve("/bin/tool", ["tool", "${longArgument}"], ["${secret}"]) = 0
+3 execveat(AT_FDCWD, "/opt/tool", ["${longArgument}"], ["${secret}"], 0) = -1 ENOENT
+4 recvmsg(5, {iov_base="${secret}"}, 0) = 12
+3 <... execve resumed>["${secret}", "${longArgument}"]) = -1 ENOENT
+3 <... recvmsg resumed>{iov_base="${secret}"}, 0) = 12
+5 ${unknown}
+`,
+  });
+  assert.equal(shard.stats.kernelTrace, 'unpaired syscall');
+  assert.equal(shard.records[id].incomplete, true);
+  const diagnostic = shard.stats.kernelLifecycle;
+  assert.deepEqual(diagnostic.unpairedSyscalls[0], {
+    pid: 3, lineNumber: 5, name: 'execve', line: '<... execve resumed> = -1',
+    samePid: '3 execveat("/opt/tool") = -1',
+    before: ['3 execve("/bin/tool") = 0', '3 execveat("/opt/tool") = -1', '4 recvmsg() = 12'],
+  });
+  assert.equal(diagnostic.unpairedSyscalls[1].line, '<... recvmsg resumed> = 12');
+  assert.deepEqual(diagnostic.unrecognizedLines, [`mystery [length=${unknown.length}]`]);
+  const saved = JSON.stringify(shard);
+  assert.ok(!saved.includes(secret));
+  assert.ok(!saved.includes('argument-'));
+});
+
+test('counts malformed paired calls after an error without keeping their arguments', t => {
+  const secret = `data-${'x'.repeat(1000)}`;
+  const partial = `recvmsg(7, {iov_base="${secret}"`;
+  const tail = '}, 0) no-result';
+  const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 <... openat resumed>) = 4
+4 ${partial} <unfinished ...>
+4 <... recvmsg resumed>${tail}
 `);
   assert.equal(trace.error, 'unpaired syscall');
-  assert.deepEqual(trace.lifecycle, {
-    unpairedSyscalls: [{ pid: 3, lineNumber: 2, name: 'recvmsg' }],
-    unpairedCount: 1,
-  });
+  assert.equal(trace.lifecycle.unpairedCount, 1);
+  assert.equal(trace.lifecycle.unrecognizedCount, 1);
+  assert.deepEqual(trace.lifecycle.unrecognizedLines, [`recvmsg [length=${partial.length + tail.length}]`]);
+  assert.ok(!JSON.stringify(trace.lifecycle).includes('data-'));
+});
+
+test('records unrecognized line names and lengths without changing their input gap', t => {
+  const unknown = 'mystery("private-message")';
+  const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 ${unknown}
+3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`);
+  assert.equal(trace.error, undefined);
+  assert.deepEqual([...trace.byTest.get(id).gaps], ['unrecognized syscall']);
+  assert.equal(trace.lifecycle.unrecognizedCount, 1);
+  assert.deepEqual(trace.lifecycle.unrecognizedLines, [`mystery [length=${unknown.length}]`]);
 });
 
 test('joins written pathnames and resolved fd targets without discarding tracked aliases', t => {

@@ -72,7 +72,58 @@ const directories = new Set(['getdents', 'getdents64']);
 const descriptors = new Set(['recvmsg', 'recvmmsg']);
 const unsupported = new Set(['unshare', 'setns', 'chroot', 'pivot_root', 'mount', 'umount2']);
 const callName = /^\w+(?=\()/;
+const syscall = /^(\w+)\((.*)\)\s+=\s+(-?\d+|\?)(.*)$/;
+const resume = /^<\.\.\. (\w+) resumed>(.*)$/;
+const changedPid = /^(execve(?:at)?\(.*) <pid changed to (\d+) \.\.\.>$/;
 const localRead = name => fileOpen.has(name) || directories.has(name);
+
+// Bound the JSON representation too: strace escapes can otherwise double it.
+function boundedLine(text) {
+  const line = text.slice(0, 256);
+  if (Buffer.byteLength(JSON.stringify(line)) <= 256) return line;
+  let low = 0, high = line.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(JSON.stringify(line.slice(0, middle))) <= 256) low = middle;
+    else high = middle - 1;
+  }
+  return line.slice(0, low);
+}
+
+function unrecognizedLine(body, length = body.length) {
+  const name = /^[a-z0-9_]{1,32}(?=\()/.exec(body)?.[0] ?? '?';
+  return boundedLine(`${name} [length=${length}]`);
+}
+
+function diagnosticLine(body) {
+  if (/^\+\+\+ (?:exited with \d+|killed by SIG[A-Z0-9_]+(?: \(core dumped\))?) \+\+\+$/.test(body)) {
+    return boundedLine(body);
+  }
+  const signal = /^--- (SIG[A-Z0-9_]+)(?: \{.*\})? ---$/.exec(body);
+  if (signal) return boundedLine(`--- ${signal[1]} ---`);
+  const resumed = resume.exec(body);
+  const complete = syscall.exec(body);
+  const partial = body.endsWith('<unfinished ...>') || changedPid.test(body);
+  const name = resumed?.[1] ?? complete?.[1] ?? (partial ? callName.exec(body)?.[0] : undefined);
+  if (!name) return unrecognizedLine(body);
+  if (fileOpen.has(name) || directories.has(name) || creation.has(name)) {
+    const tail = resumed ? resumed[2] : body.slice(name.length + 1);
+    const unquoted = tail.replace(/"(?:[^"\\]|\\.)*"/g, '');
+    if (unquoted.includes('"') || /\w+\(/.test(unquoted)) {
+      return unrecognizedLine(`${name}(`, body.length);
+    }
+    return boundedLine(body);
+  }
+  const status = complete?.[3] ?? (resumed ? /\)\s+=\s+(-?\d+|\?)(?:<[^>]*>)?(?:\s+.*)?$/.exec(body)?.[1] : undefined);
+  let prefix = resumed ? `<... ${name} resumed>` : `${name}()`;
+  if (exec.has(name) && !resumed) {
+    const args = body.slice(name.length + 1);
+    const fd = name === 'execveat' ? fdArgument.exec(args) : null;
+    const path = quotedPath.exec(args.slice(fd?.[0].length ?? 0))?.[0];
+    if (path) prefix = `${name}(${path})`;
+  }
+  return boundedLine(`${prefix}${status === undefined ? '' : ` = ${status}`}`);
+}
 
 function readTraceEvents(file) {
   const rings = new Map();
@@ -154,19 +205,98 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
   let rootPid;
   let lineNumber = 0;
   let pidChange;
+  let firstError;
   const execHandoffs = [];
+  const recent = [];
+  const lastByPid = new Map();
+  const diagnosticPending = new Map();
+  let scanningDiagnostics = false;
+  const diagnostics = { unpairedSyscalls: [], unpairedCount: 0, unrecognizedLines: [], unrecognizedCount: 0 };
+  const fail = error => { firstError ??= error; };
+  function unpaired(pid, body, before, samePid) {
+    diagnostics.unpairedCount++;
+    if (diagnostics.unpairedSyscalls.length < 4) {
+      diagnostics.unpairedSyscalls.push({ pid, lineNumber, name: resume.exec(body)?.[1].slice(0, 64) ?? null,
+        line: diagnosticLine(body), samePid, before });
+    }
+  }
+  function unrecognized(body, length = body.length) {
+    diagnostics.unrecognizedCount++;
+    if (diagnostics.unrecognizedLines.length < 4) diagnostics.unrecognizedLines.push(unrecognizedLine(body, length));
+  }
+  function diagnosticEntry(body) {
+    const name = callName.exec(body)?.[0];
+    return { name: name?.length <= 64 ? name : null, length: body.length };
+  }
+  // After a fatal error, maintain only names and lengths to distinguish a
+  // later paired resume from another missing entry. Never attribute more reads.
+  function scanDiagnostics(pid, body, before, samePid) {
+    if (body.startsWith('--- ')) return;
+    const superseded = /^\+\+\+ superseded by execve in pid (\d+) \+\+\+$/.exec(body);
+    if (superseded) {
+      const tid = Number(superseded[1]);
+      const partial = diagnosticPending.get(tid);
+      if (tid !== pid && exec.has(partial?.name)) {
+        diagnosticPending.set(pid, partial);
+        diagnosticPending.delete(tid);
+      }
+      return;
+    }
+    if (/^\+\+\+ (?:exited with \d+|killed by SIG\w+(?: \(core dumped\))?) \+\+\+$/.test(body)) {
+      diagnosticPending.delete(pid);
+      return;
+    }
+    const changed = changedPid.exec(body);
+    if (changed || body.endsWith('<unfinished ...>')) {
+      if (diagnosticPending.has(pid)) fail('overlapping syscalls');
+      else diagnosticPending.set(pid, diagnosticEntry((changed?.[1] ?? body.slice(0, -'<unfinished ...>'.length)).trimEnd()));
+      return;
+    }
+    if (body.startsWith('<... ')) {
+      const resumed = resume.exec(body);
+      const partial = diagnosticPending.get(pid);
+      if (!resumed || !partial?.name || partial.name !== resumed[1]) {
+        unpaired(pid, body, before, samePid);
+        fail('unpaired syscall');
+        return;
+      }
+      diagnosticPending.delete(pid);
+      const combined = `${partial.name}(${resumed[2]}`;
+      if (!syscall.test(combined)) unrecognized(combined, partial.length + resumed[2].length);
+      return;
+    }
+    if (!syscall.test(body)) unrecognized(body);
+  }
   for (const line of lines(file)) {
     lineNumber++;
     const row = /^(\d+)\s+(\S.*)$/.exec(line ?? '');
-    if (!row) return { error: 'unattributed or truncated trace line' };
-    const pid = Number(row[1]);
-    rootPid ??= pid;
-    const tracee = task(pid);
+    const pid = row ? Number(row[1]) : null;
+    const before = recent.slice();
+    const samePid = row ? lastByPid.get(pid) ?? null : null;
+    const safe = row ? boundedLine(`${row[1]} ${diagnosticLine(row[2])}`) : unrecognizedLine(line ?? '');
+    recent.push(safe);
+    if (recent.length > 3) recent.shift();
+    if (!row) { fail('unattributed or truncated trace line'); continue; }
+    lastByPid.set(pid, safe);
     let body = row[2];
-    if (tracee.exited) return { error: 'PID reused in trace' };
     const superseded = /^\+\+\+ superseded by execve in pid (\d+) \+\+\+$/.exec(body);
-    if (pidChange && (pid !== pidChange.leader || Number(superseded?.[1]) !== pidChange.tid)) {
-      return { error: 'invalid thread exec handoff' };
+    let tracee;
+    if (!firstError) {
+      rootPid ??= pid;
+      tracee = task(pid);
+      if (tracee.exited) fail('PID reused in trace');
+      else if (pidChange && (pid !== pidChange.leader || Number(superseded?.[1]) !== pidChange.tid)) {
+        fail('invalid thread exec handoff');
+      }
+    }
+    if (firstError) {
+      if (!scanningDiagnostics) {
+        for (const [pendingPid, partial] of pending) diagnosticPending.set(pendingPid, diagnosticEntry(partial));
+        pending.clear();
+        scanningDiagnostics = true;
+      }
+      scanDiagnostics(pid, body, before, samePid);
+      continue;
     }
     if (body.startsWith('--- ')) continue;
     tracee.firstEvent ??= callName.exec(body)?.[0] ?? (body.startsWith('+++ ') ? 'exit' : 'other');
@@ -175,11 +305,12 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
       const oldThread = tasks.get(tid);
       const partial = pending.get(tid);
       if (tid === pid || !oldThread || oldThread.exited || !exec.has(partial && callName.exec(partial)?.[0])) {
-        return { error: 'invalid thread exec handoff' };
+        fail('invalid thread exec handoff');
+        continue;
       }
       const displaced = pending.get(pid);
       if (displaced !== undefined) {
-        if (!localRead(callName.exec(displaced)?.[0])) return { error: 'thread exec displaced an uncertain syscall' };
+        if (!localRead(callName.exec(displaced)?.[0])) { fail('thread exec displaced an uncertain syscall'); continue; }
         tracee.gaps.add('unfinished syscall');
       }
       // Linux gives the execing thread the leader's PID. Keep both histories and
@@ -200,29 +331,28 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
     }
     // A non-leader exec may be split by another tracee or end its entry
     // line with the PID change just before strace prints the handoff.
-    const changed = /^(execve(?:at)?\(.*) <pid changed to (\d+) \.\.\.>$/.exec(body);
+    const changed = changedPid.exec(body);
     if (changed || body.endsWith('<unfinished ...>')) {
-      if (pending.has(pid)) return { error: 'overlapping syscalls' };
+      if (pending.has(pid)) { fail('overlapping syscalls'); continue; }
       pending.set(pid, (changed?.[1] ?? body.slice(0, -'<unfinished ...>'.length)).trimEnd());
       if (changed) pidChange = { tid: pid, leader: Number(changed[2]) };
       continue;
     }
     const split = body.startsWith('<... ');
     if (split) {
-      const resumed = /^<\.\.\. (\w+) resumed>(.*)$/.exec(body);
+      const resumed = resume.exec(body);
       const partial = pending.get(pid);
       if (!resumed || !partial?.startsWith(`${resumed[1]}(`)) {
         // Other trace lines may be missing too. Do not trust any test in this shard.
-        return { error: 'unpaired syscall', lifecycle: {
-          unpairedSyscalls: [{ pid, lineNumber, name: resumed?.[1] ?? null }],
-          unpairedCount: 1,
-        } };
+        unpaired(pid, body, before, samePid);
+        fail('unpaired syscall');
+        continue;
       }
       pending.delete(pid);
       body = partial + resumed[2];
     }
-    const call = /^(\w+)\((.*)\)\s+=\s+(-?\d+|\?)(.*)$/.exec(body);
-    if (!call) { tracee.gaps.add('unrecognized syscall'); continue; }
+    const call = syscall.exec(body);
+    if (!call) { unrecognized(body); tracee.gaps.add('unrecognized syscall'); continue; }
     const [, name, args, status, result] = call;
     if (name === 'io_uring_enter') {
       const requested = /^\d+(?:<.*>)?, (\d+), /.exec(args)?.[1];
@@ -241,7 +371,7 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
       if (Number(status) <= 0) continue;
       if (/\bCLONE_UNTRACED\b/.test(args)) tracee.gaps.add('untraced clone');
       const child = task(Number(status));
-      if (child.parent !== undefined) return { error: 'PID reused in trace' };
+      if (child.parent !== undefined) { fail('PID reused in trace'); continue; }
       child.parent = pid;
       tracee.children.push(Number(status));
     } else if (fileOpen.has(name)) {
@@ -281,7 +411,8 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
     } else if (!descriptors.has(name)) tracee.gaps.add('unrecognized syscall');
   }
 
-  if (pidChange) return { error: 'invalid thread exec handoff' };
+  if (firstError) return { error: firstError, lifecycle: diagnostics };
+  if (pidChange) return { error: 'invalid thread exec handoff', lifecycle: diagnostics };
   const first = tasks.get(rootPid);
   const unlinked = [];
   let missingExits = 0;
@@ -292,7 +423,7 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
   const lifecycle = { rootPid, rootExited: first?.exited === true, rootStatus: first?.exitStatus ?? null,
     tracerStatus: tracerStatus ?? null, tasks: tasks.size, missingExits, unlinked: unlinked.length,
     unlinkedExamples: unlinked.slice(0, 8).map(pid => [pid, tasks.get(pid).firstEvent]),
-    witnessedForks: events?.forks.size ?? null, forkProof: false, recoveredForks: 0, untracedForks: 0 };
+    witnessedForks: events?.forks.size ?? null, forkProof: false, recoveredForks: 0, untracedForks: 0, ...diagnostics };
   if (!first || first.parent !== undefined) return { error: 'no unique trace root', lifecycle };
   if (!first.exited) return { error: 'missing trace root exit', lifecycle };
   if (tracerStatus !== undefined && tracerStatus !== first.exitStatus) return { error: 'trace root exit disagrees with tracer', lifecycle };

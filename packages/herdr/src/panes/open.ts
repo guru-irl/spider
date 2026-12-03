@@ -48,9 +48,15 @@ async function reservePlaceholder(intent: PaneOpenIntent, ports: PaneOpenPorts):
     ? await command(app, 'tab.new', { space: intent.space, mod: ports.placeholderMod, props })
     : await command(app, 'pane.split', { pane: intent.anchor!.pane, direction: intent.place, mod: ports.placeholderMod, props });
   const tab = intent.place === 'tab' ? reply.tab : intent.anchor!.tab;
-  if (!tab || !reply.pane) throw new HerdrError('placement-uncertain', 'Placeholder allocation has no observed placement');
-  const p: OwnerPlacement = { space: intent.space, tab, pane: reply.pane };
-  if (!await ports.verifyPlaceholder(p, intent.operationId)) throw new HerdrError('placement-uncertain', 'Placeholder identity is unproved'); return p;
+  try {
+    if (!tab || !reply.pane) throw new HerdrError('placement-uncertain', 'Placeholder allocation has no observed placement');
+    const p: OwnerPlacement = { space: intent.space, tab, pane: reply.pane };
+    if (!await ports.verifyPlaceholder(p, intent.operationId)) throw new HerdrError('placement-uncertain', 'Placeholder identity is unproved');
+    return p;
+  } catch (error) {
+    if (reply.pane) await command(app, 'pane.close', { pane: reply.pane });
+    throw error;
+  }
 }
 async function updatePresentation(p: PanePresentation, fields: Partial<PanePresentation>, ports: PaneOpenPorts, verified?: { session: string; space: string; tab: string }): Promise<PanePresentation> {
   let changed: PanePresentation | null = null;

@@ -171,10 +171,12 @@ it('uses the menu text size when the pane is unavailable', async () => {
   expect(flatten(root)[0].textSize).toBe(12.8);
 });
 
-async function remoteRowPopup(kind: 'console' | 'remote', placed: boolean, connected = true, withoutSpace = false) {
-  const terminal = `alpha.invalid/${kind}`, key = kind === 'console' ? `console:${terminal}` : 'job';
+const ownerTerminal = { coreId: 'core-local', terminalId: 'parent', address: 'parent', socket: '/fixture/core.sock', sessionNamespace: 'fixture' };
+
+async function remoteRowPopup(kind: 'console' | 'remote', placed: boolean, connected = true, withoutSpace = false, remotePrefix = 'alpha.invalid') {
+  const terminal = `${remotePrefix}/${kind}`, key = kind === 'console' ? `console:${terminal}` : 'job';
   const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(),
-    ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: { address: 'parent' } }, runs: { rows: [] } };
+    ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: ownerTerminal }, runs: { rows: [] } };
   const labels = { 'spider.kind': kind === 'console' ? 'remote-console' : 'exec', 'spider.session': 'owner',
     'spider.machine': 'alpha.invalid', ...(kind === 'remote' ? { 'spider.job': 'job' } : {}) };
   const observer = 'observer';
@@ -209,6 +211,31 @@ async function remoteRowPopup(kind: 'console' | 'remote', placed: boolean, conne
   await ui.drain();
   return { ...ui, terminal, commands, placement: () => pane };
 }
+
+it.each(['alpha.invalid', 'core-remote'])('routes a job on %s through its local owner', async prefix => {
+  const ui = await remoteRowPopup('remote', false, true, false, prefix);
+  const root = ui.renderMoveMenu(ui.instance, ui.cx);
+  expect(texts(root)).toEqual(['Open in new tab', 'Open in tab', 'Kill command']);
+  for (const id of ['move-new', 'move-tabs', 'move-kill']) {
+    expect(byId(root, id).events.on_click).toBeTypeOf('function');
+  }
+  byId(root, 'move-kill').events.on_click({}, ui.cx);
+  await ui.drain();
+  const argv = panelIpcArgv('node', 'cli',
+    { version: 1, sessionId: 'owner', generation: 'gen', address: 'socket', capabilityFile: 'cap' },
+    { op: 'killJob', jobId: 'job', generation: 'gen' });
+  expect(ui.commands).toContainEqual([argv[0], argv.slice(1)]);
+});
+
+it('does not resolve a feed owner for remote viewers, sessions or plain terminals', () => {
+  const pane = { terminal: 'core-remote/t' };
+  for (const kind of ['subagent-viewer', 'session', 'shell']) {
+    const terminal = { labels: { 'spider.kind': kind, 'spider.session': 'owner', 'spider.run': 'run' } };
+    expect(move.classifyPane(pane, terminal, [ownerFeed], HerdrLabelContract, 0).descriptor).toBeNull();
+    const qualifiedOwner = { ...ownerFeed, owner: { terminal: { ...ownerTerminal, coreId: 'core-remote', address: 'core-remote/parent' } } };
+    expect(move.classifyPane(pane, terminal, [qualifiedOwner], HerdrLabelContract, 0).descriptor).toBeNull();
+  }
+});
 
 it.each([
   ['console', true, 'Move to new tab', 'Move to tab', 'Kill terminal'],
@@ -342,7 +369,7 @@ it('opens a parked subagent in a selected tab through its owner', async () => {
 });
 
 it('refreshes the owning endpoint when the sidebar row only has a stale peek action', async () => {
-  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: { address: 'parent' } }, runs: { rows: [{ id: 'run', ownerSessionId: 'owner', status: 'running' }] } };
+  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: ownerTerminal }, runs: { rows: [{ id: 'run', ownerSessionId: 'owner', status: 'running' }] } };
   const ui = await popup({ modId: 'spider-agents', nodePath: 'node', cliPath: 'cli', feedRoot: '/fixture/feed', overlay: 'overlay', labelContract: HerdrLabelContract,
     moveMenu: { kind: 'subagent', key: 'run', terminal: 'viewer', retained: false, action: { kind: 'peek', terminal: 'viewer' } } }, {}, [feed]);
   await ui.drain(); const root = ui.renderMoveMenu(ui.instance, ui.cx);
@@ -364,7 +391,7 @@ it('offers a saved view the same open actions without offering a live kill', asy
 
 it('keeps hide and kill entries for a saved run whose old viewer machine is unavailable', async () => {
   const viewer = { address: 'alpha.invalid/viewer', parent: 'parent', state: 'live' as const, status: null, labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 'owner', 'spider.run': 'finished' } };
-  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: { address: 'parent' } },
+  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: ownerTerminal },
     runs: { rows: [{ id: 'finished', ownerSessionId: 'owner', status: 'done', name: 'Worker', viewer: viewer.address, finishedAt: Date.now() - 1 }] } };
   const row = projectAgentChildren([viewer], [feed as never], 'parent', HerdrLabelContract, { machines: [{ name: 'alpha.invalid', layout: 'unavailable' }] })[0];
   expect(row).toMatchObject({ status: 'done', action: { kind: 'ipc' } });
@@ -381,7 +408,7 @@ it('keeps hide and kill entries for a saved run whose old viewer machine is unav
 });
 
 it('sends a command pane kill to its owner instead of the observer', async () => {
-  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: { address: 'parent' } }, runs: { rows: [] } };
+  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: ownerTerminal }, runs: { rows: [] } };
   const pane = { pane: 'p1', terminal: 'observer', tab: 't1', program: { key: 'shell' } };
   const ui = await popup({ modId: 'spider-agents', nodePath: 'node', cliPath: 'cli', overlay: 'overlay', labelContract: HerdrLabelContract, moveMenu: { kind: 'pane', pane: 'p1', terminal: 'observer' } },
     { panes: () => [pane], terminals: () => [{ address: 'observer', labels: { 'spider.kind': 'remote-observer', 'spider.session': 'owner', 'spider.job': 'job' } }] }, [feed]);
@@ -403,7 +430,7 @@ it('labels unavailable owner actions instead of silently offering them', async (
 });
 
 const ownerFeed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(),
-  ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: { address: 'parent' } }, runs: { rows: [] } };
+  ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: ownerTerminal }, runs: { rows: [] } };
 const rowProps = { modId: 'spider-agents', nodePath: 'node', cliPath: 'cli', appBinary: 'app',
   feedRoot: '/fixture/feed', overlay: 'overlay', labelContract: HerdrLabelContract };
 
@@ -670,7 +697,7 @@ it('keeps console actions enabled when its owner is unavailable', async () => {
 async function sessionPopup(age = 0, connected = true) {
   const pane = { pane: 'p1', terminal: 'parent', tab: 't1', program: { key: 'pi' } };
   const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now() - age,
-    owner: { terminal: { address: 'parent' } }, ipc: { address: 'socket', capabilityFile: 'cap' } };
+    owner: { terminal: ownerTerminal }, ipc: { address: 'socket', capabilityFile: 'cap' } };
   const ui = await popup({ modId: 'spider-agents', nodePath: 'node', cliPath: 'cli', overlay: 'overlay', labelContract: HerdrLabelContract, moveMenu: { kind: 'pane', pane: 'p1', terminal: 'parent' } },
     { panes: () => [pane], terminals: () => [{ address: 'parent', labels: {} }] }, connected ? [feed] : []);
   await ui.drain(); return ui;

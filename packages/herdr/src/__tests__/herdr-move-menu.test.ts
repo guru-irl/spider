@@ -10,6 +10,7 @@ const spaces = [
   { id: 's1', name: 'Current space', tabs: [{ id: 't1', name: 'Current' }, { id: 't2', name: 'Work' }] },
 ];
 const labels = (items: any[]) => items.map(item => item.label ?? item.kind);
+const ownerTerminal = { address: 'parent', terminalId: 'parent', coreId: 'core-local', socket: '/fixture/core.sock', sessionNamespace: 'fixture' };
 
 it('offers move or open actions for subagent rows and places kill last', () => {
   expect((move as any).menuItems).toBeTypeOf('function');
@@ -73,7 +74,7 @@ it.each([
 it('identifies session, subagent, command and plain terminal panes from their live identities', () => {
   expect((move as any).classifyPane).toBeTypeOf('function');
   const classify = (pane: unknown, terminal: unknown, feeds: unknown[], contract: unknown) => move.classifyPane(pane, terminal, feeds, contract, Date.now() - FEED_DISCONNECT_MS);
-  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: { address: 'parent' } }, runs: { rows: [{ id: 'run', status: 'running' }] } };
+  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: ownerTerminal }, runs: { rows: [{ id: 'run', status: 'running' }] } };
   const pane = (terminal: string, program = 'shell') => ({ pane: `pane-${terminal}`, terminal, program: { key: program }, tab: 't1' });
   const t = (address: string, kind: string | null, extra: Record<string, string> = {}) => ({ address, labels: { ...(kind ? { 'spider.kind': kind } : {}), ...extra } });
   expect(classify(pane('parent', 'pi'), t('parent', null), [feed], HerdrLabelContract)).toMatchObject({ kind: 'session' });
@@ -82,6 +83,17 @@ it('identifies session, subagent, command and plain terminal panes from their li
   expect(classify(pane('observer'), t('observer', 'remote-observer', { 'spider.session': 'owner', 'spider.job': 'job' }), [feed], HerdrLabelContract)).toMatchObject({ kind: 'command', key: 'job', descriptor: { sessionId: 'owner' } });
   expect(classify(pane('shell'), t('shell', null), [], HerdrLabelContract)).toMatchObject({ kind: 'terminal' });
   expect(classify({ pane: 'p-mod', terminal: null, mod: 'board' }, null, [], HerdrLabelContract)).toMatchObject({ kind: 'mod' });
+});
+
+it.each([['viewer', true], ['box-1.invalid/viewer', false]] as const)('scopes a viewer label match for %s to the Mac owner', (address, sameMachine) => {
+  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: 1000,
+    ipc: { address: '/fixture/owner.sock', capabilityFile: '/fixture/cap' }, owner: { terminal: ownerTerminal },
+    runs: { rows: [{ id: 'run', status: 'running' }] } };
+  const terminal = { address, labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 'owner', 'spider.run': 'run' } };
+  const target = move.classifyPane({ terminal: address }, terminal, [feed], HerdrLabelContract, 0);
+  expect(target).toMatchObject({ kind: 'subagent', active: sameMachine, ownsSession: false,
+    descriptor: sameMachine ? { sessionId: 'owner', generation: 'gen' } : null });
+  expect(move.menuItems(target, spaces, 's1', 't1')[0]).toMatchObject({ id: 'new', disabled: !sameMachine });
 });
 
 it('sends subagent and command kills to their owners, and confirms a session kill', async () => {
@@ -106,11 +118,11 @@ it('sends subagent and command kills to their owners, and confirms a session kil
 });
 
 it('does not treat an inherited session label as ownership of a terminal', async () => {
-  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: { address: 'parent' } } };
+  const feed = { sessionId: 'owner', generation: 'gen', lifecycle: 'live', updatedAt: Date.now(), ipc: { address: 'socket', capabilityFile: 'cap' }, owner: { terminal: ownerTerminal } };
   const target = move.classifyPane({ terminal: 'other', program: { key: 'pi' } }, { labels: { 'spider.session': 'owner' } }, [feed], HerdrLabelContract, Date.now() - FEED_DISCONNECT_MS);
   expect(target.ownsSession).toBe(false);
   await expect(move.stopSessionTarget(target, { ipc: async () => { throw new Error('Wrong owner must not be called'); } })).rejects.toThrow('This session is unavailable');
-  const exact = move.classifyPane({ terminal: 'parent' }, { labels: { 'spider.session': 'stale' } }, [{ ...feed, sessionId: 'stale', owner: { terminal: { address: 'different' } } }, feed], HerdrLabelContract, Date.now() - FEED_DISCONNECT_MS);
+  const exact = move.classifyPane({ terminal: 'parent' }, { labels: { 'spider.session': 'stale' } }, [{ ...feed, sessionId: 'stale', owner: { terminal: { ...ownerTerminal, address: 'different', terminalId: 'different' } } }, feed], HerdrLabelContract, Date.now() - FEED_DISCONNECT_MS);
   expect(exact).toMatchObject({ kind: 'session', ownsSession: true, descriptor: { sessionId: 'owner' } });
 });
 

@@ -89,11 +89,31 @@ test('a remote viewer does not borrow the accent of a local terminal with the sa
   expect(namePill(root, 'Started by Parent')).toMatchObject({ bg: ['#86efac33'] });
 });
 
-test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens session controls for the clicked proxy, not the focused agent', version => {
+const sessionLabels = { 'spider.kind': 'session', 'spider.session': 'session-1' };
+
+test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens session controls for the clicked Mac agent', version => {
   const openOverlay = vi.fn();
-  const root = render(version, { openOverlay, p: { focused: false } });
+  const root = render(version, { openOverlay, p: { terminal: 'local-t1', program: pi, focused: false }, labels: sessionLabels, presentations: [], targetFacts: {} });
   byId(root, 'spider-machine-pill').events.on_click?.({}, cx);
-  expect(openOverlay).toHaveBeenCalledWith(expect.objectContaining({ mod: 'spider-agent-machine-menu', kind: 'popup', props: { pane: 'pane-1', terminal: 'proxy-1', sessionId: 'session-1', labels: proxyLabels } }));
+  expect(openOverlay).toHaveBeenCalledWith(expect.objectContaining({ mod: 'spider-agent-machine-menu', kind: 'popup', props: { pane: 'pane-1', terminal: 'local-t1', sessionId: 'session-1', labels: sessionLabels } }));
+});
+
+test('a native remote terminal cannot open controls for a Mac session', () => {
+  const openOverlay = vi.fn();
+  const root = render('0.1.18', { openOverlay, p: { terminal: 'box-1.invalid/t7', program: pi }, labels: sessionLabels, presentations: [], targetFacts: {} });
+  const pill = byId(root, 'spider-machine-pill');
+  expect(texts(pill)).toEqual(['Machine unavailable']);
+  expect(pill.events.on_click).toBeUndefined();
+  expect(openOverlay).not.toHaveBeenCalled();
+});
+
+test('a proxy binding and its target facts do not prove the roaming home', () => {
+  const openOverlay = vi.fn();
+  const root = render('0.1.18', { openOverlay });
+  const pill = byId(root, 'spider-machine-pill');
+  expect(texts(pill)).toEqual(['box-1.invalid']);
+  expect(pill.events.on_click).toBeUndefined();
+  expect(openOverlay).not.toHaveBeenCalled();
 });
 
 test('a plain shell proxy keeps its passive machine label', () => {
@@ -109,7 +129,9 @@ test('a plain shell proxy keeps its passive machine label', () => {
 test('the pane renders progress and then one refusal notice with a code tooltip', () => {
   const key = 'spider.agent-roam:session-1';
   const feedback = new Map<string, unknown>([[key, { kind: 'pending', label: 'Moving to build-box…', expiresAt: Date.now() + 60000 }]]);
-  const openOverlay = vi.fn(), draw = makeHeader('0.1.18', { openOverlay, feedback });
+  const openOverlay = vi.fn(), draw = makeHeader('0.1.18', {
+    openOverlay, feedback, p: { terminal: 'local-t1', program: pi }, labels: sessionLabels, presentations: [], targetFacts: {},
+  });
   const pill = byId(draw(), 'spider-machine-pill');
   expect(texts(pill)).toContain('Moving to build-box…');
   expect(pill.styles).toMatchObject({ px: [8], h: [18], rounded: [0], bg: ['#ffffff14'] });

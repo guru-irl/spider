@@ -9,8 +9,6 @@ import { samePaneTarget } from './panes/lifecycle.js';
 import { HERDR_LABELS } from './contracts.js';
 import { HerdrError } from './client/parse.js';
 import { placePaneWithoutFocus } from './jobs/placement.js';
-import type { ExistingPaneDestination } from './spaces/move.js';
-import { activeLocalSpace } from './spaces/open.js';
 import { createPanePlacementStore, inspectPanePlacement } from './panes/store.js';
 import { parsePaneServiceRequest, parsePaneServiceReply } from './panes/codec.js';
 import { hash, privateDirectory, readPrivateJson, writePrivateJson, withProcessLock, type TerminalRegistry } from './sessions/registry.js';
@@ -97,17 +95,16 @@ export async function rememberRoamSlot(stateRoot: string, session: string, slot:
   });
 }
 
-/** Reuse the remembered local tab if it still exists; otherwise open a tab in the fallback space. */
+/** Restore a verified Mac tab. An outbound proxy may replace a tab lost with its native pane. */
 export function selectRoamArrivalSlot(state: PlacementState, session: SessionId, previous: PanePresentation | null,
-  spaces: readonly AppSpaceInfo[], focused: OwnerPlacement | null, held: PaneSlot | null): ExistingPaneDestination | null {
-  const local = spaces.filter(space => space.machine === null);
-  const slot = state.choices.find(row => row.session === session) ?? held ?? state.slots.find(row => row.session === session) ?? previous?.slot;
-  if (slot) {
-    const space = local.find(space => space.id === slot.space), tab = space?.tabs.find(tab => tab.id === slot.tab);
-    if (space && tab) return { space: space.id, tab: tab.id, pane: null };
-  }
-  const fallback = activeLocalSpace(local, focused) ?? local[0];
-  return fallback ? { space: fallback.id, tab: null, pane: null } : null;
+  spaces: readonly AppSpaceInfo[], held: PaneSlot | null, recreateTab: boolean): PaneSlot | null {
+  const saved = (previous?.slot?.pane ? previous.slot : null) ?? state.slots.find(row => row.session === session) ?? held;
+  if (!saved) return null;
+  const local = spaces.filter(space => space.machine === null && space.id === saved.space);
+  if (local.length !== 1) return null;
+  const matchingTabs = spaces.flatMap(space => space.tabs.filter(tab => tab.id === saved.tab).map(tab => ({ space, tab })));
+  if (matchingTabs.length === 0 && recreateTab) return { space: local[0].id, tab: saved.tab as TabId, pane: null };
+  return matchingTabs.length === 1 && matchingTabs[0].space === local[0] ? { space: local[0].id, tab: matchingTabs[0].tab.id, pane: null } : null;
 }
 
 export interface RoamPresentationOperations {

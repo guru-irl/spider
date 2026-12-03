@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
+import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
 export type PanePlace = 'tab' | 'right' | 'down';
 export interface MachineChoice {
   key: string; alias: string | null; label: string;
@@ -26,6 +26,11 @@ export interface PaneOpenIntent {
 }
 export interface FolderChoice { cwd: string | null; reason: 'focused' | 'mapped' | 'home' }
 export type PaneSlot = Pick<OwnerPlacement, 'space' | 'tab'> & { pane: PaneId | null };
+export interface PaneAdoption {
+  moveId: string | null;
+  before: { space: string | null; tab: string | null };
+  destination: { space: SpaceId; tab: TabId | null };
+}
 export interface PanePresentation {
   id: string; revision: number; mode: 'native' | 'proxy';
   role: 'shell' | 'agent' | 'subagent' | 'console'; target: PaneTarget;
@@ -34,6 +39,7 @@ export interface PanePresentation {
   launch: 'none' | 'claimed' | 'acknowledged' | 'uncertain'; closeOperationId: string | null;
   proxyLaunchAttempts?: number;
   proxyOperationId?: string;
+  adoption?: PaneAdoption | null;
   conversion: ({ source: OwnerPlacement; sourceFocused: boolean } & (
     { state: 'waiting-readiness'; destination: null } |
     { state: 'waiting-focus'; destination: PaneTarget }

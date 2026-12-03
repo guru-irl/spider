@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { presentExistingPane, type ExistingPaneDestination } from '../../../herdr/src/spaces/move.js';
 import { selectRoamArrivalSlot } from '../../../herdr/src/roam-placement.js';
 import { readMovesAwaitingPresentation, reconcileMovePresentations } from './pane-move-presentation.js';
-import { pruneMovePresentationReceipts } from './pane-move-receipts.js';
+import { pruneMovePresentationReceipts, writeMovePresentationReceipt } from './pane-move-receipts.js';
 import { requestMovePresentation } from '../../../roam/src/relocate/move-presentation-client.js';
 import { samePaneTarget } from '../../../herdr/src/panes/lifecycle.js';
 import { capturePaneHandoff, readPaneHandoff } from './pane-handoff.js';
@@ -28,7 +27,7 @@ import { createPresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliar
 import { readAppPaneCapabilities } from '../../../herdr/src/panes/capabilities.js';
 import { paneAddress, paneId, parsePaneTerminal, parsePaneTarget, parseMachineChoices } from '../../../herdr/src/panes/codec.js';
 import { readPaneTerminal } from '../../../herdr/src/panes/hc.js';
-import { awaitPanePresented, convertNativePresentation, openExistingPane, openPane, type PaneOpenPorts, type PaneScreen } from '../../../herdr/src/panes/open.js';
+import { awaitPanePresented, cancelPaneAdoption, convertNativePresentation, openExistingPane, openPane, type PaneOpenPorts, type PaneScreen } from '../../../herdr/src/panes/open.js';
 import { createPaneProxyTty, runPaneProxy, type PaneProxyInput } from '../../../herdr/src/panes/proxy.js';
 import { createPaneService, type PaneService, type PaneSourceExcluded, type PaneSourceSelection, type PrivatePaneInventory } from '../../../herdr/src/panes/service.js';
 import { connectPaneService, servePaneRequests } from '../../../herdr/src/panes/socket.js';
@@ -214,6 +213,7 @@ export function createPaneRuntime(input: {
   });
   const openPorts: PaneOpenPorts = {
     store, hc, app, placeholderMod: 'spider-pane-waiting', validateTarget, launchProxy,
+    verifyNativeDisplay: async target => { await probePaneTarget(target); },
     readNativeTarget: async address => readTarget(address, await findMachine((await identity()).coreId)),
     awaitPresented: async (proxy, target, slot) => {
       if (!app) throw new HerdrError('view-on-mac', 'View on Mac');
@@ -239,36 +239,10 @@ export function createPaneRuntime(input: {
     findPlaceholder: async operationId => { const rows = await placeholders(operationId); return rows.length === 1 ? rows[0] : null; },
     appCapabilities: capabilities, deferSourceView: async () => false,
   };
-  const reserveExistingSlot = async (slot: ExistingPaneDestination, operationId: string, backgroundTab?: boolean): Promise<OwnerPlacement> => {
-    const recovered = await openPorts.findPlaceholder(operationId);
-    if (recovered) {
-      if (recovered.space !== slot.space || slot.tab !== null && recovered.tab !== slot.tab) throw new HerdrError('placement-mismatch', 'Mac placeholder moved');
-      return recovered;
-    }
-    const mod = openPorts.placeholderMod, props = { operationId, presentationId: 'existing-' + operationId };
-    let reply;
-    if (slot.tab === null) reply = await app!.command('tab.new', { space: slot.space, mod, props, ...(backgroundTab ? { focus: false } : {}) });
-    else {
-      const doc = await layout();
-      const space = Array.isArray(doc.spaces) ? doc.spaces.map(object).find(space => space.machine == null && space.id === slot.space) : null;
-      const tab = space && Array.isArray(space.tabs) ? space.tabs.map(object).find(tab => tab.id === slot.tab) : null;
-      const anchor = tab && Array.isArray(tab.panes) ? tab.panes.map(object).find(pane => typeof pane.id === 'string') : null;
-      if (!anchor) throw new HerdrError('destination-unavailable', 'The Mac tab has no observed pane');
-      reply = await app!.command('pane.split', { pane: anchor.id, direction: 'right', mod, props });
-    }
-    if (reply.error) throw new HerdrError(reply.error.code, reply.error.message);
-    const tab = slot.tab ?? reply.tab;
-    if (!tab || !reply.pane) throw new HerdrError('placement-uncertain', 'Mac placeholder allocation is uncertain');
-    const result = { space: slot.space, tab, pane: reply.pane };
-    if (!await openPorts.verifyPlaceholder(result, operationId)) throw new HerdrError('placeholder-unavailable', 'Mac placeholder identity is unproved');
-    return result;
-  };
   const withFocus = async <T>(effect: () => Promise<T>): Promise<T> => {
     if (config.mode === 'core-only') throw new HerdrError('view-on-mac', 'View on Mac');
     return withProcessLock(root, `${config.app.home}:${(await identity()).coreId}:focus`, effect, { timeoutMs: 20000 });
   };
-  const presentInSlot = (p: PanePresentation, slot: ExistingPaneDestination, operationId: string) =>
-    withFocus(() => presentExistingPane(p, slot, operationId, openPorts, reserveExistingSlot));
   const removeWaitingClaim = (path: string) => unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
   const withWaitingClaim = async <T>(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, work: (operationId: string, path: string, inspect: () => Promise<TerminalHandle | 'absent'>) => Promise<T>): Promise<T> => {
     const operationId = 'aux-' + hash(JSON.stringify([kind, id, owner.sessionId, owner.generation]));
@@ -380,9 +354,34 @@ export function createPaneRuntime(input: {
     renew: async (key, leases) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'renew-viewers', leases }); },
     stop: async (key, leaseId) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'stop-viewer', leaseId }); },
   }) : null;
+  const writeOvertaken = async (p: PanePresentation) => {
+    const { sessionId, homeEpoch } = p.target, moveId = p.adoption?.moveId;
+    if (sessionId && homeEpoch !== null && moveId)
+      await writeMovePresentationReceipt(config.globalRoot, { sessionId, homeEpoch, moveId }, { state: 'failed', reason: 'overtaken' });
+  };
+  const cancelOvertaken = async () => {
+    const pending = (await store.read()).presentations.filter(p => p.adoption && p.target.sessionId && p.target.homeEpoch !== null);
+    if (!pending.length) return;
+    const db = openDbReadOnly(join(config.globalRoot, 'spider.db'), { busyTimeoutMs: 100 });
+    let overtaken: PanePresentation[];
+    try {
+      if (!db?.prepare("SELECT 1 FROM sqlite_master WHERE name='session_homes'").get()) return;
+      const home = db.prepare('SELECT epoch FROM session_homes WHERE session_id=?');
+      overtaken = pending.filter(p => {
+        const row = home.get(p.target.sessionId) as { epoch: number } | undefined;
+        return row !== undefined && row.epoch > p.target.homeEpoch!;
+      });
+    } finally { db?.close(); }
+    if (overtaken.length) await withFocus(async () => {
+      for (const p of overtaken) {
+        try { await cancelPaneAdoption(p, openPorts); await writeOvertaken(p); }
+        catch { /* Leave unproved cancellation for the next reconciliation. */ }
+      }
+    });
+  };
   // A v0 arrival is authorized inside this process by the hub proof, not by extra fields on the pane socket.
   const presentReady = async (target: PaneTarget, operationId: string,
-    from: { presentation: PanePresentation } | { claim(): Promise<boolean>; held: PaneSlot | null }): Promise<PaneActionOutcome> => {
+    from: { presentation: PanePresentation } | { claim(): Promise<boolean>; held: PaneSlot | null; moveId: string; observeOnly: boolean }): Promise<PaneActionOutcome> => {
     if (!app) return refused('view-on-mac');
     if ('claim' in from) return withFocus(async () => {
       const { sessionId, homeEpoch } = target;
@@ -396,12 +395,16 @@ export function createPaneRuntime(input: {
       if (previous?.visibility === 'closing') return refused('presentation-closing');
       if (same && previous.visibility === 'parked' ||
           previous && !same && previous.target.homeEpoch !== null && previous.target.homeEpoch >= homeEpoch) return refused('stale-presentation');
-      const spaces = await app.listSpaces(), focused = await app.focusedPane();
-      const slot = selectRoamArrivalSlot(state, sessionId, previous, spaces, focused, from.held);
-      if (!slot) return refused('destination-unavailable');
-      const backgroundFocus = focused && (focused.space !== slot.space || focused.tab !== slot.tab) ? focused : undefined;
       const native = target.coreId === (await identity()).coreId;
+      if (from.observeOnly && same && previous?.adoption?.moveId === from.moveId)
+        return openExistingPane(previous, null, openPorts, { automatic: true, observeOnly: true });
+      const spaces = await app.listSpaces();
+      // A departing native terminal can close its last tab. The proxy uses its old ID.
+      // A returning native terminal must not recreate a tab the user closed while away.
+      const recreateTab = !native && (!previous || previous.mode === 'native');
+      const slot = selectRoamArrivalSlot(state, sessionId, previous, spaces, from.held, recreateTab);
       if (!await from.claim()) return refused('stale-move');
+      if (!slot) return refused('destination-missing');
       let binding = same ? previous : null;
       if (!binding) {
         const next: PanePresentation = { id: operationId, revision: 1, mode: native ? 'native' : 'proxy', role: 'agent', target, proxy: null, slot: null,
@@ -416,8 +419,7 @@ export function createPaneRuntime(input: {
         });
         binding = next;
       }
-      const presentation = await presentExistingPane(binding, slot, operationId, openPorts, reserveExistingSlot, backgroundFocus);
-      return { status: 'complete', reason: native ? 'native-presented' : 'proxy-presented', presentation };
+      return openExistingPane(binding, slot, openPorts, { automatic: true, moveId: from.moveId });
     });
     const { presentation: p } = from;
     let prepared = await readPaneHandoff(root, p) ?? (p.conversion?.state === 'waiting-readiness' && samePaneTarget(p.target, target) ? { source: p.conversion.source, sourceFocused: p.conversion.sourceFocused } : null);
@@ -461,9 +463,9 @@ export function createPaneRuntime(input: {
         await pruneMovePresentationReceipts(config.globalRoot, moves, Date.now());
         nextReceiptSweep = Date.now() + 60 * 60_000;
       } : undefined;
-      await reconcileMovePresentations(arrivals, inventory.rows, { root: config.globalRoot, hc, clock: Date.now, validateTarget, currentSource, sweepReceipts,
-        async presentReady(move, target, operationId, claim) {
-          return presentReady(target, operationId, { claim, held: await moveSlots.get(move).catch(() => null) });
+      await reconcileMovePresentations(arrivals, inventory.rows, { root: config.globalRoot, hc, clock: Date.now, validateTarget, currentSource, cancelOvertaken, sweepReceipts,
+        async presentReady(move, target, operationId, claim, observeOnly) {
+          return presentReady(target, operationId, { claim, held: await moveSlots.get(move).catch(() => null), moveId: move.moveId, observeOnly });
         },
         release: move => moveSlots.release(move),
       });
@@ -581,17 +583,13 @@ export function createPaneRuntime(input: {
         await capturePaneHandoff(root, p, source, sourceFocused);
         return { status: available ? 'complete' : 'pending', reason: available ? 'handoff-prepared' : 'app-unavailable', presentation: p };
       }
-      if (value.op === 'open-existing') {
+      if (value.op === 'open-existing' || value.op === 'move') {
         const current = p;
-        return withFocus(async () => {
+        const open = () => withFocus(async () => {
           await validateTarget(current.target, 'open');
-          return openExistingPane(current, 'slot' in value ? value.slot : null, openPorts);
+          return openExistingPane(current, 'slot' in value ? value.slot : null, openPorts, { overtaken: writeOvertaken });
         });
-      }
-      if (value.op === 'move') {
-        await validateTarget(p.target, 'open');
-        try { return { status: 'complete', reason: p.mode === 'native' ? 'native-presented' : 'proxy-presented', presentation: await presentInSlot(p, value.slot, value.operationId) }; }
-        catch (error) { if (error instanceof HerdrError && error.code === 'proxy-launch-uncertain') return { status: 'pending', reason: error.code, presentation: (await store.read()).presentations.find(item => item.id === p!.id) ?? null }; throw error; }
+        return current.adoption?.moveId ? withProcessLock(join(config.globalRoot, 'herdr', 'panes'), 'v0-move-presentation', open, { reclaimReusedOwner: true }) : open();
       }
       return refused('unsupported-pane-operation');
     },

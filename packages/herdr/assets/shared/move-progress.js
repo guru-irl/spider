@@ -92,7 +92,7 @@ function displayMove(record, name, now, platform) {
   }
   if (outcome === 'relocated') {
     const title = timed(`${base.name} is now on ${destination}`);
-    if (record.presentation?.state === 'failed' && record.presentation.reasonCode === 'presentation-failed') {
+    if (record.presentation?.state === 'failed') {
       const [, detail] = recovery({ reasonCode: record.presentation.reasonCode, platform }, unknown);
       return { ...notice('reopen', destination, '✓', [title, detail]), paneLabel: `Now on ${destination}`,
         arrivalMachine: destination, arrivalEpoch: record.availability?.homeEpoch, accent: ACCENT };

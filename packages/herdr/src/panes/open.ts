@@ -18,6 +18,7 @@ export interface PaneOpenPorts {
   findProxy(presentation: PanePresentation, match?: 'launch'): Promise<TerminalAddress | null>;
   readNativeTarget(address: TerminalAddress): Promise<PaneTarget>;
   validateTarget(target: PaneTarget, cause: 'open' | 'handoff' | 'close'): Promise<PaneTarget>;
+  verifyNativeDisplay?(target: PaneTarget): Promise<void>;
   agentArgv(machine: MachineChoice, key: string): Promise<readonly string[]>;
   verifyPlaceholder(placement: OwnerPlacement, operationId: string): Promise<boolean>;
   findPlaceholder(operationId: string): Promise<OwnerPlacement | null>;
@@ -51,12 +52,16 @@ async function reservePlaceholder(intent: PaneOpenIntent, ports: PaneOpenPorts):
   const p: OwnerPlacement = { space: intent.space, tab, pane: reply.pane };
   if (!await ports.verifyPlaceholder(p, intent.operationId)) throw new HerdrError('placement-uncertain', 'Placeholder identity is unproved'); return p;
 }
-async function updatePresentation(p: PanePresentation, fields: Partial<PanePresentation>, ports: PaneOpenPorts): Promise<PanePresentation> {
+async function updatePresentation(p: PanePresentation, fields: Partial<PanePresentation>, ports: PaneOpenPorts, verified?: { session: string; space: string; tab: string }): Promise<PanePresentation> {
   let changed: PanePresentation | null = null;
-  await ports.store.update(state => ({ ...state, presentations: state.presentations.map(current => {
-    if (current.id !== p.id || current.revision !== p.revision || !samePaneTarget(current.target, p.target)) return current;
-    changed = { ...current, ...fields, revision: current.revision + 1 }; return changed;
-  }) }));
+  await ports.store.update(state => {
+    const presentations = state.presentations.map(current => {
+      if (current.id !== p.id || current.revision !== p.revision || !samePaneTarget(current.target, p.target)) return current;
+      changed = { ...current, ...fields, revision: current.revision + 1 }; return changed;
+    });
+    if (!changed) return state;
+    return { ...state, presentations, slots: verified ? [...state.slots.filter(slot => slot.session !== verified.session), verified] : state.slots };
+  });
   if (!changed) throw new HerdrError('stale-presentation', 'Presentation changed before acknowledgment'); return changed;
 }
 const proxyTargetLabels = (target: PaneTarget) => ({ 'spider.target-core': target.coreId, 'spider.target-terminal': target.terminalId, 'spider.owner-generation': target.generation });
@@ -131,8 +136,43 @@ export async function awaitAdoptedPane(app: PlacementInspection, address: Termin
   }
 }
 
+async function acknowledgeAdoption(p: PanePresentation, slot: OwnerPlacement, ports: PaneOpenPorts): Promise<PanePresentation> {
+  const session = p.role === 'agent' ? p.target.sessionId : null;
+  if (!session && p.visibility !== 'parked' && p.slot?.space === slot.space && p.slot.tab === slot.tab && p.slot.pane === slot.pane) return p;
+  return updatePresentation(p, { slot, visibility: 'visible', launch: 'acknowledged', ...(p.adoption ? { adoption: null } : {}) }, ports, session ? { session, space: slot.space, tab: slot.tab } : undefined);
+}
+
+/** Restore only changed placement labels that still carry the values we wrote. */
+export async function cancelPaneAdoption(p: PanePresentation, ports: PaneOpenPorts): Promise<PanePresentation> {
+  const claim = p.adoption;
+  if (!claim) return p;
+  const current = (await ports.store.read()).presentations.find(item => item.id === p.id);
+  if (current?.revision !== p.revision || !samePaneTarget(p.target, current.target)) throw new HerdrError('stale-presentation', 'Presentation changed before cancellation');
+  const { hc } = ports;
+  const native = p.mode === 'native', display = native ? paneAddress(p.target.terminalId) : p.proxy;
+  if (display && (native ? !!ports.verifyNativeDisplay : !!p.proxy)) {
+    try {
+      if (native) await ports.verifyNativeDisplay!(p.target);
+      const terminal = native ? await hc.get(display) : await verifyProxy(display, p, ports, 'retire');
+      if (terminal.address === display && terminal.state === 'live') {
+        const restore: Record<string, string | null> = {};
+        for (const [part, label] of [['space', HERDR_LABELS.space], ['tab', HERDR_LABELS.tab]] as const) {
+          const before = claim.before[part], written = claim.destination[part];
+          if (before !== written && (terminal.labels[label] ?? null) === written) restore[label] = before;
+        }
+        if (Object.keys(restore).length) await hc.setLabels(display, restore);
+      }
+    } catch (error) {
+      // A gone or replaced terminal cannot carry labels we wrote to its old incarnation.
+      if (!(error instanceof HerdrError) || !['not_found', 'target-mismatch', 'proxy-identity', 'core-mismatch'].includes(error.code)) throw error;
+    }
+  }
+  return updatePresentation(p, { adoption: null }, ports);
+}
+
 /** Reuse the execution owner, or launch only its local display, under the app lock. */
-export async function openExistingPane(presentation: PanePresentation, destination: PaneSlot | null, ports: PaneOpenPorts): Promise<PaneActionOutcome> {
+export async function openExistingPane(presentation: PanePresentation, destination: PaneSlot | null, ports: PaneOpenPorts,
+  options: { automatic?: boolean; observeOnly?: boolean; moveId?: string; overtaken?(p: PanePresentation): Promise<void> } = {}): Promise<PaneActionOutcome> {
   const { app, hc } = ports;
   let p = (await ports.store.read()).presentations.find(item => item.id === presentation.id);
   if (!p || p.revision !== presentation.revision || p.visibility === 'closing' || p.visibility === 'ended') return outcome('refused', 'stale-presentation');
@@ -145,17 +185,26 @@ export async function openExistingPane(presentation: PanePresentation, destinati
       if (!native) await verifyProxy(display, p, ports);
       const existing = await observedPane(app, display, 2000);
       if (existing) {
-        if (p.slot?.pane !== existing.pane || p.slot.tab !== existing.tab || p.slot.space !== existing.space)
-          p = await updatePresentation(p, { slot: existing }, ports);
-        await command(app, 'pane.focus', { pane: existing.pane });
+        if (options.observeOnly && p.adoption && (p.adoption.destination.space !== existing.space || p.adoption.destination.tab !== existing.tab))
+          return outcome('refused', 'overtaken', p);
+        if (destination && (destination.space !== existing.space || destination.tab !== existing.tab))
+          return outcome('refused', options.automatic ? 'overtaken' : 'This pane is already visible. Moving it to another tab is not supported.', p);
+        p = await acknowledgeAdoption(p, existing, ports);
+        if (!options.automatic) await command(app, 'pane.focus', { pane: existing.pane });
         return outcome('complete', native ? 'native-presented' : 'proxy-presented', p);
       }
     }
+    if (options.observeOnly) return outcome('pending', 'awaiting-app', p);
     const space = destination?.space ?? (app.selectedSpace ? await app.selectedSpace() : (await app.focusedPane())?.space);
     if (!space || space.includes('/')) return outcome('refused', 'No local Herdr space is selected.', p);
     const tab = destination?.tab ?? null;
-    if (!(await app.listSpaces?.())?.some(s => s.id === space && s.machine === null && (tab === null || s.tabs.some(t => t.id === tab))))
+    if (!options.automatic && !(await app.listSpaces?.())?.some(s => s.id === space && s.machine === null && (tab === null || s.tabs.some(t => t.id === tab))))
       return outcome('refused', 'destination-missing', p);
+    if (p.adoption && (p.adoption.destination.space !== space || p.adoption.destination.tab !== tab)) {
+      const overtaken = p;
+      p = await cancelPaneAdoption(p, ports);
+      await options.overtaken?.(overtaken);
+    }
     if (!native) {
       if (display && p.visibility === 'parked') {
         const previous = await verifyProxy(display, p, ports, 'retire').catch(error => {
@@ -181,11 +230,14 @@ export async function openExistingPane(presentation: PanePresentation, destinati
     if (!display) return outcome('refused', 'display-unavailable', p);
     const terminal = native ? await hc.get(display) : await verifyProxy(display, p, ports);
     if (terminal.address !== display || terminal.state !== 'live') return outcome('refused', 'not-live', p);
+    if (!p.adoption) p = await updatePresentation(p, { adoption: { moveId: options.moveId ?? null,
+      before: { space: terminal.labels[HERDR_LABELS.space] ?? null, tab: terminal.labels[HERDR_LABELS.tab] ?? null }, destination: { space, tab } } }, ports);
     await labelPaneForAdoption(hc, display, terminal, { space, tab });
     const actual = await awaitAdoptedPane(app, display);
     if (!actual) return outcome('pending', 'awaiting-app', p);
-    p = await updatePresentation(p, { slot: actual, visibility: 'visible', launch: 'acknowledged' }, ports);
-    await command(app, 'pane.focus', { pane: actual.pane });
+    if (actual.space !== space || tab !== null && actual.tab !== tab) return outcome('refused', 'overtaken', p);
+    p = await acknowledgeAdoption(p, actual, ports);
+    if (!options.automatic) await command(app, 'pane.focus', { pane: actual.pane });
     return outcome('complete', native ? 'native-presented' : 'proxy-presented', p);
   } catch (error) {
     if (appUnavailable(error)) return outcome('pending', 'awaiting-app', p);

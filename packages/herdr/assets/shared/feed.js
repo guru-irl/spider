@@ -83,7 +83,7 @@ export const isMoveProgress = v => exactShape(v, {
   step: optional(moveCode), stepStartedAt: optional(count), completedPhases: moveSet(movePhases), elapsedMs: nullable(v => count(v) && v <= MOVE_ELAPSED_MS_LIMIT),
   expectedDurationMs: optional(v => moveDuration(v) && v > 0), estimateSampleCount: optional(count),
   outcome: nullable(one(['relocated', 'undone', 'failed'])), finishedAt: optional(count), reasonCode: optional(moveCode),
-  presentation: optional(v => exactShape(v, { state: one(['failed']), reasonCode: one(['presentation-failed']), message: boundedLine(224) })),
+  presentation: optional(v => exactShape(v, { state: one(['failed', 'pending']), reasonCode: one(['presentation-failed', 'destination-missing', 'not-live', 'overtaken', 'expired', 'refused', 'awaiting-app']), message: boundedLine(224) })),
   availability: v => exactShape(v, { state: one(['unknown']) }) || exactShape(v, { state: one(['running', 'stopped']), machineLabel: moveLabel, homeEpoch: count }),
   recoveryActions: optional(moveSet(['retry-same-route', 'undo-to-source'])),
 }) && (v.step === undefined) === (v.stepStartedAt === undefined) && (v.outcome === null) === (v.finishedAt === undefined) &&

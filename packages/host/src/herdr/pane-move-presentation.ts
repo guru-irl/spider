@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { HerdrError } from '../../../herdr/src/client/parse.js';
 import type { HcClient } from '../../../herdr/src/contracts.js';
 import { samePaneTarget } from '../../../herdr/src/panes/lifecycle.js';
 import type { PaneMoveArrival } from '../../../herdr/src/panes/move-slots.js';
@@ -10,7 +11,7 @@ import { hash, withProcessLock } from '../../../herdr/src/sessions/registry.js';
 import { requestMovePresentation, type ConfirmedMoveArrival } from '../../../roam/src/relocate/move-presentation-client.js';
 import { requestMoveProgress } from '../../../roam/src/relocate/move-progress-client.js';
 import type { MoveProgress } from '../../../herdr/assets/shared/feed.js';
-import { readMovePresentationReceipt, writeMovePresentationReceipt } from './pane-move-receipts.js';
+import { readMovePresentationReceipt, writeMovePresentationReceipt, type MovePresentationFailure } from './pane-move-receipts.js';
 
 // A confirmed move can be visible to the hub before its destination feed appears.
 const ARRIVAL_RETRY_MS = 2 * 60_000;
@@ -21,8 +22,9 @@ interface Ports {
   clock(): number;
   currentSource(coreId: string, since: number): boolean;
   validateTarget(target: PaneTarget, cause: 'handoff'): Promise<PaneTarget>;
-  presentReady(move: ConfirmedMoveArrival, target: PaneTarget, operationId: string, claim: () => Promise<boolean>): Promise<PaneActionOutcome>;
+  presentReady(move: ConfirmedMoveArrival, target: PaneTarget, operationId: string, claim: () => Promise<boolean>, observeOnly: boolean): Promise<PaneActionOutcome>;
   release(move: ConfirmedMoveArrival): Promise<void>;
+  cancelOvertaken?(): Promise<void>;
   sweepReceipts?(moves: readonly ConfirmedMoveArrival[]): Promise<void>;
 }
 
@@ -52,16 +54,18 @@ export async function readMovesAwaitingPresentation(root: string, signal: AbortS
   const final = await Promise.all(moves.map(async row => {
     if (!row.moveId || row.outcome !== 'relocated' && row.outcome !== 'undone' || row.availability.state !== 'running') return false;
     const receipt = await readMovePresentationReceipt(root, { sessionId: row.sessionId, moveId: row.moveId, homeEpoch: row.availability.homeEpoch }).catch(() => null);
-    return receipt === 'presented' || receipt === 'failed';
+    return receipt?.state === 'presented' || receipt?.state === 'failed';
   }));
   return moves.filter((_, index) => !final[index]);
 }
 
 /** Runs in the pane service's serialized reconciliation, not in the feed helper or move turn. */
 export async function reconcileMovePresentations(moves: readonly (ConfirmedMoveArrival & PaneMoveArrival)[] | null, rows: readonly PaneAgentRow[], ports: Ports): Promise<void> {
-  if (!moves || !moves.length && !ports.sweepReceipts) return;
+  if (!moves?.length && !ports.sweepReceipts && !ports.cancelOvertaken) return;
   // Serialize against receipts from overlapping pane service lifetimes, including cleanup.
   await withProcessLock(join(ports.root, 'herdr', 'panes'), 'v0-move-presentation', async () => {
+    await ports.cancelOvertaken?.();
+    if (!moves) return;
     for (const move of moves) {
       if (move.outcome === 'undone' && move.alias !== null) continue;
       await reconcileMove(move, rows, ports).catch(() => { /* An unsafe or unavailable claim permits no new effect. */ });
@@ -72,17 +76,21 @@ export async function reconcileMovePresentations(moves: readonly (ConfirmedMoveA
 
 async function reconcileMove(move: ConfirmedMoveArrival, rows: readonly PaneAgentRow[], ports: Ports): Promise<void> {
   const { root } = ports;
-  const previous = await readMovePresentationReceipt(root, move);
-  if (previous !== null) {
-    // If a former process lost the reply, do not risk opening a second pane.
-    if (previous === 'claimed') await writeMovePresentationReceipt(root, move, 'failed');
+  const previous = (await readMovePresentationReceipt(root, move))?.state;
+  if (previous === 'presented' || previous === 'failed' || previous === 'claimed') {
+    // An interrupted claim is not permission to label or launch again.
+    if (previous === 'claimed') await writeMovePresentationReceipt(root, move, { state: 'failed', reason: 'refused' });
     await ports.release(move);
     return;
   }
-  const expired = () => ports.clock() - move.confirmedAt >= ARRIVAL_RETRY_MS;
+  const observing = previous === 'pending';
+  const expired = () => !observing && ports.clock() - move.confirmedAt >= ARRIVAL_RETRY_MS;
   const core = expired() ? null : await resolveMoveCore(move, ports.hc).catch(() => null);
   const candidate = core && findTarget(move, rows, core);
-  const verified = candidate ? await ports.validateTarget(candidate, 'handoff').catch(() => null) : null;
+  let notLive = false;
+  const verified = candidate ? await ports.validateTarget(candidate, 'handoff').catch(error => {
+    notLive = error instanceof HerdrError && error.code === 'pane-target-finished'; return null;
+  }) : null;
   const target = candidate && verified && samePaneTarget(candidate, verified) ? verified : null;
   // Even a complete scan can precede feed registration. Require positive evidence
   // from the current destination before giving up early on a missing target.
@@ -95,19 +103,38 @@ async function reconcileMove(move: ConfirmedMoveArrival, rows: readonly PaneAgen
   };
   let claimed = false;
   const claim = async () => {
-    // Layout discovery can take time. Recheck the execution and hub authority under the focus lock.
-    if (expired() || !target || !samePaneTarget(target, await ports.validateTarget(target, 'handoff')) ||
-        await resolveMoveCore(move, ports.hc) !== target.coreId || !await isCurrent() || expired()) return false;
-    await writeMovePresentationReceipt(root, move, 'claimed');
+    // Layout discovery can take time. Recheck execution and hub authority under the app lock.
+    const fresh = target && await ports.validateTarget(target, 'handoff').catch(() => null);
+    if (expired() || !target || !fresh || !samePaneTarget(target, fresh) ||
+        await resolveMoveCore(move, ports.hc).catch(() => null) !== target.coreId || !await isCurrent() || expired()) return false;
+    await writeMovePresentationReceipt(root, move, { state: 'claimed' });
     claimed = true;
     return true;
   };
-  const reply = target && !expired() ? await ports.presentReady(move, target, 'v0-ready-' + hash(move.moveId), claim).catch(() => null) : null;
-  if (!claimed) {
-    const finalRefusal = reply?.status === 'refused' && ['readiness-unverified', 'stale-presentation'].includes(reply.reason);
-    if ((!expired() && !overtaken && !finalRefusal) || !await isCurrent()) return;
+  let reply: PaneActionOutcome | null = null;
+  if (target && !expired() && (!observing || await isCurrent())) {
+    try { reply = await ports.presentReady(move, target, 'v0-ready-' + hash(move.moveId), claim, observing); }
+    catch (error) {
+      const code = error instanceof HerdrError ? error.code : 'refused';
+      const unavailable = ['app-disconnected', 'cli-exit', 'cli-timeout', 'missing-hc'].includes(code);
+      reply = { status: unavailable ? 'pending' : 'refused', reason: unavailable ? 'awaiting-app' : code, presentation: null };
+    }
   }
-  const presented = claimed && reply?.status === 'complete';
-  await writeMovePresentationReceipt(root, move, presented ? 'presented' : 'failed');
+  if ((claimed || observing) && reply?.status === 'complete') {
+    await writeMovePresentationReceipt(root, move, { state: 'presented' });
+  } else if (reply?.reason === 'awaiting-app') {
+    if (!observing || claimed) await writeMovePresentationReceipt(root, move, { state: 'pending', reason: 'awaiting-app' });
+    return;
+  } else {
+    let reason: MovePresentationFailure;
+    if (overtaken || reply?.reason === 'overtaken') reason = 'overtaken';
+    else if (expired()) reason = 'expired';
+    else if (notLive || reply?.reason === 'not-live') reason = 'not-live';
+    else if (reply?.reason === 'destination-missing') reason = 'destination-missing';
+    else if (claimed || reply?.status === 'refused' && ['readiness-unverified', 'stale-presentation'].includes(reply.reason)) reason = 'refused';
+    else return;
+    if (!claimed && !await isCurrent()) return;
+    await writeMovePresentationReceipt(root, move, { state: 'failed', reason });
+  }
   await ports.release(move);
 }

@@ -118,7 +118,7 @@ it("cleans terminal controls from remote reply attachments", async () => {
 
 it("cleans a negotiated remote ask reply while preserving its framing", async () => {
   const link = { homeEpoch: () => 7, registerLink: () => true, forSession: () => ({
-    prepareLinkTarget: async () => ({ kind: "remote", label: "box.invalid/peer", sessionId: "peer",
+    prepareLinkTarget: async () => ({ kind: "remote", label: "box.invalid/peer", target: { machine: "box.invalid", name: null, id: "peer" },
       ask: async (message: any) => ({ kind: "replied", id: message.id, replyId: "answer", text: `First${terminalControls}\u200b line\n\tSecond\u{e0001} line` }) }),
   }) };
   const f = await fixture([], undefined, link);

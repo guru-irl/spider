@@ -16,7 +16,7 @@ import { InlineMessageComponent } from "./ui/inline-message.js";
 import { intercomTerminalText, stripIntercomInvisibleCharacters } from "./terminal-text.js";
 import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.js";
 import { EXTENSION_BUS_FEATURE } from "./types.js";
-import type { Attachment, BrokerMessage, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
+import type { Attachment, BrokerMessage, IntercomTarget, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
 import { v0TextFits, V0_ASK_MAX_MS, V0_TEXT_BYTES, type V0Code, type V0RouteDetails, type V0RouteResult as LegacyRouteResult, type V0SendPlan, type V0Text } from "./roam-v0.js";
 import type { LinkRefusalCode } from "./roam-link.js";
 import type { LinkAskOutcome } from "./broker/roam-link-client.js";
@@ -710,7 +710,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   let runtimeGeneration = 0;
   let activationEpoch = randomUUID();
   let deliveryObserver: ReturnType<typeof createIntercomDeliveryObserver> | null = null;
-  const resolvedAddresses = new Map<string, { address: SessionAddress; remote: boolean; machineAlias?: string; activationEpoch?: string }>();
+  const resolvedAddresses = new Map<string, { address: SessionAddress; remote: boolean; name: string | null; machineAlias?: string; activationEpoch?: string }>();
   let hostContext: IntercomHostRequest | undefined;
   let initialHomeRefresh: Promise<void> | undefined;
   let agentRunning = false;
@@ -1819,6 +1819,24 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (bridge && !activeClient.supportsFeature(FEDERATION_FEATURE)) throw new Error("unsupported-broker");
     return bridge;
   }
+  function rememberResolvedSession(session: SessionInfo): void {
+    resolvedAddresses.set(session.id, { address: sessionAddress(session, getIntercomScopeId() ?? null),
+      remote: session.remote === true, activationEpoch: session.activationEpoch,
+      name: !session.remote && session.runtimeFallbackAlias ? null : session.name ?? null,
+      ...(session.remote ? { machineAlias: session.machineAlias } : {}) });
+  }
+  function resolvedToolTarget(sendTo: string, result: SendResult): IntercomTarget | undefined {
+    if (result.target) return result.target;
+    // Older local brokers don't include the recipient in their acknowledgement.
+    const known = resolvedAddresses.get(sendTo);
+    if (known) return { machine: known.machineAlias ?? null, name: known.name, id: known.address.sessionId };
+    return undefined;
+  }
+  function fullLocalTargetId(label: string, target: IntercomTarget | undefined) {
+    return target && !target.machine && label !== target.id
+      ? [{ type: "text" as const, text: `Target session ID: ${target.id}` }]
+      : [];
+  }
   async function resolveSessionTarget(activeClient: IntercomClient, nameOrId: string): Promise<string | null> {
     const listed = await activeClient.listSessions();
     const sessions = link ? listed.filter(session => !session.remote) : listed;
@@ -1830,7 +1848,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       throw new Error(`${getErrorMessage(error)} Address one by the id shown in parentheses by "list" (${matches.map(session => prefixes.get(session.id)).join(", ")}).`);
     }
     if (!link) requiresBridge(activeClient, nameOrId, target);
-    if (target) resolvedAddresses.set(target.id, { address: sessionAddress(target, getIntercomScopeId() ?? null), remote: target.remote === true, activationEpoch: target.activationEpoch, ...(target.remote ? { machineAlias: target.machineAlias } : {}) });
+    if (target) rememberResolvedSession(target);
     return target?.id ?? null;
   }
   async function resolveSupervisorTarget(activeClient: IntercomClient, metadata: ChildOrchestratorMetadata): Promise<string | null> {
@@ -1866,7 +1884,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         requiresBridge(activeClient, options.to, explicit);
         if (options.openProjectPaneIfMissing || options.focus) throw new Error("Remote discovery cannot open or focus a local pane.");
         if (!sameCwd(explicit.cwd, options.cwd)) throw new Error("Remote cwd guard does not match the destination.");
-        resolvedAddresses.set(explicit.id, { address: explicit.address, remote: true, machineAlias: explicit.machineAlias, activationEpoch: explicit.activationEpoch });
+        rememberResolvedSession(explicit);
         return { id: explicit.id, label: qualifiedName(explicit) };
       }
     }
@@ -1881,7 +1899,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     });
     if (existing.kind === "found" && existing.session) {
       requiresBridge(activeClient, existing.session.id, existing.session);
-      resolvedAddresses.set(existing.session.id, { address: sessionAddress(existing.session, getIntercomScopeId() ?? null), remote: false, activationEpoch: existing.session.activationEpoch });
+      rememberResolvedSession(existing.session);
       return { id: existing.session.id, label: options.to || existing.session.name || existing.session.id };
     }
     if (!options.openProjectPaneIfMissing) {
@@ -1898,7 +1916,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       signal: options.signal,
     });
     requiresBridge(activeClient, session.id, session);
-    resolvedAddresses.set(session.id, { address: sessionAddress(session, getIntercomScopeId() ?? null), remote: false, activationEpoch: session.activationEpoch });
+    rememberResolvedSession(session);
     return { id: session.id, label: session.name || session.id, projectPane };
   }
   function deliverLocalSubagentRelayMessage(sender: "subagent-control" | "subagent-result", status: string, messageText: string, messageId: string = randomUUID()): void {
@@ -2809,7 +2827,7 @@ Usage:
 
             let remoteSection = "";
             if (linkRoster && currentSession.address && link?.registerLink(currentSession.address.sessionId)) {
-              try { remoteSection = `\n\n${formatLinkRoster(await linkRoster(_signal))}`; }
+              try { remoteSection = `\n\n${formatLinkRoster(await linkRoster(_signal), link.machineLabels?.())}`; }
               catch { remoteSection = "\n\nRemote sessions are unavailable."; }
             }
             return {
@@ -2943,7 +2961,11 @@ Usage:
               if (plan.kind === "refused") {
                 return roamLookupRefusal(plan, to);
               }
-              if (plan.kind === "local") v0Target = plan.target;
+              if (plan.kind === "local") {
+                v0Target = plan.target;
+                const selected = locals.find(session => session.id === plan.target.id && session.endpointEpoch === plan.target.endpointEpoch);
+                if (selected) rememberResolvedSession(selected);
+              }
               if (plan.kind === "remote") {
                 if (!link && from.v0HomeEpoch === undefined) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
@@ -2978,7 +3000,8 @@ Usage:
                 try { pi.appendEntry("intercom_sent", { to: plan.label, message: { text: message }, messageId: result.id, timestamp: Date.now() }); }
                 catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
                 return { content: [{ type: "text", text: v0RouteText(`Sent to ${plan.label} (broker accepted the message).`, route) + transcriptWarning }],
-                  details: { delivered: true, delivery: "socket_delivered", messageId: result.id, path: link ? "negotiated link" : "direct", ...route } };
+                  details: { delivered: true, delivery: "socket_delivered", messageId: result.id, path: link ? "negotiated link" : "direct",
+                    ...("target" in plan && { target: plan.target }), ...route } };
               }
             }
             if (confirmSend && cwd && openProjectPaneIfMissing) {
@@ -3068,15 +3091,17 @@ Usage:
             if (effectiveReplyTo) {
               dismissIncomingAsk(effectiveReplyTo);
             }
+            const recipient = resolvedToolTarget(sendTo, result);
             return {
               content: [{
                 type: "text",
                 text: target.projectPane
                   ? `Opened Herdr project pane ${target.projectPane.paneId} for ${target.projectPane.projectRoot} and sent message to ${targetDisplay}`
                   : (inferredAsk ? `Reply sent to ${targetDisplay} (inferred from pending ask)` : `Message sent to ${targetDisplay}`) + (v0Target ? "\nPath: local." : ""),
-              }],
+              }, ...fullLocalTargetId(targetDisplay, recipient)],
               details: {
                 ...deliveryDetails(result),
+                ...(recipient && { target: recipient }),
                 ...(v0Target && { path: "local" }),
                 ...(effectiveReplyTo ? { replyTo: effectiveReplyTo } : {}),
                 ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}),
@@ -3145,7 +3170,7 @@ Usage:
               if (plan.kind === "local") {
                 v0Target = plan.target;
                 const selected = locals.find(session => session.id === plan.target.id && session.endpointEpoch === plan.target.endpointEpoch);
-                if (selected) resolvedAddresses.set(selected.id, { address: sessionAddress(selected, getIntercomScopeId() ?? null), remote: false, activationEpoch: selected.activationEpoch });
+                if (selected) rememberResolvedSession(selected);
               }
               if (plan.kind === "remote") {
                 if (!link && from.v0HomeEpoch === undefined) {
@@ -3190,11 +3215,11 @@ Usage:
                   catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
                   try { pi.appendEntry("intercom_received", { from: plan.label, message: { text: result.text }, messageId: result.replyId, timestamp: Date.now() }); }
                   catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
-                  const label = "originLabel" in result && "sessionId" in plan ? qualifiedLinkSessionId(result.originLabel, plan.sessionId) : plan.label;
                   const replyText = intercomTerminalText(result.text);
                   const body = link ? quoteIntercomBody(replyText) : replyText;
-                  return { content: [{ type: "text", text: v0RouteText(`**Reply from ${label}:**\n${body}`, route) + transcriptWarning }],
-                    details: { delivery: "replied", messageId: question.id, replyId: result.replyId, ...route } };
+                  return { content: [{ type: "text", text: v0RouteText(`**Reply from ${plan.label}:**\n${body}`, route) + transcriptWarning }],
+                    details: { delivery: "replied", messageId: question.id, replyId: result.replyId,
+                      ...("target" in plan && { target: plan.target }), ...route } };
                 }
                 if (result.kind === "no_reply") {
                   return { content: [{ type: "text", text: v0RouteText(`No reply was received (ID ${result.id}).`, route) }],
@@ -3295,9 +3320,13 @@ Usage:
               messageId: replyMessage.id,
               timestamp: replyMessage.timestamp,
             });
+            const recipient = resolvedToolTarget(sendTo, sendResult);
             return {
-              content: [{ type: "text", text: `**Reply from ${targetDisplay}:**\n${replyText}${replyAttachments}` }],
-              details: target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {},
+              content: [{ type: "text", text: `**Reply from ${targetDisplay}:**\n${replyText}${replyAttachments}` }, ...fullLocalTargetId(targetDisplay, recipient)],
+              details: {
+                ...(recipient && { target: recipient }),
+                ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}),
+              },
             };
           } catch (error) {
             rejectReplyWaiter(toError(error));

@@ -428,9 +428,9 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
   afterHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>) {
   const hub = machine(HUB), box = machine(ORIGIN);
   writeFileSync(join(hub.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: hub.id, hubMachineId: hub.id,
-    peers: [peer(box)], discoveryRoots: [], coreUnit: "core.service", intercom: { enabled: false, machineAlias: hub.alias } }));
+    peers: [peer(box)], discoveryRoots: [], coreUnit: "core.service", intercom: {} }));
   configure(hub, { sendTo: [peer(box)] });
-  configure(box, {});
+  configure(box, { acceptFrom: [{ machineId: hub.id, alias: "desk.invalid" }] });
   for (const m of [hub, box]) writeHome(m, "unrelated", m, 1);
   const hubClock = await startBroker(hub, true, fakeHubTime);
   await startBroker(box, true);
@@ -480,7 +480,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
   const active = new AbortController();
   onTestFinished(() => { active.abort(); });
   const state = { current: true, directHubHelperCalls: 0, boxCalls: 0, failBeforeWrite: false, failAfterInput: false, failAfterHandoff: false, failConsume: false,
-    beforeWrite: null as null | (() => Promise<void>), alterReceipt: (bytes: Buffer) => bytes, hubCalls: 0 };
+    beforeWrite: null as null | (() => Promise<void>), alterReceipt: (bytes: Buffer) => bytes, lastWireLabel: undefined as string | undefined, hubCalls: 0 };
   const hubCallWaiters: { count: number; resolve(): void }[] = [];
   function waitForHubCalls(count: number): Promise<void> {
     if (state.hubCalls >= count) return Promise.resolve();
@@ -515,6 +515,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
       if (state.failAfterInput) { state.failAfterInput = false; throw new Error("Carrier could not spawn after preparing stdin"); }
       options.onStdinHandoff?.();
       if (state.failAfterHandoff) { state.failAfterHandoff = false; throw new Error("Carrier failed after handing off stdin"); }
+      state.lastWireLabel = JSON.parse(input.toString()).originLabel;
       return state.alterReceipt(await agent(box, input, argv));
     },
   });
@@ -552,7 +553,8 @@ it("negotiated sends reach never moved hub and box endpoints", async () => {
   await pollNegotiatedBroker(f.box.agentDir, { ...poll, pollId: "poll-result", holdMs: 0, result: outcome }, f.active.signal);
   expect(await submission).toMatchObject({ outcome: { kind: "socket_delivered", id: "box-to-hub" } });
   expect(await f.local(f.delivery(f.hubPin, f.boxPin, "hub-to-box"))).toMatchObject({ outcome: { kind: "socket_delivered", id: "hub-to-box" } });
-  expect(await f.received()).toEqual([{ id: "box-to-hub", origin: "origin.invalid" }, { id: "hub-to-box", origin: "hub.invalid" }]);
+  expect(await f.received()).toEqual([{ id: "box-to-hub", origin: "origin.invalid" }, { id: "hub-to-box", origin: "desk.invalid" }]);
+  expect(f.state.lastWireLabel).toBe(HUB);
   expect(f.state.directHubHelperCalls).toBe(0);
   f.active.abort();
 });
@@ -623,21 +625,21 @@ async function openNegotiatedHold(f: Awaited<ReturnType<typeof negotiatedFixture
   return { held, poll };
 }
 
-it("the box rejects a previous generation and never admits replay after replacement", async () => {
+it("the box ignores a claimed alias and never admits replay after replacement", async () => {
   const f = await negotiatedFixture();
   await openNegotiatedHold(f);
   const intoBox = f.delivery(f.hubPin, f.boxPin, "once-at-box");
-  const input = Buffer.from(`${JSON.stringify({ ...intoBox, originLabel: "hub.invalid" })}\n`);
+  const input = Buffer.from(`${JSON.stringify({ ...intoBox, originLabel: "pretender.invalid" })}\n`);
   const argv = ["roam", "agent", "--v0", "intercom-link", "receive", f.hub.id, f.link.brokerInstanceId];
   const receive = async () => JSON.parse((await agent(f.box, input, argv)).toString());
   expect(await receive()).toMatchObject({ outcome: { kind: "socket_delivered" } });
   expect(await receive()).toMatchObject({ outcome: { kind: "refused", code: "changed" } });
   await openNegotiatedHold(f, "replacement");
-  const replacement = { ...intoBox, generation: "replacement", operationId: "replacement-op", originLabel: "hub.invalid",
+  const replacement = { ...intoBox, generation: "replacement", operationId: "replacement-op", originLabel: "pretender.invalid",
     message: { ...intoBox.message, id: "after-replacement" } };
   expect(JSON.parse((await agent(f.box, Buffer.from(`${JSON.stringify(replacement)}\n`), argv)).toString())).toMatchObject({ outcome: { kind: "socket_delivered" } });
   expect(await receive()).toMatchObject({ outcome: { kind: "refused", code: "changed" } });
-  expect(await f.received()).toEqual([{ id: "once-at-box", origin: "hub.invalid" }, { id: "after-replacement", origin: "hub.invalid" }]);
+  expect(await f.received()).toEqual([{ id: "once-at-box", origin: "desk.invalid" }, { id: "after-replacement", origin: "desk.invalid" }]);
   f.active.abort();
 });
 
@@ -649,7 +651,7 @@ it("the hub dispatcher rejects mismatched operation and message receipts after h
     const id = `certain-receipt-${index}`;
     expect(await f.localDispatch(f.delivery(f.hubPin, f.boxPin, id))).toMatchObject({ outcome: { kind: "unknown", id } });
   }
-  expect(await f.received()).toEqual([{ id: "certain-receipt-0", origin: "hub.invalid" }, { id: "certain-receipt-1", origin: "hub.invalid" }]);
+  expect(await f.received()).toEqual([{ id: "certain-receipt-0", origin: "desk.invalid" }, { id: "certain-receipt-1", origin: "desk.invalid" }]);
   f.active.abort();
 });
 
@@ -669,7 +671,7 @@ it("a full pickup bucket refuses before broker dispatch and releases on delivery
 });
 
 
-it("the trusted box receiver preserves a hub-labelled origin distinct from the relay", async () => {
+it("the box shows an unlisted origin by ID rather than by a peer-supplied label", async () => {
   const f = await negotiatedFixture();
   await openNegotiatedHold(f);
   const op = f.delivery({ ...f.hubPin, machineId: RELAY }, f.boxPin, "forward-compatible");
@@ -677,7 +679,7 @@ it("the trusted box receiver preserves a hub-labelled origin distinct from the r
   const args = ["roam", "agent", "--v0", "intercom-link", "receive", f.hub.id, f.link.brokerInstanceId];
   // Exercise the trusted receiver only. Release A's hub dispatcher never emits this frame.
   expect(JSON.parse((await agent(f.box, frame, args)).toString())).toMatchObject({ outcome: { kind: "socket_delivered" } });
-  expect(await f.received()).toEqual([{ id: "forward-compatible", origin: "relay.invalid" }]);
+  expect(await f.received()).toEqual([{ id: "forward-compatible", origin: RELAY }]);
   f.active.abort();
 });
 
@@ -709,7 +711,7 @@ it.each(["hub", "box"] as const)("negotiated %s ask matches an exact reply after
       return { ...delivery, outcome: { kind: "unknown", id: ask.message.id } };
     }, f.active.signal);
     await f.waitForMessage(ask.message.id);
-    expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "hub.invalid" : "origin.invalid" }]);
+    expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "desk.invalid" : "origin.invalid" }]);
     const grant = await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
       { kind: "getReplyGrant", askId: ask.message.id, recipient: target });
     expect(grant).toMatchObject({ kind: "replyGrant", asker, recipient: target });
@@ -719,8 +721,8 @@ it.each(["hub", "box"] as const)("negotiated %s ask matches an exact reply after
     expect(await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
       { kind: "getReplyGrant", askId: ask.message.id, recipient: target })).toEqual({ kind: "refused", code: "changed" });
     expect(await pending).toEqual({ kind: "replied", id: ask.message.id, replyId: reply.message.id,
-      text: reply.message.text, originLabel: fromHub ? "origin.invalid" : "hub.invalid" });
-    expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "hub.invalid" : "origin.invalid" }]);
+      text: reply.message.text, originLabel: fromHub ? "origin.invalid" : "desk.invalid" });
+    expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "desk.invalid" : "origin.invalid" }]);
   } finally { f.active.abort(); }
 });
 
@@ -856,7 +858,7 @@ it.each(["no_reply", "unknown"] as const)("an unanswered negotiated ask settles 
     }, f.active.signal);
     const delivered = await Promise.race([receipt, pending.then(() => { throw new Error("Waiter settled before the receipt"); })]);
     expect(delivered).toMatchObject({ outcome: { kind: expected === "no_reply" ? "socket_delivered" : "unknown", id: ask.message.id } });
-    expect(await f.received()).toEqual([{ id: ask.message.id, origin: "hub.invalid" }]);
+    expect(await f.received()).toEqual([{ id: ask.message.id, origin: "desk.invalid" }]);
     // The socket round trip lets the receipt continuation run before advancing
     // the broker's clock, so the two outcomes do not depend on host load.
     await f.hubClock.advance(60_000);

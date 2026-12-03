@@ -116,9 +116,18 @@ export function sameIntercomRoute(a: Peer, b: Peer): boolean {
     a.cli === b.cli && a.core === b.core && a.globalRoot === b.globalRoot && a.agentDir === b.agentDir && a.coreUnit === b.coreUnit;
 }
 
+/** Display the local peer alias, or the machine ID if it has no usable alias. */
+export function intercomPeerLabel(machineId: string, alias?: string): string {
+  return alias && alias.toLowerCase() !== "hub" ? alias : machineId;
+}
+
 /** A box uses its persisted hub identity, not legacy relay labels or reach. */
-export function readIntercomBoxAgentDir(root: string, config: RoamConfig, to: string, hubId: string): string | null {
+export function readIntercomBoxRoutes(root: string, config: RoamConfig, to: string, hubId: string): V0Routes | null {
   if (config.role !== "box" || config.machineId !== to || config.hubMachineId !== hubId || config.machineId === hubId ||
       !config.enabled || config.intercom.enabled) return null;
-  return readV0Routes(root, config).agentDir;
+  return readV0Routes(root, config);
+}
+
+export function readIntercomBoxAgentDir(root: string, config: RoamConfig, to: string, hubId: string): string | null {
+  return readIntercomBoxRoutes(root, config, to, hubId)?.agentDir ?? null;
 }

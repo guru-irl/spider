@@ -4,6 +4,12 @@ export const EXACT_SEND_FEATURE = "exact-send-v1";
 
 export type DeliveryState = "socket_delivered" | "queued" | "failed" | "unknown";
 
+export interface IntercomTarget {
+  machine: string | null;
+  name: string | null;
+  id: string;
+}
+
 export interface DeliveryDetails {
   delivery: DeliveryState;
   code?: string;
@@ -185,7 +191,7 @@ export type BrokerMessage =
   | { type: "session_joined"; session: SessionInfo }
   | { type: "session_left"; sessionId: string }
   | { type: "error"; error: string }
-  | ({ type: "delivered"; messageId: string } & DeliveryDetails)
+  | ({ type: "delivered"; messageId: string; target?: IntercomTarget } & DeliveryDetails)
   | ({ type: "delivery_failed"; messageId: string; reason: string } & DeliveryDetails)
   | { type: "message_receipt"; from: SessionInfo; receipt: MessageReceipt; noticeId?: string }
   | { type: "message_control"; from: SessionInfo; control: MessageControl }

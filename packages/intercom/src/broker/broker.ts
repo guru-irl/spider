@@ -39,7 +39,7 @@ import {
 import { getAskTimeoutMs, loadRemoteInboundPolicy } from "../config.js";
 import { sameCwd } from "../cwd.js";
 import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE } from "../types.js";
-import type { DeliveryState, SessionInfo, Message, MessageReceipt, BrokerMessage, ExtensionCapability, MessageControl } from "../types.js";
+import type { DeliveryState, IntercomTarget, SessionInfo, Message, MessageReceipt, BrokerMessage, ExtensionCapability, MessageControl } from "../types.js";
 import { ExtensionStateManager } from "./extension-state.js";
 import { assertNoLiveBroker } from "./runtime-claim.js";
 
@@ -68,6 +68,12 @@ const MAILBOX_MESSAGE_RETENTION_MS = 24 * 60 * 60 * 1000;
 const MAX_MAILBOX_MESSAGES = 256;
 const DELIVERY_RECORD_RETENTION_MS = 60 * 60 * 1000;
 const MAX_DELIVERY_RECORDS = 4096;
+
+function deliveryTarget(session: SessionInfo): IntercomTarget {
+  return { machine: session.remote ? session.machineAlias : null,
+    name: !session.remote && session.runtimeFallbackAlias ? null : session.name ?? null,
+    id: sessionAddress(session).sessionId };
+}
 
 function serializedPayloadSize(payload: unknown): number | null {
   try {
@@ -114,6 +120,7 @@ interface ConnectedSession {
 
 interface DeliveryRecord {
   fingerprint: string;
+  target?: IntercomTarget;
   state: DeliveryState;
   reason?: string;
   code?: string;
@@ -1866,7 +1873,7 @@ class IntercomBroker {
           void (localHome ? this.federation.dispatchLocal(from, target, message) : this.federation.dispatch(from, target, message)).then(result => {
             if (fromSession.socket.destroyed) return;
             const success = result.delivery === "queued" || result.delivery === "socket_delivered";
-            writeMessage(socket, { type: success ? "delivered" : "delivery_failed", messageId: message.id, ...result, ...(!success ? { reason: result.reason ?? "Remote delivery was not confirmed" } : {}) });
+            writeMessage(socket, { type: success ? "delivered" : "delivery_failed", messageId: message.id, ...result, ...(success ? { target: localHome ? deliveryTarget(localHome) : deliveryTarget(target) } : { reason: result.reason ?? "Remote delivery was not confirmed" }) });
           }, error => this.writeDeliveryFailure(socket, message.id, error instanceof Error ? error.message : "Remote delivery refused", "E_FEDERATION_REFUSED"));
           break;
         }
@@ -1879,12 +1886,12 @@ class IntercomBroker {
           }
           const exactTarget = this.sessions.get(scopedSessionKey(fromSession.scopeId, targetId));
           if (!exactTarget) {
-            this.recordDelivery(currentKey, message.id, fingerprint, "failed", "Session not found", "E_TARGET_NOT_FOUND");
+            this.recordDelivery(currentKey, message.id, fingerprint, "failed", { reason: "Session not found", code: "E_TARGET_NOT_FOUND" });
             this.writeDeliveryFailure(socket, message.id, "Session not found", "E_TARGET_NOT_FOUND");
             break;
           }
           if (exactTarget.info.endpointEpoch !== targetEpoch) {
-            this.recordDelivery(currentKey, message.id, fingerprint, "failed", "Target endpoint changed before delivery", "E_TARGET_REBOUND", true);
+            this.recordDelivery(currentKey, message.id, fingerprint, "failed", { reason: "Target endpoint changed before delivery", code: "E_TARGET_REBOUND", retryable: true });
             this.writeDeliveryFailure(socket, message.id, "Target endpoint changed before delivery", "E_TARGET_REBOUND", true);
             break;
           }
@@ -1960,8 +1967,9 @@ class IntercomBroker {
           }
           this.messageReceiptRoutes.set(message.id, { from: currentKey, to: target.key, createdAt: brokerReceivedAt });
           this.unobservedLocalReceipts.set(message.id, { from: sessionAddress(fromSession.info, fromSession.scopeId ?? null), to: sessionAddress(target.info, target.scopeId ?? null), activationEpoch: target.info.activationEpoch ?? target.info.endpointEpoch!, unknown: false, createdAt: Date.now() });
-          this.recordDelivery(currentKey, message.id, fingerprint, "socket_delivered");
-          this.writeDeliverySuccess(socket, message.id, "socket_delivered");
+          const resolvedTarget = deliveryTarget(target.info);
+          this.recordDelivery(currentKey, message.id, fingerprint, "socket_delivered", { target: resolvedTarget });
+          this.writeDeliverySuccess(socket, message.id, "socket_delivered", resolvedTarget);
           break;
         }
 
@@ -2015,8 +2023,10 @@ class IntercomBroker {
             this.askEdges.delete(message.replyTo);
             this.removePendingAskRecord(message.replyTo, fromSession.scopeId);
           }
-          this.recordDelivery(currentKey, message.id, fingerprint, liveMailboxTarget ? "socket_delivered" : "queued");
-          this.writeDeliverySuccess(socket, message.id, liveMailboxTarget ? "socket_delivered" : "queued");
+          const state = liveMailboxTarget ? "socket_delivered" : "queued";
+          const resolvedTarget = deliveryTarget(liveMailboxTarget?.info ?? target);
+          this.recordDelivery(currentKey, message.id, fingerprint, state, { target: resolvedTarget });
+          this.writeDeliverySuccess(socket, message.id, state, resolvedTarget);
           break;
         }
 
@@ -2338,8 +2348,8 @@ class IntercomBroker {
     });
   }
 
-  private writeDeliverySuccess(socket: net.Socket, messageId: string, delivery: "socket_delivered" | "queued"): void {
-    writeMessage(socket, { type: "delivered", messageId, delivery, retryable: false, outcomeKnown: true });
+  private writeDeliverySuccess(socket: net.Socket, messageId: string, delivery: "socket_delivered" | "queued", target?: IntercomTarget): void {
+    writeMessage(socket, { type: "delivered", messageId, delivery, retryable: false, outcomeKnown: true, ...(target && { target }) });
   }
 
   private writeDeliveryFailure(socket: net.Socket, messageId: string, reason: string, code: string, retryable = false): void {
@@ -2375,14 +2385,15 @@ class IntercomBroker {
       return false;
     }
     if (record.state === "socket_delivered" || record.state === "queued") {
-      this.writeDeliverySuccess(socket, messageId, record.state);
+      this.writeDeliverySuccess(socket, messageId, record.state, record.target);
     } else {
       this.writeDeliveryFailure(socket, messageId, record.reason ?? "Previous delivery failed", record.code ?? "E_DELIVERY_FAILED", record.retryable);
     }
     return true;
   }
 
-  private recordDelivery(fromSessionId: string, messageId: string, fingerprint: string, state: DeliveryState, reason?: string, code?: string, retryable = false): void {
+  private recordDelivery(fromSessionId: string, messageId: string, fingerprint: string, state: DeliveryState,
+    { target, reason, code, retryable = false }: { target?: IntercomTarget; reason?: string; code?: string; retryable?: boolean }): void {
     this.pruneDeliveryRecords();
     while (this.deliveryRecords.size >= MAX_DELIVERY_RECORDS) {
       const oldest = this.deliveryRecords.keys().next().value;
@@ -2392,6 +2403,7 @@ class IntercomBroker {
     this.deliveryRecords.set(this.deliveryRecordKey(fromSessionId, messageId), {
       fingerprint,
       state,
+      ...(target && { target }),
       ...(reason ? { reason } : {}),
       ...(code ? { code } : {}),
       retryable,

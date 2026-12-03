@@ -20,7 +20,7 @@ function enrolledBox() {
   const write = (file: string, value: unknown) => writeFileSync(join(root, file), JSON.stringify(value), { mode: 0o600 });
   write("roam/config.json", { enabled: true, role: "box", machineId: boxId, hubMachineId: hubId, peers: [], coreUnit: "fixture.service" });
   write("roam/machine.json", { machineId: boxId });
-  write("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: hubId, alias: "mac" }] });
+  write("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: hubId, alias: "desk.invalid" }] });
   write("herdr/config.json", { mode: "core-only", globalRoot: root, agentDirectory: agentDir, machines: [],
     core: { binary: process.execPath, config: join(root, "core.toml") }, shellRc: join(root, "shell.rc") });
   const link = createHostIntercomLink(root, { id: "box-session", address: { sessionId: "box-session", scopeId: null },
@@ -44,10 +44,11 @@ function enrolledBox() {
   return { link, request };
 }
 
-it.each(["hub/observer", "HUB/observer", "mac/observer", `${hubId}/hub-session`])("sends to %s from a box with no direct return route", async selector => {
+it.each(["hub/hub-session", "HUB/observer", "desk.invalid/observer", `${hubId}/hub-session`])("sends to %s from a box with no direct return route", async selector => {
   const { link } = enrolledBox();
   const plan = await link.prepareLinkTarget(selector);
-  expect(plan).toMatchObject({ kind: "remote", sessionId: "hub-session" });
+  expect(plan).toMatchObject({ kind: "remote", label: "desk.invalid/hub-session",
+    target: { machine: "desk.invalid", name: "observer", id: "hub-session" } });
   if (plan.kind !== "remote") throw new Error("Expected a negotiated target");
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
 });
@@ -87,7 +88,8 @@ it("routes a hub alias on the hub to the enrolled box", async () => {
   const link = createHostIntercomLink(root, { id: "hub-session", address: { sessionId: "hub-session", scopeId: null },
     endpointEpoch: "hub-epoch", cwd: root, model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 });
   const plan = await link.prepareLinkTarget("hub/observer");
-  expect(plan).toMatchObject({ kind: "remote", sessionId: "box-session" });
+  expect(plan).toMatchObject({ kind: "remote", label: `${boxId}/box-session`,
+    target: { machine: boxId, name: "observer", id: "box-session" } });
   if (plan.kind !== "remote") throw new Error("Expected a negotiated target");
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
   expect(operations.map(op => [op.kind, op.toMachineId])).toEqual([["lookup", boxId], ["lookup", boxId], ["deliver", boxId]]);

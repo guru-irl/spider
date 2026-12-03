@@ -169,16 +169,17 @@ export class SessionListOverlay implements Component {
 }
 
 
-export function formatLinkRoster(roster: LinkRoster): string {
+export function formatLinkRoster(roster: LinkRoster, labels?: ReadonlyMap<string, string>): string {
   const lines = ["**Sessions on other machines:**"];
-  for (const { machineId, label, rows } of roster.groups) {
+  for (const { machineId, rows } of roster.groups) {
+    const label = labels?.get(machineId) ?? machineId;
     lines.push(`${label}:`);
     for (const { sessionId, name } of rows) {
-      const address = qualifiedLinkSessionId(machineId, sessionId);
+      const address = qualifiedLinkSessionId(label, sessionId);
       lines.push(`- ${name ? `${JSON.stringify(name)} ` : ""}${address}`);
     }
   }
-  for (const { machine, reason } of roster.issues) lines.push(`- ${machine}: ${reason}`);
+  for (const { machine, reason } of roster.issues) lines.push(`- ${labels?.get(machine) ?? "Remote machine"}: ${reason}`);
   if (roster.partial) lines.push("Remote list is incomplete.");
   else if (!roster.groups.some(group => group.rows.length)) lines.push("No remote sessions connected.");
   return lines.join("\n");

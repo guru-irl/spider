@@ -6,13 +6,14 @@ import net from "net";
 import { randomUUID } from "crypto";
 import { writeMessage, createMessageReader } from "./framing.js";
 import { getBrokerConnectTarget, type BrokerConnectTarget } from "./paths.js";
-import { isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.js";
+import { isIntercomTarget, isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.js";
 import { getAskTimeoutMs, getIntercomScopeId } from "../config.js";
 import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, type DeliveryDetails } from "../types.js";
 import type {
   Attachment,
   BrokerMessage,
   ClientMessage,
+  IntercomTarget,
   Message,
   MessageControl,
   MessageProvenance,
@@ -36,6 +37,7 @@ interface SendOptions {
 
 export interface SendResult extends DeliveryDetails {
   id: string;
+  target?: IntercomTarget;
   delivered: boolean;
   reason?: string;
 }
@@ -405,7 +407,7 @@ export class IntercomClient extends EventEmitter {
         }
 
         this.pendingSends.delete(messageId);
-        pending.resolve({ id: messageId, delivered: true, delivery: delivery as "socket_delivered" | "queued" | undefined ?? "socket_delivered", retryable: retryable as boolean | undefined ?? false, outcomeKnown: outcomeKnown as boolean | undefined ?? true, ...(typeof brokerMessage.code === "string" ? { code: brokerMessage.code } : {}), ...(brokerMessage.acceptance ? { acceptance: brokerMessage.acceptance as import("../protocol.js").AcceptanceEvidence } : {}), ...(brokerMessage.consumption ? { consumption: brokerMessage.consumption as MessageReceipt } : {}) });
+        pending.resolve({ id: messageId, delivered: true, ...(isIntercomTarget(brokerMessage.target) && { target: brokerMessage.target }), delivery: delivery as "socket_delivered" | "queued" | undefined ?? "socket_delivered", retryable: retryable as boolean | undefined ?? false, outcomeKnown: outcomeKnown as boolean | undefined ?? true, ...(typeof brokerMessage.code === "string" ? { code: brokerMessage.code } : {}), ...(brokerMessage.acceptance ? { acceptance: brokerMessage.acceptance as import("../protocol.js").AcceptanceEvidence } : {}), ...(brokerMessage.consumption ? { consumption: brokerMessage.consumption as MessageReceipt } : {}) });
         break;
       }
 

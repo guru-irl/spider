@@ -748,6 +748,8 @@ test("broker scopes discovery, routing, mailbox, and presence", { concurrency: f
       text: "queued only for alpha",
     });
     assert.equal(queued.delivery, "queued");
+    // Spider local-broker metadata, separate from the adopted assertions.
+    expect(queued.target).toEqual({ machine: null, name: "shared-target", id: "shared-target-id" });
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(betaMessages.some((message) => message.id === "alpha-scoped-mailbox"), false);
 

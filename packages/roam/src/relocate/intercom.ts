@@ -29,7 +29,7 @@ import { readLocalIdentity } from "../runtime";
 import { createTransport } from "../transport";
 import { createHomeStore, readExactHome } from "./home";
 import { localHerdrConnection } from "./local";
-import { isV0Alias, readIntercomBoxAgentDir, readManagedIntercomRoutes, readV0Routes, sameIntercomRoute, type V0Routes } from "./intercom-routes";
+import { intercomPeerLabel, isV0Alias, readIntercomBoxRoutes, readManagedIntercomRoutes, readV0Routes, sameIntercomRoute, type V0Routes } from "./intercom-routes";
 import { configuredRelayLinks, routeV0Relay } from "./intercom-relay-route";
 import { observeV0HerdrRoutes, type PolledOrigin } from "./relay-poll";
 import type { RelocateHome, SessionId } from "./types";
@@ -769,12 +769,16 @@ export async function runIntercomLinkReceive(root: string, relayId: string, inst
   const config = readLocalIdentity(root);
   const response = (result: LinkResult) => Buffer.from(`${JSON.stringify(result)}\n`);
   const refuse = (code: LinkRefusalCode) => response(linkFailure(config.machineId, operation, code));
-  const dir = readIntercomBoxAgentDir(root, config, operation.toMachineId, relayId);
-  if (!dir || !isMachineId(relayId) || !isMachineId(operation.from.machineId) || operation.from.machineId === config.machineId ||
+  const routes = readIntercomBoxRoutes(root, config, operation.toMachineId, relayId);
+  if (!routes || !isMachineId(relayId) || !isMachineId(operation.from.machineId) || operation.from.machineId === config.machineId ||
       readPeerRevocation(root, relayId) || operation.from.machineId !== relayId && readPeerRevocation(root, operation.from.machineId))
     return refuse("unauthorized");
-  const result = await requestLinkBroker(dir, operation.kind === "deliver"
-    ? { kind: "deliver", delivery: operation, relayId, expectedBrokerInstanceId: instanceId }
+  // The carrier label is not a display authority. The receiving box names
+  // the origin using its own routes, keyed by the machine ID in the frame.
+  const originId = operation.from.machineId;
+  const peer = routes.sendTo.find(row => row.machineId === originId) ?? routes.acceptFrom.find(row => row.machineId === originId);
+  const result = await requestLinkBroker(routes.agentDir, operation.kind === "deliver"
+    ? { kind: "deliver", delivery: { ...operation, originLabel: intercomPeerLabel(originId, peer?.alias) }, relayId, expectedBrokerInstanceId: instanceId }
     : { kind: "boxLookup", lookup: operation, relayId, expectedBrokerInstanceId: instanceId }, signal);
   const header = linkHeader(config.machineId, operation);
   if (operation.kind === "lookup") return response({ ...header, for: "lookup", outcome: lookupOutcome(result) });
@@ -818,7 +822,9 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     let peer: Peer | undefined;
     try { peer = route(); } catch { return refuse("invalid-config"); }
     if (!peer) return refuse("unauthorized");
-    const originLabel = origin ? peer.alias : config.intercom.machineAlias ?? "hub";
+    // A receiving box resolves the ID against its own table. Keep the
+    // required wire label stable for boxes running the previous release.
+    const originLabel = intercomPeerLabel(fromMachineId, origin ? peer.alias : undefined);
     if (!label(originLabel)) return refuse("invalid-config");
     const endpoints = op.kind === "deliver" ? [op.from, op.target] : [op.from];
     let release: (() => void) | null = null, attempted = false;

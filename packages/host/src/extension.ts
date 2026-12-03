@@ -2,7 +2,7 @@ import { MoveSetupError } from "@spider/roam/setup-failure";
 import { createMoveActivation } from "./roam/move-activation";
 import { readLocalIdentity } from "@spider/roam/runtime";
 import { hasV0IntercomConfig } from "@spider/roam/relocate/intercom";
-import { createHostIntercomLink } from "./roam/intercom-link.js";
+import { createHostIntercomLink, readHostIntercomLabels } from "./roam/intercom-link.js";
 import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
@@ -1112,6 +1112,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     const v0Configured = hasRoamIdentity && !legacyIntercomEnabled && linkFactory.hasConfig(paths.globalRoot);
     const link = v0Configured && roamingEnabled ? {
       forSession: (source: Parameters<typeof createHostIntercomLink>[1]) => linkFactory.create(paths.globalRoot, source),
+      machineLabels: () => readHostIntercomLabels(paths.globalRoot),
       registerLink: ordinaryWorkAllowed,
       homeEpoch(sessionId: string): number | undefined {
         if (process.env.PI_SUBAGENT_CHILD === "1") return undefined;

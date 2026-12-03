@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { join } from 'node:path';
 import { assertTestConfigPath, openDbReadOnly } from '@spider/db-core';
+import { machineAliases } from '../../../herdr/src/client/hc.js';
 import type { CoreId } from '../../../herdr/src/contracts.js';
 import { paneId, paneText } from '../../../herdr/src/panes/codec.js';
 import { PANE_SESSION_HOME_LIMIT, type PaneSessionHomeHints, type MachineChoice } from '../../../herdr/src/panes/types.js';
@@ -22,7 +23,8 @@ type SessionHome = PaneSessionHomeHints[string];
 type HomeRow = { session_id: unknown; machine_id: unknown; state: unknown; destination: unknown };
 
 function displayHome(alias: string, localCoreId: CoreId, machines: readonly Record<string, unknown>[], choices: readonly MachineChoice[]): SessionHome | undefined {
-  const matches = machines.filter(row => row.name === alias || (Array.isArray(row.aliases) && row.aliases.includes(alias)));
+  const key = alias.toLowerCase().replace(/\.$/, '');
+  const matches = machines.filter(row => machineAliases(row).includes(key));
   if (matches.length !== 1) return;
   const [row] = matches;
   if (row.id === localCoreId || machines.some(other => other !== row && other.id === row.id)) return;

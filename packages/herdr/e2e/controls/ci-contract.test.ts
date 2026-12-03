@@ -799,10 +799,10 @@ describe('CI acceptance contract', () => {
     }
   });
 
-  it('runs five PR test groups from a shared selection and keeps the audit upload out of the required check', () => {
+  it('runs five PR test groups from a shared selection and requires the selected jobs to pass', () => {
     const pr = workflow('pr');
     expect(pr.on).toEqual({ pull_request: { branches: ['main'] } });
-    expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'roam-story', 'save-selection', 'select', 'tests']);
+    expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'roam-story', 'select', 'tests']);
     expect(pr.jobs.compile!.name).toBe('compile');
     const oldPath = step(pr.jobs.compile!, 'Check old-path test inventory');
     expect(oldPath?.run ?? '').toContain('scripts/selection/run-root-shard.mjs');
@@ -828,7 +828,6 @@ describe('CI acceptance contract', () => {
     expect(pr.jobs.checks!.if).toBe('always()');
     expect(pr.jobs.checks!.steps).toHaveLength(1);
     expect(pr.jobs.checks!.steps[0]!.uses).toBeUndefined();
-    expect(pr.jobs['save-selection']!.needs).toEqual(['select', 'tests']);
     for (const job of Object.values(pr.jobs)) for (const item of job.steps ?? []) {
       expect(item.run ?? '').not.toMatch(/npm run (?:-s )?(?:test:e2e|test:herdr:e2e:ci)/);
       if (item.name !== harnessStep) expect(item.run ?? '').not.toContain('--config packages/herdr/e2e/vitest.config.ts');
@@ -1025,7 +1024,7 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
       if (!job.uses) expect(job['timeout-minutes']).toBeGreaterThan(0);
     }
     const expected = { ci: { checks: 2, compile: 10, test: 25, 'herdr-acceptance': 15, chrome: 10, audit: 5 },
-      pr: { compile: 11, select: 10, tests: 30, checks: 5, 'save-selection': 5 } };
+      pr: { compile: 11, select: 10, tests: 30, checks: 5 } };
     for (const [name, jobs] of Object.entries(expected)) for (const [id, timeout] of Object.entries(jobs)) {
       expect(workflow(name).jobs[id]!['timeout-minutes'], `${name}:${id}`).toBe(timeout);
     }

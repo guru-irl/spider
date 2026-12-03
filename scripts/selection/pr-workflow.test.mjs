@@ -94,6 +94,11 @@ esac
   return { put, commit, base, legacy, checkoutMerge, select, selection, summary, run, published, restore, root };
 }
 
+test('the selection upload cannot hold up the required tests for more than two minutes', () => {
+  const upload = workflow.jobs.select.steps.find(step => step.name === 'Save test selection');
+  assert.equal(upload['timeout-minutes'], 2);
+});
+
 test('all PR shards and the audit receive one selection without transferring test artifacts', t => {
   const { put, commit, checkoutMerge, legacy, select, selection, published, restore, run, root } = fixture(t);
   const paths = [...tests, 'packages/example/src/c.test.ts', 'packages/example/src/d.test.ts', 'packages/example/src/e.test.ts'];
@@ -118,7 +123,21 @@ test('all PR shards and the audit receive one selection without transferring tes
   assert.equal(selection().head, merge);
   assert.equal(selection().mapCommit, base);
   const shared = published();
-  assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(shared, 'base64'))), selection());
+  const selectSteps = workflow.jobs.select.steps;
+  const uploads = Object.entries(workflow.jobs).flatMap(([job, { steps = [] }]) => steps
+    .filter(step => step.uses?.startsWith('actions/upload-artifact@'))
+    .map(step => ({ job, step })));
+  assert.equal(uploads.length, 1);
+  const [{ job: producer, step: upload }] = uploads;
+  assert.equal(producer, 'select');
+  assert.ok(selectSteps.indexOf(upload) > selectSteps.findIndex(step => step.id === 'selection'));
+  assert.equal(upload['continue-on-error'], true, 'audit storage cannot block required tests');
+  assert.equal(upload.if, undefined, 'do not upload a failed selection');
+  assert.deepEqual(upload.with, {
+    name: 'test-selection', path: selectionPath, 'include-hidden-files': true,
+    'if-no-files-found': 'error', overwrite: true, 'retention-days': 30,
+  });
+  assert.deepEqual(readFileSync(join(root, upload.with.path)), gunzipSync(Buffer.from(shared, 'base64')));
   assert.deepEqual(selection().groups, paths.map(file => [file]));
 
   const matrix = workflow.jobs.tests;
@@ -127,12 +146,10 @@ test('all PR shards and the audit receive one selection without transferring tes
   assert.equal(matrix['runs-on'], parse(readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8')).jobs.test['runs-on']);
   assert.equal(workflow.jobs.select.outputs.manifest, '${{ steps.selection.outputs.manifest }}');
   assert.equal(workflow.jobs.select.steps.find(step => step.id === 'selection').name, 'Select affected tests');
-  for (const job of ['tests', 'save-selection']) {
-    assert.equal(workflow.jobs[job].steps.find(step => step.name === 'Restore shared test selection').env.SELECTION,
-      '${{ needs.select.outputs.manifest }}');
-    assert.notEqual(restore(job, '').status, 0, 'missing output must not run tests');
-    assert.notEqual(restore(job, 'dGVzdA==').status, 0, 'corrupt output must not run tests');
-  }
+  assert.equal(matrix.steps.find(step => step.name === 'Restore shared test selection').env.SELECTION,
+    '${{ needs.select.outputs.manifest }}');
+  assert.notEqual(restore('tests', '').status, 0, 'missing output must not run tests');
+  assert.notEqual(restore('tests', 'dGVzdA==').status, 0, 'corrupt output must not run tests');
   for (const group of matrix.strategy.matrix.group) {
     put(selectionPath, '{}'); // No local selection from the producer may survive.
     const restored = restore('tests', shared);
@@ -142,16 +159,10 @@ test('all PR shards and the audit receive one selection without transferring tes
     const report = JSON.parse(readFileSync(join(root, dirname(selectionPath), `group-${group}.json`), 'utf8'));
     assert.deepEqual(report.testResults.map(row => row.name.slice(root.length + 1)), [paths[group - 1]]);
   }
-  put(selectionPath, '{}');
-  assert.equal(restore('save-selection', shared).status, 0);
-  assert.deepEqual(selection().groups, paths.map(file => [file]));
   assert.equal(readFileSync(join(root, 'selector-calls'), 'utf8'), 'called\n');
-  const uploads = Object.entries(workflow.jobs).flatMap(([job, { steps = [] }]) => steps
-    .filter(step => step.uses?.startsWith('actions/upload-artifact@'))
-    .map(step => [job, step.with.name, step.with.path]));
-  assert.deepEqual(uploads, [['save-selection', 'test-selection', selectionPath]]);
   assert.ok(Object.values(workflow.jobs).every(job => !Object.hasOwn(job, 'continue-on-error') &&
-    (job.steps ?? []).every(step => !Object.hasOwn(step, 'continue-on-error') && !step.uses?.startsWith('actions/download-artifact@'))));
+    (job.steps ?? []).every(step => (step === upload || !Object.hasOwn(step, 'continue-on-error')) &&
+      !step.uses?.startsWith('actions/download-artifact@'))));
 });
 
 test('the pinned bootstrap runner accepts the fallback fifth group when the base has no selector', t => {

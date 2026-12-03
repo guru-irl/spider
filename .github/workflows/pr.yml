@@ -242,6 +242,20 @@ jobs:
           fi
           printf 'manifest=%s\n' "$packed" >> "$GITHUB_OUTPUT"
 
+      # The audit only reads successful PR runs. An upload failure must not block tests.
+      # If a re-run's upload fails, the main audit may read the earlier attempt's artifact.
+      - name: Save test selection
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-selection
+          path: .spider/scratch/test-results/test-selection.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   tests:
     needs: [select]
     # The default name remains readable if selection fails before expansion.
@@ -282,8 +296,7 @@ jobs:
           test ! -e "$rundir"
           echo "XDG_RUNTIME_DIR=" >> "$GITHUB_ENV"
 
-      - &restore_selection
-        name: Restore shared test selection
+      - name: Restore shared test selection
         env:
           SELECTION: ${{ needs.select.outputs.manifest }}
         shell: bash
@@ -335,20 +348,3 @@ jobs:
             echo '::error::Selection, compile, tests and the selected roam story must succeed.'
             exit 1
           fi
-
-  save-selection:
-    name: save selection for main audit
-    needs: [select, tests]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - *restore_selection
-      - name: Save test selection
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-selection
-          path: .spider/scratch/test-results/test-selection.json
-          include-hidden-files: true
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30

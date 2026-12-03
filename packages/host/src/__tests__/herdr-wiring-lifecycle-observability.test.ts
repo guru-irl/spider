@@ -66,7 +66,6 @@ it('CLI ports recover verified G owners and rollback only G-created tabs', async
     await f.emit('session_shutdown', { reason: 'quit' });
     await registry.record({ ...mapping, owner: { ...mapping.owner, sessionFile: file } });
     await f.presence.record({ ...present, sessionFile: file });
-    await publishSessionFeed(root, { ...f.feed, updatedAt: Date.now(), owner: { ...f.feed.owner, sessionFile: file } });
     const { mkdir, chmod } = await import('node:fs/promises');
     const bin = join(f.h.root, 'process-bin'); await mkdir(bin);
     await writeFile(join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -U ]; then exit 0; fi\nexec /bin/ps "$@"\n'); await chmod(join(bin, 'ps'), 0o700);
@@ -80,12 +79,12 @@ it('CLI ports recover verified G owners and rollback only G-created tabs', async
     await writeFile(join(look, 'patches.json'), await readFile(resolve('packages/herdr/assets/look/patches.json')));
     const intent = await readJournal(request.journalRoot); intent.cutoverPending = true; await saveJournal(request.journalRoot, intent);
     const parts = await ports.setupParts(request as never);
-    const feedPath = join(root, 'sessions', target.sessionId, 'session.json');
-    await writeFile(feedPath, '{}');
-    const activation = setTimeout(() => { void publishSessionFeed(root, { ...f.feed, updatedAt: Date.now(), owner: { ...f.feed.owner, sessionFile: file } }); }, 1500);
-    const preflight = await parts.preflight(request as never).finally(() => clearTimeout(activation));
-    expect(preflight.recoveredCutover).toEqual({ terminals: [placement.terminal], identities: { [target.sessionId]: result.startIdentity } });
-    expect(preflight.retiredTerminals).not.toContain(placement.terminal);
+    await publishSessionFeed(root, { ...f.feed, updatedAt: Date.now(), owner: { ...f.feed.owner, sessionFile: file } });
+    const preflight = await parts.preflight(request as never);
+    expect(preflight.cutoverProvedAbsent).toBe(false);
+    expect(preflight.recoveredCutover).toEqual({ terminals: [placement.terminal], identities: { [target.sessionId]: result.startIdentity },
+      placements: [{ terminal: placement.terminal, sessionId: target.sessionId }] });
+    expect(preflight.retiredTerminals.map(({ terminal }) => terminal)).not.toContain(placement.terminal);
     await expect(parts.rollback(preflight.recoveredCutover!)).rejects.toMatchObject({ code: 'cutover-owner-live' });
     await f.presence.remove(present);
     g.tabs[0].result = { ...result, pid: 2147483647, startIdentity: 'retired-owner' };

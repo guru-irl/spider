@@ -141,8 +141,9 @@ export async function fixture(mode: 'fake' | 'hc' = 'fake', makeHarness: typeof 
       return observed;
     },
   };
+  const retirement = { terminal: h.owner!.terminal.address, sessionId: h.owner!.sessionId };
   const parts: SetupParts = {
-    preflight: async () => ({ fingerprint: 'assets-1', coreIdentity: h.owner!.terminal, mods: ['spider', 'machines', 'agents', 'spaces', 'pane'].map(name => ({ directory: join(request.config.app.home, 'mods', name) })), targets: [target], retiredTerminals: [h.owner!.terminal.address], layoutExport: true }),
+    preflight: async () => ({ fingerprint: 'assets-1', coreIdentity: h.owner!.terminal, mods: ['spider', 'machines', 'agents', 'spaces', 'pane'].map(name => ({ directory: join(request.config.app.home, 'mods', name) })), targets: [target], retiredTerminals: [retirement], layoutExport: true }),
     stageLook: async (_, c, mode) => { modes.push(mode); return [await fresh(paths.font, 'font-data', c), await fresh(paths.layout, '{"name":"Spider"}', c, 'clone')]; },
     installFiles: async (_, c) => {
       const files = await Promise.all([paths.spider, paths.agents, paths.machines].map(async (path) => fresh(path, await readFile(paths.feed), c)));
@@ -160,7 +161,7 @@ export async function fixture(mode: 'fake' | 'hc' = 'fake', makeHarness: typeof 
     cutover: async (_, c): Promise<CutoverResult> => {
       expect(await readFile(paths.font, 'utf8')).toBe('font-data');
       expect(await readFile(notes, 'utf8')).toContain('notes = false');
-      expect(c.retiredTerminals).toEqual([h.owner!.terminal.address]);
+      expect(c.retiredTerminals).toEqual([retirement]);
       if (c.priorCutover) {
         for (const address of c.priorCutover.terminals)
           expect((await h.hc.get(address)).state).toBe('live');

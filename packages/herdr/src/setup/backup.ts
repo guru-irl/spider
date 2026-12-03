@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, rename, link, unlink, chmod, realpath, rmdir, readdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HerdrError, object, text } from '../client/parse.js';
-import type { TerminalAddress } from '../contracts.js';
+import type { SessionId, TerminalAddress } from '../contracts.js';
 import type { InstallFile, NodeObservation, CutoverResult, RuntimeRootObservation } from './installer.js';
 import { changedSetupFilesNotice } from '../notices.js';
 import { isRuntimeRootProbe } from '../remote/node-version.js';
@@ -238,7 +238,7 @@ export interface SetupJournal {
   launcherNodePath?: string;
   verified: boolean;
   cutoverPending: boolean;
-  retiredTerminals: TerminalAddress[];
+  retiredTerminals: RetiredTerminal[];
   runtimes: {
     machine: NodeObservation['machine'];
     path: string;
@@ -246,6 +246,16 @@ export interface SetupJournal {
     after: string;
   }[];
 }
+/** A legacy retirement never records an owner. */
+export interface RetiredTerminal { terminal: TerminalAddress; sessionId?: SessionId }
+
+export function ownersByTerminal(entries: readonly RetiredTerminal[]): Map<TerminalAddress, SessionId | undefined> {
+  const owners = new Map<TerminalAddress, SessionId | undefined>();
+  for (const { terminal, sessionId } of entries)
+    owners.set(terminal, owners.has(terminal) && owners.get(terminal) !== sessionId ? undefined : sessionId);
+  return owners;
+}
+
 export async function assertGlobalRoot(configured: string, effective?: string): Promise<void> {
   if (effective === undefined) return;
   const canonical = (path: string) => realpath(path).catch(error => {
@@ -516,10 +526,31 @@ export async function readJournal(root: string): Promise<SetupJournal> {
     const identities: Record<string, string> = {};
     for (const [key, value] of Object.entries(object(c.identities)))
       identities[key] = text(value);
-    cutover = { terminals: c.terminals.map(v => text(v) as CutoverResult['terminals'][number]), identities };
+    const placements = c.placements === undefined ? undefined : (() => {
+      if (!Array.isArray(c.placements)) throw new HerdrError('setup-journal-invalid', 'Invalid cutover placements');
+      return c.placements.map(value => {
+        const p = object(value);
+        return { terminal: text(p.terminal) as TerminalAddress, sessionId: text(p.sessionId) as SessionId };
+      });
+    })();
+    cutover = { terminals: c.terminals.map(v => text(v) as TerminalAddress), identities, ...(placements === undefined ? {} : { placements }) };
   }
   if (typeof j.cutoverPending !== 'boolean' || !Array.isArray(j.retiredTerminals))
     throw new HerdrError('setup-journal-invalid', 'Invalid cutover intent');
+  const retiredOwners = new Map<string, SessionId>();
+  if (j.retiredOwners !== undefined) {
+    try {
+      for (const [terminal, sessionId] of Object.entries(object(j.retiredOwners)))
+        retiredOwners.set(terminal, text(sessionId) as SessionId);
+    } catch (error) {
+      if (!(error instanceof HerdrError)) throw error;
+      throw new HerdrError('setup-journal-invalid', 'Invalid retiredOwners: expected an object mapping terminals to nonempty session IDs');
+    }
+  }
+  const retiredTerminals = j.retiredTerminals.map((value): RetiredTerminal => {
+    const terminal = text(value) as TerminalAddress, sessionId = retiredOwners.get(terminal);
+    return sessionId === undefined ? { terminal } : { terminal, sessionId };
+  });
   if (!Array.isArray(j.runtimes))
     throw new HerdrError('setup-journal-invalid', 'Invalid runtime journal');
   const runtimes = j.runtimes.map(value => { const r = object(value); return { machine: text(r.machine) as NodeObservation['machine'], path: text(r.path), before: r.before === null ? null : text(r.before), after: text(r.after) }; });
@@ -550,11 +581,18 @@ export async function readJournal(root: string): Promise<SetupJournal> {
     if (new Set(names).size !== names.length) throw new HerdrError('setup-journal-invalid', 'Duplicate pending runtime');
     return names;
   })();
-  return { version: 1, entries, probes, cutover, runtimes, ...(pendingRuntimes === undefined ? {} : { pendingRuntimes }), ...(modStages === undefined ? {} : { modStages }), ...(modDirectories === undefined ? {} : { modDirectories }), ...(j.runtimeRootProbes === undefined ? {} : { runtimeRootProbes: runtimeRootObservations(j.runtimeRootProbes) }), ...(j.cutoverFingerprint === undefined ? {} : { cutoverFingerprint: text(j.cutoverFingerprint) }), ...(j.launcherNodePath === undefined ? {} : { launcherNodePath: text(j.launcherNodePath) }), fingerprint: j.fingerprint === null ? null : text(j.fingerprint), verified: j.verified, cutoverPending: j.cutoverPending, retiredTerminals: j.retiredTerminals.map(v => text(v) as TerminalAddress) };
+  return { version: 1, entries, probes, cutover, runtimes, ...(pendingRuntimes === undefined ? {} : { pendingRuntimes }), ...(modStages === undefined ? {} : { modStages }), ...(modDirectories === undefined ? {} : { modDirectories }), ...(j.runtimeRootProbes === undefined ? {} : { runtimeRootProbes: runtimeRootObservations(j.runtimeRootProbes) }), ...(j.cutoverFingerprint === undefined ? {} : { cutoverFingerprint: text(j.cutoverFingerprint) }), ...(j.launcherNodePath === undefined ? {} : { launcherNodePath: text(j.launcherNodePath) }), fingerprint: j.fingerprint === null ? null : text(j.fingerprint), verified: j.verified, cutoverPending: j.cutoverPending, retiredTerminals };
 }
 export async function saveJournal(root: string, journal: SetupJournal): Promise<void> {
   const path = join(root, 'journal.json');
-  const bytes = Buffer.from(JSON.stringify(journal, null, 2) + '\n');
+  const retiredOwners = [...ownersByTerminal(journal.retiredTerminals)].filter(([, sessionId]) => sessionId !== undefined);
+  const durable = { ...journal, retiredTerminals: journal.retiredTerminals.map(({ terminal }) => terminal),
+    ...(retiredOwners.length ? { retiredOwners: Object.fromEntries(retiredOwners) } : {}) };
+  if (durable.cutover) {
+    const { stopped: _stopped, ...cutover } = durable.cutover;
+    durable.cutover = cutover;
+  }
+  const bytes = Buffer.from(JSON.stringify(durable, null, 2) + '\n');
   const current = await snapshot(path);
   if (current.hash !== digest(bytes))
     await atomicWrite(path, bytes, 0o600, current.hash);

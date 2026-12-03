@@ -161,7 +161,7 @@ setInterval(()=>{},1000);
       return { fingerprint: hash(Buffer.concat([runtime, ...preparedFonts.files.map(f => f.bytes)])),
         coreIdentity: h.owner!.terminal, mods: copies.map(name => ({ directory: join(h.directories.app, 'mods', `test-${name}`) })),
         targets: request.config.machines.map(machine => ({ machine: machine.name, nodePath: machine.nodePath ?? 'node', coreStartedAt: h.remoteCoreId! })),
-        retiredTerminals: [h.owner!.terminal.address], layoutExport: true };
+        retiredTerminals: [{ terminal: h.owner!.terminal.address, sessionId: h.owner!.sessionId }], layoutExport: true };
     },
     stageLook: async (_request, context) => {
       const files = preparedFonts.files.map(font => install(join(h.directories.app, 'fonts', font.fileName), font.bytes, context));

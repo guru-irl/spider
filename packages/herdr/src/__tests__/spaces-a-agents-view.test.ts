@@ -383,6 +383,21 @@ it('publishes the grouped leftover homes on a feed tick and clears them on close
   tick.callback(h.cx);
   const key = 'spider.leftover-homes';
   expect.soft(h.state.get(key)).toEqual({ at: now + 1000, byAddress: { local: 'box-1.invalid' } });
+
+  const noHomes = { ...snapshot, sessionHomes: {} };
+  h.view.spiderPaneSnapshot = noHomes;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(noHomes);
+  h.view.render(h.cx);
+  clock.mockReturnValue(now + 2000);
+  tick.callback(h.cx);
+  expect.soft(h.state.get(key)).toBeNull();
+
+  h.view.spiderPaneSnapshot = snapshot;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot);
+  h.view.render(h.cx);
+  clock.mockReturnValue(now + 3000);
+  tick.callback(h.cx);
+  expect.soft(h.state.get(key)).toEqual({ at: now + 3000, byAddress: { local: 'box-1.invalid' } });
   await close();
   expect(h.state.get(key)).toBeNull();
   tick.callback(h.cx);

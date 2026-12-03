@@ -411,7 +411,7 @@ it("the packaged roaming doctor reads actual loaded builds and leaves stores unc
   expect(result.stderr).toBe("");
   expect(result.stdout).toContain("roam_global_memory_capture_ai");
   expect(result.stdout).toMatch(/capture.*disabled/i);
-  expect(result.stdout).toMatch(/sqlite3.*3\.38.*migrated/i);
+  expect(result.stdout).not.toMatch(/sqlite3.*3\.38/i);
   expect(result.stdout).toMatch(/loaded build 1234567/);
   expect(snapshot(globalRoot)).toEqual(before);
   const status = spawnSync(process.execPath, [join(bundleRoot, "roam", "cli.mjs"), "roam", "status", "--json"], {

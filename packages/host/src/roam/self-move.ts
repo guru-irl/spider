@@ -3,12 +3,15 @@ import { openDbReadOnly, paths, type Db } from "@spider/db-core";
 import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { listStoreLinks, privateStateRoot } from "@spider/db-core/roam/store-links";
 import type { MachineId } from "@spider/db-core/roam/types";
+import type { invokeCli } from "@spider/herdr/client/hc";
+import { object } from "@spider/herdr/client/parse";
 import { needsFailedCleanup } from "@spider/herdr/jobs/cleanup";
 import { jobJournalRoot } from "@spider/herdr/jobs/store";
 import { resolveControlMachine } from "@spider/roam/commands";
 import type { RoamConfig } from "@spider/roam/contracts";
 import { parseV0Control } from "@spider/roam/relocate/cli";
 import { readExactHome, sameManagedHome } from "@spider/roam/relocate/home";
+import { localHerdrConnection } from "@spider/roam/relocate/local";
 import { inspectBackgroundScratch } from "@spider/roam/relocate/local-writers";
 import { requestV0Services, V0SessionCallError } from "@spider/roam/relocate/service";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
@@ -26,7 +29,8 @@ type SelfMoveRefusal = { code: string; error: string };
 type SelfMoveQueued = { text: string; details: { queued: true; destinationMachine: string } };
 
 const refusal = (code: string, error: string): SelfMoveRefusal => ({ code, error });
-const notLocal = refusal("not-local-home", "Self-move requires a verified running home on this Mac.");
+const notLocal = refusal("not-local-home", "This session's roaming state can't be verified for a self-move. Run spider roam status, or move it with spider roam relocate from the Mac.");
+const paneRequired = refusal("herdr-pane-required", "For a first self-move, Herdr must have started Pi directly in its pane, and Pi must be running with its interactive UI. Close Pi, then run spider roam relocate <session> <machine> from the Mac.");
 const homeChanged = refusal("home-changed", "The session home changed before the move could start.");
 const runningSubagents = refusal("subagents-running", "Wait for the session's subagents and their completion notices before moving.");
 const runningJobs = refusal("background-jobs-running", "Wait for the session's background jobs before moving.");
@@ -85,13 +89,24 @@ type PendingMove = {
   phase: "queued" | "ended" | "submitting";
 };
 
-export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admission) {
+export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admission, invokeHerdr: typeof invokeCli) {
   const root = paths.globalRoot;
   let pending: PendingMove | undefined;
   let generation = 0;
   const reset = () => { ++generation; pending = undefined; };
   const sessionMatches = (ctx: ExtensionContext, id: SessionId, file: string) =>
     ctx.sessionManager.getSessionId() === id && ctx.sessionManager.getSessionFile() === file;
+
+  async function canStopUnhomed(ctx: ExtensionContext, signal?: AbortSignal): Promise<boolean> {
+    const address = process.env.HC_TERMINAL_ID;
+    if (ctx.mode !== "tui" || !ctx.hasUI || !address || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(address)) return false;
+    try {
+      const { binary, env } = localHerdrConnection(root);
+      const pane = object(await invokeHerdr(binary, ["get", address, "--json"], env, undefined, undefined, { timeoutMs: 5_000, signal }));
+      // The hub matches the admission lock PID to the pane root, not to a shell's children.
+      return pane.address === address && pane.state === "live" && pane.pid === process.pid;
+    } catch { return false; }
+  }
 
   async function check(config: RoamConfig, sessionId: SessionId, expected?: CheckedHome) {
     let catalog: Db | undefined;
@@ -184,6 +199,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     const ticket = generation;
     const checked = await check(config, sessionId);
     if ("error" in checked) return checked;
+    if (checked.checkedHome.kind === "unhomed" && !await canStopUnhomed(ctx, signal)) return paneRequired;
     if (ticket !== generation || signal?.aborted || ctx.isIdle() || !sessionMatches(ctx, sessionId, file))
       return refusal("session-changed", "The session changed before the move could be queued.");
     if (pending) return refusal("move-already-requested", "A self-move is already queued or in progress.");

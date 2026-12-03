@@ -6,25 +6,25 @@ export function classifyPane(pane, terminal, feeds, contract, freshAfter) {
   if (!pane?.terminal) return { kind: 'mod' };
   const labels = terminal?.labels ?? {}, names = contract?.labels ?? {}, kinds = contract?.kinds ?? {};
   const machine = pane.terminal.includes('/') ? pane.terminal.split('/')[0] : null;
+  const kind = labels[names.kind];
+  const command = kind && [kinds.remoteObserver, kinds.exec, kinds.execFile, kinds.batch].includes(kind);
+  const job = command ? labels[names.job] : undefined;
   const feed = feeds.find(value => value.owner?.terminal?.address === pane.terminal)
     ?? feeds.find(value => {
       const owner = value.owner?.terminal;
       if (value.sessionId !== labels[names.session] || !owner?.coreId) return false;
-      // A bare owner address belongs to the local feed's core. An alias alone cannot prove core identity.
-      return machine === null ? owner.address === owner.terminalId
-        : machine === owner.coreId && owner.address === `${owner.coreId}/${owner.terminalId}`;
+      // Jobs may run on another core. The owner checks the job ID before acting.
+      return Boolean(job) || (machine === null && owner.address === owner.terminalId);
     });
   const descriptor = feed?.lifecycle === 'live' && feed.ipc && feed.updatedAt >= freshAfter
     ? { version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc } : null;
   const base = { pane: true, terminal: pane.terminal, machine, descriptor, ownsSession: feed?.owner?.terminal?.address === pane.terminal };
-  const kind = labels[names.kind];
   if (['pane-proxy', 'roam-proxy'].includes(kind)) return { ...base, kind: 'mod' };
   if (kind && kind === kinds.subagentViewer) {
     const key = labels[names.run], run = feed?.runs?.rows?.find(row => row.id === key);
     return { ...base, kind: 'subagent', key, active: Boolean(descriptor && run && !['done', 'failed', 'cancelled'].includes(run.status)) };
   }
-  if (kind && [kinds.remoteObserver, kinds.exec, kinds.execFile, kinds.batch].includes(kind))
-    return { ...base, kind: 'command', key: labels[names.job] };
+  if (command) return { ...base, kind: 'command', key: job };
   if (kind && kind === kinds.session || feed?.owner?.terminal?.address === pane.terminal || pane.program?.key === 'pi' || pane.app === 'pi')
     return { ...base, kind: 'session' };
   return { ...base, kind: 'terminal' };

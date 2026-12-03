@@ -390,7 +390,11 @@ export async function withPanePackageLock(root, kind, work) {
   return work(kind === 'registry' && existsSync(registry) ? JSON.parse(readFileSync(registry)).packageRoot : null);
 }
 export async function stagePaneEndpointInstallation(root, packageRoot) {
-  if (existsSync(join(root, 'fail-stage'))) throw Error('stage failed');
+  const failure = join(root, 'fail-stage');
+  if (existsSync(failure)) {
+    if (readFileSync(failure, 'utf8') === 'lock-occupied') throw { code: 'lock-occupied' };
+    throw Error('stage failed');
+  }
   const registry = join(root, 'herdr/installation.json');
   writeFileSync(registry + '.next', JSON.stringify({ version: 1, packageRoot }), { mode: 0o600 });
   renameSync(registry + '.next', registry);
@@ -591,6 +595,16 @@ test('repairs a vanished release without replacing valid package bytes', async (
   expect(await readlink(join(dir, 'node_modules'))).toBe(modules);
   expect(JSON.parse(await readFile(f.registry, 'utf8')).packageRoot).toBe(dir);
   expect((await stat(f.dir)).isDirectory()).toBe(true);
+});
+
+test.each([
+  ['lock-occupied', 'pane-package-busy'],
+  ['fail', 'pane-package-stage-failed'],
+])('reports a stage error (%s) as %s', async (failure, kind) => {
+  const f = await installerFixture(), before = await readFile(f.registry);
+  await writeFile(join(f.root, 'fail-stage'), failure);
+  refused(f.run(), kind);
+  expect(await readFile(f.registry)).toEqual(before);
 });
 
 test('keeps the original installer failure if temp cleanup fails', async () => {

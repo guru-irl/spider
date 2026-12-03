@@ -37,15 +37,30 @@ export interface CleanupProof {
   modeRestores: { path: string; mode: number; outcome: 'restored' | 'gone' | 'refused'; error?: string }[];
 }
 
-export function processStart(pid: number, options: { includeZombie?: boolean } = {}): string | null {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
+// null means ps found no matching PID; undefined means the probe failed.
+function psProcessRow(pid: number): string | null | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
   try {
-    const out = execFileSync('ps', ['-p', String(pid), '-o', 'stat=,lstart='], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC' } }).trim();
-    if (!out || (out.startsWith('Z') && !options.includeZombie)) return null;
-    return out.replace(/^\S+\s+/, '');
-  } catch { return null; }
+    return execFileSync('ps', ['-p', String(pid), '-o', 'stat=,lstart='], { encoding: 'utf8', env: { PATH: '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC' } }).trim();
+  } catch (error) {
+    const result = error as NodeJS.ErrnoException & { status?: number; signal?: NodeJS.Signals | null; stdout?: string; stderr?: string };
+    // BSD and procps report an empty selection as exit 1 with no output.
+    if (!result.code && result.status === 1 && result.signal === null && result.stdout === '' && result.stderr === '') return null;
+    return undefined;
+  }
+}
+export function processStart(pid: number, options: { includeZombie?: boolean } = {}): string | null {
+  const out = psProcessRow(pid);
+  if (!out || (out.startsWith('Z') && !options.includeZombie)) return null;
+  return out.replace(/^\S+\s+/, '');
 }
 export function identityAlive(identity: ProcessIdentity): boolean { return processStart(identity.pid) === identity.start; }
+function identityGone(identity: ProcessIdentity): boolean {
+  const row = psProcessRow(identity.pid);
+  if (row === null) return true;
+  const match = row?.match(/^(\S+)[ \t]+([A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4})$/);
+  return Boolean(match && (match[1].startsWith('Z') || match[2] !== identity.start));
+}
 export function identityOf(pid: number): ProcessIdentity {
   const start = processStart(pid); if (!start) throw new Error(`process-identity-unavailable: ${pid}`);
   return { pid, start };
@@ -458,7 +473,9 @@ export async function reconcileLedgers(directory: string): Promise<CleanupProof[
     const path = join(directory, name); let ledger: Ledger;
     try { ledger = readLedger(path); } catch { continue; }
     if (ledger.state === 'closed') continue;
-    if (identityAlive(ledger.owner) || (ledger.watchdog && identityAlive(ledger.watchdog))) continue;
+    if (!identityGone(ledger.owner) || (ledger.watchdog && !identityGone(ledger.watchdog))) continue;
+    // The watchdog may have published its proof and exited since the first read.
+    if (readLedger(path).state === 'closed') continue;
     proofs.push(await cleanupLedger(path, 'startup-reconciliation'));
   }
   return proofs;

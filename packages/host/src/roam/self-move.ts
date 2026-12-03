@@ -1,0 +1,173 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { openDbReadOnly, paths, type Db } from "@spider/db-core";
+import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
+import { listStoreLinks, privateStateRoot } from "@spider/db-core/roam/store-links";
+import type { MachineId, WorktreeKey } from "@spider/db-core/roam/types";
+import { needsFailedCleanup } from "@spider/herdr/jobs/cleanup";
+import { jobJournalRoot } from "@spider/herdr/jobs/store";
+import { resolveControlMachine } from "@spider/roam/commands";
+import type { RoamConfig } from "@spider/roam/contracts";
+import { parseV0Control } from "@spider/roam/relocate/cli";
+import { readManagedHome, sameManagedHome } from "@spider/roam/relocate/home";
+import { inspectBackgroundScratch } from "@spider/roam/relocate/local-writers";
+import { requestV0Services, V0SessionCallError } from "@spider/roam/relocate/service";
+import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
+import { readLocalIdentity } from "@spider/roam/runtime";
+import { listPendingPipelines, listSessionBlockers } from "@spider/subagents";
+import { dirname, isAbsolute, join } from "node:path";
+import type { SpiderArgs } from "../dispatch";
+import { localMachineLabel } from "../intercom-cards";
+import { backgroundWarning } from "../warnings/index";
+import type { Admission } from "./admission";
+import { readHostJobJournals } from "./evidence";
+
+const refusal = (code: string, error: string) => ({ code, error });
+const notLocal = refusal("not-local-home", "Self-move requires a verified running home on this Mac.");
+const homeChanged = refusal("home-changed", "The session home changed before the move could start.");
+const runningSubagents = refusal("subagents-running", "Wait for the session's subagents and their completion notices before moving.");
+const runningJobs = refusal("background-jobs-running", "Wait for the session's background jobs before moving.");
+const unavailable = refusal("work-unavailable", "Could not check the session's home or running work. Run spider roam doctor before trying again.");
+const readDb = (file: string) => openRoamPathReadOnly(file, path => openDbReadOnly(path, { busyTimeoutMs: 1_000 }));
+
+async function checkWork(catalog: Db, root: string, sessionId: SessionId) {
+  if (listPendingPipelines(sessionId).length) return runningSubagents;
+  // Runs carry a local route even if the session changed its worktree binding.
+  const routes = catalog.prepare("SELECT DISTINCT db_path FROM run_routes WHERE session_id=?").all(sessionId) as { db_path: string }[];
+  for (const { db_path } of routes) {
+    const db = readDb(db_path);
+    if (!db) return unavailable;
+    try { if (listSessionBlockers(db, sessionId).length) return runningSubagents; }
+    finally { db.close(); }
+  }
+  const { top, children } = await readHostJobJournals([jobJournalRoot(root)], sessionId);
+  if ([...top, ...children].some(job => job.uncertain || job.evidenceConflict || needsFailedCleanup(job) ||
+    (job.phase.kind === "finished" ? job.phase.result.reason === "unknown" : job.phase.kind !== "launch-failed"))) return runningJobs;
+
+  // Local exec with an explicit cwd can detach in any registered project.
+  const roots = new Set([join(root, "scratch")]);
+  const projects = catalog.prepare("SELECT DISTINCT db_path FROM projects").all() as { db_path: string }[];
+  for (const { db_path } of projects) {
+    if (!isAbsolute(db_path)) return unavailable;
+    roots.add(join(dirname(db_path), "scratch"));
+  }
+  for (const link of listStoreLinks(catalog)) {
+    if (!link.key.startsWith("worktree:")) continue;
+    roots.add(link.storage === "private" ? join(privateStateRoot(catalog, link.key as WorktreeKey), "agent-tmp")
+      : join(dirname(link.file), "scratch"));
+  }
+  for (const scratch of roots) {
+    if ((await inspectBackgroundScratch(sessionId, scratch, true)).length) return runningJobs;
+  }
+}
+
+type PendingMove = {
+  home: RunningHome;
+  file: string;
+  destinationMachine: MachineId;
+  phase: "queued" | "ended" | "submitting";
+};
+
+export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admission) {
+  const root = paths.globalRoot;
+  let pending: PendingMove | undefined;
+  let generation = 0;
+  const reset = () => { ++generation; pending = undefined; };
+  const sessionMatches = (ctx: ExtensionContext, id: SessionId, file: string) =>
+    ctx.sessionManager.getSessionId() === id && ctx.sessionManager.getSessionFile() === file;
+
+  async function check(config: RoamConfig, sessionId: SessionId, expected?: RunningHome) {
+    let catalog: Db | undefined;
+    try {
+      catalog = readDb(join(root, "spider.db"));
+      if (!catalog || !catalog.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND machine_id=? AND (store_key='global' OR store_key IS NULL)").get(config.machineId))
+        return unavailable;
+      const db = catalog;
+      const localHome = () => {
+        const { kind, home: admitted } = inspectAdmission();
+        const home = readManagedHome(db, sessionId);
+        return kind === "ordinary" && home?.state === "running" && home.machineId === config.machineId &&
+          admitted?.sessionId === home.sessionId && admitted.machineId === home.machineId && admitted.epoch === home.epoch &&
+          admitted.moveId === home.moveId && "state" in admitted && admitted.state === "running" ? home : null;
+      };
+      const home = localHome();
+      if (!home || expected && !sameManagedHome(home, expected)) return expected ? homeChanged : notLocal;
+      const blocked = await checkWork(catalog, root, sessionId);
+      if (blocked) return blocked;
+      return sameManagedHome(localHome(), home) ? { home } : homeChanged;
+    } catch { return unavailable; }
+    finally { catalog?.close(); }
+  }
+
+  pi.on("session_start", reset);
+  pi.on("session_shutdown", reset);
+  pi.on("agent_end", (_event, ctx) => {
+    if (pending?.phase === "queued" && sessionMatches(ctx, pending.home.sessionId, pending.file)) pending.phase = "ended";
+  });
+  pi.on("before_agent_start", (_event, ctx) => {
+    if (pending?.phase !== "submitting" || !sessionMatches(ctx, pending.home.sessionId, pending.file)) return;
+    ctx.abort();
+    backgroundWarning(ctx, "This session is moving. Check spider roam status before starting more work.", "roam");
+  });
+  pi.on("agent_settled", async (event, ctx) => {
+    const move = pending;
+    if (!move || move.phase === "submitting") return;
+    const { home, file, destinationMachine } = move;
+    const { sessionId } = home;
+    if (event.aborted || move.phase !== "ended" || !sessionMatches(ctx, sessionId, file)) { pending = undefined; return; }
+    move.phase = "submitting";
+    const warn = (message: string) => { if (pending === move) backgroundWarning(ctx, message, "roam"); };
+    try {
+      const config = readLocalIdentity(root);
+      const checked = config.enabled && config.role === "hub" && config.machineId === home.machineId &&
+        resolveControlMachine(destinationMachine, config) === destinationMachine ? await check(config, sessionId, home) : homeChanged;
+      if (pending !== move) return;
+      if ("error" in checked || !ctx.isIdle() || ctx.hasPendingMessages() || !sessionMatches(ctx, sessionId, file)) {
+        warn("error" in checked ? checked.error : "Self-move cancelled because the session is no longer idle.");
+        pending = undefined;
+        return;
+      }
+      // Relocate stops this process. Do not keep a Pi lifecycle hook waiting
+      // for a hub reply that depends on Pi finishing its shutdown.
+      void requestV0Services(root).relocate({ sessionId, destinationMachine }).then(result => {
+        if (!result.ok) warn(`${result.refusal.message} ${result.refusal.nextStep}`);
+      }, error => {
+        warn(error instanceof V0SessionCallError && error.submission === "unknown"
+          ? "The move outcome is unknown. Check spider roam status before retrying."
+          : "Could not contact the Mac hub. Run spider roam doctor before trying again.");
+      }).finally(() => { if (pending === move) pending = undefined; });
+    } catch {
+      warn(unavailable.error);
+      if (pending === move) pending = undefined;
+    }
+  });
+
+  return async function request(args: SpiderArgs, ctx: ExtensionContext, signal?: AbortSignal) {
+    if (process.env.PI_SUBAGENT_CHILD === "1" || !["tui", "rpc"].includes(ctx?.mode) || ctx.isIdle())
+      return refusal("not-active-session", "Only a running top-level Pi session can ask to move itself after the turn.");
+    const id = ctx.sessionManager.getSessionId(), file = ctx.sessionManager.getSessionFile();
+    if (!file) return notLocal;
+    const control = typeof args.to === "string" && parseV0Control(["roam", "relocate", id, args.to]);
+    if (!control || args.id !== undefined || args.session !== undefined || args.cwd !== undefined || args.on !== undefined)
+      return refusal("invalid-arguments", "Pass only the destination machine in to. The request moves the calling session.");
+    const sessionId = control.session as SessionId;
+    let config: RoamConfig;
+    try { config = readLocalIdentity(root); } catch { return notLocal; }
+    if (config.role === "box") {
+      const label = (config.intercom.machineAlias ?? localMachineLabel()).replace(/[\p{C}\u2028\u2029]/gu, "?").slice(0, 128);
+      return refusal("mac-hub-required", `This session is on ${label}. Move it from the Mac: spider roam relocate ${sessionId} ${control.machine}.`);
+    }
+    if (!config.enabled) return refusal("roaming-disabled", "Enable roaming on the Mac before asking to move this session.");
+    const destinationMachine = resolveControlMachine(control.machine, config);
+    if (!destinationMachine || destinationMachine === config.machineId)
+      return refusal("invalid-destination", "Choose a configured destination other than this Mac.");
+    if (pending) return refusal("move-already-requested", "A self-move is already queued or in progress.");
+    const ticket = generation;
+    const checked = await check(config, sessionId);
+    if ("error" in checked) return checked;
+    if (ticket !== generation || signal?.aborted || ctx.isIdle() || !sessionMatches(ctx, sessionId, file))
+      return refusal("session-changed", "The session changed before the move could be queued.");
+    if (pending) return refusal("move-already-requested", "A self-move is already queued or in progress.");
+    pending = { home: checked.home, file, destinationMachine, phase: "queued" };
+    return { text: `Move to ${control.machine} queued for after this turn.`, details: { queued: true, destinationMachine } };
+  };
+}

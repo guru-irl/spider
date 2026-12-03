@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import nodeFs, { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -238,6 +238,7 @@ describe("v0 local runtime",()=>{
   // File notices are best effort. On macOS a watch starts only when the event loop next polls.
   const silent = vi.spyOn(nodeFs, "watch").mockImplementation((() => Object.assign(new EventEmitter(), { close() {} })) as unknown as typeof nodeFs.watch);
   syncBuiltinESMExports();
+  onTestFinished(() => { silent.mockRestore(); syncBuiltinESMExports(); });
   const started = local.start(f.home,placement,{ waitForSessionRow:true });
   try {
    expect(await Promise.race([started, waiting.promise])).toBeUndefined();
@@ -246,7 +247,7 @@ describe("v0 local runtime",()=>{
    expect(await started).toEqual({ok:true,value:{terminal:"core:t"}});
    expect(f.launches).toHaveLength(1);
    expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
-  } finally { expire?.(); await started; silent.mockRestore(); syncBuiltinESMExports(); }
+  } finally { expire?.(); await started; }
  });
  it("starts a session returned to the origin on the first attempt when its row is already there", async () => {
   const {f,local,placement,project,sessionRow} = await launchGateFixture("returned");

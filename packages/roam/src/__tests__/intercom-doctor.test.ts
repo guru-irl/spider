@@ -217,6 +217,7 @@ it("public v0 doctor warns on a drained offline box", async () => {
 
 it("remote doctor observation warns for a drained offline box", async () => {
   const { root, offline } = offlineBox();
+  writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: B }), { mode: 0o600 });
   writeFileSync(join(root, "roam", "active-release.json"), JSON.stringify(`/fixture/spider-releases/${"a".repeat(64)}/node_modules/@guru-irl/spider`), { mode: 0o600 });
   const readiness = vi.spyOn(intercomReadiness, "inspectIntercomReadiness").mockResolvedValue(offline);
   try {

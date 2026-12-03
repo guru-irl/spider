@@ -193,6 +193,7 @@ test('a removed parked proxy reopens the same real target in an explicit tab', a
   const result = await h.open();
   expect(result).toMatchObject({ status: 'complete', presentation: { visibility: 'visible', proxy: 'new-proxy', target: execution, slot: h.selected } });
   expect(h.state().slots).toEqual([{ session: 'writer', space: 's1', tab: 'tb2' }]);
+  expect(h.ports.hc.setLabels).toHaveBeenCalledExactlyOnceWith('new-proxy', { 'herdr.space': 's1', 'herdr.tab': 'tb2' });
   expect(h.ports.launchProxy).toHaveBeenCalledTimes(1);
   expect(h.ports.app!.command).toHaveBeenCalledExactlyOnceWith('pane.focus', { pane: 'shown' });
 });
@@ -218,6 +219,7 @@ test('an uncertain first proxy launch recovers its live display without a duplic
   vi.mocked(h.ports.launchProxy).mockImplementation(async () => { launched = true; throw new Error('lost acknowledgement'); });
   h.ports.findProxy = async () => launched ? 'new-proxy' as never : null;
   expect(await h.open()).toMatchObject({ status: 'pending', reason: 'proxy-launch-uncertain' });
+  expect(h.state().presentations[0]).toMatchObject({ launch: 'uncertain', proxy: null });
   expect(h.state().slots).toEqual([]);
   expect(await h.open()).toMatchObject({ status: 'complete', presentation: { proxy: 'new-proxy', launch: 'acknowledged' } });
   expect(h.ports.launchProxy).toHaveBeenCalledTimes(1);

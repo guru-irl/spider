@@ -53,7 +53,7 @@ function session(cleanup: (fn: () => void | Promise<void>) => void, running = fa
   const host = createHostSessionFixture({ cwd, sessionId, sessionFile: file });
   // Use Pi's own runner so every getter and method has the real invalidation guard and error.
   const runner = new ExtensionRunner([], createExtensionRuntime(), cwd, manager, {} as never);
-  runner.setUIContext(undefined, "tui");
+  runner.setUIContext({ notify() {}, getEditorText: () => "" } as never, "tui");
   if (running) runner.bindCore({} as never, { isIdle: () => false } as never);
   const ctx = runner.createContext(), pi = host.pi as unknown as ExtensionAPI;
   const emit = async (type: string, fields = {}) => {
@@ -166,6 +166,28 @@ it("refuses a delayed stop for a shut down V0 session", async ({ onTestFinished 
   expect(requestStop).not.toHaveBeenCalled();
 });
 
+it.for(["before lookup", "during unmanaged lookup", "during virgin-local lookup"] as const)("refuses move activation when context is lost %s", async (when, { onTestFinished }) => {
+  const f = session(onTestFinished);
+  const gate = registerAdmission(f.pi, f.ports);
+  onTestFinished(() => gate.close());
+  await f.emit("session_start");
+  vi.spyOn(runtime, "readLocalIdentity").mockReturnValue(config);
+  const started = deferred<void>(), lookup = deferred<Awaited<ReturnType<typeof relocate.loadRelocateAdmission>>>();
+  vi.spyOn(relocate, "loadRelocateAdmission").mockImplementation(() => { started.resolve(); return lookup.promise; });
+  onTestFinished(() => lookup.resolve({ kind: "unmanaged" }));
+  const activate = () => createMoveActivation({ ...producers, root: f.cwd, sessionId, file: f.file, context: f.context, gate });
+  if (when === "before lookup") {
+    await f.end();
+    await expect(activate()).rejects.toThrow("participant-context-unavailable");
+  } else {
+    const pending = activate();
+    await started.promise;
+    await f.end();
+    lookup.resolve({ kind: when === "during virgin-local lookup" ? "virgin-local" : "unmanaged" });
+    await expect(pending).rejects.toThrow("participant-context-unavailable");
+  }
+});
+
 it.for(["readiness", "initial inspection", "shutdown"] as const)("keeps late %s bound to the outgoing move session", async (action, { onTestFinished }) => {
   const f = session(onTestFinished);
   const previous = paths.globalRoot;
@@ -180,8 +202,11 @@ it.for(["readiness", "initial inspection", "shutdown"] as const)("keeps late %s 
   vi.spyOn(relocate, "loadRelocateAdmission").mockResolvedValue({ kind: "unmanaged" });
   vi.spyOn(herdrConfig, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
   vi.spyOn(paths, "scratch").mockReturnValue(join(f.cwd, "warnings"));
+  const worktree = createReplica("worktree", machineId);
+  onTestFinished(() => worktree.close());
+  worktree.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(sessionId, machineId);
   vi.spyOn(bindings, "createHostMoveBindings").mockResolvedValue({ bindings: {
-    participant: { stores: [], runtimeRoot: f.cwd }, intercom: { address: { sessionId, scopeId: null }, rollback: {} }, evidence: {},
+    participant: { stores: [{ key: worktree.storeKey, db: worktree.db }], runtimeRoot: f.cwd }, intercom: { address: { sessionId, scopeId: null }, rollback: {} }, evidence: {},
   }, async close() {} } as never);
   const serve = vi.spyOn(control, "serveSessionControl").mockResolvedValue({ async close() {} });
   const publish = vi.spyOn(readiness, "publishOwnedMoveReadiness").mockResolvedValue(null);
@@ -192,6 +217,10 @@ it.for(["readiness", "initial inspection", "shutdown"] as const)("keeps late %s 
   await mounted!.ready(f.file, 1, null);
   expect(publish).toHaveBeenCalledWith(expect.objectContaining({ cwd: f.cwd, file: f.file }));
   const [{ ports }] = serve.mock.calls[0];
+  if (action === "initial inspection") {
+    vi.spyOn(ownership, "inspectLiveOwner").mockRejectedValue(new Error("owner-probe-reached"));
+    await expect(ports.initialInspect!({ machineId, expectedEpoch: 1 } as never)).rejects.toThrow("owner-probe-reached");
+  }
   await f.end();
   if (action === "readiness") {
     await expect(mounted!.ready(f.file, 1, null)).resolves.toBeUndefined();
@@ -204,7 +233,7 @@ it.for(["readiness", "initial inspection", "shutdown"] as const)("keeps late %s 
   }
 });
 
-it("cancels a first self-move if shutdown wins the work check", async ({ onTestFinished }) => {
+it.for(["work check", "pane probe"] as const)("cancels a first self-move if shutdown wins the %s", async (phase, { onTestFinished }) => {
   const f = session(onTestFinished, true);
   const previous = paths.globalRoot;
   paths.globalRoot = f.cwd;
@@ -216,13 +245,22 @@ it("cancels a first self-move if shutdown wins the work check", async ({ onTestF
     alias: "box.invalid", node: "node", pi: "pi", cli: "spider", core: "test", globalRoot: "/fixture/state" }] });
   const checking = deferred<void>(), inventory = deferred<{ top: []; children: [] }>();
   vi.spyOn(jobs, "readHostJobJournals").mockImplementation(() => { checking.resolve(); return inventory.promise; });
-  const invoke = vi.fn();
-  const request = registerSelfMove(f.pi, () => ({ kind: "ordinary", home: null, blockers: [] }), invoke);
+  const probing = deferred<void>(), pane = deferred<{ address: string; state: string; pid: number }>();
+  vi.stubEnv("HC_TERMINAL_ID", "fixture-pane");
+  vi.spyOn(relocateLocal, "localHerdrConnection").mockReturnValue({ binary: "fixture", env: {} } as never);
+  const invoke = vi.fn(() => { probing.resolve(); return pane.promise; });
+  onTestFinished(() => { inventory.resolve({ top: [], children: [] }); pane.resolve({ address: "fixture-pane", state: "live", pid: process.pid }); });
+  const request = registerSelfMove(f.pi, () => ({ kind: "ordinary", home: null, blockers: [] }), invoke as never);
   await f.emit("session_start");
   const pending = request({ action: "control", command: "move-self", to: "box.invalid" }, f.ctx);
   await Promise.race([checking.promise, pending.then(result => { throw new Error(JSON.stringify(result)); })]);
+  if (phase === "pane probe") {
+    inventory.resolve({ top: [], children: [] });
+    await Promise.race([probing.promise, pending.then(result => { throw new Error(JSON.stringify(result)); })]);
+  }
   await f.end();
   inventory.resolve({ top: [], children: [] });
+  pane.resolve({ address: "fixture-pane", state: "live", pid: process.pid });
   await expect(pending).resolves.toMatchObject({ code: "session-changed" });
-  expect(invoke).not.toHaveBeenCalled();
+  expect(invoke).toHaveBeenCalledTimes(phase === "pane probe" ? 1 : 0);
 });

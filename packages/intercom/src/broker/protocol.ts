@@ -320,6 +320,11 @@ export function isSessionInfo(value: unknown): value is SessionInfo {
   return value.trustedLocal === undefined || typeof value.trustedLocal === "boolean";
 }
 
+export function isIntercomTarget(value: unknown): value is import("../types.js").IntercomTarget {
+  return isRecord(value) && isSessionId(value.id) && (value.machine === null || typeof value.machine === "string") &&
+    (value.name === null || typeof value.name === "string");
+}
+
 export function isSessionId(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }

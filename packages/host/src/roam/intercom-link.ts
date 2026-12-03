@@ -5,7 +5,7 @@ import { identifier, type LinkDelivery, type LinkOutcome, type LinkRefusal, type
 import type { LocalSessionInfo } from "@spider/intercom/types";
 import { selectedTarget, submitLinkAsk, type LinkDispatchOperation } from "@spider/roam/relocate/intercom";
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation, submitHubLinkOperation } from "@spider/roam/relocate/intercom-relay-route";
-import { readV0Routes, sameIntercomRoute } from "@spider/roam/relocate/intercom-routes";
+import { intercomPeerLabel, readV0Routes, sameIntercomRoute } from "@spider/roam/relocate/intercom-routes";
 import { readLocalIdentity } from "@spider/roam/runtime";
 
 function readRoutes(root: string) {
@@ -15,21 +15,25 @@ function readRoutes(root: string) {
   if ((role === "hub") !== (machineId === hubMachineId)) throw new Error("Invalid intercom role");
   const peers = role === "hub"
     ? routes.sendTo.filter(route => config.peers.some(peer => sameIntercomRoute(peer, route)))
-    : [{ machineId: hubMachineId, alias: routes.acceptFrom.find(peer => peer.machineId === hubMachineId)?.alias ?? "hub" }];
+    : [{ machineId: hubMachineId, alias: routes.acceptFrom.find(peer => peer.machineId === hubMachineId)?.alias }];
   const peer = (id: string) => peers.find(candidate => candidate.machineId === id);
   return {
-    machineId, agentDir: routes.agentDir, peer,
+    machineId, agentDir: routes.agentDir, peer, peers,
     resolvePeer(qualifier: string) {
       const lower = qualifier.toLowerCase();
-      // The hub labels messages as "hub" by default; box enrollment uses "mac".
+      // Accept addresses copied from older transcripts.
       if (role === "box" && lower === "hub") return peer(hubMachineId);
-      return peer(lower) ?? peers.find(candidate => candidate.alias.toLowerCase() === lower);
+      return peer(lower) ?? peers.find(candidate => candidate.alias?.toLowerCase() === lower);
     },
     generation: (toMachineId: string, signal?: AbortSignal) => role === "hub"
       ? currentHubLinkGeneration(root, toMachineId, signal) : currentBoxLinkGeneration(routes.agentDir, hubMachineId, signal),
     submit: (operation: LinkDispatchOperation, signal?: AbortSignal) => role === "hub"
       ? submitHubLinkOperation(root, hubMachineId, operation, signal) : submitBoxLinkOperation(routes.agentDir, hubMachineId, operation, signal),
   };
+}
+
+export function readHostIntercomLabels(root: string): ReadonlyMap<string, string> {
+  return new Map(readRoutes(root).peers.map(peer => [peer.machineId, intercomPeerLabel(peer.machineId, peer.alias)]));
 }
 
 function sourcePin(source: LocalSessionInfo, machineId: string): PinnedEndpoint | null {
@@ -73,10 +77,11 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
       const pin: PinnedEndpoint = { machineId: toMachineId, scopeId: from.scopeId,
         sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin };
       const delivery = { ...header, target: pin, kind: "deliver" } as const;
+      const machine = intercomPeerLabel(peer.machineId, peer.alias);
       return {
         kind: "remote",
-        label: qualifiedLinkSessionId(peer.alias, row.sessionId),
-        sessionId: row.sessionId,
+        label: qualifiedLinkSessionId(machine, row.sessionId),
+        target: { machine, name: row.name ?? null, id: row.sessionId },
         send: (message, signal) => deliver(routes.submit, { ...delivery, operationId: randomUUID(), delivery: "send", message }, signal),
         ask: (message, timeoutMs, signal) => submitLinkAsk(routes.agentDir,
           { ...delivery, operationId: randomUUID(), delivery: "ask", message, timeoutMs }, routes.submit, signal),

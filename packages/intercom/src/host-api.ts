@@ -1,6 +1,6 @@
 import type { LinkOutcome, LinkRefusal, LinkRoster } from "./roam-link.js";
 import type { LinkAskOutcome } from "./broker/roam-link-client.js";
-import type { LocalSessionInfo } from "./types.js";
+import type { IntercomTarget, LocalSessionInfo } from "./types.js";
 import type { V0Text, V0ToolOptions } from "./roam-v0.js";
 import type { MessageReceipt, SessionAddress, SessionEndpoint } from "./protocol.js";
 
@@ -30,7 +30,7 @@ export interface IntercomResolveRequest {
 export type LinkTargetPlan = LinkRefusal | {
   kind: "remote";
   label: string;
-  sessionId: string;
+  target: IntercomTarget & { machine: string };
   send(message: V0Text, signal?: AbortSignal): Promise<LinkOutcome>;
   ask(message: V0Text, timeoutMs: number, signal?: AbortSignal): Promise<LinkAskOutcome | Extract<LinkOutcome, { kind: "refused" }>>;
 };
@@ -46,6 +46,7 @@ export interface LinkToolOptions {
   forSession(source: LocalSessionInfo): LinkSessionPort;
   // Supply only when the hub advertises aggregation. Local list-cwd/status never call this.
   listLinkSessions?(signal?: AbortSignal): Promise<LinkRoster>;
+  machineLabels?(): ReadonlyMap<string, string>;
 }
 
 export type RoamIntercomToolOptions = V0ToolOptions | LinkToolOptions;

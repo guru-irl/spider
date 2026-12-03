@@ -4,13 +4,13 @@
     {
       "path": "broker/broker.ts",
       "task": "4.3c",
-      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake closes local socket dispatch before acknowledging the bridge closure generation. Route homeless move-capable recipients through the bridge after broker restart so persisted intake fences cannot be bypassed. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation. Serve negotiated box polls on the private socket, recheck source admission at pickup, and refuse unpicked resident work when a fence is installed. Mark negotiated asks for local turn and reply handling.",
+      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake closes local socket dispatch before acknowledging the bridge closure generation. Route homeless move-capable recipients through the bridge after broker restart so persisted intake fences cannot be bypassed. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation. Serve negotiated box polls on the private socket, recheck source admission at pickup, and refuse unpicked resident work when a fence is installed. Mark negotiated asks for local turn and reply handling. Confirm the resolved recipient in local delivery acknowledgements, including mailbox acceptance and replay.",
       "upstreamHash": "65d9ec1dbed5368ea952a1c7c3f978c83b44cd092e1922509085aa070f06829b"
     },
     {
       "path": "broker/client.ts",
       "task": "4.3c",
-      "reason": "Negotiate federation and helper capabilities, acknowledge processed notices, and fence asynchronous completions to their original broker connection. Carry owner-approved first-home presence updates without reconnecting the session. Pace receipts while preserving durable evidence and queue order. Negotiate move fences and bind intake completions to the requesting broker connection. Avoid unregister writes after broker hangup and expected disconnect-time socket errors. Allow a local accent in the existing presence request. Advertise the negotiated registration feature only when the host opts in.",
+      "reason": "Negotiate federation and helper capabilities, acknowledge processed notices, and fence asynchronous completions to their original broker connection. Carry owner-approved first-home presence updates without reconnecting the session. Pace receipts while preserving durable evidence and queue order. Negotiate move fences and bind intake completions to the requesting broker connection. Avoid unregister writes after broker hangup and expected disconnect-time socket errors. Allow a local accent in the existing presence request. Advertise the negotiated registration feature only when the host opts in. Expose the resolved recipient from a local broker acknowledgement when present.",
       "upstreamHash": "c810c80fdc0147dc9d7b636f071b82db7a50383dee6b860a6fe6cc0946f6212d"
     },
     {
@@ -22,7 +22,7 @@
     {
       "path": "broker/protocol.ts",
       "task": "4.3c",
-      "reason": "Validate federation, bounded helper frames and receiver-confirmed notice results. Strictly validate first-home attestations against the advertised activation and epoch. Validate generation-checked intake requests and replies. Validate the negotiated ask marker and keep it out of federation ingress.",
+      "reason": "Validate federation, bounded helper frames and receiver-confirmed notice results. Strictly validate first-home attestations against the advertised activation and epoch. Validate generation-checked intake requests and replies. Validate the negotiated ask marker and keep it out of federation ingress. Validate resolved recipients received from the local broker.",
       "upstreamHash": "4f97b280ff3e4abc5f622db5e039b57ecda2aba4b93425b20a1aea3f4fec2943"
     },
     {
@@ -106,7 +106,7 @@
     {
       "path": "host-api.ts",
       "task": "3.6f",
-      "reason": "Declare admitted endpoints, owned reconciliation, and broker-first route resolution ports. Refresh a first home through the owning process admission gate. Expose the session-scoped negotiated intercom port and optional roster.",
+      "reason": "Declare admitted endpoints, owned reconciliation, and broker-first route resolution ports. Refresh a first home through the owning process admission gate. Expose the session-scoped negotiated intercom port and optional roster. Carry the negotiated recipient name and ID with the viewer-local machine alias. Expose the viewer-local peer table for roster display.",
       "upstreamHash": null
     },
     {
@@ -125,7 +125,7 @@
     {
       "path": "local.ts",
       "task": "3.6f",
-      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Use the card cleaner for remote bodies, replies, and attachments before model delivery. Remove invisible characters from prompt metadata and tool result text. Infer a send's reply from a remote ask only when the send resolved to that remote session.",
+      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Use the card cleaner for remote bodies, replies, and attachments before model delivery. Remove invisible characters from prompt metadata and tool result text. Infer a send's reply from a remote ask only when the send resolved to that remote session. Report the resolved recipient for successful sends and asks. Name negotiated ask replies from the outbound lookup, not the reply frame. Pass viewer-local peer aliases to the remote roster formatter.",
       "upstreamHash": "b99325cd8cb80b4ed41ac4f1427791eb1df916a303ba5ce5b35197eba8972f1c"
     },
     {
@@ -210,7 +210,7 @@
     {
       "path": "types.ts",
       "task": "3.6f",
-      "reason": "Separate remote identities and acceptance from consumption; carry session notice acknowledgements. Carry first-home epochs locally and durable, activation-bound first-home attestations in remote presence. Add an optional local-only session accent and allow presence to clear it. Distinguish broker-delivered negotiated asks from legacy asks.",
+      "reason": "Separate remote identities and acceptance from consumption; carry session notice acknowledgements. Carry first-home epochs locally and durable, activation-bound first-home attestations in remote presence. Add an optional local-only session accent and allow presence to clear it. Distinguish broker-delivered negotiated asks from legacy asks. Define the resolved recipient metadata for intercom tools and local broker acknowledgements.",
       "upstreamHash": "7796cf45d8608956601c7ec14322a94fa9448a390c7239d84e24d43de1ba6d5f"
     },
     {
@@ -228,7 +228,7 @@
     {
       "path": "ui/session-list.ts",
       "task": "3.6a",
-      "reason": "Show remote machine qualifiers without claiming local cwd affinity. Render verified machine groups with full qualified IDs and partial results.",
+      "reason": "Show remote machine qualifiers without claiming local cwd affinity. Render verified machine groups with full qualified IDs and partial results. Use viewer-local peer aliases for remote groups, addresses, and issues.",
       "upstreamHash": "38433b22225acb18b24a3290678c6df161d03e218dc036c8023781cb41d6601a"
     },
     {
@@ -240,8 +240,20 @@
     {
       "path": "intercom.integration.test.ts",
       "task": "3.6a",
-      "reason": "Use owned fixture brokers and private agent directories while keeping every upstream assertion. Cover local broker refusal of a reply to a plain send and acceptance of a live ask reply.",
+      "reason": "Use owned fixture brokers and private agent directories while keeping every upstream assertion. Cover local broker refusal of a reply to a plain send and acceptance of a live ask reply. Check resolved local delivery recipients, including offline mailbox acceptance.",
       "upstreamHash": "dfe7593d2d778e0964e17b855e4f063369aa1da2702a0d8a0697c85a6b973f87"
+    },
+    {
+      "path": "remote-origin-roam.test.ts",
+      "task": "3.6a",
+      "reason": "Check resolved local and negotiated targets without trusting reply labels.",
+      "upstreamHash": null
+    },
+    {
+      "path": "remote-asks.test.ts",
+      "task": "3.6a",
+      "reason": "Supply resolved target metadata when exercising negotiated ask replies.",
+      "upstreamHash": null
     }
   ]
 }

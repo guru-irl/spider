@@ -340,7 +340,7 @@ it("returns a negotiated reply through the real broker waiter without another tu
   });
   await withConfiguredBoxHost(async (execute, _sessionId, host) => {
     const result = await execute("ask", "old-box.invalid/remote-recipient", "question");
-    expect(result.content[0]).toMatchObject({ text: "**Reply from enrolled-box.invalid/remote-recipient:**\n| answer\n| continued" });
+    expect(result.content[0]).toMatchObject({ text: "**Reply from old-box.invalid/remote-recipient:**\n| answer\n| continued" });
     expect(result.details).toMatchObject({ delivery: "replied", replyId: "returned-reply", messageId: expect.any(String) });
     expect(host.sent.filter(message => message.customType === "intercom_message")).toEqual([]);
   }, false, undefined, "hub");
@@ -523,7 +523,7 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   vi.spyOn(runtimeModule, "readLocalIdentity").mockReturnValue({ enabled: true, intercom: { enabled: false } } as never);
   const port: LinkSessionPort = {
     async prepareLinkTarget() { return {
-      kind: "remote", label: "box.invalid/ben-session", sessionId: "ben-session",
+      kind: "remote", label: "box.invalid/ben-session", target: { machine: "box.invalid", name: "ben", id: "ben-session" },
       async send(message) { return { kind: "socket_delivered", id: message.id }; },
       async ask(message) { return { kind: "replied", id: message.id, replyId: "reply-1", originLabel: "box.invalid", text: "yes\nconfirmed" }; },
     }; },
@@ -695,18 +695,20 @@ it.each([true, false])("lists remote federation sessions only when v0 is disable
   } finally { list.mockRestore(); await f.cleanup(); }
 });
 
-it("renders verified remote groups only in list, with copyable full IDs for unnamed sessions", async () => {
-  const listLinkSessions = vi.fn(async () => ({ groups: [{ machineId: boxMachineId, label: "box-a.invalid", rows: [
+it("lists remote groups by their local aliases with copyable full session IDs", async () => {
+  const listLinkSessions = vi.fn(async () => ({ groups: [{ machineId: boxMachineId, label: "pretender.invalid", rows: [
     { sessionId: "unnamed-full-session", endpointEpoch: "epoch", pin: { kind: "resident" as const } },
-  ] }], issues: [{ machine: "box-b.invalid", reason: "unreachable" as const }], partial: true }));
-  const f = await fixture({ homeEpoch: () => undefined, registerLink: () => true, listLinkSessions,
+  ] }], issues: [{ machine: hubMachineId, reason: "unreachable" as const }], partial: true }));
+  const machineLabels = () => new Map([[boxMachineId, "box-a.invalid"], [hubMachineId, "box-b.invalid"]]);
+  const f = await fixture({ homeEpoch: () => undefined, registerLink: () => true, listLinkSessions, machineLabels,
     forSession: () => { throw new Error("Listing must not prepare a delivery"); } });
   try {
     const { tool } = f;
     expect((tool as ToolDefinition).description).toContain("list includes available remote sessions");
     const signal = new AbortController().signal;
     const list = await tool.execute("list", { action: "list" }, signal, undefined, f.ctx);
-    expect(list.content[0].text).toContain("box-a.invalid:\n- 22222222-2222-4222-8222-222222222222/unnamed-full-session");
+    expect(list.content[0].text).toContain("box-a.invalid:\n- box-a.invalid/unnamed-full-session");
+    expect(list.content[0].text).not.toContain("pretender.invalid");
     expect(list.content[0].text).toContain("box-b.invalid: unreachable");
     expect(list.content[0].text).toContain("Remote list is incomplete.");
     for (const action of ["list-cwd", "status"] as const) {

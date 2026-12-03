@@ -244,7 +244,7 @@ it("refuses replyTo on a remote send and accepts the same text without it", asyn
   const deliveries: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({
     prepareLinkTarget: async to => to !== "old.invalid/helper" ? { kind: "refused", code: "no-match" } : {
-      kind: "remote", label: "old.invalid/peer", sessionId: "peer",
+      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", name: "helper", id: "peer" },
       send: async message => { deliveries.push(message.text); return { kind: "socket_delivered", id: message.id }; },
       ask: async message => ({ kind: "refused", code: "unsupported", id: message.id }),
     },
@@ -263,7 +263,7 @@ it.each(["send", "ask"] as const)("names every unsupported option on a remote %s
   const dispatched: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({
     prepareLinkTarget: async () => ({
-      kind: "remote", label: "old.invalid/peer", sessionId: "peer",
+      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", name: "helper", id: "peer" },
       send: async message => { dispatched.push(message.text); return { kind: "socket_delivered", id: message.id }; },
       ask: async message => { dispatched.push(message.text); return { kind: "no_reply", id: message.id }; },
     }),
@@ -343,4 +343,36 @@ it("does not steer a busy non-interactive recipient for local or remote text", a
   f.client.emit("message", state.sessions[0], { ...text, id: "rpc-local-ask", expectsReply: true, remainingMs: 10000 });
   await vi.advanceTimersByTimeAsync(0);
   expect(f.inbound).toEqual([]);
+});
+
+const receiverId = "12345678-9abc-4def-8123-456789abcdef";
+
+it.each(["send", "ask"] as const)("reports the resolved target on a negotiated %s", async action => {
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async to => to !== `hub/${receiverId}` ? { kind: "refused", code: "no-match" } : {
+      kind: "remote", label: `desk.invalid/${receiverId}`,
+      target: { machine: "desk.invalid", name: "Observer", id: receiverId },
+      send: async message => ({ kind: "socket_delivered", id: message.id }),
+      ask: async message => ({ kind: "replied", id: message.id, replyId: "answer", text: "ready", originLabel: "pretender.invalid" }),
+    },
+    reply: noOutbound,
+  }));
+  const result = await f.execute({ action, to: `hub/${receiverId}`, message: "update" });
+  expect(result.details.target).toEqual({ machine: "desk.invalid", name: "Observer", id: receiverId });
+  expect(result.content[0].text).toContain(`desk.invalid/${receiverId}`);
+  expect(result.content[0].text).not.toContain("pretender.invalid");
+});
+
+it.each(["send", "ask"] as const)("reports the full local session ID and name on %s", async action => {
+  const f = await fixture();
+  const receiver = { ...state.sessions[0], id: "live-receiver", name: "Observer", address: { scopeId: null, sessionId: receiverId } };
+  state.sessions = [state.sessions[0], receiver];
+  f.client.on("send", (_to: string, options: { messageId: string }) => {
+    if (action === "ask") f.client.emit("message", receiver, {
+      id: "answer", replyTo: options.messageId, timestamp: 2, content: { text: "ready" },
+    });
+  });
+  const result = await f.execute({ action, to: "Observer", message: "update" });
+  expect(result.details.target).toEqual({ machine: null, name: "Observer", id: receiverId });
+  expect(result.content).toContainEqual({ type: "text", text: `Target session ID: ${receiverId}` });
 });

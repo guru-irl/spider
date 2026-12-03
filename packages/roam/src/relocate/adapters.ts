@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { isDeepStrictEqual } from "node:util";
 import { spawnBrokerIfNeeded } from "@spider/intercom/broker/spawn";
 import { brokerStartupCause } from "../cause-codes";
@@ -13,11 +14,11 @@ import { sameIntercomRoute } from "./intercom-routes";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
-import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
+import { ARTIFACT_PEER_SLOT_BUSY, pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
 import { safeAgentOperationKind, safeCauseCode } from "../cause-codes";
 import { MovePeerRefusal } from "../peer-errors";
-import type { CallOptions, Peer } from "../contracts";
+import { DEFAULT_LIMITS, type CallOptions, type Limits, type Outcome, type Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
 import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePlacement, parsePlacementV1, text, object } from "./journal";
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
@@ -115,10 +116,34 @@ export type StopRelocateAdapters = RelocateAdapters & {
   ports: ExactRelocatePorts; supervisor: StopSupervisorPorts; stop: StopMachinePorts; start: StartMachinePorts;
 };
 
+function transcriptTransferRefusal(message: string, reason: string) {
+  const detail = errorDiagnostic(new Error(reason)).message;
+  return refusal("transfer-failed", detail ? `${message} ${detail}` : message);
+}
+
 export function createRelocateAdapters(options: RelocateAdapterOptions): StopRelocateAdapters {
   const local=createLocalRuntime(options),journal=createRelocateJournal(options.journal,options.config.hubMachineId);
   const artifactTransport=createV0ArtifactTransport(options.transport,options.config.machineId);
   const hub=options.config.machineId===options.config.hubMachineId && options.config.role==="hub";
+  async function moveTranscript(run: (limits: Limits) => Promise<Outcome<{ file: string }>>) {
+    const { limits, clock } = options;
+    const deadline = performance.now() + limits.transferMs;
+    const delays = limits.retryDelaysMs.length ? limits.retryDelaysMs : DEFAULT_LIMITS.retryDelaysMs;
+    let result = await run(limits);
+    const waitUntil = Math.min(deadline, performance.now() + limits.fileMs);
+    // A peer-slot refusal has no in-flight I/O. Restart the same journaled
+    // operation after its lease is released, so sync can finish on either side.
+    for (let attempt = 0; result.code === 3 && result.reason === ARTIFACT_PEER_SLOT_BUSY; attempt++) {
+      const remaining = Math.floor(waitUntil - performance.now());
+      if (remaining <= 0) break;
+      const delay = Math.min(remaining, 0x7fff_ffff, Math.max(1, delays[Math.min(attempt, delays.length - 1)]));
+      await new Promise<void>(resolve => clock.later(delay, resolve));
+      const now = performance.now();
+      if (waitUntil - now < 1) break;
+      result = await run({ ...limits, transferMs: Math.floor(deadline - now) });
+    }
+    return result;
+  }
   async function peer(machineId:string):Promise<Peer> {
     const configured=options.config.peers.find(p=>p.machineId===machineId);if(!configured)throw new Error("Peer not configured");
     const resolved=await options.transport.resolve(configured,{timeoutMs:options.limits.controlMs});if(resolved.machineId!==machineId)throw new Error("Peer identity changed");return resolved;
@@ -444,11 +469,13 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         await authorizeContextDestination(plan, options);
         if (!options.sync.syncMoveCuts) throw new Error("Context cut synchronization is unavailable");
         await options.sync.syncMoveCuts(p, "pull", captured.sourceCuts, { fence: fence(plan), beforeAccept: guard });
-        guard();
         const manifest = captured.transcriptArtifact;
-        const pulled = await pullArtifact(p, manifest, { transport: artifactTransport, journal: options.journal, root: stagingRoot(options),
-          limits: options.limits, operationId: `${plan.moveId}-pull-session` });
-        if (pulled.code !== 0 || !pulled.value) return refusal("transfer-failed", "The exact source transcript could not be pulled.");
+        const pulled = await moveTranscript(limits => {
+          guard();
+          return pullArtifact(p, manifest, { transport: artifactTransport, journal: options.journal, root: stagingRoot(options),
+            limits, operationId: `${plan.moveId}-pull-session`, movePriority: true });
+        });
+        if (pulled.code !== 0 || !pulled.value) return transcriptTransferRefusal("The exact source transcript could not be pulled.", pulled.reason);
         await stageArtifact(pulled.value.file, "session", storedManifestLimits(manifest, options.limits), { root: stagingRoot(options), artifactId: manifest.id });
         return { ok: true, value: captured };
       } catch (error) {
@@ -474,9 +501,12 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         const transport = { ...artifactTransport, exec: (peer: Peer, argv: readonly string[], call: CallOptions) =>
           artifactTransport.exec(peer, argv, { ...call, move }) };
         const manifest = captured.transcriptArtifact;
-        const pushed = await transferArtifact(p, manifest, { transport, journal: options.journal, root: stagingRoot(options),
-          limits: options.limits, operationId: `${plan.moveId}-push-session` });
-        if (pushed.code !== 0) return refusal("transfer-failed", "The exact destination transcript could not be staged.");
+        const pushed = await moveTranscript(limits => {
+          assertContextMoving(plan, options);
+          return transferArtifact(p, manifest, { transport, journal: options.journal, root: stagingRoot(options),
+            limits, operationId: `${plan.moveId}-push-session`, movePriority: true });
+        });
+        if (pushed.code !== 0) return transcriptTransferRefusal("The exact destination transcript could not be staged.", pushed.reason);
         const staged = await contextRpc(machine, "stage-transcript", plan, { captured });
         if (!staged.ok) return staged;
         if (!options.sync.syncMoveCuts) throw new Error("Context cut synchronization is unavailable");

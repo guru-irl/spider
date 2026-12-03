@@ -181,6 +181,8 @@ export async function stageArtifact(
   } finally { closeSync(source); }
 }
 
+export const ARTIFACT_PEER_SLOT_BUSY = "Artifact transfer is waiting for a peer slot";
+
 export interface TransferPorts {
   transport: Transport; journal: Journal; limits: Limits; root: string; operationId?: string;
   /** Use the reserved local hub transfer slot, without changing the wire. */
@@ -447,11 +449,11 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
     }
     rootKey = resolve(ports.root);
     if (!ports.movePriority && !peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
-      return outcome(3, "Artifact transfer is waiting for a peer slot", id);
+      return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
     }
     phase = "source";
     releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency, ports.movePriority);
-    if (!releaseLease) return outcome(3, "Artifact transfer is waiting for a peer slot", id);
+    if (!releaseLease) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
     if (!ports.movePriority) { addActivePeer(rootKey, peer.machineId); acquired = true; }
     if (!savedLayout) {
       const current = ports.journal.read(id).find(row => row.action === "layout")?.result;
@@ -524,6 +526,9 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
         for (let attempt = 0;; attempt++) {
           try { reply = await send("chunk", { index }, bytes); break; }
           catch (error) {
+            // Move transcript callers retry a busy receiver after we release the lease.
+            if (ports.movePriority && manifest.kind === "session" && error instanceof TransferPending && error.message === ARTIFACT_PEER_SLOT_BUSY)
+              throw error;
             if (error instanceof TransferRefused || error instanceof MovePeerRefusal || peerFailureReason(error) || inFlight.busy() ||
                 attempt >= ports.limits.retryDelaysMs.length) throw error;
             const delay = ports.limits.retryDelaysMs[attempt];
@@ -593,11 +598,11 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
     }
     rootKey = resolve(ports.root);
     if (!ports.movePriority && !peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
-      return outcome(3, "Artifact transfer is waiting for a peer slot", id);
+      return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
     }
     phase = "local";
     releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency, ports.movePriority);
-    if (!releaseLease) return outcome(3, "Artifact transfer is waiting for a peer slot", id);
+    if (!releaseLease) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
     if (!ports.movePriority) { addActivePeer(rootKey, peer.machineId); acquired = true; }
     phase = "remote";
     const resolveMs = Math.min(ports.limits.fileMs, Math.max(0, Math.floor(deadline - performance.now())));

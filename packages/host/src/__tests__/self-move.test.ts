@@ -19,7 +19,7 @@ const mac = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
 const alias = "worker-box.invalid";
 
-function fixture(options: { role?: "hub" | "box"; homeless?: boolean; headless?: boolean } = {}) {
+function fixture(options: { role?: "hub" | "box"; unhomed?: boolean; headless?: boolean; admissionKind?: admission.Admission["kind"] } = {}) {
   const root = mkdtempSync(join(process.cwd(), ".spider/scratch/self-move-"));
   const previous = paths.globalRoot;
   onTestFinished(() => {
@@ -43,14 +43,14 @@ function fixture(options: { role?: "hub" | "box"; homeless?: boolean; headless?:
   writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: true, role, machineId, hubMachineId: mac,
     peers: role === "hub" ? [peer] : [], coreUnit: "fixture.service", intercom: { machineAlias: role === "hub" ? "mac" : alias } }), { mode: 0o600 });
   writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
-  const home: RunningHome | null = options.homeless ? null : {
+  const home: RunningHome | null = options.unhomed ? null : {
     sessionId, machineId, epoch: 7, state: "running", destination: null, moveId: null, updatedAt: 1,
   };
   const global = openDbAt(dbPath, "global");
   onTestFinished(() => global.close());
   global.prepare("UPDATE roam_meta SET machine_id=?, store_key='global' WHERE id=1").run(machineId);
   if (home) global.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,updated_at,state) VALUES (?,?,7,1,'running')").run(sessionId, machineId);
-  const admitted: admission.Admission = { kind: "ordinary", home, blockers: [] };
+  const admitted: admission.Admission & { home: RunningHome | null } = { kind: options.admissionKind ?? "ordinary", home, blockers: [] };
   // Skip admission's Herdr startup. The tool still checks the real local home record.
   vi.spyOn(admission, "registerAdmission").mockReturnValue({ inspect: () => admitted,
     refreshInitialHome: async () => admitted, whenSettled: async () => admitted, async close() {}, async freeze() {}, async unfreeze() {} });
@@ -68,7 +68,7 @@ function fixture(options: { role?: "hub" | "box"; homeless?: boolean; headless?:
     if (type === "agent_start" || type === "agent_settled") toolContext.isIdle = () => type === "agent_settled";
     for (const handle of host.hooks.get(type) ?? []) await handle({ type, messages: [], aborted: false }, toolContext);
   }
-  return { root, cwd, global, notices, relocate, emit,
+  return { root, cwd, global, admitted, notices, relocate, emit,
     async request(to = alias, extra = {}) {
       return tool.execute("host-move-self", { action: "control", command: "move-self", to, ...extra }, undefined, undefined,
         toolContext as unknown as ExtensionToolContext);
@@ -114,8 +114,11 @@ function startRemoteJob(f: ReturnType<typeof fixture>) {
   renameSync(join(dir, "jobs.part"), join(dir, "jobs.json"));
 }
 
-it("queues a self-move until agent_end and submits it once after Pi settles", async () => {
-  const f = fixture();
+it.each([
+  ["a homed", false],
+  ["an unhomed", true],
+] as const)("queues %s self-move until agent_end and submits it once after Pi settles", async (_state, unhomed) => {
+  const f = fixture({ unhomed });
   await f.emit("agent_start");
   expect(await f.request()).toMatchObject({ isError: false, details: { queued: true, destinationMachine: box } });
   await f.emit("turn_end");
@@ -150,9 +153,31 @@ it.each([
   expect(f.relocate).not.toHaveBeenCalled();
 });
 
-it("refuses an unhomed session", async () => {
-  const f = fixture({ homeless: true });
+it.each(["pending", "control-only", "blocked"] as const)("refuses an unhomed session with %s admission", async admissionKind => {
+  const f = fixture({ unhomed: true, admissionKind });
   expect(await f.request()).toMatchObject({ isError: true, details: { code: "not-local-home" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("drops a queued unhomed request if a home appears before settlement", async () => {
+  const f = fixture({ unhomed: true });
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true } });
+  await f.emit("agent_end");
+  f.global.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,updated_at,state) VALUES (?,?,1,1,'running')").run(sessionId, mac);
+  f.admitted.home = { sessionId, machineId: mac, epoch: 1, state: "running", destination: null, moveId: null, updatedAt: 1 };
+  await f.emit("agent_settled");
+  expect(f.notices).toEqual([expect.stringMatching(/home changed/i)]);
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["a running subagent", startSubagent, "subagents-running"],
+  ["a local background job", startLocalJob, "background-jobs-running"],
+] as const)("refuses an unhomed session with %s", async (_name, start, code) => {
+  const f = fixture({ unhomed: true });
+  start(f);
+  expect(await f.request()).toMatchObject({ isError: true, details: { code } });
   await f.finishTurn();
   expect(f.relocate).not.toHaveBeenCalled();
 });

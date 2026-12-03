@@ -403,6 +403,23 @@ it("starts provisioning and inventory nodes at idle priority", async () => {
   }
 });
 
+it.each(["nice-only", "neither"] as const)("keeps enrollment available with %s priority tools", async mode => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "priority-fallback-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  if (mode === "nice-only") writeFileSync(join(root, "nice"), '#!/bin/sh\n[ "$1" = -n ] && [ "$2" = 19 ] || exit 4; shift 2; export TEST_NICE=19; exec "$@"\n', { mode: 0o700 });
+  const node = join(root, "node-fixture");
+  writeFileSync(node, '#!/bin/sh\nprintf "%s" "${TEST_NICE:-default}"\n', { mode: 0o700 });
+  const f = fixture(); f.consent();
+  const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
+  await port.executeProvision(handle, { action: "clear-secrets", operationId: "op-1", machineId: bootstrapPeer.machineId,
+    globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi });
+  const args = f.calls.at(-1)!.argv;
+  const command = args.slice(args.indexOf("--") + 1).map(arg => arg === bootstrapPeer.node ? node : arg);
+  const result = spawnSync(command[0], command.slice(1), { encoding: "utf8", env: { ...process.env, PATH: root, TEST_NICE: "" } });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe(mode === "nice-only" ? "19" : "default");
+});
+
 it("launches both provisioning paths as JavaScript modules", async () => {
   const f = fixture(); f.consent();
   const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, onTestFinished } from 'vitest';
 import { mkdirSync, readFileSync, readdirSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -161,14 +161,23 @@ describe('via transport fences', () => {
 });
 
 describe('isolated hc cores', () => {
-  it('cleans up after an abrupt destination death and drains reconnects', async () => {
+  for (const fenceReconnects of [false, true]) it(`cleans up after an abrupt destination death ${fenceReconnects ? 'without reconnects' : 'and drains reconnects'}`, async () => {
     const root = await createFixtureRoot();
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const ledgers = join(root, '..', '_test-ledgers', root.split('/').at(-1)!); mkdirSync(ledgers, { recursive: true });
+    onTestFinished(() => rmSync(ledgers, { recursive: true, force: true }));
     const ledger = openLedger(ledgers, root);
     let proof: Awaited<ReturnType<typeof cleanupLedger>> | undefined;
     try {
       const env = buildEnvironment(process.env, await createFencedDirectories(root), { binDirectory: join(root, 'bin') });
       const cores = await startCores(ledger, root, env, join(root, 'bin'));
+      if (fenceReconnects) {
+        // Stop the only producer of via processes before killing the destination.
+        ledger.update(l => { l.tearingDown = true; });
+        const stopped = await cores.hc(['server', 'stop', '--json']);
+        expect(stopped.exitCode, stopped.stderr).toBe(0);
+        await waitFor('via transports exit', () => readdirSync(readLedger(ledger.path).viaDirectory!).filter(name => name.endsWith('.json')), rows => rows.length === 0, deadline(20_000));
+      }
       const destination = identityOf(cores.dest.pid);
       expect(identityAlive(destination)).toBe(true);
       process.kill(destination.pid, 'SIGKILL');
@@ -176,6 +185,7 @@ describe('isolated hc cores', () => {
       // A via process already past its liveness check may reconnect. Teardown must drain it and converge.
       proof = await cleanupLedger(ledger.path, 'dead-destination');
       writeFileSync(join(root, 'dead-destination-result.json'), JSON.stringify({ destination, proof, socket: cores.dest.socket }, null, 2));
+      console.log('dead-destination evidence', JSON.stringify({ fenceReconnects, proof, via: readFileSync(cores.viaLog, 'utf8'), calls: await cores.records() }));
       expect(proof.clean, JSON.stringify(proof.survivors)).toBe(true);
       expect(proof.phases).toEqual([{ phase: 'app-stopped', ok: true }, { phase: 'local-stopped', ok: true }, { phase: 'via-drained', ok: true }, { phase: 'destination-stopped', ok: true }]);
       const rounds = proof.verificationRounds.filter(round => round.side === 'dest');

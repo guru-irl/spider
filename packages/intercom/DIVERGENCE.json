@@ -153,6 +153,12 @@
       "upstreamHash": null
     },
     {
+      "path": "reply-routing.test.ts",
+      "task": "3.6d",
+      "reason": "Test that bare reply targets cannot select remote asks and qualified addresses remain usable.",
+      "upstreamHash": null
+    },
+    {
       "path": "reply-tracker.test.ts",
       "task": "3.6d",
       "reason": "Supply observed prompt messages instead of queued deliveries, with the original reply assertions unchanged.",
@@ -161,7 +167,7 @@
     {
       "path": "reply-tracker.ts",
       "task": "3.6d",
-      "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue. Match a remote sender's full machine and session address on explicit replies.",
+      "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue. Restrict bare reply targets to local senders and match remote senders by qualified address.",
       "upstreamHash": "3782886bdb143ae11bbf68c87803153078d66d321858cc4d53c4e39b9704dbc2"
     },
     {

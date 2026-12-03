@@ -92,7 +92,7 @@ it('cleans session and run names without changing feed identifiers', async () =>
     status: 'running', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, viewer: null, result: null }] };
   const name = '\u202ePlan\u200bner\u0085 👩\u200d💻 \u200c\u{e0067}\u{e007f}';
   const decoded = parseFeed(JSON.stringify({ ...feed, sessionId, owner: { ...feed.owner, sessionId, name }, runs }));
-  expect(decoded).toMatchObject({ sessionId, owner: { sessionId, name: 'Planner 👩\u200d💻 \u200c\u{e0067}\u{e007f}' },
+  expect(decoded).toMatchObject({ sessionId, owner: { sessionId, name: 'Planner 👩\u200d💻 ' },
     runs: { rows: [{ id: 'run-1', ownerSessionId: sessionId, name: '' }] } });
 });
 

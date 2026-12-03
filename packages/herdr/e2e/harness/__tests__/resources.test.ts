@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { describe, it, expect, afterAll } from 'vitest';
-import { spawn, execFileSync } from 'node:child_process';
+import { describe, it, expect, afterAll, onTestFinished, vi } from 'vitest';
+import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import { connect } from 'node:net';
-import { existsSync, readFileSync, rmSync, mkdirSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, mkdirSync, mkdtempSync, writeFileSync, renameSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { buildEnvironment, fencedDirectories } from '../environment.js';
 import { startCores } from '../hc.js';
 import { dirname, join } from 'node:path';
 import { assertSocketPath, createFixtureRoot, createFencedDirectories } from '../environment.js';
-import { openLedger, cleanupLedger, reconcileLedgers, identityAlive, identityOf, processStart, readLedger, rootProcesses, spawnedIdentity, type LedgerHandle } from '../resources.js';
+import { openLedger, cleanupLedger, reconcileLedgers, identityAlive, identityOf, processStart, readLedger, rootProcesses, spawnedIdentity, type Ledger, type LedgerHandle } from '../resources.js';
 import { spawnOwned } from '../processes.js';
 import { waitFor, deadline } from '../wait.js';
 import { createSuite } from '../suite.js';
 import { storyId } from '../scenario.js';
+
+vi.mock('node:child_process', async original => {
+  const actual = await original<typeof import('node:child_process')>();
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync), spawnSync: vi.fn(actual.spawnSync) };
+});
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -343,6 +349,84 @@ describe('killed worker', () => {
     expect(proofs[0]).toMatchObject({ clean: true, reason: 'startup-reconciliation' });
     expect(identityAlive(victim.identity)).toBe(false);
     expect(await reconcileLedgers(ledgers)).toEqual([]);
+  });
+});
+
+describe('reconciliation regression', () => {
+  function orphanFixture() {
+    const directory = mkdtempSync(join(tmpdir(), 'ledger-'));
+    onTestFinished(() => {
+      vi.mocked(execFileSync).mockReset();
+      vi.mocked(spawnSync).mockReset();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const path = join(directory, 'owned.json'), proofPath = join(directory, 'owned.cleanup.json');
+    const createdAt = '2026-12-03T02:22:29.348Z', start = 'Thu Dec  3 02:22:26 2026';
+    const ledger: Ledger = {
+      version: 1, id: 'owned', root: join(directory, 'owned'), createdAt, state: 'open',
+      owner: { pid: 101, start }, watchdog: { pid: 102, start }, processes: [], cores: [], terminals: [], machines: [],
+    };
+    writeFileSync(path, JSON.stringify(ledger));
+    // Empty process inventory. Nothing in these fixtures needs a real pid or core.
+    vi.mocked(spawnSync).mockReturnValue({ pid: 200, status: 0, signal: null, output: [null, '', ''], stdout: '', stderr: '' });
+    return { directory, path, proofPath, ledger };
+  }
+
+  function psExit(stderr = '', signal: NodeJS.Signals | null = null) {
+    return Object.assign(new Error('ps did not return a process row'), { status: signal ? null : 1, signal, stdout: '', stderr });
+  }
+
+  it('preserves the watchdog proof when the ledger closes during the liveness checks', async () => {
+    const { directory, path, proofPath, ledger } = orphanFixture();
+    const receipt = { reason: 'watchdog:owner-pipe-closed', clean: true, repeated: false };
+    vi.mocked(execFileSync).mockImplementation((_file, args) => {
+      if (args?.[1] === String(ledger.watchdog!.pid)) {
+        // The watchdog publishes the proof and closes the ledger before its PID disappears.
+        writeFileSync(proofPath + '.new', JSON.stringify(receipt));
+        renameSync(proofPath + '.new', proofPath);
+        writeFileSync(path + '.new', JSON.stringify({ ...ledger, state: 'closed', tearingDown: true }));
+        renameSync(path + '.new', path);
+      }
+      throw psExit();
+    });
+
+    const proofs = await reconcileLedgers(directory);
+    expect(JSON.parse(readFileSync(proofPath, 'utf8'))).toMatchObject(receipt);
+    expect(proofs).toEqual([]);
+  });
+
+  const spawnFailure = Object.assign(new Error('could not start ps'), { code: 'EAGAIN' });
+  it.each([
+    { actor: 'owner', symptom: 'launch failure', result: spawnFailure },
+    { actor: 'watchdog', symptom: 'launch failure', result: spawnFailure },
+    { actor: 'watchdog', symptom: 'diagnostic on exit 1', result: psExit('ps: failed to read process table') },
+    { actor: 'watchdog', symptom: 'signal', result: psExit('', 'SIGKILL') },
+    { actor: 'watchdog', symptom: 'malformed row', result: 'S unknown' },
+  ] as const)('leaves the ledger open if $actor liveness is unknown after a $symptom', async ({ actor, result }) => {
+    const { directory, path, proofPath, ledger } = orphanFixture();
+    vi.mocked(execFileSync).mockImplementation((_file, args) => {
+      if (args?.[1] !== String(ledger[actor]!.pid)) throw psExit();
+      if (result instanceof Error) throw result;
+      return result;
+    });
+
+    const proofs = await reconcileLedgers(directory);
+    expect(readLedger(path).state).toBe('open');
+    expect(existsSync(proofPath)).toBe(false);
+    expect(proofs).toEqual([]);
+  });
+
+  it('recovers an unfinished ledger when ps confirms a missing owner and a zombie watchdog', async () => {
+    const { directory, path, proofPath, ledger } = orphanFixture();
+    vi.mocked(execFileSync).mockImplementation((_file, args) => {
+      if (args?.[1] === String(ledger.watchdog!.pid)) return `Z ${ledger.watchdog!.start}\n`;
+      throw psExit();
+    });
+
+    const proofs = await reconcileLedgers(directory);
+    expect(proofs).toHaveLength(1);
+    expect(JSON.parse(readFileSync(proofPath, 'utf8'))).toMatchObject({ reason: 'startup-reconciliation', clean: true });
+    expect(readLedger(path).state).toBe('closed');
   });
 });
 

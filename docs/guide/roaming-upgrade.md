@@ -53,7 +53,7 @@ Leave recognized local mailbox proofs in place so Pi can deliver proved local ma
 
 A bridge proof, a record that does not match its row, changing evidence, or a nonempty ledger beside a non-global store still prevents clearance. There is no supported command to purge a live ledger. If you find real old pair state, use the saved pre-cut release's authorized pair revocation where applicable, prove closure on every affected endpoint, and follow the approved offline archive procedure above.
 
-If roaming has a configuration but doctor cannot read it or verify the local identity, JSON reports `enabled: null`. This means **unknown**, not disabled. `spider roam status` reports unavailable in that case. If the root has no roaming configuration, both commands report that roaming is not set up. An `enabled` flag alone does not prove that a service is running.
+If roaming has a configuration but doctor cannot read it or verify the local identity, JSON reports `enabled: null`. This means **unknown**, not disabled. `spider roam status` reports unavailable in that case. If the root has no roaming configuration, both commands print `Roaming is disabled.`. An `enabled` flag alone does not prove that a service is running.
 
 If any affected root is blocked or unverified, defer the cut for that root and
 its affected peers. Quarantine means exclude them from the cut, retain the old

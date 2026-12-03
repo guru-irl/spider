@@ -13,7 +13,7 @@ export type PanePackage = { header: PanePackageHeader; endpointDigest: string; s
 
 export const PANE_PACKAGE_PATHS: readonly string[] = Object.freeze([...entries.map(name => `dist/herdr/${name}`), 'package.json'].sort());
 export const PANE_PACKAGE_MARKER = '.complete.json';
-export const PANE_PACKAGE_LIMIT = 6 * 1024 * 1024;
+export const PANE_PACKAGE_LIMIT: number = 6 * 1024 * 1024;
 export const PANE_PACKAGE_HEADER_LIMIT = 4096;
 const ENDPOINT = 'dist/herdr/pane-endpoint.mjs';
 const HEX = /^[a-f0-9]{64}$/;

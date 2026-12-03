@@ -3,7 +3,7 @@
 import { PANE_PACKAGE_HEADER_LIMIT, PANE_PACKAGE_LIMIT, PANE_PACKAGE_MARKER, PANE_PACKAGE_PATHS } from './pane-package.js';
 
 export type PanePackageReceipt = { ok: true; packageKey: string; endpointDigest: string; reused: boolean; pruned: number };
-export const PANE_PACKAGE_INSTALLER = String.raw`
+export const PANE_PACKAGE_INSTALLER: string = String.raw`
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path').posix;

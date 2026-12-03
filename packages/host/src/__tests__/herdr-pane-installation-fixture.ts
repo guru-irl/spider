@@ -5,7 +5,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { onTestFinished } from 'vitest';
 
-export function fixtureRoot() {
+export function fixtureRoot(): string {
   const base = resolve('.spider/scratch');
   mkdirSync(base, { recursive: true });
   const path = mkdtempSync(join(base, 'pane-install-'));
@@ -13,7 +13,7 @@ export function fixtureRoot() {
   return realpathSync(path);
 }
 
-export async function syntheticRelease(root: string, label: string, fail = false) {
+export async function syntheticRelease(root: string, label: string, fail = false): Promise<{ modules: string; smoke: string }> {
   const modules = join(root, 'spider-releases', label.repeat(64), 'node_modules');
   const smoke = join(root, 'native-smoke');
   for (const [name, source] of [

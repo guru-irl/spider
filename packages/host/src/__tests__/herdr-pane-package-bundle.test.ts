@@ -54,14 +54,15 @@ printf '%s\\n' '{"version":"0.1.22","core":{"id":"fixture-core"}}'
   function run(argv: readonly string[], options: { stdin?: Buffer; modules?: string; timeoutMs: number; maxBytes: number }) {
     let child!: ChildProcess;
     let inputError: Error | undefined;
-    const result = new Promise<{ status: number | null; stdout: Buffer; stderr: string }>((resolve, reject) => {
+    const result = new Promise<{ status: number; stdout: Buffer; stderr: string }>((resolve, reject) => {
       child = execFile(argv[0], argv.slice(1), {
         cwd: root, env: { ...env, ...(options.modules ? { SPIDER_PANE_MODULES: options.modules } : {}) },
         encoding: 'buffer', timeout: options.timeoutMs, maxBuffer: options.maxBytes,
       }, (error, stdout, stderr) => {
         if (inputError) { reject(inputError); return; }
-        if (error && typeof error.code !== 'number') { reject(error); return; }
-        resolve({ status: error ? error.code : 0, stdout, stderr: stderr.toString('utf8') });
+        const status = error ? error.code : 0;
+        if (typeof status !== 'number') { reject(error); return; }
+        resolve({ status, stdout, stderr: stderr.toString('utf8') });
       });
       child.stdin?.on('error', error => { inputError = error; });
       child.stdin?.end(options.stdin);

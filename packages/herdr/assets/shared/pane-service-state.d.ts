@@ -14,7 +14,7 @@ type PaneConfig = { paneServiceConfigured?: boolean; nodePath: string; cliPath: 
 export function createPaneServiceState(config: PaneConfig, ports: {
   exec: Exec;
   timer: { every(ms: number, callback: () => void): { cancel(): void } };
-  request(config: PaneConfig, exec: Exec, request: { op: 'snapshot' }): Promise<PaneServiceSnapshot>;
+  request(config: PaneConfig, exec: Exec, request: { op: 'snapshot'; withSessionHomes: true }): Promise<PaneServiceSnapshot>;
   index(snapshot: PaneNavigationSnapshot): PaneNavigationIndex;
   refreshMs: number;
   staleMs: number;

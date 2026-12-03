@@ -1,5 +1,7 @@
 import { stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
+import { INJECTION_NOTE } from "@spider/memory";
 import type { SpiderArgs } from "../dispatch";
+import { processToolContent } from "../routing/safety";
 import type { StatusPullRequest } from "@spider/ui";
 import { PR_INPUT_HELP, parsePullRequest, pullRequestLabel, pullRequestView } from "./pull-requests";
 import { DECISION_FIELD_NAMES, DecisionDatabaseError, DecisionInputError, decisionText, validateDecisionFields, type DecisionStore } from "./store";
@@ -79,12 +81,21 @@ const modelTitle = (title: string) => stripTerminalSequences(truncateToWidth(tit
 const viewTitle = ({ title, fallback, pending }: StatusPullRequest) => title === null
   ? `${fallback ?? ""} · title ${pending ? "pending" : "unavailable"}` : modelTitle(title);
 
+/** PR authors write the titles, and spider's results skip the routing injection scan, so scan them here. */
+function withTitleNote(text: string, titles: readonly (string | null)[]): string {
+  const fetched = titles.filter((title): title is string => title !== null);
+  const flagged = fetched.length > 0
+    && processToolContent(fetched.join("\n"), { secretScrub: false, injectionScan: true }).flagged.length > 0;
+  return flagged ? `${INJECTION_NOTE}\n\n${text}` : text;
+}
+
 function statusText(status: StoredStatus | null, pullRequests: readonly StatusPullRequest[]): string {
   const report = status?.report;
   const sections = [["Done", report?.done], ["Now", report?.now], ["Next", report?.next], ["Risks", report?.risks]] as const;
-  return [report?.headline ?? "No status report yet.",
+  return withTitleNote([report?.headline ?? "No status report yet.",
     ...(pullRequests.length ? ["Pull requests:", ...pullRequests.map(row => `- ${row.label} ${viewTitle(row)} ${row.url}`)] : []),
-    ...sections.flatMap(([label, items]) => items?.length ? [`${label}:`, ...items.map(item => `- ${item}`)] : [])].join("\n");
+    ...sections.flatMap(([label, items]) => items?.length ? [`${label}:`, ...items.map(item => `- ${item}`)] : [])].join("\n"),
+    pullRequests.map(row => row.title));
 }
 
 function editStatusPullRequests(args: SpiderArgs, { store, pullRequests }: DecisionAccess): DecisionToolResult {
@@ -102,7 +113,7 @@ function editStatusPullRequests(args: SpiderArgs, { store, pullRequests }: Decis
   const editing = add.length > 0 || remove.length > 0;
   const rows = editing ? store.editPullRequests(add, remove) : store.listPullRequests();
   if (editing) pullRequests?.edited(add.length > 0);
-  return { details: null, text: rows.map(({ ref, title, state, lastAttempt }) => `${pullRequestLabel(ref)} ${title ? modelTitle(title) : `title ${lastAttempt === null ? "pending" : "unavailable"}`} (${state ?? "unknown"})`).join("\n") || "No pull requests." };
+  return { details: null, text: withTitleNote(rows.map(({ ref, title, state, lastAttempt }) => `${pullRequestLabel(ref)} ${title ? modelTitle(title) : `title ${lastAttempt === null ? "pending" : "unavailable"}`} (${state ?? "unknown"})`).join("\n") || "No pull requests.", rows.map(row => row.title)) };
 }
 
 function summaryOf(row: Exclude<Decision, OpenDecision>): ClosedDecisionSummary {

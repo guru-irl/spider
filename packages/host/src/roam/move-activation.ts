@@ -35,9 +35,13 @@ export async function createMoveActivation(input: MoveActivationInput): Promise<
   const requestStop = input.requestStop ?? createStopIntent().request;
   let config;
   try { config = readLocalIdentity(input.root); } catch { return null; }
+  // Never let an outgoing activation adopt a replacement, even for the same session ID.
+  let startedWith = input.context();
+  if (!startedWith) return null;
+  const context = () => startedWith && input.context() === startedWith ? startedWith : undefined;
   // V0 admission has its own home check, capture and shutdown control.
   const v0 = await loadRelocateAdmission(input.sessionId as SessionId, input.root);
-  if (v0.kind === "managed" || v0.kind === "virgin-local") return null;
+  if (v0.kind === "managed" || v0.kind === "virgin-local" || !context()) return null;
   if (!(config.role === "hub" && config.enabled || config.role === "box" && participantCaptureReady(input.root, config.machineId))) return null;
   let mounted: Awaited<ReturnType<typeof createHostMoveBindings>> | undefined;
   let closeCore: (() => void) | undefined;
@@ -48,31 +52,37 @@ export async function createMoveActivation(input: MoveActivationInput): Promise<
     const journal = openFreezeJournal(join(input.root, "roam", "journal.db"));
     const herdr = loadHerdrConfig(input.root), transport = createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers });
     stage = "live-freeze";
-    const context = input.context();
-    if (!context || context.sessionManager.getSessionId() !== input.sessionId || context.sessionManager.getSessionFile() !== input.file) throw new Error("participant-context-unavailable");
+    const ctx = context();
+    if (!ctx || ctx.sessionManager.getSessionId() !== input.sessionId || ctx.sessionManager.getSessionFile() !== input.file) throw new Error("participant-context-unavailable");
+    const cwd = ctx.cwd, initialTui = ctx.mode === "tui" && ctx.hasUI && !ctx.sessionManager.getHeader?.()?.parentSession;
     const old = core.db.prepare("SELECT stores_json FROM roam_locations WHERE session_id=?").get(input.sessionId) as { stores_json: string } | undefined;
     const maps = core.db.prepare("SELECT repo_key,workspace_id,path FROM roam_workspace_maps").all() as { repo_key: string; workspace_id: string; path: string }[];
-    const current = maps.filter(row => resolve(row.path) === resolve(dirname(paths.projectRoot(context.cwd))));
+    const current = maps.filter(row => resolve(row.path) === resolve(dirname(paths.projectRoot(cwd))));
     const expectedStores = completeMoveRoster(old ? JSON.parse(old.stores_json) : ["global"], current.length === 1 ? current[0] : undefined);
     stage = "move-bindings";
     mounted = await createHostMoveBindings({ root: input.root, globalDb: core.db, config, journal, sessionId: input.sessionId, transport, storeKeys: expectedStores });
     stage = "live-freeze";
+    if (!context()) throw new Error("participant-context-unavailable");
     const bindings = mounted.bindings, participant = bindings.participant!, stores = participant.stores;
     let moveStores: typeof stores | undefined;
     const resolveStores = () => moveStores ??= expectedStores.map(key => ({ key, db: bindings.stores!.open(key) }));
     const home = sessionHome(core.db, input.sessionId); if (home === "unknown") throw new Error("participant-home-unavailable");
-    if (current.length === 1 || old) recordLocation(core.db, { sessionId: input.sessionId, stores: expectedStores, home, file: input.file, cwd: context.cwd });
+    if (current.length === 1 || old) recordLocation(core.db, { sessionId: input.sessionId, stores: expectedStores, home, file: input.file, cwd });
     const address = bindings.intercom!.address;
-    const scratchRoots = [paths.scratch("project", context.cwd), paths.scratch("global")];
+    const scratchRoots = [paths.scratch("project", cwd), paths.scratch("global")];
     for (const root of scratchRoots) mkdirSync(root, { recursive: true });
-    const live = createLiveFreezePorts({ ...input, globalRoot: input.root, machineId: config.machineId, stores: stores.map(row => row.db), expectedStores,
+    const live = createLiveFreezePorts({ ...input, context, globalRoot: input.root, machineId: config.machineId, stores: stores.map(row => row.db), expectedStores,
       resolveStores: () => resolveStores().map(row => row.db),
       routeStores: [core.db], address, jobRoots: [jobJournalRoot(input.root)], scratchRoots,
       broker: bindings.evidence!.broker, bridge: bindings.evidence!.bridge, settlement: bindings.evidence!.settlement,
       authorizeAbort: bindings.evidence!.authorizeAbort, onHubRestored: bindings.evidence!.onHubRestored,
-      intercom: { address, ports: bindings.intercom!.ports }, shutdown: async () => { requestStop(input.context()); } });
-    const ready = (file: string, epoch: number, home: Home | null, readmitOperationId?: string): Promise<HubOperationReadiness | null> => publishOwnedMoveReadiness({
-      db: core.db, journal, sessionId: input.sessionId, machineId: config.machineId, file, cwd: input.context()!.cwd, epoch, home, readmitOperationId,
+      intercom: { address, ports: bindings.intercom!.ports }, async shutdown() {
+        const current = context();
+        if (!current) throw new Error("Participant context unavailable");
+        requestStop(current);
+      } });
+    const ready = async (file: string, epoch: number, home: Home | null, readmitOperationId?: string): Promise<HubOperationReadiness | null> => !context() ? null : publishOwnedMoveReadiness({
+      db: core.db, journal, sessionId: input.sessionId, machineId: config.machineId, file, cwd, epoch, home, readmitOperationId,
       owner: () => inspectLiveOwner(join(input.root, "herdr"), input.sessionId, file, input.bootId),
       lock: () => inspectIdLock(join(input.root, "herdr"), input.sessionId),
       async caller() {
@@ -82,9 +92,8 @@ export async function createMoveActivation(input: MoveActivationInput): Promise<
       },
     });
     live.initialInspect = async operation => {
-      const ctx = input.context(), row = core.db.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get(input.sessionId);
-      if (config.role !== "hub" || !config.enabled || operation.machineId !== config.machineId || operation.expectedEpoch !== 1 || row || !ctx || ctx.mode !== "tui" || !ctx.hasUI ||
-          ctx.sessionManager.getSessionId() !== input.sessionId || ctx.sessionManager.getHeader()?.parentSession || !stores.some(row => row.key.startsWith("worktree:"))) throw new Error("initial-source-unavailable");
+      if (!context() || !initialTui || config.role !== "hub" || !config.enabled || operation.machineId !== config.machineId || operation.expectedEpoch !== 1 ||
+          core.db.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get(input.sessionId) || !stores.some(row => row.key.startsWith("worktree:"))) throw new Error("initial-source-unavailable");
       for (const { db, key } of stores.filter(row => row.key.startsWith("worktree:"))) {
         const origin = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(input.sessionId) as { origin_machine: string } | undefined;
         const state = readSessionState(db, input.sessionId);
@@ -98,7 +107,8 @@ export async function createMoveActivation(input: MoveActivationInput): Promise<
       reopen: bindings.intercom!.rollback.reopen, resume: live.resume });
     stage = "socket-publication";
     const socket = await serveSessionControl({ sessionId: input.sessionId, runtimeRoot: participant.runtimeRoot, ports: live });
-    return { async close() { try { await socket.close(); } finally { await mounted!.close(); core.close(); } }, async ready(file, epoch, home) { if (config.role === "hub") await ready(file, epoch, home); } };
+    return { async close() { startedWith = undefined; try { await socket.close(); } finally { await mounted!.close(); core.close(); } },
+      async ready(file, epoch, home) { if (config.role === "hub") await ready(file, epoch, home); } };
   } catch (error) {
     const failure = new MoveSetupError(stage, error);
     if (failure.code === "participant-stores-unavailable") failure.message = failure.code;

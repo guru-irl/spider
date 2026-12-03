@@ -2,7 +2,7 @@ import { backgroundWarning } from "../warnings/index.js";
 import { recordMoveSetupFailure } from "@spider/roam/setup-diagnostics";
 import { moveSetupFailure, moveSetupMessage, type MoveSetupFailure, type MoveSetupStage } from "@spider/roam/setup-failure";
 import { rollbackMoveId } from "@spider/roam/move-recovery";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionHeader } from "@earendil-works/pi-coding-agent";
 import type { Blocker, Home, MachineId, SessionState, StoreKey } from "@spider/db-core/roam/types";
 import { getBinding, openDb, openDbReadOnlyAt, openGlobalReadOnly, openProjectReadOnly, paths, resolveProject, type Db } from "@spider/db-core";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
@@ -63,7 +63,7 @@ export interface AdmissionPorts {
     participating: boolean; captureSafe: boolean; unfinishedFreeze: boolean; initialConflict: boolean;
     freezeRecovery?: { moveId: string; epoch: number } }>;
   lock(sessionId: string, file: string): Promise<() => Promise<void>>;
-  setContext?(ctx: ExtensionContext): void;
+  setContext?(ctx: ExtensionContext | undefined): void;
   prepare?: ParticipantAdmissionHooks["prepare"];
   ready?(sessionId: string, file: string, epoch: number, home: Home | null): Promise<void>;
   stopped?(sessionId: string): Promise<void>;
@@ -120,7 +120,13 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   let pinned: { sessionId: string; release: () => Promise<void>; valid: boolean } | undefined;
   let transition: Promise<void> = Promise.resolve();
   let freeze: { moveId: string; epoch: number } | undefined;
-  let lastContext: ExtensionContext | undefined;
+  let session: { id: string; file: string; interactive: boolean; header?: SessionHeader | null; shutdown?: ExtensionContext["shutdown"] } | undefined;
+  const endSession = () => {
+    ++generation;
+    if (!session) return;
+    session = undefined;
+    ports.setContext?.(undefined);
+  };
   let signalled = false, watchingSignals = false;
   const observed = new Set<string>();
   const observedV0 = new Set<string>();
@@ -176,9 +182,8 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     await previous.release();
     if (pinned === previous) pinned = undefined;
   }
-  async function start(ctx: ExtensionContext | undefined, reopening = false, late = false): Promise<void> {
-    const id = ctx?.sessionManager?.getSessionId?.() ?? "";
-    const file = ctx?.sessionManager?.getSessionFile?.() ?? "";
+  async function start(current: NonNullable<typeof session>, reopening = false, late = false): Promise<void> {
+    const { id, file, interactive, header } = current;
     if (initialLaunch === undefined && reloadLaunch?.sessionId === id) initialLaunch = reloadLaunch;
     reloadLaunch = undefined;
     const ticket = ++generation, launch = initialLaunch;
@@ -190,6 +195,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       return moveSetupMessage(setupFailure);
     };
     const publishResult = (kind: Admission["kind"], home: Home | null, detail?: string) => {
+      if (ticket !== generation) return;
       if (late) result = { kind, home, blockers: detail ? [{ kind: "admission", id, detail }] : [], ...(setupFailure ? { setupFailure } : {}) };
       else publish(kind, home, detail, setupFailure);
     };
@@ -197,7 +203,6 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     await sequence(async () => {
       try {
         if (ticket !== generation) return;
-        if (ctx) { lastContext = ctx; ports.setContext?.(ctx); }
         try {
           if (v0Control) await closeV0Control();
           if (held && (!held.valid || held.sessionId !== id || held.file !== file)) await release();
@@ -206,7 +211,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         catch { if (ticket === generation) { sessionId = id; publishResult("blocked", null, VERIFY); } return; }
         if (ticket !== generation) return;
         sessionId = id; sessionFile = file; epoch = null; participating = false; ownershipVerified = false; discoverable = false; captureVersion = null;
-        const pinId = !handoffRequired && ctx?.mode === "tui" && ctx.hasUI && process.env.PI_SUBAGENT_CHILD !== "1" ? ports.lockSessionId : undefined;
+        const pinId = !handoffRequired && interactive && process.env.PI_SUBAGENT_CHILD !== "1" ? ports.lockSessionId : undefined;
         if (launch === null || launch && launch.sessionId !== id) { publishResult("blocked", null, VERIFY); return; }
         if (!id) { publishResult(handoffRequired || pinId ? "blocked" : "ordinary", null, handoffRequired ? VERIFY : pinId ? ID_LOCK : undefined); return; }
         if (pinId && !pinned && !held) {
@@ -253,6 +258,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             const expectedEpoch = launch?.homeEpoch ?? ports.expectedEpoch;
             try {
               const machine = await ports.localMachine();
+              if (ticket !== generation) return;
               if (!home || home.state !== "running" || home.sessionId !== id || home.machineId !== machine ||
                   launch && launch.machineId !== machine || expectedEpoch !== null && expectedEpoch !== home.epoch || !file || !isAbsolute(file)) {
                 const stopped = home?.state === "stopped" && home.sessionId === id && home.machineId === machine;
@@ -297,8 +303,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         stage = "prepare";
         let preparationFailed = false, preparationFailure: unknown;
         preparationPending = false;
-        try { preparationPending = await ports.prepare?.(id, file, ctx?.sessionManager?.getHeader?.()) === "pending-file"; }
-        catch (error) { preparationFailed = true; preparationFailure = error; setupFailed("preparation", error); }
+        try { preparationPending = await ports.prepare?.(id, file, header) === "pending-file"; }
+        catch (error) { if (ticket !== generation) return; preparationFailed = true; preparationFailure = error; setupFailed("preparation", error); }
+        if (ticket !== generation) return;
         let state: Awaited<ReturnType<AdmissionPorts["load"]>>;
         stage = "load";
         try {
@@ -324,7 +331,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             freeze = undefined; publishResult("ordinary", null, detail); return;
           }
           try {
-            if (!late && ports.lockUntracked?.() && ctx?.mode === "tui" && ctx.hasUI && file && isAbsolute(file) && process.env.PI_SUBAGENT_CHILD !== "1" && !held?.valid) {
+            if (!late && ports.lockUntracked?.() && interactive && file && isAbsolute(file) && process.env.PI_SUBAGENT_CHILD !== "1" && !held?.valid) {
               held = { sessionId: id, file, release: await ports.lock(id, file), valid: true };
               if (ticket !== generation) { await release(); return; }
             }
@@ -334,7 +341,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           freeze = undefined; publishResult("ordinary", null, setupFailure ? moveSetupMessage(setupFailure) : undefined);
           if (!setupFailure) { try { ports.setupDiagnostic?.(id, null); } catch { /* Best-effort diagnostic cleanup. */ } }
-          discoverable = state.captureSafe && Boolean(ctx && file);
+          discoverable = state.captureSafe && Boolean(file);
           captureVersion = ports.captureVersion?.() ?? null;
           return;
         }
@@ -406,7 +413,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       } finally {
         if (launch !== undefined && !admitted && ticket === generation) {
           try { await release(); }
-          finally { try { await releasePinnedId(); } finally { requestStop(ctx); } }
+          finally { try { await releasePinnedId(); } finally { if (session === current && current.shutdown) requestStop({ shutdown: current.shutdown }); } }
         }
         if (late && ticket === generation) {
           if (admitted && result) {
@@ -435,9 +442,17 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     else process.stderr.write(message + "\n");
   };
 
-  pi.on("session_start", async (_event, ctx) => start(ctx));
+  pi.on("session_start", (_event, ctx) => {
+    const manager = ctx?.sessionManager;
+    session = { id: manager?.getSessionId?.() ?? "", file: manager?.getSessionFile?.() ?? "",
+      interactive: ctx?.mode === "tui" && ctx.hasUI, header: manager?.getHeader?.(), shutdown: ctx?.shutdown };
+    if (ctx) ports.setContext?.(ctx);
+    return start(session);
+  });
   pi.on("session_shutdown", async event => {
     if (event.reason === "reload" && admittedLaunch?.sessionId === sessionId) reloadState[RELOAD_LAUNCH] = admittedLaunch;
+    // Revoke access before a pending admission or an incoming control request can resume.
+    endSession();
     // In-flight owner reads must see that this admission is no longer current.
     const control = v0Control;
     v0Control = undefined;
@@ -465,12 +480,14 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   return {
     inspect: () => admission,
     async refreshInitialHome() {
+      const current = session;
+      if (!current) return admission;
       if (discoverable && !participating && ordinaryWorkAllowed() && admission.home === null && !freeze) {
         const version = ports.captureVersion?.() ?? null;
         if (version === null || version === captureVersion) return admission;
         captureVersion = version;
         if (preparationPending) {
-          await start(lastContext, false, true);
+          await start(current, false, true);
           return admission;
         }
         const ticket = generation;
@@ -486,7 +503,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         if (ticket !== generation || !discoverable || !ordinaryWorkAllowed() || freeze || !state.participating) return admission;
         // Late checks never withdraw ordinary admission from a running nonparticipant.
         // Publish participation only after the complete ownership/readiness path succeeds.
-        await start(lastContext, false, true);
+        await start(current, false, true);
         return admission;
       }
       const eligible = () => participating && held?.valid && ordinaryWorkAllowed() && admission.home === null && !freeze && epoch !== null;
@@ -496,7 +513,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       await sequence(async () => {
         if (ticket !== generation || !eligible()) return;
         const state = await ports.load(sessionId), home = state.home;
-        if (!home || home.sessionId !== sessionId || home.epoch !== ownedEpoch || home.moveId !== null || !state.participating || !state.captureSafe ||
+        if (ticket !== generation || !home || home.sessionId !== sessionId || home.epoch !== ownedEpoch || home.moveId !== null || !state.participating || !state.captureSafe ||
             state.initialConflict || state.unfinishedFreeze || !state.states.length || state.states.some(row => row.sessionId !== sessionId || row.state !== "active" || row.epoch !== ownedEpoch)) return;
         const machine = await ports.localMachine();
         if (ticket !== generation || !eligible() || home.machineId !== machine || state.origin !== machine) return;
@@ -515,13 +532,13 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       }
     },
     async close() {
-      unwatchSignals(); ++generation; publish("blocked", admission.home, VERIFY);
+      unwatchSignals(); endSession(); publish("blocked", admission.home, VERIFY);
       await sequence(async () => { if (v0Control) await closeV0Control(); await release(); await releasePinnedId(); });
     },
     async freeze(moveId, expectedEpoch) {
       if (v0Managed) throw new Error("V0 sessions stop without a freeze fence.");
       const sameFreeze = freeze?.moveId === moveId && freeze.epoch === expectedEpoch && admission.kind === "control-only";
-      if (!participating || !ownershipVerified || !held?.valid || !moveId || epoch !== expectedEpoch || (!ordinaryWorkAllowed() && !sameFreeze) ||
+      if (!session || !participating || !ownershipVerified || !held?.valid || !moveId || epoch !== expectedEpoch || (!ordinaryWorkAllowed() && !sameFreeze) ||
           freeze && (freeze.moveId !== moveId || freeze.epoch !== expectedEpoch)) throw new Error(VERIFY);
       ++generation; freeze = { moveId, epoch: expectedEpoch }; publish("control-only", admission.home, FROZEN);
       await sequence(async () => {});
@@ -530,22 +547,22 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       if (v0Managed) throw new Error("V0 sessions do not use legacy readmission proofs.");
       const ticket = generation;
       await sequence(async () => {
-        if (!participating || !ownershipVerified || !held?.valid || !freeze || freeze.moveId !== moveId || freeze.epoch !== source.epoch ||
+        if (!session || ticket !== generation || !participating || !ownershipVerified || !held?.valid || !freeze || freeze.moveId !== moveId || freeze.epoch !== source.epoch ||
             epoch !== source.epoch || source.sessionId !== sessionId || restored.sessionId !== sessionId || restored.machineId !== source.machineId ||
             restored.epoch !== source.epoch + 2 || restored.moveId !== rollbackMoveId(moveId) || admission.kind !== "control-only") throw new Error(VERIFY);
         const state = await ports.load(sessionId), current = state.home;
         if (ticket !== generation || !held?.valid || !current || current.machineId !== restored.machineId || current.epoch !== restored.epoch || current.moveId !== restored.moveId ||
             current.updatedAt !== restored.updatedAt || !state.participating || !state.captureSafe || state.initialConflict || !state.states.length ||
             state.states.some(row => row.sessionId !== sessionId || row.state !== "active" || row.epoch !== restored.epoch || row.moveId !== restored.moveId) ||
-            await ports.localMachine() !== restored.machineId) throw new Error(VERIFY);
+            await ports.localMachine() !== restored.machineId || ticket !== generation) throw new Error(VERIFY);
         epoch = restored.epoch; freeze = undefined; publish("ordinary", restored);
       });
     },
     async unfreeze(moveId, expectedEpoch) {
-      if (!freeze || freeze.moveId !== moveId || freeze.epoch !== expectedEpoch || !sessionId) throw new Error(VERIFY);
-      const ctx = lastContext ?? { sessionManager: { getSessionId: () => sessionId, getSessionFile: () => sessionFile } } as ExtensionContext;
-      await start(ctx, true);
-      if (!ordinaryWorkAllowed()) throw new Error(VERIFY);
+      const current = session;
+      if (!current || !freeze || freeze.moveId !== moveId || freeze.epoch !== expectedEpoch || !sessionId) throw new Error(VERIFY);
+      await start(current, true);
+      if (session !== current || !ordinaryWorkAllowed()) throw new Error(VERIFY);
     },
   };
 }
@@ -647,8 +664,9 @@ function assertIntentOwner(global: Db, home: Home | null, intent: HostIntent, ow
 }
 
 /** Production ports perform read-only discovery before resolving identity or claiming locks. */
-export function createAdmissionPorts(options: ParticipantLockOptions = {}, requestStop: StopIntent["request"] = createStopIntent().request): AdmissionPorts & { setContext(ctx: ExtensionContext): void } {
-  let context: ExtensionContext | undefined;
+export function createAdmissionPorts(options: ParticipantLockOptions = {}, requestStop: StopIntent["request"] = createStopIntent().request): AdmissionPorts & { setContext(ctx: ExtensionContext | undefined): void } {
+  let context: (Pick<ExtensionContext, "cwd" | "mode" | "hasUI"> & { file: string | null; stop: Pick<ExtensionContext, "shutdown">;
+    sessionManager?: ExtensionContext["sessionManager"]; ui?: ExtensionContext["ui"] }) | undefined;
   let pinnedId: { root: string; sessionId: string; lock: Awaited<ReturnType<typeof lockParticipantId>> } | undefined;
   let machineIds: string[] = [];
   let discoveryAllowed = false, discoveryFiles: string[] = [];
@@ -666,13 +684,14 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
     ...productionParticipantAdmission(() => context?.cwd),
     async v0Lookup(id) {
       if (!cutoverBeforePiResolution(paths.globalRoot, id)) return { kind: "legacy-record-unconverted" };
+      const cwd = context?.cwd;
       const result = await loadRelocateAdmission(id, paths.globalRoot);
-      if (result.kind === "unavailable" && context?.cwd) {
+      if (result.kind === "unavailable" && cwd) {
         // Global failure must not erase accessible legacy participation evidence.
         // This is discovery only: the unavailable v0 result still blocks admission.
         let worktree: Db | undefined;
         try {
-          worktree = openProjectReadOnly(resolveProject(context.cwd, { sessionId: id, explicitCwd: false, mode: "read-only" }));
+          worktree = openProjectReadOnly(resolveProject(cwd, { sessionId: id, explicitCwd: false, mode: "read-only" }));
           if (worktree && hasTable(worktree, "roam_sessions") && readSessionState(worktree, id)) cache().known.add(id);
         } catch { /* Unknown provenance cannot make an unavailable home runnable. */ }
         finally { worktree?.close(); }
@@ -685,18 +704,28 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
     },
     async v0Ready(id, file, home, admittedOwner) {
       if (!context) throw new Error("Session context unavailable");
+      const { cwd, stop } = context;
       const runtime = createV0Runtime(paths.globalRoot);
       try {
-        await prepareRelocateAdmission(home, file, createLocalSessionMachinePorts(runtime.options), context.cwd);
+        await prepareRelocateAdmission(home, file, createLocalSessionMachinePorts(runtime.options), cwd);
+        if (context?.stop !== stop) throw new Error("Session context unavailable");
         const control = await serveRelocateShutdown({ sessionId: id, runtimeRoot: join(paths.globalRoot, "roam", "s"),
           machineId: runtime.options.config.machineId, home: () => runtime.homes.read(id), admittedEpoch: home.epoch, admittedOwner,
-          async shutdown() { if (!context) throw new Error("Session context unavailable"); requestStop(context); } });
+          async shutdown() {
+            if (context?.stop !== stop) throw new Error("Session context unavailable");
+            requestStop(stop);
+          } });
         return { async close() { try { await control.close(); } finally { await runtime.close(); } } };
       } catch (error) { await runtime.close(); throw error; }
     },
     expectedEpoch: null,
     lockUntracked() { try { const current = readLocalIdentity(paths.globalRoot); return current.enabled && current.role === "hub"; } catch { return false; } },
-    setContext(ctx) { context = ctx; },
+    setContext(ctx) {
+      const manager = ctx?.sessionManager;
+      const hasUI = ctx?.hasUI ?? false;
+      context = ctx && { cwd: ctx.cwd, mode: ctx.mode, hasUI, sessionManager: manager,
+        ui: hasUI ? ctx.ui : undefined, stop: { shutdown: ctx.shutdown }, file: manager?.getSessionFile?.() ?? null };
+    },
     knownParticipant(id) { return cache().known.has(id); },
     captureVersion() {
       if (!discoveryAllowed || !context) return null;
@@ -717,7 +746,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
         }
         if (!participantReady) return null;
       }
-      const file = context.sessionManager.getSessionFile();
+      const { file } = context;
       return `${observed}|${file ? fileVersion(file) : 'no-session-file'}|${discoveryFiles.map(dbVersion).join('|')}`;
     },
     setupDiagnostic(id, failure) {

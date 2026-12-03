@@ -251,6 +251,11 @@ export async function inspectBlockers(ctx: ExtensionContext, stores: readonly Db
     if (draft && draft.length > 0) add("editor-draft", sessionId, "The editor contains a draft.");
   }
 
+  const hasActivation = ports && ports.sessionId === sessionId && isSessionAddress(ports.address) && ports.address.sessionId === sessionId;
+  if (hasActivation && read("activity", () => boolean(ports.activity.bashRunning(ctx)))) {
+    add("direct-shell", sessionId, "A direct shell command is running.");
+  }
+
   const pending = read("pipelines", () => listPendingPipelines(sessionId));
   const completions = new Map<string, { id: string; name: string | null; agent: string }>();
   if (!stores.length) unavailable("run-stores");
@@ -281,11 +286,10 @@ export async function inspectBlockers(ctx: ExtensionContext, stores: readonly Db
     }
   }
 
-  if (!ports || ports.sessionId !== sessionId || !isSessionAddress(ports.address) || ports.address.sessionId !== sessionId) {
+  if (!hasActivation) {
     unavailable("activation"); return sorted();
   }
   if (read("activity", () => boolean(ports.activity.busy()))) add("interactive-activity", sessionId, "A Spider command or overlay is active.");
-  if (read("activity", () => boolean(ports.activity.bashRunning(ctx)))) add("direct-shell", sessionId, "A direct shell command is running.");
   if (read("activity", () => boolean(ports.activity.promptOpen()))) add("ui-prompt", sessionId, "A user prompt is open.");
 
   if (ports.intercom) {

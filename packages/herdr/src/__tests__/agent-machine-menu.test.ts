@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { readFileSync } from 'node:fs';
-import { expect, test, vi } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { expect, onTestFinished, test, vi } from 'vitest';
+import { bindSession, migrate, openDb } from '@spider/db-core';
+import { main as roamMain } from '../../../roam/src/cli';
+import { writeEnabledConfig } from '../../../roam/src/__tests__/fixtures/enabled-config';
 import { createUiModules, initView, strictInit } from './strict-mod-api.mjs';
 import { planPaneModFiles } from '../setup/pane-assets.js';
 
@@ -23,7 +27,7 @@ const source = (path: string) => readFileSync(`${assetsRoot}/${path}`, 'utf8').r
 function adapterModule() {
   return new Function(`${source('agent-machine/roam-actions.js')}; return { createAgentRoamActions, AGENT_ROAM_ACTION_TIMEOUT_MS };`)();
 }
-function fixture(options: { projected?: ReturnType<typeof home>; enabled?: boolean; response?: Promise<ReturnType<typeof result>>; checking?: boolean } = {}) {
+function fixture(options: { projected?: ReturnType<typeof home>; enabled?: boolean; response?: Promise<ReturnType<typeof result>>; checking?: boolean; statusReply?: unknown } = {}) {
   const ui = createUiModules();
   const state = { projected: options.projected ?? home(), enabled: options.enabled ?? true,
     pane: { ...capture } as typeof capture | null, labels: { ...labels } as Record<string, string>, response: options.response };
@@ -37,6 +41,7 @@ function fixture(options: { projected?: ReturnType<typeof home>; enabled?: boole
     exec: async (node: string, args: string[], opts: { on: null; timeout: number }) => {
       expect(node).toBe(config.nodePath); expect(opts.on).toBeNull();
       calls.push(args);
+      if (args[2] === 'status' && options.statusReply) return result(0, options.statusReply);
       if (args[2] === 'status') return result(0, { enabled: state.enabled, role: 'hub', hubMachineId: hub, cached: true, available: true, complete: true,
         homes: [], peers: [{ machineId: box, alias: 'build-box' }], sessions: [state.projected] });
       return state.response ?? result(0, moved);
@@ -81,6 +86,29 @@ test.each([
   const h = await readyMenu({ projected, enabled });
   expect(text(h.draw())).toEqual([...expected]);
   expect(h.mutationCalls()).toEqual([]);
+});
+
+test('a fresh catalog session offers a move in the machine menu', async () => {
+  const root = mkdtempSync(join(resolve('.spider/scratch'), 'fresh-menu-'));
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
+  vi.stubEnv('HOME', root); vi.stubEnv('SPIDER_GLOBAL_ROOT', root); vi.stubEnv('PATH', root);
+  const macId = '00000000-0000-4000-8000-000000000001', boxId = '00000000-0000-4000-8000-000000000002';
+  writeEnabledConfig(root, { peers: [{ machineId: boxId, alias: 'build-box', node: '/node', pi: '/pi', cli: '/cli', core: '/hc', globalRoot: '/data' }] });
+  const global = openDb(join(root, 'spider.db')), project = openDb(join(root, 'project.db'));
+  try {
+    migrate(global, 'global', { machineId: macId, globalRoot: root });
+    migrate(project, 'worktree', { machineId: macId, globalRoot: root });
+    global.prepare('INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)').run(root, root, project.raw.name);
+    project.prepare('INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)').run(sessionId, macId);
+    bindSession(global, sessionId, root);
+    const out: string[] = [], err: string[] = [];
+    expect(await roamMain(['roam', 'status', sessionId, '--json'], { out: value => out.push(value), err: value => err.push(value) })).toBe(0);
+    expect(err).toEqual([]);
+    const h = await readyMenu({ statusReply: JSON.parse(out.join('')) });
+    expect(text(h.draw())).toContain('Move agent to build-box');
+    h.click(`move-${boxId}`); await Promise.all(h.jobs);
+    expect(h.mutationCalls()).toEqual([[config.roamCliPath, 'roam', 'relocate', sessionId, boxId, '--json']]);
+  } finally { project.close(); global.close(); }
 });
 
 test('native mod check never invokes the roam CLI', async () => {

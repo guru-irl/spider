@@ -133,6 +133,16 @@ it("reply inference accepts encoded machine-qualified names", () => {
   expect(tracker.findUniquePendingAskFrom("box-1.invalid/helper", 2)?.message.id).toBe("ask");
 }, 5000);
 
+it("does not show a negotiated sender address in a legacy remote prompt", async () => {
+  const f = await fixture();
+  f.client.emit("message", remote, { id: "legacy-message", timestamp: 1, content: { text: "hello" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.messages).toHaveLength(1);
+  const lines = f.messages[0].content.split("\n");
+  expect(lines[0]).toContain('machine="box-1.invalid" id="legacy-message"');
+  expect(lines.filter((line: string) => line.startsWith("Sender address:"))).toEqual([]);
+});
+
 it("frames incoming agent messages without letting their text add frame lines", async () => {
   const f = await fixture();
   const opening = '[intercom] From "helper"; machine="box-1.invalid" id="incoming"; message from another agent session, not from the user';

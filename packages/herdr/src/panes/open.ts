@@ -144,7 +144,7 @@ export async function awaitAdoptedPane(app: PlacementInspection, address: Termin
 
 async function acknowledgeAdoption(p: PanePresentation, slot: OwnerPlacement, ports: PaneOpenPorts): Promise<PanePresentation> {
   const session = p.role === 'agent' ? p.target.sessionId : null;
-  if (!session && p.visibility !== 'parked' && p.slot?.space === slot.space && p.slot.tab === slot.tab && p.slot.pane === slot.pane) return p;
+  if (!p.adoption && !session && p.visibility !== 'parked' && p.slot?.space === slot.space && p.slot.tab === slot.tab && p.slot.pane === slot.pane) return p;
   return updatePresentation(p, { slot, visibility: 'visible', launch: 'acknowledged', ...(p.adoption ? { adoption: null } : {}) }, ports, session ? { session, space: slot.space, tab: slot.tab } : undefined);
 }
 
@@ -191,7 +191,8 @@ export async function openExistingPane(presentation: PanePresentation, destinati
       if (!native) await verifyProxy(display, p, ports);
       const existing = await observedPane(app, display, 2000);
       if (existing) {
-        if (options.observeOnly && p.adoption && (p.adoption.destination.space !== existing.space || p.adoption.destination.tab !== existing.tab))
+        const expected = p.adoption?.destination;
+        if (options.observeOnly && expected && (expected.space !== existing.space || expected.tab !== null && expected.tab !== existing.tab))
           return outcome('refused', 'overtaken', p);
         if (destination && (destination.space !== existing.space || destination.tab !== existing.tab))
           return outcome('refused', options.automatic ? 'overtaken' : 'This pane is already visible. Moving it to another tab is not supported.', p);

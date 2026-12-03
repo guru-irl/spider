@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
 import { dirname, join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing.js";
 import { getBrokerSocketPath, INTERCOM_PROTOCOL_NAME, INTERCOM_PROTOCOL_VERSION } from "../../../intercom/src/broker/paths.js";
 import { testTmpDir } from "../../../intercom/src/test-support.js";
@@ -32,6 +32,38 @@ it("uses a local sender's accent but hashes remote and invalid accents", () => {
   expect(draw({ ...local, accent: "#FF79C6" })).toContain(pill(accent));
   expect(draw({ ...local, accent: "#ff79c6\n" })).toContain(pill());
   expect(draw({ ...remote, accent } as RemoteSessionInfo)).toContain(pill());
+});
+
+it("draws an own-session card after Pi ends the session and retires its context", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = mkdtempSync(join(testTmpDir(), "accent-retired-"));
+  const host = createHostSessionFixture({ cwd, sessionId: "own-session", sessionName: "planner" });
+  let ended = false;
+  onTestFinished(async () => {
+    try { if (!ended) for (const stop of host.hooks.get("session_shutdown") ?? []) await stop({ reason: "quit" }, host.ctx); }
+    finally { rmSync(cwd, { recursive: true, force: true }); vi.unstubAllEnvs(); }
+  });
+  const renderers = new Map<string, MessageRenderer>();
+  Object.assign(host.pi, { registerMessageRenderer(name: string, render: MessageRenderer) { renderers.set(name, render); } });
+  Object.assign(host.ctx.ui, { theme, setTheme: () => ({ success: true }) });
+  host.ctx.sessionManager.getBranch = (() => [{ type: "custom", customType: "spider.accent", data: { accent: "cyan" } }]) as never;
+  spiderExtension(host.pi as never, hostUnitPorts);
+  for (const start of host.hooks.get("session_start") ?? []) {
+    await start({ reason: "startup" }, host.ctx);
+    // Later hooks read project config, and this fixture has no repository for it.
+    if ((host.pi as unknown as ExtensionAPI).getAllTools().some(tool => tool.name === "intercom")) break;
+  }
+  const draw = () => renderers.get("intercom_message")!({
+    details: { from: { ...local, id: "own-session" }, message: { id: "msg", timestamp: 0, content: { text: "hello" } } },
+  } as Parameters<MessageRenderer>[0], { expanded: false, outputPad: 1, keyText: () => "", keyHint: () => "" }, theme)!.render(80)[1];
+  const ownPill = renderIntercomPill(theme, "customMessageBg", "planner", {}, () => "#8be9fd").split(" planner ")[0] + " planner ";
+  expect(draw()).toContain(ownPill);
+  // Pi runs session_shutdown, then retires the context. It can still redraw the old
+  // transcript while /resume loads the next session, or during a signal quit.
+  ended = true;
+  for (const stop of host.hooks.get("session_shutdown") ?? []) await stop({ reason: "resume" }, host.ctx);
+  Object.defineProperty(host.ctx, "sessionManager", { get() { throw new Error("This extension ctx is stale after session replacement or reload."); } });
+  expect(draw()).toContain(" planner ");
 });
 
 it("paints calls, lists, and receipts from the live roster, then drops the tint on clear", async () => {

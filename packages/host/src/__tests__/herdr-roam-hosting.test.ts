@@ -1,4 +1,5 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { paths } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createParticipantAdmission, openAdmissionRuntime } from "../roam/readiness";
@@ -9,7 +10,7 @@ import { createReplica } from "@spider/db-core/testutil";
 import { createParticipantSupervisor } from "@spider/roam/participant-supervisor";
 import { DEFAULT_LIMITS, disabledIntercom } from "@spider/roam/contracts";
 import { assignInitialHome } from "@spider/roam/homes";
-import { registerAdmission } from "../roam/admission";
+import { createAdmissionPorts, registerAdmission } from "../roam/admission";
 import { SessionScheduler } from "../loop/index";
 import { createTimeMath } from "../loop/time-math";
 import { seedNewParticipant } from "@spider/roam/session-control";
@@ -203,6 +204,30 @@ it("box-local admission never overrides a foreign home", async () => {
   expect(global.db.prepare("SELECT machine_id FROM session_homes").get()).toEqual({ machine_id: HUB });
   await gate.close();
 }, 5000);
+
+it("names the configured machine when a resumed session is away", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const { global, input, config } = fixture();
+  const previousRoot = paths.globalRoot;
+  onTestFinished(() => { paths.globalRoot = previousRoot; });
+  paths.globalRoot = global.root;
+  mkdirSync(join(global.root, "roam"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(global.root, "roam/machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
+  writeFileSync(join(global.root, "roam/config.json"), JSON.stringify({ ...config, enabled: true, role: "hub", machineId: HUB,
+    peers: [{ machineId: BOX, alias: "build-box", node: "/node", pi: "/pi", cli: "/cli", core: "/hc", globalRoot: "/data" }] }), { mode: 0o600 });
+  const home = { sessionId: input.sessionId, machineId: BOX, epoch: 1, moveId: null, updatedAt: 1 };
+  const hooks = new Map<string, any>();
+  const gate = registerAdmission({ on(name: string, handler: unknown) { hooks.set(name, handler); } } as never, { ...createAdmissionPorts(),
+    v0Lookup: undefined, prepare: undefined, expectedEpoch: null, localMachine: async () => HUB, knownParticipant: () => true, warnOnce() {},
+    lock: async () => { throw new Error("must not lock"); },
+    async load() { return { home, states: [{ sessionId: input.sessionId, epoch: 1, state: "active", moveId: null, freezeSeq: null }],
+      origin: HUB, participating: true, captureSafe: true, unfinishedFreeze: false, initialConflict: false }; } });
+  try {
+    await hooks.get("session_start")({}, { cwd: input.cwd, sessionManager: { getSessionId: () => input.sessionId, getSessionFile: () => input.file } });
+    expect(gate.inspect()).toMatchObject({ kind: "blocked", home, blockers: [{ detail: "This session is at build-box. Run /spider roam doctor for details." }] });
+    expect(hooks.get("tool_call")()).toMatchObject({ block: true, reason: expect.stringContaining("build-box") });
+  } finally { await gate.close(); }
+});
 
 it("trigger fires once with hub absent after readiness and a restored session", async () => {
   vi.useFakeTimers(); vi.stubEnv("PI_SUBAGENT_CHILD", "0");

@@ -9,13 +9,13 @@
 // string via `text`; older handlers that only return `{ display, details }` degrade to a
 // JSON view of `details` (functional, ANSI-free) until they add a `text` field.
 
-import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
 import { capBytes } from '../../context/src/truncate.js';
 
 const ANSI = /\x1b\[[0-9;]*m/g;
 
 /** Repair model-facing history, including tool results persisted before this extension loaded. */
-export function repairBlankToolResults(messages: ContextEvent["messages"]): { messages: ContextEvent["messages"] } | undefined {
+export function repairBlankToolResults(messages: ContextWithSystemEvent["messages"]): { messages: ContextWithSystemEvent["messages"] } | undefined {
   try {
     let changed = false;
     const repaired = messages.map(message => {

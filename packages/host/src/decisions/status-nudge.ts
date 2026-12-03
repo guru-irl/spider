@@ -28,7 +28,7 @@ function restoreCheckpoint(session: DecisionSession, reportVersion: number): Che
 }
 
 export function installStatusNudge(
-  pi: Pick<ExtensionAPI, "on" | "appendEntry">,
+  pi: Pick<ExtensionAPI, "on" | "appendEntry" | "sendMessage">,
   ports: { active(): DecisionSession | undefined; minutes(): number; now(): number },
 ): () => void {
   let clock: Clock | undefined;
@@ -75,17 +75,21 @@ export function installStatusNudge(
       const state = activeClock();
       if (state) state.startedAt ??= ports.now();
     }),
-    pi.on("context_with_system", event => {
+    pi.on("turn_end", () => {
       const state = activeClock();
       if (!state || state.startedAt === undefined) return;
       const point = state.checkpoint;
       const activeMs = point.activeMs + (ports.now() - state.startedAt);
       if (activeMs - point.lastNudgeAtActiveMs < ports.minutes() * 60_000) return;
+      try {
+        // Keep the reminder in later prompts without starting another turn.
+        pi.sendMessage({ customType: "spider.status_nudge", content: STATUS_NUDGE, display: false }, { triggerTurn: false });
+      } catch {
+        // Admission can refuse the write. Leave the reminder due for the next turn boundary.
+        return;
+      }
       point.lastNudgeAtActiveMs = activeMs;
       state.dirty = true;
-      return { messages: [...event.messages, {
-        role: "custom", customType: "spider.status_nudge", content: STATUS_NUDGE, display: false, timestamp: Date.now(),
-      }] };
     }),
     pi.on("agent_end", () => {
       const state = activeClock();

@@ -1178,7 +1178,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const agentsUI = registerAgentsUI(pi as any);
   // Empty successful reads are valid. Repair errors without moving system updates.
   pi.on("context_with_system", (event: unknown) => {
-    if (!ordinaryWorkAllowed()) return undefined;
+    // Repair is read-only and must preserve the same prefix when admission changes.
     try { return repairBlankToolResults((event as ContextWithSystemEvent)?.messages ?? []); }
     catch { return undefined; }
   });

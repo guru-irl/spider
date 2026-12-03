@@ -431,7 +431,7 @@ it("leaves the legacy receipt alone when target metadata is absent or invalid", 
   const content = [{ type: "text", text: "Message sent to legacy-id" }];
   const valid = { machine: null, name: "lark", id: "12345678-9abc" };
   for (const target of [undefined, [], { name: "lark" }, { ...valid, id: 1 }, { ...valid, id: "" },
-    { ...valid, machine: "relay\u009b" }, { ...valid, name: "bad\nname" }, { ...valid, id: "123\t45678" }]) {
+    { ...valid, machine: "\u009brelay.invalid" }, { ...valid, name: "bad\nname" }, { ...valid, id: "123\t45678" }]) {
     expect(result(tool, { content, details: { target } }, "send")).toBe("✓  Message sent to legacy-id");
   }
 });

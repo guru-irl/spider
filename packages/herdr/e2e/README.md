@@ -20,11 +20,11 @@ The `Herdr headless stories` workflow accepts a `stories` input for manual runs.
 gh workflow run herdr-stories.yml --ref <branch> -f stories=R04
 ```
 
-Separate multiple story IDs with commas. Leave `stories` empty to run R18, R18-return, R10, R11, R19, and R24. R04 explicitly checks v0 hosting across a core restart. R12 remains selectable by ID but is outside the default set because of a known late-reply race. A preparation job installs dependencies and builds once, verifies the pinned Linux core, and shares the build with up to two story jobs. Each job runs its list in one invocation. A job downloads the pinned compatibility package only if its list includes a story from `legacyIntercom.stories`. The harness requires an owned `hc` executable rather than a symbolic link. On failure, download `herdr-headless-failures-<story>` and extract `e2.tar.gz`. The archive contains the group's runner log and individual story reports.
+Separate multiple story IDs with commas. Leave `stories` empty to run R18, R18-return, R10, R11, R19, and R24. R04 explicitly checks v0 hosting across a core restart. R12 remains selectable by ID but is outside the default set because of a known late-reply race. A preparation job installs dependencies and builds once, verifies the pinned Linux core, and shares the build with up to two story jobs. Each job runs its list in order, with a separate runner invocation for each story. R24-latency runs in its own job when requested. A job downloads the pinned compatibility package only if its list includes a story from `legacyIntercom.stories`. The harness requires an owned `hc` executable rather than a symbolic link. On failure, download `herdr-headless-failures-<story>` and extract `e2.tar.gz`. The archive contains only that story's invocation directory, including its runner log and reports. The job summary lists each story's outcome.
 
-The preparation job has a five-minute limit. Initial measured limits use a successful job time plus 40 seconds, rounded up to a minute. Unmeasured jobs retain the five-minute limit. Later near-limit runs require investigation, not an automatic limit increase. The job limits are in `controls/ci-stories.json`.
+The preparation job has a five-minute limit. `controls/ci-stories.json` sets each story's limit and defaults to five minutes for unlisted stories. A one-story job keeps that limit and reserves 20 seconds for shutdown and uploads. Group jobs reserve more time as the story count grows.
 
-The workflow sets an absolute runner deadline twenty seconds before the job limit, measured from the first job step. When the story step starts, the workflow caps that deadline at twenty seconds before the step limit. On expiry, the runner writes `deadline.json` before terminating unfinished command groups. Final cleanup and reconciliation share at most ten seconds, leaving ten seconds for failure archive and upload. An exhausted cleanup budget writes `cleanup-deadline.json` and reports cleanup as unproved. The independent watchdog retains responsibility for unfinished cleanup. The optional `deadline-seconds` dispatch input can shorten the runner deadline, never extend it.
+The first job step records the start time, before checkout. Each story's runner deadline is the earlier of the job's reserved cutoff and the story's own limit minus 20 seconds, measured from the call's start. On expiry, the runner writes `deadline.json` before terminating unfinished command groups. Final cleanup and reconciliation share at most ten seconds beyond the deadline. An exhausted cleanup budget writes `cleanup-deadline.json` and reports cleanup as unproved. The independent watchdog retains responsibility for unfinished cleanup. Failure archives upload before evidence.
 
 The workflow exercises the packed extension and real, isolated local cores without a display. It does not certify the native app, native windows, SSH, or real remote machines. R14local needs separately supplied local fixtures.
 
@@ -45,8 +45,6 @@ The script checks out the revision pinned in `controls/ci-stories.json`, runs `n
 Run `-f stories=R22` in Linux CI to test direct delivery between owned cores and offline replay on an ordinary local broker. R22 checks that a missing route or a stale home cannot deliver, and that losing the reply to a successful delivery does not cause a resend. It uses one worker and the existing five-minute limit. R22 is excluded from all defaults. Download `herdr-headless-evidence-R22` or `herdr-headless-evidence-R19` after a successful run.
 
 Run `-f stories=R20` in Linux CI to test the packaged `roam stop`, `roam start`, and `roam stop --now` commands. R20 uses two owned cores and cuts only the route between them. It checks that Stop persists across two supervisor passes, Start preserves the transcript and checkout, a detached job delays exit confirmation, and reconnect confirms Stop without another mutation. R20 uses one worker and the existing five-minute limit. It is excluded from the default CI matrix, the headless profile, and `--task roam`.
-
-The workflow sets an absolute overall runner deadline before checkout. It reserves 20 seconds from the job limit for cleanup and failure uploads. When that deadline expires, the runner writes `deadline.json` in the failure archive and marks the selected stories failed. A step or job timeout can still stop the process before it writes those files.
 
 To shorten a manual run without increasing its limit, pass `-f deadline-seconds=30` with the dispatch command. The input must be a positive number no greater than the computed runner allowance. Story-specific waits do not extend the overall deadline.
 
@@ -144,7 +142,7 @@ Selection is dynamic by tier and ID. `--story S52,S54` and `--task setup|remote|
 
 ## Run relocation and admission stories
 
-Run R10 in the GitHub Linux headless workflow. The workflow runs one story per job and builds and packs the release before this command:
+Run R10 in the GitHub Linux headless workflow. The preparation job builds the release, and each story invocation packs it using this command:
 
 ```sh
 npm run test:herdr:e2e -- --built --tier headless --story R10

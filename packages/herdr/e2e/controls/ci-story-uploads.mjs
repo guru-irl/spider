@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { complete } from '../../../../scripts/herdr-e2e.mjs';
+import { isRunDirectory, outcomesRoot, parseStoryList, reportRoot, storyRunRoots } from './ci-story-group.mjs';
 
 const successOnly = new Set(['R19', 'R22', 'H-relay-poll']);
-const archive = '.spider/scratch/herdr-ci/e2.tar.gz';
-const reportRoot = '.spider/scratch/e2';
-const actionRoot = '.spider/scratch/herdr-ci/uploads';
+const ciRoot = '.spider/scratch/herdr-ci';
+const notCancelled = '${{ !cancelled() }}';
 const upload = (kind, id, path, ifMissing, retention) => ({
   name: `Upload ${id} ${kind}`,
   uses: 'actions/upload-artifact@v4',
@@ -17,67 +17,83 @@ const upload = (kind, id, path, ifMissing, retention) => ({
   },
 });
 
-export function storyUploadSteps(stories, outcome, jobStatus, reports = []) {
-  const evidence = [], failures = [];
-  let haveFailure = false;
-  const ran = outcome === 'success' || outcome === 'failure';
-  // Without an attributed failure, a nonzero runner exit is a group failure.
-  const attributed = outcome === 'failure' && stories.some(id => !complete(reports, [id]));
-  for (const [index, id] of stories.entries()) {
-    const passed = outcome === 'success' || (attributed && complete(reports, [id]));
-    const failed = ran ? !passed : jobStatus === 'failure';
-    haveFailure ||= failed;
-    const evidenceId = `evidence-${index}`;
-    const collect = ran && ((passed && successOnly.has(id)) || id === 'R23' || id.startsWith('R24'));
-    if (collect) {
-      evidence.push({ ...upload('evidence', id, `${reportRoot}/*/stories/${id}.json\n${reportRoot}/_evidence/${id}/`,
-        passed ? 'error' : 'warn', id === 'R23' ? 3 : 7), id: evidenceId, if: '${{ !cancelled() }}' });
-    }
-    if (failed || collect) {
-      failures.push({ ...upload('failures', id, archive, 'ignore'),
-        if: failed ? '${{ !cancelled() }}' : `\${{ !cancelled() && steps.${evidenceId}.outcome == 'failure' }}` });
-    }
-  }
-  if (!failures.length) return [];
-  // GitHub cannot loop a uses step. Build one local composite with the exact
-  // artifact names, and archive e2 once for all stories that need it.
-  const archiveIf = haveFailure ? '${{ !cancelled() }}' : '${{ !cancelled() && failure() }}';
-  return [...evidence, {
-    name: 'Archive failure artifacts', if: archiveIf, shell: 'bash',
-    run: `if [ -d "${reportRoot}" ]; then\n  mkdir -p .spider/scratch/herdr-ci\n  tar --ignore-failed-read -czf "${archive}" -C .spider/scratch e2\nfi`,
-  }, ...failures];
+function readJson(file) {
+  try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return undefined; }
 }
 
-function readReports() {
-  try {
-    // The restored build does not include e2 records. Each job runs the
-    // story runner once, and its invocation folder has a six-digit hex name.
-    const runs = readdirSync(reportRoot, { withFileTypes: true }).filter(entry => entry.isDirectory() && /^[\da-f]{6}$/.test(entry.name));
-    if (runs.length === 1) {
-      const reports = JSON.parse(readFileSync(`${reportRoot}/${runs[0].name}/matrix.json`, 'utf8'));
-      if (Array.isArray(reports) && reports.every(row => row && typeof row.id === 'string')) return reports;
-    }
-  } catch {
-    // Assembly may fail before the runner writes the matrix, or the job may
-    // lose the worker during its last write. Keep the existing failure archive.
+function readStoryResults(cwd, env) {
+  const stories = parseStoryList(env.STORIES);
+  const directory = join(cwd, reportRoot);
+  let runs = [];
+  try { runs = readdirSync(directory, { withFileTypes: true }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  // The shared build contains no runner roots. Each job has a fresh checkout
+  // and calls each ID once; ambiguous or incomplete invocations don't match.
+  const invocations = runs.filter(entry => entry.isDirectory() && isRunDirectory(entry.name))
+    .map(({ name }) => [name, readJson(join(directory, name, 'invocation.json'))]);
+  const roots = storyRunRoots(stories, invocations);
+  const ran = env.STORY_OUTCOME === 'success' || env.STORY_OUTCOME === 'failure';
+  return stories.map(id => {
+    const root = roots.get(id);
+    if (!ran) return { id, root, failed: env.JOB_STATUS === 'failure', ran, status: 'not run (setup)' };
+    const matrix = root && readJson(join(directory, root, 'matrix.json'));
+    const rows = Array.isArray(matrix) ? matrix.filter(row => row?.id === id) : [];
+    const outcome = readJson(join(cwd, outcomesRoot, `${id}.json`))?.passed;
+    let status;
+    if (!root) status = 'failed (no run root)';
+    else if (rows.length !== 1) status = 'failed (no unique matrix row)';
+    else if (!complete(rows, [id])) {
+      status = rows[0].result === 'blocked' ? 'failed (blocked)' : 'failed (see matrix)';
+    } else if (outcome === false) status = 'failed (runner exited nonzero)';
+    else if (outcome !== true) status = 'failed (no runner exit record)';
+    else status = rows[0].result;
+    return { id, root, failed: status.startsWith('failed'), ran, status };
+  });
+}
+
+function failureSteps(id, root, condition) {
+  if (!root) return []; // No archive exists; never substitute a sibling's.
+  const directory = `${ciRoot}/${id}`, archive = `${directory}/e2.tar.gz`;
+  return [{
+    name: `Archive ${id} failure`, if: condition, shell: 'bash',
+    run: `mkdir -p ${directory}\ntar --ignore-failed-read -czf ${archive} -C .spider/scratch e2/${root}`,
+  }, { ...upload('failures', id, archive, 'ignore'), if: condition }];
+}
+
+export function writeUploadAction({ cwd, env }) {
+  const failures = [], evidence = [], fallbacks = [];
+  for (const [index, { id, root, failed, ran }] of readStoryResults(cwd, env).entries()) {
+    if (failed) failures.push(...failureSteps(id, root, notCancelled));
+    if (!ran || !((!failed && successOnly.has(id)) || id === 'R23' || id.startsWith('R24'))) continue;
+    const evidenceId = `evidence-${index}`;
+    const storyReport = root ? `${reportRoot}/${root}/stories/${id}.json\n` : '';
+    evidence.push({ ...upload('evidence', id, `${storyReport}${reportRoot}/_evidence/${id}/`,
+      failed ? 'warn' : 'error', id === 'R23' ? 3 : 7), id: evidenceId, if: notCancelled });
+    if (!failed) fallbacks.push(...failureSteps(id, root, `\${{ !cancelled() && steps.${evidenceId}.outcome == 'failure' }}`));
   }
-  console.warn('No complete story matrix; collect failure artifacts for the whole group.');
-  return [];
+  const steps = [...failures, ...evidence, ...fallbacks];
+  if (!steps.length) return;
+  const actionRoot = join(cwd, ciRoot, 'uploads');
+  mkdirSync(actionRoot, { recursive: true });
+  writeFileSync(join(actionRoot, 'action.yml'), JSON.stringify({
+    name: 'Upload headless story artifacts', description: 'Publish evidence and failures by story ID',
+    runs: { using: 'composite', steps },
+  }), { flag: 'wx' });
+  appendFileSync(env.GITHUB_OUTPUT, 'ready=true\n');
+}
+
+export function writeStorySummary({ cwd, env }, annotate = console.log) {
+  const results = readStoryResults(cwd, env);
+  appendFileSync(env.GITHUB_STEP_SUMMARY, [
+    '## Headless stories', '', '| Story | Outcome |', '| --- | --- |',
+    ...results.map(({ id, status }) => `| ${id} | ${status} |`), '',
+  ].join('\n'));
+  const failed = results.filter(result => result.failed).map(result => result.id);
+  if (failed.length) annotate(`::error::Failed headless stories: ${failed.join(', ')}`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { STORIES, STORY_OUTCOME, JOB_STATUS, GITHUB_OUTPUT } = process.env;
-  const stories = STORIES?.split(',') ?? [];
-  if (!stories.length || new Set(stories).size !== stories.length || stories.some(id => !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(id))) {
-    throw new Error('Invalid upload story list');
-  }
-  const steps = storyUploadSteps(stories, STORY_OUTCOME, JOB_STATUS, STORY_OUTCOME === 'failure' ? readReports() : []);
-  if (steps.length) {
-    mkdirSync(actionRoot, { recursive: true });
-    writeFileSync(`${actionRoot}/action.yml`, JSON.stringify({
-      name: 'Upload headless story artifacts', description: 'Publish evidence and failures by story ID',
-      runs: { using: 'composite', steps },
-    }), { flag: 'wx' });
-    appendFileSync(GITHUB_OUTPUT, 'ready=true\n');
-  }
+  const options = { cwd: process.cwd(), env: process.env };
+  if (process.argv[2] === '--summary') writeStorySummary(options);
+  else writeUploadAction(options);
 }

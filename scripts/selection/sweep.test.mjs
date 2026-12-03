@@ -4,8 +4,31 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { git } from './select.mjs';
+import { git, selectTests } from './select.mjs';
 import * as sweep from './sweep.mjs';
+
+test('reuses package rule matches without sharing them across inventories', { timeout: 5000 }, async () => {
+  const testPatternCache = new WeakMap();
+  const [first, second] = ['a', 'b'].map(id => `packages/example/src/${id}.test.ts`);
+  const record = { result: 'passed', reads: [], unresolved: [], ms: 1 };
+  const select = (inventory, file, cache) => selectTests({
+    head: 'head', inventory, changes: [{ file, status: 'M' }], testPatternCache: cache,
+    map: { files: [], tests: Object.fromEntries(inventory.map(test => [test, record])) },
+  });
+  const [pathA, pathB] = ['guide-a', 'guide-b'].map(name => `packages/example/skills/${name}.md`);
+  const inventory = [first];
+  await select(inventory, pathA, testPatternCache);
+  const matches = testPatternCache.get(inventory);
+  const entry = [...matches.values()].find(tests => tests.includes(first));
+  assert.ok(entry, 'the resolved package rule is cached');
+  const cached = await select(inventory, pathB, testPatternCache);
+  assert.deepEqual(cached, await select(inventory, pathB));
+  assert.ok([...matches.values()].includes(entry), 'the second input reused the cached matches');
+  const other = [second];
+  const otherResult = await select(other, pathB, testPatternCache);
+  assert.ok(otherResult.selected[second]?.some(reason => reason.startsWith('skills:')));
+  assert.deepEqual(otherResult, await select(other, pathB));
+});
 
 test('reports a tracked input when its quoting test was not selected', { timeout: 5000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), 'named-input-sweep-'));

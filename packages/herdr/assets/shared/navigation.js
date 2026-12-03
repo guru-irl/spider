@@ -208,6 +208,7 @@ function leftoverHomeMachines(feeds, homes, localCoreId, terminals) {
   for (const feed of feeds) {
     const { address, coreId } = feed.owner.terminal;
     if (coreId !== localCoreId || address.includes('/')) continue;
+    // Any live feed on this address keeps the row local, even if its heartbeat is stale.
     if (feed.lifecycle === 'live') { live.add(address); continue; }
     const prior = closed.get(address);
     if (!prior || feed.updatedAt > prior.updatedAt) {

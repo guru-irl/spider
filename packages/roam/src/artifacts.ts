@@ -183,6 +183,8 @@ export async function stageArtifact(
 
 export interface TransferPorts {
   transport: Transport; journal: Journal; limits: Limits; root: string; operationId?: string;
+  /** Use the reserved local hub transfer slot, without changing the wire. */
+  movePriority?: boolean;
 }
 export interface ArtifactRequestPorts { store: StagingStore; journal: Journal; machineId: string; limits: Limits }
 type ArtifactAction = "begin" | "page" | "manifest" | "missing" | "chunk" | "assemble";
@@ -444,14 +446,13 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
       return outcome(0, "complete", id, returnedFile(reply, header, peer));
     }
     rootKey = resolve(ports.root);
-    if (!peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
+    if (!ports.movePriority && !peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
       return outcome(3, "Artifact transfer is waiting for a peer slot", id);
     }
     phase = "source";
-    releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency);
+    releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency, ports.movePriority);
     if (!releaseLease) return outcome(3, "Artifact transfer is waiting for a peer slot", id);
-    addActivePeer(rootKey, peer.machineId);
-    acquired = true;
+    if (!ports.movePriority) { addActivePeer(rootKey, peer.machineId); acquired = true; }
     if (!savedLayout) {
       const current = ports.journal.read(id).find(row => row.action === "layout")?.result;
       if (current && JSON.stringify(parseArtifactLayout(current)) !== JSON.stringify(layout))
@@ -591,13 +592,13 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
       return outcome(0, "complete", id, expectedFile);
     }
     rootKey = resolve(ports.root);
-    if (!peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
+    if (!ports.movePriority && !peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
       return outcome(3, "Artifact transfer is waiting for a peer slot", id);
     }
     phase = "local";
-    releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency);
+    releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency, ports.movePriority);
     if (!releaseLease) return outcome(3, "Artifact transfer is waiting for a peer slot", id);
-    addActivePeer(rootKey, peer.machineId); acquired = true;
+    if (!ports.movePriority) { addActivePeer(rootKey, peer.machineId); acquired = true; }
     phase = "remote";
     const resolveMs = Math.min(ports.limits.fileMs, Math.max(0, Math.floor(deadline - performance.now())));
     if (resolveMs <= 0) throw new TransferPending("Artifact transfer deadline expired");

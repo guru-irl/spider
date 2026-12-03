@@ -61,7 +61,7 @@ type _AgentPorts = Assert<Equal<AgentPorts, {
 }>>;
 type _StorePort = Assert<Equal<StorePort, {
   list(peer: MachineId): readonly StoreKey[]; cursor(key: StoreKey, machine: MachineId, stream: string): number;
-  accept(key: StoreKey, artifact: BatchArtifact, beforeApply?: () => void): Promise<ApplyReceipt>;
+  accept(key: StoreKey, artifact: BatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
   export(key: StoreKey, after: number, targetBytes: number, batchId: string): Promise<BatchArtifact>;
 }>>;
 type _SyncService = Assert<Equal<SyncService, {

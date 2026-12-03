@@ -46,7 +46,7 @@ export interface SyncAdapter extends SyncService {
   requestPeerSync(machineId: string): void;
 }
 type Remaining = () => number;
-type CutExchange = { cut: StoreCut; remaining: Remaining; move?: MoveSyncOptions };
+type MoveExchange = { kind: "global" } | { kind: "cut"; cut: StoreCut; remaining: Remaining; move?: MoveSyncOptions };
 class SyncFailure extends Error {
   readonly code: 1 | 2 | 3;
   readonly operationId: string | null;
@@ -65,22 +65,64 @@ function outcome(code: 0 | 1 | 2 | 3, reason: string, operationId: string, value
 }
 function discard(file: string): void { if (existsSync(file)) unlinkSync(file); }
 
-// Adapters for the same catalog serialize exchanges that share pending batches and artifacts.
-const peerQueues = new Map<string, Promise<void>>();
-function withPeerQueue<T>(globalDb: Db, machineId: string, work: () => Promise<T>): Promise<T> {
-  const key = JSON.stringify([globalDb.raw.name, machineId]);
-  const previous = peerQueues.get(key) ?? Promise.resolve();
-  const task = previous.then(work);
-  const tail = task.then(() => {}, () => {});
-  peerQueues.set(key, tail);
-  void tail.then(() => { if (peerQueues.get(key) === tail) peerQueues.delete(key); });
-  return task;
+type SyncSlots = { active: number; capacity: number };
+type QueuedSync = { machineId?: string; slots: SyncSlots; run(): Promise<void> };
+type SyncAdmission = { background: SyncSlots; machineId?: string } | { background?: never; machineId: string };
+type CatalogQueue = {
+  active: number;
+  activePeers: Set<string>;
+  moveSlots: SyncSlots;
+  moves: QueuedSync[];
+  background: QueuedSync[];
+};
+// Adapters for the same catalog share pending batches and artifacts. Claim a
+// peer only when its work also has a slot, so a queued round cannot block a move.
+const catalogQueues = new Map<string, CatalogQueue>();
+function pumpSyncQueue(key: string, queue: CatalogQueue): void {
+  const blockedPeers = new Set(queue.activePeers);
+  const blockedBackground = new Set<SyncSlots>();
+  for (const jobs of [queue.moves, queue.background]) {
+    for (let i = 0; i < jobs.length;) {
+      const job = jobs[i], { machineId, slots } = job;
+      const peerBlocked = machineId !== undefined && blockedPeers.has(machineId);
+      // Even if this job can't start, a later job for this peer can't pass it.
+      if (machineId !== undefined) blockedPeers.add(machineId);
+      // Keep each adapter's background FIFO, including while its head waits for a move.
+      if (peerBlocked && jobs === queue.background) blockedBackground.add(slots);
+      if (peerBlocked || blockedBackground.has(slots) || slots.active >= slots.capacity) { i++; continue; }
+      jobs.splice(i, 1);
+      slots.active++;
+      queue.active++;
+      if (machineId !== undefined) queue.activePeers.add(machineId);
+      void job.run().finally(() => {
+        if (machineId !== undefined) queue.activePeers.delete(machineId);
+        slots.active--;
+        queue.active--;
+        pumpSyncQueue(key, queue);
+      });
+    }
+  }
+  if (!queue.active && !queue.moves.length && !queue.background.length) catalogQueues.delete(key);
+}
+function queueSync<T>(globalDb: Db, work: () => Promise<T>, { background, machineId }: SyncAdmission): Promise<T> {
+  const key = globalDb.raw.name;
+  let queue = catalogQueues.get(key);
+  if (!queue) {
+    queue = { active: 0, activePeers: new Set(), moveSlots: { active: 0, capacity: 1 }, moves: [], background: [] };
+    catalogQueues.set(key, queue);
+  }
+  const slots = background ?? queue.moveSlots;
+  const jobs = background ? queue.background : queue.moves;
+  return new Promise<T>((resolve, reject) => {
+    jobs.push({ machineId, slots, run: () => Promise.resolve().then(work).then(resolve, reject) });
+    pumpSyncQueue(key, queue);
+  });
 }
 
 export function createSync(ports: SyncPorts): SyncAdapter {
   const { config, stores, globalDb, transport, journal, clock } = ports;
   const syncRoot = () => ports.stagingRoot ?? defaultStagingRoot();
-  let running = false, active = 0;
+  let running = false;
   const inFlight = new Map<string, Promise<readonly Outcome<ApplyReceipt>[]>>();
   const scopedInFlight = new Set<Promise<unknown>>();
   async function trackScopedSync<T>(task: Promise<T>): Promise<T> {
@@ -90,13 +132,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   }
   const timers = new Map<string, () => void>();
   const requested = new Set<string>();
-  const queue: (() => void)[] = [];
-  const capacity = Math.min(2, config.limits.peerConcurrency);
-  async function slot<T>(work: () => Promise<T>): Promise<T> {
-    if (active >= capacity) await new Promise<void>(resolve => queue.push(resolve));
-    else active++;
-    try { return await work(); } finally { const next = queue.shift(); if (next) next(); else active--; }
-  }
+  const backgroundSlots = { active: 0, capacity: Math.min(2, config.limits.peerConcurrency) };
   function record(id: string, action: string, result: JsonObject): void {
     try { journal.record(id, action, result); }
     catch { throw new SyncFailure(3, "Operation journal result is pending reconciliation", id); }
@@ -218,9 +254,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       delete state.pending[name];
     });
   }
-  function discardPending(peer: Peer, pending: PendingBatch): void {
+  function discardPending(peer: Peer, pending: PendingBatch, movePriority: boolean): void {
     const root = syncRoot();
-    const release = acquireTransferLease(root, peer.machineId, config.limits.peerConcurrency);
+    const release = acquireTransferLease(root, peer.machineId, config.limits.peerConcurrency, movePriority);
     if (!release) throw new SyncFailure(3, "Superseded artifact cleanup is waiting for a peer slot", pending.id);
     try {
       if (existsSync(`${root}/incoming/${peer.machineId}/quota.db`)) {
@@ -237,13 +273,15 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       releaseJournalArtifact(journal, pending.id);
     } finally { release(); }
   }
-  async function supersededPull(peer: Peer, pending: PendingBatch, value: JsonObject, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
+  async function supersededPull(peer: Peer, pending: PendingBatch, value: JsonObject, movePriority: boolean, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
     const descriptor = value.artifact;
     if (object(descriptor) && typeof descriptor.sha256 === "string")
       await remote(peer, "release-export", { exportId: pending.id, sha256: descriptor.sha256 }, `release-${pending.id}`, remaining, move);
-    discardPending(peer, pending); complete(peer, "pull", pending);
+    discardPending(peer, pending, movePriority); complete(peer, "pull", pending);
   }
-  async function pull(peer: Peer, key: StoreKey, results: Outcome<ApplyReceipt>[], exchange?: CutExchange) {
+  async function pull(peer: Peer, key: StoreKey, results: Outcome<ApplyReceipt>[], moveExchange?: MoveExchange) {
+    const movePriority = moveExchange !== undefined;
+    const exchange = moveExchange?.kind === "cut" ? moveExchange : undefined;
     const remaining = exchange?.remaining;
     const move = exchange?.move && { ...exchange.move.fence, storeKey: key };
     let info = await remote(peer, "inventory", { storeKey: key }, undefined, remaining, move); handshake(info, peer);
@@ -272,7 +310,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const candidate = { header, file: "", sha256: object(value.artifact) ? value.artifact.sha256 as string : "", byteLength: object(value.artifact) ? value.artifact.byteLength as number : 0 };
       const currentReceipt = () => (stores as Partial<StoreAdapter>).receipt?.(key, candidate) ?? null;
       if (stores.cursor(key, peer.machineId, header.senderStream) !== pending.after && !currentReceipt()) {
-        await supersededPull(peer, pending, value, remaining, move); continue;
+        await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
       }
       if (header.count === 0) {
         if (value.artifact !== null) throw new SyncFailure(1, "Invalid empty export");
@@ -291,17 +329,17 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         let file = journal.read(receiptId).find(row => row.action === "staged")?.result.file;
         if (typeof file !== "string") {
           const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
-          const pulled = await pullArtifact(peer, artifact, { transport, journal, limits, root: syncRoot(), operationId: `pull-${pending.id}` });
+          const pulled = await pullArtifact(peer, artifact, { transport, journal, limits, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority });
           if (pulled.code !== 0 || !pulled.value) throw new SyncFailure(pulled.code || 3,
             syncArtifactFailureReason(pulled.reason, "Artifact pull is pending"), pulled.operationId);
           file = pulled.value.file;
           record(receiptId, "staged", { file });
         }
         remaining?.(); assertNotRevoked(peer);
-        try { receipt = await stores.accept(key, { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength }, exchange?.move?.beforeAccept); }
+        try { receipt = await stores.accept(key, { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength }, exchange?.move?.beforeAccept, movePriority); }
         catch (error) {
           if (!(error instanceof CursorMismatchError) || stores.cursor(key, peer.machineId, header.senderStream) === pending.after || currentReceipt()) throw error;
-          await supersededPull(peer, pending, value, remaining, move); continue;
+          await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
         }
         if (!receiptMatches({ ...receipt }, header, artifact.sha256)) throw new SyncFailure(1, "Invalid committed local receipt");
         record(receiptId, "done", { value: { ...receipt } });
@@ -318,7 +356,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       throw new SyncFailure(3, "Move receiver cursor read-back is below the cut");
   }
   async function push(peer: Peer, key: StoreKey, results: Outcome<ApplyReceipt>[],
-    observe: (key: StoreKey, stream: string, through: number) => void, exchange?: CutExchange) {
+    observe: (key: StoreKey, stream: string, through: number) => void, moveExchange?: MoveExchange) {
+    const movePriority = moveExchange !== undefined;
+    const exchange = moveExchange?.kind === "cut" ? moveExchange : undefined;
     const remaining = exchange?.remaining;
     const move = exchange?.move && { ...exchange.move.fence, storeKey: key };
     remaining?.();
@@ -341,7 +381,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (cursor !== pending.after && !(object(prior) && receiptMatches(prior, batch.header, batch.sha256))) {
         const committed = await remote(peer, "receipt", { storeKey: key, sourceMachine: config.machineId, batchId: pending.id }, undefined, remaining, move);
         if (committed.pending === true) {
-          discardPending(peer, { ...pending, batch }); complete(peer, "push", pending); continue;
+          discardPending(peer, { ...pending, batch }, movePriority); complete(peer, "push", pending); continue;
         }
         if (!receiptMatches(committed, batch.header, batch.sha256)) throw new SyncFailure(1, "Conflicting peer apply receipt");
       }
@@ -362,7 +402,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
       const wire = move ? { ...transport, exec: (peer: Peer, argv: readonly string[], options: import("./contracts").CallOptions) =>
         transport.exec(peer, argv, { ...options, move }) } : transport;
-      const transfer = await transferArtifact(peer, manifest, { transport: wire, journal, limits, root: syncRoot(), operationId: `send-${pending.id}` });
+      const transfer = await transferArtifact(peer, manifest, { transport: wire, journal, limits, root: syncRoot(), operationId: `send-${pending.id}`, movePriority });
       if (transfer.code !== 0) throw new SyncFailure(transfer.code,
         syncArtifactFailureReason(transfer.reason, "Artifact push is pending"), transfer.operationId);
       const value = await remote(peer, "import", { storeKey: key, sourceMachine: config.machineId, transferId: `send-${pending.id}`,
@@ -533,7 +573,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     }).immediate(); } catch { /* Missing diagnostic cleanup never blocks synchronization. */ }
     localUngathered = [];
     listStoreKeys(globalDb, { onUngathered: store => localUngathered.push(store) });
-    const round = Promise.all(config.peers.map(peer => slot(async () => {
+    const round = Promise.all(config.peers.map(peer => queueSync(globalDb, async () => {
       if (ports.revocationDb && syncHandshake(ports.revocationDb, peer.machineId).kind === "retire-only") return [peer.machineId, new Error("peer-revoked")] as const;
       try {
         const discovery = await remote(peer, "stores", {}); handshake(discovery, peer);
@@ -544,14 +584,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         updatePeerState(peer, state => { state.pulled = false; state.readablePulled = false; });
         return [peer.machineId, error instanceof Error ? error : new Error("Peer inventory refused")] as const;
       }
-    }))).then(rows => new Map<string, JsonObject | Error>(rows));
+    }, { background: backgroundSlots }))).then(rows => new Map<string, JsonObject | Error>(rows));
     inventoryRound = round;
     return round;
   }
   function run(peer: Peer): Promise<readonly Outcome<ApplyReceipt>[]> {
     const existing = inFlight.get(peer.machineId); if (existing) return existing;
     const inventories = gatherInventories();
-    const task = inventories.then(() => withPeerQueue(globalDb, peer.machineId, () => slot(() => peerSync(peer, inventories)))).then(async results => {
+    const task = inventories.then(() => queueSync(globalDb, () => peerSync(peer, inventories), { background: backgroundSlots, machineId: peer.machineId })).then(async results => {
       await ports.onPeerSync?.(peer, results);
       return results;
     }).finally(() => {
@@ -591,11 +631,12 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     async syncGlobal(peer) {
       if (!config.enabled || config.role !== "hub" || !config.peers.some(row => row.machineId === peer.machineId))
         throw new SyncFailure(1, "Global publication requires an enabled hub and enrolled peer");
-      await trackScopedSync(withPeerQueue(globalDb, peer.machineId, () => slot(async () => {
+      await trackScopedSync(queueSync(globalDb, async () => {
         const results: Outcome<ApplyReceipt>[] = [];
-        await pull(peer, "global", results);
-        await push(peer, "global", results, () => {});
-      })));
+        const publication = { kind: "global" } as const;
+        await pull(peer, "global", results, publication);
+        await push(peer, "global", results, () => {}, publication);
+      }, { machineId: peer.machineId }));
     },
     async syncMoveCuts(peer, direction, cuts, move) {
       if (!config.enabled || config.role !== "hub") throw new SyncFailure(1, "Hub synchronization is disabled");
@@ -618,11 +659,11 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         if (!Number.isSafeInteger(ms) || ms <= 0) throw new SyncFailure(3, "Move transfer deadline expired");
         return ms;
       };
-      const task = withPeerQueue(globalDb, enrolled.machineId, () => slot(async () => {
+      const task = queueSync(globalDb, async () => {
         remaining(); assertNotRevoked(enrolled);
         const results: Outcome<ApplyReceipt>[] = [];
         for (const cut of saved) {
-          const exchange = { cut, remaining, move };
+          const exchange = { kind: "cut", cut, remaining, move } as const;
           if (direction === "pull") await pull(enrolled, cut.key, results, exchange);
           else await push(enrolled, cut.key, results, () => {}, exchange);
         }
@@ -634,7 +675,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         }
         remaining();
         return saved;
-      }));
+      }, { machineId: enrolled.machineId });
       const tracked = trackScopedSync(task);
       let timer: ReturnType<typeof setTimeout> | undefined;
       const expired = new Promise<never>((_resolve, reject) => {

@@ -279,10 +279,11 @@ function lockTransferDatabase(directory: string, name: string): ReturnType<typeo
   }
 }
 function releaseTransferDatabase(db: ReturnType<typeof openDb>): void { try { db.exec("ROLLBACK"); } finally { db.close(); } }
-export function acquireSweepLease(root: string, maximum: number): (() => void) | null {
+export function acquireSweepLease(root: string, maximum: number, includeMoveSlot = false): (() => void) | null {
   if (!Number.isSafeInteger(maximum) || maximum < 1) throw new Error("Invalid sweep lease");
   const directory = transferLockRoot(root); privateDirectory(root); privateDirectory(directory);
   const names = new Set(Array.from({ length: maximum }, (_, index) => `slot-${index}`));
+  if (includeMoveSlot) names.add("slot-move");
   for (const file of readdirSync(directory)) if (/^slot-[0-9]+\.db$/.test(file)) names.add(file.slice(0, -3));
   const held: ReturnType<typeof openDb>[] = [];
   const release = () => { for (const db of held.splice(0).reverse()) releaseTransferDatabase(db); };
@@ -296,7 +297,7 @@ export function acquireSweepLease(root: string, maximum: number): (() => void) |
   } catch (error) { release(); throw error; }
 }
 /** Hold a peer and one global slot until the transfer is no longer in flight. */
-export function acquireTransferLease(root: string, peer: string, maximum: number): (() => void) | null {
+export function acquireTransferLease(root: string, peer: string, maximum: number, movePriority = false): (() => void) | null {
   if (!isMachineId(peer) || !Number.isSafeInteger(maximum) || maximum <= 0) throw new Error("Invalid transfer lease");
   const directory = transferLockRoot(root);
   privateDirectory(root); privateDirectory(directory);
@@ -306,7 +307,8 @@ export function acquireTransferLease(root: string, peer: string, maximum: number
   if (!peerLock) return null;
   let slot: ReturnType<typeof openDb> | null = null;
   try {
-    for (let index = 0; index < maximum && !slot; index++) slot = lock(`slot-${index}`);
+    if (movePriority) slot = lock("slot-move");
+    else for (let index = 0; index < maximum && !slot; index++) slot = lock(`slot-${index}`);
   } catch (error) { peerLock.close(); throw error; }
   if (!slot) { release(peerLock); return null; }
   return () => { try { release(slot!); } finally { release(peerLock); } };

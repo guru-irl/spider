@@ -22,7 +22,7 @@ export function sweepStoreArtifacts(stores: StoreAdapter, config: RoamConfig, re
   const root = references.root ?? defaultStagingRoot();
   let releaseSweep: (() => void) | null = null;
   try {
-    releaseSweep = acquireSweepLease(root, config.limits.peerConcurrency);
+    releaseSweep = acquireSweepLease(root, config.limits.peerConcurrency, config.role === "hub");
     if (releaseSweep) {
       for (const directory of stores.batchDirectories()) {
         try { sweepBatchFiles([directory], { now: references.now, maxAgeMs: config.limits.retentionMs,

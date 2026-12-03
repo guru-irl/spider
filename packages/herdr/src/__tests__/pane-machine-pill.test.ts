@@ -124,6 +124,35 @@ test('a proxy binding and its target facts do not prove the roaming home', () =>
   expect(openOverlay).not.toHaveBeenCalled();
 });
 
+test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows proxy move progress and arrival with no controls', version => {
+  const openOverlay = vi.fn(), feedback = new Map<string, unknown>();
+  const draw = makeHeader(version, { openOverlay, feedback, labels: { ...proxyLabels, 'spider.session': 'other-session' } });
+  const active = { kind: 'active', paneLabel: 'Copying · 12 s' };
+  feedback.set('spider.move-displays', { 'session-1': active, 'other-session': { ...active, paneLabel: 'Wrong session' } });
+  const checkPill = (label: string) => {
+    const pill = byId(draw(), 'spider-machine-pill');
+    expect.soft(texts(pill)).toEqual([label]);
+    expect(pill.events.on_click).toBeUndefined();
+    expect(pill.events.on_hover).toBeUndefined();
+    expect(pill.styles.cursor_pointer).toBeUndefined();
+    return pill;
+  };
+  checkPill(active.paneLabel);
+  feedback.set('spider.move-displays', { 'session-1': { kind: 'arrival', paneLabel: 'Now on build-box', arrivalMachine: 'build-box', arrivalEpoch: 2 } });
+  expect.soft(checkPill('Moved to build-box').styles.tooltip).toEqual(['Moved to build-box. Reopen the session to connect.']);
+  expect(openOverlay).not.toHaveBeenCalled();
+});
+
+test('shows the bound session refusal on a proxy and ignores an unverified binding', () => {
+  const feedback = new Map<string, unknown>([['spider.agent-roam:session-1', {
+    kind: 'refused', code: 'repo-unmapped', message: 'Repository is not mapped.', nextStep: 'Map it on build-box.',
+  }]]);
+  expect.soft(texts(byId(render('0.1.18', { feedback }), 'spider-agent-roam-notice'))).toEqual(['Repository is not mapped. Map it on build-box.']);
+  const unverified = render('0.1.18', { feedback, labels: { ...proxyLabels, 'spider.pane-id': 'wrong', 'spider.session': 'session-1' } });
+  expect(byId(unverified, 'spider-agent-roam-notice')).toBeUndefined();
+  expect(byId(unverified, 'spider-machine-pill').events.on_click).toBeUndefined();
+});
+
 test('a plain shell proxy keeps its passive machine label', () => {
   const openOverlay = vi.fn();
   const row = { ...presentation, role: 'shell', target: { ...target, kind: 'terminal', sessionId: null } };

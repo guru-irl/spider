@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { expect, test } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
+import childProcess, { type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
 import { invokeBytes } from '../client/bytes.js';
 import { createArgvClient } from '../client/argv-client.js';
 import { invokeCli as invokeHc } from '../client/hc.js';
@@ -16,6 +20,42 @@ import { createByteDaemonFixture, createClientFixture } from './testutil.js';
 const machine = { id: 'remote-core-1', name: 'box-1.invalid', host: 'box-1.invalid', target: 'box-1.invalid', session: 'remote', via: false };
 const peer = { machineId: '00000000-0000-4000-8000-000000000001', alias: machine.name, node: '/fixture/node', pi: '/fixture/pi', cli: '/fixture/cli', core: '/fixture/hc', globalRoot: '/fixture/global' };
 const identityPath = posix.join(peer.globalRoot, 'roam', 'machine.json');
+
+// Model the fixed fake-hc replies at the process boundary, including data before close.
+function fixedHcReplies(binary: string, reply: Buffer, initialExitCode: number) {
+  const calls: string[][] = [];
+  let exitCode = initialExitCode;
+  const spy = vi.spyOn(childProcess, 'spawn').mockImplementation(((command: string, args: readonly string[]) => {
+    if (command !== binary) throw new Error(`Unexpected process: ${command}`);
+    calls.push([...args]);
+    let stdout: Buffer;
+    let code = 0;
+    if (args[0] === 'server') stdout = Buffer.from(JSON.stringify({ core: { id: 'local-core' }, version: '0.1.16' }));
+    else if (args[0] === 'machine') stdout = Buffer.from(JSON.stringify({ machines: [machine] }));
+    else if (args[0] === 'exec' && args.includes('cat')) stdout = Buffer.from(JSON.stringify({ machineId: peer.machineId }));
+    else if (args[0] === 'exec') { stdout = reply; code = exitCode; }
+    else throw new Error(`Unexpected hc call: ${args.join(' ')}`);
+    let closed = false;
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill: () => {
+        if (!closed) { closed = true; child.stdout.end(); child.stderr.end(); child.emit('close', null, 'SIGTERM'); }
+        return true;
+      },
+    });
+    queueMicrotask(() => {
+      if (closed) return;
+      closed = true;
+      child.stdout.end(stdout);
+      child.stderr.end();
+      child.emit('close', code, null);
+    });
+    return child as unknown as ChildProcess;
+  }) as typeof childProcess.spawn);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  return { calls, setExitCode(value: number) { exitCode = value; } };
+}
 
 function nativeDeadline(argv: readonly string[], budgetMs: number, elapsedMs: number): string {
   const index = argv.indexOf('--timeout');
@@ -93,15 +133,13 @@ test.each([
   [3, ['roam', 'artifact', 'receive', '{}']],
 ])('private command rejects exit %s even with a complete-looking reply', async (exitCode, argv) => {
   const fixture = await createClientFixture();
-  try {
-    const reply = Buffer.from(JSON.stringify({ code: 0, reason: 'complete' }));
-    await fixture.configure({ machines: [machine], roamFixture: { execReplyBase64: reply.toString('base64'), execExitCode: exitCode } });
-    await fixture.writeRoamFile(peer.alias, identityPath, Buffer.from(JSON.stringify({ machineId: peer.machineId })));
-    const transport = createTransport({ binary: fixture.hcBinary, env: fixture.localEnv, enrolled: [peer] });
-    const resolved = await transport.resolve(peer);
-    await expect(transport.exec(resolved, argv, { timeoutMs: 1000, maxBytes: 1024 }))
-      .rejects.toMatchObject({ code: 'cli-exit', details: { exitCode } });
-  } finally { await fixture.close(); }
+  onTestFinished(() => fixture.close());
+  const reply = Buffer.from(JSON.stringify({ code: 0, reason: 'complete' }));
+  fixedHcReplies(fixture.hcBinary, reply, exitCode);
+  const transport = createTransport({ binary: fixture.hcBinary, env: fixture.localEnv, enrolled: [peer] });
+  const resolved = await transport.resolve(peer);
+  await expect(transport.exec(resolved, argv, { timeoutMs: 1000, maxBytes: 1024 }))
+    .rejects.toMatchObject({ code: 'cli-exit', details: { exitCode } });
 }, 5000);
 
 test.each(['needs_login', 'spawn_failed'])('raw hc failure preserves its %s kind without exposing its message', async kind => {
@@ -468,19 +506,17 @@ test('resolves one machine identity per transfer', async () => {
 
 test('agent refusal retains its bounded JSON reply on exit zero and uses the enrolled root', async () => {
   const fixture = await createClientFixture();
-  try {
-    const reply = Buffer.from(JSON.stringify({ code: 1, operationId: 'refused', reason: 'unsafe' }));
-    await fixture.configure({ machines: [machine], roamFixture: { execReplyBase64: reply.toString('base64') } });
-    await fixture.writeRoamFile(peer.alias, identityPath, Buffer.from(JSON.stringify({ machineId: peer.machineId })));
-    const transport = createTransport({ binary: fixture.hcBinary, env: fixture.localEnv, enrolled: [peer] });
-    const resolved = await transport.resolve(peer);
-    expect(await transport.exec(resolved, ['roam', 'agent', '{}'], { timeoutMs: 1000, maxBytes: 1024 })).toEqual(reply);
-    const call = (await fixture.calls()).find(entry => entry.argv.includes('agent'));
-    expect(call?.argv).toEqual(['exec', '--on', peer.alias, '--timeout', '1', '--', '/usr/bin/env', `SPIDER_ROAM_PI=${peer.pi}`, peer.node, peer.cli,
-      '--global-root', peer.globalRoot, 'roam', 'agent', '{}']);
-    await fixture.configure({ roamFixture: { execReplyBase64: reply.toString('base64'), execExitCode: 1 } });
-    await expect(transport.exec(resolved, ['inspect'], { timeoutMs: 1000, maxBytes: 1024 })).rejects.toMatchObject({ code: 'cli-exit' });
-  } finally { await fixture.close(); }
+  onTestFinished(() => fixture.close());
+  const reply = Buffer.from(JSON.stringify({ code: 1, operationId: 'refused', reason: 'unsafe' }));
+  const fake = fixedHcReplies(fixture.hcBinary, reply, 0);
+  const transport = createTransport({ binary: fixture.hcBinary, env: fixture.localEnv, enrolled: [peer] });
+  const resolved = await transport.resolve(peer);
+  expect(await transport.exec(resolved, ['roam', 'agent', '{}'], { timeoutMs: 1000, maxBytes: 1024 })).toEqual(reply);
+  const call = fake.calls.find(argv => argv.includes('agent'));
+  expect(call).toEqual(['exec', '--on', peer.alias, '--timeout', '1', '--', '/usr/bin/env', `SPIDER_ROAM_PI=${peer.pi}`, peer.node, peer.cli,
+    '--global-root', peer.globalRoot, 'roam', 'agent', '{}']);
+  fake.setExitCode(1);
+  await expect(transport.exec(resolved, ['inspect'], { timeoutMs: 1000, maxBytes: 1024 })).rejects.toMatchObject({ code: 'cli-exit' });
 }, 5000);
 
 test.each(['agent', 'intercom'] as const)('%s helper receives configured pi and agent directory in its child environment', async kind => {

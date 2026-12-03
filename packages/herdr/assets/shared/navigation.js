@@ -88,7 +88,7 @@ export function indexPaneNavigation(snapshot) {
     hidden.set(row.sessionId, count);
   }
   const content = [...sources.values()].map(({ updatedAt, ...row }) => row);
-  return { snapshot: { ...snapshot, rows }, sources, hidden, key: JSON.stringify([snapshot.presentations, content]) };
+  return { snapshot: { ...snapshot, rows }, sources, hidden, key: JSON.stringify([snapshot.presentations, content, snapshot.sessionHomes]) };
 }
 
 /** Use public snapshots and current feed capabilities to produce one row per identity. */

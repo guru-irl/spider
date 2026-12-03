@@ -89,7 +89,7 @@ for (const kind of ['before', 'during-error', 'late-success', 'response-aborted'
   if (kind === 'before') assert.equal(summaryCalls.length, 0); else assert.equal(summaryCalls.length, 1);
 });
 // Break: completion lies about summarizer or gate/callback handling changes.
-test('parent threshold callback is quiet on success and preserves failure notice and gate', async () => {
+test('parent threshold callbacks stay quiet on completion and release the gate on failure', async () => {
   const f = setup(); const calls: any[] = []; f.ctx.compact = (options: any) => calls.push(options);
   const end = f.handlers.get('agent_end'); assert.equal(typeof end, 'function');
   await end({}, f.ctx); await end({}, f.ctx); assert.equal(calls.length, 1);
@@ -98,8 +98,24 @@ test('parent threshold callback is quiet on success and preserves failure notice
   await end({}, f.ctx); assert.equal(calls.length, 2);
   f.registry.getAvailable = () => []; await f.run(); calls[1].onComplete({ details: {}, summary: 'fallback' });
   assert.ok(f.notices.every((notice: any) => !notice.text.startsWith('Compaction complete')));
-  await end({}, f.ctx); calls[2].onError(new Error('failed'));
-  assert.equal(f.notices.at(-1).text, 'Compaction failed: failed');
+  await end({}, f.ctx);
+  const before = f.notices.length;
+  calls[2].onError(new Error('failed'));
+  assert.equal(f.notices.length, before);
+  await end({}, f.ctx);
+  assert.equal(calls.length, 4);
+});
+// Break: a synchronous throw has no Pi transcript event and needs its own notice.
+test('parent threshold reports a synchronous compact throw and can try again', async () => {
+  const f = setup();
+  f.ctx.compact = () => { throw new Error('could not start'); };
+  const end = f.handlers.get('agent_end');
+  await end({}, f.ctx);
+  assert.deepEqual(f.notices, [{ text: 'Compaction failed: could not start', kind: 'error' }]);
+  let started = false;
+  f.ctx.compact = () => { started = true; };
+  await end({}, f.ctx);
+  assert.equal(started, true);
 });
 // Break: a reload during compaction retires the ctx; a callback touching it throws and pi exits.
 test('threshold callbacks stay quiet when the session reloaded during compaction', async () => {

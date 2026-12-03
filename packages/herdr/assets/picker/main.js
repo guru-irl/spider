@@ -8,7 +8,7 @@ import { projectNavigation } from '../shared/navigation.js';
 import { describeOpenFailure } from '../shared/open-failure.js';
 import { assignSpaceIdentities } from '../shared/look.js';
 import { italicName } from '../shared/italic.js';
-import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../shared/feed.js';
+import { agentDisplayName, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../shared/feed.js';
 
 const BG = '#161618', SELECTED = '#ffffff14', HOVER = '#ffffff12', FAINT = '#ffffff0d';
 const absolute = value => typeof value === 'string' && (/^\//.test(value) || /^[a-zA-Z]:[\\/]/.test(value)) && !value.includes('\0');
@@ -138,11 +138,15 @@ export class Picker extends View {
       targets = targets.filter(target => {
         if (target.ownerId && !visible.has(target.ownerId)) return false;
         if (target.kind === 'agent') {
-          const feedName = this.feeds.some(feed => feed.sessionId === target.sessionId && feed.owner.name && feed.owner.name === target.name);
+          const folderName = cwd => typeof cwd === 'string' && cwd.length > 0
+            && target.name !== 'Agent' && agentDisplayName(null, null, cwd) === target.name;
+          const feedName = this.feeds.some(feed => feed.sessionId === target.sessionId
+            && ((feed.owner.name && feed.owner.name === target.name) || folderName(feed.owner.cwd)));
           const labelName = terminals.some(terminal => (terminal.address === target.terminal || target.sessionId && terminal.labels?.[labels.session] === target.sessionId)
             && terminal.labels?.[labels.displayName] === target.name && typeof target.name === 'string' && target.name.trim());
           const sourceName = this.paneSnapshot?.rows.some(row => row.sessionId === target.sessionId && row.generation === target.generation
-            && [row.name, row.target?.name].some(name => typeof name === 'string' && name.trim() && name === target.name));
+            && ([row.name, row.target?.name].some(name => typeof name === 'string' && name.trim() && name === target.name)
+              || folderName(row.target?.cwd || row.owner?.cwd)));
           if (!feedName && !labelName && !sourceName) return false;
         }
         visible.add(target.id); return true;

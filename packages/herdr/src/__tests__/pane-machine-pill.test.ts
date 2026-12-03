@@ -6,7 +6,7 @@ import { loadSpacesAFiles, type SpacesAVersion } from './spaces-a-fixture.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
 import { createUiModules } from './strict-mod-api.mjs';
 import { identityPill } from '../../assets/shared/look.js';
-import { middlePath } from '../../assets/shared/feed.js';
+import { agentDisplayName, middlePath } from '../../assets/shared/feed.js';
 import { ACTIVITY_FRAMES } from '../../../ui/src/icons.js';
 
 const ui = createUiModules();
@@ -235,6 +235,31 @@ test('missing proxy metadata renders unavailable without the local proxy cwd', (
     expect(texts(root)).not.toContain('desk-fixture');
     expect(texts(root)).not.toContain('/mac/wrong');
   }
+});
+
+test.each([
+  ['verified current cwd', '/run/live-project', '/checkout/old-project', 42, 'live-project'],
+  ['target cwd when the current cwd is missing', null, '/checkout/old-project', 42, 'old-project'],
+  ['target cwd when the current cwd is stale', '/run/reused-terminal', '/checkout/old-project', 43, 'old-project'],
+  ['generic name without a cwd', null, null, 42, 'Agent'],
+] as const)('an unnamed agent proxy uses the %s', (_source, currentCwd, cwd, createdMs, name) => {
+  const row = { ...presentation, target: { ...target, name: null, cwd } };
+  const root = render('0.1.18', { presentations: [row], targetFacts: keyed(facts('working', { title: '', currentCwd, createdMs })) });
+  expect(namePill(root, name)).toBeDefined();
+});
+
+test.each(['/home/example/project', 'C:\\work\\project', '\\\\server\\share\\project', '/', '/home/project/', '/home/project\\notes', '/home/π - work - test'])(
+  'an unnamed proxy uses the shared folder naming rule for %s', cwd => {
+    const row = { ...presentation, target: { ...target, name: null, cwd } };
+    const { name } = machine().resolvePaneHeaderFacts(header, [row], {});
+    expect(name).toBe(agentDisplayName(null, null, cwd));
+  },
+);
+
+test('an unnamed shell proxy uses Terminal even with a cwd', () => {
+  const row = { ...presentation, role: 'shell', target: { ...target, kind: 'terminal', sessionId: null, name: null } };
+  const root = render('0.1.18', { presentations: [row], targetFacts: keyed(facts('working', { title: '' })) });
+  expect(texts(root)).toContain('Terminal');
 });
 
 test('new remote agents without a registered session keep an agent machine pill', () => {

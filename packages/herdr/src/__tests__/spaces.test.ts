@@ -600,6 +600,97 @@ it('adopts a renamed and merged tab whose pi owners exited, and leaves parked an
   expect(writers).toEqual(['one', 'two', 'three', 'four', 'five']);
 });
 
+it.each([['hand-moved', true, false], ['setup-owned', false, false], ['reused process ID', false, true]] as const)(
+  'leaves a %s session resumed elsewhere when its recorded terminal is absent', async (_label, moved, reused) => {
+    const file = await addSession('one', 'First'); await addSession('two', 'Second');
+    const initial = await setupSpaces(config, ports);
+    const path = join(ports.journalRoot, 'spaces.json');
+    if (moved) {
+      const journal = JSON.parse(await readFile(path, 'utf8'));
+      journal.tabs[0].sessions[0].manuallyMoved = true;
+      await writeFile(path, JSON.stringify(journal));
+    }
+    const before = (await readCutoverRecovery(ports.journalRoot)).entries.find(entry => entry.target.sessionId === 'one');
+    const beforeJournal = JSON.parse(await readFile(path, 'utf8'));
+    layout.spaces[0].tabs.shift();
+    const terminalState = ports.terminalState!;
+    ports.terminalState = async placement => placement.terminal === initial.tabs[0].terminal ? 'absent' : terminalState(placement);
+    probes.set(initial.launched[0].pid, reused ? { kind: 'live', startIdentity: 'reused' } : { kind: 'absent' });
+    probes.set(900, { kind: 'live', startIdentity: 'resumed' });
+    await ports.processInventory.presence.record({ pid: 900, startIdentity: 'resumed', sessionId: 'one' as SessionId, sessionFile: file, sessionName: 'First', kind: 'top-level', hcAddress: null });
+    const notices: string[] = []; ports.reportLayout = message => notices.push(message);
+    const command = vi.spyOn(ports.app, 'command');
+
+    const result = await setupSpaces(config, ports);
+    expect(result.launched.map(owner => owner.sessionId)).toEqual(['two']);
+    expect(notices.filter(message => message.includes("isn't running in terminal"))).toEqual([
+      `Session "First" isn't running in terminal ${initial.tabs[0].terminal}, so setup left it as it is.`,
+    ]);
+    expect((await readCutoverRecovery(ports.journalRoot)).entries.find(entry => entry.target.sessionId === 'one')).toEqual(before);
+    const afterJournal = JSON.parse(await readFile(path, 'utf8'));
+    expect(afterJournal.tabs[0].sessions[0]).toEqual(beforeJournal.tabs[0].sessions[0]);
+    expect(afterJournal.retired ?? []).toEqual(beforeJournal.retired ?? []);
+    expect(command).not.toHaveBeenCalled();
+    expect(writers).toEqual(['one', 'two']);
+  },
+);
+
+it.each([['hand-moved', true], ['setup-owned', false]] as const)(
+  'marks a free %s session closed when its terminal is absent', async (_label, moved) => {
+    await addSession('one', 'First');
+    const initial = await setupSpaces(config, ports);
+    const path = join(ports.journalRoot, 'spaces.json');
+    if (moved) {
+      const journal = JSON.parse(await readFile(path, 'utf8'));
+      journal.tabs[0].sessions[0].manuallyMoved = true;
+      await writeFile(path, JSON.stringify(journal));
+    }
+    layout.spaces[0].tabs = [];
+    probes.set(initial.launched[0].pid, { kind: 'absent' });
+    const command = vi.spyOn(ports.app, 'command');
+    expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs: [] });
+    expect((await readCutoverRecovery(ports.journalRoot)).closedEntries).toMatchObject([{ placement: initial.tabs[0] }]);
+    const journal = JSON.parse(await readFile(path, 'utf8'));
+    expect(journal.tabs[0].sessions[0].manuallyClosed).toBe(true);
+    expect(command).not.toHaveBeenCalled();
+    expect(writers).toEqual(['one']);
+  },
+);
+
+it.each(['uncertain session', 'unknown recorded process'] as const)(
+  'fails closed for an absent terminal with %s', async reason => {
+    const file = await addSession('one', 'First');
+    const initial = await setupSpaces(config, ports);
+    layout.spaces[0].tabs = [];
+    probes.set(initial.launched[0].pid, reason === 'unknown recorded process' ? { kind: 'unknown' } : { kind: 'absent' });
+    probes.set(900, reason === 'uncertain session' ? { kind: 'unknown' } : { kind: 'live', startIdentity: 'resumed' });
+    await ports.processInventory.presence.record({ pid: 900, startIdentity: 'resumed', sessionId: 'one' as SessionId, sessionFile: file, sessionName: 'First', kind: 'top-level', hcAddress: null });
+    const before = (await readCutoverRecovery(ports.journalRoot)).entries;
+    const command = vi.spyOn(ports.app, 'command');
+    await expect(setupSpaces(config, ports)).rejects.toMatchObject({ code: 'owner-activation-unconfirmed' });
+    expect((await readCutoverRecovery(ports.journalRoot)).entries).toEqual(before);
+    expect(command).not.toHaveBeenCalled();
+    expect(writers).toEqual(['one']);
+  },
+);
+
+it('fails closed for an absent terminal whose recorded process still runs', async () => {
+  const file = await addSession('one', 'First');
+  const initial = await setupSpaces(config, ports);
+  layout.spaces[0].tabs = [];
+  const terminalState = ports.terminalState!;
+  ports.terminalState = async placement => placement.terminal === initial.tabs[0].terminal ? 'absent' : terminalState(placement);
+  probes.set(initial.launched[0].pid, { kind: 'live', startIdentity: initial.launched[0].startIdentity });
+  probes.set(900, { kind: 'live', startIdentity: 'resumed' });
+  await ports.processInventory.presence.record({ pid: 900, startIdentity: 'resumed', sessionId: 'one' as SessionId, sessionFile: file, sessionName: 'First', kind: 'top-level', hcAddress: null });
+  const before = (await readCutoverRecovery(ports.journalRoot)).entries;
+  const command = vi.spyOn(ports.app, 'command');
+  await expect(setupSpaces(config, ports)).rejects.toMatchObject({ code: 'owner-activation-unconfirmed' });
+  expect((await readCutoverRecovery(ports.journalRoot)).entries).toEqual(before);
+  expect(command).not.toHaveBeenCalled();
+  expect(writers).toEqual(['one']);
+});
+
 it('refuses a renamed shell if a different session verifiably owns its terminal', async () => {
   await addSession('one', 'First');
   const initial = await setupSpaces(config, ports), owner = initial.launched[0], placement = initial.tabs[0];

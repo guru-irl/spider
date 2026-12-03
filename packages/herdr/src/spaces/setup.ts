@@ -231,7 +231,15 @@ async function refuseDifferentOwner(entry: JournalTab, ports?: PlacementEvidence
   }
 }
 async function sessionIsNotRunning(entry: JournalTab & { result: LaunchedSession }, state: TerminalState | undefined, config: HerdrConfig, ports: PlacementEvidence): Promise<boolean> {
-  return state === 'finished' || state === 'live' && await recordedOwnerHasStopped(entry, config, ports);
+  if (state === 'finished') return true;
+  if (state === 'live') return recordedOwnerHasStopped(entry, config, ports);
+  if (state !== 'absent') return false;
+  const process = await ports.processInventory.probe(entry.result.pid);
+  if (process.kind === 'unknown' || process.kind === 'live' && process.startIdentity === entry.result.startIdentity) return false;
+  const readOnly = { ...ports.processInventory, presence: { ...ports.processInventory.presence, remove: async () => {} } };
+  const inventory = selectedProcessInventory(config, readOnly, [entry.target]);
+  return (await assessSessionLiveness(entry.target.file, inventory)).kind === 'live'
+    || (await recordedSessionLiveness(entry.target.file, inventory, entry.target.sessionId)).kind === 'live';
 }
 
 /** Reconcile only completed placements and only from a unique, proved terminal. */

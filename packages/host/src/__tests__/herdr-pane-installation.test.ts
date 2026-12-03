@@ -740,6 +740,23 @@ test('direct staging accepts ordinary packages and canonical pushed packages spe
   expect(JSON.parse(await readFile(f.registry, 'utf8'))).toMatchObject(expected);
 });
 
+test('reports a moved release as stale for viewer renewal but still handshakes', async () => {
+  const root = fixtureRoot(), digest = releaseKey('d');
+  const packageRoot = join(root, 'herdr/packages', releaseKey('a'));
+  const { modules } = await syntheticRelease(root, 'a');
+  await mkdir(packageRoot, { recursive: true });
+  await symlink(modules, join(packageRoot, 'node_modules'));
+  const readSourceConfig = vi.fn(async () => { throw new Error('config reader sentinel'); });
+  const ports = createProductionPaneEndpointPorts(digest, { SPIDER_GLOBAL_ROOT: root }, packageRoot, readSourceConfig);
+  await rename(dirname(modules), join(root, 'retired-release'));
+
+  await expect(handleRemotePaneRequest({ version: 1, op: 'renew-viewers', leases: [] }, ports))
+    .rejects.toMatchObject({ paneCode: 'pane-endpoint-stale' });
+  const handshake = { version: 1, op: 'handshake', protocol: 1, buildDigest: digest } as const;
+  await expect(handleRemotePaneRequest(handshake, ports)).resolves.toEqual(handshake);
+  expect(readSourceConfig).not.toHaveBeenCalled();
+});
+
 test.each(['missing', 'dangling', 'not a link', 'wrong release layout', 'missing SQLite', 'valid', 'ordinary'])('lists a missing or dangling pushed dependency link as stale: %s', async kind => {
   const root = fixtureRoot(), digest = releaseKey('d');
   const packageRoot = kind === 'ordinary' ? join(root, 'ordinary') : join(root, 'herdr/packages', releaseKey('a'));

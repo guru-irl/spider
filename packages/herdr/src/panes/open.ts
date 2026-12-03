@@ -95,8 +95,11 @@ export async function presentProxy(p: PanePresentation, operationId: string, por
   if (p.slot.pane && p.slot.pane !== actual.pane && await ports.verifyPlaceholder({ ...p.slot, pane: p.slot.pane }, operationId)) await command(app, 'pane.close', { pane: p.slot.pane });
   return updatePresentation(p, { slot: actual, visibility: 'visible', launch: 'acknowledged' }, ports);
 }
-export async function observedPane(app: AppClient, address: TerminalAddress, timeoutMs?: number): Promise<OwnerPlacement | null> {
-  try { return await app.ownerPlacement(address, timeoutMs === undefined ? undefined : { timeoutMs }); }
+type PlacementInspection = AppClient & Pick<AppPaneInspection, 'ownerPlacementWithin'>;
+export async function observedPane(app: PlacementInspection, address: TerminalAddress, timeoutMs?: number): Promise<OwnerPlacement | null> {
+  try {
+    return await (timeoutMs !== undefined && app.ownerPlacementWithin ? app.ownerPlacementWithin(address, timeoutMs) : app.ownerPlacement(address));
+  }
   catch (error) {
     if (error instanceof HerdrError && error.code === 'owner-unplaced') return null;
     throw error;
@@ -113,7 +116,7 @@ export async function labelPaneForAdoption(hc: Pick<HcClient, 'setLabels'>, addr
   if (Object.entries(labels).some(([key, value]) => (terminal.labels[key] ?? null) !== value)) await hc.setLabels(address, labels);
 }
 
-export async function awaitAdoptedPane(app: AppClient, address: TerminalAddress, clock = Date.now, signal?: AbortSignal): Promise<OwnerPlacement | null> {
+export async function awaitAdoptedPane(app: PlacementInspection, address: TerminalAddress, clock: () => number = Date.now, signal?: AbortSignal): Promise<OwnerPlacement | null> {
   const deadline = clock() + 2000;
   for (;;) {
     signal?.throwIfAborted();

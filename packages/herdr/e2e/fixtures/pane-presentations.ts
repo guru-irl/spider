@@ -92,7 +92,7 @@ export function createPresentationApp(hc: (args: readonly string[]) => Promise<A
         const listed = inventory.terminals.find(row => row.address === address);
         if (listed && listed.state !== 'finished') continue;
         const proof = await hc(['get', address, '--json']).catch(() => null);
-        if (proof?.address !== address || proof.state !== 'finished' || !['exited', 'killed'].includes(proof.reason)) continue;
+        if (!proof || proof.address !== address || proof.state !== 'finished' || !['exited', 'killed'].includes(proof.reason)) continue;
         const pane = shown(address)?.pane;
         if (pane) erase(pane);
       }
@@ -101,7 +101,7 @@ export function createPresentationApp(hc: (args: readonly string[]) => Promise<A
         const spaceId = row.labels?.['herdr.space'], tabId = row.labels?.['herdr.tab'] || null;
         if (typeof spaceId !== 'string' || !spaceId) continue;
         const proof = await hc(['get', row.address, '--json']).catch(() => null);
-        if (proof?.address !== row.address || proof.state !== 'live' || proof.labels?.['herdr.space'] !== spaceId || (proof.labels?.['herdr.tab'] || null) !== tabId) continue;
+        if (!proof || proof.address !== row.address || proof.state !== 'live' || proof.labels?.['herdr.space'] !== spaceId || (proof.labels?.['herdr.tab'] || null) !== tabId) continue;
         if (proof.keep !== true) await hc(['keep', row.address, '--json']);
         let space = spaces.find(space => space.id === spaceId);
         const pane = { id: fresh('pane') };

@@ -47,7 +47,14 @@ export function createAppClient(options: AppClientOptions, operationSignal?: Abo
     if (matches.length !== 1) throw new HerdrError(matches.length ? 'tab-ambiguous' : 'tab-unplaced', 'Tab has no unique observed layout');
     return matches[0];
   };
+  const ownerPlacement = async (address: TerminalAddress, timeoutMs?: number): Promise<OwnerPlacement> => {
+    const rows = placements(await call(['ls'], operationSignal, timeoutMs), address);
+    if (rows.length !== 1) throw new HerdrError(rows.length ? 'owner-ambiguous' : 'owner-unplaced', 'Owner terminal has no unique observed pane');
+    return rows[0];
+  };
   return {
+    ownerPlacement,
+    ownerPlacementWithin: ownerPlacement,
     listSpaces: async () => {
       const layout = object(await call(['ls']));
       if (!Array.isArray(layout.spaces)) throw new HerdrError('app-disconnected', 'App layout document is unavailable');
@@ -93,10 +100,6 @@ export function createAppClient(options: AppClientOptions, operationSignal?: Abo
       }
       if (matches.length !== 1) throw new HerdrError(matches.length ? 'owner-ambiguous' : 'owner-unplaced', 'Owner tab has no unique observed layout');
       return matches[0];
-    },
-    ownerPlacement: async (address, callOptions) => {
-      const rows = placements(await call(['ls'], operationSignal, callOptions?.timeoutMs), address);
-      if (rows.length !== 1) throw new HerdrError(rows.length ? 'owner-ambiguous' : 'owner-unplaced', 'Owner terminal has no unique observed pane'); return rows[0];
     },
     tabSpace: async id => {
       const doc = object(await call(['ls']));

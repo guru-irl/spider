@@ -466,6 +466,15 @@ export function createPaneRuntime(input: {
         },
         release: move => moveSlots.release(move),
       });
+      const clicks = (await store.read()).presentations.filter(p => p.adoption?.moveId === null);
+      if (clicks.length) await withFocus(async () => {
+        for (const p of clicks) {
+          try {
+            await validateTarget(p.target, 'open');
+            await openExistingPane(p, null, openPorts, { automatic: true, observeOnly: true });
+          } catch { /* Leave unproved placement for the next reconciliation. */ }
+        }
+      });
     },
     async agentSessionEnded(presentation, terminalEnded) {
       const target = presentation.target;

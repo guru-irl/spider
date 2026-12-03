@@ -89,6 +89,17 @@ test('cleans remote names and refusal text without changing action IDs', async (
   expect.soft(await actions.run(sessionId, { kind: 'move', machine: box })).toEqual({ kind: 'refused', code: 'repo-unmapped', message: 'Map repository.', nextStep: 'Run setup.' });
 });
 
+test('keeps a space where refusal text breaks a line', async () => {
+  const reply = result(1, { ok: false, refusal: { code: 'repo-unmapped', message: 'Repository is not mapped.\nTry again.', nextStep: 'Map it\r\n\ton build-box.\u0007' } });
+  const actions = adapterModule().createAgentRoamActions(config, async (_node: string, args: string[]) => {
+    if (args[2] === 'status') return result(0, { enabled: true, role: 'hub', available: true, hubMachineId: hub,
+      peers: [{ machineId: box, alias: 'build-box.invalid' }], sessions: [home(box)] });
+    return reply;
+  });
+  expect(await actions.run(sessionId, { kind: 'move', machine: box })).toEqual({ kind: 'refused', code: 'repo-unmapped',
+    message: 'Repository is not mapped. Try again.', nextStep: 'Map it on build-box.' });
+});
+
 test.each([
   [home(), true, ['This computer', 'Current home', 'Move agent to build-box', 'Stop', 'Stop now']],
   [home(box), true, ['build-box', 'Current home', 'Move agent to This computer', 'Stop', 'Stop now']],

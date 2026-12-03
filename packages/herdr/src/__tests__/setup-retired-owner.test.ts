@@ -8,7 +8,10 @@ import { expect, onTestFinished, test } from 'vitest';
 import { parseHerdrConfig } from '../config.js';
 import type { CoreId, SessionId, TerminalAddress } from '../contracts.js';
 import { atomicWrite, readJournal, saveJournal } from '../setup/backup.js';
+import { createSessionLeases } from '../sessions/lease.js';
+import { createProcessPresence } from '../sessions/presence.js';
 import { writePrivateJson } from '../sessions/registry.js';
+import { readCutoverRecovery } from '../spaces/setup.js';
 import { assertNoRetiredTerminalReuse, setupHerdr, type SetupParts, type SetupPreflight, type SetupRequest } from '../setup/installer.js';
 
 const terminal = 't1' as TerminalAddress;
@@ -121,6 +124,44 @@ test('setup names a proved stopped session without allowing it through the guard
   f.parts.cutover = async () => ({ terminals: [terminal], identities: {}, stopped: retired });
   await expectRefusal(setupHerdr(f.request, f.parts),
     'Session retired1 stopped in retired terminal t1. Close that terminal, or resume the session in a new one, then run setup again.');
+});
+
+test('a pending setup completes after the retired pane closes and its terminal finishes', async ({ onTestFinished }) => {
+  const f = await fixture(onTestFinished);
+  const { config } = f.request;
+  const journalRoot = join(config.globalRoot, 'herdr/spaces');
+  const file = join(config.globalRoot, 'session.jsonl');
+  await writePrivateJson(file, { type: 'session', id: retiredSession, cwd: config.globalRoot });
+  config.spaces = [{ name: 'Group', sessions: [{ file }] }];
+  await interrupted(f);
+  expect(await readJournal(f.request.journalRoot)).toMatchObject({ cutoverPending: true, verified: false, retiredTerminals: retired });
+
+  const target = { file, sessionId: retiredSession, cwd: config.globalRoot, name: 'Session', spaceName: 'Group', spaceOrder: 0, sessionOrder: 0, extensionArguments: [] };
+  await writePrivateJson(join(journalRoot, 'spaces.json'), {
+    version: 1, focused: true, spaces: [{ name: 'Group', id: 'group', adopted: false }],
+    tabs: [{ target, placement: { space: 'group', tab: 'tab', terminal }, tabName: 'Session', failure: null,
+      result: { pid: 101, startIdentity: 'stopped-owner', sessionId: retiredSession, sessionFile: file, cwd: target.cwd } }],
+  });
+  f.parts.preflight = async () => {
+    const recovery = await readCutoverRecovery(journalRoot, { spaces: [] }, config, {
+      terminalState: async tab => tab.terminal === terminal ? 'finished' : 'absent',
+      processInventory: { presence: createProcessPresence(journalRoot), leases: createSessionLeases(journalRoot),
+        processes: async () => [], probe: async () => ({ kind: 'absent' }) },
+    });
+    return { ...f.preflight, recoveredCutover: {
+      terminals: recovery.createdTabs.map(tab => tab.terminal),
+      identities: Object.fromEntries(recovery.recoveredCutover?.launched.map(owner => [owner.sessionId, owner.startIdentity]) ?? []),
+      placements: recovery.recoveredCutover?.placements ?? [], stopped: recovery.recoveredCutover?.stopped,
+    } };
+  };
+  f.parts.cutover = async (_request, context) => {
+    if (!context.priorCutover) throw new Error('Pending retry did not recover its cutover');
+    return context.priorCutover;
+  };
+
+  expect((await setupHerdr(f.request, f.parts)).cutover?.terminals).toEqual([]);
+  expect(await readJournal(f.request.journalRoot)).toMatchObject({ verified: true, cutoverPending: false,
+    retiredTerminals: retired, cutover: { terminals: [] } });
 });
 
 test('setup saves retirement addresses separately from proved owners', async ({ onTestFinished }) => {

@@ -25,7 +25,7 @@ export async function planPaneModFiles(input: { assetsRoot: string; appHome: str
     if (current.bytes !== null && current.mode !== 0o600) throw new HerdrError('picker-config-insecure', `Agent machine menu configuration must be private: ${path}. Run chmod 600 ${shellQuote(path)}, then retry.`);
     files.push({ path, mode: 0o600, bytes: Buffer.from(JSON.stringify({ version: 1, nodePath: input.nodePath, roamCliPath, fonts: input.fonts }, null, 2) + '\n') },
       { path: join(directory, 'mod.json'), bytes: Buffer.from('{"place":"none","title":"Agent machine"}\n') });
-    for (const [name, asset] of [['main.js', 'agent-machine/main.js'], ['roam-actions.js', 'agent-machine/roam-actions.js'], ['shared/feed.js', 'shared/feed.js'], ['machine.js', 'pane/machine.js']] as const)
+    for (const [name, asset] of [['main.js', 'agent-machine/main.js'], ['roam-actions.js', 'agent-machine/roam-actions.js'], ['machine.js', 'pane/machine.js']] as const)
       files.push({ path: join(directory, name), bytes: await readFile(join(input.assetsRoot, asset)) });
   }
   // Stage common entry dependencies; verified stock clone bodies remain version-admitted separately.

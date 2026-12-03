@@ -24,16 +24,18 @@ import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { createLocalRuntime, createLocalSessionMachinePorts, inspectLocalSource, seedLocalPlacement } from "../relocate/local";
 import type { RelocateAdapterOptions } from "../relocate/types";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { tmpdir } from "node:os";
 import { describe, expect, it, vi } from "vitest";
 import { openJournal } from "../journal";
+import * as staging from "../staging";
 import { createRelocateJournal } from "../relocate/journal";
 import { contextMovingHome } from "../relocate/context-placement";
 import { relocate } from "../relocate/relocate";
 import { createV0SyncTransport, handleRelocateAgent } from "../relocate/remote";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { assignInitialHome, casHome } from "../homes";
-import type { Peer, Transport } from "../contracts";
+import type { Operation, Peer, Transport } from "../contracts";
 import type { CapturedSession, LegacyRelocatePlan, RelocateCheckpoint, RelocateHome, RelocateId, RelocatePorts, SessionId } from "../relocate/types";
 import { assertSafeHistories, deferred, destination as fakeDestination, ports as fakePorts, request as fakeRequest, state as fakeState } from "./relocate-fakes";
 it.each(["release", "expire", "supersede"] as const)(
@@ -246,6 +248,197 @@ it("refuses an overlapping in-process box call before changing the environment",
     await expect(f.boxCall({ version: 1, kind: "hello" })).rejects.toThrow("box calls overlap; process.env is shared");
   } finally { release.resolve(); await pending; }
   expect(process.env.HOME).toBe(hubHome);
+});
+
+type MoveFixture = Awaited<ReturnType<typeof contextRelocateFixture>>;
+const slotBusyReason = "Artifact transfer is waiting for a peer slot";
+const hubStaging = (f: MoveFixture) => join(f.hub.root, "roam", "staging");
+
+function holdHubTranscriptLease(f: MoveFixture, direction: "pull" | "push") {
+  const { journal } = f.runtime.options;
+  const begin = journal.begin.bind(journal);
+  const root = hubStaging(f), acquire = staging.acquireTransferLease;
+  let release: (() => void) | null = null;
+  let transcript: Operation | undefined;
+  let busy = false;
+  const unlock = () => { release?.(); release = null; busy = false; };
+  f.onClose(unlock);
+  vi.spyOn(staging, "acquireTransferLease").mockImplementation((directory, peer, maximum, priority) => {
+    const lease = acquire(directory, peer, maximum, priority);
+    if (transcript && directory === root && peer === receiver) busy = !lease;
+    return lease;
+  });
+  // Hold the real lock after the move's preceding store work, but before its
+  // transcript operation tries to acquire the slot.
+  vi.spyOn(journal, "begin").mockImplementation(operation => {
+    const entry = begin(operation);
+    if (!transcript && operation.id.endsWith(`-${direction}-session`)) {
+      transcript = operation;
+      release = acquire(root, receiver, f.config.limits.peerConcurrency);
+      if (!release) throw new Error("Could not hold the fixture's sync lease");
+    }
+    return entry;
+  });
+  return { unlock, busy: () => busy, operation: () => transcript };
+}
+
+function driveTranscriptSlotWaits(f: MoveFixture, waiting: () => boolean, onWait: (attempt: number) => void = () => {}) {
+  const waits: number[] = [];
+  f.config.limits.retryDelaysMs = [2_000, 5_000];
+  vi.spyOn(performance, "now").mockImplementation(f.now);
+  const { clock } = f.runtime.options;
+  const later = clock.later;
+  let advancing = false;
+  vi.spyOn(clock, "later").mockImplementation((ms, fn) => {
+    if (ms <= 0 || advancing || !waiting()) return later(ms, fn);
+    waits.push(ms);
+    onWait(waits.length);
+    const cancel = later(ms, fn);
+    queueMicrotask(() => {
+      advancing = true;
+      try { f.advance(ms); } finally { advancing = false; }
+    });
+    return cancel;
+  });
+  return waits;
+}
+
+it.each(["pull", "push"] as const)("finishes a move after sync releases the %s transcript peer lease", async direction => {
+  const f = await contextRelocateFixture();
+  if (direction === "pull") expect(await f.relocate()).toMatchObject({ ok: true });
+  f.config.limits.peerConcurrency = 1;
+  const lease = holdHubTranscriptLease(f, direction);
+  let releaseRegularSlot: (() => void) | null = null;
+  f.onClose(() => { releaseRegularSlot?.(); });
+  const waits = driveTranscriptSlotWaits(f, lease.busy, attempt => {
+    if (attempt !== 1) throw new Error("The move could not take its reserved slot");
+    lease.unlock();
+    // Leave the only regular slot in use. The move needs its reserved slot.
+    releaseRegularSlot = staging.acquireTransferLease(hubStaging(f), otherPeer, 1);
+    if (!releaseRegularSlot) throw new Error("Could not hold the fixture's regular slot");
+  });
+  const target = direction === "pull" ? origin : receiver;
+  expect(await f.relocate(target)).toMatchObject({ ok: true, value: { home: { machineId: target, state: "running" } } });
+  expect(waits).toEqual([2_000]);
+  expect(arrivalNotes(direction === "pull" ? f.file : f.boxTranscript).at(-1)?.details?.sessionId).toBe(movingSession);
+});
+
+it("finishes a move when the receiver's transcript slot is busy on each artifact step", async () => {
+  const f = await contextRelocateFixture();
+  const actions = ["begin", "page", "manifest", "missing", "chunk", "assemble"];
+  const denyOnce = new Set(actions);
+  const refused: { action: string; reply: unknown; operationId: string }[] = [];
+  let busyReply = false;
+  f.hooks(async (input, run) => {
+    if (input.kind !== "artifact" || !input.move || input.move.storeKey) return run();
+    busyReply = false;
+    const { action, operation } = input.input as { action: string; operation: Operation };
+    if (!denyOnce.delete(action)) return run();
+    const release = staging.acquireTransferLease(join(f.box.root, "roam", "staging"), origin, f.config.limits.peerConcurrency);
+    if (!release) throw new Error("Could not hold the fixture receiver's sync lease");
+    try {
+      const reply = await run();
+      refused.push({ action, reply, operationId: operation.id });
+      busyReply = true;
+      return reply;
+    } finally { release(); }
+  });
+  const senderLeaseWasFree: boolean[] = [];
+  const waits = driveTranscriptSlotWaits(f, () => busyReply, attempt => {
+    if (attempt > actions.length) throw new Error("The move waited again without a new busy reply");
+    const release = staging.acquireTransferLease(hubStaging(f), receiver, f.config.limits.peerConcurrency);
+    senderLeaseWasFree.push(!!release);
+    release?.();
+  });
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
+  expect(refused.map(row => row.action)).toEqual(actions);
+  for (const { reply } of refused) {
+    expect(reply).toEqual({ ok: true, value: { version: 1, wire: { code: 3, reason: slotBusyReason } } });
+  }
+  expect(new Set(refused.map(row => row.operationId)).size).toBe(1);
+  expect(waits).toHaveLength(actions.length);
+  expect(senderLeaseWasFree).toEqual(actions.map(() => true));
+});
+
+it.each(["pull", "push"] as const)("keeps the move retryable when its %s transcript lease stays busy", async direction => {
+  const f = await contextRelocateFixture();
+  if (direction === "pull") expect(await f.relocate()).toMatchObject({ ok: true });
+  const lease = holdHubTranscriptLease(f, direction);
+  // Pull runs out of the file budget, while push has less total transfer time.
+  if (direction === "push") f.config.limits.transferMs = 12_000;
+  const waits = driveTranscriptSlotWaits(f, lease.busy, attempt => {
+    if (attempt > 7) throw new Error("The move waited past its fixture budget");
+  });
+  const target = direction === "pull" ? origin : receiver;
+  const out: string[] = [];
+  vi.spyOn(runtime, "readLocalIdentity").mockReturnValue(f.config);
+  const exit = await main(["roam", "relocate", movingSession, target, "--json"],
+    { out: chunk => out.push(chunk), err() {} }, { v0: { catalog: [{ id: movingSession, name: null }], services: f.runtime.services } });
+  expect(exit).toBe(1);
+  const receipt = JSON.parse(out.join(""));
+  expect(receipt).toMatchObject({ ok: false, step: direction === "pull" ? "pull-source" : "push-destination",
+    home: { state: "moving" }, refusal: { code: "transfer-failed", nextStep: "Retry spider roam relocate with the same session and target." } });
+  const operation = lease.operation();
+  if (!operation) throw new Error("The fixture never reached the transcript transfer");
+  expect(f.runtime.options.journal.lookupOperation?.(operation.id)).toMatchObject({ state: "pending" });
+  const incoming = direction === "pull" ? join(f.hub.root, "roam", "staging", "incoming", receiver)
+    : join(f.box.root, "roam", "staging", "incoming", origin);
+  expect(existsSync(join(incoming, "artifacts", String(operation.args.artifactId)))).toBe(false);
+  const quota = join(incoming, "quota.db");
+  if (existsSync(quota)) {
+    const db = new Database(quota, { readonly: true, fileMustExist: true });
+    try {
+      expect(db.prepare("SELECT 1 FROM staging_claims WHERE operation_id = ?").get(operation.id)).toBeUndefined();
+      expect(db.prepare("SELECT 1 FROM staging_versions WHERE artifact = ?").get(operation.args.artifactId)).toBeUndefined();
+    } finally { db.close(); }
+  }
+  expect(receipt.refusal.message).toContain(slotBusyReason);
+  expect(waits).toEqual(direction === "pull" ? [2_000, 5_000, 5_000, 5_000, 5_000, 5_000, 3_000] : [2_000, 5_000, 5_000]);
+  lease.unlock();
+  expect(await f.relocate(target)).toMatchObject({ ok: true, value: { home: { machineId: target, state: "running", moveId: receipt.moveId } } });
+  expect(f.runtime.options.journal.lookupOperation?.(operation.id)).toMatchObject({ state: "done" });
+});
+
+it.each([
+  { name: "a non-slot pending reply", reason: "Artifact transfer is pending reconciliation " + "x".repeat(512),
+    detail: "Artifact transfer is pending reconciliation" },
+  { name: "an unsafe reply", reason: "Staging failed at /fixture/private\n", detail: "[private error message omitted]" },
+])("returns a bounded transcript refusal without waiting on $name", async ({ reason, detail }) => {
+  const f = await contextRelocateFixture();
+  let begins = 0;
+  f.hooks(async (input, run) => {
+    if (input.kind !== "artifact" || !input.move || input.move.storeKey) return run();
+    begins++;
+    return { ok: true, value: { version: 1, wire: { code: 3, reason } } };
+  });
+  const waits = driveTranscriptSlotWaits(f, () => begins > 0);
+  const result = await f.relocate();
+  expect(result).toMatchObject({ ok: false, step: "push-destination", refusal: { code: "transfer-failed",
+    message: expect.stringContaining(detail) } });
+  if (result.ok) throw new Error("Expected a transcript refusal");
+  expect(result.refusal.message).not.toContain("/fixture/private");
+  expect(result.refusal.message.length).toBeLessThanOrEqual("The exact destination transcript could not be staged. ".length + 512);
+  expect(begins).toBe(1);
+  expect(waits).toEqual([]);
+});
+
+it("leaves a background batch pending when a move holds its peer lease", async () => {
+  const f = await contextRelocateFixture();
+  f.box.db.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES ('busy-memory','fixture','box memory',1)").run();
+  const root = hubStaging(f);
+  const acquire = staging.acquireTransferLease;
+  let release = acquire(root, receiver, f.config.limits.peerConcurrency, true);
+  if (!release) throw new Error("Could not hold the fixture's move lease");
+  const unlock = () => { release?.(); release = null; };
+  f.onClose(unlock);
+  vi.spyOn(staging, "acquireTransferLease").mockImplementation((directory, peer, maximum, priority) => {
+    const lease = acquire(directory, peer, maximum, priority);
+    if (!lease && directory === root && peer === receiver) queueMicrotask(unlock);
+    return lease;
+  });
+  expect(await f.runtime.options.sync.sync(receiver)).toContainEqual(expect.objectContaining({ code: 3, reason: "Artifact pull is pending" }));
+  expect(f.hub.db.prepare("SELECT 1 FROM global_memory WHERE uuid='busy-memory'").get()).toBeUndefined();
+  expect(release).toBeNull();
 });
 
 it("records a sanitized cause when destination store synchronization fails", async () => {

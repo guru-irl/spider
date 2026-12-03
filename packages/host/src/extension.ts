@@ -1329,7 +1329,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     passiveUi: sessionId => activationContext && sessionIdOf(activationContext) === sessionId && hasDecisionUi(activationContext)
       ? activationContext.ui : undefined,
   });
-  const disposeStatusNudge = installStatusNudge(decisionApi, {
+  // Decision sessions never open in a subagent child, so the reminder has nothing to do there.
+  const disposeStatusNudge = process.env.PI_SUBAGENT_CHILD === "1" ? () => {} : installStatusNudge(decisionApi, {
     active: decisions.active, now: () => performance.now(),
     minutes: () => {
       const session = decisions.active();

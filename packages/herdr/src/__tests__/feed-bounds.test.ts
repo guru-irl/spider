@@ -4,7 +4,7 @@ import { afterEach, expect, it } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { publishSessionFeed } from '../feed/publisher.js';
-import { parseFeed } from '../../assets/shared/feed.js';
+import { cleanDisplayName, parseFeed } from '../../assets/shared/feed.js';
 import { parsePaneTarget } from '../panes/codec.js';
 import type { Owner, SessionFeed, PanelNotification } from '../contracts.js';
 let root: string | undefined;
@@ -61,6 +61,26 @@ it('cleans the same display names in feed and pane decoders', async () => {
     expect.soft(parseFeed(JSON.stringify(feed))?.owner.name, `feed: ${label}`).toBe(expected);
     expect.soft(parsePaneTarget({ ...target, name: input }).name, `pane: ${label}`).toBe(expected);
   }
+});
+
+it('keeps joiners immediately after a virama and still drops stray ZWJs', () => {
+  const chillu = '\u0d28\u0d4d\u200d';
+  const eyelashRa = '\u0930\u094d\u200d';
+  const yansaya = '\u0d9a\u0dca\u200d\u0dba';
+  const cases = [
+    ['Malayalam chillu at the end', chillu, chillu],
+    ['Malayalam chillu before a space', `${chillu} Name`, `${chillu} Name`],
+    ['Devanagari eyelash RA', `${eyelashRa}\u092f`, `${eyelashRa}\u092f`],
+    ['Sinhala yansaya', yansaya, yansaya],
+    ['ZWNJ after a Devanagari virama', '\u0930\u094d\u200c', '\u0930\u094d\u200c'],
+    ['lone ZWJ', '\u200d', ''],
+    ['leading ZWJ', '\u200dName', 'Name'],
+    ['ZWJ after ASCII', 'a\u200d', 'a'],
+    ['ZWJ after an acute accent', 'a\u0301\u200d', 'a\u0301'],
+    ['second ZWJ after a kept ZWJ', `${chillu}\u200d`, chillu],
+    ['ZWJ separated from a virama by a removed character', '\u0d28\u0d4d\u200b\u200d', '\u0d28\u0d4d'],
+  ];
+  for (const [label, input, expected] of cases) expect.soft(cleanDisplayName(input), label).toBe(expected);
 });
 
 it('publishes intentional occurrences within the shared row and byte caps', async () => {

@@ -25,6 +25,7 @@ function shortcut(name) {
 const KNOWN = "new-menu.agents";
 const FADE_MS = 140;
 const STRIP_HEIGHT = 6;
+const EDGE_DWELL_MS = 250;
 export const TAB_BAR_HEIGHT = 26;
 // The native popup snaps to an 8 px window margin. Reserve that above the row only.
 const NATIVE_POPUP_TOP_OFFSET = 8;
@@ -33,6 +34,8 @@ const EXPANDED_HEIGHT = NATIVE_POPUP_TOP_OFFSET + TAB_BAR_HEIGHT;
 export function initTabAutoHide(view, cx) {
   const state = view.tabAuto = { visible: false, opaque: false, leaving: false, fadeTimer: null, strip: false, row: false, width: 0, menu: null, rename: null, plus: false, agents: [], handle: cx.focus_handle() };
   const cancel = () => { state.timer?.cancel(); state.timer = null; };
+  let edgeDwell = null;
+  state.cancelEdgeDwell = () => { edgeDwell?.cancel(); edgeDwell = null; };
   const held = () => state.strip || state.row || view.pressed !== null || state.menu || state.rename || state.plus;
   // Leave time for the pointer to cross from the strip to the native popup.
   const hide = () => {
@@ -52,6 +55,7 @@ export function initTabAutoHide(view, cx) {
   };
   const show = cx => {
     cancel();
+    state.cancelEdgeDwell();
     // A transition needs a first paint at zero opacity before it can animate.
     if (state.leaving) state.opaque = true;
     state.visible = true; state.leaving = false;
@@ -175,11 +179,19 @@ export function initTabAutoHide(view, cx) {
   state.hover = (area, hovered, cx) => { state[area] = hovered; if (hovered) show(cx); else hide(); };
   state.revealFromEdge = (event, cx) => {
     const { x, y } = event.local_position, { width } = event.bounds;
-    if (event.pressed_button || x < 0 || x >= width || y < 0 || y >= STRIP_HEIGHT) return;
+    if (event.pressed_button || x < 0 || x >= width || y < 0 || y >= STRIP_HEIGHT) {
+      state.cancelEdgeDwell();
+      return;
+    }
     state.width = width;
-    show(cx);
-    // The revealed strip or row takes over on hover. If neither does, close as usual.
-    hide();
+    if (edgeDwell) return;
+    edgeDwell = cx.timer.after(EDGE_DWELL_MS, cx => {
+      edgeDwell = null;
+      if (props()?.autoHideTabsEdge !== true || !globalThis.window.is_window_active()) return;
+      show(cx);
+      // The revealed strip or row takes over on hover. If neither does, close as usual.
+      hide();
+    });
   };
   state.hold = () => show(cx);
   state.release = () => { hide(); cx.notify(); };
@@ -203,10 +215,16 @@ export function renderTabAutoHide(view, row, block) {
     }
   }
   const strip = div().id("tabs-strip").w_full().h(collapsed ? 0 : STRIP_HEIGHT)
-    // The 0.1.18 window observer does not require a hitbox and does not intercept pane input.
-    .when(collapsed, el => el.on_window_mouse_move(state.revealFromEdge))
-    .when(!collapsed, el => el.on_hover((hovered, cx) => state.hover("strip", hovered, cx)))
     .on_size_change((size, cx) => { if (state.width !== size.width) { state.width = size.width; cx.notify(); } });
+  if (collapsed) {
+    // The zero-height strip treats every press as outside without intercepting pane input.
+    strip.on_window_mouse_move(state.revealFromEdge).on_mouse_down_out(state.cancelEdgeDwell);
+    for (const button of ["left", "right", "middle", "back", "forward"]) {
+      strip.on_window_mouse_up(button, state.cancelEdgeDwell);
+    }
+  } else {
+    strip.on_hover((hovered, cx) => state.hover("strip", hovered, cx));
+  }
   const width = state.width;
   const painted = state.opaque || state.leaving;
   const bar = row.id("tabs-revealed").h(TAB_BAR_HEIGHT).w(width)
@@ -229,6 +247,7 @@ export function renderTabAutoHide(view, row, block) {
 }
 
 export function closeTabAutoHide(view) {
+  view.tabAuto?.cancelEdgeDwell();
   view.tabAuto?.timer?.cancel();
   view.tabAuto?.fadeTimer?.cancel();
 }

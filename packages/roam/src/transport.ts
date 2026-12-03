@@ -28,7 +28,8 @@ interface Resolved { peer: Peer; core: CoreObservation; invalidated?: 'core-chan
 type Route = { kind: 'enrolled'; peer: Peer } | { kind: 'bootstrap'; peer: BootstrapPeer };
 
 function lowPriorityNode(node: string, ...args: string[]): string[] {
-  return ['nice', '-n', '19', 'ionice', '-c3', node, ...args];
+  const script = 'if command -v nice >/dev/null 2>&1; then if command -v ionice >/dev/null 2>&1; then exec nice -n 19 ionice -c3 "$@"; else exec nice -n 19 "$@"; fi; else exec "$@"; fi';
+  return ['/bin/sh', '-c', script, 'sh', node, ...args];
 }
 
 function coreChanged(): HerdrError & { retryable: true } {

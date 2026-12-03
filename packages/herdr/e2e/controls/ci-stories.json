@@ -4,6 +4,7 @@
   "sha256": "58d6861176dc6fe905b58880d5bff07a9959be613a98e5d66b4583b04b6cfa45",
   "binarySha256": "8c4c0930974e2b31978cbbb14b892cd29d5ace917f4c04ce6dfdd5573e1fe193",
   "stories": ["R18", "R18-return", "R10", "R11", "R19", "R24"],
+  "measuredSeconds": { "R18": 122, "R18-return": 67, "R10": 12, "R11": 90, "R19": 83, "R24": 18 },
   "timeouts": {
     "R04": 3, "R11": 3, "R12": 2, "R13": 4, "R14": 2, "R18": 3, "R18-return": 3, "R19": 3,
     "R24": 3, "R24-homed": 3, "R24-policy": 3, "R24-old-box": 3, "R24-old-hub": 3,

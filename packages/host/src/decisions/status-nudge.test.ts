@@ -46,7 +46,7 @@ function controlled(manager: SessionManager, minutes?: () => number) {
   }
   return {
     ...mounted, emit,
-    reminders: () => emit("context").filter(message => message.role === "custom").map(message => message.content),
+    reminders: () => emit("context_with_system").filter(message => message.role === "custom").map(message => message.content),
     start: () => emit("session_start", { reason: "startup" }),
     shutdown: () => emit("session_shutdown", { reason: "reload" }),
   };

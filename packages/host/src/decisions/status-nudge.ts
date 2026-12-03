@@ -75,7 +75,7 @@ export function installStatusNudge(
       const state = activeClock();
       if (state) state.startedAt ??= ports.now();
     }),
-    pi.on("context", event => {
+    pi.on("context_with_system", event => {
       const state = activeClock();
       if (!state || state.startedAt === undefined) return;
       const point = state.checkpoint;

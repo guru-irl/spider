@@ -188,7 +188,7 @@ export function fixtureBlobsAtCommit(root, commit, files = fixtureBuilders) {
 export async function selectTests({ head, inventory, changes, mapChanges = [], map, fallback = null,
   fallbackDurations = {}, prCalibration = read(calibrationURL), namedBy = () => [], fixtureBlobs = () => new Map(), resolveRelated = async () => [],
   bundleContracts = reviewedBundleConsumers, bundleBlobs = () => new Map(), artifactDigest = () => null,
-  reportBundleExclusion = () => {} }) {
+  reportBundleExclusion = () => {}, testPatternCache }) {
   validatePrCalibration(prCalibration);
   const reasons = new Map();
   const tests = new Set(inventory);
@@ -261,7 +261,13 @@ export async function selectTests({ head, inventory, changes, mapChanges = [], m
           for (const rule of matching) {
             if (rule.id === 'source-text' && (isTest || file.includes('/__tests__/'))) continue;
             const patterns = rule.tests.filter(pattern => owner || !pattern.includes('$package')).map(pattern => pattern.replaceAll('$package', owner));
-            for (const test of inventory) if (matches(test, patterns)) add(test, `${rule.id}: ${rule.reason}`);
+            if (testPatternCache) {
+              const key = JSON.stringify(patterns);
+              if (!testPatternCache.has(key)) testPatternCache.set(key, inventory.filter(test => matches(test, patterns)));
+              for (const test of testPatternCache.get(key)) add(test, `${rule.id}: ${rule.reason}`);
+            } else {
+              for (const test of inventory) if (matches(test, patterns)) add(test, `${rule.id}: ${rule.reason}`);
+            }
             for (const seed of rule.related) {
               for (const test of readers.get(seed) ?? []) add(test, `recorded resource reader: ${seed}`);
               graphSeeds.add(seed);

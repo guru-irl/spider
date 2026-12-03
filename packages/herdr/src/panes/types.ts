@@ -83,11 +83,15 @@ export type PaneServiceRequest =
 // A read-only probe using an existing version 1 operation, so older services can reply.
 export const PANE_SERVICE_BUILD_PROBE = 'spider-doctor-build-check';
 export interface PaneServiceBuild { entrySha256: string; startedAt: string; pid: number }
+export const PANE_SESSION_HOME_LIMIT = 128;
+export type PaneSessionHomes = Readonly<Record<string, { machine: string; coreId: CoreId }>>;
 /** A private, bounded snapshot. Render adapters must project away source Owner fields. */
 export interface PaneServiceSnapshot {
   version: 1; kind: 'snapshot'; complete: boolean; omittedRows: number; revision: number; machines: readonly MachineChoice[];
   presentations: readonly PanePresentation[]; rows: readonly PaneAgentRow[];
   targetFacts: Readonly<Record<string, PaneTerminalFacts>>;
+  /** Committed away homes for display, not pane sources or action targets. */
+  sessionHomes?: PaneSessionHomes;
 }
 export type PaneServiceReply = PaneServiceSnapshot | { version: 1; kind: 'outcome'; outcome: PaneActionOutcome; serviceBuild?: PaneServiceBuild };
 export interface PaneServiceErrorReply { version: 1; kind: 'error'; code: string }

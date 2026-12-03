@@ -37,7 +37,7 @@ import { inspectSession } from "../session-file";
 import { sessionHome } from "../homes";
 import { relocate } from "../relocate/relocate";
 import { handleRelocateAgent } from "../relocate/remote";
-import { assertSafeHistories, destination, ports, request, state } from "./relocate-fakes";
+import { assertSafeHistories, deferred, destination, ports, request, state } from "./relocate-fakes";
 const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222";
 const id = "33333333-3333-4333-8333-333333333333" as SessionId;
 const fixtures: {close():void}[] = [];
@@ -200,6 +200,31 @@ describe("v0 local runtime",()=>{
   await loop.tick();
   expect(f.launches).toHaveLength(1);
   expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
+ });
+ it.each(["import", "deadline"] as const)("keeps the same start request pending until the checkout %s", async event => {
+  const {f,local,placement,sessionRow,importSession} = await launchGateFixture();
+  const waiting = deferred();
+  let expire: (() => void) | undefined;
+  f.options.limits = {...f.options.limits, readyMs:5_000};
+  f.options.clock = { ...readyClock, later(ms, fn) { expire = fn; waiting.resolve(); return readyClock.later(ms, fn); } };
+  const started = local.start(f.home,placement,{ waitForSessionRow:true });
+  try {
+   const first = await Promise.race([started, waiting.promise]);
+   expect(first).toBeUndefined();
+   expect(f.launches).toHaveLength(0);
+   expect(sessionRow()).toBeUndefined();
+   if (event === "deadline") {
+    expire!();
+    expect(await started).toMatchObject({ok:false,refusal:{code:"start-pending"}});
+    expect(f.launches).toHaveLength(0);
+    expect(sessionRow()).toBeUndefined();
+    return;
+   }
+   await importSession();
+   expect(await started).toEqual({ok:true,value:{terminal:"core:t"}});
+   expect(f.launches).toHaveLength(1);
+   expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
+  } finally { expire?.(); await started; }
  });
  it("starts a session returned to the origin on the first attempt when its row is already there", async () => {
   const {f,local,placement,project,sessionRow} = await launchGateFixture("returned");
@@ -697,23 +722,33 @@ describe("v0 local runtime",()=>{
   expect(worktree.db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id)).toEqual({epoch:3,state:"active"});
   expect(f.launches).toHaveLength(0);
  });
- it("does not acknowledge a moving source stop while the local launch is in flight", async () => {
+ it.each(["release", "deadline"] as const)("keeps source Stop queued behind an in-flight launch until %s", async event => {
   const f = runtimeFixture(), starter = createLocalRuntime(f.options,f.io), stopper = createLocalRuntime(f.options,f.io);
   const moving = {...f.home,epoch:4,state:"moving" as const,destination:hub,moveId:f.home.moveId!};
-  let entered!: () => void, release!: () => void;
-  const inLaunch = new Promise<void>(resolve => { entered = resolve; });
-  const finish = new Promise<void>(resolve => { release = resolve; });
-  f.io.launch = async () => { entered(); await finish; return {terminal:"core:t"}; };
+  const inLaunch = deferred(), finish = deferred();
+  f.io.launch = async () => { inLaunch.resolve(); await finish.promise; return {terminal:"core:t"}; };
   const started = starter.start(f.home,f.placement);
-  await inLaunch;
-  f.options.homes.read = async () => moving;
-  vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+  let stopped: ReturnType<typeof stopper.stop> | undefined;
   try {
-   const stopped = stopper.stop(id,moving);
-   await vi.advanceTimersByTimeAsync(5000); // Existing process-lock wait, not a real sleep.
-   expect(await stopped).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+   expect(await Promise.race([inLaunch.promise, started])).toBeUndefined();
+   f.options.homes.read = async () => moving;
+   const readyMs = DEFAULT_LIMITS.readyMs;
+   f.options.limits = { ...f.options.limits, readyMs };
+   f.options.clock = { ...readyClock, now: () => Date.now() };
+   vi.useFakeTimers({toFake:["Date","setTimeout","clearTimeout"]});
+   stopped = stopper.stop(id,moving);
+   // Drive past the process lock's default budget while the launch still owns it.
+   await vi.advanceTimersByTimeAsync(5_000);
+   expect(await Promise.race([stopped, Promise.resolve(undefined)])).toBeUndefined();
+   if (event === "release") {
+    finish.resolve();
+    expect(await stopped).toEqual({ok:true,value:undefined});
+   } else {
+    await vi.advanceTimersByTimeAsync(readyMs - 5_000);
+    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout"}});
+   }
   } finally {
-   vi.useRealTimers(); release(); await started;
+   finish.resolve(); await Promise.all([started, stopped]); vi.useRealTimers();
   }
  });
  it("a destination cannot activate from a moving predecessor",async()=>{

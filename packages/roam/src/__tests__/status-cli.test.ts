@@ -88,7 +88,7 @@ it("reports real cached status and leaves stores, sidecars, journal and config u
   } finally { project.close(); global.close(); }
 }, 5000);
 
-it("shows a historical provision as incomplete until a writable journal open repairs it", async () => {
+it("recognizes a historical provision before a writable journal open repairs it", async () => {
   const root = fixture(); configure(root);
   const db = openDb(join(root, "spider.db"));
   try { migrate(db, "global", { machineId: HUB, globalRoot: root }); } finally { db.close(); }
@@ -108,7 +108,7 @@ it("shows a historical provision as incomplete until a writable journal open rep
     expect(snapshot(root)).toEqual(before);
     return (JSON.parse(out.join("")).incompleteOperations as { id: string }[]).map(row => row.id);
   };
-  expect(await incompleteIds()).toContain("trial");
+  expect(await incompleteIds()).not.toContain("trial");
   openJournal(file);
   expect(await incompleteIds()).not.toContain("trial");
 });

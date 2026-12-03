@@ -223,7 +223,8 @@ function leftoverHomeMachines(feeds, homes, localCoreId, terminals) {
     if (terminal?.created_ms != null && terminal.created_ms > feed.updatedAt) continue;
     const sessionId = terminal?.labels?.['spider.session'];
     if (sessionId && sessionId !== feed.sessionId) continue;
-    machines.set(address, homes[feed.sessionId].machine);
+    const home = homes[feed.sessionId];
+    if (home.coreId !== localCoreId) machines.set(address, home.machine);
   }
   return machines;
 }

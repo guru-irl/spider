@@ -1,5 +1,5 @@
 import { testTmpDir } from "@spider/intercom/test-support";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDbAt, paths } from "@spider/db-core";
@@ -194,7 +194,7 @@ function offlineBox() {
   const save = (path: string, value: unknown) => writeFileSync(join(root, path), JSON.stringify(value), { mode: 0o600 });
   save("roam/config.json", { enabled: true, role: "box", machineId: B, hubMachineId: A, coreUnit: "fixture.service" });
   save("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: A, alias: "hub" }] });
-  save("herdr/config.json", { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: process.env.PI_CODING_AGENT_DIR ?? join(root, "agent"),
+  save("herdr/config.json", { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: join(root, "agent"),
     core: { binary: join(root, "hc"), config: join(root, "herdr.toml") }, shellRc: join(root, ".bashrc"), machines: [] });
   const offline: IntercomReadiness = { intercomUnique: true, legacyDrained: false, federation: false,
     intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", otherExtensions: [] } };
@@ -217,24 +217,27 @@ it("public v0 doctor warns on a drained offline box", async () => {
 
 it("remote doctor observation warns for a drained offline box", async () => {
   const { root, offline } = offlineBox();
+  onTestFinished(() => vi.unstubAllEnvs());
+  vi.stubEnv("HOME", root);
+  vi.stubEnv("XDG_CONFIG_HOME", join(root, "config"));
+  vi.stubEnv("PI_CODING_AGENT_DIR", join(root, "agent"));
   writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: B }), { mode: 0o600 });
   writeFileSync(join(root, "roam", "active-release.json"), JSON.stringify(`/fixture/spider-releases/${"a".repeat(64)}/node_modules/@guru-irl/spider`), { mode: 0o600 });
   const readiness = vi.spyOn(intercomReadiness, "inspectIntercomReadiness").mockResolvedValue(offline);
-  try {
-    const observe = async () => {
-      let out = "", err = "";
-      expect(await main(["--global-root", root, "roam", "observe", "doctor"], { out: text => { out += text; }, err: text => { err += text; } })).toBe(0);
-      expect(err).toBe("");
-      return JSON.parse(out).value.diagnostics as Array<{ severity: string; reason: string }>;
-    };
-    const rows = await observe();
-    expect(rows).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^intercom-broker-offline:/) }));
-    expect(rows.some(item => item.severity === "block" && /^intercom-(legacy-drained|federation):/.test(item.reason))).toBe(false);
-    readiness.mockResolvedValue({ ...offline, intercomEvidence: { ...offline.intercomEvidence, legacy: "legacy-pending-asks" } });
-    const pending = await observe();
-    expect(pending).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringContaining("intercom-legacy-drained: legacy-pending-asks") }));
-    expect(pending.some(item => item.reason.startsWith("intercom-broker-offline:"))).toBe(false);
-  } finally { readiness.mockRestore(); }
+  onTestFinished(() => readiness.mockRestore());
+  const observe = async () => {
+    let out = "", err = "";
+    expect(await main(["--global-root", root, "roam", "observe", "doctor"], { out: text => { out += text; }, err: text => { err += text; } })).toBe(0);
+    expect(err).toBe("");
+    return JSON.parse(out).value.diagnostics as Array<{ severity: string; reason: string }>;
+  };
+  const rows = await observe();
+  expect(rows).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^intercom-broker-offline:/) }));
+  expect(rows.some(item => item.severity === "block" && /^intercom-(legacy-drained|federation):/.test(item.reason))).toBe(false);
+  readiness.mockResolvedValue({ ...offline, intercomEvidence: { ...offline.intercomEvidence, legacy: "legacy-pending-asks" } });
+  const pending = await observe();
+  expect(pending).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringContaining("intercom-legacy-drained: legacy-pending-asks") }));
+  expect(pending.some(item => item.reason.startsWith("intercom-broker-offline:"))).toBe(false);
 });
 
 it.each([

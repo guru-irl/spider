@@ -1464,7 +1464,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     const root = test.view.render(test.cx);
     const list = byId(root, 'ag-list')!;
     const ids = list.children.flatMap(all).map(node => node.id).filter(Boolean);
-    expect(ids.filter(id => id?.startsWith('machine:'))).toEqual(['machine:', 'machine:box-1.invalid', 'machine:box-2.invalid', 'machine:box-3.invalid', 'machine:box-4.invalid', 'machine:box-5.invalid']);
+    expect(ids.filter(id => id?.startsWith('machine:'))).toEqual(['machine:', 'machine:box-1.invalid', 'machine:box-4.invalid', 'machine:box-2.invalid', 'machine:box-3.invalid', 'machine:box-5.invalid']);
     expect(ids.filter(id => id === 'ag-box-1.invalid/pinned')).toHaveLength(1);
     expect(ids.indexOf('ag-box-1.invalid/pinned')).toBeLessThan(ids.indexOf('ag-box-1.invalid/unpinned'));
     expect(ids.indexOf('ag-proxy')).toBeGreaterThan(ids.indexOf('machine:box-2.invalid'));

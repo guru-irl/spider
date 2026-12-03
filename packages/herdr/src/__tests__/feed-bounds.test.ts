@@ -51,6 +51,9 @@ it('cleans the same display names in feed and pane decoders', async () => {
     ['repeated selectors', 'a\ufe00\ufe01\ufe02', 'a\ufe00'],
     ['supplementary selector', '禰\u{e0100}\u{e0101}', '禰\u{e0100}'],
     ['line and paragraph separators', ' plan\u2028ner\u2029 ', ' plan ner  '],
+    ['line break', 'a\nb', 'a b'],
+    ['run of line breaks and tabs', 'plan\r\n\tner', 'plan ner'],
+    ['bell', 'plan\u0007ner', 'planner'],
   ];
   for (const [label, input, expected] of cases) {
     feed.owner.name = input;

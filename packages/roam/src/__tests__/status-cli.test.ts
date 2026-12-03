@@ -306,15 +306,16 @@ it.each(["known", "unreadable"] as const)("keeps %s old move evidence without su
     };
     const retired = /spider roam (?:recover|cancel|claim)\b/;
     const upgrade = evidence === "known" ? "legacy-upgrade-blocked" : "legacy-upgrade-unverified";
-    expect(await invoke("doctor", "--json")).toBe(1);
+    const doctorCode = evidence === "known" ? 1 : 0;
+    expect(await invoke("doctor", "--json")).toBe(doctorCode);
+    expect.soft(JSON.parse(out.join("")).value.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
     expect.soft(JSON.parse(out.join("")).value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "block", reason: expect.stringContaining(upgrade) }),
       evidence === "known"
         ? expect.objectContaining({ severity: "block", reason: expect.stringMatching(/move-pending:.*move-a.*preflight/), repairCommand: null })
         : expect.objectContaining({ severity: "warning", reason: expect.stringContaining("pending-moves-unavailable"), repairCommand: null }),
     ]));
     expect.soft(out.join("")).not.toMatch(retired);
-    expect(await invoke("doctor")).toBe(1);
+    expect(await invoke("doctor")).toBe(doctorCode);
     expect.soft(out.join("")).toMatch(/pre-cut release.*roaming-upgrade\.md/);
     expect.soft(out.join("")).not.toMatch(retired);
     expect(await invoke("status", "--json")).toBe(0);
@@ -411,7 +412,7 @@ it("doctor reports failed and uncertain proxy placement without changing its sta
 it("shows disabled, unavailable cached state without creating files", async () => {
   const root = fixture(), out: string[] = [], err: string[] = [];
   expect(await main(["roam", "status"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
-  expect(out.join("")).toMatch(/roam.*disabled/i);
+  expect(out.join("")).toContain("Roaming is not set up.");
   expect(out.join("")).toMatch(/cached/i);
   expect(out.join("")).toMatch(/unavailable|unknown/i);
   expect(err).toEqual([]);
@@ -419,6 +420,16 @@ it("shows disabled, unavailable cached state without creating files", async () =
   expect(existsSync(join(root, "spider.db"))).toBe(false);
 }, 5000);
 
+it("unconfigured status still reports cached state with unreadable old evidence", async () => {
+  const root = fixture(), directory = join(root, "roam"), journal = join(directory, "journal.db");
+  mkdirSync(directory, { mode: 0o700 });
+  writeFileSync(journal, "invalid journal", { mode: 0o600 });
+  const out: string[] = [], err: string[] = [];
+  expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
+  expect(JSON.parse(out.join(""))).toMatchObject({ reason: "roaming-not-set-up", enabled: false, cached: true, available: false, incompleteOperations: null });
+  expect(err).toEqual([]);
+  expect(readFileSync(journal, "utf8")).toBe("invalid journal");
+}, 5000);
 
 it("shows launch causes and terminal status in doctor and cached status", async () => {
   const root = fixture(); configure(root, false);

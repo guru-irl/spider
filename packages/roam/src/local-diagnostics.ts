@@ -1,6 +1,5 @@
 import { inspectContextCutover, oldHoldsGuide, type CutoverCause } from "./relocate/context-cutover";
 import { readMoveSetupDiagnostics } from "./setup-diagnostics";
-import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
 import { addRowSkips, readPeerRowSkips, type RowSkipCounts } from "@spider/db-core/roam/apply";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import type { V0Refusal } from "./relocate/types";
@@ -642,7 +641,7 @@ const cutoverAdvice: Record<CutoverCause, string> = {
 
 /** Inspect registered local stores without modifying them. */
 export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; currentCore?: () => Promise<string | null>; inspectIntercomDoctor?: boolean;
-  inspectUpgrade?: boolean;
+  inspectCutover?: boolean;
   publicV0?: true;
   hubService?: () => Promise<HubServiceObservation>;
   hubLaunchd?: Pick<LaunchdPorts, "plistDir" | "serviceHome">;
@@ -658,8 +657,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
   const config = existsSync(configFile) ? loadConfig(configFile) : disabledConfig();
   const required = localCaptureRequired(config), severity = required ? "block" : "warning";
   const inventory: Diagnostic[] = [], storeDiagnostics: Diagnostic[] = [], peerFailures: Diagnostic[] = [], consumers: LoadedConsumer[] = [];
-  if (input.inspectUpgrade) inventory.push(legacyUpgradeDiagnostic(await inspectLegacyUpgrade(root)));
-  if (input.inspectUpgrade && existsSync(configFile)) {
+  if (input.inspectCutover && existsSync(configFile)) {
     const cutover = await inspectContextCutover(root);
     const safe = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);
     for (const reason of cutover.globalBlockers) inventory.push({ severity: "block", reason, repairCommand: null });

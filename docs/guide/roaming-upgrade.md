@@ -34,12 +34,7 @@ check pass. Archive work requires separate approval.
 
 1. Keep the Mac and affected peers reachable. Keep a copy of the pre-cut
    release and its configuration. Do not start the old hub for inspection.
-2. On the Mac **and locally on each affected peer**, run the candidate release's
-   `spider roam doctor --json`. Confirm that its diagnostics include one of:
-   - `legacy-upgrade-ready`: the local inventory found no unfinished old work.
-   - `legacy-upgrade-blocked`: identified old work still needs settlement.
-   - `legacy-upgrade-unverified`: evidence is missing, corrupt, changing, or
-     cannot be verified. This is not clearance.
+2. On the Mac **and locally on each affected peer**, run the candidate release's `spider roam doctor --json` to check the current roaming setup. Doctor no longer reports a legacy upgrade verdict. Use the saved pre-cut release to inventory old work before switching services.
 3. Stop new legacy work and quiesce its writers. With the affected roots
    quiescent, take and verify a consistent backup of the global database,
    registered project and replica databases, operation journal, transcripts,
@@ -54,13 +49,11 @@ An unreadable global database or journal, or an unavailable store needed by
 unfinished work, prevents clearance. A missing or corrupt project store that no
 unfinished record names remains a warning; investigate it separately.
 
-Doctor reports two counts for recognized local entries in the global `intercom-routes` directory. **Attached** means the proof matches its mail row. **Detached** means the proof has no corresponding row, so it cannot authorize delivery. Neither count blocks the upgrade. Leave the proofs in place so Pi can deliver proved local mail when the recipient returns.
+Leave recognized local mailbox proofs in place so Pi can deliver proved local mail when the recipient returns. A proof with no corresponding mail row cannot authorize delivery.
 
 A bridge proof, a record that does not match its row, changing evidence, or a nonempty ledger beside a non-global store still prevents clearance. There is no supported command to purge a live ledger. If you find real old pair state, use the saved pre-cut release's authorized pair revocation where applicable, prove closure on every affected endpoint, and follow the approved offline archive procedure above.
 
-If doctor cannot read the local identity, JSON reports `enabled: null`. This
-means **unknown**, not disabled. `spider roam status` reports unavailable in
-that case. An `enabled` flag alone does not prove that a service is running.
+If roaming has a configuration but doctor cannot read it or verify the local identity, JSON reports `enabled: null`. This means **unknown**, not disabled. `spider roam status` reports unavailable in that case. If the root has no roaming configuration, both commands report that roaming is not set up. An `enabled` flag alone does not prove that a service is running.
 
 If any affected root is blocked or unverified, defer the cut for that root and
 its affected peers. Quarantine means exclude them from the cut, retain the old

@@ -98,8 +98,8 @@ it("an identity mismatch is unverified and refuses enable without touching the s
   writeFileSync(identity, JSON.stringify({ machineId: f.box }), { mode: 0o600 });
   const files = [identity, config, global], before = files.map(file => readFileSync(file)), io = { out: vi.fn(), err: vi.fn() };
   expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
-  expect.soft(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "legacy-upgrade-unverified", value: { enabled: null,
-    diagnostics: [expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-unverified/) })] } });
+  expect.soft(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "roaming-config-unavailable", value: { enabled: null,
+    diagnostics: [expect.objectContaining({ severity: "block", reason: expect.stringMatching(/cannot read the local roaming configuration or machine identity/i) })] } });
   expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
   expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified" });
   expect(files.map(file => readFileSync(file))).toEqual(before);
@@ -119,10 +119,8 @@ it("a missing global database is unverified and refuses enable without creating 
   const f = fixture("hub"), global = join(f.root, "spider.db"), config = join(f.root, "roam", "config.json");
   rmSync(global);
   const before = readFileSync(config), io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-unverified/) }),
-  ]));
+  expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(0);
+  expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "roaming-disabled" });
   expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
   expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ code: 1, reason: "legacy-upgrade-unverified" });
   expect(existsSync(global)).toBe(false);
@@ -143,10 +141,8 @@ it.each(["missing", "corrupt"] as const)("unrelated %s project is a warning and 
   const before = condition === "corrupt" ? readFileSync(file) : null, io = { out: vi.fn(), err: vi.fn() };
   expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(0);
   const diagnostics = JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics;
-  expect(diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "warning", reason: expect.stringContaining(file) }),
-    expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-  ]));
+  expect(diagnostics).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringContaining(file) }));
+  expect(diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
   expect(diagnostics.some((row: { severity: string }) => row.severity === "block")).toBe(false);
   const result = await configureV0Service(f.root, true, f.options);
   expect(result.code, result.message).toBe(0);
@@ -166,11 +162,13 @@ it.each(["missing", "corrupt"] as const)("a %s project named in an unfinished fr
   freeze.bindFreezeRoster("session-needed", "move-needed", 1, ["global", key]);
   const files = [join(f.root, "spider.db"), join(f.root, "roam", "journal.db"), join(f.root, "roam", "config.json")], before = files.map(path => readFileSync(path));
   const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*worktree:fixture-repo:needed/) }),
-  ]));
-  expect((await configureV0Service(f.root, true, f.options)).reason).toBe("legacy-upgrade-unverified");
+  expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(0);
+  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toContainEqual(
+    expect.objectContaining({ severity: "warning", reason: expect.stringContaining(file) }),
+  );
+  expect(await configureV0Service(f.root, true, f.options)).toMatchObject({
+    reason: "legacy-upgrade-unverified", message: expect.stringContaining(key),
+  });
   expect(files.map(path => readFileSync(path))).toEqual(before);
   expect(f.calls).toEqual([]); expect(f.enabled()).toBe(false);
   if (condition === "corrupt") expect(readFileSync(file, "utf8")).toBe("corrupt required fixture"); else expect(existsSync(file)).toBe(false);
@@ -231,10 +229,10 @@ it.each(["hub", "box"] as const)("%s enable refuses each freeze-only and map-onl
     }
     const files = [globalFile, journalFile, join(f.root, "roam", "config.json")], before = files.map(file => readFileSync(file));
     const io = { out: vi.fn(), err: vi.fn() };
-    expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
-    expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "block", reason: expect.stringMatching(kind === "freeze" ? /legacy-upgrade-blocked.*freeze-only/ : /legacy-upgrade-blocked.*repo:fixture-repo/) }),
-    ]));
+    const doctorCode = await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } });
+    const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
+    expect(report.value.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
+    if (role === "hub") expect(doctorCode).toBe(0);
     expect(await main(["roam", "enable", "--json"], io, { v0: { lifecycle: f.options } })).toBe(1);
     expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "legacy-upgrade-blocked" });
     expect(files.map(file => readFileSync(file))).toEqual(before);
@@ -560,7 +558,7 @@ it("retired legacy CLI move aliases name relocate before trying to contact a hub
   expect(f.calls).toEqual([]);
 });
 
-it.each(["ready", "blocked", "unverified"] as const)("adds only the upgrade verdict to existing %s diagnostics", async state => {
+it.each(["ready", "blocked", "unverified"] as const)("omits the %s legacy verdict and keeps current pair diagnostics", async state => {
   const f = fixture("hub"), configFile = join(f.root, "roam", "config.json"), directory = join(f.root, "roam", "intercom"), queue = join(directory, "queue.db");
   const config = JSON.parse(readFileSync(configFile, "utf8")); config.enabled = true;
   if (state !== "ready") {
@@ -572,21 +570,17 @@ it.each(["ready", "blocked", "unverified"] as const)("adds only the upgrade verd
   writeFileSync(configFile, JSON.stringify(config), { mode: 0o600 });
   const inspector = vi.fn(async () => [{ severity: "warning" as const, reason: "existing-pair-diagnostic", repairCommand: null }]);
   const options = { root: f.root, inspectIntercomDoctor: true, intercomDoctor: inspector, hubLaunchd: f.launchd };
-  const before = await runLocalDoctor(options), after = await runLocalDoctor({ ...options, inspectUpgrade: true });
-  expect(after.diagnostics.filter(row => !row.reason.startsWith("legacy-upgrade-"))).toEqual(before.diagnostics);
-  expect(after.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ reason: expect.stringMatching(new RegExp(`^legacy-upgrade-${state}:`)) }),
-  ]));
-  expect(after.enabled).toBe(before.enabled); expect(after.consumers).toEqual(before.consumers);
-  if (state !== "ready") expect(inspector).toHaveBeenCalledTimes(2);
+  const report = await runLocalDoctor({ ...options, inspectCutover: true });
+  expect(report.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
+  if (state !== "ready") expect(report.diagnostics).toContainEqual({ severity: "warning", reason: "existing-pair-diagnostic", repairCommand: null });
 });
 
 it("retains the existing readiness diagnostics on a clean box", async () => {
   const f = fixture("box"), readiness = vi.fn(async () => ({ intercomUnique: true, legacyDrained: true, federation: true,
     intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }));
   const options = { root: f.root, inspectIntercomDoctor: true, intercomReadiness: readiness };
-  const before = await runLocalDoctor(options), after = await runLocalDoctor({ ...options, inspectUpgrade: true });
-  expect(after.diagnostics.filter(row => !row.reason.startsWith("legacy-upgrade-ready:"))).toEqual(before.diagnostics);
+  const before = await runLocalDoctor(options), after = await runLocalDoctor({ ...options, inspectCutover: true });
+  expect(after.diagnostics).toEqual(before.diagnostics);
   expect(readiness).toHaveBeenCalledTimes(2);
 });
 
@@ -674,11 +668,9 @@ async function expectPairRefusal(f: ReturnType<typeof fixture>, expected: "legac
     expect((await legacyUpgrade.inspectLegacyUpgrade(f.root)).status).toBe(expected);
     expect(registry).not.toHaveBeenCalled();
     expect(snapshot.mock.calls.some(([file]) => file === queue)).toBe(false);
-    expect(await main(["roam", "doctor", "--json"], io, options)).toBe(1);
+    await main(["roam", "doctor", "--json"], io, options);
     const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
-    expect(report.value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "block", reason: expect.stringMatching(new RegExp(`^${expected}`)) }),
-    ]));
+    expect(report.value.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
     expect(JSON.stringify(report)).not.toContain("private fixture body");
     registry.mockClear(); snapshot.mockClear(); intercomDoctor.mockClear();
     expect(await main(["roam", "enable", "--json"], io, options)).toBe(1);
@@ -701,7 +693,7 @@ async function expectPairRefusal(f: ReturnType<typeof fixture>, expected: "legac
 
 it.each<PairEvidence>(["enabled block", "disabled routes", "disabled peer mode", "disabled connector", "enrollment", "orphan pair", "empty queue", "terminal queue",
   "corrupt queue", "queue sidecars", "runtime marker", "route ledger"])(
-  "doctor and enable refuse %s while preserving the evidence", async kind => {
+  "enable refuses %s and doctor preserves the evidence", async kind => {
     const f = fixture("hub"), evidence = seedPairEvidence(f, kind);
     await expectPairRefusal(f, "legacy-upgrade-blocked", evidence);
     expect(f.enabled()).toBe(false);
@@ -717,7 +709,7 @@ it("an already-enabled root with pair evidence refuses without starting old inte
 });
 
 it.each(["symlink", "orphan sidecar", "inaccessible directory", "malformed config", "unreadable config"] as const)(
-  "doctor and enable refuse an unverified %s without changing evidence", async kind => {
+  "enable refuses an unverified %s and doctor preserves the evidence", async kind => {
     const f = fixture("hub"), state = join(f.root, "roam", "intercom"), config = join(f.root, "roam", "config.json"), files: string[] = [];
     const originalConfig = readFileSync(config);
     if (kind === "malformed config") writeFileSync(config, "{broken", { mode: 0o600 });
@@ -761,9 +753,9 @@ it.each(["empty legacy directory", "v0 routes", "alias only", "local mailbox and
       expect((await legacyUpgrade.inspectLegacyUpgrade(f.root)).status).toBe("legacy-upgrade-ready");
       expect(registry).not.toHaveBeenCalled();
       expect(await main(["roam", "doctor", "--json"], io, { v0: { lifecycle: f.options } })).toBe(0);
-      expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-        expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-      ]));
+      expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).not.toContainEqual(
+        expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }),
+      );
       registry.mockClear();
       const result = await configureV0Service(f.root, true, f.options);
       expect(registry).not.toHaveBeenCalled();
@@ -789,10 +781,7 @@ it.each(["doctor", "enable"] as const)("%s tolerates an unrelated WAL appearing 
     const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
     expect(readFileSync(wal, "utf8")).toBe("unrelated WAL");
     expect(code, JSON.stringify(report)).toBe(0);
-    if (command === "doctor") expect(report.value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-    ]));
-    else expect(report.reason).toBe("roaming-enabled");
+    expect(report.reason).toBe(command === "doctor" ? "roaming-disabled" : "roaming-enabled");
   } finally { snapshot.mockRestore(); }
 });
 

@@ -33,8 +33,6 @@ import * as hosting from "../production-supervisor";
 import * as hubRuntime from "../hub";
 import * as intercomRuntime from "../intercom-runtime";
 import * as localDiagnostics from "../local-diagnostics";
-import * as upgradeInventory from "../legacy-upgrade";
-import * as pairUpgrade from "../legacy-pair-upgrade";
 import * as appModule from "@spider/herdr/client/app";
 import * as hcModule from "@spider/herdr/client/hc";
 import { createClientFixture } from "../../../herdr/src/__tests__/testutil";
@@ -747,25 +745,29 @@ it("sync refuses when only the old hub socket exists without connecting or start
   expect(existsSync(join(f.root, "roam", "relocate.sock"))).toBe(false);
 }, 5000);
 
-it("disabled local doctor prints status and upgrade readiness without inspecting move bindings", async () => {
+it("disabled local doctor prints status without the upgrade verdict or move bindings", async () => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
   const config = JSON.parse(readFileSync(file, "utf8")); config.enabled = false; config.peers = [];
   writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
   const global = openDb(join(f.root, "spider.db")); migrate(global, "global", { machineId: HUB, globalRoot: f.root }); global.close();
   const doctor = vi.spyOn(localDiagnostics, "runLocalDoctor");
   expect(await f.invoke(["roam", "doctor"])).toBe(0);
-  expect(f.out.join("")).toBe("Roaming is disabled.\nlegacy-upgrade-ready: No unfinished legacy work was found. See the roaming upgrade guide in the spider repository at docs/guide/roaming-upgrade.md.\n");
+  expect(f.out.join("")).toBe("Roaming is disabled.\n");
   expect(f.err).toEqual([]);
   expect(doctor).not.toHaveBeenCalled();
 }, 5000);
 
-it("fresh disabled doctor performs one upgrade inventory when identity is absent", async () => {
+it("doctor reports an unconfigured root even with unreadable old evidence", async () => {
   const f = await fixture(HUB, undefined, false);
   unlinkSync(join(f.root, "roam", "config.json")); unlinkSync(join(f.root, "roam", "machine.json"));
-  const inspect = vi.spyOn(upgradeInventory, "inspectLegacyUpgrade");
+  const journal = join(f.root, "roam", "journal.db");
+  writeFileSync(journal, "invalid journal", { mode: 0o600 });
   expect(await f.invoke(["roam", "doctor"])).toBe(0);
-  expect(f.out.join("")).toBe("Roaming is disabled.\n");
-  expect(inspect).toHaveBeenCalledExactlyOnceWith(f.root);
+  expect(f.out.join("")).toBe("Roaming is not set up.\n");
+  f.out.length = 0;
+  expect(await f.invoke(["roam", "doctor", "--json"])).toBe(0);
+  expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "roaming-not-set-up", value: { enabled: false, diagnostics: [] } });
+  expect(readFileSync(journal, "utf8")).toBe("invalid journal");
 }, 5000);
 
 it("disabled local doctor adds only real peer flag mismatches", async () => {
@@ -776,37 +778,27 @@ it("disabled local doctor adds only real peer flag mismatches", async () => {
   vi.spyOn(transportModule, "createTransport").mockReturnValue({} as never);
   vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: true, diagnostics: [], consumers: [] });
   expect(await f.invoke(["roam", "doctor"])).toBe(0);
-  expect(f.out.join("").trim().split("\n")).toEqual(["Roaming is disabled.", "legacy-upgrade-ready: No unfinished legacy work was found. See the roaming upgrade guide in the spider repository at docs/guide/roaming-upgrade.md.", `peer-enabled-mismatch:${BOX}`]);
+  expect(f.out.join("").trim().split("\n")).toEqual(["Roaming is disabled.", `peer-enabled-mismatch:${BOX}`]);
   expect(f.out.join("")).not.toContain("adapter-unbound");
 }, 5000);
 
-it.each(["blocked", "unverified"] as const)("remote doctor shows a disabled peer's %s upgrade", async status => {
-  vi.spyOn(pairUpgrade, "inspectLegacyPairServices").mockReturnValue("legacy-upgrade-ready");
-  const f = await fixture(HUB, undefined, false), remote = join(f.root, "peer");
-  mkdirSync(join(remote, "roam"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(remote, "roam", "config.json"), JSON.stringify({ enabled: false, role: "box", machineId: BOX,
-    hubMachineId: HUB, coreUnit: "fixture.service" }), { mode: 0o600 });
-  writeFileSync(join(remote, "roam", "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
-  const db = openDb(join(remote, "spider.db"));
-  try { migrate(db, "global", { machineId: BOX, globalRoot: remote }); } finally { db.close(); }
-  const file = join(remote, "roam", "journal.db");
-  if (status === "blocked") openJournal(file).begin({ id: "peer-pending-move", kind: "move", machineId: HUB, expectedEpoch: 1, args: {} });
-  else writeFileSync(file, "corrupt journal fixture", { mode: 0o600 });
-
+it.each([false, true])("remote doctor omits the retired verdict from an older peer; peer enabled=%s", async enabled => {
+  const f = await fixture(HUB, undefined, false);
+  const unit = { severity: "info", reason: "Recorded core unit fixture (diagnostic only).", repairCommand: null };
   vi.spyOn(productionHub, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
   vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: unknown) { return peer; },
     async exec(_peer: unknown, argv: readonly string[]) {
-      const output: string[] = [];
-      expect(await main(["--global-root", remote, ...argv], { out: text => output.push(text), err: text => { throw new Error(text); } })).toBe(0);
-      return Buffer.from(output.join(""));
+      expect(argv).toEqual(["roam", "observe", "doctor"]);
+      return Buffer.from(JSON.stringify({ version: 1, machineId: BOX, kind: "doctor", value: { enabled, consumers: [], diagnostics: [
+        { severity: "block", reason: "legacy-upgrade-unverified: Old evidence is unreadable.", repairCommand: null }, unit,
+      ] } }));
     },
   } as never);
-  expect(await f.invoke(["roam", "doctor", BOX, "--json"])).toBe(1);
+  expect(await f.invoke(["roam", "doctor", BOX, "--json"])).toBe(0);
   const report = JSON.parse(f.out.join(""));
-  expect(report).toMatchObject({ reason: "doctor-blocked", value: { enabled: false, diagnostics: expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(status === "blocked"
-      ? /^legacy-upgrade-blocked:.*peer-pending-move/ : /^legacy-upgrade-unverified:/) }),
-  ]) } });
+  expect(report).toMatchObject({ reason: enabled ? "doctor-complete" : "roaming-disabled", value: { enabled, diagnostics: [
+    unit, ...(enabled ? [] : [{ severity: "warning", reason: `peer-enabled-mismatch:${BOX}`, repairCommand: "spider roam enable" }]),
+  ] } });
 }, 5000);
 
 it("enabled doctor summarizes an absent move-binding inventory once", async () => {
@@ -822,38 +814,28 @@ it("enabled doctor summarizes an absent move-binding inventory once", async () =
   expect(f.out.join("")).not.toContain("adapter-unbound:");
 }, 5000);
 
-it("enabled v0 doctor accepts empty direct routes and still blocks real legacy and DB problems", async () => {
+it.each([
+  ["healthy direct routes", null],
+  ["pending move", /^move-pending: Move old-move /],
+  ["newer global schema", /^global: core schema 15 /],
+] as const)("enabled v0 doctor omits the upgrade verdict: %s", async (scenario, block) => {
   const f = await fixture(HUB, undefined, false), file = join(f.root, "roam/config.json");
   const config = JSON.parse(readFileSync(file, "utf8")); config.peers = []; writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
   writeFileSync(join(f.root, "roam/intercom-v0.json"), JSON.stringify({ version: 1, sendTo: [], acceptFrom: [] }), { mode: 0o600 });
-  const herdr = join(f.root, "herdr"), agentDir = join(f.root, "agent");
-  mkdirSync(herdr, { mode: 0o700 }); vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
-  writeFileSync(join(herdr, "config.json"), JSON.stringify({ mode: "core-only", enabled: true,
-    core: { binary: "/fixture/hc", config: "/fixture/core.toml" }, globalRoot: f.root, agentDirectory: agentDir,
-    shellRc: "/fixture/.zshrc", machines: [] }), { mode: 0o600 });
-  const dbPath = join(f.root, "spider.db"), global = openDb(dbPath);
-  try { migrate(global, "global", { machineId: HUB, globalRoot: f.root }); } finally { global.close(); }
+  const global = openDb(join(f.root, "spider.db"));
+  try {
+    migrate(global, "global", { machineId: HUB, globalRoot: f.root });
+    if (scenario === "newer global schema") global.pragma("user_version = 15");
+  } finally { global.close(); }
+  if (scenario === "pending move") openJournal(join(f.root, "roam/journal.db")).begin({ id: "old-move", kind: "move", machineId: HUB, expectedEpoch: 1, args: {} });
   // Use real inventory and DB reads, not system-wide launchctl or sqlite CLI probes.
   vi.spyOn(hubService, "inspectHubService").mockResolvedValue({ running: true, socketAvailable: true, lastExitCode: null });
   vi.spyOn(diagnostics, "doctorLocal").mockResolvedValue([]);
-  const call = async () => {
-    f.out.length = 0;
-    const code = await f.invoke(["roam", "doctor", "--json"]);
-    return { code, report: JSON.parse(f.out.join("")) };
-  };
-  const ready = await call();
-  expect(ready).toMatchObject({ code: 0, report: { reason: "doctor-complete", value: { enabled: true } } });
-  expect(ready.report.value.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-ready:/) }));
-  const journal = openJournal(join(f.root, "roam/journal.db"));
-  journal.begin({ id: "old-move", kind: "move", machineId: HUB, expectedEpoch: 1, args: {} });
-  const legacy = await call();
-  expect(legacy.code).toBe(1);
-  expect(legacy.report.value.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-blocked:/) }));
-  const db = openDb(dbPath);
-  try { db.pragma("user_version = 15"); } finally { db.close(); }
-  const schema = await call();
-  expect(schema.code).toBe(1);
-  expect(schema.report.value.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^global: core schema 15 /) }));
+  expect(await f.invoke(["roam", "doctor", "--json"])).toBe(block ? 1 : 0);
+  const report = JSON.parse(f.out.join(""));
+  expect(report).toMatchObject({ reason: block ? "doctor-blocked" : "doctor-complete", value: { enabled: true } });
+  expect(report.value.diagnostics).not.toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }));
+  if (block) expect(report.value.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(block) }));
 }, 5000);
 
 it("doctor JSON returns its real report rows instead of scraping selected stdout lines", async () => {

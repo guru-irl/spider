@@ -412,7 +412,7 @@ it("keeps a config hold on its old worktree without clearing its row", async () 
   expect(result.sessionCauses?.[stopped]).toBe("config-hold");
   expect(readLocalRecord(f.db, "relocate-managed", stopped).value).toEqual(old);
   expect(readLocal(f.db, "relocate-workspace-config-hold", key)).toEqual(hold);
-  const doctor = await runLocalDoctor({ root: f.root, inspectUpgrade: true });
+  const doctor = await runLocalDoctor({ root: f.root, inspectCutover: true });
   expect(doctor.diagnostics).toContainEqual(expect.objectContaining({ severity: "block",
     reason: expect.stringMatching(/legacy-record-unconverted: session stopped-legacy \(config-hold\).*#resolve-old-holds/),
   }));

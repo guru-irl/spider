@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { expect, test } from 'vitest';
+import nodePath, { isAbsolute } from 'node:path';
+import { expect, onTestFinished, test, vi } from 'vitest';
 import { parseHerdrConfig } from '../config.js';
+
+vi.mock('node:path', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:path')>();
+  return { ...actual, isAbsolute: vi.fn(actual.isAbsolute) };
+});
 
 const config = {
   app: { binary: '/bin/app', home: '/app' }, core: { binary: '/bin/hc', config: '/core' },
@@ -119,4 +125,32 @@ test('machine globalRoot accepts an absolute path and preserves omission', () =>
 });
 test.each(['relative/root', 42, '', null, '/bad\0path'])('machine globalRoot rejects invalid value %s as invalid-config', globalRoot => {
   expect(() => parseHerdrConfig({ ...config, machines: [{ ...machine, globalRoot }] })).toThrow(expect.objectContaining({ code: 'invalid-config' }));
+});
+
+test.each(['/srv/bad\nroot', '/srv/bad\u007froot', '/srv/bad\u0085root'])('machine globalRoot rejects control characters as invalid-config', globalRoot => {
+  expect(() => parseHerdrConfig({ ...config, machines: [{ ...machine, globalRoot }] })).toThrow(expect.objectContaining({ code: 'invalid-config' }));
+});
+
+test.each(['/opt/node=22/bin/node', 'C:\\node\\node.exe'])('a machine root rejects a node path that env cannot execute', nodePath => {
+  expect(() => parseHerdrConfig({ ...config, machines: [{ ...machine, globalRoot: '/srv/root', nodePath }] })).toThrow(expect.objectContaining({ code: 'invalid-config' }));
+});
+
+test('a rooted Windows node path is rejected even when the host accepts it as absolute', () => {
+  vi.mocked(isAbsolute).mockImplementation(nodePath.win32.isAbsolute);
+  onTestFinished(() => { vi.mocked(isAbsolute).mockImplementation(nodePath.isAbsolute); });
+  const nodePathValue = 'C:\\node\\node.exe';
+  expect(parseHerdrConfig({ ...config, machines: [{ ...machine, nodePath: nodePathValue }] }).machines[0]).toMatchObject({ nodePath: nodePathValue });
+  expect(() => parseHerdrConfig({ ...config, machines: [{ ...machine, globalRoot: '/srv/root', nodePath: nodePathValue }] })).toThrow(expect.objectContaining({ code: 'invalid-config' }));
+});
+
+test('a root permits normal paths and omission; unrooted node paths retain existing rules', () => {
+  const machines = [
+    { ...machine, globalRoot: '/srv/root = one', nodePath: '/opt/node/bin/node' },
+    { ...machine, globalRoot: '/srv/root' },
+    { ...machine, nodePath: '/opt/node=22/bin/node' },
+  ];
+  const parsed = parseHerdrConfig({ ...config, machines }).machines;
+  expect(parsed[0]).toMatchObject({ globalRoot: '/srv/root = one', nodePath: '/opt/node/bin/node' });
+  expect(parsed[1]).not.toHaveProperty('nodePath');
+  expect(parsed[2]).toMatchObject({ nodePath: '/opt/node=22/bin/node' });
 });

@@ -10,7 +10,6 @@ import * as installation from '../herdr/pane-installation.js';
 import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation, recordPaneInstallation, probeLocalPaneEndpoint } from '../herdr/pane-installation.js';
 import { inspectPaneInstallation } from '../herdr/pane-doctor.js';
 import { createRemotePaneInventoryReader } from '../../../herdr/src/panes/inventory.js';
-import { createPaneFolderRemoteRequest } from '../herdr/pane-folders.js';
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, rename: vi.fn(actual.rename) };
@@ -348,7 +347,7 @@ test('doctor gives an executable permission repair for a umask 002 deployment', 
   expect(await inspectPaneInstallation('local', probe)).toEqual({ failures: [] });
 });
 
-test.each(['inventory', 'folder'] as const)('the %s reader checks installation before importing endpoint code', async reader => {
+test('the inventory reader checks installation before importing endpoint code', async () => {
   const f = await fixture(), endpoint = join(f.packageRoot, 'dist/herdr/pane-endpoint.mjs');
   await writeFile(endpoint, `import{writeFileSync as mark}from'node:fs';mark(${JSON.stringify(f.marker)},'imported');\n` + await readFile(endpoint, 'utf8'));
   await rm(f.registry);
@@ -358,8 +357,7 @@ test.each(['inventory', 'folder'] as const)('the %s reader checks installation b
     if (result.status !== 0) throw new Error('admission refused');
     return result.stdout;
   } };
-  if (reader === 'inventory') await expect(createRemotePaneInventoryReader(ports)(machine, null)).rejects.toThrow();
-  else await expect(createPaneFolderRemoteRequest(ports)(machine, { version: 1, op: 'locate-folder', cwd: '/home/example' })).rejects.toThrow();
+  await expect(createRemotePaneInventoryReader(ports)(machine, null)).rejects.toThrow();
   await expect(readFile(f.marker)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 

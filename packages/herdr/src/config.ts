@@ -3,6 +3,7 @@
 import type { FullHerdrConfig, HerdrConfig, HerdrConfigBase, MachineName, MachineRuntime } from './contracts.js';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 import { HerdrError, object, text, absolutePath } from './client/parse.js';
 function list(value: unknown): unknown[] { if (!Array.isArray(value)) throw new HerdrError('invalid-config', 'Expected a list'); return value; }
 function limit(value: unknown, fallback: number, min: number, max: number): number {
@@ -57,11 +58,15 @@ export function parseHerdrConfig(value: unknown): HerdrConfig {
     if (m.globalRoot !== undefined) {
       try { globalRoot = absolutePath(m.globalRoot); }
       catch { throw new HerdrError('invalid-config', 'machines[].globalRoot must be an absolute path'); }
+      if (/[\x00-\x1f\x7f-\x9f]/.test(globalRoot)) throw new HerdrError('invalid-config', 'machines[].globalRoot must not contain control characters');
     }
+    const nodePath = m.nodePath === undefined ? undefined : absolutePath(m.nodePath);
+    if (globalRoot !== undefined && nodePath !== undefined && (!posix.isAbsolute(nodePath) || nodePath.includes('=')))
+      throw new HerdrError('invalid-config', 'machines[].nodePath must be an absolute POSIX path without = when globalRoot is set');
     const parsedCommands: Record<string, readonly string[]> = {};
     for (const [language, command] of Object.entries(commands)) parsedCommands[language] = list(command).map(text);
     const runtime: MachineRuntime = { cwd: r.cwd === null || r.cwd === undefined ? null : absolutePath(r.cwd), directory: absolutePath(r.directory), commands: parsedCommands };
-    return { name: text(m.name) as MachineName, aliases: list(m.aliases ?? []).map(text), runtime, paneSource: m.paneSource === true, ...(m.nodePath === undefined ? {} : { nodePath: absolutePath(m.nodePath) }), ...(globalRoot === undefined ? {} : { globalRoot }) };
+    return { name: text(m.name) as MachineName, aliases: list(m.aliases ?? []).map(text), runtime, paneSource: m.paneSource === true, ...(nodePath === undefined ? {} : { nodePath }), ...(globalRoot === undefined ? {} : { globalRoot }) };
   });
   let fonts: HerdrConfig['fonts'];
   if (c.fonts !== undefined) {

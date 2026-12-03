@@ -17,6 +17,22 @@ import { createManifestPages, handleArtifactRequest, pullArtifact, readManifestP
 import { handleRelocateAgent } from "../relocate/remote";
 import type { RelocateAdapterOptions } from "../relocate/types";
 
+// Large transfer cases check bytes and wire limits, not crash durability.
+const largeFixtureIo = vi.hoisted(() => ({ root: "", fds: new Set<number>() }));
+vi.mock("node:fs", async load => {
+  const fs = await load<typeof import("node:fs")>();
+  return {
+    ...fs,
+    openSync(file: Parameters<typeof fs.openSync>[0], flags: Parameters<typeof fs.openSync>[1], mode?: number) {
+      const fd = fs.openSync(file, flags, mode);
+      if (typeof file === "string" && largeFixtureIo.root && (file === largeFixtureIo.root || file.startsWith(largeFixtureIo.root + sep))) largeFixtureIo.fds.add(fd);
+      return fd;
+    },
+    closeSync(fd: number) { largeFixtureIo.fds.delete(fd); fs.closeSync(fd); },
+    fsyncSync(fd: number) { if (!largeFixtureIo.fds.has(fd)) fs.fsyncSync(fd); },
+  };
+});
+
 const roots: string[] = [];
 function newFixture(scratch = dirname(scratchDbPath("artifact"))): { root: string; source: string; staging: string } {
   const root = mkdtempSync(join(scratch, "artifact-"));
@@ -343,8 +359,7 @@ describe.each(["agent", "session"] as const)("artifact above 64 MiB (%s)", kind 
     const ramRoot = largeArtifactRamRoot();
     if (!ramRoot) return await runSuite();
     try {
-      // Keep every real staging, SQLite, and fsync call. The byte and wire
-      // checks should not depend on disk flush latency at this payload size.
+      // Keep the staging writes and SQLite work on a fast filesystem when available.
       scratch = join(ramRoot, scratchPath);
       mkdirSync(scratch, { recursive: true, mode: 0o700 });
       process.env.SPIDER_TEST_FIXTURE_CHECKOUT = ramRoot;
@@ -356,6 +371,7 @@ describe.each(["agent", "session"] as const)("artifact above 64 MiB (%s)", kind 
   });
   beforeAll(async () => {
     files = newFixture(scratch);
+    largeFixtureIo.root = files.root;
     const out = openSync(files.source, "w", 0o600);
     const sourceHash = createHash("sha256");
     let length = 0, index = 0;
@@ -373,7 +389,10 @@ describe.each(["agent", "session"] as const)("artifact above 64 MiB (%s)", kind 
     } finally { closeSync(out); }
     expected = sourceHash.digest("hex");
   }, 5000);
-  afterAll(() => { if (files) rmSync(files.root, { recursive: true, force: true }); });
+  afterAll(() => {
+    try { if (files) rmSync(files.root, { recursive: true, force: true }); }
+    finally { largeFixtureIo.root = ""; largeFixtureIo.fds.clear(); }
+  });
 
   it.each([kind])("streams a binary and session artifact above 64 MiB (%s)", async () => {
     const { root, source, staging } = files;

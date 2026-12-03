@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { expect, test } from 'vitest';
+import { expect, onTestFinished, test } from 'vitest';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHerdrHarness } from './testutil.js';
-import { createMemoryViewerHarness } from './viewer-memory-hc.fixture.js';
+import { createInProcessViewerHarness } from './viewer-inprocess-harness.js';
 import { createViewerLauncher } from '../viewers/register.js';
 import { createAuxiliaryPanes } from '../jobs/placement.js';
 import { HerdrError } from '../client/parse.js';
@@ -19,11 +19,26 @@ for (const mode of modes) test.each([
   { limit: 1, finishedEvent: true }, { limit: 2, finishedEvent: true },
   { limit: 1, finishedEvent: false }, { limit: 2, finishedEvent: false },
 ])(`${mode}: reopens with $limit slots and finishedEvent=$finishedEvent without waiting for the old pane`, async ({ limit, finishedEvent }) => {
-  const realCore = mode === 'hc' || limit === 1 && finishedEvent;
-  const h = realCore ? await createHerdrHarness(mode) : await createMemoryViewerHarness();
-  if (realCore) await h.start();
+  const h = mode === 'hc' ? await createHerdrHarness(mode) : await createInProcessViewerHarness();
+  const cancel = new AbortController();
+  let acknowledgeFinish!: () => void;
+  const finished = new Promise<void>(resolve => { acknowledgeFinish = resolve; });
+  let initialViewer: TerminalAddress | undefined;
+  let disposePanes: (() => Promise<void>) | undefined;
+  let running: Promise<void> | undefined;
+  onTestFinished(async () => {
+    cancel.abort(); acknowledgeFinish();
+    await Promise.allSettled([running]);
+    try { await disposePanes?.(); } finally { await h.close(); }
+    expect(await h.remainingOwnedResources()).toEqual([]);
+  });
+  const executable = join(h.root, 'viewer.mjs');
+  if (mode === 'hc') {
+    running = h.start().then(() => writeFile(executable, 'setInterval(() => {}, 1000);'));
+    await running;
+  }
+  cancel.signal.throwIfAborted();
   const owner = h.owner!;
-  const executable = join(h.root, 'viewer.mjs'); await writeFile(executable, 'setInterval(() => {}, 1000);');
   const placement = { space: 'space', tab: 'owner-tab', pane: 'owner-pane' } as OwnerPlacement;
   const layout = new Map<TerminalAddress, OwnerPlacement>([[owner.terminal.address, placement]]);
   const parked: TerminalAddress[] = [], errors: unknown[] = [];
@@ -56,21 +71,31 @@ for (const mode of modes) test.each([
   const launcher = createViewerLauncher({ hc: h.hc, owner: () => owner, viewerExecutable: executable, feedRoot: h.root, ipcDescriptor: () => descriptor });
   const panes = createAuxiliaryPanes({ hc: { ...h.hc, events: () => {
     const stream = h.hc.events();
-    return { ...stream, subscribe: listener => stream.subscribe(event => { if (finishedEvent || event.type !== 'finished') listener(event); }) };
+    return { ...stream, subscribe: listener => stream.subscribe(event => {
+      if (event.type === 'finished' && !finishedEvent) return;
+      listener(event);
+      if (event.type === 'finished' && event.terminal === initialViewer) acknowledgeFinish();
+    }) };
   } }, app, subagentViewer: launcher, discardSubagentViewer: launcher.discard, limit, clock: Date.now, reportError: error => errors.push(error) });
-  try {
-    const first = (await panes.acquire('subagent', runId, owner, { timeoutMs: 10000 }))!;
-    await h.hc.kill(first.viewer);
+  disposePanes = async () => { layout.clear(); await panes.dispose(); };
+  const request = { timeoutMs: 10000, signal: cancel.signal };
+  running = (async () => {
+    const first = (await panes.acquire('subagent', runId, owner, request))!;
+    initialViewer = first.viewer;
+    await h.hc.kill(first.viewer, { signal: cancel.signal });
+    // Exercise event-led retirement separately from the durable-state fallback.
+    if (finishedEvent) await finished;
+    cancel.signal.throwIfAborted();
     expect((await h.hc.get(first.viewer)).state).toBe('finished');
-    const reopened = (await panes.acquire('subagent', runId, owner, { timeoutMs: 10000 }))!;
+    const reopened = (await panes.acquire('subagent', runId, owner, request))!;
     expect(reopened.viewer).not.toBe(first.viewer);
     expect((await h.hc.get(reopened.viewer)).state).toBe('live');
     expect(layout.has(first.viewer)).toBe(true);
     expect(parked).not.toContain(first.viewer);
     expect(layout.get(reopened.viewer)?.tab).toBe(limit === 1 ? `tab-${reopened.viewer}` : 'owner-tab');
     expect(focused).toBe(reopened.viewer);
-    expect((await panes.acquire('subagent', runId, owner, { timeoutMs: 10000 }))?.viewer).toBe(reopened.viewer);
-    const other = (await panes.acquire('subagent', '10000000-0000-4000-8000-000000000002' as RunId, owner, { timeoutMs: 10000 }))!;
+    expect((await panes.acquire('subagent', runId, owner, request))?.viewer).toBe(reopened.viewer);
+    const other = (await panes.acquire('subagent', '10000000-0000-4000-8000-000000000002' as RunId, owner, request))!;
     expect((await h.hc.get(other.viewer)).state).toBe('live');
     expect(layout.get(other.viewer)?.tab).toBe(`tab-${other.viewer}`);
     expect(layout.has(first.viewer)).toBe(true);
@@ -82,8 +107,6 @@ for (const mode of modes) test.each([
     // Owner replacement remains a typed lifecycle failure, not a generic Error.
     descriptor = null;
     await expect(launcher(runId, owner)).rejects.toMatchObject({ code: 'wrong-generation' });
-  } finally {
-    layout.clear(); await panes.dispose();
-    await h.close(); expect(await h.remainingOwnedResources()).toEqual([]);
-  }
+  })();
+  await running;
 }, 15000);

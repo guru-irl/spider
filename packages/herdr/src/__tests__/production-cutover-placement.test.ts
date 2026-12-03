@@ -32,7 +32,7 @@ for (const mode of ['fake', 'hc'] as const) {
       const mapping = (await registry.list())[0]; expect(mapping.owner).toMatchObject({ sessionId: 'selected', generation: 'authoritative', name: 'Selected', sessionFile: f.file });
       expect(placed.launched[0].pid).toBeGreaterThan(0); expect(placed.tabs).toHaveLength(1);
       expect((await f.run(['spaces']).result).code).toBe(0);
-      expect((await readFile(join(f.root, 'launches.jsonl'), 'utf8')).trim().split('\n')).toHaveLength(1);
+      expect(await f.launches()).toHaveLength(1);
       await f.stopOwners();
     } finally { await f.h.close(); }
     expect(await f.h.remainingOwnedResources()).toEqual([]);
@@ -45,7 +45,7 @@ for (const mode of ['fake', 'hc'] as const) {
       const layout = JSON.parse(await readFile(join(f.root, 'layout.json'), 'utf8')); const address = layout.spaces[0].tabs[0].terminals[0].terminal;
       const retry = await f.run(['setup-cutover']).result; expect(retry.code, retry.stderr).toBe(0);
       const recovery = await readCutoverRecovery(join(f.request.config.globalRoot, 'herdr/spaces')); expect(recovery.createdTabs[0].terminal).toBe(address); expect(recovery.recoveredCutover?.launched[0].sessionId).toBe('selected');
-      expect((await readFile(join(f.root, 'launches.jsonl'), 'utf8')).trim().split('\n')).toHaveLength(1);
+      expect(await f.launches()).toHaveLength(1);
       await f.stopOwners();
       const rollback = await f.run(['rollback', '--config', f.request.configPath]).result; expect(rollback.code, rollback.stderr).toBe(0);
     } finally { await f.h.close(); }
@@ -75,7 +75,7 @@ for (const mode of ['fake', 'hc'] as const) {
       const retry = await f.run(['setup-cutover']).result; expect(retry.code, retry.stderr).toBe(0);
       expect((await readCutoverRecovery(join(f.request.config.globalRoot, 'herdr/spaces'))).createdTabs).toEqual([]);
       expect((await readJournal(f.request.journalRoot)).cutoverPending).toBe(false);
-      expect((await readFile(join(f.root, 'launches.jsonl'), 'utf8')).trim().split('\n')).toHaveLength(1);
+      expect(await f.launches()).toHaveLength(1);
     } finally { await f.h.close(); }
   }, 60000);
 }

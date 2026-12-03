@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-import { expect, it } from 'vitest';
-import { writeFile, access } from 'node:fs/promises';
+import { expect, it, onTestFinished } from 'vitest';
+import { writeFile, access, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { connect } from 'node:net';
@@ -45,7 +45,7 @@ for (const mode of ['fake', 'hc'] as const) {
       const before = await (await f.runInTerminal(['resume-offer', '--config', f.request.configPath])).result; expect(before.code, before.stderr).toBe(0);
       const quiet = spawnSync('/bin/bash', ['--noprofile', '--norc', '-c', before.stdout], { cwd: f.root, encoding: 'utf8' });
       expect(quiet.status, quiet.stderr).toBe(0); expect(quiet.stdout).toBe(''); expect(quiet.stderr).toBe('');
-      await expect(access(join(f.root, 'launches.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await f.launches()).toEqual([]);
       const original = await f.h.cli(['get', identity.address, '--json']) as { pid?: number }, { processStartTime } = await import('../../../subagents/src/process-identity.js');
       const originalStart = original.pid ? processStartTime(original.pid) : null;
       await writeFile(f.request.config.core.config, 'notes = false\nshell = ' + JSON.stringify(f.shellArgv) + '\n');
@@ -78,7 +78,7 @@ for (const mode of ['fake', 'hc'] as const) {
         await f.startTerminalShell(f.h.owner);
       }
       const offer = await (await f.runInTerminal(['resume-offer', '--config', f.request.configPath])).result; expect(offer.code, offer.stderr).toBe(0); expect(offer.stdout).toContain('spider_resume'); expect(offer.stdout).toContain('Selected');
-      await expect(access(join(f.root, 'launches.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await f.launches()).toEqual([]);
       const command = await f.runInTerminal(['resume', '--config', f.request.configPath, '--file', f.file, '--session-id', 'selected', '--cwd', f.root]);
       await until(async () => (await registry.list())[0].owner.generation === 'authoritative');
       expect((await registry.list())[0].owner.terminal.address).toBe(identity.address);
@@ -88,3 +88,24 @@ for (const mode of ['fake', 'hc'] as const) {
     expect(await f.h.remainingOwnedResources()).toEqual([]);
   }, 60000);
 }
+
+it('publishes a whole terminal command result', async () => {
+  const ready = fixture('fake', true);
+  let result: Promise<unknown> | undefined;
+  onTestFinished(async () => {
+    const f = await ready.catch(() => undefined);
+    await f?.h.close();
+    await result?.catch(() => {});
+  });
+  const f = await ready;
+  const command = await f.runInTerminal(['--help'], { holdDoneWrite: true });
+  result = command.result;
+  // The reader can reject during the hold. Observe it below without an unhandled rejection.
+  void result.catch(() => {});
+  await until(async () => existsSync(command.done + '.held'));
+  if (existsSync(command.done)) {
+    expect(JSON.parse(await readFile(command.done, 'utf8'))).toMatchObject({ code: 0, signal: null });
+  }
+  await writeFile(command.done + '.go', '');
+  expect(await result).toMatchObject({ code: 0, signal: null, stdout: expect.stringContaining('usage:'), stderr: '' });
+});

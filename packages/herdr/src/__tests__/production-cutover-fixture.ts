@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { afterAll, expect, it } from 'vitest';
-import { mkdir, mkdtemp, rm, writeFile, readFile, chmod, cp } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile, readFile, readdir, chmod, cp } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -37,7 +37,7 @@ async function buildFixturePrograms(): Promise<string> {
   const module = (path: string) => JSON.stringify(fileURLToPath(new URL(path, import.meta.url)));
   // The generated entry uses the real composition. Only the external app and pi are substituted.
   await writeFile(source, `
-import {readFile,writeFile,appendFile,access} from 'node:fs/promises';
+import {readFile,writeFile,rename} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -51,10 +51,15 @@ const configPath=join(fixtureRoot,'config.json');
 const a=process.argv.slice(2), c=JSON.parse(await readFile(configPath,'utf8'));
 const controlPath=join(fixtureRoot,'control.json'), root=c.globalRoot+'/herdr';
 const settings=async()=>JSON.parse(await readFile(controlPath,'utf8'));
+async function publishJson(path,value) {
+  const temporary=path+'.'+process.pid+'.tmp';
+  await writeFile(temporary,JSON.stringify(value));
+  await rename(temporary,path);
+}
 if(a[0]==='terminal-shell') {
   // File requests avoid typing into terminals. CLI children inherit a real hc terminal ancestry.
-  const {spawn}=await import('node:child_process'), {openSync,closeSync}=await import('node:fs');
-  const {readdir,rename}=await import('node:fs/promises');
+  const {spawn}=await import('node:child_process'), {openSync,closeSync,existsSync}=await import('node:fs');
+  const {readdir,writeFile:writeShellFile}=await import('node:fs/promises');
   const directory=join(fixtureRoot,'shell-requests');
   process.env.PATH=join(fixtureRoot,'bin')+':'+process.env.PATH;
   if(a[1])process.env.HC_TERMINAL_ID=a[1];
@@ -67,7 +72,18 @@ if(a[0]==='terminal-shell') {
       const child=spawn(process.execPath,[join(fixtureRoot,'cli.mjs'),...request.argv],{cwd:fixtureRoot,env:process.env,stdio:['ignore',out,err]});
       closeSync(out);closeSync(err);
       const outcome=new Promise(resolve=>{child.once('error',error=>resolve({code:1,error:String(error)}));child.once('close',(code,signal)=>resolve({code,signal}));});
-      await writeFile(request.done,JSON.stringify(await outcome));
+      // Hold the write itself so the probe also catches a direct write to the final path.
+      const writeFile=request.holdDoneWrite ? async (target,data)=>{
+        if(target===request.done||target===request.done+'.tmp') {
+          await writeShellFile(target,'');
+          await writeShellFile(request.done+'.held','');
+          while(!existsSync(request.done+'.go'))await delay(25);
+        }
+        await writeShellFile(target,data);
+      } : writeShellFile;
+      const temporary=request.done+'.tmp';
+      await writeFile(temporary,JSON.stringify(await outcome));
+      await rename(temporary,request.done);
     }
     await delay(25);
   }
@@ -89,9 +105,10 @@ if(a[0]==='terminal-shell') {
   const registration=registerHerdrSessions({on:(name,handler)=>{handlers.set(name,handler);return()=>{};}},{...inventory,registry:createTerminalRegistry(root),processIdentity:identity,launchEnvironment:{agentDirectory:c.agentDirectory,extensionArguments:[]},coreStartedAt:()=>Date.now()-1,env:process.env,owner:()=>owner,currentSession:()=>({...identity,sessionFile:file,sessionName:owner.name,kind:'top-level',hcAddress:terminal.address})});
   await handlers.get('session_start')({}, {mode:'tui',hasUI:true,sessionManager:{getSessionId:()=>header.id}});
   const feed={version:1,sessionId:header.id,generation:owner.generation,revision:1,updatedAt:Date.now(),owner,placement:null,lifecycle:'live',status:{native:null,effective:null,message:null},runs:{rows:[],total:0,truncated:false},todos:{rows:[],total:0,truncated:false},triggers:[],pace:{scope:'session',used:null,budget:null,projected:null,remaining:null,periodStart:null,periodEnd:null,updatedAt:null,unavailableReason:'fixture'},approvals:[],notifications:[],ipc:null,errors:[]};
+  // Publish one record per process before the feed signals a live owner.
+  await publishJson(join(fixtureRoot,'launches',randomUUID()+'.json'),{...identity,sessionFile:file,sessionId:header.id,cwd:process.cwd()});
   const publish=async()=>{feed.updatedAt=Date.now();await publishSessionFeed(root,feed);}; await publish();
   const timer=setInterval(()=>{void publish();},1000);
-  await appendFile(join(fixtureRoot,'launches.jsonl'),JSON.stringify({...identity,sessionFile:file,sessionId:header.id,cwd:process.cwd()})+'\\n');
   await writeFile(join(fixtureRoot,'ready'),'ready');
   while(!(await settings()).exit)await delay(25);
   clearInterval(timer); await registration.dispose(); await hc.dispose();
@@ -110,7 +127,7 @@ if(a[0]==='terminal-shell') {
   } else if(command==='tab.rename') {for(const s of doc.spaces)for(const t of s.tabs)if(t.id===flag('id'))t.name=flag('name');}
   else if(command==='tab.close') {for(const s of doc.spaces){for(const t of s.tabs)if(t.id===flag('id')){await hc.kill(t.terminals[0].terminal).catch(()=>{});await hc.rm(t.terminals[0].terminal);}s.tabs=s.tabs.filter(t=>t.id!==flag('id'));}}
   else if(!['space.select','layout.switch','app.theme'].includes(command))throw Error('Unexpected app command '+command);
-  await writeFile(docPath,JSON.stringify(doc)); await hc.dispose();
+  await publishJson(docPath,doc); await hc.dispose();
   if((await settings()).lostReply && ['space.new','tab.new'].includes(command)){const v=await settings();delete v.lostReply;await writePrivateJson(controlPath,v);process.kill(process.ppid,'SIGKILL');await delay(50);process.exit(1);}
   console.log(JSON.stringify(reply));
 } else {
@@ -138,7 +155,14 @@ if(a[0]==='terminal-shell') {
     if (process.env.CUTOVER_FAULT_FILE) {
       const fs = await import('node:fs/promises'); const file = process.env.CUTOVER_FAULT_FILE;
       const value = JSON.parse(await fs.readFile(file, 'utf8'));
-      if (value.kind === __KIND__) { value.seen = (value.seen ?? 0) + 1; await fs.writeFile(file, JSON.stringify(value)); if (value.seen === value.at) { value.kind = 'spent'; await fs.writeFile(file, JSON.stringify(value)); process.kill(process.pid, 'SIGKILL'); } }
+      if (value.kind === __KIND__) {
+        value.seen = (value.seen ?? 0) + 1;
+        if (value.seen === value.at) value.kind = 'spent';
+        const temporary = file + '.tmp';
+        await fs.writeFile(temporary, JSON.stringify(value));
+        await fs.rename(temporary, file);
+        if (value.kind === 'spent') process.kill(process.pid, 'SIGKILL');
+      }
     }`;
   const options = await testBundleOptions('cutover', await readFile(source, 'utf8'));
   return cacheFixture({ ...options, build: async out => {
@@ -193,11 +217,13 @@ export async function fixture(mode: 'fake' | 'hc', terminalShell = false): Promi
             stderr: string;
         }>;
     };
-    runInTerminal: (args: string[]) => Promise<{
+    runInTerminal: (args: string[], options?: { holdDoneWrite?: boolean }) => Promise<{
+        done: string;
         result: Promise<any>;
         cancel: () => Promise<void>;
     }>;
     shellArgv: string[];
+    launches: () => Promise<{ sessionId: string }[]>;
     startTerminalShell: (kept?: import("../contracts.js").Owner | null) => Promise<void>;
     stopOwners: () => Promise<void>;
 }> {
@@ -224,6 +250,11 @@ export async function fixture(mode: 'fake' | 'hc', terminalShell = false): Promi
   h.localEnv.SPIDER_GLOBAL_ROOT = config.globalRoot;
   await h.start();
   const shellRequests = join(root, 'shell-requests'); await mkdir(shellRequests);
+  const launchDirectory = join(root, 'launches'); await mkdir(launchDirectory);
+  const launches = async (): Promise<{ sessionId: string }[]> => {
+    const files = (await readdir(launchDirectory)).filter(file => file.endsWith('.json'));
+    return Promise.all(files.map(async file => JSON.parse(await readFile(join(launchDirectory, file), 'utf8'))));
+  };
   const shellArgv = [h.nodeBinary, cli, 'terminal-shell'];
   const startTerminalShell = async (kept?: typeof h.owner) => {
     await import('node:fs/promises').then(fs => fs.rm(join(shellRequests, 'ready'), { force: true }));
@@ -238,9 +269,9 @@ export async function fixture(mode: 'fake' | 'hc', terminalShell = false): Promi
     await until(async () => existsSync(join(shellRequests, 'ready')));
   };
   if (terminalShell) await startTerminalShell();
-  const runInTerminal = async (args: string[]) => {
+  const runInTerminal = async (args: string[], { holdDoneWrite }: { holdDoneWrite?: boolean } = {}) => {
     const id = randomUUID(), output = join(shellRequests, id + '.out'), error = join(shellRequests, id + '.err'), done = join(shellRequests, id + '.done');
-    await writePrivateJson(join(shellRequests, id + '.json'), { argv: args, output, error, done });
+    await writePrivateJson(join(shellRequests, id + '.json'), { argv: args, output, error, done, holdDoneWrite });
     const result = (async () => {
       for (;;) {
         if (existsSync(done)) return { ...JSON.parse(await readFile(done, 'utf8')), stdout: await readFile(output, 'utf8'), stderr: await readFile(error, 'utf8') };
@@ -248,7 +279,7 @@ export async function fixture(mode: 'fake' | 'hc', terminalShell = false): Promi
         await delay(25);
       }
     })();
-    return { result, cancel: () => h.hc.kill(h.owner!.terminal.address) };
+    return { done, result, cancel: () => h.hc.kill(h.owner!.terminal.address) };
   };
   const env = { ...h.localEnv }; delete env.HC_TERMINAL_ID; delete env.HC_TERMINAL_SOCKET;
   const run = (args: string[], more: NodeJS.ProcessEnv = {}) => {
@@ -257,8 +288,8 @@ export async function fixture(mode: 'fake' | 'hc', terminalShell = false): Promi
     const result = new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => { child.once('error', reject); child.once('close', (code, signal) => resolve({ code, signal, stdout, stderr })); });
     return { child, result };
   };
-  const stopOwners = async () => { await writePrivateJson(control, { exit: true }); await until(async () => !(await readFile(join(root, 'launches.jsonl'), 'utf8').catch(() => '')).trim() || (await Promise.all((await readCutoverRecovery(join(config.globalRoot, 'herdr/spaces'))).createdTabs.map(async tab => (await h.hc.get(tab.terminal)).state))).every(state => state === 'finished')); };
-  return { h, root, cli, request, file, control, run, runInTerminal, shellArgv, startTerminalShell, stopOwners };
+  const stopOwners = async () => { await writePrivateJson(control, { exit: true }); await until(async () => !(await launches()).length || (await Promise.all((await readCutoverRecovery(join(config.globalRoot, 'herdr/spaces'))).createdTabs.map(async tab => (await h.hc.get(tab.terminal)).state))).every(state => state === 'finished')); };
+  return { h, root, cli, request, file, control, run, runInTerminal, shellArgv, launches, startTerminalShell, stopOwners };
 }
 export const realCoreAvailable: boolean = existsSync(process.env.SPIDER_HERDR_HC_BINARY ?? join(homedir(), '.local/bin/hc'));
 
@@ -273,7 +304,7 @@ export function registerJournalCrashTests(test: ReturnType<typeof it.skipIf>, mo
         expect(first.signal, first.stderr).toBe('SIGKILL'); expect(JSON.parse(await readFile(fault, 'utf8')).kind).toBe('spent');
         const retry = await f.run(['setup-cutover'], { CUTOVER_FAULT_FILE: fault }).result; expect(retry.code, retry.stderr).toBe(0);
         expect((await readCutoverRecovery(join(f.request.config.globalRoot, 'herdr/spaces'))).createdTabs).toHaveLength(1);
-        expect((await readFile(join(f.root, 'launches.jsonl'), 'utf8')).trim().split('\n')).toHaveLength(1);
+        expect(await f.launches()).toHaveLength(1);
         await f.stopOwners();
         const rollback = await f.run(['rollback', '--config', f.request.configPath]).result; expect(rollback.code, rollback.stderr).toBe(0);
         expect((await readCutoverRecovery(join(f.request.config.globalRoot, 'herdr/spaces'))).entries).toEqual([]);

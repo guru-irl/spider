@@ -73,7 +73,7 @@ it('full rollback forgets a marked closure so the next setup opens the selection
     expect(next.stderr).not.toContain('closed by hand');
     const [reopened] = (await readCutoverRecovery(spacesRoot)).createdTabs;
     expect(reopened.terminal).not.toBe(closed.terminal);
-    expect((await readFile(join(f.root, 'launches.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line).sessionId)).toEqual(['selected', 'selected']);
+    expect((await f.launches()).map(launch => launch.sessionId)).toEqual(['selected', 'selected']);
     await f.stopOwners();
   } finally { await f.h.close(); }
 }, 60000);

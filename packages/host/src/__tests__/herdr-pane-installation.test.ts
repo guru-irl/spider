@@ -456,7 +456,31 @@ test('publishes private files, reuses their inodes and quarantines invalid packa
   const quarantine = (await readdir(f.packages)).filter(name => name.startsWith('.quarantine-'));
   expect(quarantine).toHaveLength(1);
   expect(await readFile(join(f.packages, quarantine[0], viewerPath), 'utf8')).toBe('corrupt companion\n');
-  expect(await readFile(f.imports, 'utf8')).toBe(`// ${viewerPath}\n`.repeat(2));
+  const imports = await readFile(f.imports, 'utf8'), verified = `// ${viewerPath}\n`;
+  expect(imports).not.toContain('corrupt companion');
+  expect(imports).toContain(verified);
+  expect(imports.replaceAll(verified, '')).toBe('');
+});
+
+test('quarantines a final-key symlink without changing its package target', async () => {
+  const f = await installerFixture(true);
+  receipt(f.run());
+  const sentinel = join(f.root, 'sentinel-package');
+  await rename(f.dir, sentinel);
+  await symlink(sentinel, f.dir);
+  const before = await readPanePackage(sentinel);
+  const marker = await readFile(join(sentinel, '.complete.json'));
+
+  expect(receipt(f.run())).toMatchObject({ reused: false });
+  const quarantines = (await readdir(f.packages)).filter(name => name.startsWith('.quarantine-'));
+  expect(quarantines).toHaveLength(1);
+  const quarantined = join(f.packages, quarantines[0]);
+  expect((await lstat(quarantined)).isSymbolicLink()).toBe(true);
+  expect(await readlink(quarantined)).toBe(sentinel);
+  expect((await readPanePackage(sentinel)).stdin).toEqual(before.stdin);
+  expect(await readFile(join(sentinel, '.complete.json'))).toEqual(marker);
+  expect(await readlink(join(sentinel, 'node_modules'))).toBe(f.modules);
+  expect((await lstat(f.dir)).isDirectory()).toBe(true);
 });
 
 test('sweeps old quarantines without following links and keeps the new one', async () => {
@@ -492,6 +516,8 @@ test('sweeps old quarantines without following links and keeps the new one', asy
 test.each([
   ['bad path', 'pane-package-invalid'], ['duplicate path', 'pane-package-invalid'],
   ['out of order', 'pane-package-invalid'], ['truncated frame', 'pane-package-invalid'],
+  ['zero header length', 'pane-package-invalid'], ['4097-byte header', 'pane-package-invalid'],
+  ['header past the end of the frame', 'pane-package-invalid'],
   ['trailing frame', 'pane-package-invalid'], ['bad body hash', 'pane-package-hash-mismatch'],
   ['wrong argv key', 'pane-package-key-mismatch'], ['wrong recomputed key', 'pane-package-key-mismatch'],
   ['large frame', 'pane-package-too-large'], ['linked herdr', 'pane-package-unsafe'],
@@ -508,6 +534,15 @@ test.each([
   if (failure === 'duplicate path') input = replaceHeader(f.pkg, h => { h.files[1].path = h.files[0].path; });
   if (failure === 'out of order') input = replaceHeader(f.pkg, h => { h.files.reverse(); });
   if (failure === 'truncated frame') input = input.subarray(0, -1);
+  if (failure === 'zero header length' || failure === 'header past the end of the frame') {
+    input = Buffer.from(input);
+    input.writeUInt32BE(failure === 'zero header length' ? 0 : input.length - 4 + 1);
+  }
+  if (failure === '4097-byte header') {
+    const end = 4 + input.readUInt32BE(0);
+    input = Buffer.concat([input.subarray(0, end), Buffer.alloc(4097 - (end - 4), ' '), input.subarray(end)]);
+    input.writeUInt32BE(4097);
+  }
   if (failure === 'trailing frame') input = Buffer.concat([input, Buffer.from('!')]);
   if (failure === 'bad body hash') { input = Buffer.from(input); input[input.length - 1] ^= 1; }
   if (failure === 'wrong argv key') key = releaseKey('f');
@@ -559,7 +594,8 @@ async function companionBuild(f: Awaited<ReturnType<typeof installerFixture>>, l
 
 test('prunes old real package and temp directories without following links', async () => {
   const f = await installerFixture();
-  expect(receipt(f.run())).toMatchObject({ pruned: 0 });
+  const { modules: previousModules } = await syntheticRelease(f.root, 'c');
+  expect(receipt(f.run(f.pkg.stdin, f.pkg.header.packageKey, previousModules))).toMatchObject({ pruned: 0 });
   const second = await companionBuild(f, 'second');
   expect(second.endpointDigest).toBe(f.pkg.endpointDigest);
   const obsolete = join(f.packages, releaseKey('e')), link = join(f.packages, releaseKey('f'));
@@ -568,8 +604,11 @@ test('prunes old real package and temp directories without following links', asy
   const dead = temp(deadPid, '1'), fresh = temp(deadPid, '2'), expiredLink = temp(deadPid, '3'), live = temp(livePid, '4');
   const expired = new Date('2000-01-01T00:00:00Z');
   for (const path of [obsolete, dead, fresh, live]) await mkdir(path, { mode: 0o700 });
-  await symlink(f.packageRoot, link);
-  await symlink(f.packageRoot, expiredLink);
+  const sentinel = join(f.root, 'prune-target');
+  await mkdir(sentinel);
+  await writeFile(join(sentinel, 'sentinel'), 'retained');
+  await symlink(sentinel, link);
+  await symlink(sentinel, expiredLink);
   for (const path of [dead, live]) await utimes(path, expired, expired);
   await fs.lutimes(expiredLink, expired, expired);
   const preload = join(f.root, 'pid.cjs');
@@ -585,7 +624,7 @@ test('prunes old real package and temp directories without following links', asy
   expect(await keys()).toEqual([f.pkg.header.packageKey, second.header.packageKey, releaseKey('f')].sort());
   await expect(lstat(dead)).rejects.toMatchObject({ code: 'ENOENT' });
   for (const path of [fresh, live]) expect((await lstat(path)).isDirectory()).toBe(true);
-  for (const path of [expiredLink, link]) expect(await readlink(path)).toBe(f.packageRoot);
+  for (const path of [expiredLink, link]) expect(await readlink(path)).toBe(sentinel);
   expect(await readFile(join(f.packageRoot, 'package.json'), 'utf8')).toBe('{}');
 
   const anotherDead = temp(deadPid, '5');
@@ -607,6 +646,11 @@ test('prunes old real package and temp directories without following links', asy
   await rm(join(f.root, 'fail-stage'));
   expect(receipt(run(third))).toMatchObject({ reused: true, pruned: 3 });
   expect(await keys()).toEqual([second.header.packageKey, third.header.packageKey, releaseKey('f')].sort());
+  for (const name of ['better-sqlite3', 'sqlite-vec']) {
+    expect((await stat(join(previousModules, name, 'index.js'))).isFile()).toBe(true);
+  }
+  expect(await readdir(sentinel)).toEqual(['sentinel']);
+  expect(await readFile(join(sentinel, 'sentinel'), 'utf8')).toBe('retained');
 });
 
 test('repairs a vanished release without replacing valid package bytes', async () => {

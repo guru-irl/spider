@@ -7,8 +7,7 @@ import { FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
 import { projectPanePresentations } from '../../assets/shared/presentations.js';
 import { applyModPatches } from '../look/patches.js';
 import { pickerRows } from '../../assets/picker/model.js';
-import { presentExistingPane } from '../spaces/move.js';
-import type { PaneOpenPorts } from '../panes/open.js';
+import { openExistingPane, type PaneOpenPorts } from '../panes/open.js';
 import { expect, test, vi } from 'vitest';
 import { parsePaneAgentRow, parsePaneTarget, parsePanePresentation, parsePaneSlot } from '../panes/codec.js';
 import { HerdrLabelContract } from '../contracts.js';
@@ -100,12 +99,17 @@ test('unplaced box agent Move to tab places proxy and remembers choice', async (
   expect(pane).toHaveBeenCalledWith(expect.objectContaining({ op: 'open-existing', sessionId: 'writer', generation: 'gen-1', slot: { space: 's1', tab: 'tb2', pane: null } }));
   expect(movePlain).not.toHaveBeenCalled(); expect(ipc).not.toHaveBeenCalled();
 });
-test('Move to new tab chooses a Mac tab', async () => {
-  const target = projectNavigation(snapshot())[0], pane = vi.fn(async () => complete()), createTab = vi.fn(async () => ({ space: 's1', tab: 'new-tab', pane: 'waiting' })), removePlaceholder = vi.fn();
-  await moveTarget({ kind: 'session', navigation: target, pane: true }, { kind: 'new' }, { pane, spaces: snapshot().spaces, createTab, removePlaceholder, ipc: vi.fn(), movePlain: vi.fn() });
-  expect(createTab).toHaveBeenCalledWith('s1');
-  expect(pane).toHaveBeenCalledWith(expect.objectContaining({ op: 'move', presentationId: 'pres-1', expectedRevision: 3, slot: { space: 's1', tab: 'new-tab', pane: null } }));
-  expect(removePlaceholder).toHaveBeenCalledWith({ space: 's1', tab: 'new-tab', pane: 'waiting' });
+test('Move to new tab refuses before allocating for a visible managed pane', async () => {
+  const target = projectNavigation(snapshot())[0], pane = vi.fn(), createTab = vi.fn(), removePlaceholder = vi.fn();
+  await expect(moveTarget({ kind: 'session', navigation: target, pane: true }, { kind: 'new' }, { pane, spaces: snapshot().spaces, createTab, removePlaceholder, ipc: vi.fn(), movePlain: vi.fn() })).rejects.toThrow(/already visible/i);
+  expect(createTab).not.toHaveBeenCalled();
+  expect(pane).not.toHaveBeenCalled();
+});
+test('Open in new tab delegates to adoption without allocating a placeholder', async () => {
+  const target = projectNavigation(snapshot([]))[0], pane = vi.fn(async () => complete()), createTab = vi.fn();
+  await moveTarget({ kind: 'session', navigation: target, pane: false }, { kind: 'new' }, { pane, createTab, spaces: snapshot().spaces, ipc: vi.fn(), movePlain: vi.fn() });
+  expect(pane).toHaveBeenCalledWith(expect.objectContaining({ op: 'open-existing', sessionId: 'writer', slot: null }));
+  expect(createTab).not.toHaveBeenCalled();
 });
 test('drag of proxied agent moves presentation not target', async () => {
   const values = new Map(), store = { shared: (key: string) => values.get(key), setShared: (key: string, value: unknown) => values.set(key, value), now: () => 100 };
@@ -126,33 +130,6 @@ test('A park records proxy intent before ending attach', async () => {
 test('pane transport refuses pending acknowledgement rather than reporting success', async () => {
   const exec = vi.fn(async () => ({ code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'proxy-launch-uncertain', presentation: null } }) }));
   await expect(requestPaneService({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }, exec, { op: 'move', presentationId: 'pres-1', expectedRevision: 3, slot: presentation.slot! })).rejects.toThrow('proxy-launch-uncertain');
-});
-
-test('only acknowledged Mac placement saves the session-ID preference and retains the execution target', async () => {
-  let state = { version: 2, revision: 1, presentations: [presentation], slots: [], attempts: [], choices: [], launches: [] } as import('../panes/types.js').PlacementState;
-  let placed: import('../contracts.js').OwnerPlacement | null = presentation.slot as import('../contracts.js').OwnerPlacement;
-  const commands: { name: string; args: Record<string, unknown> }[] = [];
-  const selected = { space: 's1', tab: 'tb2', pane: 'waiting' } as import('../contracts.js').OwnerPlacement;
-  let ack = false;
-  const app = {
-    listSpaces: async () => [{ id: 's1', machine: null, tabs: [{ id: 'tb1' }, { id: 'tb2' }] }],
-    ownerPlacement: async () => placed,
-    focusedPane: async () => selected,
-    command: async (name: string, args: Record<string, unknown>) => { commands.push({ name, args }); if (name === 'terminal.park') placed = null; if (name === 'terminal.keep') placed = { ...selected, pane: 'proxy-pane' as never }; return {}; },
-  };
-  const ports = { app, store: { read: async () => state, update: async (change: (s: typeof state) => typeof state) => state = change(state) }, hc: { identity: async () => ({ coreId: 'core-local' }), get: async () => ({ address: 'proxy', state: 'live', labels: { 'spider.kind': 'pane-proxy', 'spider.pane-id': 'pres-1', 'spider.target-core': 'core-box', 'spider.target-terminal': 't2' } }), setLabels: vi.fn() },
-    verifyPlaceholder: async () => true, awaitPresented: async () => { if (!ack) throw new Error('not acknowledged'); return placed; },
-  } as unknown as PaneOpenPorts;
-  const reserve = vi.fn(async () => selected);
-  await expect(presentExistingPane(presentation, { ...selected, pane: null }, 'move-1', ports, reserve)).rejects.toThrow('not acknowledged');
-  expect(state.choices).toEqual([]);
-  ack = true;
-  const current = state.presentations[0];
-  await presentExistingPane(current, { ...selected, pane: null }, 'move-2', ports, reserve);
-  expect(state.choices).toEqual([{ session: 'writer', space: 's1', tab: 'tb2', revision: 2 }]);
-  expect(state.presentations[0].target).toEqual(execution);
-  expect(commands.filter(c => c.name === 'terminal.park' || c.name === 'terminal.keep').every(c => c.args.terminal === 'proxy')).toBe(true);
-  expect(ports.hc.setLabels).not.toHaveBeenCalledWith(execution.address, expect.anything());
 });
 
 test('drag of an unplaced agent captures session identity and no target launch', async () => {
@@ -191,116 +168,83 @@ test('drag never reports a pending placement as complete', async () => {
 
 
 function unplacedProxyPorts() {
-  let state = { version: 2, revision: 1, presentations: [{ ...presentation, proxy: null, launch: 'none' }], slots: [], attempts: [], choices: [], launches: [] } as import('../panes/types.js').PlacementState;
+  let state = { version: 2, revision: 1, presentations: [{ ...presentation, proxy: null, slot: null, launch: 'none' }], slots: [], attempts: [], choices: [], launches: [] } as import('../panes/types.js').PlacementState;
   let placed: import('../contracts.js').OwnerPlacement | null = null;
-  const events: string[] = [], selected = { space: 's1', tab: 'tb2', pane: 'waiting' } as import('../contracts.js').OwnerPlacement;
+  const selected = { space: 's1', tab: 'tb2', pane: 'shown' } as import('../contracts.js').OwnerPlacement;
+  const labels = { 'spider.kind': 'pane-proxy', 'spider.pane-id': 'pres-1', 'spider.target-core': 'core-box', 'spider.target-terminal': 't2', 'spider.pane-operation': 'pres-1' };
   const ports = { app: {
-    listSpaces: async () => [{ id: 's1', machine: null, tabs: [{ id: 'tb2' }] }], ownerPlacement: async () => placed, focusedPane: async () => selected,
-    command: async (name: string) => { events.push(name); if (name === 'terminal.keep') placed = { ...selected, pane: 'shown' as never }; return {}; },
+    listSpaces: async () => [{ id: 's1', machine: null, tabs: [{ id: 'tb2' }] }],
+    ownerPlacement: async () => { if (!placed) throw new HerdrError('owner-unplaced', 'Not shown'); return placed; },
+    command: vi.fn(async () => ({})),
   }, store: { read: async () => state, update: async (change: (s: typeof state) => typeof state) => state = change(state) },
-  hc: { identity: async () => ({ coreId: 'core-local' }), get: async () => ({ address: 'new-proxy', state: 'live', labels: { 'spider.kind': 'pane-proxy', 'spider.pane-id': 'pres-1', 'spider.target-core': 'core-box', 'spider.target-terminal': 't2' } }), setLabels: vi.fn() },
-  verifyPlaceholder: async () => { events.push('prove'); return true; }, findProxy: async () => null,
-  launchProxy: vi.fn(async () => { events.push('launch'); expect(state.presentations[0]).toMatchObject({ launch: 'claimed', proxy: null }); return 'new-proxy'; }),
-  awaitPresented: async () => placed,
+  hc: { identity: async () => ({ coreId: 'core-local' }), get: async () => ({ address: 'new-proxy', state: 'live', labels }),
+    setLabels: vi.fn(async (_address, value) => { expect(value).toEqual({ 'herdr.space': 's1', 'herdr.tab': 'tb2' }); placed = selected; }) },
+  findProxy: async () => null,
+  launchProxy: vi.fn(async () => { expect(state.presentations[0]).toMatchObject({ launch: 'claimed', proxy: null }); return 'new-proxy'; }),
   } as unknown as PaneOpenPorts;
-  return { ports, events, selected, state: () => state, reserve: async () => { events.push('reserve'); return selected; } };
+  return { ports, selected, state: () => state, open: () => openExistingPane(state.presentations[0], selected, ports) };
 }
-test('parked presentation with a removed proxy reopens the same real target in its saved tab', async () => {
+
+test('a removed parked proxy reopens the same real target in an explicit tab', async () => {
   const h = unplacedProxyPorts(), get = h.ports.hc.get;
   await h.ports.store.update(state => ({ ...state, presentations: state.presentations.map(p => ({ ...p, visibility: 'parked', proxy: 'removed-proxy' as never, slot: h.selected })) }));
-  const saved = h.state().presentations[0], target = saved.target;
   h.ports.hc.get = async (address, options) => {
     if (address === 'removed-proxy') throw new HerdrError('not_found', 'Terminal no longer exists');
     return get(address, options);
   };
-  const result = await presentExistingPane(saved, saved.slot!, 'reopen-removed', h.ports, h.reserve);
-  expect(result).toMatchObject({ visibility: 'visible', proxy: 'new-proxy', launch: 'acknowledged', slot: { space: 's1', tab: 'tb2', pane: 'shown' } });
-  expect(result.target).toEqual(target);
-  expect(h.state().presentations[0]).toEqual(result);
+  const result = await h.open();
+  expect(result).toMatchObject({ status: 'complete', presentation: { visibility: 'visible', proxy: 'new-proxy', target: execution, slot: h.selected } });
+  expect(h.state().slots).toEqual([{ session: 'writer', space: 's1', tab: 'tb2' }]);
   expect(h.ports.launchProxy).toHaveBeenCalledTimes(1);
-  expect(h.state().presentations.filter(p => p.target.terminalId === target.terminalId)).toHaveLength(1);
+  expect(h.ports.app!.command).toHaveBeenCalledExactlyOnceWith('pane.focus', { pane: 'shown' });
 });
 test.each(['core-unavailable', 'invalid-reply'])('a parked saved proxy %s error cannot authorize a replacement', async code => {
   const h = unplacedProxyPorts();
   await h.ports.store.update(state => ({ ...state, presentations: state.presentations.map(p => ({ ...p, visibility: 'parked', proxy: 'saved-proxy' as never, slot: h.selected })) }));
   const before = structuredClone(h.state());
   h.ports.hc.get = async () => { throw new HerdrError(code, 'Inspection unavailable'); };
-  await expect(presentExistingPane(h.state().presentations[0], h.selected, 'unavailable-reopen', h.ports, h.reserve)).rejects.toMatchObject({ code });
-  expect(h.ports.launchProxy).not.toHaveBeenCalled();
+  await expect(h.open()).rejects.toMatchObject({ code });
   expect(h.state()).toEqual(before);
-  expect(h.events).not.toContain('reserve');
+  expect(h.ports.launchProxy).not.toHaveBeenCalled();
 });
 test('a missing visible proxy is not mistaken for a parked or ended target', async () => {
   const h = unplacedProxyPorts();
   await h.ports.store.update(state => ({ ...state, presentations: state.presentations.map(p => ({ ...p, proxy: 'missing-proxy' as never })) }));
   h.ports.hc.get = async () => { throw new HerdrError('not_found', 'Terminal no longer exists'); };
-  await expect(presentExistingPane(h.state().presentations[0], h.selected, 'visible-missing', h.ports, h.reserve)).rejects.toMatchObject({ code: 'not_found' });
+  await expect(h.open()).rejects.toMatchObject({ code: 'not_found' });
   expect(h.ports.launchProxy).not.toHaveBeenCalled();
   expect(h.state().presentations[0].visibility).toBe('visible');
 });
-
-test('first proxy placement proves the Mac placeholder before a durable display launch claim', async () => {
-  const h = unplacedProxyPorts();
-  const result = await presentExistingPane(h.state().presentations[0], { ...h.selected, pane: null }, 'first-move', h.ports, h.reserve);
-  expect(h.events.indexOf('prove')).toBeLessThan(h.events.indexOf('launch'));
-  expect(h.ports.launchProxy).toHaveBeenCalledTimes(1);
-  expect(result).toMatchObject({ proxy: 'new-proxy', launch: 'acknowledged', slot: { space: 's1', tab: 'tb2', pane: 'shown' } });
-  expect(result.target).toEqual(execution);
-  expect(h.state().choices).toMatchObject([{ session: 'writer', space: 's1', tab: 'tb2' }]);
-});
-test('background arrival uses proved no-focus placement without focusing a pane', async () => {
-  const h = unplacedProxyPorts();
-  const focus = { space: 'other-space', tab: 'other-tab', pane: 'typing' } as import('../contracts.js').OwnerPlacement;
-  const app = h.ports.app!;
-  app.focusedPane = async () => focus;
-  h.ports.appCapabilities = async () => ({ backgroundTabCreation: true, explicitTargetSwap: true, noFocusConversion: true, commandDigest: 'a'.repeat(64) });
-  let placed: import('../contracts.js').OwnerPlacement | null = null;
-  h.ports.placeWithoutFocus = async (address, slot) => {
-    expect(address).toBe('new-proxy');
-    expect(slot).toEqual(h.selected);
-    return placed = { ...h.selected, pane: 'shown' as never };
-  };
-  h.ports.awaitPresented = async () => {
-    if (!placed) throw new Error('Display is not in the destination tab');
-    return placed;
-  };
-  const result = await presentExistingPane(h.state().presentations[0], { ...h.selected, pane: null }, 'arrive', h.ports, h.reserve, focus);
-  expect(result).toMatchObject({ slot: { space: 's1', tab: 'tb2', pane: 'shown' } });
-  expect(h.events).not.toContain('pane.focus');
-  expect(h.events).not.toContain('terminal.keep');
-});
-
 test('an uncertain first proxy launch recovers its live display without a duplicate', async () => {
   const h = unplacedProxyPorts(); let launched = false;
   vi.mocked(h.ports.launchProxy).mockImplementation(async () => { launched = true; throw new Error('lost acknowledgement'); });
   h.ports.findProxy = async () => launched ? 'new-proxy' as never : null;
-  await expect(presentExistingPane(h.state().presentations[0], h.selected, 'lost-launch', h.ports, h.reserve)).rejects.toMatchObject({ code: 'proxy-launch-uncertain' });
-  expect(h.state().presentations[0]).toMatchObject({ launch: 'uncertain', proxy: null });
-  expect(h.state().choices).toEqual([]);
-  expect(await presentExistingPane(h.state().presentations[0], h.selected, 'retry-launch', h.ports, h.reserve)).toMatchObject({ proxy: 'new-proxy', launch: 'acknowledged' });
+  expect(await h.open()).toMatchObject({ status: 'pending', reason: 'proxy-launch-uncertain' });
+  expect(h.state().slots).toEqual([]);
+  expect(await h.open()).toMatchObject({ status: 'complete', presentation: { proxy: 'new-proxy', launch: 'acknowledged' } });
   expect(h.ports.launchProxy).toHaveBeenCalledTimes(1);
-  expect(h.state().choices).toMatchObject([{ session: 'writer', space: 's1', tab: 'tb2' }]);
+  expect(h.state().slots).toEqual([{ session: 'writer', space: 's1', tab: 'tb2' }]);
 });
 test('a proved absent uncertain proxy launch can be retried', async () => {
-  const h = unplacedProxyPorts(), launch = vi.mocked(h.ports.launchProxy).getMockImplementation()!;
+  const h = unplacedProxyPorts();
   vi.mocked(h.ports.launchProxy).mockRejectedValueOnce(new Error('launch failed'));
-  await expect(presentExistingPane(h.state().presentations[0], h.selected, 'failed-launch', h.ports, h.reserve)).rejects.toMatchObject({ code: 'proxy-launch-uncertain' });
-  vi.mocked(h.ports.launchProxy).mockImplementation(launch);
-  expect(await presentExistingPane(h.state().presentations[0], h.selected, 'retry-launch', h.ports, h.reserve)).toMatchObject({ proxy: 'new-proxy', launch: 'acknowledged' });
+  expect(await h.open()).toMatchObject({ status: 'pending', reason: 'proxy-launch-uncertain' });
+  expect(await h.open()).toMatchObject({ status: 'complete', presentation: { proxy: 'new-proxy', launch: 'acknowledged' } });
   expect(h.ports.launchProxy).toHaveBeenCalledTimes(2);
 });
-test.each(['closing', 'ended'] as const)('a refused %s reopen allocates no placeholder', async visibility => {
+test.each(['closing', 'ended'] as const)('a refused %s reopen allocates nothing', async visibility => {
   const h = unplacedProxyPorts();
   await h.ports.store.update(state => ({ ...state, presentations: state.presentations.map(p => ({ ...p, visibility, closeOperationId: visibility === 'closing' ? 'close-1' : null })) }));
-  await expect(presentExistingPane(h.state().presentations[0], h.selected, 'refused-reopen', h.ports, h.reserve)).rejects.toMatchObject({ code: 'stale-presentation' });
-  expect(h.events).not.toContain('reserve'); expect(h.ports.launchProxy).not.toHaveBeenCalled();
+  expect(await h.open()).toMatchObject({ status: 'refused', reason: 'stale-presentation' });
+  expect(h.ports.app!.command).not.toHaveBeenCalled();
+  expect(h.ports.launchProxy).not.toHaveBeenCalled();
 });
-test('an unproved Mac placeholder creates no proxy and saves no preference', async () => {
-  const h = unplacedProxyPorts(); h.ports.verifyPlaceholder = async () => false;
-  await expect(presentExistingPane(h.state().presentations[0], h.selected, 'bad-placeholder', h.ports, h.reserve)).rejects.toMatchObject({ code: 'placeholder-unavailable' });
-  expect(h.ports.launchProxy).not.toHaveBeenCalled(); expect(h.state().choices).toEqual([]);
+test('a missing Mac tab creates no proxy and saves no preference', async () => {
+  const h = unplacedProxyPorts(); h.ports.app!.listSpaces = async () => [];
+  expect(await h.open()).toMatchObject({ status: 'refused', reason: 'destination-missing' });
+  expect(h.ports.launchProxy).not.toHaveBeenCalled();
+  expect(h.state().slots).toEqual([]);
 });
-
 
 test('child action authority follows the projected session generation, not an older duplicate row', () => {
   const older = { ...row, generation: 'old-gen', updatedAt: 50, target: { ...execution, generation: 'old-gen' } } as PaneAgentRow;

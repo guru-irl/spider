@@ -188,15 +188,17 @@ async function moveNavigation(target, destination, ports) {
     if (!target.presentationId) throw new Error('Presentation is unavailable');
     return ports.pane({ op: 'park', presentationId: target.presentationId, expectedRevision: target.expectedRevision });
   }
-  const spaces = (ports.spaces ?? []).filter(space => (space.machine ?? null) === null);
-  let slot, placeholder = null;
+  let slot = null;
   if (destination.kind === 'new') {
-    const space = spaces.find(space => space.id === destination.space) ?? spaces.find(space => space.id === target.space) ?? spaces.find(space => space.active) ?? spaces[0];
-    if (!space || !ports.createTab) throw new Error('No local space is available');
-    placeholder = await ports.createTab(space.id);
-    if (placeholder.space !== space.id || !placeholder.tab) throw new Error('The new Mac tab is unavailable');
-    slot = { space: placeholder.space, tab: placeholder.tab, pane: null };
+    if (target.pane) throw new Error('This pane is already visible. Moving it to another tab is not supported.');
+    if (target.presentationId && target.action?.kind === 'pane' && target.action.request.op === 'open-existing') {
+      const outcome = await ports.pane(target.action.request);
+      if (outcome?.status !== 'complete') throw new Error(outcome?.reason || 'Pane placement is not acknowledged');
+      return outcome;
+    }
+    if (target.presentationId || target.kind !== 'agent') throw new Error('Open this view with Go to.');
   } else {
+    const spaces = (ports.spaces ?? []).filter(space => (space.machine ?? null) === null);
     const matches = spaces.filter(space => space.tabs.some(tab => tab.id === destination.tab));
     if (matches.length !== 1) throw new Error('The Mac tab is unavailable');
     slot = { space: matches[0].id, tab: destination.tab, pane: null };
@@ -213,7 +215,6 @@ async function moveNavigation(target, destination, ports) {
   if (!request) throw new Error('Presentation is unavailable');
   const outcome = await ports.pane(request);
   if (outcome?.status !== 'complete') throw new Error(outcome?.reason || 'Pane placement is not acknowledged');
-  if (placeholder) await ports.removePlaceholder?.(placeholder);
   return outcome;
 }
 

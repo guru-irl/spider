@@ -164,19 +164,6 @@ function choose(view, target, item, cx) {
         const destination = item.id === 'hide' ? { kind: 'hide' } : item.tab ? { kind: 'tab', tab: item.tab } : { kind: 'new' };
         await moveTarget(target, destination, { ipc: callOwner, movePlain: (terminal, dest) => movePlain(terminal, dest, cx, target.pane === false),
           pane: request => requestPaneService(props() ?? {}, exec, request), spaces: spaces(),
-          createTab: async space => {
-            const p = props() ?? {}, operationId = Date.now().toString(36) + Math.random().toString(36).slice(2);
-            if (!p.appBinary) throw new Error('The app executable is unavailable');
-            const reply = await exec(p.appBinary, ['do', 'tab.new', '--space', space, '--mod', 'spider-pane-waiting', '--props', JSON.stringify({ operationId, presentationId: 'move-' + operationId })]);
-            if (reply.code !== 0) throw new Error('The Mac tab could not be created');
-            const result = JSON.parse(reply.stdout);
-            if (!result.tab || !result.pane) throw new Error('The Mac tab is unacknowledged');
-            return { space: result.space ?? space, tab: result.tab, pane: result.pane, operationId };
-          },
-          removePlaceholder: async placeholder => {
-            const current = panes().find(pane => pane.pane === placeholder.pane && pane.tab === placeholder.tab);
-            if (current?.mod === 'spider-pane-waiting' && current.props?.operationId === placeholder.operationId) run('pane.close', { pane: placeholder.pane });
-          },
         });
       }
       if (!view.moveConfirm) closeOverlay(props().overlay);

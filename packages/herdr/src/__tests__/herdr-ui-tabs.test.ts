@@ -33,7 +33,8 @@ async function scene(autoHideTabs = true, buttons = false, options: { deferLayou
   const resizeCalls: unknown[] = [];
   const queue: number[] = [];
   const applyLayout = () => { const px = queue.shift(); if (px !== undefined) tabBlock.size = { px }; };
-  const ports: Record<string, any> = { ...kit, ...base, globalThis: { window: { viewport_size: () => ({ width: 1200, height: 800 }) } },
+  let windowActive = true;
+  const ports: Record<string, any> = { ...kit, ...base, globalThis: { window: { viewport_size: () => ({ width: 1200, height: 800 }), is_window_active: () => windowActive } },
     Popup: { new: (id: string, trigger: any) => kit.div().id(id).child(trigger) }, Popover: { new: (id: string) => kit.div().id(id) },
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     InputState: { new: ({ value }: { value: string }) => ({ text: value, handlers: {} as Record<string, Function>, value() { return this.text; }, on(name: string, handler: Function) { this.handlers[name] = handler; }, focus() {}, set_selected_range() {} }) }, Input: { new: (input: unknown) => Object.assign(kit.div(), { input }) },
@@ -46,10 +47,11 @@ async function scene(autoHideTabs = true, buttons = false, options: { deferLayou
         if (id === tabBlock.id) queue.push(px);
       }, openOverlay: (spec: unknown) => overlays.push(spec), closeOverlay() {}, setShared(key: string, value: unknown) { sharedValues.set(key, value); },
     }), localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => storage.set(key, value) } };
-  // The shared API fixture predates 0.1.18, which added the window-scoped observer.
+  // The shared API fixture predates the 0.1.18 window-scoped observers.
   if (options.edge) ports.div = () => {
     const el = kit.div();
     el.on_window_mouse_move = (handler: Function) => { el.styles.on_window_mouse_move = [handler]; return el; };
+    el.on_window_mouse_up = (button: string, handler: Function) => { el.mouseEvents ??= {}; el.mouseEvents[`on_window_mouse_up:${button}`] = handler; return el; };
     return el;
   };
   delete ports.Tabs;
@@ -70,9 +72,14 @@ async function scene(autoHideTabs = true, buttons = false, options: { deferLayou
   // The bar is fading away: still drawn, already transparent.
   const leaving = () => full() && byId('tabs-slide')?.styles.opacity?.[0] === 0;
   const typeIn = (id: string, text: string) => { const input = nodes(byId(id)).find(node => Object.hasOwn(node, 'input')).input; input.text = text; input.handlers.change({}, cx); };
-  return { view, cx, space, props, calls, resizeCalls, tabBlock, applyLayout, overlays, sharedValues, render, byId, event, enter, leave, full, leaving, typeIn, setAgentSource(source: () => Promise<any[]>) { agentSource = source; } };
+  return { view, cx, space, props, calls, resizeCalls, tabBlock, applyLayout, overlays, sharedValues, render, byId, event, enter, leave, full, leaving, typeIn, deactivateWindow() { windowActive = false; }, setAgentSource(source: () => Promise<any[]>) { agentSource = source; } };
 }
 const SLIDE = 140;
+const EDGE_DWELL = 250;
+const edgeBounds = { x: 200, y: 0, width: 792, height: 0 };
+const edgePointer = (x: number, y: number) => ({ position: { x: x + edgeBounds.x, y }, local_position: { x, y }, bounds: edgeBounds, modifiers: {} });
+const moveAtEdge = (s: Awaited<ReturnType<typeof scene>>, x: number, y: number, pressed_button?: string) =>
+  s.event('tabs-strip', 'on_window_mouse_move', { ...edgePointer(x, y), pressed_button });
 afterEach(() => vi.useRealTimers());
 
 test('the resting strip replaces the tab row without resizing any terminal', async () => {
@@ -88,16 +95,15 @@ test('the 0.1.18 window edge reveals the bar without reserving any space while h
   expect(s.full()).toBe(false);
   expect.soft(s.tabBlock.size.px).toBe(0);
   expect.soft(s.byId('tabs-strip')?.styles.h).toEqual([0]);
-  const move = (x: number, y: number, pressed_button?: string) => s.event('tabs-strip', 'on_window_mouse_move', {
-    local_position: { x, y }, bounds: { x: 200, y: 0, width: 792, height: 0 }, pressed_button,
-  });
-  move(-1, 2);
-  move(792, 2);
-  move(20, 6);
-  move(20, -1);
-  move(20, 2, 'left');
+  moveAtEdge(s, -1, 2);
+  moveAtEdge(s, 792, 2);
+  moveAtEdge(s, 20, 6);
+  moveAtEdge(s, 20, -1);
+  moveAtEdge(s, 20, 2, 'left');
+  vi.advanceTimersByTime(EDGE_DWELL);
   expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 0 }]);
-  move(20, 2);
+  moveAtEdge(s, 20, 2);
+  vi.advanceTimersByTime(EDGE_DWELL);
   expect(s.full()).toBe(true);
   s.enter();
   s.event('tabs-revealed', 'on_hover', true);
@@ -109,6 +115,60 @@ test('the 0.1.18 window edge reveals the bar without reserving any space while h
   expect(s.full()).toBe(false);
   expect(s.tabBlock.size.px).toBe(0);
   expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 0 }, { id: 'tabs', px: 34 }, { id: 'tabs', px: 0 }]);
+});
+test.each([6, -1])('passing through the top band and leaving at y=%i never reveals or resizes the bar', async y => {
+  vi.useFakeTimers();
+  const s = await scene(true, false, { edge: true, savedHeight: 0 });
+  const move = s.byId('tabs-strip')?.styles.on_window_mouse_move[0];
+  move(edgePointer(20, 2), s.cx);
+  vi.advanceTimersByTime(EDGE_DWELL - 1);
+  move(edgePointer(20, y), s.cx);
+  expect(s.full()).toBe(false);
+  vi.advanceTimersByTime(EDGE_DWELL);
+  expect(s.full()).toBe(false);
+  expect(s.resizeCalls).toEqual([]);
+});
+test('moving within the top band keeps the original dwell deadline', async () => {
+  vi.useFakeTimers();
+  const s = await scene(true, false, { edge: true, savedHeight: 0 });
+  const move = s.byId('tabs-strip')?.styles.on_window_mouse_move[0];
+  move(edgePointer(20, 2), s.cx);
+  vi.advanceTimersByTime(EDGE_DWELL - 1);
+  expect.soft(s.full()).toBe(false);
+  expect.soft(s.resizeCalls).toEqual([]);
+  move(edgePointer(21, 3), s.cx);
+  vi.advanceTimersByTime(1);
+  expect(s.full()).toBe(true);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }]);
+});
+test.each(['press', 'pressed move', 'release', 'focus loss'] as const)('top-edge dwell does not reveal the bar after %s', async interruption => {
+  vi.useFakeTimers();
+  const s = await scene(true, false, { edge: true, savedHeight: 0 });
+  const strip = s.byId('tabs-strip');
+  const atEdge = edgePointer(20, 2);
+  strip.styles.on_window_mouse_move[0](atEdge, s.cx);
+  vi.advanceTimersByTime(EDGE_DWELL - 1);
+  // The zero-height strip is outside every press, even one in the dwell band.
+  const click = { ...atEdge, button: 'left', click_count: 1 };
+  if (interruption === 'press') strip.styles.on_mouse_down_out?.[0](click, s.cx);
+  else if (interruption === 'release') strip.mouseEvents?.['on_window_mouse_up:left']?.(click, s.cx);
+  else if (interruption === 'pressed move') strip.styles.on_window_mouse_move[0]({ ...atEdge, pressed_button: 'left' }, s.cx);
+  else s.deactivateWindow();
+  vi.advanceTimersByTime(1);
+  expect(s.full()).toBe(false);
+  expect(s.resizeCalls).toEqual([]);
+});
+test('close cancels a pending top-edge dwell', async () => {
+  vi.useFakeTimers();
+  const s = await scene(true, false, { edge: true, savedHeight: 0 });
+  moveAtEdge(s, 20, 2);
+  s.view.close();
+  expect.soft(vi.getTimerCount()).toBe(0);
+  const notifications = s.cx.notify.mock.calls.length;
+  vi.advanceTimersByTime(EDGE_DWELL);
+  expect(s.cx.notify.mock.calls.length).toBe(notifications);
+  expect(s.full()).toBe(false);
+  expect(s.resizeCalls).toEqual([]);
 });
 test('hover resizes once before painting, then restores the six pixel strip after the fade', async () => {
   vi.useFakeTimers(); const s = await scene(); s.enter();

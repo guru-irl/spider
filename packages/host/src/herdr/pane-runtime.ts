@@ -399,10 +399,7 @@ export function createPaneRuntime(input: {
       if (from.observeOnly && same && previous?.adoption?.moveId === from.moveId)
         return openExistingPane(previous, null, openPorts, { automatic: true, observeOnly: true });
       const spaces = await app.listSpaces();
-      // A departing native terminal can close its last tab. The proxy uses its old ID.
-      // A returning native terminal must not recreate a tab the user closed while away.
-      const recreateTab = !native && (!previous || previous.mode === 'native');
-      const slot = selectRoamArrivalSlot(state, sessionId, previous, spaces, from.held, recreateTab);
+      const slot = selectRoamArrivalSlot(state, sessionId, previous, spaces, from.held, !native);
       if (!await from.claim()) return refused('stale-move');
       if (!slot) return refused('destination-missing');
       let binding = same ? previous : null;

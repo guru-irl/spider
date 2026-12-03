@@ -46,10 +46,10 @@ if ([pairStart, snapshotStart, publicationStart, publicationEnd, causeStart, cau
 
 export const BOOTSTRAP_LEGACY_PAIR_SCRIPT: string = `
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, realpathSync, rmSync, statSync, truncateSync, writeSync } from "node:fs";
-import { constants as osConstants, endianness, homedir, tmpdir } from "node:os";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, realpathSync, rmSync, statSync, truncateSync, writeSync } from "node:fs";
+import { constants as osConstants, endianness, homedir, platform, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 ${machineIdSource.replace(/^export /gm, "")}
 const { parseConfig, withoutWorkspaceLimit } = (() => {
@@ -71,7 +71,7 @@ function openDbReadOnly(file) {
   return { prepare: sql => raw.prepare(sql), pragma: sql => Object.values(raw.prepare("PRAGMA " + sql).get())[0], close: () => raw.close() };
 }
 const openDiagnosticSnapshot = (() => {
-${diagnosticSnapshotSource.slice(snapshotStart).replace("export function openDiagnosticSnapshot", "function openDiagnosticSnapshot")}
+${diagnosticSnapshotSource.slice(snapshotStart).replace(/^export /gm, "")}
   return openDiagnosticSnapshot;
 })();
 const localEntries = (() => {

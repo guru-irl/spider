@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
+import { stripTypeScriptTypes } from "node:module";
 import { chmodSync, existsSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
@@ -54,6 +55,10 @@ fi
   }
   return { root, home, globalRoot, write, inspect };
 }
+
+it("the destination inventory compiles as a TypeScript eval script", () => {
+  expect(() => stripTypeScriptTypes(bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT)).not.toThrow();
+});
 
 it("the destination inventory fits in one Linux command argument", () => {
   expect(Buffer.byteLength(bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT)).toBeLessThan(128 * 1024);

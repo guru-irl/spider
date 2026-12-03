@@ -475,7 +475,7 @@ export async function reconcileLedgers(directory: string): Promise<CleanupProof[
     if (ledger.state === 'closed') continue;
     if (!identityGone(ledger.owner) || (ledger.watchdog && !identityGone(ledger.watchdog))) continue;
     // The watchdog may have published its proof and exited since the first read.
-    if (readLedger(path).state === 'closed') continue;
+    try { if (readLedger(path).state === 'closed') continue; } catch { continue; }
     proofs.push(await cleanupLedger(path, 'startup-reconciliation'));
   }
   return proofs;

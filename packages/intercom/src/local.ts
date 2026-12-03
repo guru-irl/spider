@@ -18,7 +18,7 @@ import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.js";
 import { EXTENSION_BUS_FEATURE } from "./types.js";
 import type { Attachment, BrokerMessage, IntercomTarget, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
 import { v0TextFits, V0_ASK_MAX_MS, V0_TEXT_BYTES, type V0Code, type V0RouteDetails, type V0RouteResult as LegacyRouteResult, type V0SendPlan, type V0Text } from "./roam-v0.js";
-import type { LinkRefusalCode } from "./roam-link.js";
+import { identifier, type LinkRefusalCode } from "./roam-link.js";
 import type { LinkAskOutcome } from "./broker/roam-link-client.js";
 import { RELAY_ASK_MIN_MS } from "./relay-protocol.js";
 import {
@@ -166,6 +166,7 @@ interface OutboxRequestTrace {
 interface PendingOutboxRequest {
   generation: number;
   request: OutboxRequestTrace;
+  remoteTarget?: NonNullable<IntercomOutboxResultV1["target"]>;
 }
 
 type ContactSupervisorReason = "need_decision" | "progress_update" | "interview_request";
@@ -1177,6 +1178,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     detail?: string;
     messageId?: string;
     result?: SendResult;
+    target?: IntercomOutboxResultV1["target"];
+    outcomeKnown?: boolean;
   } = {}): IntercomOutboxResultV1 {
     return {
       version: 1,
@@ -1187,6 +1190,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       ...(request.extensionName ? { extensionName: request.extensionName } : {}),
       ...(options.messageId ? { messageId: options.messageId } : {}),
       ...(options.detail ? { detail: options.detail } : {}),
+      ...(options.target ? { target: options.target } : {}),
+      ...(options.outcomeKnown !== undefined ? { outcomeKnown: options.outcomeKnown, delivery: options.outcomeKnown ? "socket_delivered" as const : "unknown" as const } : {}),
       ...(options.result ? { delivery: options.result.delivery, outcomeKnown: options.result.outcomeKnown, acceptance: options.result.acceptance, ...(options.result.consumption ? { consumption: options.result.consumption } : {}) } : {}),
     };
   }
@@ -1204,6 +1209,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     detail?: string;
     messageId?: string;
     result?: SendResult;
+    target?: IntercomOutboxResultV1["target"];
+    outcomeKnown?: boolean;
   } = {}): boolean {
     const pending = pendingOutboxRequests.get(requestId);
     if (!pending) {
@@ -1216,7 +1223,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   function failPendingOutboxRequests(generation: number, code: IntercomOutboxResultCode, detail: string): void {
     for (const [requestId, pending] of [...pendingOutboxRequests]) {
       if (pending.generation === generation) {
-        settleOutboxRequest(requestId, "failed", { code, detail });
+        if (pending.remoteTarget) settleOutboxRequest(requestId, "unknown", { messageId: requestId, target: pending.remoteTarget, outcomeKnown: false, detail: "Delivery could not be confirmed. Check the recipient before sending again." });
+        else settleOutboxRequest(requestId, "failed", { code, detail });
       }
     }
   }
@@ -1233,6 +1241,18 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     return { ok: true, target: { id: target.id, label: qualifiedName(target) } };
   }
   function handleOutboxRequest(payload: unknown): void {
+    if (link && v0 && typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+      const record = payload as Record<string, unknown>;
+      if (typeof record.to === "string" && record.to.includes("/") && typeof record.requestId === "string" && !identifier(record.requestId)) {
+        const trace: OutboxRequestTrace = {
+          requestId: record.requestId,
+          ...(typeof record.extensionId === "string" && record.extensionId.trim() ? { extensionId: record.extensionId.trim() } : {}),
+          ...(typeof record.extensionName === "string" && record.extensionName.trim() ? { extensionName: record.extensionName.trim() } : {}),
+        };
+        emitOutboxResult(buildOutboxResult(trace, "rejected", { code: "invalid_request", detail: "requestId is not a valid link message ID" }), trace);
+        return;
+      }
+    }
     const parsed = parseOutboxRequestPayload(payload);
     if (parsed.ok === false) {
       if (parsed.requestId) {
@@ -1283,6 +1303,69 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       }
       if (!getLiveContext(liveContext, outboxGeneration)) {
         settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended before target resolution" });
+        return;
+      }
+
+      if (link && v0 && request.to.includes("/")) {
+        const unsupported = remoteOptionsRefusal(payload as Record<string, unknown>);
+        if (unsupported) {
+          settleOutboxRequest(request.requestId, "rejected", { code: "invalid_request", detail: unsupported.content[0].text });
+          return;
+        }
+        if (!v0TextFits(request.message)) {
+          settleOutboxRequest(request.requestId, "rejected", { code: "invalid_request", detail: V0_TEXT_TOO_LARGE });
+          return;
+        }
+        try {
+          const sessions = await activeClient.listSessions();
+          const locals = sessions.filter((session): session is LocalSessionInfo => !session.remote);
+          const from = locals.find(session => session.id === activeClient.sessionId && session.address?.sessionId === currentSessionId);
+          const sourceEpoch = currentSessionId && v0.homeEpoch(currentSessionId);
+          if (!from || !currentSessionId || from.v0HomeEpoch !== sourceEpoch || v0.homeEpoch(currentSessionId) !== sourceEpoch) {
+            settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: V0_REFUSAL_TEXT.changed });
+            return;
+          }
+          const plan = await prepareRoamTarget(request.to, from, locals);
+          if (!getLiveContext(liveContext, outboxGeneration) || client !== activeClient || !activeClient.isConnected() || v0.homeEpoch(currentSessionId) !== sourceEpoch) {
+            settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: V0_REFUSAL_TEXT.changed });
+            return;
+          }
+          if (plan.kind === "refused") {
+            settleOutboxRequest(request.requestId, "blocked", { code: plan.code === "no-match" ? "target_not_found" : plan.code === "ambiguous" ? "target_ambiguous" : plan.code === "self" ? "self_target" : "delivery_failed", detail: roamLookupRefusal(plan, request.to).content[0].text });
+            return;
+          }
+          if (plan.kind !== "remote" || !("target" in plan)) {
+            settleOutboxRequest(request.requestId, "blocked", { code: "delivery_failed", detail: "Expected a negotiated remote target." });
+            return;
+          }
+          if (config.confirmSend) {
+            let confirmed: boolean;
+            const display = `${plan.target.machine}/${plan.target.name || plan.target.id}`;
+            const address = `${plan.target.machineId}/${plan.target.id}`;
+            try { confirmed = await liveContext.ui.confirm("Send extension message", `Allow ${request.extensionName} (${request.extensionId}) to send to "${stripIntercomInvisibleCharacters(display)}" (${address}):\n\n${request.message}`); }
+            catch (error) { settleOutboxRequest(request.requestId, "blocked", { code: "confirmation_unavailable", detail: getErrorMessage(error) }); return; }
+            if (!getLiveContext(liveContext, outboxGeneration)) { settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended during confirmation" }); return; }
+            if (!confirmed) { settleOutboxRequest(request.requestId, "rejected", { code: "user_cancelled", detail: "User cancelled the outbox request" }); return; }
+          }
+          const target = { id: plan.target.id, machineId: plan.target.machineId, machineAlias: plan.target.machine };
+          const sent = { id: request.requestId, timestamp: Date.now(), text: request.message };
+          const result = await sendRemotePlan(plan, from, activeClient, liveContext, outboxGeneration, sent, undefined, () => {
+            const pending = pendingOutboxRequests.get(request.requestId);
+            if (pending) pending.remoteTarget = target;
+          });
+          if (result.kind === "refused") {
+            settleOutboxRequest(request.requestId, "blocked", { code: "delivery_failed", detail: v0RouteRefusal(result, true).content[0].text });
+          } else if (result.kind === "socket_delivered") {
+            try { pi.appendEntry("intercom_sent", { to: plan.label, message: { text: request.message }, messageId: result.id, timestamp: Date.now(), extension: { id: request.extensionId, name: request.extensionName, requestId: request.requestId } }); } catch { /* Delivery is already confirmed. */ }
+            settleOutboxRequest(request.requestId, "sent", { messageId: result.id, target, outcomeKnown: true });
+          } else {
+            settleOutboxRequest(request.requestId, "unknown", { messageId: sent.id, target, outcomeKnown: false, detail: "Delivery could not be confirmed. Check the recipient before sending again." });
+          }
+        } catch (error) {
+          const pending = pendingOutboxRequests.get(request.requestId);
+          if (pending?.remoteTarget) settleOutboxRequest(request.requestId, "unknown", { messageId: request.requestId, target: pending.remoteTarget, outcomeKnown: false, detail: "Delivery could not be confirmed. Check the recipient before sending again." });
+          else settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
+        }
         return;
       }
 
@@ -1438,6 +1521,18 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     }
     if (!from.address || !link.registerLink(from.address.sessionId)) return { kind: "refused", code: "changed" };
     return link.forSession(from).prepareLinkTarget(to, signal);
+  }
+  async function sendRemotePlan(plan: Extract<V0SendPlan | LinkTargetPlan, { kind: "remote" }>, from: LocalSessionInfo,
+    connectedClient: IntercomClient, ctx: ExtensionContext, generation: number, sent: V0Text, signal?: AbortSignal, onDispatch?: () => void): Promise<V0RouteResult> {
+    if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
+        (link ? !link.registerLink(from.address!.sessionId) : from.v0HomeEpoch === undefined) ||
+        v0!.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) return { kind: "refused", code: "changed" };
+    if (signal?.aborted) return { kind: "refused", code: "changed" };
+    onDispatch?.();
+    let result: V0RouteResult = await plan.send(sent, signal).catch(() => ({ kind: "unknown" as const, id: sent.id }));
+    const route = v0RouteDetails(result);
+    if (!getLiveContext(ctx, generation) || v0!.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) result = { kind: "unknown", id: sent.id, ...route };
+    return result;
   }
   function roamLookupRefusal(plan: Extract<V0SendPlan | LinkTargetPlan, { kind: "refused" }>, to: string) {
     if (link && !to.includes("/") && plan.code === "no-match") return {
@@ -2976,18 +3071,10 @@ Usage:
                 if (confirmSend && !(await ctx.ui.confirm("Send message", `Send to "${plan.label}":\n\n${message}${attachmentText}`))) {
                   return { content: [{ type: "text", text: "Message cancelled by user" }], details: {} };
                 }
-                if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
-                    (link ? !link.registerLink(from.address!.sessionId) : from.v0HomeEpoch === undefined) ||
-                    v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
-                  return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
-                }
                 if (_signal?.aborted) return { content: [{ type: "text", text: "Cancelled" }], details: { error: true } };
                 const sent = { id: randomUUID(), timestamp: Date.now(), text: message };
-                let result: V0RouteResult = await plan.send(sent, _signal).catch(() => ({ kind: "unknown" as const, id: sent.id }));
+                const result = await sendRemotePlan(plan, from, connectedClient, ctx, generation, sent, _signal);
                 const route = v0RouteDetails(result);
-                if (!getLiveContext(ctx, generation) || v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
-                  result = { kind: "unknown", id: sent.id, ...route };
-                }
                 if (result.kind === "refused") return v0RouteRefusal(result, !!link);
                 if (result.kind === "unknown") {
                   return { content: [{ type: "text", text: v0RouteText(`Delivery could not be confirmed (ID ${result.id}). Check the recipient before sending again.`, route) }],

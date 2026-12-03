@@ -1,6 +1,6 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { testTmpDir } from "./test-support.js";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { createIntercomDeliveryObserver, receiptReleasesPayload, type RemoteSessionInfo } from "./protocol.js";
@@ -862,3 +862,180 @@ it("host reconciliation restores only a bounded pending receipt batch", async ()
   expect(reconciled.length).toBeLessThanOrEqual(1024);
   expect(f.client.isConnected()).toBe(true);
 }, 5000);
+
+// A fake link supplies fixed transport outcomes; the real host resolver is covered separately.
+const outboxMachineId = "11111111-1111-4111-8111-111111111111";
+const outboxSessionId = "22222222-2222-4222-8222-222222222222";
+async function remoteOutboxFixture(outcome: "socket_delivered" | "unknown" | "refused" | "send-refused" | "pending" | "epoch-error" = "socket_delivered", name: string | null = "helper") {
+  const deliveries: any[] = [];
+  const lookups: string[] = [];
+  let finish: ((result: any) => void) | undefined;
+  let epochBroken = false;
+  const link = { homeEpoch: () => { if (epochBroken) throw new Error("epoch unavailable"); return 7; }, registerLink: () => true, forSession: () => ({
+    prepareLinkTarget: async (selector: string) => {
+      lookups.push(selector);
+      if (![ `desk.invalid/${outboxSessionId}`, `${outboxMachineId}/${outboxSessionId}`, "desk.invalid/helper" ].includes(selector)) return { kind: "refused", code: "no-match" };
+      if (outcome === "refused") return { kind: "refused", code: "unreachable" };
+      return { kind: "remote", label: `desk.invalid/${outboxSessionId}`,
+        target: { machine: "desk.invalid", machineId: outboxMachineId, name, id: outboxSessionId },
+        send: async (message: any) => { deliveries.push(message); if (outcome === "send-refused") return { kind: "refused", code: "rate-limited", id: message.id }; if (outcome === "epoch-error") { epochBroken = true; return { kind: "socket_delivered", id: message.id }; } if (outcome === "pending") return new Promise(resolve => { finish = resolve; }); return { kind: outcome, id: message.id }; },
+        ask: async () => ({ kind: "refused", code: "unsupported" }) };
+    },
+  }) };
+  const f = await fixture([], undefined, link);
+  state.sessions[0] = { ...state.sessions[0], address: { sessionId: "own", scopeId: null }, v0HomeEpoch: 7 };
+  const request = async (to: string, extra: Record<string, unknown> = {}) => {
+    const result = new Promise<any>(resolve => f.events.once("intercom:outbox-result", resolve));
+    f.events.emit("intercom:outbox-request", { version: 1, requestId: "remote-outbox", extensionId: "fixture", extensionName: "Fixture", to, message: "hello", ...extra });
+    await vi.advanceTimersByTimeAsync(0);
+    return result;
+  };
+  return { request, deliveries, lookups, f, finish: (result: any) => finish?.(result) };
+}
+
+it.each([`desk.invalid/${outboxSessionId}`, `${outboxMachineId}/${outboxSessionId}`, "desk.invalid/helper"])("outbox delivers to a qualified link target %s", async to => {
+  const f = await remoteOutboxFixture();
+  expect(await f.request(to)).toMatchObject({ status: "sent", delivery: "socket_delivered", outcomeKnown: true, messageId: "remote-outbox", target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } });
+  expect(f.deliveries).toMatchObject([{ id: "remote-outbox", text: "hello" }]);
+});
+
+it("outbox reports an unconfirmed link delivery as unknown", async () => {
+  const f = await remoteOutboxFixture("unknown");
+  expect(await f.request("desk.invalid/helper")).toMatchObject({ status: "unknown", messageId: "remote-outbox", outcomeKnown: false, target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } });
+  expect(f.deliveries).toHaveLength(1);
+});
+
+it("outbox reports a link refusal without sending", async () => {
+  const f = await remoteOutboxFixture("refused");
+  expect(await f.request("desk.invalid/helper")).toMatchObject({ status: "blocked", code: "delivery_failed" });
+  expect(f.deliveries).toHaveLength(0);
+});
+
+it("outbox maps a send-step refusal to blocked without a target", async () => {
+  const f = await remoteOutboxFixture("send-refused");
+  const result = await f.request("desk.invalid/helper");
+  expect(result).toMatchObject({ status: "blocked", code: "delivery_failed" });
+  expect(result.detail).toContain("Nothing was queued");
+  expect(result.target).toBeUndefined();
+  expect(f.deliveries).toHaveLength(1);
+});
+
+it.each([
+  ["too long", "x".repeat(257)], ["control", "id\x00bad"],
+  ["invisible", "id\u200bbad"], ["line separator", "id\u2028bad"],
+  ["unpaired surrogate", "id\ud800bad"],
+])("outbox rejects a remote request ID with %s before lookup", async (_kind, requestId) => {
+  const f = await remoteOutboxFixture();
+  expect(await f.request("desk.invalid/helper", { requestId })).toMatchObject({ status: "rejected", code: "invalid_request" });
+  expect(f.lookups).toEqual([]);
+  expect(f.deliveries).toEqual([]);
+});
+
+it.each(["", "   "])("outbox rejects a blank remote request ID %j", async requestId => {
+  const f = await remoteOutboxFixture();
+  const results: any[] = [];
+  f.f.events.on("intercom:outbox-result", result => results.push(result));
+  f.f.events.emit("intercom:outbox-request", { version: 1, requestId, extensionId: "fixture", extensionName: "Fixture", to: "desk.invalid/helper", message: "hello" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(results).toMatchObject([{ requestId, status: "rejected", code: "invalid_request" }]);
+  expect(f.lookups).toEqual([]);
+});
+
+it("outbox rejects an invalid remote ID before checking for a UI", async () => {
+  const root = mkdtempSync(join(testTmpDir(), "outbox-invalid-"));
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
+  mkdirSync(join(root, "intercom"));
+  writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ confirmSend: true }));
+  vi.stubEnv("PI_CODING_AGENT_DIR", root);
+  const f = await remoteOutboxFixture();
+  expect(await f.request("desk.invalid/helper", { requestId: "x".repeat(257) })).toMatchObject({ status: "rejected", code: "invalid_request" });
+  expect(f.lookups).toEqual([]);
+});
+
+it("outbox accepts a valid 256-unit remote request ID", async () => {
+  const f = await remoteOutboxFixture();
+  const requestId = "x".repeat(256);
+  expect(await f.request("desk.invalid/helper", { requestId })).toMatchObject({ status: "sent", messageId: requestId });
+  expect(f.deliveries).toMatchObject([{ id: requestId }]);
+});
+
+it("outbox uses the roster for a bare name even when a link is available", async () => {
+  const f = await remoteOutboxFixture();
+  const sends: any[] = [];
+  f.f.client.on("send", (...args: any[]) => sends.push(args));
+  const result = await f.request("helper");
+  expect(result).toMatchObject({ status: "sent", delivery: "queued", outcomeKnown: true });
+  expect(result.target).toBeUndefined();
+  expect(sends).toMatchObject([["peer", { text: "hello" }]]);
+  expect(f.lookups).toEqual([]);
+});
+
+it("outbox does not look up a bare missing ID over the link", async () => {
+  const f = await remoteOutboxFixture();
+  expect(await f.request(outboxSessionId)).toMatchObject({ status: "blocked", code: "target_not_found" });
+  expect(f.deliveries).toHaveLength(0);
+  expect(f.lookups).toEqual([]);
+});
+
+it("outbox rejects remote attachments rather than silently dropping them", async () => {
+  const f = await remoteOutboxFixture();
+  expect(await f.request("desk.invalid/helper", { attachments: [{ type: "snippet", name: "note", content: "data" }] })).toMatchObject({ status: "rejected", code: "invalid_request" });
+  expect(f.deliveries).toHaveLength(0);
+});
+
+it("outbox refuses text above the negotiated link limit", async () => {
+  const f = await remoteOutboxFixture();
+  expect(await f.request("desk.invalid/helper", { message: "x".repeat(256 * 1024) })).toMatchObject({ status: "rejected", code: "invalid_request" });
+  expect(f.deliveries).toHaveLength(0);
+});
+
+it("outbox shutdown after dispatch leaves remote delivery unknown", async () => {
+  const { f, deliveries, finish } = await remoteOutboxFixture("pending");
+  const results: any[] = [];
+  f.events.on("intercom:outbox-result", result => results.push(result));
+  f.events.emit("intercom:outbox-request", { version: 1, requestId: "remote-outbox", extensionId: "fixture", extensionName: "Fixture", to: "desk.invalid/helper", message: "hello" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(deliveries).toHaveLength(1);
+  await f.handlers.get("session_shutdown")({ reason: "reload" }, f.ctx);
+  expect(results).toMatchObject([{ status: "unknown", messageId: "remote-outbox", outcomeKnown: false, target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } }]);
+  finish({ kind: "socket_delivered", id: "remote-outbox" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(results).toHaveLength(1);
+});
+
+it("outbox reports unknown if the link state cannot be checked after dispatch", async () => {
+  const f = await remoteOutboxFixture("epoch-error");
+  expect(await f.request("desk.invalid/helper")).toMatchObject({ status: "unknown", messageId: "remote-outbox", outcomeKnown: false, target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } });
+  expect(f.deliveries).toHaveLength(1);
+});
+
+it.each([[false, "rejected", 0], [true, "sent", 1]] as const)("remote outbox follows confirmation: %s", async (confirmed, status, count) => {
+  const root = mkdtempSync(join(testTmpDir(), "outbox-confirm-"));
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
+  mkdirSync(join(root, "intercom"));
+  writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ confirmSend: true }));
+  vi.stubEnv("PI_CODING_AGENT_DIR", root);
+  const { f, request, deliveries } = await remoteOutboxFixture();
+  f.ctx.hasUI = true;
+  Object.assign(f.ctx.ui, { confirm: async () => confirmed });
+  expect(await request("desk.invalid/helper")).toMatchObject({ status, ...(confirmed ? {} : { code: "user_cancelled" }) });
+  expect(deliveries).toHaveLength(count);
+});
+
+// Confirmation must identify both the viewer's name and the pinned address.
+it.each([["helper", "desk.invalid/helper"], [null, "desk.invalid/" + outboxSessionId]] as const)("remote outbox confirmation shows the recipient name %s", async (name, viewerLabel) => {
+  const root = mkdtempSync(join(testTmpDir(), "outbox-label-"));
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
+  mkdirSync(join(root, "intercom"));
+  writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ confirmSend: true }));
+  vi.stubEnv("PI_CODING_AGENT_DIR", root);
+  const { f, request } = await remoteOutboxFixture("socket_delivered", name);
+  f.ctx.hasUI = true;
+  let prompt = "";
+  Object.assign(f.ctx.ui, { confirm: async (_title: string, text: string) => { prompt = text; return true; } });
+  expect(await request("desk.invalid/helper")).toMatchObject({ status: "sent" });
+  expect(prompt).toContain(viewerLabel);
+  expect(prompt).toContain(`${outboxMachineId}/${outboxSessionId}`);
+  expect(prompt.indexOf(viewerLabel)).toBeLessThan(prompt.indexOf(`${outboxMachineId}/${outboxSessionId}`));
+  expect(prompt.endsWith("\n\nhello")).toBe(true);
+});

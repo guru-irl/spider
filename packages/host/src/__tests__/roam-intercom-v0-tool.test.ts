@@ -523,7 +523,7 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   vi.spyOn(runtimeModule, "readLocalIdentity").mockReturnValue({ enabled: true, intercom: { enabled: false } } as never);
   const port: LinkSessionPort = {
     async prepareLinkTarget() { return {
-      kind: "remote", label: "box.invalid/ben-session", target: { machine: "box.invalid", name: "ben", id: "ben-session" },
+      kind: "remote", label: "box.invalid/ben-session", target: { machine: "box.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "ben", id: "ben-session" },
       async send(message) { return { kind: "socket_delivered", id: message.id }; },
       async ask(message) { return { kind: "replied", id: message.id, replyId: "reply-1", originLabel: "box.invalid", text: "yes\nconfirmed" }; },
     }; },

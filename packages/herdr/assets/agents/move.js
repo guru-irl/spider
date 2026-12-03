@@ -198,18 +198,13 @@ async function moveNavigation(target, destination, ports) {
     }
     if (target.presentationId || target.kind !== 'agent') throw new Error('Open this view with Go to.');
   } else {
+    if (!target.presentationId && target.kind !== 'agent') throw new Error('Open this view with Go to.');
     const spaces = (ports.spaces ?? []).filter(space => (space.machine ?? null) === null);
     const matches = spaces.filter(space => space.tabs.some(tab => tab.id === destination.tab));
     if (matches.length !== 1) throw new Error('The Mac tab is unavailable');
     slot = { space: matches[0].id, tab: destination.tab, pane: null };
   }
-  let presentationId = target.presentationId, expectedRevision = target.expectedRevision;
-  if (!presentationId && target.kind !== 'agent') {
-    if (target.action?.kind !== 'pane' || target.action.request.op !== 'open-auxiliary') throw new Error('Presentation is unavailable');
-    const opened = await ports.pane(target.action.request);
-    if (opened?.status !== 'complete' || !opened.presentation) throw new Error(opened?.reason || 'Auxiliary placement is not acknowledged');
-    presentationId = opened.presentation.id; expectedRevision = opened.presentation.revision;
-  }
+  const { presentationId, expectedRevision } = target;
   const request = presentationId ? { op: 'move', presentationId, expectedRevision, slot }
     : target.sessionId && target.generation ? { op: 'open-existing', sessionId: target.sessionId, generation: target.generation, slot } : null;
   if (!request) throw new Error('Presentation is unavailable');

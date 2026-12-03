@@ -1,10 +1,50 @@
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { handleAgentOperation } from "../agent";
-import { hash, openOutgoingStaging } from "../staging";
+import { sweepStoreArtifacts } from "../cleanup";
+import { acquireSweepLease, acquireTransferLease, hash, openOutgoingStaging, transferLockRoot } from "../staging";
 import { removeOutgoing } from "../stores";
 import { network, BOX } from "./sync-fixture";
 const fixtures: ReturnType<typeof network>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); });
+
+it.each(["hub", "box"] as const)("keeps staged bytes under a move lease when swept as %s", role => {
+  const f = network([]); fixtures.push(f);
+  const pool = openOutgoingStaging(f.root, f.config.limits);
+  const artifact = { id: "move-session", kind: "session" as const, byteLength: 0, sha256: hash(Buffer.alloc(0)), chunks: [] };
+  let staged: string;
+  try {
+    pool.prepare(artifact, null);
+    pool.commit(artifact);
+    staged = pool.withPreparedFile(artifact.id, "prepared-session", 1, file => {
+      writeFileSync(file, "x", { flag: "wx", mode: 0o600 });
+      return file;
+    });
+  } finally { pool.close(); }
+  const release = acquireTransferLease(f.root, BOX, f.config.limits.peerConcurrency, true);
+  expect(release).not.toBeNull();
+  const sweep = () => sweepStoreArtifacts(f.stores, { ...f.config, role }, {
+    root: f.root, now: Number.MAX_SAFE_INTEGER, referenced: () => false, active: () => false,
+  });
+  try {
+    sweep();
+    expect(existsSync(staged)).toBe(true);
+  } finally { release?.(); }
+  sweep();
+  expect(existsSync(staged)).toBe(false);
+});
+it("a sweep excludes a first move lease before any move has run", () => {
+  const f = network([]); fixtures.push(f);
+  expect(existsSync(join(transferLockRoot(f.root), "slot-move.db"))).toBe(false);
+  const release = acquireSweepLease(f.root, 1);
+  expect(release).not.toBeNull();
+  try {
+    const move = acquireTransferLease(f.root, BOX, 1, true);
+    try { expect(move).toBeNull(); } finally { move?.(); }
+  } finally { release?.(); }
+});
+
 it("targeted release removes its artifact beyond the sweep page without deleting others", () => {
   const f = network(); fixtures.push(f);
   const pool = openOutgoingStaging(f.root, f.config.limits);

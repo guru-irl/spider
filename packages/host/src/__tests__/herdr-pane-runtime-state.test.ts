@@ -326,7 +326,7 @@ function holdAdoption(f: { setAdoption(allowed: boolean, onBlocked?: () => void)
   f.setAdoption(false, () => { now += 5_000; });
 }
 
-const click = (f: Awaited<ReturnType<typeof unplacedLocal>>, operationId: string) =>
+const click = (f: { row: Pick<ReturnType<typeof sessionRow>, 'sessionId' | 'generation'> }, operationId: string) =>
   ({ version: 1 as const, op: 'open-existing' as const, operationId, sessionId: f.row.sessionId, generation: f.row.generation, slot: null });
 
 test('an Unplaced local agent click opens one new tab in the selected space and focuses it', async () => {
@@ -428,6 +428,9 @@ test.each(['repeated poll', 'pane service restart'] as const)('a %s cannot reope
   expect(f.hc.run).toHaveBeenCalledTimes(1);
 });
 
+const receiptState = async (...args: Parameters<typeof readMovePresentationReceipt>) =>
+  (await readMovePresentationReceipt(...args))?.state ?? null;
+
 const readReceiptFile = (root: string, move: { moveId: string }) =>
   readPrivateJson(join(root, 'herdr', 'panes', 'move-presentations', hash(move.moveId) + '.json'));
 
@@ -443,7 +446,7 @@ test('a native arrival stays Unplaced when its last verified tab was deleted', a
 test('a returned session attaches without leaving a waiting pane on the installed app', async () => {
   const f = await movedSession({ native: true });
   await f.runtime.createService().reconcile();
-  expect({ display: f.observedDisplay(), waitingTab: f.waitingTab(), receipt: await readMovePresentationReceipt(f.root, f.move) }).toEqual({
+  expect({ display: f.observedDisplay(), waitingTab: f.waitingTab(), receipt: await receiptState(f.root, f.move) }).toEqual({
     display: { space: 'work', tab: 'remembered', pane: 'pane-execution' }, waitingTab: null, receipt: 'presented',
   });
 });
@@ -485,7 +488,7 @@ test('a round trip restores the original Mac tab under its old ID without changi
     { mode: 'native', target: { terminalId: 'returned' }, slot: { ...f.remembered, pane: 'pane-returned' } },
   ]);
   expect((await f.runtime.store.read()).slots).toEqual([{ session: f.row.sessionId, ...f.remembered }]);
-  expect(await readMovePresentationReceipt(f.root, back)).toBe('presented');
+  expect(await receiptState(f.root, back)).toBe('presented');
   expect(f.focusedPane()).toEqual(f.originalFocus);
   expect(f.command).not.toHaveBeenCalled();
 });
@@ -499,8 +502,74 @@ test('a slow app keeps the labels and its pending receipt completes after a rest
   f.setAdoption(true);
   await (await f.restart()).createService().reconcile();
   expect(f.observedDisplay()).toEqual({ ...f.remembered, pane: 'pane-execution' });
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+  expect(await receiptState(f.root, f.move)).toBe('presented');
   expect(f.command).not.toHaveBeenCalled();
+});
+
+test('an unavailable app can come back and still need another listing to adopt', async () => {
+  const f = await movedSession({ native: true }); holdAdoption(f);
+  const listSpaces = boundary.app.listSpaces as () => Promise<unknown>;
+  boundary.app.listSpaces = vi.fn(listSpaces).mockRejectedValueOnce(new HerdrError('app-disconnected', 'App is not running'));
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(await receiptState(f.root, f.move)).toBe('pending');
+  expect(f.hc.setLabels).not.toHaveBeenCalled();
+  await service.reconcile();
+  expect(await receiptState(f.root, f.move)).toBe('pending');
+  expect(f.observedDisplay()).toBeNull();
+  f.setAdoption(true);
+  await service.reconcile();
+  expect(await receiptState(f.root, f.move)).toBe('presented');
+  expect(f.observedDisplay()).toEqual({ ...f.remembered, pane: 'pane-execution' });
+  expect(f.command).not.toHaveBeenCalled();
+});
+
+test('an overtaken adoption restores only its own labels when the home leaves the Mac', async () => {
+  const f = await movedSession({ native: true }); holdAdoption(f);
+  updateTerminalLabels('execution', { 'herdr.tab': 'previous-tab', 'spider.note': 'keep me' });
+  await f.runtime.createService().reconcile();
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'pending', reason: 'awaiting-app' });
+  updateTerminalLabels('execution', { 'herdr.space': 'changed-elsewhere', 'spider.note': 'changed too' });
+  const db = openDb(join(f.root, 'spider.db'));
+  try {
+    db.exec('CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, machine_id TEXT, epoch INTEGER, state TEXT)');
+    db.prepare("INSERT INTO session_homes VALUES (?, 'away.invalid', 4, 'running')").run(f.row.sessionId);
+  } finally { db.close(); }
+  f.updateStatus('expired');
+  await (await f.restart()).createService().reconcile();
+  expect(boundary.terminals.get('execution')?.labels).toMatchObject({ 'herdr.space': 'changed-elsewhere', 'herdr.tab': 'previous-tab', 'spider.note': 'changed too' });
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'overtaken' });
+  expect(f.command).not.toHaveBeenCalled();
+});
+
+test('a click to another space supersedes a pending adoption without duplicating it', async () => {
+  const f = await movedSession({ native: true }); holdAdoption(f);
+  await f.runtime.createService().reconcile();
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'pending', reason: 'awaiting-app' });
+  f.setAdoption(false);
+  // Only release the app listing after the new click has relabeled the same terminal.
+  const setLabels = vi.mocked(f.hc.setLabels).getMockImplementation()!;
+  vi.mocked(f.hc.setLabels).mockImplementation(async (address, labels) => {
+    await setLabels(address, labels);
+    if (labels['herdr.space'] === 'local') f.setAdoption(true);
+  });
+  const service = f.runtime.createService();
+  expect(await service.request(click(f, 'override-arrival'))).toMatchObject({ outcome: { status: 'complete' } });
+  await service.reconcile();
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'overtaken' });
+  expect(f.adopted).toEqual([{ space: 'local', tab: 'adopted-tab-1', pane: 'pane-execution' }]);
+});
+
+test('Move to tab refuses to park or allocate for a display already on screen', async () => {
+  const f = await movedSession({ native: true });
+  await f.runtime.createService().reconcile();
+  const service = f.runtime.createService(), p = (await f.runtime.store.read()).presentations[0];
+  const before = f.observedDisplay(); f.command.mockClear();
+  expect(await service.request({ version: 1, op: 'move', operationId: 'refuse-visible', presentationId: p.id, expectedRevision: p.revision,
+    slot: { space: 'local' as never, tab: 'current' as never, pane: null } })).toMatchObject({ outcome: { status: 'refused', reason: expect.stringMatching(/already.*visible/i) } });
+  expect(f.command).not.toHaveBeenCalled();
+  expect(f.observedDisplay()).toEqual(before);
+  expect(f.waitingTab()).toBeNull();
 });
 
 test('retries a 20-second-old arrival missing from one inventory', async () => {
@@ -508,11 +577,11 @@ test('retries a 20-second-old arrival missing from one inventory', async () => {
   const service = f.runtime.createService();
   boundary.rows = [];
   await service.reconcile();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+  expect(await receiptState(f.root, f.move)).toBeNull();
   boundary.rows = [f.row];
   await service.reconcile();
   expect(f.adopted).toEqual([{ ...f.remembered, pane: 'pane-proxy-1' }]);
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+  expect(await receiptState(f.root, f.move)).toBe('presented');
 });
 
 test('an automatic arrival does not require the selected pane to be readable', async () => {
@@ -521,7 +590,7 @@ test('an automatic arrival does not require the selected pane to be readable', a
   await f.runtime.createService().reconcile();
   expect(f.focusedPane()).toEqual(f.originalFocus);
   expect(f.command).not.toHaveBeenCalled();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+  expect(await receiptState(f.root, f.move)).toBe('presented');
 });
 
 test('records failure after two minutes even if the destination inventory is unavailable', async () => {
@@ -533,7 +602,7 @@ test('records failure after two minutes even if the destination inventory is una
   boundary.rows = [];
   const service = f.runtime.createService();
   await service.reconcile();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+  expect(await receiptState(f.root, f.move)).toBeNull();
   now += 2_000;
   await service.reconcile();
   expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'expired' });
@@ -650,7 +719,7 @@ test('a local undo keeps the held tab until the restored native session is place
   boundary.rows = [f.row];
   await service.reconcile();
   expect(f.adopted).toEqual([{ ...f.remembered, pane: 'pane-execution' }]);
-  expect(await readMovePresentationReceipt(f.root, arrival)).toBe('presented');
+  expect(await receiptState(f.root, arrival)).toBe('presented');
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
   f.closeView();
   await service.reconcile();
@@ -665,7 +734,7 @@ test('an undo arrival on another machine does not open a pane on this Mac', asyn
   f.addArrival(arrival);
   await f.runtime.createService().reconcile();
   expect(f.adopted).toEqual([]);
-  expect(await readMovePresentationReceipt(f.root, arrival)).toBeNull();
+  expect(await receiptState(f.root, arrival)).toBeNull();
 });
 
 test('a failed final receipt releases the held tab without recreating it', async () => {
@@ -674,7 +743,7 @@ test('a failed final receipt releases the held tab without recreating it', async
   expect(await f.holds()).toMatchObject({ version: 1, holds: [{ moveId: f.move.moveId }] });
   boundary.rows = [f.row];
   await service.reconcile();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(await receiptState(f.root, f.move)).toBe('failed');
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
   await service.reconcile();
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
@@ -694,7 +763,7 @@ test.each(['alias', 'execution target'] as const)('rechecks the %s if it changes
   await f.runtime.createService().reconcile();
   expect(f.command).not.toHaveBeenCalled();
   expect(f.hc.run).not.toHaveBeenCalled();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+  expect(await receiptState(f.root, f.move)).toBeNull();
 });
 
 test('receipt cleanup removes day-old evidence but keeps an active move and recent evidence', async () => {
@@ -709,9 +778,9 @@ test('receipt cleanup removes day-old evidence but keeps an active move and rece
   await utimes(path(old), oldTime, oldTime);
   await utimes(path(f.move), oldTime, oldTime);
   await f.runtime.createService().reconcile();
-  expect(await readMovePresentationReceipt(f.root, old)).toBeNull();
-  expect(await readMovePresentationReceipt(f.root, recent)).toBe('failed');
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(await receiptState(f.root, old)).toBeNull();
+  expect(await receiptState(f.root, recent)).toBe('failed');
+  expect(await receiptState(f.root, f.move)).toBe('failed');
   expect(f.adopted).toEqual([]);
 });
 
@@ -773,7 +842,7 @@ test('a claim left by an interrupted presentation does not run the layout effect
     { version: 1, sessionId, moveId, homeEpoch, state: 'claimed' });
   await f.runtime.createService().reconcile();
   expect(f.command).not.toHaveBeenCalled();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toEqual('failed');
+  expect(await receiptState(f.root, f.move)).toEqual('failed');
 });
 
 test('a terminal that exits after validation gets a not-live receipt without labels', async () => {

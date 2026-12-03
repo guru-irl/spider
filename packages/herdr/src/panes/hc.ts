@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { invokeCli } from '../client/hc.js';
+import { HERDR_LABELS } from '../contracts.js';
 import { HerdrError, parseCore, object } from '../client/parse.js';
 import { PANE_REPLY_LIMIT, parsePaneTerminal } from './codec.js';
 import type { PaneTarget, PaneTerminalFacts } from './types.js';
@@ -23,7 +24,7 @@ export async function readPaneTerminal(target: PaneTarget, ports: { binary: stri
       matchesAddress = after.coreId === local.coreId && after.socket === local.socket && after.sessionNamespace === local.sessionNamespace;
     }
   }
-  if (!matchesAddress || facts.createdMs !== target.createdMs || Object.entries(target.identityLabels).some(([key, value]) => facts.identityLabels[key] !== value))
+  if (!matchesAddress || facts.createdMs !== target.createdMs || Object.entries(target.identityLabels).some(([key, value]) => key !== HERDR_LABELS.space && key !== HERDR_LABELS.tab && facts.identityLabels[key] !== value))
     throw new HerdrError('target-mismatch', 'Terminal identity differs from the captured target');
   if (ports.checkSource) await ports.checkSource();
   return { ...facts, terminal: { ...facts.terminal, address: address as PaneTarget['address'] } };

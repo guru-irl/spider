@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import type { AppClient, HcClient, TerminalAddress, TerminalSummary } from '../contracts.js';
+import { HERDR_LABELS, type AppClient, type HcClient, type TerminalAddress, type TerminalSummary } from '../contracts.js';
 import { HerdrError } from '../client/parse.js';
 import type { PaneActionOutcome, PanePlacementStore, PanePresentation, PaneTarget } from './types.js';
 export interface PaneLifecyclePorts {
@@ -10,9 +10,10 @@ export interface PaneLifecyclePorts {
   closeSession(target: PaneTarget, operationId: string): Promise<'ended' | 'pending' | 'stale'>;
 }
 export function samePaneTarget(a: PaneTarget, b: PaneTarget): boolean {
+  const identity = (target: PaneTarget) => Object.entries(target.identityLabels).filter(([key]) => key !== HERDR_LABELS.space && key !== HERDR_LABELS.tab);
   return a.coreId === b.coreId && a.terminalId === b.terminalId && a.address === b.address && a.createdMs === b.createdMs &&
     a.kind === b.kind && a.sessionId === b.sessionId && a.generation === b.generation && a.homeEpoch === b.homeEpoch && a.runId === b.runId && a.consoleId === b.consoleId &&
-    Object.keys(a.identityLabels).length === Object.keys(b.identityLabels).length && Object.entries(a.identityLabels).every(([key, value]) => b.identityLabels[key] === value);
+    identity(a).length === identity(b).length && identity(a).every(([key, value]) => b.identityLabels[key] === value);
 }
 const result = (status: PaneActionOutcome['status'], reason: string, presentation: PanePresentation | null): PaneActionOutcome => ({ status, reason, presentation });
 const stale = (presentation: PanePresentation | null) => result('refused', 'Session changed. Close again.', presentation);

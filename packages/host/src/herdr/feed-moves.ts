@@ -8,9 +8,10 @@ import { readMovePresentationReceipt } from './pane-move-receipts.js';
 async function displayMove(root: string, row: MoveProgress): Promise<MoveProgress> {
   const { moveId, sessionId, availability } = row;
   if (row.state !== 'settled' || row.outcome !== 'relocated' || availability.state !== 'running' || moveId === null) return row;
-  const state = await readMovePresentationReceipt(root, { moveId, sessionId, homeEpoch: availability.homeEpoch }).catch(() => null);
-  return state !== 'failed' ? row : { ...row, presentation: { state: 'failed', reasonCode: 'presentation-failed',
-    message: `Moved to ${availability.machineLabel}. Reopen the session to connect.` } };
+  const receipt = await readMovePresentationReceipt(root, { moveId, sessionId, homeEpoch: availability.homeEpoch }).catch(() => null);
+  if (receipt?.state !== 'failed' && receipt?.state !== 'pending') return row;
+  return { ...row, presentation: { state: receipt.state, reasonCode: receipt.reason ?? 'presentation-failed',
+    message: receipt.state === 'pending' ? 'Waiting for Herdr to show the session.' : `Moved to ${availability.machineLabel}. Reopen the session to connect.` } };
 }
 
 export function createFeedMovePoller(feedRoot: string,

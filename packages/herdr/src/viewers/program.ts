@@ -226,12 +226,17 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
     if (finalReadOnly && !changed && currentFeed && feed.revision <= currentFeed.revision && feed.lifecycle !== 'closed') return;
     currentFeed = feed;
     if (feed.lifecycle === 'closed') {
+      const replaced = feed.closeReason === 'replaced';
+      const ownerState = replaced ? 'changed' : 'closed';
       unavailableSince = null;
       if (!ownerClosed) {
         connectionVersion++; connectionState.client = null; streamActive = false;
-        say('Owning session closed. Saved log is read-only.'); wake();
+        if (!replaced || !finalReadOnly) say(`Owning session ${ownerState}. Saved log is read-only.`);
+        wake();
       }
-      ownerClosed = true; feedAvailable = false; canSteer = false; unavailable = 'The owning session is closed. Saved log is read-only.';
+      if (replaced) { ownerReplaced = true; finalReadOnly = true; }
+      ownerClosed = true; feedAvailable = false; canSteer = false;
+      unavailable = `The owning session is ${ownerState}. Saved log is read-only.`;
       return;
     }
     if (savedFinished) return;

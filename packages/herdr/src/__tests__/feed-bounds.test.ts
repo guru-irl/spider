@@ -54,7 +54,7 @@ it('accepts absent close reasons and known reasons only on closed feeds', async 
   const feed = await fixture();
   expect(parseFeed(JSON.stringify(feed))).not.toHaveProperty('closeReason');
   expect(parseFeed(JSON.stringify({ ...feed, lifecycle: 'closed' }))).not.toHaveProperty('closeReason');
-  for (const closeReason of ['quit', 'handoff']) {
+  for (const closeReason of ['quit', 'handoff', 'replaced']) {
     expect(parseFeed(JSON.stringify({ ...feed, lifecycle: 'closed', closeReason }))?.closeReason).toBe(closeReason);
     expect(parseFeed(JSON.stringify({ ...feed, closeReason }))).toBeNull();
   }

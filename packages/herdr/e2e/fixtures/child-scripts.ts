@@ -346,7 +346,9 @@ export async function replacementLifecycles(suite: Suite, initial: ChildParent, 
     assert.equal(typeof start.sessionId, 'string'); const sessionId = String(start.sessionId);
     const owner = { ...previous, sessionId, feedPath: join(suite.directories.SPIDER_GLOBAL_ROOT, 'herdr', 'sessions', sessionId, 'session.json') };
     await waitFor('replacement owns a live feed and endpoint', () => readFeed(owner.feedPath), f => f?.lifecycle === 'live' && Boolean(f.ipc), deadline(30_000));
-    assert.equal((await feed(previous)).lifecycle, 'live', 'New, resume and fork may not claim that the previous session quit');
+    const replaced = await feed(previous);
+    assert.equal(replaced.lifecycle, 'closed');
+    assert.equal(replaced.closeReason, 'replaced', 'New, resume and fork may not claim that the previous session quit');
     assert.equal((await feed(owner)).owner.terminal.address, previous.pi.terminal);
     return { owner, at: start.at };
   };
@@ -358,7 +360,7 @@ export async function replacementLifecycles(suite: Suite, initial: ChildParent, 
   };
   const final = async (view: Prepared, replacedAt: number) => {
     const remaining = replacedAt + 30_000 - Date.now(); assert.ok(remaining > 0, 'Replacement exhausted the final-state bound');
-    const output = await viewerContains(suite, view.input, 'Owning session unavailable for 30 seconds. Saved log is read-only.', deadline(remaining));
+    const output = await viewerContains(suite, view.input, 'Owning session changed. Saved log is read-only.', deadline(remaining));
     assert.ok(Date.now() - replacedAt <= 30_000, 'The final state must be reached within 30 seconds');
     view.finalOffset = output.length; view.finalAttempts = (await trace.rows(view.run.id)).filter(r => r.kind === 'connect').length;
     const instruction = `REPLACED_${view.run.id}_MUST_NOT_APPEAR`;

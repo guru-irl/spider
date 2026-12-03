@@ -459,6 +459,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: hides a closed owner befor
 it.each([
   ['absent', undefined, 'closed'],
   ['handoff', 'handoff', 'closed'],
+  ['replaced', 'replaced', 'closed'],
   ['unknown', 'unexpected', 'closed'],
   ['live with quit', 'quit', 'live'],
   ['live with handoff', 'handoff', 'live'],

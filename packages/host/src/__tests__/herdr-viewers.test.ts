@@ -145,7 +145,7 @@ test('a mounted reload reattaches its viewer without reconnecting or final-state
   } finally { abort.abort(); await running; await f.close(); }
 }, 30000);
 
-test.each(['new', 'resume', 'fork'] as const)('a viewer of an owner replaced by %s becomes final read-only within the reconnect bound', async reason => {
+test.each(['new', 'resume', 'fork'] as const)('a viewer of an owner replaced by %s becomes final read-only', async reason => {
   const f = await fixture('fake', false, true); const abort = new AbortController(); const output = new PassThrough(); let text = ''; let attempts = 0;
   output.on('data', bytes => { text += bytes.toString(); });
   const oldSession = f.h.owner!.sessionId; const { id } = f.store.create({ sessionId: oldSession, agent: 'worker' }); f.store.start(id);
@@ -160,10 +160,9 @@ test.each(['new', 'resume', 'fork'] as const)('a viewer of an owner replaced by 
     await expect.poll(() => text, { timeout: 3000 }).toContain('[running');
     await f.emit('session_shutdown', { reason });
     f.h.owner = { ...f.h.owner!, sessionId: randomUUID() as typeof oldSession }; await f.emit('session_start');
-    expect((await feeds.read())?.lifecycle).toBe('live');
-    await expect.poll(() => attempts, { timeout: 3000 }).toBeGreaterThan(1);
-    now += 29000; changed(); await new Promise(resolve => setTimeout(resolve, 25)); expect(text).not.toContain('Saved log is read-only');
-    now += 1000; changed(); await expect.poll(() => text, { timeout: 3000 }).toContain('Saved log is read-only');
+    expect(await feeds.read()).toMatchObject({ lifecycle: 'closed', closeReason: 'replaced' });
+    changed();
+    await expect.poll(() => text, { timeout: 3000 }).toContain('Owning session changed. Saved log is read-only.');
     const finalAttempts = attempts; now += 90000; changed(); await new Promise(resolve => setTimeout(resolve, 300));
     expect(attempts).toBe(finalAttempts); expect(text.match(/Saved log is read-only/g)).toHaveLength(1);
   } finally { abort.abort(); await running; await f.close(); }

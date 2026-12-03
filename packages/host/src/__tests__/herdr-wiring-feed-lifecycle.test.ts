@@ -76,7 +76,7 @@ it.each(['new', 'resume', 'fork'] as const)('closes the old feed once on %s afte
   await f.mount.prepareSessionReplacement!();
   await f.emit('session_shutdown', { reason });
   const text = await readFile(f.feedPath, 'utf8'), feed = JSON.parse(text);
-  expect(feed).toMatchObject({ sessionId: before.sessionId, generation: before.generation, revision: before.revision + 1, lifecycle: 'closed', closeReason: 'quit', ipc: null });
+  expect(feed).toMatchObject({ sessionId: before.sessionId, generation: before.generation, revision: before.revision + 1, lifecycle: 'closed', closeReason: 'replaced', ipc: null });
   await f.emit('session_shutdown', { reason });
   expect(await readFile(f.feedPath, 'utf8')).toBe(text);
   expect(f.errors).toEqual([]);
@@ -86,15 +86,15 @@ it.each(['new', 'resume', 'fork'] as const)('closes the old feed on a direct %s 
   const f = await fixture();
   const before = JSON.parse(await readFile(f.feedPath, 'utf8'));
   await f.emit('session_shutdown', { reason });
-  expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ revision: before.revision + 1, lifecycle: 'closed', closeReason: 'quit' });
+  expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ revision: before.revision + 1, lifecycle: 'closed', closeReason: 'replaced' });
   expect(f.errors).toEqual([]);
 });
 
-it('reports replacement as quit even if a stop was requested', async () => {
+it('reports replacement as replaced even if a stop was requested', async () => {
   const f = await fixture({ stopRequested: () => true });
   await f.mount.prepareSessionReplacement!();
   await f.emit('session_shutdown', { reason: 'resume' });
-  expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ lifecycle: 'closed', closeReason: 'quit' });
+  expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ lifecycle: 'closed', closeReason: 'replaced' });
   expect(f.errors).toEqual([]);
 });
 

@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, onTestFinished, vi } from "vitest";
 import { resolveEmbedder, isEmbedderLoaded, EMBED_DIM, getReadyEmbedder, waitForEmbedder, stopEmbedder, getEmbedderState, startEmbedderSession } from "../embeddings/embedder";
-import { paths } from "@spider/db-core";
-import { existsSync, lutimesSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { paths, setGlobalDbPathForTests } from "@spider/db-core";
+import { existsSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Mock only optional model providers. Cache ownership, resolution, and vector
@@ -59,7 +59,39 @@ function brokenEntries(base = paths.models): string[] {
   return readdirSync(base).filter(name => name.includes(".broken-"));
 }
 
+function roleFixture(): string {
+  const root = mkdtempSync(join(paths.globalRoot, "embedder-role-"));
+  const previousRoot = paths.globalRoot;
+  onTestFinished(() => {
+    paths.globalRoot = previousRoot;
+    setGlobalDbPathForTests(null);
+    rmSync(root, { recursive: true, force: true });
+  });
+  paths.globalRoot = root;
+  setGlobalDbPathForTests(join(root, "spider.db"));
+  mkdirSync(join(root, "roam"));
+  return join(root, "roam", "config.json");
+}
+
 describe("embedder", () => {
+  it("does not initialize a provider on a box", async () => {
+    const config = roleFixture();
+    writeFileSync(config, "{}"); // Enrollment evidence classifies a box without a catalog.
+    expect(getReadyEmbedder()).toBeNull();
+    expect(await resolveEmbedder()).toBeNull();
+    expect(provider.inits).toBe(0);
+  });
+
+  it("does not return a cached provider after the role becomes box", async () => {
+    const config = roleFixture();
+    expect(await resolveEmbedder()).not.toBeNull();
+    expect(getReadyEmbedder()).not.toBeNull();
+    writeFileSync(config, "{}");
+    expect(getReadyEmbedder()).toBeNull();
+    expect(await resolveEmbedder()).toBeNull();
+    expect(provider.inits).toBe(1);
+  });
+
   it("starts initialization once without waiting and exposes the ready instance synchronously", async () => {
     let ready!: () => void;
     provider.pending = new Promise(resolve => { ready = resolve; });

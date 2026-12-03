@@ -8,6 +8,7 @@ import { samePaneTarget } from '../../../herdr/src/panes/lifecycle.js';
 import { capturePaneHandoff, readPaneHandoff } from './pane-handoff.js';
 import { reconcilePaneRegistrations } from './pane-registration.js';
 import { readPaneScreen } from './pane-screen.js';
+import { readPaneSessionHomes } from './pane-session-homes.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { watch } from 'node:fs';
 import { readFile, unlink } from 'node:fs/promises';
@@ -99,15 +100,17 @@ export function createPaneRuntime(input: {
     const settings = await readSourceConfig(), current = await identity();
     const raw = object(await invokeCli(config.core.binary, ['machine', 'ls', '--json'], env, undefined, undefined, { timeoutMs: 5000 }));
     if (!Array.isArray(raw.machines)) throw new HerdrError('invalid-reply', 'Machine inventory is unavailable');
-    const enrolled = raw.machines.map(value => {
-      const row = object(value), aliases = Array.isArray(row.aliases) ? row.aliases : [];
+    const listed = raw.machines.map(object);
+    const enrolled = listed.map(row => {
+      const aliases = Array.isArray(row.aliases) ? row.aliases : [];
       const configured = settings.machines.filter(machine => machine.name === row.name || aliases.includes(machine.name) || typeof row.name === 'string' && machine.aliases.includes(row.name));
       return { ...row, aliases: [...aliases, ...configured.map(machine => machine.name).filter(name => name !== row.name && !aliases.includes(name))] };
     });
     const choices = parseMachineChoices({ machines: enrolled }, settings.machines.map(machine => machine.name), current);
     for (const choice of choices) if (choice.alias !== null && choice.coreId) knownCores.set(choice.key, choice.coreId);
     const excluded = excludedSources(settings, current.coreId);
-    return { machines: choices.filter(choice => !excluded(choice)), excluded };
+    return { machines: choices.filter(choice => !excluded(choice)), excluded,
+      sessionHomes: () => readPaneSessionHomes(config.globalRoot, current.coreId, listed) };
   };
   const machines = async () => (await sourceSelection()).machines;
   const remote = createPaneRemoteRequest({ buildDigest: endpointDigest, exec: argv.exec, async resolveMachine(machine) {

@@ -5,7 +5,8 @@ import { HERDR_LABELS } from '../contracts.js';
 import { localMachineLabel } from '../machine-label.js';
 import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
 import { HerdrError, integer, object, parseTerminal } from '../client/parse.js';
-import type { LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
+import { PANE_SESSION_HOME_LIMIT } from './types.js';
+import type { PaneSessionHomes, LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
 export const PANE_REPLY_LIMIT: number = 1024 * 1024;
 const invalid = (message: string): never => { throw new HerdrError('invalid-pane-data', message); };
 export function paneText(value: unknown, empty = false): string {
@@ -216,6 +217,14 @@ export function parseRemotePaneRequest(value: unknown): RemotePaneRequest {
     default: return invalid('Unknown remote pane operation');
   }
 }
+function parseSessionHomes(value: unknown): PaneSessionHomes {
+  const entries = Object.entries(object(value));
+  if (entries.length > PANE_SESSION_HOME_LIMIT) return invalid('Too many session homes');
+  return Object.fromEntries(entries.map(([sessionId, value]) => {
+    const home = paneRecord(value, ['machine', 'coreId']);
+    return [paneId(sessionId), { machine: paneText(home.machine), coreId: paneId(home.coreId) as CoreId }];
+  }));
+}
 export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   bounded(value); const r = object(value); version(r);
   if (r.kind === 'outcome') {
@@ -232,7 +241,7 @@ export function parsePaneServiceReply(value: unknown): PaneServiceReply {
     return { version: 1, kind: r.kind, outcome: outcome(r.outcome), ...(serviceBuild ? { serviceBuild } : {}) };
   }
   if (r.kind !== 'snapshot') return invalid('Unknown pane reply');
-  paneRecord(r, ['version', 'kind', 'revision', 'machines', 'presentations', 'rows', 'targetFacts', 'complete', 'omittedRows']);
+  paneRecord(r, ['version', 'kind', 'revision', 'machines', 'presentations', 'rows', 'targetFacts', 'complete', 'omittedRows', 'sessionHomes']);
   const targetFacts: Record<string, PaneTerminalFacts> = Object.create(null);
   for (const [key, value] of Object.entries(object(r.targetFacts))) {
     if (!key.includes('/')) return invalid('Facts key must be core-qualified'); paneAddress(key);
@@ -241,7 +250,8 @@ export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   }
   const complete = bool(r.complete), omittedRows = paneNumber(r.omittedRows);
   if (complete && omittedRows !== 0) return invalid('Complete display snapshot cannot omit rows');
-  return { version: 1, kind: r.kind, complete, omittedRows, revision: paneNumber(r.revision), machines: list(r.machines, parseMachineChoice), presentations: list(r.presentations, parsePanePresentation), rows: list(r.rows, parsePaneAgentRow), targetFacts };
+  return { version: 1, kind: r.kind, complete, omittedRows, revision: paneNumber(r.revision), machines: list(r.machines, parseMachineChoice), presentations: list(r.presentations, parsePanePresentation), rows: list(r.rows, parsePaneAgentRow), targetFacts,
+    ...(r.sessionHomes === undefined ? {} : { sessionHomes: parseSessionHomes(r.sessionHomes) }) };
 }
 export function isPaneServiceErrorCode(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(value);

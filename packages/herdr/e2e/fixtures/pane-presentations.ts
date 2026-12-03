@@ -453,9 +453,9 @@ export async function paneNavigation(f: PaneFixture): Promise<any[]> {
   const feed = await import(/* @vite-ignore */ pathToFileURL(join(root, 'shared/feed.js')).href);
   const projection = await import(/* @vite-ignore */ pathToFileURL(join(root, 'shared/presentations.js')).href);
   const childrenSource = (await readFile(join(root, 'agents/children.js'), 'utf8')).replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
-  const children = new Function('FEED_DISCONNECT_MS', `${childrenSource}; return {filterTopLevelAgents,projectAgentChildren};`)(feed.FEED_DISCONNECT_MS);
+  const children = new Function('agentDisplayName', 'FEED_DISCONNECT_MS', `${childrenSource}; return {filterTopLevelAgents,projectAgentChildren};`)(feed.agentDisplayName, feed.FEED_DISCONNECT_MS);
   const source = (await readFile(join(root, 'shared/navigation.js'), 'utf8')).replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
-  const project = new Function('api', `const {filterTopLevelAgents,projectAgentChildren,FEED_DISCONNECT_MS,projectPanePresentations}=api; ${source}; return projectNavigation;`)({ ...children, ...projection, ...feed });
+  const project = new Function('api', `const {filterTopLevelAgents,projectAgentChildren,agentDisplayName,FEED_DISCONNECT_MS,projectPanePresentations}=api; ${source}; return projectNavigation;`)({ ...children, ...projection, ...feed });
   const paneSnapshot = await f.snapshot(), layout = await f.app('ls', {}) as PresentationDocument, status = await f.app('status', {});
   const spaces = layout.spaces.map((space, index) => ({ ...space, index, active: status.space === space.id, tabs: space.tabs.map(tab => ({ ...tab, active: tab.id === status.tab, status: null })) }));
   return project({ coreId: f.suite.cores!.local.coreId, destination: f.anchor, agents: [], terminals: [], panes: presentationRows(layout), spaces,

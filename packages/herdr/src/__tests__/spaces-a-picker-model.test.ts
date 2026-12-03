@@ -62,6 +62,18 @@ describe('Go to navigation projections', () => {
     expect(sessionDisplayName(writer, terminal('t1'), [])).toBe('Native name');
   });
 
+  it('uses the owner folder when a live unnamed session has no terminal title', () => {
+    const unnamed = { ...owner('writer', 't1', null), cwd: '/fixture/Mixed Case' };
+    const inputs = snapshot({ terminals: [terminal('t1')], feeds: [feed(unnamed)] });
+    expect(projectNavigation(inputs)[0].name).toBe('Mixed Case');
+  });
+
+  it('retains the native pi title ahead of a folder fallback', () => {
+    const inputs = snapshot({ agents: [agent('t1', 'p1', 'π - checkout')], terminals: [terminal('t1')],
+      feeds: [feed(owner('original', 't1', null))] });
+    expect(projectNavigation(inputs)[0].name).toBe('π - checkout');
+  });
+
   it('does not reopen an unplaced child directly when the owner cannot place a viewer', () => {
     const work = feed(owner('writer', 't1', 'Writer'), [run('run-1', 'writer', 'Child')]); work.ipc = null;
     const viewer = terminal('view1', 't1', { 'spider.kind': 'subagent-viewer', 'spider.session': 'writer', 'spider.run': 'run-1' });

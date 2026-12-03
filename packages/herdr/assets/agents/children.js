@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { FEED_DISCONNECT_MS } from './shared/feed.js';
+import { agentDisplayName, FEED_DISCONNECT_MS } from './shared/feed.js';
 export async function loadAgentFeeds(root, ports) {
   const feeds = [], errors = [];
   const ids = await ports.listSessionIds(root);
@@ -287,7 +287,7 @@ export function projectAgentChildren(terminals, feeds, ownerAddress, labelContra
     // hc only takes slug names; the readable name rides on a display-only label.
     const display = t.labels[labels.displayName ?? 'spider.display-name'];
     const name = console ? machineName : display || (t.name ?? t.template ?? t.program?.name ?? key);
-    const description = console ? `${run?.name ?? feed?.owner.name ?? 'Agent'} console on ${machineName}` : null;
+    const description = console ? `${agentDisplayName(run?.name, feed?.owner.name, feed?.owner.cwd)} console on ${machineName}` : null;
     rows.set(key, {
       key, kind: rowKind, address: t.address, originalAddress: t.address,
       name, description, status, outcome, completeness: 'unknown', machine,

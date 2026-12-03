@@ -4,7 +4,7 @@ import type { ConsoleId, CoreId, Generation, RunId, SessionId, SpaceId, TabId, T
 import type { PaneAgentRow, PanePresentation, PaneTarget } from '../../src/panes/types.js';
 export interface NativePresentationFact {
   address: TerminalAddress; space: SpaceId | null; tab: TabId | null; name: string | null;
-  isAgent: boolean; labels: Readonly<Record<string, string>>;
+  isAgent: boolean; labels: Readonly<Record<string, string>>; cwd?: string | null; sessionName?: string | null;
 }
 export interface NavigationPresentation {
   kind: 'session' | 'terminal' | 'subagent' | 'console'; presentationId: string | null;

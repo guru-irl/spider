@@ -42,7 +42,7 @@ export interface PaneNavigationIndex {
 }
 export function indexPaneNavigation(snapshot: PaneServiceSnapshot): PaneNavigationIndex;
 export function projectNavigation(snapshot: NavigationSnapshot): NavigationTarget[];
-export function sessionDisplayName(agent: NativeAgent, terminal: AgentTerminal | null, feeds: readonly SessionFeed[]): string;
+export function sessionDisplayName(agent: NativeAgent, terminal: AgentTerminal | null, feeds: readonly SessionFeed[], cwd?: string | null): string;
 
 export function orderSpaceAgents<T extends { pane: string | null; space: string | null; tab: string | null; tab_index?: number }>(
   members: readonly T[], snapshot: {

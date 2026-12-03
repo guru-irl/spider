@@ -135,7 +135,7 @@ export function createPaneSourceEffects(input: {
           try {
             const row = db.prepare('SELECT name, status, child_mode FROM runs WHERE id = ? AND session_id = ?').get(id, owner.sessionId) as { name: string | null; status: string; child_mode: string } | undefined;
             if (!row) throw new HerdrError('pane-run-unavailable', 'Source run is unavailable');
-            return { name: row.name ?? id, status: run?.status, parentName: owner.name ?? 'Agent', cwd: owner.cwd, dbPath, steer: row.child_mode === 'rpc' ? 'rpc' : 'headless' };
+            return { name: row.name ?? id, status: run?.status, cwd: owner.cwd, dbPath, steer: row.child_mode === 'rpc' ? 'rpc' : 'headless' };
           } finally { db.close(); }
         } });
     },

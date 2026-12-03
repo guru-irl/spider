@@ -53,6 +53,7 @@ export function parseSessionIpcRequest(line: string): SessionIpcRequest | null;
 export function parseSessionIpcEnvelope(line: string): SessionIpcEnvelope | null;
 export function parseSessionIpcReply(line: string): SessionIpcReply | null;
 export function parseRunViewFrame(line: string): RunViewFrame | null;
+export function agentDisplayName(name: string | null | undefined, terminalName: string | null | undefined, cwd: string | null | undefined): string;
 export function middlePath(path: string, max: number): string;
 
 export type PaneUiRequest = import('../../src/panes/types.js').PaneServiceRequest extends infer R ? R extends import('../../src/panes/types.js').PaneServiceRequest ? Omit<R, 'version' | 'operationId'> & { operationId?: string } : never : never;

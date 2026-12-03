@@ -388,6 +388,15 @@ export function parsePanelIpcArgv(argv) {
   return descriptor && request ? { nodePath: argv[0], cliPath: argv[1], descriptor, request } : null;
 }
 
+/** Pick an agent label without applying the local machine's path rules. */
+export function agentDisplayName(name, terminalName, cwd) {
+  if (name || terminalName) return name || terminalName;
+  if (!cwd) return 'Agent';
+  // In a POSIX path, a backslash can be part of the folder name.
+  const separator = /^[A-Za-z]:[\\/]|^\\\\/.test(cwd) ? /[\\/]+/ : /\/+/;
+  return cwd.split(separator).filter(Boolean).at(-1) || cwd[0];
+}
+
 // Shortens a path to at most `max` code points by cutting its middle, like Finder:
 // "~/src/spi…/herdr-e2e-1". The last folder stays whole when it fits; otherwise
 // the head and tail of the whole path are kept.

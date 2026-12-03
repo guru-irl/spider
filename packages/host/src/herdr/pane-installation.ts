@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { PANE_ENDPOINT_BOOTSTRAP, PANE_SETUP_REPAIR } from '../../../herdr/src/panes/bootstrap.js';
 export { PANE_ENDPOINT_BOOTSTRAP };
-import { realpath, lstat, readFile, readdir, rename, unlink } from 'node:fs/promises';
-import type { Stats } from 'node:fs';
-import { join, isAbsolute } from 'node:path';
+import { realpath, lstat, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { basename, join, isAbsolute, relative, resolve, sep } from 'node:path';
 import { privateDirectory, readPrivateJson, syncStateDirectory, writePrivateJson, withProcessLock } from '../../../herdr/src/sessions/registry.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { atomicWrite, snapshot } from '../../../herdr/src/setup/backup.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import type { InstallFile } from '../../../herdr/src/setup/installer.js';
+import { PANE_PACKAGE_HEADER_LIMIT, PANE_PACKAGE_LIMIT, PANE_PACKAGE_MARKER, parsePanePackageHeader } from './pane-package.js';
 
 export const PANE_INSTALLATION_REFUSALS = ['pane-installation-missing', 'pane-installation-unsafe', 'pane-endpoint-build-mismatch', 'pane-endpoint-protocol-mismatch'] as const;
 export class PaneInstallationPermissionsError extends HerdrError {
@@ -125,18 +126,97 @@ export async function planPaneEndpointInstallation(globalRoot: string, packageRo
     { path: registry, bytes: Buffer.from(JSON.stringify(next)), expected: registryBefore.hash, mode: 0o600 },
   ] };
 }
-/** Explicit local setup only. Runtime requests and diagnostics never call this. */
+const pushedStore = (root: string) => resolve(root, 'herdr/packages');
+const unsafePushedPackage = () => new HerdrError('pane-installation-unsafe', 'Pushed endpoint package is incomplete or unsafe');
+function contains(parent: string, child: string): boolean {
+  const suffix = relative(parent, child);
+  return !isAbsolute(suffix) && suffix !== '..' && !suffix.startsWith(`..${sep}`);
+}
+
+/** The root and package paths must already be canonical, as checked by bootstrap. */
+export function isPushedPanePackage(root: string, packageRoot: string): boolean {
+  const key = basename(packageRoot);
+  return digestPattern.test(key) && packageRoot === join(pushedStore(root), key);
+}
+
+async function readPushedFile(path: string, limit: number, expectedSize?: number): Promise<Buffer> {
+  if (!constants.O_NOFOLLOW || process.getuid?.() === undefined) throw unsafePushedPackage();
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o600 || info.nlink !== 1 ||
+      info.size > limit || (expectedSize !== undefined && info.size !== expectedSize)) throw unsafePushedPackage();
+    const bytes = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, null);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== info.size) throw unsafePushedPackage();
+    return bytes.subarray(0, offset);
+  } finally { await handle.close(); }
+}
+
+async function readPushedPaneEndpoint(globalRoot: string, suppliedRoot: string, canonicalRoot: string): Promise<Buffer | undefined> {
+  const lexical = pushedStore(globalRoot);
+  const lexicalMatch = contains(lexical, resolve(suppliedRoot));
+  try {
+    const physical = await realpath(lexical).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!physical || !contains(physical, canonicalRoot)) {
+      if (lexicalMatch) throw unsafePushedPackage();
+      return undefined;
+    }
+    const key = relative(physical, canonicalRoot);
+    if (!digestPattern.test(key) || !(await lstat(lexical)).isDirectory()) throw unsafePushedPackage();
+    await owned(physical, true);
+    for (const dir of [canonicalRoot, join(canonicalRoot, 'dist'), join(canonicalRoot, 'dist/herdr')]) await owned(dir, true, 0o700);
+    const marker = await readPushedFile(join(canonicalRoot, PANE_PACKAGE_MARKER), PANE_PACKAGE_HEADER_LIMIT);
+    const header = parsePanePackageHeader(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(marker)));
+    if (header.packageKey !== key || 4 + marker.length + header.files.reduce((total, file) => total + file.size, 0) > PANE_PACKAGE_LIMIT) throw unsafePushedPackage();
+    const verify = async (path: string) => {
+      const file = header.files.find(file => file.path === path)!;
+      const bytes = await readPushedFile(join(canonicalRoot, path), file.size, file.size);
+      if (sha256(bytes) !== file.sha256) throw unsafePushedPackage();
+      return bytes;
+    };
+    await verify('package.json');
+    return await verify('dist/herdr/pane-endpoint.mjs');
+  } catch { throw unsafePushedPackage(); }
+}
+
+/** Resolve a pushed alias again under the lock, in case pruning retired it. */
+async function canonicalStagePackage(globalRoot: string, packageRoot: string): Promise<string> {
+  try { return await realpath(packageRoot); }
+  catch (error) {
+    if (contains(pushedStore(globalRoot), resolve(packageRoot))) throw unsafePushedPackage();
+    throw error;
+  }
+}
+
+/** Explicit setup or package publication only. Runtime requests and diagnostics never call this. */
 export async function stagePaneEndpointInstallation(globalRoot: string, packageRoot: string): Promise<string[]> {
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || major === 22 && minor < 19) throw new HerdrError('pane-node-unavailable', 'Endpoint setup requires a supported Node executable');
   if (!isAbsolute(globalRoot) || !isAbsolute(packageRoot)) throw new HerdrError('pane-installation-unsafe', 'Installation paths must be absolute');
-  const canonical = await realpath(packageRoot), source = sourceEndpoint(canonical);
-  await inspectPackage(canonical);
-  const root = join(globalRoot, 'herdr'), registry = join(root, 'installation.json'), directory = join(root, 'endpoints');
+  const candidate = await canonicalStagePackage(globalRoot, packageRoot);
+  const physicalGlobal = await realpath(globalRoot).catch(() => globalRoot);
+  // Pushed callers can spell the global root through an ancestor alias. Use
+  // the real state path for their lock without relaxing local setup checks.
+  const pushedCandidate = contains(pushedStore(globalRoot), resolve(packageRoot)) || contains(pushedStore(physicalGlobal), candidate);
+  if (!pushedCandidate) await inspectPackage(candidate);
+  const stateRoot = pushedCandidate ? physicalGlobal : globalRoot;
+  const root = join(stateRoot, 'herdr'), registry = join(root, 'installation.json'), directory = join(root, 'endpoints');
   await ensureStateDirectory(root);
   return withProcessLock(root, 'pane-installation', async () => {
+    const canonical = await canonicalStagePackage(globalRoot, packageRoot), source = sourceEndpoint(canonical);
+    const pushed = await readPushedPaneEndpoint(globalRoot, packageRoot, canonical);
+    if (!pushed && (pushedCandidate || candidate !== canonical)) await inspectPackage(canonical);
     const current = await readInstallation(registry);
-    const bytes = await readFile(source), digest = sha256(bytes), staged = join(root, endpointFile(digest));
+    const bytes = pushed ?? await readFile(source), digest = sha256(bytes), staged = join(root, endpointFile(digest));
     const next = nextInstallation(current, canonical, digest), writes: string[] = [];
     await ensureStateDirectory(directory, 0o700);
     let exists = true;
@@ -150,10 +230,11 @@ export async function stagePaneEndpointInstallation(globalRoot: string, packageR
     // All publishers hold this lock. Rename a synced private temp only when this digest is absent.
     if (!exists) { await atomicWrite(staged, bytes, 0o600, undefined, true); writes.push(staged); }
     await owned(staged, false, 0o600);
-    if (sha256(await readFile(staged)) !== digest || sha256(await readFile(source)) !== digest) throw new HerdrError('pane-endpoint-build-mismatch', 'Endpoint changed during staging');
+    const sourceAfter = pushed ? await readPushedFile(source, pushed.length, pushed.length) : await readFile(source);
+    if (sha256(await readFile(staged)) !== digest || sha256(sourceAfter) !== digest) throw new HerdrError('pane-endpoint-build-mismatch', 'Endpoint changed during staging');
     const installed = await import(pathToFileURL(staged).href) as { createProductionPaneEndpointPorts(digest: string, env: NodeJS.ProcessEnv, root: string): { protocol: number; buildDigest: string; dispose?(): Promise<void> } };
     if (typeof installed.createProductionPaneEndpointPorts !== 'function') throw new HerdrError('pane-endpoint-protocol-mismatch', 'Endpoint protocol export is missing');
-    const admitted = installed.createProductionPaneEndpointPorts(digest, { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot }, canonical);
+    const admitted = installed.createProductionPaneEndpointPorts(digest, { ...process.env, SPIDER_GLOBAL_ROOT: stateRoot }, canonical);
     try {
       if (admitted.protocol !== 1) throw new HerdrError('pane-endpoint-protocol-mismatch', 'Endpoint protocol differs');
       if (admitted.buildDigest !== digest) throw new HerdrError('pane-endpoint-build-mismatch', 'Endpoint build differs');

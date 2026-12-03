@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { openDbReadOnly } from '@spider/db-core';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,7 @@ import { createTerminalRegistry, readPrivateJson } from '../../../../herdr/src/s
 import { parseFeed } from '../../../../herdr/assets/shared/feed.js';
 import { processStartTime } from '../../../../subagents/src/process-identity.js';
 import { createPaneSourceEffects } from '../pane-source.js';
+import { isPushedPanePackage } from '../pane-installation.js';
 import { handleRemotePaneRequest, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../pane-endpoint.js';
 
 export { stagePaneEndpointInstallation, withPanePackageLock } from '../pane-installation.js';
@@ -27,6 +28,21 @@ export async function runPaneEndpointCli(args: readonly string[], ports: () => P
   const request = parseRemotePaneRequest(value);
   const endpoint = await ports();
   try { return encodeRemotePaneReply(await handleRemotePaneRequest(request, endpoint)); } finally { await endpoint.dispose?.(); }
+}
+
+async function checkPushedModules(packageRoot: string): Promise<void> {
+  const link = join(packageRoot, 'node_modules'), uid = process.getuid?.();
+  try {
+    if (!(await lstat(link)).isSymbolicLink()) throw new Error();
+    const modules = await realpath(link);
+    if (!/^\/.+\/spider-releases\/[a-f0-9]{64}\/node_modules$/.test(modules) || /[\x00-\x1f\x7f-\x9f]/.test(modules)) throw new Error();
+    for (const dir of [modules, join(modules, 'better-sqlite3')]) {
+      const info = await lstat(dir);
+      if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o022) !== 0) throw new Error();
+    }
+  } catch {
+    throw Object.assign(new HerdrError('pane-endpoint-stale', 'Pushed endpoint dependencies are unavailable'), { paneCode: 'pane-endpoint-stale' });
+  }
 }
 
 /** Source effects remain lazy so handshake and malformed input need no source resources. */
@@ -85,7 +101,10 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
   return {
     protocol: 1, buildDigest, resolveOwner,
     async dispose() { await ownedClient?.dispose(); },
-    async listRows(cursor, consoleCores) { return readPaneSourceInventory(cursor, await source(), true, consoleCores); },
+    async listRows(cursor, consoleCores) {
+      if (isPushedPanePackage(globalRoot, packageRoot)) await checkPushedModules(packageRoot);
+      return readPaneSourceInventory(cursor, await source(), true, consoleCores);
+    },
     locateFolder: async cwd => (await effects()).locateFolder(cwd),
     resolveFolder: async (...args) => (await effects()).resolveFolder(...args),
     launchViewer: async (...args) => (await effects()).launchViewer(...args),

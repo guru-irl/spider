@@ -6,7 +6,7 @@ import { loadSpacesAFiles, type SpacesAVersion } from './spaces-a-fixture.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
 import { createUiModules } from './strict-mod-api.mjs';
 import { identityPill } from '../../assets/shared/look.js';
-import { agentDisplayName, middlePath } from '../../assets/shared/feed.js';
+import { agentDisplayName, cleanDisplayName, middlePath } from '../../assets/shared/feed.js';
 import { ACTIVITY_FRAMES } from '../../../ui/src/icons.js';
 
 const ui = createUiModules();
@@ -37,7 +37,7 @@ function makeHeader(version: SpacesAVersion, options: RenderOptions = {}) {
   const labels = options.labels ?? proxyLabels;
   const host: any = { panes: () => [p], props: () => ({ pane: 'pane-1', localMachineName: 'desk-fixture' }), terminals: () => [{ address: p.terminal, labels }, ...(options.otherTerminals ?? [])], theme: () => ({ ...colors, ansi2: '#aaddff', ansi4: '#aaddff', ansi5: '#aaddff', ansi6: '#aaddff', ansi12: '#aaddff', ansi13: '#aaddff' }), home: () => '/not-home', run() {}, openOverlay: options.openOverlay, shared: (key: string) => options.feedback?.get(key), nextCommand: () => new Promise(() => {}),
     layout: () => ({ content: { tab: 'active', pane: { header: { position: options.bottom ? 'bottom' : 'top' } } } }) };
-  const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, middlePath, identityPill, ...m, openPickerFromHost() {}, parkFocusedTerminal() {} };
+  const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, cleanDisplayName, middlePath, identityPill, ...m, openPickerFromHost() {}, parkFocusedTerminal() {} };
   const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
   const Pane = new Function('ports', `const {${Object.keys(ports).join(',')}}=ports;${code};return Pane;`)(ports);
   const pane = new Pane(); pane.init({}, cx); pane.hovered = !!options.hover;
@@ -61,6 +61,14 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps host labels local a
   labels['spider.session-accent'] = 'planner-id:#111111';
   expect.soft(namePill(local(), 'Planner')).toMatchObject({ bg: ['#11111133'], text_color: [colors.foreground] });
   expect.soft(namePill(second(), 'Writer')).toMatchObject({ bg: ['#82aaff33'] });
+});
+
+test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s cleans native remote pane names and Pi titles', version => {
+  const remote = { terminal: 'box-1.invalid/t7' };
+  const shell = render(version, { p: { ...remote, title: 'Remote\u2028 shell\u2060' }, labels: {}, presentations: [] });
+  expect.soft(texts(shell)).toContain('Remote  shell');
+  const planner = render(version, { p: { ...remote, title: 'π - Plan\u2028ner - project', program: pi }, labels: {}, presentations: [] });
+  expect.soft(namePill(planner, 'Plan ner')).toBeDefined();
 });
 
 test('a viewer uses the live parent session accent, not the viewer color or a reused owner terminal', () => {

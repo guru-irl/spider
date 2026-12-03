@@ -6,7 +6,7 @@ import { expect, test } from 'vitest';
 import patches from '../../assets/look/patches.json' with { type: 'json' };
 import crossMachine from '../../assets/look/cross-machine-patches.json' with { type: 'json' };
 import { ACTIVITY_FRAMES } from '../../../ui/src/icons.js';
-import { middlePath } from '../../assets/shared/feed.js';
+import { cleanDisplayName, middlePath } from '../../assets/shared/feed.js';
 import { identityPill } from '../../assets/shared/look.js';
 import { applyLookPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
 import { applyCrossMachinePatches, selectCrossMachinePatches } from '../look/cross-machine.js';
@@ -49,7 +49,7 @@ function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string,
     .replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
   const machine = new Function('div', `${machineCode}; return { panePresentation, paneTargetFacts, resolvePaneHeaderFacts, renderMachinePill, initPaneHeaderProjection, closePaneHeaderProjection };`)(ui['gpui-kit'].div);
   const ports: Record<string, unknown> = {
-    View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, h_flex: ui['gpui-base'].h_flex, v_flex: ui['gpui-base'].v_flex, middlePath, identityPill, ...machine,
+    View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, h_flex: ui['gpui-base'].h_flex, v_flex: ui['gpui-base'].v_flex, cleanDisplayName, middlePath, identityPill, ...machine,
     svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }),
     image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }),
     props: () => ({ pane: 'p1' }),

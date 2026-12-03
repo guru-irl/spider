@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { publishSessionFeed } from '../feed/publisher.js';
 import { parseFeed } from '../../assets/shared/feed.js';
+import { parsePaneTarget } from '../panes/codec.js';
 import type { Owner, SessionFeed, PanelNotification } from '../contracts.js';
 let root: string | undefined;
 afterEach(async () => { if (root) await rm(root, { recursive: true, force: true }); root = undefined; });
@@ -24,6 +25,40 @@ async function published(feed: SessionFeed): Promise<SessionFeed> {
   const parsed = parseFeed(await readFile(join(root!, 'sessions', feed.sessionId, 'session.json'), 'utf8'));
   expect(parsed).not.toBeNull(); return parsed!;
 }
+it('cleans the same display names in feed and pane decoders', async () => {
+  const feed = await fixture();
+  const target = { coreId: 'core-remote', terminalId: 't7', address: 'core-remote/t7', createdMs: 17,
+    identityLabels: { 'spider.session': 'session-1' }, alias: 'box.invalid', machineId: 'machine-1',
+    kind: 'session', sessionId: 'session-1', generation: 'gen-1', homeEpoch: 2, runId: null, consoleId: null, cwd: '/fixture' };
+  const scotland = '\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}';
+  const family = '👩\u200d👩\u200d👦';
+  const cases = [
+    ['bidi controls', '\u202a\u202bplan\u202c\u202dner\u202e\u2066\u2067\u2068\u2069', 'planner'],
+    ['invisible format characters', 'p\u200bl\u2060an\ufeffn\u00ader', 'planner'],
+    ['default ignorables', '\u034f\u115fplanner\u3164', 'planner'],
+    ['stray tag', 'planner\u{e0041}', 'planner'],
+    ['Scotland flag', scotland, scotland],
+    ['unclosed flag', '\u{1f3f4}\u{e0067}', '\u{1f3f4}'],
+    ['stray cancel tag', 'planner\u{e007f}', 'planner'],
+    ['family emoji', family, family],
+    ['emoji selector and joiner', '❤️\u200d🔥', '❤️\u200d🔥'],
+    ['emoji modifier and joiner', '👩🏽\u200d💻', '👩🏽\u200d💻'],
+    ['Latin ZWJ', 'plan\u200dner', 'planner'],
+    ['Persian ZWNJ', 'می\u200cروم', 'می\u200cروم'],
+    ['Latin ZWNJ', 'plan\u200cner', 'planner'],
+    ['ZWNJ beside a removed mark', 'م\u200c\u034f', 'م'],
+    ['emoji selector', '✈\ufe0f', '✈\ufe0f'],
+    ['repeated selectors', 'a\ufe00\ufe01\ufe02', 'a\ufe00'],
+    ['supplementary selector', '禰\u{e0100}\u{e0101}', '禰\u{e0100}'],
+    ['line and paragraph separators', ' plan\u2028ner\u2029 ', ' plan ner  '],
+  ];
+  for (const [label, input, expected] of cases) {
+    feed.owner.name = input;
+    expect.soft(parseFeed(JSON.stringify(feed))?.owner.name, `feed: ${label}`).toBe(expected);
+    expect.soft(parsePaneTarget({ ...target, name: input }).name, `pane: ${label}`).toBe(expected);
+  }
+});
+
 it('publishes intentional occurrences within the shared row and byte caps', async () => {
   const feed = await fixture();
   feed.notifications = Array.from({ length: 65 }, (_, i) => ({ ...intentional(feed, i), body: '界'.repeat(500) }));

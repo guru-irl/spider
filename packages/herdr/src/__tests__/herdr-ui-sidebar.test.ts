@@ -13,6 +13,8 @@ import { HerdrLabelContract } from '../contracts.js';
 import { FEED_REFRESH_MS, middlePath, panelIpcArgv, parseSessionIpcReply } from '../../assets/shared/feed.js';
 import { identityPill, assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
 
+import { sessionDisplayName } from '../../assets/shared/navigation.js';
+
 const ownerTerminal = (address: string) => ({ coreId: 'core-local', terminalId: address, address, socket: '/fixture/core.sock', sessionNamespace: 'fixture' });
 
 // A recording stand-in for gpui elements: every call is kept with its arguments.
@@ -556,6 +558,26 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const row = (labels: Record<string, string>) => projectAgentChildren([{ address: 'w/t2', parent: 'w/t1', state: 'live', status: 'working', name: 'make-test-build', labels }], [], 'w/t1', contract)[0]!.name;
     expect(row({ 'spider.display-name': 'make test build' })).toBe('make test build');
     expect(row({})).toBe('make-test-build');
+  });
+
+  it('cleans terminal labels, titles and names in session navigation', () => {
+    const agent = { address: 'alpha.invalid/t1', pane: 'p1', space: 's1', space_name: 'Work', tab: 'tab',
+      title: 'Plan\u202ener', program: { name: 'Pi' }, status: 'idle', pinned: false, focused: false };
+    const terminal = { address: agent.address, parent: null, state: 'live' as const, status: null, name: 'Term\u034final' };
+    expect.soft(sessionDisplayName(agent, { ...terminal, labels: { 'spider.display-name': 'Re\u200dview' } }, [])).toBe('Review');
+    expect.soft(sessionDisplayName(agent, { ...terminal, labels: {} }, [])).toBe('Planner');
+    expect.soft(sessionDisplayName({ ...agent, title: '' }, { ...terminal, labels: {} }, [])).toBe('Terminal');
+  });
+
+  it('cleans child names and console machine labels without changing their identities', () => {
+    const child = { address: 't2', parent: 't1', state: 'live' as const, status: null, name: 're\u200cview' };
+    const machine = 'build\u202e.invalid', consoleAddress = `${machine}/console`;
+    const rows = projectAgentChildren([{ ...child, labels: {} },
+      { ...child, address: consoleAddress, labels: { 'spider.kind': 'remote-console', 'spider.machine': machine } }], [], 't1', HerdrLabelContract);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'review', address: 't2' }),
+      expect.objectContaining({ name: 'build.invalid', description: 'Agent console on build.invalid', address: consoleAddress, machine }),
+    ]));
   });
 
   it('middlePath keeps short paths, cuts long ones in the middle, and never exceeds the budget', () => {

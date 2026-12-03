@@ -5,7 +5,7 @@ import { expect, test, vi } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { loadSpacesAFiles, type SpacesAVersion } from './spaces-a-fixture.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
-import { middlePath } from '../../assets/shared/feed.js';
+import { cleanDisplayName, middlePath } from '../../assets/shared/feed.js';
 import { identityPill } from '../../assets/shared/look.js';
 
 const placement = { space: 's1', tab: 'tab-1', pane: 'pane-1' };
@@ -149,7 +149,7 @@ function renderHarness(version: SpacesAVersion) {
   const machineSource = readFileSync(new URL('../../assets/pane/machine.js', import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
   const machine = new Function('div', `${machineSource}; return { panePresentation, paneTargetFacts, resolvePaneHeaderFacts, renderMachinePill, closePaneHeaderProjection };`)(ui['gpui-kit'].div);
   const actions = module();
-  const api: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, middlePath, identityPill, ...machine, ...actions,
+  const api: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, cleanDisplayName, middlePath, identityPill, ...machine, ...actions,
     initPaneHeaderProjection() {}, parkFocusedTerminal() {} };
   const cx: any = { focus_handle: () => ({ focus() {} }), stop_propagation() {}, notify() {}, spawn(fn: Function) { return fn(cx); } };
   const records = JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8'));

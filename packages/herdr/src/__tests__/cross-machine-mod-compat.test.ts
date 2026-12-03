@@ -6,7 +6,7 @@ import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
 import { createUiModules, tabBarHeight } from './strict-mod-api.mjs';
 import { identityPill } from '../../assets/shared/look.js';
-import { middlePath } from '../../assets/shared/feed.js';
+import { cleanDisplayName, middlePath } from '../../assets/shared/feed.js';
 import * as actions from '../../assets/machines/actions.js';
 
 const fragments = (version: SpacesAVersion): SpacesAFragments => JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8')).versions[version];
@@ -40,7 +40,7 @@ function environment() {
   };
   const machineSource = readFileSync(new URL('../../assets/pane/machine.js', import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
   const machine = new Function('div', `${machineSource}; return { panePresentation, paneTargetFacts, resolvePaneHeaderFacts, renderMachinePill, initPaneHeaderProjection, closePaneHeaderProjection };`)(ui['gpui-kit'].div);
-  const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, machineHerdr: host, ...actions, ...machine, middlePath, identityPill,
+  const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, machineHerdr: host, ...actions, ...machine, cleanDisplayName, middlePath, identityPill,
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, localStorage: { getItem: () => null, setItem() {} },
     initTabAutoHide: (view: any) => { view.tabAuto = { wrapTab: (_tab: any, el: any) => el, wrapNew: (el: any) => el, newMenu: () => calls.push(['oldMenu']), release() {} }; },
     renderTabAutoHide: (_view: any, row: any) => row, closeTabAutoHide() {}, TAB_BAR_HEIGHT: tabBarHeight(), parkFocusedTerminal() {} };

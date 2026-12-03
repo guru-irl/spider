@@ -28,14 +28,13 @@ import { createPresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliar
 import { readAppPaneCapabilities } from '../../../herdr/src/panes/capabilities.js';
 import { paneAddress, paneId, parsePaneTerminal, parsePaneTarget, parseMachineChoices } from '../../../herdr/src/panes/codec.js';
 import { readPaneTerminal } from '../../../herdr/src/panes/hc.js';
-import { awaitPanePresented, convertNativePresentation, openPane, presentProxy, type PaneOpenPorts, type PaneScreen } from '../../../herdr/src/panes/open.js';
+import { awaitPanePresented, convertNativePresentation, openExistingPane, openPane, type PaneOpenPorts, type PaneScreen } from '../../../herdr/src/panes/open.js';
 import { createPaneProxyTty, runPaneProxy, type PaneProxyInput } from '../../../herdr/src/panes/proxy.js';
 import { createPaneService, type PaneService, type PaneSourceExcluded, type PaneSourceSelection, type PrivatePaneInventory } from '../../../herdr/src/panes/service.js';
 import { connectPaneService, servePaneRequests } from '../../../herdr/src/panes/socket.js';
 import { createPanePlacementStore, readPaneBinding } from '../../../herdr/src/panes/store.js';
 import type { PanePlacementStore, MachineChoice, PaneActionOutcome, PaneAgentRow, PanePresentation, PaneServiceRequest, PaneSlot, PaneTarget } from '../../../herdr/src/panes/types.js';
 import { hash, privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
-import { selectRemoteSessionSlot } from '../../../herdr/src/spaces/remote-placement.js';
 import { createProductionPaneEndpointPorts } from './bin/pane-endpoint.js';
 import { handleRemotePaneRequest } from './pane-endpoint.js';
 import { choosePaneFolder, createPaneFolderMap, createPaneFolderPorts, createSourcePaneFolderPorts } from './pane-folders.js';
@@ -558,10 +557,8 @@ export function createPaneRuntime(input: {
         const row = matches.length === 1 ? matches[0] : null;
         if (!row?.target || !row.owner || row.unavailableReason !== null) return refused('not-in-hc');
         await validateTarget(row.target, 'open');
-        const selection = value.slot ? { kind: 'slot' as const, ...value.slot } : selectRemoteSessionSlot({ row, rows: privateInventory.rows, inventoryComplete: privateInventory.complete, inventoryStale: privateInventory.stale, config, state, layout: await macLayout(), capabilities: await capabilities() });
-        if (selection.kind !== 'slot' || !selection.tab) return { status: 'pending', reason: selection.kind === 'unplaced' ? selection.reason : 'tab-choice-required', presentation: null };
         const native = row.target.coreId === (await identity()).coreId;
-        p = { id: 'session-' + hash(JSON.stringify([row.sessionId, row.generation])), revision: 1, mode: native ? 'native' : 'proxy', role: 'agent', target: row.target, proxy: null, slot: { space: selection.space, tab: selection.tab, pane: null }, visibility: 'visible', launch: native ? 'acknowledged' : 'none', closeOperationId: null, conversion: null };
+        p = { id: 'session-' + hash(JSON.stringify([row.sessionId, row.generation])), revision: 1, mode: native ? 'native' : 'proxy', role: 'agent', target: row.target, proxy: null, slot: null, visibility: 'visible', launch: native ? 'acknowledged' : 'none', closeOperationId: null, conversion: null };
         const created = p; await store.update(s => ({ ...s, presentations: [...s.presentations, created] }));
       }
       if (!p) return refused('stale-presentation');
@@ -584,25 +581,21 @@ export function createPaneRuntime(input: {
         await capturePaneHandoff(root, p, source, sourceFocused);
         return { status: available ? 'complete' : 'pending', reason: available ? 'handoff-prepared' : 'app-unavailable', presentation: p };
       }
-      if (value.op === 'move' || value.op === 'open-existing') {
+      if (value.op === 'open-existing') {
+        const current = p;
+        return withFocus(async () => {
+          await validateTarget(current.target, 'open');
+          return openExistingPane(current, 'slot' in value ? value.slot : null, openPorts);
+        });
+      }
+      if (value.op === 'move') {
         await validateTarget(p.target, 'open');
-        let slot = value.op === 'move' ? value.slot : 'slot' in value ? value.slot ?? p.slot : p.slot;
-        if (!slot && value.op === 'open-existing' && 'sessionId' in value) {
-          const matches = privateInventory.rows.filter(row => row.sessionId === value.sessionId && row.generation === value.generation);
-          const row = matches.length === 1 ? matches[0] : null;
-          if (!row?.target || !row.owner || row.unavailableReason !== null) return refused('not-in-hc');
-          const selection = selectRemoteSessionSlot({ row, rows: privateInventory.rows, inventoryComplete: privateInventory.complete, inventoryStale: privateInventory.stale, config, state, layout: await macLayout(), capabilities: await capabilities() });
-          if (selection.kind !== 'slot' || !selection.tab) return { status: 'pending', reason: selection.kind === 'unplaced' ? selection.reason : 'tab-choice-required', presentation: p };
-          slot = { space: selection.space, tab: selection.tab, pane: null };
-        }
-        if (!slot) return refused('tab-choice-required');
-        try { return { status: 'complete', reason: p.mode === 'native' ? 'native-presented' : 'proxy-presented', presentation: await presentInSlot(p, slot, value.operationId) }; }
+        try { return { status: 'complete', reason: p.mode === 'native' ? 'native-presented' : 'proxy-presented', presentation: await presentInSlot(p, value.slot, value.operationId) }; }
         catch (error) { if (error instanceof HerdrError && error.code === 'proxy-launch-uncertain') return { status: 'pending', reason: error.code, presentation: (await store.read()).presentations.find(item => item.id === p!.id) ?? null }; throw error; }
       }
       return refused('unsupported-pane-operation');
     },
   });
-  const macLayout = async (): Promise<import('../../../herdr/src/spaces/setup.js').LayoutSnapshot> => ({ spaces: (await app!.listSpaces()).filter(space => space.machine === null).map(space => ({ id: space.id, name: space.name, tabs: space.tabs.map(tab => ({ id: tab.id, name: tab.name, ownerSessionId: null, terminal: null, terminals: [] })) })) });
   return {
     store, createService,
     async connect(startIfMissing = true) {

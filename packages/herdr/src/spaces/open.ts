@@ -41,7 +41,7 @@ export async function openOwnedSession(owner: Owner, destination: Destination, p
     const managed = snapshot.kind === 'snapshot' && snapshot.presentations.some(p => p.target.sessionId === owner.sessionId && p.target.generation === owner.generation);
     if (managed || address.includes('/') || (await hc.identity()).coreId !== owner.terminal.coreId) {
       if (signal?.aborted) throw new HerdrError('aborted', 'Session opening was cancelled');
-      const reply = await ports.paneRequest({ version: 1, op: 'open-existing', operationId: randomUUID(), sessionId: owner.sessionId, generation: owner.generation, slot: destination ? { ...destination, pane: null } : null });
+      const reply = await ports.paneRequest({ version: 1, op: 'open-existing', operationId: randomUUID(), sessionId: owner.sessionId, generation: owner.generation, slot: null });
       if (reply.kind !== 'outcome' || reply.outcome.status !== 'complete' || !reply.outcome.presentation) throw new HerdrError('pane-unavailable', reply.kind === 'outcome' ? reply.outcome.reason : 'Pane service is unavailable');
       const p = reply.outcome.presentation;
       const display = p.mode === 'proxy' ? p.proxy : paneAddress(p.target.terminalId);

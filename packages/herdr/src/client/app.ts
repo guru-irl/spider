@@ -23,9 +23,9 @@ function placements(value: unknown, address: TerminalAddress): OwnerPlacement[] 
 }
 export function createAppClient(options: AppClientOptions, operationSignal?: AbortSignal, available?: (key: string) => void): AppClient & AppPaneInspection & Required<Pick<AppPaneInspection, 'listSpaces'>> {
   const env = Object.freeze({ ...options.env });
-  const call = (args: readonly string[], signal: AbortSignal | undefined = operationSignal) => trackAvailability(
+  const call = (args: readonly string[], signal: AbortSignal | undefined = operationSignal, timeoutMs?: number) => trackAvailability(
     { key: `app:${args[0]}:${args[0] === 'do' ? args[1] : ''}` },
-    () => invokeCli(options.binary, args, env, undefined, undefined, { signal }), available);
+    () => invokeCli(options.binary, args, env, undefined, undefined, { signal, timeoutMs }), available);
   const tab = async (placement: Pick<OwnerPlacement, 'space' | 'tab'>) => {
     const layout = object(await call(['ls']));
     if (!Array.isArray(layout.spaces)) throw new HerdrError('app-disconnected', 'App layout document is unavailable');
@@ -67,6 +67,10 @@ export function createAppClient(options: AppClientOptions, operationSignal?: Abo
     },
     tabPanes: async placement => (await tab(placement)).rows,
     tabIndex: async placement => (await tab(placement)).index,
+    selectedSpace: async () => {
+      const { space } = object(await call(['status']));
+      return space == null ? null : text(space) as SpaceId;
+    },
     focusedPane: async () => {
       const value = object(await call(['status']));
       if (value.space == null || value.tab == null || value.focused_pane == null) return null;
@@ -90,8 +94,8 @@ export function createAppClient(options: AppClientOptions, operationSignal?: Abo
       if (matches.length !== 1) throw new HerdrError(matches.length ? 'owner-ambiguous' : 'owner-unplaced', 'Owner tab has no unique observed layout');
       return matches[0];
     },
-    ownerPlacement: async address => {
-      const rows = placements(await call(['ls']), address);
+    ownerPlacement: async (address, callOptions) => {
+      const rows = placements(await call(['ls'], operationSignal, callOptions?.timeoutMs), address);
       if (rows.length !== 1) throw new HerdrError(rows.length ? 'owner-ambiguous' : 'owner-unplaced', 'Owner terminal has no unique observed pane'); return rows[0];
     },
     tabSpace: async id => {

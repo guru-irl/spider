@@ -2,13 +2,15 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
-import { chmod, cp, lstat, mkdir, readdir, readFile, readlink, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
-import { afterEach, expect, test, vi } from 'vitest';
+import { chmod, cp, lstat, mkdir, readdir, readFile, link, readlink, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { expect, test, vi } from 'vitest';
 import * as installation from '../herdr/pane-installation.js';
 import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation, recordPaneInstallation, probeLocalPaneEndpoint } from '../herdr/pane-installation.js';
+import { fixtureRoot, syntheticRelease } from './herdr-pane-installation-fixture.js';
+import { createProductionPaneEndpointPorts } from '../herdr/bin/pane-endpoint.js';
+import { handleRemotePaneRequest } from '../herdr/pane-endpoint.js';
 import { inspectPaneInstallation } from '../herdr/pane-doctor.js';
 import { PANE_PACKAGE_INSTALLER, type PanePackageReceipt } from '../herdr/pane-package-installer.js';
 import { PANE_PACKAGE_PATHS, readPanePackage, type PanePackage } from '../herdr/pane-package.js';
@@ -20,14 +22,6 @@ vi.mock('node:fs/promises', async importOriginal => {
 const endpointFile = (digest: string) => `endpoints/pane-endpoint-${digest}.mjs`;
 const newStagedPath = (f: { root: string; digest: string }) => join(f.root, 'herdr', endpointFile(f.digest));
 const legacyStagedPath = (f: { packageRoot: string; digest: string }) => join(f.packageRoot, 'dist/herdr', `pane-endpoint-${f.digest}.mjs`);
-const roots: string[] = [];
-afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
-function fixtureRoot() {
-  const base = resolve('.spider/scratch/pane-installation-tests');
-  mkdirSync(base, { recursive: true });
-  const path = mkdtempSync(join(base, 'source-')); roots.push(path);
-  return realpathSync(path);
-}
 async function fixture(protocol = 1, reportedDigest?: string, options: {
   source?: (root: string) => string;
   files?: boolean;
@@ -387,25 +381,6 @@ test('source refuses a factory build mismatch before any request effect', async 
 const endpointPath = 'dist/herdr/pane-endpoint.mjs';
 const viewerPath = 'dist/herdr/viewer.mjs';
 const releaseKey = (label: string) => label.repeat(64);
-async function syntheticRelease(root: string, label: string, fail = false) {
-  const modules = join(root, 'spider-releases', releaseKey(label), 'node_modules');
-  const smoke = join(root, 'native-smoke');
-  for (const [name, source] of [
-    ['better-sqlite3', `const mark = s => require('node:fs').appendFileSync(${JSON.stringify(smoke)}, s + '\\n');
-      module.exports = class {
-        constructor(db) { if (db !== ':memory:') throw Error('expected memory'); mark('open'); }
-        loadExtension(path) { if (path !== 'fixture-extension') throw Error('expected extension'); mark('load'); ${fail ? "throw Error('load failed');" : ''} }
-        close() { mark('close'); }
-      };`],
-    ['sqlite-vec', "exports.getLoadablePath = () => 'fixture-extension';"],
-  ]) {
-    const pkg = join(modules, name);
-    await mkdir(pkg, { recursive: true, mode: 0o700 });
-    await writeFile(join(pkg, 'index.js'), source);
-  }
-  return { modules, smoke };
-}
-
 const installerEndpoint = (root: string) => `
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -631,4 +606,119 @@ test('keeps the original installer failure if temp cleanup fails', async () => {
     require('node:crypto').randomUUID = () => '00000000-0000-0000-0000-000000000001';`);
   refused(f.run(f.pkg.stdin, f.pkg.header.packageKey, f.modules, preload), 'pane-package-stage-failed');
   expect((await readdir(f.packages)).filter(name => name.startsWith('.tmp-'))).toHaveLength(1);
+});
+
+
+async function stagingFixture() {
+  const f = await fixture(1, undefined, { files: true, source: root => `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync(${JSON.stringify(join(root, 'effects'))}, 'imported');
+    export const createProductionPaneEndpointPorts = digest => ({ protocol: 1, buildDigest: digest });
+  ` });
+  // Start with an ordinary installation and a distinct pushed endpoint to probe.
+  const source = join(f.packageRoot, endpointPath);
+  await replaceBytes(source, (await readFile(source, 'utf8')) + '\n// pushed\n');
+  const pkg = await readPanePackage(f.packageRoot);
+  const store = join(f.root, 'herdr/packages'), dir = join(store, pkg.header.packageKey);
+  await mkdir(store, { mode: 0o700 });
+  await cp(f.packageRoot, dir, { recursive: true });
+  const completion = join(dir, '.complete.json');
+  await writeFile(completion, JSON.stringify(pkg.header), { mode: 0o600 });
+  return { ...f, pkg, store, dir, completion };
+}
+
+test.each(['missing', 'malformed', 'oversized', 'symlinked', 'hardlinked', 'public', 'wrong key', 'wrong path set',
+  'altered manifest', 'altered endpoint', 'altered package metadata', 'lexical escape', 'unresolved descendant',
+  'linked store', 'nested package', 'outside alias with invalid marker'])('direct staging needs a valid pushed completion marker: %s', async fault => {
+  const f = await stagingFixture(), before = await readFile(f.registry);
+  let requested = f.dir;
+  if (fault === 'missing') await rm(f.completion);
+  if (fault === 'malformed') await replaceBytes(f.completion, '{');
+  if (fault === 'oversized') await replaceBytes(f.completion, ' '.repeat(4097));
+  if (fault === 'symlinked' || fault === 'hardlinked') {
+    const target = join(f.root, 'valid-marker');
+    await rename(f.completion, target);
+    await (fault === 'symlinked' ? symlink : link)(target, f.completion);
+  }
+  if (fault === 'public') await chmod(f.completion, 0o644);
+  if (fault === 'wrong key') {
+    requested = join(f.store, releaseKey('f'));
+    await rename(f.dir, requested);
+  }
+  if (fault === 'wrong path set' || fault === 'altered manifest') {
+    const header = structuredClone(f.pkg.header);
+    if (fault === 'wrong path set') header.files[0].path = 'dist/herdr/extra.mjs';
+    else header.files[0].sha256 = releaseKey('e');
+    await replaceBytes(f.completion, JSON.stringify(header));
+  }
+  if (fault === 'altered endpoint') await replaceBytes(join(f.dir, endpointPath), (await readFile(join(f.dir, endpointPath), 'utf8')) + '\n// altered\n');
+  if (fault === 'altered package metadata') await replaceBytes(join(f.dir, 'package.json'), '[]');
+  if (fault === 'lexical escape') {
+    requested = join(f.store, releaseKey('f'));
+    await symlink(f.packageRoot, requested);
+  }
+  if (fault === 'unresolved descendant') await rm(f.store, { recursive: true });
+  if (fault === 'linked store') {
+    const moved = join(f.root, 'outside-store');
+    await rename(f.store, moved);
+    await symlink(moved, f.store);
+  }
+  if (fault === 'nested package') {
+    const parent = join(f.store, 'nested');
+    await mkdir(parent);
+    requested = join(parent, f.pkg.header.packageKey);
+    await rename(f.dir, requested);
+  }
+  if (fault === 'outside alias with invalid marker') {
+    requested = join(f.root, 'alias');
+    await symlink(f.dir, requested);
+    await rm(f.completion);
+  }
+  await expect(stagePaneEndpointInstallation(f.root, requested)).rejects.toMatchObject({ code: 'pane-installation-unsafe' });
+  expect(await readFile(f.registry)).toEqual(before);
+  await expect(lstat(f.marker)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readdir(join(f.root, 'herdr/endpoints'))).toEqual([`pane-endpoint-${f.digest}.mjs`]);
+});
+
+test('direct staging accepts ordinary packages and canonical pushed packages spelled through aliases', async () => {
+  const ordinary = await fixture();
+  await expect(stagePaneEndpointInstallation(ordinary.root, ordinary.packageRoot)).resolves.toEqual([]);
+  const f = await stagingFixture(), aliases = fixtureRoot();
+  const requested = join(aliases, 'package'), aliasedRoot = join(aliases, 'global');
+  await symlink(f.dir, requested);
+  await symlink(dirname(f.root), aliasedRoot);
+  const expected = { version: 1, packageRoot: f.dir, endpoint: { protocol: 1, digest: f.pkg.endpointDigest, file: endpointFile(f.pkg.endpointDigest) } };
+  await stagePaneEndpointInstallation(f.root, requested);
+  expect(JSON.parse(await readFile(f.registry, 'utf8'))).toMatchObject(expected);
+  await replaceBytes(f.registry, JSON.stringify({ version: 1, packageRoot: f.packageRoot }));
+  const spelledRoot = join(aliasedRoot, f.root.slice(dirname(f.root).length + 1));
+  await stagePaneEndpointInstallation(spelledRoot, f.dir);
+  expect(JSON.parse(await readFile(f.registry, 'utf8'))).toMatchObject(expected);
+});
+
+test.each(['missing', 'dangling', 'not a link', 'wrong release layout', 'missing SQLite', 'valid', 'ordinary'])('lists a missing or dangling pushed dependency link as stale: %s', async kind => {
+  const root = fixtureRoot(), digest = releaseKey('d');
+  const packageRoot = kind === 'ordinary' ? join(root, 'ordinary') : join(root, 'herdr/packages', releaseKey('a'));
+  await mkdir(packageRoot, { recursive: true });
+  const dependency = join(packageRoot, 'node_modules');
+  if (kind === 'dangling') await symlink(join(root, 'spider-releases', releaseKey('b'), 'node_modules'), dependency);
+  if (kind === 'not a link') await mkdir(dependency);
+  if (kind === 'wrong release layout') await symlink(root, dependency);
+  if (kind === 'missing SQLite' || kind === 'valid') {
+    const { modules } = await syntheticRelease(root, 'b');
+    if (kind === 'missing SQLite') await rm(join(modules, 'better-sqlite3'), { recursive: true });
+    await symlink(modules, dependency);
+  }
+  const sentinel = new Error('config reader sentinel'), readSourceConfig = vi.fn(async () => { throw sentinel; });
+  const ports = createProductionPaneEndpointPorts(digest, { SPIDER_GLOBAL_ROOT: root }, packageRoot, readSourceConfig);
+  const handshake = { version: 1, op: 'handshake', protocol: 1, buildDigest: digest } as const;
+  await expect(handleRemotePaneRequest(handshake, ports)).resolves.toEqual(handshake);
+  expect(readSourceConfig).not.toHaveBeenCalled();
+  if (kind === 'ordinary' || kind === 'valid') {
+    await expect(ports.listRows(null)).rejects.toBe(sentinel);
+    expect(readSourceConfig).toHaveBeenCalledOnce();
+  } else {
+    await expect(ports.listRows(null)).rejects.toMatchObject({ paneCode: 'pane-endpoint-stale' });
+    expect(readSourceConfig).not.toHaveBeenCalled();
+  }
 });

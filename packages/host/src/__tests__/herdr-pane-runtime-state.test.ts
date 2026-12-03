@@ -374,6 +374,7 @@ test('reconciliation remembers a late click adoption without taking focus', asyn
 
   f.setAdoption(true);
   f.ls();
+  expect(f.observedDisplay()).toBeNull();
   const slot = { space: 'local', tab: 'adopted-tab-1', pane: 'pane-execution' };
   expect(f.ls().spaces.find(space => space.id === 'local')?.tabs.at(-1)?.terminals).toMatchObject([{ terminal: 'execution', pane: slot.pane }]);
   await service.reconcile();

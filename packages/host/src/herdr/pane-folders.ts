@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { PANE_ENDPOINT_BOOTSTRAP } from '../../../herdr/src/panes/bootstrap.js';
+import { paneEndpointArgv, type PaneEndpointRoute } from './pane-transport.js';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, posix, relative, resolve, sep, win32 } from 'node:path';
 import { resolveProjectReadOnlyIn, type Db } from '@spider/db-core';
 import { hasStoreLinkSchema, readFolderAssociation, verifyAssociatedFolder, type FolderAssociation } from '@spider/db-core/roam/store-links';
 import type { CoreId, CoreIdentity, HcArgvClient } from '../../../herdr/src/contracts.js';
 import { HerdrError, parseJson } from '../../../herdr/src/client/parse.js';
-import { encodeRemotePaneRequest, panePath, paneText, parseRemotePaneReply, PANE_REPLY_LIMIT } from '../../../herdr/src/panes/codec.js';
+import { panePath, paneText, parseRemotePaneReply, PANE_REPLY_LIMIT } from '../../../herdr/src/panes/codec.js';
 import type { FolderChoice, FolderMapPort, MachineChoice, PaneTarget, PortablePaneFolder, RemotePaneRequest } from '../../../herdr/src/panes/types.js';
 
 export interface PaneFolderMapPorts {
@@ -177,7 +177,7 @@ export function createPaneFolderPorts(ports: PaneFolderTransport): PaneFolderMap
 }
 export interface PaneFolderRemoteTransport {
   exec: HcArgvClient['exec']; buildDigest: string; timeoutMs?: number;
-  resolveMachine(machine: PaneFolderMachine): Promise<{ on: string; coreId: CoreId; nodePath: string }>;
+  resolveMachine(machine: PaneFolderMachine): Promise<PaneEndpointRoute>;
 }
 /** Invoke only the installed endpoint, with a build handshake and core checks around the read. */
 export function createPaneFolderRemoteRequest(ports: PaneFolderRemoteTransport): PaneFolderTransport['request'] {
@@ -199,14 +199,14 @@ export function createPaneFolderRemoteRequest(ports: PaneFolderRemoteTransport):
     const invoke = async (value: RemotePaneRequest) => {
       const remaining = Math.floor(deadline - performance.now());
       if (remaining <= 0) throw new HerdrError('pane-folder-unavailable', 'Folder request timed out');
-      const bytes = await bounded(() => ports.exec(destination.on, [destination.nodePath, '-e', PANE_ENDPOINT_BOOTSTRAP, ports.buildDigest, '1', encodeRemotePaneRequest(value)], { timeoutMs: remaining, maxBytes: PANE_REPLY_LIMIT }));
+      const bytes = await bounded(() => ports.exec(destination.on, paneEndpointArgv(destination, ports.buildDigest, value), { timeoutMs: remaining, maxBytes: PANE_REPLY_LIMIT }));
       if (bytes.length > PANE_REPLY_LIMIT) throw new HerdrError('invalid-pane-folder', 'Folder reply is too large');
       return parseRemotePaneReply(parseJson(bytes));
     };
     const hello = await invoke({ version: 1, op: 'handshake', protocol: 1, buildDigest: ports.buildDigest });
     if (hello.op !== 'handshake' || hello.protocol !== 1 || hello.buildDigest !== ports.buildDigest) throw new HerdrError('pane-build-mismatch', 'Pane endpoint build or protocol differs');
     const reply = await invoke(request), current = await bounded(() => ports.resolveMachine(machine));
-    if (current.coreId !== machine.coreId || current.on !== destination.on || current.nodePath !== destination.nodePath || performance.now() > deadline) throw new HerdrError('pane-machine-mismatch', 'Machine identity changed during folder read');
+    if (current.coreId !== machine.coreId || current.on !== destination.on || current.nodePath !== destination.nodePath || current.globalRoot !== destination.globalRoot || performance.now() > deadline) throw new HerdrError('pane-machine-mismatch', 'Machine identity changed during folder read');
     return reply;
   };
 }

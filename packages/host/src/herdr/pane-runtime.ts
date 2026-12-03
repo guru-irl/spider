@@ -114,7 +114,7 @@ export function createPaneRuntime(input: {
     const selected = (await machines()).find(row => row.coreId === machine.coreId && row.alias === machine.alias && row.machineId === machine.machineId && row.state === 'connected');
     const settings = (await readSourceConfig()).machines.find(row => row.name === selected?.key && row.paneSource === true);
     if (!selected?.coreId || !settings?.nodePath) throw new HerdrError('machine-changed', 'Configured pane endpoint route is unavailable');
-    return { on: selected.coreId, coreId: selected.coreId, nodePath: settings.nodePath };
+    return { on: selected.coreId, coreId: selected.coreId, nodePath: settings.nodePath, globalRoot: settings.globalRoot };
   } });
   const request = async (machine: { coreId: CoreIdentity['coreId']; alias: string | null; machineId: string | null }, value: Parameters<typeof handleRemotePaneRequest>[0]) => {
     if (machine.coreId === (await identity()).coreId) {

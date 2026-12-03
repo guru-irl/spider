@@ -39,3 +39,24 @@ test.each([
   await expect(request(machine, { version: 1, op: 'stop-viewer', leaseId: 'lease-1' })).rejects.toMatchObject({ code, message: expect.stringMatching(guidance) });
   expect(exec).toHaveBeenCalledTimes(1);
 });
+
+
+test('remote handshake and request use the configured machine root', async () => {
+  const exec = vi.fn(async (_on: string, argv: readonly string[]) => {
+    const request = JSON.parse(argv.at(-1)!);
+    return Buffer.from(JSON.stringify(request.op === 'handshake' ? { version: 1, op: 'handshake', protocol: 1, buildDigest: digest } : { version: 1, op: 'stop-viewer', outcome: { status: 'complete', reason: 'stopped', presentation: null } }));
+  });
+  const request = createPaneRemoteRequest({ buildDigest: digest, resolveMachine: async () => ({ ...route, globalRoot: '/srv/spider/global' }), exec });
+  await request(machine, { version: 1, op: 'stop-viewer', leaseId: 'lease-1' });
+  expect(exec.mock.calls.map(([, argv]) => argv.slice(0, 4))).toEqual([
+    ['/usr/bin/env', 'SPIDER_GLOBAL_ROOT=/srv/spider/global', '/usr/bin/node', '-e'],
+    ['/usr/bin/env', 'SPIDER_GLOBAL_ROOT=/srv/spider/global', '/usr/bin/node', '-e'],
+  ]);
+});
+test('a changed machine root after handshake prevents the request', async () => {
+  const resolveMachine = vi.fn().mockResolvedValueOnce({ ...route, globalRoot: '/srv/old' }).mockResolvedValue({ ...route, globalRoot: '/srv/new' });
+  const exec = vi.fn(async () => Buffer.from(JSON.stringify({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest })));
+  const request = createPaneRemoteRequest({ buildDigest: digest, resolveMachine, exec });
+  await expect(request(machine, { version: 1, op: 'stop-viewer', leaseId: 'lease-1' })).rejects.toMatchObject({ code: 'machine-changed' });
+  expect(exec).toHaveBeenCalledTimes(1);
+});

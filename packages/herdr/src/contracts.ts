@@ -334,7 +334,7 @@ export interface HerdrConfigBase {
   /** Intentional notification sounds default to true when this setting is absent. */
   notifications?: { sound: boolean };
   spaces: { name: string; layout?: 'panes' | 'tabs'; sessions: ({ file: string } | { name: string; sessionId?: string })[] }[];
-  machines: { name: MachineName; aliases: string[]; runtime: MachineRuntime; nodePath?: string; paneSource?: boolean }[];
+  machines: { name: MachineName; aliases: string[]; runtime: MachineRuntime; nodePath?: string; paneSource?: boolean; globalRoot?: string }[];
   fonts?: { body?: { path: string; license: string }; label?: { path: string; license: string }; paths?: { path: string; license: string } };
   limits: { auxiliaryPanes: number; completedRows: number; completedHours: number };
   retention: { foregroundDays: number }; admin: { wrappers: { path: string; sha256: string }[] };

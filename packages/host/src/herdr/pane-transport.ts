@@ -7,7 +7,10 @@ import { PANE_SETUP_REPAIR, paneEndpointNeedsSetup } from '../../../herdr/src/pa
 import { encodeRemotePaneRequest, panePath, parseRemotePaneReply, PANE_REPLY_LIMIT } from '../../../herdr/src/panes/codec.js';
 import type { RemotePaneRequest, RemotePaneReply } from '../../../herdr/src/panes/types.js';
 import type { PaneFolderMachine } from './pane-folders.js';
-export interface PaneEndpointRoute { on: string; coreId: CoreId; nodePath: string }
+export interface PaneEndpointRoute { on: string; coreId: CoreId; nodePath: string; globalRoot?: string }
+export function paneEndpointArgv(route: PaneEndpointRoute, buildDigest: string, value: RemotePaneRequest): string[] {
+  return [...(route.globalRoot === undefined ? [] : ['/usr/bin/env', `SPIDER_GLOBAL_ROOT=${route.globalRoot}`]), route.nodePath, '-e', PANE_ENDPOINT_BOOTSTRAP, buildDigest, '1', encodeRemotePaneRequest(value)];
+}
 export function createPaneRemoteRequest(ports: {
   buildDigest: string; exec: HcArgvClient['exec']; resolveMachine(machine: PaneFolderMachine): Promise<PaneEndpointRoute>;
 }): (machine: PaneFolderMachine, request: RemotePaneRequest) => Promise<RemotePaneReply> {
@@ -18,13 +21,13 @@ export function createPaneRemoteRequest(ports: {
     panePath(route.nodePath);
     const verify = async () => {
       const current = await ports.resolveMachine(machine);
-      if (current.coreId !== route.coreId || current.on !== route.on || current.nodePath !== route.nodePath) throw new HerdrError('machine-changed', 'Selected machine changed');
+      if (current.coreId !== route.coreId || current.on !== route.on || current.nodePath !== route.nodePath || current.globalRoot !== route.globalRoot) throw new HerdrError('machine-changed', 'Selected machine changed');
     };
     const call = async (value: RemotePaneRequest) => {
       const timeoutMs = Math.floor(deadline - performance.now());
       if (timeoutMs <= 0) throw new HerdrError('pane-timeout', 'Pane endpoint deadline exceeded');
       let bytes: Buffer;
-      try { bytes = await ports.exec(route.on, [route.nodePath, '-e', PANE_ENDPOINT_BOOTSTRAP, ports.buildDigest, '1', encodeRemotePaneRequest(value)], { timeoutMs, maxBytes: PANE_REPLY_LIMIT }); }
+      try { bytes = await ports.exec(route.on, paneEndpointArgv(route, ports.buildDigest, value), { timeoutMs, maxBytes: PANE_REPLY_LIMIT }); }
       catch (error) {
         const details = error instanceof HerdrError ? error.details as { stderr?: unknown } | undefined : undefined;
         let code: unknown; try { code = JSON.parse(typeof details?.stderr === 'string' ? details.stderr.trim() : '').code; } catch { /* Preserve unrecognized transport failures. */ }

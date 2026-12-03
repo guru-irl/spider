@@ -342,6 +342,7 @@ Each machine has these keys:
 | `aliases` | Other names for the machine. You can pass these as `on`, and the SSH rule refuses them. |
 | `nodePath` | Optional absolute Node path on the machine. Without it, spider uses `node` from the machine's `PATH`. |
 | `paneSource` | `false` by default. Set to `true` to use this machine as a pane source and check its endpoint during setup and doctor. |
+| `globalRoot` | Optional absolute spider state root on the machine, such as `/srv/spider/global`, for its pane endpoint. |
 | `runtime.directory` | A private absolute directory on the machine for consoles and job files. Setup installs the runtime file in its parent directory. |
 | `runtime.cwd` | The working directory for remote commands, or `null`. With `null`, commands start in the machine's home directory. |
 | `runtime.commands` | Interpreter commands by language, such as `"shell": ["/bin/sh"]`. |

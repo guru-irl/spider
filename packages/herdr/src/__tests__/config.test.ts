@@ -111,3 +111,12 @@ test('automatic subagent panes are off by default and accept only an explicit bo
   expect(parseHerdrConfig({ ...base, automaticSubagentPanes: false })).toMatchObject({ automaticSubagentPanes: false });
   for (const automaticSubagentPanes of ['true', 1, null, {}]) expect(() => parseHerdrConfig({ ...base, automaticSubagentPanes })).toThrow();
 });
+
+
+test('machine globalRoot accepts an absolute path and preserves omission', () => {
+  expect(parseHerdrConfig({ ...config, machines: [{ ...machine, globalRoot: '/srv/spider/global' }] }).machines[0]).toMatchObject({ globalRoot: '/srv/spider/global' });
+  expect(parseHerdrConfig({ ...config, machines: [machine] }).machines[0]).not.toHaveProperty('globalRoot');
+});
+test.each(['relative/root', 42, '', null, '/bad\0path'])('machine globalRoot rejects invalid value %s as invalid-config', globalRoot => {
+  expect(() => parseHerdrConfig({ ...config, machines: [{ ...machine, globalRoot }] })).toThrow(expect.objectContaining({ code: 'invalid-config' }));
+});

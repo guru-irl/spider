@@ -53,10 +53,15 @@ export function parseHerdrConfig(value: unknown): HerdrConfig {
   const machines = list(c.machines).map(value => {
     const m = object(value), r = object(m.runtime), commands = object(r.commands);
     if (m.paneSource !== undefined && typeof m.paneSource !== 'boolean') throw new HerdrError('invalid-config', 'machines[].paneSource must be boolean');
+    let globalRoot: string | undefined;
+    if (m.globalRoot !== undefined) {
+      try { globalRoot = absolutePath(m.globalRoot); }
+      catch { throw new HerdrError('invalid-config', 'machines[].globalRoot must be an absolute path'); }
+    }
     const parsedCommands: Record<string, readonly string[]> = {};
     for (const [language, command] of Object.entries(commands)) parsedCommands[language] = list(command).map(text);
     const runtime: MachineRuntime = { cwd: r.cwd === null || r.cwd === undefined ? null : absolutePath(r.cwd), directory: absolutePath(r.directory), commands: parsedCommands };
-    return { name: text(m.name) as MachineName, aliases: list(m.aliases ?? []).map(text), runtime, paneSource: m.paneSource === true, ...(m.nodePath === undefined ? {} : { nodePath: absolutePath(m.nodePath) }) };
+    return { name: text(m.name) as MachineName, aliases: list(m.aliases ?? []).map(text), runtime, paneSource: m.paneSource === true, ...(m.nodePath === undefined ? {} : { nodePath: absolutePath(m.nodePath) }), ...(globalRoot === undefined ? {} : { globalRoot }) };
   });
   let fonts: HerdrConfig['fonts'];
   if (c.fonts !== undefined) {

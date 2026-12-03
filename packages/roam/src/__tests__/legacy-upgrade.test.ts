@@ -299,11 +299,11 @@ it("the upgrade guard reports the unfinished legacy move and source cleanup by o
 });
 
 it.each([
-  { name: "pending", cleanup: { status: "pending", reason: "move-cleanup-pending", blockers: ["move-cleanup-pending"] }, status: "legacy-upgrade-blocked" },
-  { name: "missing", cleanup: undefined, status: "legacy-upgrade-unverified" },
-  { name: "malformed pending", cleanup: { status: "pending" }, status: "legacy-upgrade-unverified" },
-  { name: "invalid state", cleanup: { status: "unknown" }, status: "legacy-upgrade-unverified" },
-] as const)("checks a terminal move's $name source-cleanup receipt", async ({ cleanup, status }) => {
+  { name: "pending", cleanup: { status: "pending", reason: "move-cleanup-pending", blockers: ["move-cleanup-pending"] }, status: "legacy-upgrade-blocked" as const },
+  { name: "missing", cleanup: undefined, status: "legacy-upgrade-unverified" as const },
+  { name: "malformed pending", cleanup: { status: "pending" }, status: "legacy-upgrade-unverified" as const },
+  { name: "invalid state", cleanup: { status: "unknown" }, status: "legacy-upgrade-unverified" as const },
+])("checks a terminal move's $name source-cleanup receipt", async ({ cleanup, status }) => {
   const f = fixture(), id = "terminal-cleanup";
   f.journal.begin({ id, kind: "move", machineId: hub, expectedEpoch: 1, args: { sessionId: "terminal-session" } });
   const value: JsonObject = { home: { sessionId: "terminal-session" } };

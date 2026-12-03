@@ -582,18 +582,19 @@ it('adopts a renamed and merged tab whose pi owners exited, and leaves parked an
   const commands = vi.fn(ports.app.command); ports.app.command = commands;
   const verifyOwner = vi.spyOn(ports, 'verifyOwner');
   const tabs = initial.tabs.map((placement, index) => index < 3 ? { ...placement, tab: first.id } : placement);
-  const stopped = ['First', 'Second', 'Third', 'Fourth', 'Fifth'].map((label, index) =>
+  const stoppedNotices = ['First', 'Second', 'Third', 'Fourth', 'Fifth'].map((label, index) =>
     `Session "${label}" isn't running in terminal ${initial.tabs[index].terminal}, so setup left it as it is.`);
+  const stopped = initial.launched.map(({ sessionId }, index) => ({ terminal: initial.tabs[index].terminal, sessionId }));
 
-  expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs });
+  expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs, stopped });
   expect(await spaceSetup.planSpaceCutover(config, ports)).toEqual([]);
-  expect(notices.sort()).toEqual([...stopped, 'Tab "Combined" in space "Space A" was reorganised by hand. Setup kept it as it is.'].sort());
+  expect(notices.sort()).toEqual([...stoppedNotices, 'Tab "Combined" in space "Space A" was reorganised by hand. Setup kept it as it is.'].sort());
   const recovery = await readCutoverRecovery(ports.journalRoot);
   expect(recovery.entries.filter(entry => entry.manuallyMoved).map(entry => entry.target.sessionId)).toEqual(['one', 'two', 'three']);
   expect(recovery.closedEntries).toBeUndefined();
   notices.length = 0;
-  expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs });
-  expect(notices.sort()).toEqual(stopped.sort());
+  expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs, stopped });
+  expect(notices.sort()).toEqual(stoppedNotices.sort());
   expect(commands).not.toHaveBeenCalled();
   expect(verifyOwner).not.toHaveBeenCalled();
   expect(messages).toEqual([]);
@@ -718,7 +719,8 @@ it('keeps placement manual when the installer persists a tab rename without cuto
 
   expect(await spaceSetup.planSpaceCutover(config, ports)).toEqual([]);
   expect(await readFile(path, 'utf8')).toBe(before);
-  expect(await spaceSetup.reconcileSpaceJournal(config, ports)).toEqual(initial);
+  expect(await spaceSetup.reconcileSpaceJournal(config, ports)).toEqual({ ...initial,
+    placements: [{ terminal: initial.tabs[0].terminal, sessionId: 'one' }] });
   expect(notices).toEqual(['Tab "Edited" in space "Space A" was reorganised by hand. Setup kept it as it is.']);
 
   await ports.app.command('terminal.park', { terminal: initial.tabs[0].terminal });

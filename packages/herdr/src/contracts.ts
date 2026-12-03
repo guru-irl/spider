@@ -8,6 +8,7 @@ export type CoreId = Id<'core'>;
 export type TerminalId = Id<'terminal'>;
 export type TerminalAddress = Id<'terminal-address'>;
 export type SessionId = Id<'session'>;
+export interface TerminalPlacement { terminal: TerminalAddress; sessionId: SessionId }
 export type MachineName = Id<'machine'>;
 export type JobId = Id<'job'>;
 export type RunId = Id<'run'>;

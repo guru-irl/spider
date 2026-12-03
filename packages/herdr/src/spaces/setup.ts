@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { assessSessionLiveness, recordedSessionLiveness } from '../sessions/lease.js';
 import type { PresenceRecord } from '../sessions/presence.js';
 import { join, isAbsolute } from 'node:path';
-import type { AppClient, CoreIdentity, HerdrConfig, SessionFeed, PaneId, SpaceId, TabId, TerminalAddress } from '../contracts.js';
+import type { AppClient, CoreIdentity, HerdrConfig, SessionFeed, PaneId, SpaceId, TabId, TerminalAddress, TerminalPlacement } from '../contracts.js';
 import { HERDR_KINDS, HERDR_LABELS } from '../contracts.js';
 import { paneAddress } from '../panes/codec.js';
 import { duplicateSessionNotice, foreignPanesNotice, renamedSpaceNotice, runningSessionUnplacedNotice } from '../notices.js';
@@ -74,7 +74,7 @@ async function reconcileClosedSelectionOrder(config: HerdrConfig, journal: Space
   return changed;
 }
 export interface SpaceSetupOptions { signal?: AbortSignal; /** Repeatable CLI --adopt-existing-space names; authorizes append-only tabs, never adoption of a terminal. */ adoptExistingSpaces?: readonly string[] }
-export interface SpaceSetupResult { launched: LaunchedSession[]; tabs: SessionTab[]; conflicts?: { sessionId: string; terminals: TerminalAddress[] }[] }
+export interface SpaceSetupResult { launched: LaunchedSession[]; tabs: SessionTab[]; placements?: TerminalPlacement[]; stopped?: TerminalPlacement[]; conflicts?: { sessionId: string; terminals: TerminalAddress[] }[] }
 export function leasedLauncherArgv(target: ResolvedSession, options: LeasedLauncherCommand, agentDirectory: string): string[] {
   refuseExplicitExtensions(target.name ?? target.sessionId, target.extensionArguments);
   if (![options.nodePath, options.cliPath, options.configPath, agentDirectory, target.file, target.cwd].every(isAbsolute)) throw new HerdrError('launch-environment-invalid', 'Leased launcher paths must be absolute');
@@ -446,7 +446,10 @@ async function recoverCutover(journal: SpaceJournal, snapshot?: LayoutSnapshot, 
     return { target, placement, result, ...(label ? { label } : {}), ...(tabName ? { tabName } : {}), ...(manuallyMoved ? { manuallyMoved: true } : {}), ...(confirmed.has(target.sessionId) && !unplaced.includes(target.sessionId) ? { confirmedLive: true } : {}), ...(pane ? { pendingMove: true } : {}), ...(manual?.notRunning.has(entry) ? { notRunning: true } : {}) };
   });
   const createdTabs = entries.map(entry => entry.placement);
-  return { ...(closedEntries.length ? { closedEntries } : {}), ...(manual?.notices.length ? { layoutNotices: manual.notices } : {}), ...(unplaced.length ? { unplacedSessions: unplaced } : {}), ...(layoutAdoptionNeeded ? { layoutAdoptionNeeded: true } : {}), ...(conflicts.length ? { conflicts } : {}), createdTabs, entries, ...(journal.intents?.length ? { pendingIntents: journal.intents } : {}), recoveredCutover: journal.tabs.length && entries.every(entry => entry.result !== null) ? { launched: entries.map(entry => entry.result!), tabs: createdTabs } : null };
+  const placements = entries.flatMap(entry => entry.confirmedLive && !entry.notRunning && entry.result
+    ? [{ terminal: entry.placement.terminal, sessionId: entry.result.sessionId }] : []);
+  const stopped = entries.flatMap(entry => entry.notRunning ? [{ terminal: entry.placement.terminal, sessionId: entry.target.sessionId }] : []);
+  return { ...(closedEntries.length ? { closedEntries } : {}), ...(manual?.notices.length ? { layoutNotices: manual.notices } : {}), ...(unplaced.length ? { unplacedSessions: unplaced } : {}), ...(layoutAdoptionNeeded ? { layoutAdoptionNeeded: true } : {}), ...(conflicts.length ? { conflicts } : {}), createdTabs, entries, ...(journal.intents?.length ? { pendingIntents: journal.intents } : {}), recoveredCutover: journal.tabs.length && entries.every(entry => entry.result !== null) ? { launched: entries.map(entry => entry.result!), tabs: createdTabs, ...(placements.length ? { placements } : {}), ...(stopped.length ? { stopped } : {}) } : null };
 }
 /** Refresh both installer and space ownership without issuing any app command. */
 export async function reconcileSpaceJournal(config: HerdrConfig, ports: SpaceSetupPorts): Promise<SpaceSetupResult | null> {
@@ -705,6 +708,7 @@ export async function setupSpaces(config: HerdrConfig, ports: SpaceSetupPorts, o
         if (hasSettledOwner(entry) && ownerActivationFailed(error) && await sessionIsNotRunning(entry, state, config, ports)) {
           await refuseDifferentOwner(entry, ports, row);
           ports.reportLayout?.(notRunningNotice(entry));
+          manual.notRunning.add(entry);
           excludedFiles.add(entry.target.file); return null;
         }
         if (entry.manuallyMoved && error instanceof HerdrError && error.code === 'owner-session-switched') throw ownerConflict();
@@ -821,7 +825,8 @@ export async function setupSpaces(config: HerdrConfig, ports: SpaceSetupPorts, o
       journal.focused = true; await save();
     }
     if (unplaced.length) throw new HerdrError('running-session-unplaced', unplaced.map(runningSessionUnplacedNotice).join('\n'), { sessions: unplaced });
-    return { launched: cutover.launched, tabs: active.sort((a, b) => a.target.spaceOrder - b.target.spaceOrder || a.target.sessionOrder - b.target.sessionOrder).map(t => t.placement), ...(conflicts.length ? { conflicts } : {}) };
+    const stopped = active.flatMap(entry => manual.notRunning.has(entry) ? [{ terminal: entry.placement.terminal, sessionId: entry.target.sessionId }] : []);
+    return { launched: cutover.launched, tabs: active.sort((a, b) => a.target.spaceOrder - b.target.spaceOrder || a.target.sessionOrder - b.target.sessionOrder).map(t => t.placement), ...(conflicts.length ? { conflicts } : {}), ...(stopped.length ? { stopped } : {}) };
   }, { timeoutMs: 1000 }).catch(error => {
     if (error instanceof HerdrError && error.code === 'lock-occupied') throw new HerdrError('setup-occupied', 'Another cutover owns the setup lock');
     throw error;

@@ -47,10 +47,10 @@ import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCom
 import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
-import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
+import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
 import { planToastFiles } from '@spider/herdr/setup/toast';
 import type { HerdrCliPorts } from '@spider/herdr/setup/cli';
-import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, MachineName, HcRunRequest } from '@spider/herdr';
+import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
 import type { PaneService } from '../../../herdr/src/panes/service.js';
 import type { AuxiliaryPaneActor } from '../../../herdr/src/jobs/placement.js';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
@@ -1245,7 +1245,16 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         // Stopped sessions stay in their recorded terminals but are not returned as launched.
         const recovery = await readCutoverRecovery(spaces.journalRoot);
         const owners = recovery.entries.flatMap(entry => entry.result ? [entry.result] : []);
-        const cutover = { terminals: result.tabs.map(tab => tab.terminal), identities: Object.fromEntries(owners.map(owner => [owner.sessionId, owner.startIdentity])) };
+        const terminals = result.tabs.map(tab => tab.terminal);
+        const checked = new Map(result.launched.map(owner => [owner.sessionId, owner]));
+        const placements = recovery.entries.flatMap(({ placement, target, result: owner }) => {
+          const proof = owner && checked.get(owner.sessionId);
+          return owner && proof && proof.pid === owner.pid && proof.startIdentity === owner.startIdentity
+            && proof.sessionFile === owner.sessionFile && proof.sessionFile === target.file && terminals.includes(placement.terminal)
+            ? [{ terminal: placement.terminal, sessionId: owner.sessionId }] : [];
+        });
+        const cutover: CutoverResult = { terminals, identities: Object.fromEntries(owners.map(owner => [owner.sessionId, owner.startIdentity])), placements,
+          ...(result.stopped ? { stopped: result.stopped } : {}) };
         if (selectLook && !result.conflicts?.length) await context.selectApp?.();
         await context.recordCutover(cutover);
         if (result.conflicts?.length) throw new HerdrError('duplicate-live-session', result.conflicts.map(conflict => duplicateSessionNotice(conflict.sessionId, conflict.terminals)).join('\n'));
@@ -1266,21 +1275,31 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           // This exported G check is before any backup or asset/config staging.
           await preflightSpaces(request.config, spaces, { adoptExistingSpaces: request.adoptExistingSpaces });
           const identity = await hc.identity(), layoutSnapshot = await spaces.layoutSnapshot(), recovery = await readCutoverRecovery(spaces.journalRoot, layoutSnapshot, request.config, spaces), saved = await readJournal(request.journalRoot);
-          let recoveredCutover: import('@spider/herdr/setup/installer').CutoverResult | undefined, cutoverProvedAbsent = false;
+          let recoveredCutover: CutoverResult | undefined, cutoverProvedAbsent = false;
           if (saved.cutoverPending) {
             const verified: import('@spider/herdr/spaces/cutover').LaunchedSession[] = [];
+            const placements: TerminalPlacement[] = [], stopped: TerminalPlacement[] = [];
             for (const entry of recovery.entries) {
-              if (entry.notRunning || recovery.conflicts?.some(conflict => conflict.sessionId === entry.target.sessionId) || recovery.unplacedSessions?.includes(entry.target.sessionId)) continue;
+              if (entry.notRunning) {
+                stopped.push({ terminal: entry.placement.terminal, sessionId: entry.target.sessionId });
+                continue;
+              }
+              if (recovery.conflicts?.some(conflict => conflict.sessionId === entry.target.sessionId) || recovery.unplacedSessions?.includes(entry.target.sessionId)) continue;
               const state = await spaces.terminalState!(entry.placement);
-              if (state === 'live') { verified.push(entry.confirmedLive && entry.result ? entry.result : await spaces.verifyOwner(entry.target, entry.placement)); continue; }
+              if (state === 'live') {
+                const owner = entry.confirmedLive && entry.result ? entry.result : await spaces.verifyOwner(entry.target, entry.placement);
+                verified.push(owner);
+                if (owner.sessionId === entry.target.sessionId) placements.push({ terminal: entry.placement.terminal, sessionId: owner.sessionId });
+                continue;
+              }
               const live = await assessSessionLiveness(entry.target.file, selectedProcessInventory(request.config, spaces.processInventory));
               const process = entry.result ? await spaces.processInventory.probe(entry.result.pid) : null;
               if (live.kind !== 'free' || process?.kind === 'unknown' || process?.kind === 'live' && process.startIdentity === entry.result!.startIdentity) throw new HerdrError('cutover-reconciliation-required', 'A recorded tab still has a possible session owner');
             }
             for (const intent of recovery.pendingIntents ?? []) if ((await assessSessionLiveness(intent.target.file, selectedProcessInventory(request.config, spaces.processInventory))).kind !== 'free') throw new HerdrError('cutover-reconciliation-required', 'An unresolved allocation still has a possible writer');
             cutoverProvedAbsent = verified.length === 0 && !recovery.conflicts?.length && !recovery.unplacedSessions?.length;
-            recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.entries.flatMap(entry => { const result = verified.find(r => r.sessionId === entry.target.sessionId) ?? entry.result; return result ? [[result.sessionId, result.startIdentity]] : []; })) };
-          } else if (recovery.recoveredCutover) recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.recoveredCutover.launched.map(owner => [owner.sessionId, owner.startIdentity])) };
+            recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.entries.flatMap(entry => { const result = verified.find(r => r.sessionId === entry.target.sessionId) ?? entry.result; return result ? [[result.sessionId, result.startIdentity]] : []; })), placements, ...(stopped.length ? { stopped } : {}) };
+          } else if (recovery.recoveredCutover) recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.recoveredCutover.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: recovery.recoveredCutover.placements, ...(recovery.recoveredCutover.stopped ? { stopped: recovery.recoveredCutover.stopped } : {}) };
           const patchBytes = await readFile(join(packageRoot, 'packages/herdr/assets/look/patches.json'));
           const selected = await releaseLook(request), release = selected.upstreamVersion;
           const issue = legacyPickerIssue(request, selected, saved, (await snapshot(join(request.config.app.home, 'keys.json'))).bytes);
@@ -1290,7 +1309,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           if (selected.crossMachine) patchInputs.push(Buffer.from(JSON.stringify(selected.crossMachine)));
           if (Object.keys(additionalFor(release)).length) patchInputs.push(Buffer.from(JSON.stringify(additionalFor(release))));
           const { actions: cutoverActions, layoutNotices: cutoverNotices } = await inspectSpaceCutover(request.config, spaces, { snapshot: layoutSnapshot, recovery });
-          return { recoveredCutover, cutoverProvedAbsent, cutoverNeedsRecheck: recovery.layoutAdoptionNeeded, cutoverNotices, cutoverActions, fingerprint: digest(Buffer.concat(patchInputs)), coreIdentity: identity, mods: modNames(selected, hasToast).map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`) })), targets: await targets(request), retiredTerminals: saved.cutoverPending ? saved.retiredTerminals : (await spaces.registry.list()).filter(mapping => mapping.owner.terminal.coreId === identity.coreId && mapping.owner.terminal.socket === identity.socket && !recovery.createdTabs.some(tab => tab.terminal === mapping.owner.terminal.address)).map(mapping => mapping.owner.terminal.address), layoutExport: true };
+          // A retry must not replace the owners frozen at retirement with current registry owners.
+          const retiredTerminals = saved.cutoverPending ? saved.retiredTerminals : (await spaces.registry.list())
+            .filter(({ owner }) => owner.terminal.coreId === identity.coreId && owner.terminal.socket === identity.socket && !recovery.createdTabs.some(tab => tab.terminal === owner.terminal.address))
+            .map(({ owner }) => ({ terminal: owner.terminal.address, sessionId: owner.sessionId }));
+          return { recoveredCutover, cutoverProvedAbsent, cutoverNeedsRecheck: recovery.layoutAdoptionNeeded, cutoverNotices, cutoverActions, fingerprint: digest(Buffer.concat(patchInputs)), coreIdentity: identity, mods: modNames(selected, hasToast).map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`) })), targets: await targets(request), retiredTerminals, layoutExport: true };
         },
         stageLook: async (request, context) => {
           stagedVersions.delete(context); fallbackContext = undefined; fallbackLook = undefined;
@@ -1416,7 +1439,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         persistCutover: async request => {
           const result = await reconcileSpaceJournal(request.config, getSpaces());
           if (!result) throw new HerdrError('cutover-reconciliation-required', 'No confirmed session owners remain');
-          return { terminals: result.tabs.map(tab => tab.terminal), identities: Object.fromEntries(result.launched.map(owner => [owner.sessionId, owner.startIdentity])) };
+          return { terminals: result.tabs.map(tab => tab.terminal), identities: Object.fromEntries(result.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: result.placements, ...(result.stopped ? { stopped: result.stopped } : {}) };
         },
         verify: async (request, deferredRuntimes) => doctorHerdr(request, { ...await doctorParts(request, fallbackLook), probeRuntimeRoot: async (_target, launch) => rootProbes.get(rootKey(launch)) ?? probe(request, launch), cachedNodeObservations: async () => (await readJournal(request.journalRoot)).probes }, deferredRuntimes),
         rollback: async (result, options) => {

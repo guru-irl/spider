@@ -8,17 +8,30 @@ import { createTerminalRegistry, writePrivateJson } from '../../../herdr/src/ses
 import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
 import { startSessionEndpoint } from '../../../herdr/src/feed/ipc-server.js';
 import { setupSpaces, readCutoverRecovery, recordSessionMove } from '../../../herdr/src/spaces/setup.js';
-import { readJournal, saveJournal } from '../../../herdr/src/setup/backup.js';
+import { atomicWrite, readJournal, saveJournal } from '../../../herdr/src/setup/backup.js';
 import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 
+const appLayouts = new Map<string, { spaces: unknown[] }>();
+vi.mock('@spider/herdr/client/cli-transport', async importOriginal => {
+  const actual = await importOriginal<typeof import('@spider/herdr/client/cli-transport')>();
+  const invokeCli: typeof actual.invokeCli = (...args) => {
+    const layout = appLayouts.get(args[0]);
+    return layout && args[1][0] === 'ls' ? Promise.resolve(layout) : actual.invokeCli(...args);
+  };
+  return { ...actual, invokeCli };
+});
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
-  return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
+  return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => {
+    if (args[0] === 'ps' && args[1]?.[0] === '-U') return '';
+    if (appLayouts.has(args[0]) && args[1]?.[0] === '--version') return 'herdr-app 0.1.12';
+    return actual.execFileSync(...args);
+  } };
 });
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
+afterEach(async () => { appLayouts.clear(); for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('a reconciled setup does not repeat the initial app selection', async () => {
   const f = await focusedSetupFixture(), script = join(f.h.root, 'app-selection.mjs'), log = join(f.h.root, 'app-selection-log');
@@ -73,6 +86,88 @@ test('setup preflight adopts a live replacement terminal without retiring or rel
   expect((await readCutoverRecovery(join(root, 'spaces'))).entries).toEqual([]);
 
 }, 60000);
+
+test('non-pending preflight freezes the owner of a terminal outside the spaces journal', async () => {
+  const f = await focusedSetupFixture();
+  const owner = f.h.owner!;
+  const { terminal, sessionId } = owner;
+  appLayouts.set(f.request.config.app.binary, { spaces: [] });
+  await createTerminalRegistry(join(f.request.config.globalRoot, 'herdr')).record({ owner, recordedAt: 1, coreStartedAt: 1,
+    environment: { agentDirectory: f.h.directories.agent, extensionArguments: [] } });
+  const preflight = await f.parts.preflight(f.request);
+  expect(preflight.retiredTerminals).toEqual([{ terminal: terminal.address, sessionId }]);
+});
+
+async function recordedSetupOwner(state: 'adopted' | 'stopped' | 'invalid-feed' | 'different-file') {
+  const f = await focusedSetupFixture();
+  const root = join(f.request.config.globalRoot, 'herdr');
+  const file = join(f.h.directories.agent, 'sessions/session-one.jsonl');
+  const ownerFile = state === 'different-file' ? join(f.h.directories.agent, 'sessions/other.jsonl') : file;
+  const sessionId = 'session-one' as NonNullable<typeof f.h.owner>['sessionId'];
+  const owner = { ...f.h.owner!, sessionId, sessionFile: ownerFile, cwd: f.h.root };
+  const terminal = owner.terminal.address;
+  const placement = { space: 'group', tab: 'tab', terminal: state === 'adopted' ? 'old-terminal' : terminal };
+  const target = { file, sessionId, cwd: f.h.root, name: 'Session', spaceName: 'Group', spaceOrder: 0, sessionOrder: 0, extensionArguments: [] };
+  await atomicWrite(file, Buffer.from(JSON.stringify({ type: 'session', id: sessionId, cwd: f.h.root }) + '\n'));
+  f.request.config.spaces = [{ name: 'Group', sessions: [{ file }] }];
+  const identity = state === 'stopped' ? { pid: 2147483647, startIdentity: 'stopped-owner' }
+    : { pid: process.pid, startIdentity: processStartTime(process.pid)! };
+  const result = { ...identity, sessionId, sessionFile: ownerFile, cwd: f.h.root };
+  await createTerminalRegistry(root).record({ owner, recordedAt: 1, coreStartedAt: 1, environment: { agentDirectory: f.h.directories.agent, extensionArguments: [] } });
+  if (state !== 'stopped') {
+    await createProcessPresence(root).record({ ...identity, sessionId, sessionFile: ownerFile, sessionName: 'Session', kind: 'top-level', hcAddress: terminal });
+    const feed = state === 'invalid-feed' ? {} : { version: 1, sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
+    await writePrivateJson(join(root, 'sessions', sessionId, 'session.json'), feed);
+  }
+  await writePrivateJson(join(root, 'spaces/spaces.json'), { version: 1, spaces: [{ name: 'Group', id: 'group', adopted: false }], tabs: [{ target, placement, result, failure: null, tabName: 'Group' }], focused: true });
+  appLayouts.set(f.request.config.app.binary, { spaces: [{ id: 'group', name: 'Group', tabs: [{ id: 'tab', name: 'Group', terminals: [{ terminal }] }] }] });
+  return { ...f, terminal, sessionId };
+}
+
+test('setup records the adopted live placement in the verified cutover', async () => {
+  const f = await recordedSetupOwner('adopted');
+  const before = (await f.h.calls()).length;
+  await setupHerdr(f.request, f.parts);
+  expect(await readJournal(f.request.journalRoot)).toMatchObject({ verified: true, cutoverPending: false,
+    cutover: { placements: [{ terminal: f.terminal, sessionId: f.sessionId }] } });
+  expect((await f.h.calls()).slice(before).filter(call => call.argv[0] === 'run' && !call.argv.includes('--probe'))).toEqual([]);
+});
+
+test('setup refuses a recorded stopped session in a retired terminal without relaunching it', async () => {
+  const f = await recordedSetupOwner('stopped');
+  const stopped = [{ terminal: f.terminal, sessionId: f.sessionId }];
+  expect((await f.parts.preflight(f.request)).recoveredCutover?.stopped).toEqual(stopped);
+  expect((await f.parts.persistCutover!(f.request)).stopped).toEqual(stopped);
+  const saved = await readJournal(f.request.journalRoot);
+  await saveJournal(f.request.journalRoot, { ...saved, cutoverPending: true, retiredTerminals: stopped });
+  const preflight = await f.parts.preflight(f.request);
+  expect(preflight.recoveredCutover).toMatchObject({ stopped, placements: [] });
+  const before = (await f.h.calls()).length;
+  const error = await setupHerdr(f.request, f.parts).then(() => null, (error: unknown) => error);
+  expect(error).toMatchObject({ code: 'retired-terminal-reused' });
+  expect(error instanceof Error && error.message.split('\n')[0]).toBe(
+    `Session session- stopped in retired terminal ${f.terminal}. Close that terminal, or resume the session in a new one, then run setup again.`);
+  expect((await f.h.calls()).slice(before).filter(call => call.argv[0] === 'run' && !call.argv.includes('--probe'))).toEqual([]);
+});
+
+test('an invalid feed cannot prove a pending owner absent or allow rollback to close it', async () => {
+  const f = await recordedSetupOwner('invalid-feed');
+  const saved = await readJournal(f.request.journalRoot);
+  await saveJournal(f.request.journalRoot, { ...saved, cutoverPending: true });
+  const before = (await f.h.calls()).length;
+  const preflight = await f.parts.preflight(f.request);
+  expect(preflight.cutoverProvedAbsent).toBe(false);
+  expect(preflight.recoveredCutover).toMatchObject({ terminals: [f.terminal], placements: [] });
+  await expect(f.parts.rollback(preflight.recoveredCutover!)).rejects.toMatchObject({ code: 'cutover-owner-live' });
+  expect((await f.h.calls()).slice(before).filter(call => call.argv[0] === 'run')).toEqual([]);
+});
+
+test('reconcile does not pair a live proof with a different selected session file', async () => {
+  const f = await recordedSetupOwner('different-file');
+  const cutover = await f.parts.reconcileCutover!(f.request, f.context);
+  expect(cutover.terminals).toEqual([f.terminal]);
+  expect(cutover.placements).toEqual([]);
+});
 
 test('setup accepts a fresh new feed generation for the same live terminal and process', async () => {
   const f = await focusedSetupFixture(), root = join(f.request.config.globalRoot, 'herdr');

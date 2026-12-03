@@ -220,7 +220,7 @@ test('native pending-note identities are journaled and a fresh launch cannot reu
   const f = await fixture();
   f.parts.cutover = async () => ({ terminals: [f.h.owner!.terminal.address], identities: {} });
   await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'retired-terminal-reused' });
-  expect((await readJournal(f.request.journalRoot)).retiredTerminals).toEqual([f.h.owner!.terminal.address]);
+  expect((await readJournal(f.request.journalRoot)).retiredTerminals).toEqual([{ terminal: f.h.owner!.terminal.address, sessionId: f.h.owner!.sessionId }]);
 });
 
 test('exclusive setup ownership refuses another live installer without altering the lock', async () => {

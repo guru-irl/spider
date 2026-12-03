@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import type { HcClient, HcRunRequest, CoreOnlyHerdrConfig, FullHerdrConfig, HerdrConfig, MachineName, TerminalAddress, CoreIdentity } from '../contracts.js';
+import type { HcClient, HcRunRequest, CoreOnlyHerdrConfig, FullHerdrConfig, HerdrConfig, MachineName, TerminalAddress, TerminalPlacement, CoreIdentity } from '../contracts.js';
 import { basename, dirname, join, resolve, relative, isAbsolute } from 'node:path';
 import { HerdrLabelContract } from '../contracts.js';
 import { localMachineLabel } from '../machine-label.js';
 import { HerdrError } from '../client/parse.js';
 import { isHerdrConnectivityFailure } from '../client/availability.js';
 import { VIEW_ON_MAC_MESSAGE } from '../notices.js';
-import { digest, snapshot, atomicWrite, removeFile, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, prepareModDirectories, rollbackModDirectories, discardModStages, unpublishNewMods, applyFiles, rejectSymlinks, mergeTheme, mergeKeys, mergeTerminalKeys, disableRootNotes, rollbackFiles, managedProjection, stageLayoutKeyRename, retainedLayoutSwitches, planRetiredPanePickerKeys, releaseRetiredPanePickerKeys, assertGlobalRoot, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections, type ManagedPart, type FileAction, type SetupJournal } from './backup.js';
+import { digest, snapshot, atomicWrite, removeFile, readJournal, saveJournal, ownersByTerminal, withSetupLock, validateFiles, prepareBackups, prepareModDirectories, rollbackModDirectories, discardModStages, unpublishNewMods, applyFiles, rejectSymlinks, mergeTheme, mergeKeys, mergeTerminalKeys, disableRootNotes, rollbackFiles, managedProjection, stageLayoutKeyRename, retainedLayoutSwitches, planRetiredPanePickerKeys, releaseRetiredPanePickerKeys, assertGlobalRoot, missingKeyMapMessage, type KeyBinding, type KeyFields, type KeySections, type ManagedPart, type FileAction, type RetiredTerminal, type SetupJournal } from './backup.js';
 import { probeLaunch, type DoctorReport, type RuntimeInventory } from './doctor.js';
 import { checkRemoteNodeVersion, REMOTE_NODE_MINIMUM } from '../remote/node-version.js';
 import { shellQuote } from '../sessions/resume.js';
@@ -144,7 +144,7 @@ export interface SetupPreflight {
   coreIdentity: CoreIdentity;
   mods: readonly ModCopy[];
   targets: readonly ProbeTarget[];
-  retiredTerminals: readonly TerminalAddress[];
+  retiredTerminals: readonly RetiredTerminal[];
   layoutExport: boolean;
   recoveredCutover?: CutoverResult;
   cutoverProvedAbsent?: boolean;
@@ -162,14 +162,42 @@ export interface SetupContext {
   previousLayout?: Buffer | null;
   /** Run selection only when setup requests it; keep an upgrade's other layout active. */
   selectApp?(): Promise<void>;
-  retiredTerminals: readonly TerminalAddress[];
+  retiredTerminals: readonly RetiredTerminal[];
   priorCutover: CutoverResult | null;
   recordCutover(result: CutoverResult): Promise<void>;
 }
 export interface CutoverResult {
   terminals: readonly TerminalAddress[];
   identities: Readonly<Record<string, string>>;
+  /** Only terminals with proved session ownership. Older cutovers have none. */
+  placements?: readonly TerminalPlacement[];
+  /** Run-local evidence for refusal messages. Never saved or used as ownership proof. */
+  stopped?: readonly TerminalPlacement[];
 }
+
+export function assertNoRetiredTerminalReuse(retired: readonly RetiredTerminal[], cutover: CutoverResult): void {
+  const retiredOwners = ownersByTerminal(retired), placedOwners = ownersByTerminal(cutover.placements ?? []);
+  const stoppedOwners = ownersByTerminal(cutover.stopped ?? []);
+  const refusals: string[] = [];
+  for (const terminal of new Set(cutover.terminals)) {
+    if (!retiredOwners.has(terminal)) continue;
+    const retiredOwner = retiredOwners.get(terminal), placedOwner = placedOwners.get(terminal);
+    if (retiredOwner && placedOwner && retiredOwner === placedOwner) continue;
+    if (placedOwner) {
+      const reason = retiredOwner
+        ? `it was retired from session ${retiredOwner.slice(0, 8)} and now holds session ${placedOwner.slice(0, 8)}`
+        : `setup retired it without recording its session, and it now holds session ${placedOwner.slice(0, 8)}`;
+      refusals.push(`Setup refused terminal ${terminal}: ${reason}. Quit that session, resume it in a new terminal, then run setup again.`);
+      continue;
+    }
+    const stopped = stoppedOwners.get(terminal);
+    refusals.push(stopped
+      ? `Session ${stopped.slice(0, 8)} stopped in retired terminal ${terminal}. Close that terminal, or resume the session in a new one, then run setup again.`
+      : `Setup refused terminal ${terminal}: setup can't prove which session holds it now. Close that terminal, or quit the session in it and resume it in a new terminal, then run setup again.`);
+  }
+  if (refusals.length) throw new HerdrError('retired-terminal-reused', refusals.join('\n'));
+}
+
 export interface SetupParts {
   globalRoot?: string;
   /** Read-only selection validation; rollback does not need to rediscover configured sessions. */
@@ -317,8 +345,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       installed: Object.fromEntries(journal.entries.flatMap(e => e.after === null ? [] : [[e.path, e.after] as const])),
       previousLayout: layoutTargets.legacy?.bytes ?? layoutTargets.target.bytes, retiredTerminals, priorCutover: journal.cutover,
       recordCutover: async (result) => {
-        if (result.terminals.some(t => retiredTerminals.includes(t)))
-          throw new HerdrError('retired-terminal-reused', 'Fresh owners must not reuse retired terminal IDs');
+        assertNoRetiredTerminalReuse(retiredTerminals, result);
         journal.cutover = result;
         journal.cutoverFingerprint = cutoverFingerprint;
         journal.launcherNodePath = process.execPath;
@@ -800,8 +827,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
         }
         journal.cutoverFingerprint = cutoverFingerprint;
         journal.launcherNodePath = process.execPath;
-        if (cutover.terminals.some(t => retiredTerminals.includes(t)))
-          throw new HerdrError('retired-terminal-reused', 'Fresh owners must not reuse identities with pending native notes');
+        assertNoRetiredTerminalReuse(retiredTerminals, cutover);
         journal.cutover = cutover;
         journal.cutoverPending = false;
         await saveSetupJournal();

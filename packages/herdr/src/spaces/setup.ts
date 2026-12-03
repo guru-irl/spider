@@ -271,7 +271,7 @@ async function reconcileUserTabs(journal: SpaceJournal, snapshot: LayoutSnapshot
     };
     if (!owner && evidence) {
       const state = await evidence.ports.terminalState?.(entry.placement);
-      if (!found && state === 'absent' && await recordedOwnerHasStopped(entry, evidence.config, evidence.ports)) {
+      if (!found && (state === 'absent' || state === 'finished') && await recordedOwnerHasStopped(entry, evidence.config, evidence.ports)) {
         await refuseDifferentOwner(entry, evidence.ports);
         entry.manuallyClosed = true; changed = true;
         if (!journal.retired!.some(placement => placement.terminal === entry.placement.terminal)) journal.retired!.push(entry.placement);

@@ -6,7 +6,7 @@ import { storyMatrix } from './ci-matrix.mjs';
 // @ts-ignore Runtime-tested JavaScript runner boundary.
 import { parseOptions, storyWorkers } from '../../../../scripts/herdr-e2e.mjs';
 
-type Group = { stories: string; timeout: number; legacy: boolean; name: string };
+type Group = { stories: string; timeout: number; legacy: boolean };
 const matrixFor = (input: string): Group[] => storyMatrix(input).include;
 const config = JSON.parse(readFileSync('packages/herdr/e2e/controls/ci-stories.json', 'utf8')) as {
   stories: string[]; timeouts: Record<string, number>; legacyIntercom: { stories: string[] };
@@ -22,11 +22,10 @@ it.each([
   expect(groups).toHaveLength(2);
   expect(groups).toEqual(matrixFor(input));
   expect(groups.flatMap(group => group.stories.split(',')).sort()).toEqual([...requested].sort());
-  for (const { stories, timeout, legacy, name } of groups) {
+  for (const { stories, timeout, legacy } of groups) {
     const ids = stories.split(',');
     expect(timeout).toBe(ids.reduce((sum, id) => sum + (config.timeouts[id] ?? 5), 0));
     expect(legacy).toBe(ids.some(id => config.legacyIntercom.stories.includes(id)));
-    expect(name).toBe(ids.join(', '));
   }
 });
 
@@ -44,7 +43,7 @@ it.each([
   ['R24', 3, false], ['R19', 3, true], ['R22', 5, true], ['H-relay-poll', 5, true],
   ['R23', 5, false], ['R12', 2, false], ['R10', 5, false],
 ] as const)('keeps the single-story job for %s', (stories, timeout, legacy) => {
-  expect(matrixFor(stories)).toEqual([{ stories, timeout, legacy, name: stories }]);
+  expect(matrixFor(stories)).toEqual([{ stories, timeout, legacy }]);
 });
 
 it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`].map(input => ({ input, id }))))(

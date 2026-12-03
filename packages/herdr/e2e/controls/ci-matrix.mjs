@@ -36,7 +36,7 @@ export function storyMatrix(input) {
     group.timeout += row.timeout;
     group.legacy ||= row.legacy;
   }
-  return { include: groups.map(({ ids, timeout, legacy }) => ({ stories: ids.join(','), timeout, legacy, name: ids.join(', ') })) };
+  return { include: groups.map(({ ids, timeout, legacy }) => ({ stories: ids.join(','), timeout, legacy })) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

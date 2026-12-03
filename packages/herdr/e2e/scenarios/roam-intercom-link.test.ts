@@ -120,10 +120,12 @@ async function checkDefaultNames(suite: Suite, fixture: LinkFixture, hub: LinkEn
   expect(await remoteEntries(hub, 'not an ask reply')).toEqual([]);
   const nameReceipts = await receiptsById(hub, byName);
   const addressReceipts = await receiptsById(hub, byAddress);
+  expect(byAddress).not.toBe(byName);
   expect(nameReceipts).toHaveLength(1);
   expect(addressReceipts).toHaveLength(1);
-  expect(nameReceipts[0].details?.from?.machineId).toBe(box.machineId);
-  expect(addressReceipts[0].details?.from?.machineId).toBe(box.machineId);
+  const [nameFrom, addressFrom] = [nameReceipts[0].details?.from, addressReceipts[0].details?.from];
+  expect(nameFrom?.remote ? nameFrom.machineId : null).toBe(box.machineId);
+  expect(addressFrom?.remote ? addressFrom.machineId : null).toBe(box.machineId);
   expect(await receiptsById(box, inboundId)).toHaveLength(1);
   const noReturnRoute = await fixture.configuredBoxRoutesToHub();
   expect(noReturnRoute).toEqual([]);

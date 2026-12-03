@@ -2,9 +2,37 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 export const FEED_DISCONNECT_MS = 20_000;
 export const FEED_REFRESH_MS = 5_000;
+const displayIgnorable = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u{e0000}-\u{e007f}]/u;
+const displaySeparator = /[\p{Zl}\p{Zp}]/u;
+const pictographic = /\p{Extended_Pictographic}/u;
+const nonAsciiLetterOrMark = /^(?![\x00-\x7f])[\p{L}\p{M}]$/u;
+const variationSelector = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
+const emojiTag = /[\u{e0020}-\u{e007e}]/u;
+
 export function cleanDisplayName(name) {
-  // Preserve joiners and emoji tag sequences.
-  return name.replace(/(?![\u200c\u200d\u{e0020}-\u{e007f}])[\p{Cc}\p{Cf}]/gu, '');
+  if (!displayIgnorable.test(name) && !displaySeparator.test(name)) return name;
+  const points = [...name], kept = [];
+  let last = -2;
+  for (let i = 0; i < points.length; i++) {
+    const point = points[i], prev = points[i - 1] ?? '', next = points[i + 1] ?? '';
+    if (displaySeparator.test(point)) kept.push(' ');
+    else if (!displayIgnorable.test(point)) kept.push(point);
+    else if (last !== i - 1) continue; // An exception needs an immediately preceding kept character.
+    else if (variationSelector.test(point) && !variationSelector.test(prev)) kept.push(point);
+    else if (point === '\u200d' && pictographic.test(next) && (pictographic.test(prev)
+      || (prev === '\ufe0f' || /\p{Emoji_Modifier}/u.test(prev)) && pictographic.test(points[i - 2] ?? ''))) kept.push(point);
+    else if (point === '\u200c' && nonAsciiLetterOrMark.test(prev) && nonAsciiLetterOrMark.test(next)
+      && (!displayIgnorable.test(next) || variationSelector.test(next))) kept.push(point);
+    else if (prev === '\u{1f3f4}' && emojiTag.test(point)) {
+      let end = i + 1;
+      while (end < points.length && emojiTag.test(points[end])) end++;
+      if (points[end] !== '\u{e007f}') continue;
+      kept.push(points.slice(i, end + 1).join(''));
+      i = end;
+    } else continue;
+    last = i;
+  }
+  return kept.join('');
 }
 const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const str = v => typeof v === 'string' && v.length > 0 && !v.includes('\0');
@@ -396,11 +424,12 @@ export function parsePanelIpcArgv(argv) {
 
 /** Pick an agent label without applying the local machine's path rules. */
 export function agentDisplayName(name, terminalName, cwd) {
-  if (name || terminalName) return name || terminalName;
+  const label = cleanDisplayName(name ?? '') || cleanDisplayName(terminalName ?? '');
+  if (label) return label;
   if (!cwd) return 'Agent';
   // In a POSIX path, a backslash can be part of the folder name.
   const separator = /^[A-Za-z]:[\\/]|^\\\\/.test(cwd) ? /[\\/]+/ : /\/+/;
-  return cwd.split(separator).filter(Boolean).at(-1) || cwd[0];
+  return cleanDisplayName(cwd.split(separator).filter(Boolean).at(-1) || cwd[0]) || 'Agent';
 }
 
 // Shortens a path to at most `max` code points by cutting its middle, like Finder:

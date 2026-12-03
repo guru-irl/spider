@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { agentDisplayName, FEED_DISCONNECT_MS } from './shared/feed.js';
+import { agentDisplayName, cleanDisplayName, FEED_DISCONNECT_MS } from './shared/feed.js';
 export async function loadAgentFeeds(root, ports) {
   const feeds = [], errors = [];
   const ids = await ports.listSessionIds(root);
@@ -283,10 +283,10 @@ export function projectAgentChildren(terminals, feeds, ownerAddress, labelContra
     if (unreachable) status = 'unreachable';
     const rowKind = remote ? 'remote' : subagent ? 'subagent' : console ? 'console' : 'native';
     const machine = t.labels[labels.machine] ?? (console ? terminalMachine(t) : null);
-    const machineName = machine || options.localMachineName || '(unknown machine)';
+    const machineName = cleanDisplayName(machine || options.localMachineName || '') || '(unknown machine)';
     // hc only takes slug names; the readable name rides on a display-only label.
     const display = t.labels[labels.displayName ?? 'spider.display-name'];
-    const name = console ? machineName : display || (t.name ?? t.template ?? t.program?.name ?? key);
+    const name = console ? machineName : cleanDisplayName(display || (t.name ?? t.template ?? t.program?.name ?? key));
     const description = console ? `${agentDisplayName(run?.name, feed?.owner.name, feed?.owner.cwd)} console on ${machineName}` : null;
     rows.set(key, {
       key, kind: rowKind, address: t.address, originalAddress: t.address,

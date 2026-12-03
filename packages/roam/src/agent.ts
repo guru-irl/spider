@@ -17,7 +17,7 @@ import { exportBatch } from "@spider/db-core/roam/export";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import type { ApplyReceipt, BatchArtifact, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
-import { createManifestPages, handleArtifactRequest, stageArtifact } from "./artifacts";
+import { ARTIFACT_PEER_SLOT_BUSY, createManifestPages, handleArtifactRequest, stageArtifact } from "./artifacts";
 import { isMachineId } from "./machine-id";
 import { readOnlyOperation, releaseJournalArtifact } from "./journal";
 import { listStoreKeys } from "./store-inventory";
@@ -458,7 +458,7 @@ export async function handleAgentArtifactRequest(
   let release: (() => void) | null = null;
   try {
     release = acquireTransferLease(ports.root, sourceMachine, ports.config.limits.peerConcurrency);
-    if (!release) return reply(3, "Artifact transfer is waiting for a peer slot");
+    if (!release) return reply(3, ARTIFACT_PEER_SLOT_BUSY);
     const store = openStaging(ports.root, sourceMachine, ports.config.limits);
     try {
       const response = await handleArtifactRequest(input, stdin, { store, journal: ports.journal, machineId: ports.config.machineId, limits: ports.config.limits });

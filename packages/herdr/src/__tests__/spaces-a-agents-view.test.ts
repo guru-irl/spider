@@ -351,6 +351,41 @@ it('groups the old pane under its home without changing local focus or Reconnect
   expect(h.notifications).toBe(notifications + 1);
 });
 
+it('publishes the grouped leftover homes on a feed tick and clears them on close', async ({ onTestFinished }) => {
+  const now = 100_000;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  onTestFinished(() => { clock.mockRestore(); });
+  const h = fixture('0.1.18', { presented: true, feedRoot: true, ports: {
+    projectNavigation: navigation.projectNavigation,
+    globalThis: { window: {} }, window: () => ({ active: true, platform: 'macos', visible: false }),
+  } });
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= h.view.close();
+  onTestFinished(close);
+  await h.ready();
+  const closed = feed.parseFeed(JSON.stringify({ ...emptyRunName, lifecycle: 'closed', closeReason: 'quit', ipc: null,
+    owner: { ...emptyRunName.owner, terminal: { ...emptyRunName.owner.terminal, address: 'local', terminalId: 'local', coreId: 'local-core' } },
+    runs: { rows: [], total: 0, truncated: false },
+  }));
+  expect(closed).not.toBeNull();
+  h.view.spiderFeeds = [closed];
+  const snapshot = { version: 1 as const, kind: 'snapshot' as const, revision: 1, complete: true, omittedRows: 0,
+    machines: [], targetFacts: {}, rows: [], presentations: [],
+    sessionHomes: { [emptyRunName.sessionId]: { machine: 'box-1.invalid', coreId: 'core-1' } } };
+  h.view.spiderPaneSnapshot = snapshot;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot);
+  h.view.render(h.cx);
+  const tick = h.timers.find(timer => timer.delay === 1000)!;
+  clock.mockReturnValue(now + 1000);
+  tick.callback(h.cx);
+  const key = 'spider.leftover-homes';
+  expect.soft(h.state.get(key)).toEqual({ at: now + 1000, byAddress: { local: 'box-1.invalid' } });
+  await close();
+  expect(h.state.get(key)).toBeNull();
+  tick.callback(h.cx);
+  expect(h.state.get(key)).toBeNull();
+});
+
 it('0.1.16: falls back to native remote rows only until a pane snapshot is available', async () => {
   const test = fixture('0.1.16', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   await test.ready();

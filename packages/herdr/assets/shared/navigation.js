@@ -199,7 +199,7 @@ export function projectNavigation(snapshot) {
   return targets;
 }
 
-function leftoverHomeMachines(feeds, homes, localCoreId) {
+function leftoverHomeMachines(feeds, homes, localCoreId, terminals) {
   const machines = new Map();
   if (!homes || !localCoreId) return machines;
   const closed = new Map(), live = new Set();
@@ -209,15 +209,22 @@ function leftoverHomeMachines(feeds, homes, localCoreId) {
     if (feed.lifecycle === 'live') live.add(address);
     else if (!closed.has(address) || feed.updatedAt > closed.get(address).updatedAt) closed.set(address, feed);
   }
+  const terminalsByAddress = new Map(terminals.map(terminal => [terminal.address, terminal]));
   for (const [address, feed] of closed) {
-    if (!live.has(address) && Object.hasOwn(homes, feed.sessionId)) machines.set(address, homes[feed.sessionId].machine);
+    if (live.has(address) || !Object.hasOwn(homes, feed.sessionId)) continue;
+    const terminal = terminalsByAddress.get(address);
+    // These checks cannot distinguish a different program started later in the same live terminal.
+    if (terminal?.created_ms != null && terminal.created_ms > feed.updatedAt) continue;
+    const sessionId = terminal?.labels?.['spider.session'];
+    if (sessionId && sessionId !== feed.sessionId) continue;
+    machines.set(address, homes[feed.sessionId].machine);
   }
   return machines;
 }
 
 function presentedNavigation(snapshot) {
   const service = snapshot.paneSnapshot;
-  const leftoverMachines = leftoverHomeMachines(snapshot.feeds, service.sessionHomes, snapshot.coreId);
+  const leftoverMachines = leftoverHomeMachines(snapshot.feeds, service.sessionHomes, snapshot.coreId, snapshot.terminals);
   // Another machine's agent counts only from its own pane in that machine's space here.
   const facts = snapshot.agents.flatMap(agent => {
     const machine = machineOfAddress(agent.address);

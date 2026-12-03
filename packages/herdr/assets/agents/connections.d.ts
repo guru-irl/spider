@@ -10,6 +10,7 @@ export interface MachineRepair { machine: MachineRecord; removed: boolean; busy:
 export interface MachineConnectionManager {
   readonly machines: readonly MachineRecord[];
   readonly snapshot: readonly { name: string | null; state: string; why?: string }[];
+  readonly lastObserved: readonly { name: string; state: string; why?: string }[];
   readonly coreId: string | null;
   readonly observed: boolean;
   repair(name: string): MachineRepair | null;

@@ -23,7 +23,7 @@ const validMachine = machine => machine && typeof machine.name === 'string' && m
 const machineList = value => Array.isArray(value?.machines) && value.machines.every(validMachine) ? value.machines : null;
 
 export function createMachineConnections({ hc, storage, notify }) {
-  let inventory = [], snapshot = [], coreId = null, serial = 0, closed = false, observedOnce = false;
+  let inventory = [], snapshot = [], lastObserved = [], coreId = null, serial = 0, closed = false, observedOnce = false;
   const repairs = new Map(), pending = new Map();
   try {
     const saved = JSON.parse(storage.getItem(JOURNAL) ?? '{}');
@@ -54,10 +54,11 @@ export function createMachineConnections({ hc, storage, notify }) {
     if (observed) {
       observedOnce = true;
       inventory = [...new Map(observed.map(machine => [machine.name, machine])).values()];
+      lastObserved = observed.map(machine => ({ name: machine.name, state: machine.state, why: machine.why }));
     }
     snapshot = [
       ...(coreId ? [{ name: null, state: 'connected' }] : []),
-      ...(observed ?? []).map(machine => ({ name: machine.name, state: machine.state, why: machine.why })),
+      ...(observed ? lastObserved : []),
     ];
     changed();
   };
@@ -116,6 +117,8 @@ export function createMachineConnections({ hc, storage, notify }) {
       return [...known.values()];
     },
     get snapshot() { return snapshot; },
+    // Order can use the last good list. Status and actions need the live snapshot.
+    get lastObserved() { return lastObserved; },
     get observed() { return observedOnce; },
     get coreId() { return coreId; },
     repair: name => repairs.get(name) ?? null,

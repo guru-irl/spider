@@ -598,7 +598,8 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
       const db = dbFor(scope, fullCtx);
       switch (args.sub) {
         case "pending": {
-          const recs = listPendingWithOrigin(db, scope, memoryOriginLabels(fullCtx!.globalDb));
+          const recs = listPendingWithOrigin(db, scope, memoryOriginLabels(fullCtx!.globalDb))
+            .map(({ machineId: _machineId, ...rec }) => rec);
           return { display: renderPending(recs), details: recs };
         }
         case "approve": {

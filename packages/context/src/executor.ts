@@ -4,7 +4,7 @@
  * Modified for spider. See ../LICENSE for the license terms.
  */
 
-import { spawn, execSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execSync, execFileSync } from "node:child_process";
 import { wrapWithFileContent } from "./remote-plan.js";
 export { prepareRemoteProgram } from "./remote-plan.js";
 import type { RemoteExecutionPort, ExecutionEnvironmentPolicy, Owner, MachineName, RemoteSource, RemoteResult } from "../../herdr/src/contracts.js";
@@ -169,8 +169,8 @@ export interface ExecResult {
    */
   backgroundJob?: BackgroundJobRef;
   /**
-   * True when the caller's AbortSignal fired mid-run and the process TREE was killed
-   * (killTree — the whole process group, not just the top-level shell). Only ever set
+   * True when the caller's AbortSignal fired mid-run and exec stopped the command.
+   * The stop targets its process tree, not just the top-level shell. Only ever set
    * `true`; omitted otherwise. `exitCode` is deliberately a non-zero sentinel in this
    * case — a killed command must never be reported as if it succeeded.
    */
@@ -397,18 +397,104 @@ export function createSettleGuard(): () => boolean {
   };
 }
 
-/** Kill process tree — on Windows uses taskkill /T; on Unix kills the process group. */
-function killTree(proc: ReturnType<typeof spawn>): void {
-  if (isWin && proc.pid) {
-    try {
-      execSync(`taskkill /F /T /PID ${proc.pid}`, { stdio: "pipe", env: commandEnv() });
-    } catch { /* already dead */ }
-  } else if (proc.pid) {
-    try {
-      // Kill entire process group (negative PID) to prevent orphaned children
-      process.kill(-proc.pid, "SIGKILL");
-    } catch { /* already dead */ }
+const PROCESS_WALK_BUDGET_MS = 500;
+const MAX_PROCESS_SNAPSHOTS = 3;
+const STOPPED_OUTPUT_GRACE_MS = 1_000;
+
+type ProcessChildren = Map<number, Array<{ pid: number; pgid: number }>>;
+
+function parseProcessChildren(stdout: string): ProcessChildren | undefined {
+  const children: ProcessChildren = new Map();
+  for (const line of stdout.trim().split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!match) return undefined;
+    const [, pidText, ppidText, pgidText] = match;
+    const pid = Number(pidText);
+    if (pid <= 1 || !Number.isSafeInteger(pid)) continue;
+    const ppid = Number(ppidText);
+    const row = { pid, pgid: Number(pgidText) };
+    const siblings = children.get(ppid);
+    if (siblings) siblings.push(row);
+    else children.set(ppid, [row]);
   }
+  return children;
+}
+
+function readProcessChildren(deadline: number): ProcessChildren | undefined {
+  for (const ps of ["/bin/ps", "/usr/bin/ps"]) {
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout <= 0) break;
+    const snapshot = spawnSync(ps, ["-A", "-o", "pid=,ppid=,pgid="], {
+      env: { LC_ALL: "C" },
+      encoding: "utf-8",
+      timeout,
+      killSignal: "SIGKILL",
+    });
+    if (snapshot.error || snapshot.status !== 0) continue;
+    const children = parseProcessChildren(snapshot.stdout);
+    if (children) return children;
+  }
+  return undefined;
+}
+
+function descendantTargets(root: number, children: ProcessChildren): Set<number> {
+  const targets = new Set<number>();
+  const parents = [root];
+  for (const parent of parents) {
+    for (const { pid, pgid } of children.get(parent) ?? []) {
+      if (pid === root || targets.has(pid)) continue;
+      if (pid === pgid) targets.add(-pid);
+      targets.add(pid);
+      parents.push(pid);
+    }
+  }
+  return targets;
+}
+
+function signalTarget(target: number, signal: "SIGSTOP" | "SIGKILL"): void {
+  try { process.kill(target, signal); }
+  catch { /* process went away or cannot be signaled */ }
+}
+
+/** Kill the command's group and descendants, or report a group-only fallback. */
+function killTree(proc: ReturnType<typeof spawn>): "group-only" | undefined {
+  const pid = proc.pid;
+  if (!pid) return;
+  if (isWin) {
+    try {
+      execSync(`taskkill /F /T /PID ${pid}`, { stdio: "pipe", env: commandEnv() });
+    } catch { /* already dead */ }
+    return;
+  }
+
+  const frozen = new Set<number>();
+  let groupOnly = false;
+  // Don't walk from a reaped PID. Its children have already been reparented.
+  if (proc.exitCode == null && proc.signalCode == null) {
+    const deadline = performance.now() + PROCESS_WALK_BUDGET_MS;
+    for (let pass = 0; pass < MAX_PROCESS_SNAPSHOTS; pass++) {
+      // Snapshot before any signal. Freeze instead of killing between passes:
+      // killing the parents would hide any children they forked during the scan.
+      const children = readProcessChildren(deadline);
+      if (!children) {
+        groupOnly = pass === 0;
+        break;
+      }
+      const targets = descendantTargets(pid, children);
+      if (pass === 0) signalTarget(-pid, "SIGSTOP");
+      const previousSize = frozen.size;
+      for (const target of targets) {
+        if (frozen.has(target)) continue;
+        frozen.add(target);
+        signalTarget(target, "SIGSTOP");
+      }
+      if (pass > 0 && frozen.size === previousSize) break;
+    }
+  }
+  // If a later snapshot fails, still kill the targets we already froze.
+  for (const target of frozen) signalTarget(target, "SIGKILL");
+  signalTarget(-pid, "SIGKILL");
+  return groupOnly ? "group-only" : undefined;
 }
 
 /**
@@ -501,12 +587,10 @@ export interface ExecuteOptions {
    */
   cwd?: string;
   /**
-   * Aborts the spawned process (killTree — the whole process group, not just the
-   * shell) the moment it fires. Threaded from pi's `ToolDefinition.execute(...,
-   * signal, ...)` through ActionCtx → runExec → here → #spawn, so Escape mid-run
-   * actually kills the command instead of merely dropping the model-facing stream.
-   * Already-aborted signals never spawn at all. Optional — omitting it changes
-   * nothing (no regression for callers without one, e.g. subagents/tests).
+   * Stops the spawned process and its descendants when it fires. Pi passes
+   * the signal through ActionCtx and runExec to #spawn, so Escape stops the
+   * command instead of only dropping its output. An already-aborted signal
+   * prevents the command from spawning. Omitting the signal changes nothing.
    */
   signal?: AbortSignal;
 }
@@ -865,7 +949,7 @@ export class PolyglotExecutor {
           ? ["ignore", outFd!, errFd!]
           : ["ignore", "pipe", "pipe"]) as ["ignore", "pipe" | number, "pipe" | number],
         env: environment ?? this.#buildSafeEnv(sandboxTmpDir),
-        // On Unix, create a new process group so killTree can kill all children
+        // On Unix, start the command in its own process group.
         detached: !isWin,
         // Hide the spawned-process console window on Windows. Without this,
         // child_process.spawn creates a visible window that intercepts stdout,
@@ -970,6 +1054,29 @@ export class PolyglotExecutor {
 
       let timedOut = false;
       let aborted = false;
+      let stopRequested = false;
+      let stopNote = "";
+      let childExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+      let outputDrainTimer: NodeJS.Timeout | undefined;
+      let outputHeldOpen = false;
+      const startOutputDrain = () => {
+        const exit = childExit;
+        if (!stopRequested || !exit || outputDrainTimer) return;
+        outputDrainTimer = setTimeout(() => {
+          outputHeldOpen = true;
+          proc.stdout?.destroy();
+          proc.stderr?.destroy();
+          finish(exit.code, exit.signal);
+        }, STOPPED_OUTPUT_GRACE_MS);
+      };
+      const stopCommand = () => {
+        if (stopRequested) return;
+        stopRequested = true;
+        if (killTree(proc) === "group-only") {
+          stopNote = "\n[could not read the process table — stopped only the command's own process group]";
+        }
+        startOutputDrain();
+      };
       // m-2: replaces the old ad-hoc `resolved` boolean (which only guarded the
       // background-timeout-vs-close race) with a guard that ALSO covers an
       // `error` event settling first, followed by a `close` event — so the
@@ -1021,22 +1128,17 @@ export class PolyglotExecutor {
             backgroundJob: jobRef(job!),
           });
         } else {
-          killTree(proc);
+          stopCommand();
         }
       }, timeout);
 
-      // Kill the whole process tree the instant the caller's signal fires (Escape
-      // mid-run). Reuses killTree — the SAME primitive the timeout/hard-cap paths
-      // above and below already use — so a grandchild the script spawned itself
-      // (e.g. `sleep 30 &`) dies too, not just the top-level shell. On POSIX the
-      // background supervisor is the process GROUP leader, so this reaches the
-      // real command too, exactly as it did before the supervisor existed.
+      // Escape shares the stop path with the foreground timeout and byte cap.
       if (signal) {
         onAbort = () => {
           aborted = true;
           timedOut = false;
           clearTimeout(timer);
-          killTree(proc);
+          stopCommand();
         };
         signal.addEventListener("abort", onAbort, { once: true });
       }
@@ -1065,6 +1167,12 @@ export class PolyglotExecutor {
       const stderrDecoder = new StringDecoder("utf-8");
 
       if (!background) {
+        // `exit` does not wait for pipes inherited by descendants. A normal
+        // exit still waits for `close`; only a stop request bounds that wait.
+        proc.on("exit", (code, exitSignal) => {
+          childExit = { code, signal: exitSignal };
+          startOutputDrain();
+        });
         proc.stdout!.on("data", (chunk: Buffer) => {
           totalBytes += chunk.length;
           if (totalBytes <= this.#hardCapBytes) {
@@ -1072,7 +1180,7 @@ export class PolyglotExecutor {
             onData?.(stdoutDecoder.write(chunk));
           } else if (!capExceeded) {
             capExceeded = true;
-            killTree(proc);
+            stopCommand();
           }
         });
 
@@ -1083,13 +1191,14 @@ export class PolyglotExecutor {
             onData?.(stderrDecoder.write(chunk));
           } else if (!capExceeded) {
             capExceeded = true;
-            killTree(proc);
+            stopCommand();
           }
         });
       }
 
-      proc.on("close", (exitCode, signal) => {
+      const finish = (exitCode: number | null, signal: NodeJS.Signals | null) => {
         clearTimeout(timer);
+        clearTimeout(outputDrainTimer);
         if (!trySettle()) return; // Already settled by background timeout, or by a prior `error` event
         tail?.stop();
 
@@ -1115,6 +1224,7 @@ export class PolyglotExecutor {
           if (stdoutRead.truncated || stderrRead.truncated) {
             rawStderr += `\n[output capped at ${(this.#hardCapBytes / 1024 / 1024).toFixed(0)}MB while reading the log]`;
           }
+          rawStderr += stopNote;
 
           // POSIX process-GROUP liveness (see background-job.ts#groupHasLiveMembers):
           // `null` (can't determine — Windows, or a pid we don't own) and `true`
@@ -1269,6 +1379,10 @@ export class PolyglotExecutor {
           rawStderr += `\n[the command was terminated by signal ${signal}]`;
         }
 
+        rawStderr += stopNote;
+        if (outputHeldOpen) {
+          rawStderr += "\n[stopped waiting for output after 1 s — a process the command started may still be running and holding it open]";
+        }
         const stdout = rawStdout;
         const stderr = rawStderr;
 
@@ -1298,15 +1412,17 @@ export class PolyglotExecutor {
           ...(signal ? { signal } : {}),
           ...(aborted ? { aborted: true } : {}),
         });
-      });
+      };
+      proc.on("close", finish);
 
       proc.on("error", (err) => {
         clearTimeout(timer);
+        clearTimeout(outputDrainTimer);
         if (!trySettle()) return; // Already settled by background timeout, close, or a prior error
         tail?.stop();
         res({
           stdout: "",
-          stderr: err.message,
+          stderr: err.message + stopNote,
           // I-1: a real spawn error (the command never started) is a KNOWN
           // outcome with NO numeric exit code to report — `ExecOutcome`'s own
           // JSDoc says so ("spawn-error": exitCode is null), and the background

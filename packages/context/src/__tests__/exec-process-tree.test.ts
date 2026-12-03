@@ -6,6 +6,22 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { PolyglotExecutor, type ExecResult } from "../executor";
+import type { RuntimeMap } from "../runtime";
+
+const runtimes: RuntimeMap = {
+  shell: "/bin/sh",
+  javascript: null,
+  typescript: null,
+  python: null,
+  ruby: null,
+  go: null,
+  rust: null,
+  php: null,
+  perl: null,
+  r: null,
+  elixir: null,
+  csharp: null,
+};
 
 // Keep the fixture alive while stop assertions run. Only the escaped child
 // can write to stdout after the root exits.
@@ -98,11 +114,13 @@ sleep 30;
   const command = `/usr/bin/perl ./exec-tree-fixture.pl ${mode}`;
   const code = inTimeout ? `/usr/bin/timeout 45 ${command} & wait`
     : separateGroup ? `${command} & wait` : `exec ${command}`;
-  const { promise: exited, resolve: markExited } = Promise.withResolvers<void>();
+  let markExited!: () => void;
+  const exited = new Promise<void>((resolve) => { markExited = resolve; });
   return {
     run: (opts: { timeout?: number; background?: boolean } = {}) => {
       const executor = new PolyglotExecutor({
         projectRoot: root,
+        runtimes,
         hardCapBytes: 1024,
         spawn: ((...args: Parameters<typeof spawn>) => {
           const proc = spawn(...args);

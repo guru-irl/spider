@@ -14,6 +14,18 @@ const protocol = (effects: string[]) => effects.filter(e => !e.startsWith("save-
 afterEach(assertSafeHistories);
 
 describe("relocate", () => {
+  it("completes the refused journal operation when the first home could not be assigned", async () => {
+    const f = await contextRelocateFixture();
+    f.runtime.homes.initialize = async () => { throw new Error("First home is fenced"); };
+    const result = await f.relocate();
+    expect(result).toMatchObject({ ok: false, home: null, moveId: expect.any(String) });
+    if (result.ok || !result.moveId) throw new Error("Expected a refused move with a checkpoint");
+    expect(f.runtime.options.journal.read(result.moveId)).toEqual([
+      expect.objectContaining({ action: "relocate-checkpoint" }),
+      { action: "done", result: { refusal: result.refusal } },
+    ]);
+  });
+
   it.each(["before transcript", "after transcript", "before CAS", "after CAS", "before note", "after note"] as const)(
     "retries a committed arrival without a second note or source restart: %s", async fault => {
       const f = await contextRelocateFixture();
@@ -41,6 +53,8 @@ describe("relocate", () => {
       expect(result).toMatchObject({ ok: false, home: committed
         ? { machineId: box, state: "running", epoch: original.epoch + 2 }
         : { machineId: mac, state: "moving", epoch: original.epoch + 1 } });
+      if (result.ok || !result.moveId) throw new Error("Expected a refused move with a checkpoint");
+      expect(f.runtime.options.journal.read(result.moveId)).not.toContainEqual(expect.objectContaining({ action: "done" }));
       if (!fault.endsWith("CAS")) expect(hit).toBe(true);
       expect(f.launches).toEqual([]);
       const published = fault === "after note" ? fs.readFileSync(f.boxTranscript) : undefined;

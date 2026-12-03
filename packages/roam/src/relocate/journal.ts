@@ -518,6 +518,9 @@ export function createRelocateJournal(journal: Journal, hubMachineId: MachineId)
   }
   return {
     async load(moveId) { return load(moveId); },
+    async finishRefusal(moveId, refusal) {
+      journal.record(moveId, "done", json({ refusal }));
+    },
     async save(value, timing) {
       const checkpoint = parseCheckpoint(value), plan = checkpoint.plan;
       const begun = journal.begin({id:plan.moveId,machineId:hubMachineId,expectedEpoch:plan.source.epoch,kind:"relocate-v0",args:json({plan})});

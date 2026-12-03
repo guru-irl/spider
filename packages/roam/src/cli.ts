@@ -595,7 +595,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         value = { ...observation, ...(warnings ? { warnings: warnings.filter(row => row.count === 3) } : {}),
           ...(earlyWarnings.length ? { earlyWarnings } : {}) };
       } else value = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectUpgrade: true, inspectIntercomDoctor: true,
-        intercomDoctor: options?.intercomDoctor, hubLaunchd: options?.v0?.lifecycle?.launchd });
+        publicV0: true, intercomDoctor: options?.intercomDoctor, hubLaunchd: options?.v0?.lifecycle?.launchd });
       io.out(`${JSON.stringify({ version: 1, machineId: config.machineId, kind: argv[2], value })}\n`);
       return 0;
     } catch (error) { io.err(error instanceof ReadinessParseError ? `${error.reason}\n` : "Cannot inspect local roaming state. No data was changed.\n"); return 1; }

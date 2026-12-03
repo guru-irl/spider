@@ -203,6 +203,7 @@ describe("v0 local runtime",()=>{
  });
  it.each(["import", "deadline"] as const)("keeps the same start request pending until the checkout %s", async event => {
   const {f,local,placement,sessionRow,importSession} = await launchGateFixture();
+  expect(await local.activate(f.home,placement)).toEqual({ok:true,value:undefined});
   const waiting = deferred();
   let expire: (() => void) | undefined;
   f.options.limits = {...f.options.limits, readyMs:5_000};

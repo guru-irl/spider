@@ -36,7 +36,7 @@ export async function sweepNamedInputs(root, options = {}) {
   const namedBy = options.namedBy ?? createNamedByTests(root, inventory);
   // Policy globs recur across changed paths. The test inventory is fixed for
   // this sweep, so a resolved glob list always matches the same tests.
-  const testPatternCache = new Map();
+  const testPatternCache = new WeakMap();
   const misses = [];
   for (const [file, tests] of [...namesByPath.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const result = await selectTests({ head, inventory, map, changes: [{ file, status: 'M' }], namedBy, testPatternCache });

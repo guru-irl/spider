@@ -190,6 +190,9 @@ export async function selectTests({ head, inventory, changes, mapChanges = [], m
   bundleContracts = reviewedBundleConsumers, bundleBlobs = () => new Map(), artifactDigest = () => null,
   reportBundleExclusion = () => {}, testPatternCache }) {
   validatePrCalibration(prCalibration);
+  // Sweeps can reuse matches for an immutable inventory, never across inventories.
+  let patternMatches = testPatternCache?.get(inventory);
+  if (testPatternCache && !patternMatches) testPatternCache.set(inventory, patternMatches = new Map());
   const reasons = new Map();
   const tests = new Set(inventory);
   const add = (file, reason) => {
@@ -261,10 +264,10 @@ export async function selectTests({ head, inventory, changes, mapChanges = [], m
           for (const rule of matching) {
             if (rule.id === 'source-text' && (isTest || file.includes('/__tests__/'))) continue;
             const patterns = rule.tests.filter(pattern => owner || !pattern.includes('$package')).map(pattern => pattern.replaceAll('$package', owner));
-            if (testPatternCache) {
+            if (patternMatches) {
               const key = JSON.stringify(patterns);
-              if (!testPatternCache.has(key)) testPatternCache.set(key, inventory.filter(test => matches(test, patterns)));
-              for (const test of testPatternCache.get(key)) add(test, `${rule.id}: ${rule.reason}`);
+              if (!patternMatches.has(key)) patternMatches.set(key, inventory.filter(test => matches(test, patterns)));
+              for (const test of patternMatches.get(key)) add(test, `${rule.id}: ${rule.reason}`);
             } else {
               for (const test of inventory) if (matches(test, patterns)) add(test, `${rule.id}: ${rule.reason}`);
             }

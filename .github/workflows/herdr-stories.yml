@@ -196,21 +196,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
-      - name: Set overall story deadline
-        env:
-          JOB_MINUTES: ${{ matrix.timeout }}
-          SHORT_DEADLINE: ${{ inputs.deadline-seconds }}
-        run: |
-          set -euo pipefail
-          # Measured cleanup plus archive/upload: under 8 s. Reserve 20 s
-          # including initial job setup and additional upload headroom.
-          seconds=$((JOB_MINUTES * 60 - 20))
-          if [ -n "$SHORT_DEADLINE" ]; then
-            [[ "$SHORT_DEADLINE" =~ ^[1-9][0-9]{0,2}$ ]] || exit 1
-            (( SHORT_DEADLINE <= seconds )) || exit 1
-            seconds="$SHORT_DEADLINE"
-          fi
-          echo "SPIDER_HERDR_E2E_DEADLINE=$(( $(date +%s%3N) + seconds * 1000 ))" >> "$GITHUB_ENV"
+      - name: Record story job start
+        run: echo "JOB_STARTED_AT=$(date +%s%3N)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
         id: checkout
@@ -273,17 +260,22 @@ jobs:
         timeout-minutes: ${{ matrix.timeout }}
         env:
           STORIES: ${{ matrix.stories }}
-          STEP_MINUTES: ${{ matrix.timeout }}
+          SHORT_DEADLINE: ${{ inputs.deadline-seconds }}
+        run: node packages/herdr/e2e/controls/ci-story-group.mjs
+
+      - name: Summarize headless stories
+        if: ${{ !cancelled() }}
+        env:
+          STORIES: ${{ matrix.stories }}
+          STORY_OUTCOME: ${{ steps.headless_story.outcome }}
+          JOB_STATUS: ${{ job.status }}
         run: |
-          set -euo pipefail
-          step_deadline=$(( $(date +%s%3N) + (STEP_MINUTES * 60 - 20) * 1000 ))
-          if (( step_deadline < SPIDER_HERDR_E2E_DEADLINE )); then
-            export SPIDER_HERDR_E2E_DEADLINE="$step_deadline"
+          if [ -f packages/herdr/e2e/controls/ci-story-uploads.mjs ]; then
+            node packages/herdr/e2e/controls/ci-story-uploads.mjs --summary
+          elif [[ "$STORIES" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(,[A-Za-z0-9][A-Za-z0-9-]*)*$ ]]; then
+            printf 'Headless stories not run (checkout failed): %s\n' "$STORIES" >> "$GITHUB_STEP_SUMMARY"
+            printf '::error::Failed headless stories: %s\n' "$STORIES"
           fi
-          printf 'Stories: %s\n' "$STORIES"
-          if [ -r /proc/loadavg ]; then printf 'Runner load: %s\n' "$(</proc/loadavg)"; fi
-          printf 'Story deadline (Unix ms): %s\n' "$SPIDER_HERDR_E2E_DEADLINE"
-          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID XDG_RUNTIME_DIR= TMPDIR="$PWD/.spider/scratch/tmp" npm run test:herdr:e2e -- --built --tier headless --story "$STORIES"
 
       - name: Plan per-story artifact uploads
         id: story_uploads

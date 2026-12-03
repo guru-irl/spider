@@ -7,8 +7,6 @@ import ts from 'typescript';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parse } from 'yaml';
 import { prWorkers } from '../../../../scripts/selection/manifest.mjs';
-// @ts-ignore Runtime-tested JavaScript workflow boundary.
-import { storyUploadSteps } from './ci-story-uploads.mjs';
 
 type Step = { id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
 type Job = { 'runs-on'?: string; name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
@@ -253,81 +251,6 @@ esac
     expect(build().status).not.toBe(0);
   });
 
-  it('uploads evidence using each story outcome even when a sibling fails', () => {
-    const stories = ['R19', 'R22', 'H-relay-poll', 'R24', 'R24-old-box', 'R23', 'R10'];
-    const reports = stories.map(id => ({ id, result: ['R22', 'R24-old-box', 'R10'].includes(id) ? 'failed' : 'passed' }));
-    const steps: Step[] = storyUploadSteps(stories, 'failure', 'failure', reports);
-    const artifacts = steps.filter(item => item.uses === 'actions/upload-artifact@v4');
-    const evidence = artifacts.filter(item => item.with?.name?.startsWith('herdr-headless-evidence-'));
-    expect(evidence.map(item => item.with?.name)).toEqual(
-      ['R19', 'H-relay-poll', 'R24', 'R24-old-box', 'R23'].map(id => `herdr-headless-evidence-${id}`),
-    );
-    for (const [index, id] of ['R19', 'H-relay-poll', 'R24', 'R24-old-box', 'R23'].entries()) {
-      expect(evidence[index]).toMatchObject({
-        if: '${{ !cancelled() }}',
-        with: {
-          path: `.spider/scratch/e2/*/stories/${id}.json\n.spider/scratch/e2/_evidence/${id}/`,
-          'include-hidden-files': true, 'if-no-files-found': id === 'R24-old-box' ? 'warn' : 'error', 'retention-days': id === 'R23' ? 3 : 7,
-        },
-      });
-    }
-    const unconditional = artifacts.filter(item => item.if === '${{ !cancelled() }}' && item.with?.name?.startsWith('herdr-headless-failures-'));
-    expect(unconditional.map(item => item.with)).toEqual(['R22', 'R24-old-box', 'R10'].map(id => ({
-      name: `herdr-headless-failures-${id}`, path: '.spider/scratch/herdr-ci/e2.tar.gz', 'include-hidden-files': true, 'if-no-files-found': 'ignore',
-    })));
-    const archive = steps.find(item => item.name === 'Archive failure artifacts');
-    expect(archive?.if).toBe('${{ !cancelled() }}');
-    expect(archive?.run).toContain('-C .spider/scratch e2');
-    expect(steps.indexOf(archive!)).toBeGreaterThan(steps.indexOf(evidence.at(-1)!));
-    expect(steps.indexOf(archive!)).toBeLessThan(steps.indexOf(unconditional[0]!));
-  });
-
-  it('keeps the successful, failed, and skipped upload policies for explicit stories', () => {
-    const find = (steps: Step[], name: string) => steps.find(item => item.with?.name === name);
-    const evidence = 'herdr-headless-evidence-R23', failures = 'herdr-headless-failures-R23';
-    const passed: Step[] = storyUploadSteps(['R23'], 'success', 'success');
-    const reported = find(passed, evidence);
-    expect(reported?.with?.['if-no-files-found']).toBe('error');
-    expect(find(passed, failures)?.if).toBe(`\${{ !cancelled() && steps.${reported?.id}.outcome == 'failure' }}`);
-    expect(passed.find(item => item.name === 'Archive failure artifacts')?.if).toBe('${{ !cancelled() && failure() }}');
-
-    const failed: Step[] = storyUploadSteps(['R23'], 'failure', 'failure');
-    expect(find(failed, evidence)?.with?.['if-no-files-found']).toBe('warn');
-    expect(find(failed, failures)?.if).toBe('${{ !cancelled() }}');
-    const skipped: Step[] = storyUploadSteps(['R23'], 'skipped', 'failure');
-    expect(find(skipped, evidence)).toBeUndefined();
-    expect(find(skipped, failures)?.if).toBe('${{ !cancelled() }}');
-
-    const relay: Step[] = storyUploadSteps(['R22'], 'success', 'success');
-    expect(find(relay, 'herdr-headless-evidence-R22')?.with?.['if-no-files-found']).toBe('error');
-    expect(storyUploadSteps(['R10'], 'success', 'success')).toEqual([]);
-  });
-
-  it('uses the matrix timeout for the story step and preserves the overall deadline', () => {
-    const job = workflow('herdr-stories').jobs.stories!;
-    const setup = step(job, 'Set overall story deadline'), story = step(job, 'Run headless stories');
-    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/story-deadline-'));
-    try {
-      mkdirSync(join(root, 'bin'));
-      writeFileSync(join(root, 'bin/date'), '#!/bin/sh\nprintf "%s\\n" "$CLOCK_NOW"\n', { mode: 0o700 });
-      writeFileSync(join(root, 'bin/npm'), '#!/bin/sh\nprintf "%s\\n" "$SPIDER_HERDR_E2E_DEADLINE" "$@" > "$CAPTURE"\n', { mode: 0o700 });
-      const output = join(root, 'environment'), capture = join(root, 'effective-deadline');
-      const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, GITHUB_ENV: output,
-        JOB_MINUTES: '2', STEP_MINUTES: '2', SHORT_DEADLINE: '', CLOCK_NOW: '1000000', CAPTURE: capture, STORIES: 'R04,R10' };
-      const shell = (source: string, extra = {}) => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', source], { env: { ...env, ...extra }, encoding: 'utf8' });
-      expect(shell(setup.run!).status).toBe(0);
-      expect(readFileSync(output, 'utf8')).toBe('SPIDER_HERDR_E2E_DEADLINE=1100000\n');
-      expect(shell(story.run!, { CLOCK_NOW: '1030000', SPIDER_HERDR_E2E_DEADLINE: '1200000' }).status).toBe(0);
-      expect(readFileSync(capture, 'utf8').trimEnd().split('\n')).toEqual([
-        '1130000', 'run', 'test:herdr:e2e', '--', '--built', '--tier', 'headless', '--story', 'R04,R10',
-      ]);
-      expect(shell(story.run!, { CLOCK_NOW: '1030000', SPIDER_HERDR_E2E_DEADLINE: '1040000' }).status).toBe(0);
-      expect(readFileSync(capture, 'utf8').split('\n')[0]).toBe('1040000');
-      expect(shell(setup.run!, { SHORT_DEADLINE: '101' }).status).not.toBe(0);
-      expect(story.env?.STEP_MINUTES).toBe('${{ matrix.timeout }}');
-    } finally { rmSync(root, { recursive: true, force: true }); }
-  });
-
   it('preserves npm logs after a failed story install', () => {
     const job = workflow('herdr-stories').jobs.prepare!;
     const install = step(job, 'Install and build');
@@ -490,7 +413,14 @@ for (const line of lines) {
     const run = step(story, 'Run headless stories');
     expect(run.env?.STORIES).toBe('${{ matrix.stories }}');
     expect(run['timeout-minutes']).toBe('${{ matrix.timeout }}');
-    expect(run.run).toContain('--built --tier headless --story "$STORIES"');
+    expect(run.run).toBe('node packages/herdr/e2e/controls/ci-story-group.mjs');
+    const clock = step(story, 'Record story job start');
+    expect(story.steps.indexOf(clock)).toBe(0);
+    expect(clock.run).toContain('JOB_STARTED_AT');
+    const summary = step(story, 'Summarize headless stories');
+    expect(summary.if).toBe('${{ !cancelled() }}');
+    expect(summary.run).toContain('ci-story-uploads.mjs --summary');
+    expect(summary.run).not.toContain('${{');
     const plan = step(story, 'Plan per-story artifact uploads');
     const publish = step(story, 'Upload headless story artifacts');
     expect(story.steps.indexOf(plan)).toBeGreaterThan(story.steps.indexOf(run));

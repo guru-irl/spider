@@ -13,6 +13,8 @@ import { HerdrLabelContract } from '../contracts.js';
 import { FEED_REFRESH_MS, middlePath, panelIpcArgv, parseSessionIpcReply } from '../../assets/shared/feed.js';
 import { identityPill, assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
 
+const ownerTerminal = (address: string) => ({ coreId: 'core-local', terminalId: address, address, socket: '/fixture/core.sock', sessionNamespace: 'fixture' });
+
 // A recording stand-in for gpui elements: every call is kept with its arguments.
 interface Node { calls: [string, unknown[]][]; children: unknown[]; svg?: string; image?: string; scrollbar?: string; id?: string; click?: (...args: any[]) => unknown; hoverChange?: (...args: any[]) => unknown; hoverStyle?: (value: any) => unknown }
 const data = new WeakMap<object, Node>();
@@ -355,7 +357,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const requests: unknown[] = [];
     const run = { id: 'run-one', ownerSessionId: 'owner-session', name: 'Worker', status: 'running', viewer: null, finishedAt: null };
-    const feed = { sessionId: 'owner-session', generation: 'activation', owner: { terminal: { address: 'owner' } }, lifecycle: 'live', updatedAt: Date.now(),
+    const feed = { sessionId: 'owner-session', generation: 'activation', owner: { terminal: ownerTerminal('owner') }, lifecycle: 'live', updatedAt: Date.now(),
       ipc: { address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability' }, runs: { rows: [run] } };
     const Agents = loadView(clones.agents.files['main.js'], {
       props: () => ({ ...props, nodePath: 'node', cliPath: '/fixture/cli.mjs' }), terminals: () => [], theme: () => palette, panelIpcArgv, parseSessionIpcReply,
@@ -483,7 +485,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
       spaces: () => [{ id: 'space', name: 'workspace', tabs }], theme: () => palette, shared: (key: string) => key === 'agents.sort' ? sorting : null, setShared: () => {}, setAgentOrder: () => {},
       props: () => props, layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
     const view = new Agents(); view.folded = new Set(); view.changed = {}; view.pendingPins = []; view.migratingPins = new Set(); view.listed = new Map();
-    view.spiderFeeds = [{ sessionId: 'planner', updatedAt: Date.now(), owner: { name: 'Planner', terminal: { address: 't1' } }, runs: { rows: [] } }];
+    view.spiderFeeds = [{ sessionId: 'planner', updatedAt: Date.now(), owner: { name: 'Planner', terminal: ownerTerminal('t1') }, runs: { rows: [] } }];
     let rendered = view.render({});
     const rowWords = (id: string) => {
       const node = all(rendered).find(node => node.id === id)!;
@@ -493,7 +495,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     expect(rowWords('ag-t2')).toContain('Builder two');
     expect(rowWords('ag-t3')).toContain('Named tab');
     expect(rowWords('ag-t4')).toContain('123');
-    view.spiderFeeds.push({ sessionId: 'numeric', updatedAt: Date.now(), owner: { name: '42', terminal: { address: 't3' } }, runs: { rows: [] } });
+    view.spiderFeeds.push({ sessionId: 'numeric', updatedAt: Date.now(), owner: { name: '42', terminal: ownerTerminal('t3') }, runs: { rows: [] } });
     rendered = view.render({});
     expect(rowWords('ag-t3')).toContain('42');
     sorting = 'grouped'; rendered = view.render({});
@@ -578,7 +580,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const now = Date.now(), program = { name: 'pi', icon: 'mods/pi.svg', tint: true, agent: true };
     const makeFeed = (id: string, address: string, runs: any[]) => ({ sessionId: id, generation: 'generation', updatedAt: now, lifecycle: 'live',
-      owner: { sessionId: id, name: id, terminal: { address } }, ipc: null, runs: { rows: runs.map(run => ({ ownerSessionId: id, ...run })) } });
+      owner: { sessionId: id, name: id, terminal: ownerTerminal(address) }, ipc: null, runs: { rows: runs.map(run => ({ ownerSessionId: id, ...run })) } });
     const run = (id: string, status: string, viewer: string | null) => ({ id, name: id, status, viewer, finishedAt: status === 'running' ? null : now - 1000 });
     const feeds = [makeFeed('session-one', 't1', [run('parked', 'running', null), run('parent-done', 'done', null), run('hidden-done', 'failed', null)]),
       makeFeed('session-two', 't9', [run('other-done', 'done', null)])];
@@ -608,7 +610,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
   it('keeps finished ancestors of a running job without counting the nested job twice', async () => {
     const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
     const now = Date.now(), program = { name: 'pi', icon: 'mods/pi.svg', tint: true, agent: true };
-    const feed = { sessionId: 'session-one', generation: 'generation', updatedAt: now, lifecycle: 'live', owner: { sessionId: 'session-one', name: 'planner', terminal: { address: 't1' } }, ipc: null,
+    const feed = { sessionId: 'session-one', generation: 'generation', updatedAt: now, lifecycle: 'live', owner: { sessionId: 'session-one', name: 'planner', terminal: ownerTerminal('t1') }, ipc: null,
       runs: { rows: [{ id: 'parent-done', ownerSessionId: 'session-one', name: 'parent', status: 'done', viewer: null, finishedAt: now - 1000 }] } };
     const labels = { 'spider.session': 'session-one', 'spider.run': 'parent-done', 'spider.machine': 'remote.invalid' };
     const console = { address: 'remote.invalid/console', parent: 't1', state: 'finished', status: 'done', exitCode: 0, reason: 'exited', finishedAt: now - 1000, labels: { ...labels, 'spider.kind': 'remote-console' } };
@@ -635,7 +637,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const now = Date.now(), program = { name: 'pi', icon: 'mods/pi.svg', tint: true, agent: true };
     const mains = [{ address: 't1', pane: 'p1', status: 'idle', seq: 1, program }, { address: 't9', pane: 'p9', status: 'idle', seq: 2, program }];
     const child = { address: 't2', parent: 't1', state: 'live', status: 'blocked', labels: {}, name: 'live child' };
-    const feed = { sessionId: 'session-one', generation: 'generation', updatedAt: now, lifecycle: 'live', owner: { sessionId: 'session-one', name: 'planner', terminal: { address: 't1' } }, ipc: null,
+    const feed = { sessionId: 'session-one', generation: 'generation', updatedAt: now, lifecycle: 'live', owner: { sessionId: 'session-one', name: 'planner', terminal: ownerTerminal('t1') }, ipc: null,
       runs: { rows: [{ id: 'finished', ownerSessionId: 'session-one', name: 'finished', status: 'done', viewer: null, finishedAt: now - 1000 }] } };
     const Agents = loadView(clones.agents.files['main.js'], { agents: () => mains, terminals: () => [child], panes: () => [], focused: () => null, spaces: () => [], theme: () => palette,
       shared: () => null, setShared: () => {}, setAgentOrder: () => {}, props: () => props, layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
@@ -669,7 +671,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar look on the curr
     const now = Date.now(), program = { name: 'pi', icon: 'mods/pi.svg', tint: true, agent: true };
     const mains = [{ address: 't1', pane: 'p1', status: 'idle', seq: 1, program }, { address: 't9', pane: 'p9', status: 'idle', seq: 2, program }];
     const child = { address: 't2', parent: 't1', state: 'live', status: 'blocked', labels: {}, name: 'live child' };
-    const feed = { sessionId: 'session-one', generation: 'generation', updatedAt: now, lifecycle: 'live', owner: { sessionId: 'session-one', name: 'planner', terminal: { address: 't1' } }, ipc: null,
+    const feed = { sessionId: 'session-one', generation: 'generation', updatedAt: now, lifecycle: 'live', owner: { sessionId: 'session-one', name: 'planner', terminal: ownerTerminal('t1') }, ipc: null,
       runs: { rows: [{ id: 'finished', ownerSessionId: 'session-one', name: 'finished', status: 'done', viewer: null, finishedAt: now - 1000 }] } };
     const Agents = loadView(clones.agents.files['main.js'], { agents: () => mains, terminals: () => [child], panes: () => [], focused: () => null, spaces: () => [], theme: () => palette,
       shared: () => null, setShared: () => {}, setAgentOrder: () => {}, props: () => props, layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });

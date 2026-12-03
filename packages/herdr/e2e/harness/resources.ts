@@ -147,6 +147,36 @@ function socketListening(path: string): Promise<boolean> {
     socket.setTimeout(2000, () => done(false));
   });
 }
+// A dead listener can leave its pathname behind. Refuse ambiguous paths and probes;
+// the ledger is durable input and must not authorize deleting arbitrary files.
+async function removeStaleCoreSocket(ledger: Ledger, core: LedgerCore): Promise<boolean> {
+  const root = ledger.root, path = core.socket;
+  try {
+    if (resolve(root) !== root || resolve(path) !== path || !path.startsWith(root + sep)) return false;
+    if (!core.pid || !core.start || !identityGone({ pid: core.pid, start: core.start })) return false;
+    for (let at = dirname(path); ; at = dirname(at)) {
+      const info = lstatSync(at);
+      if (!info.isDirectory() || info.isSymbolicLink() || (process.getuid && info.uid !== process.getuid()) || realpathSync(at) !== at) return false;
+      if (at === root) break;
+    }
+    const before = lstatSync(path);
+    if (!before.isSocket() || before.isSymbolicLink() || (process.getuid && before.uid !== process.getuid())) return false;
+    const refused = await new Promise<boolean>(resolve => {
+      const socket = connect(path);
+      const done = (value: boolean) => { socket.destroy(); resolve(value); };
+      socket.once('connect', () => done(false));
+      socket.once('error', (error: NodeJS.ErrnoException) => done(error.code === 'ECONNREFUSED'));
+      socket.setTimeout(2000, () => done(false));
+    });
+    if (!refused || !identityGone({ pid: core.pid, start: core.start })) return false;
+    const after = lstatSync(path);
+    if (!after.isSocket() || before.dev !== after.dev || before.ino !== after.ino) return false;
+    unlinkSync(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(path);
+  }
+}
 function hcJson(core: LedgerCore, argv: string[], actions: CleanupProof['coreActions']): unknown {
   const result = spawnSync(core.hcBinary, argv, { env: core.env, encoding: 'utf8', timeout: 15_000 });
   actions.push({ side: core.side, argv, exitCode: result.status });
@@ -457,6 +487,11 @@ export async function cleanupLedger(path: string, reason: string, options: { rem
   const exclude = ledger.watchdog ? [ledger.watchdog.pid] : [];
   if (!(await observeUntil(() => rootProcesses(ledger.root, exclude).length === 0, 3000)))
     for (const p of rootProcesses(ledger.root, exclude)) proof.survivors.push({ kind: 'root-process', id: `${p.pid} ${basename(p.command.trim().split(/\s+/, 1)[0])}` });
+  for (const core of ledger.cores) {
+    if (!existsSync(core.socket)) continue;
+    const stopped = ledger.state !== 'closed' && proof.phases.every(phase => phase.ok) && proof.survivors.length === 0;
+    if (!stopped || !(await removeStaleCoreSocket(ledger, core))) proof.survivors.push({ kind: 'socket-file', id: core.socket });
+  }
   proof.clean = proof.survivors.length === 0;
   writeAtomic(path.replace(/\.json$/, '.cleanup.json'), proof);
   const next = readLedger(path); next.state = proof.clean ? 'closed' : 'cleanup-failed'; writeAtomic(path, next);

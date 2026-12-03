@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { openDbAt, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import * as nativePaths from "../../../db-core/src/native-paths";
+import * as hc from "@spider/herdr/client/hc";
 import * as jobIdentity from "@spider/herdr/jobs/handoff";
 import { jobJournalRoot } from "@spider/herdr/jobs/store";
 import * as hub from "@spider/roam/relocate/service";
@@ -18,8 +19,9 @@ const sessionId = "self-move-session" as SessionId;
 const mac = "11111111-1111-4111-8111-111111111111";
 const box = "22222222-2222-4222-8222-222222222222";
 const alias = "worker-box.invalid";
+const paneId = "t1";
 
-function fixture(options: { role?: "hub" | "box"; unhomed?: boolean; headless?: boolean; admissionKind?: admission.Admission["kind"] } = {}) {
+function fixture(options: { role?: "hub" | "box"; unhomed?: boolean; headless?: boolean; mode?: "rpc" | "tui"; admissionKind?: admission.Admission["kind"] } = {}) {
   const root = mkdtempSync(join(process.cwd(), ".spider/scratch/self-move-"));
   const previous = paths.globalRoot;
   onTestFinished(() => {
@@ -32,6 +34,14 @@ function fixture(options: { role?: "hub" | "box"; unhomed?: boolean; headless?: 
   });
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
+  vi.stubEnv("HC_SOCKET", join(root, "herdr.sock"));
+  vi.stubEnv("HC_TERMINAL_ID", options.unhomed ? paneId : undefined);
+  const pane = { address: paneId, state: "live", pid: process.pid, parent: null, labels: {}, status: null,
+    exit_code: null, reason: null, signal: null, finished_ms: null };
+  const herdr = vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, argv) => {
+    if (argv.join(" ") !== `get ${paneId} --json`) throw new Error("Unexpected terminal query");
+    return pane;
+  });
   vi.spyOn(nativePaths, "discoverGit").mockImplementation(cwd => ({ root: cwd, checkedAt: 0, fingerprint: "fixture" }));
   const cwd = join(root, "checkout"), file = join(root, "session.jsonl"), dbPath = join(root, "spider.db");
   const role = options.role ?? "hub", machineId = role === "hub" ? mac : box;
@@ -59,7 +69,7 @@ function fixture(options: { role?: "hub" | "box"; unhomed?: boolean; headless?: 
   vi.spyOn(hub, "requestV0Services").mockReturnValue({ relocate } as unknown as ReturnType<typeof hub.requestV0Services>);
   const notices: string[] = [];
   const host = createHostSessionFixture({ cwd, sessionId, sessionFile: file, hasUI: !options.headless, notify: notice => notices.push(notice) });
-  if (options.headless) host.ctx.mode = "rpc";
+  host.ctx.mode = options.mode ?? (options.headless ? "rpc" : "tui");
   const toolContext = Object.assign(host.ctx, { hasPendingMessages: () => false, isIdle: (): boolean => false });
   spiderExtension(host.pi as never, hostUnitPorts);
   const pi = host.pi as unknown as { getAllTools(): ToolDefinition[] };
@@ -68,7 +78,7 @@ function fixture(options: { role?: "hub" | "box"; unhomed?: boolean; headless?: 
     if (type === "agent_start" || type === "agent_settled") toolContext.isIdle = () => type === "agent_settled";
     for (const handle of host.hooks.get(type) ?? []) await handle({ type, messages: [], aborted: false }, toolContext);
   }
-  return { root, cwd, global, admitted, notices, relocate, emit,
+  return { root, cwd, global, admitted, notices, relocate, emit, pane, herdr,
     async request(to = alias, extra = {}) {
       return tool.execute("host-move-self", { action: "control", command: "move-self", to, ...extra }, undefined, undefined,
         toolContext as unknown as ExtensionToolContext);
@@ -121,6 +131,7 @@ it.each([
   const f = fixture({ unhomed });
   await f.emit("agent_start");
   expect(await f.request()).toMatchObject({ isError: false, details: { queued: true, destinationMachine: box } });
+  if (unhomed) expect(f.herdr).toHaveBeenCalled();
   await f.emit("turn_end");
   expect(f.relocate).not.toHaveBeenCalled();
   await f.emit("agent_end");
@@ -156,6 +167,49 @@ it.each([
 it.each(["pending", "control-only", "blocked"] as const)("refuses an unhomed session with %s admission", async admissionKind => {
   const f = fixture({ unhomed: true, admissionKind });
   expect(await f.request()).toMatchObject({ isError: true, details: { code: "not-local-home" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["in RPC mode", { mode: "rpc" }, () => {}],
+  ["without a UI", { headless: true, mode: "tui" }, () => {}],
+  ["outside a Herdr pane", {}, () => vi.stubEnv("HC_TERMINAL_ID", undefined)],
+  ["under a shell in a Herdr pane", {}, f => { f.pane.pid = process.pid + 1; }],
+  ["in a finished Herdr pane", {}, f => { f.pane.state = "finished"; }],
+  ["when Herdr cannot answer", {}, f => f.herdr.mockRejectedValue(new Error("Herdr is unavailable"))],
+] satisfies [string, Parameters<typeof fixture>[0], (f: ReturnType<typeof fixture>) => unknown][])("refuses an unhomed session %s without queueing a move", async (_scenario, options, arrange) => {
+  const f = fixture({ unhomed: true, ...options });
+  arrange(f);
+  const result = await f.request();
+  expect(result).toMatchObject({ isError: true, details: { code: "herdr-pane-required" } });
+  expect(result.details).not.toHaveProperty("queued");
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("refuses an unhomed admission with a legacy home row", async () => {
+  const f = fixture({ unhomed: true });
+  f.global.prepare("INSERT INTO session_homes (session_id,machine_id,epoch,updated_at) VALUES (?,?,7,1)").run(sessionId, mac);
+  expect(await f.request()).toMatchObject({ isError: true, details: { code: "not-local-home" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("refuses a session whose admitted home row is missing", async () => {
+  const f = fixture({ unhomed: true });
+  f.admitted.home = { sessionId, machineId: mac, epoch: 7, state: "running", destination: null, moveId: null, updatedAt: 1 };
+  const result = await f.request();
+  expect(result).toMatchObject({ isError: true, details: { code: "not-local-home" } });
+  expect(result.content).toContainEqual({ type: "text", text: expect.stringMatching(/spider roam status.*spider roam relocate.*Mac/) });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it("refuses a subagent child even with a matching Herdr pane", async () => {
+  const f = fixture({ unhomed: true });
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  expect(await f.request()).toMatchObject({ isError: true, details: { code: "not-active-session" } });
   await f.finishTurn();
   expect(f.relocate).not.toHaveBeenCalled();
 });

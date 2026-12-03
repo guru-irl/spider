@@ -51,7 +51,9 @@ To close a negotiated link, run `hc machine rm <box-alias> --json` on the hub's 
 2. From the hub, run `spider roam relocate <session> <alias>`. Roam moves the Pi transcript and eligible Spider context, including todos and repo memory. It does not move your checkout, Git index, or local file changes. Pi uses the box's own sign-in and agent settings.
 3. Read the box owner's instructions in the local Pi agent directory's `AGENTS.md` before cloning, installing dependencies, or building. Set up the workspace yourself. The box keeps the linked Spider databases outside the launch folder so cloning there does not change which stores Pi uses.
 
-Ask an agent running on the Mac to move itself, even if the session has never moved before. The agent calls the `spider` tool with `{"action":"control","command":"move-self","to":"<alias>"}`. Spider waits for the current turn to finish and refuses if the session has active subagents or background jobs. To move a session that is already on a box, run `spider roam relocate <session> <machine>` from the Mac.
+Ask an agent running on the Mac to move itself. The agent calls the `spider` tool with `{"action":"control","command":"move-self","to":"<alias>"}`. Spider waits for the current turn to finish and refuses if the session has active subagents or background jobs.
+
+If the session has never moved before, interactive Pi must be the program Herdr started in the pane. A Pi you started from a shell in the pane does not qualify. If your session does not qualify, close Pi and run `spider roam relocate <session> <machine>` from the Mac. Use the same command from the Mac to move a session that is already on a box.
 
 A session started directly on a box joins roaming as a participant when its folder's stores were linked by an earlier arrival. In any other folder, the session runs locally outside roaming and cannot move. For that local session, Pi shows one notice per start. To roam from an unlinked folder, start the session on the hub and move it to the box.
 

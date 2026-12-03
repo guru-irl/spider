@@ -148,15 +148,26 @@ function isDead(pid) {
 	try { process.kill(pid, 0); return false; }
 	catch (e) { return e.code === 'ESRCH'; }
 }
-function prune(packages, key, prior, current, changed) {
+function prune(packages, key, prior, temp, quarantine, changed) {
 	let count = 0;
-	const keep = new Set([path.join(packages, key), prior]);
+	const keep = new Set([path.join(packages, key), prior, temp, quarantine]);
 	const cutoff = Date.now() - 10 * 60 * 1000;
 	const dev = safeDir(packages).dev;
 	for (const name of fs.readdirSync(packages)) {
 		const tmp = /^\.tmp-[a-f0-9]{64}-(\d+)-[a-f0-9-]{36}$/.exec(name);
 		const dir = path.join(packages, name);
-		if (keep.has(dir) || dir === current || (!tmp && (!changed || !HEX.test(name)))) continue;
+		if (keep.has(dir)) continue;
+		if (/^\.quarantine-[a-f0-9]{64}-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name)) {
+			try {
+				const s = exists(dir);
+				if (!s) continue;
+				if (s.isDirectory()) removeTree(dir, dev);
+				else fs.unlinkSync(dir);
+				count++;
+			} catch { /* Leave unsafe or unremovable quarantines for inspection. */ }
+			continue;
+		}
+		if (!tmp && (!changed || !HEX.test(name))) continue;
 		const s = exists(dir);
 		if (!s?.isDirectory() || !safeStat(s) || s.dev !== dev) continue;
 		if (tmp && (s.mtimeMs >= cutoff || !isDead(Number(tmp[1])))) continue;
@@ -197,9 +208,10 @@ async function main() {
 		return await verified.withPanePackageLock(root, 'publish', async () => {
 			const existing = exists(dir);
 			const reused = verify(dir, frame);
+			let quarantine = null;
 			if (reused) repairLink(dir, modules);
 			else {
-				const quarantine = existing ? path.join(packages, '.quarantine-' + key + '-' + randomUUID()) : null;
+				if (existing) quarantine = path.join(packages, '.quarantine-' + key + '-' + randomUUID());
 				if (quarantine) fs.renameSync(dir, quarantine); // Rename the entry itself, including an invalid symlink.
 				try { fs.renameSync(temp, dir); published = true; }
 				catch (error) {
@@ -220,7 +232,7 @@ async function main() {
 			const pruned = await verified.withPanePackageLock(root, 'registry', async current => {
 				if (current !== dir) fail('pane-package-stage-failed');
 				const changed = (!reused && !existing) || prior !== dir;
-				return prune(packages, key, prior, temp, changed);
+				return prune(packages, key, prior, temp, quarantine, changed);
 			});
 			return { ok: true, packageKey: key, endpointDigest: frame.endpointDigest, reused, pruned };
 		});

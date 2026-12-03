@@ -625,6 +625,16 @@ async function openNegotiatedHold(f: Awaited<ReturnType<typeof negotiatedFixture
   return { held, poll };
 }
 
+it("delivers using the machine ID when the local alias is not a valid link label", async () => {
+  const f = await negotiatedFixture();
+  configure(f.box, { acceptFrom: [{ machineId: f.hub.id, alias: "desk\u200b.invalid" }] });
+  await openNegotiatedHold(f);
+  expect(await f.local(f.delivery(f.hubPin, f.boxPin, "unsafe-alias")))
+    .toMatchObject({ outcome: { kind: "socket_delivered", id: "unsafe-alias" } });
+  expect(await f.received()).toEqual([{ id: "unsafe-alias", origin: f.hub.id }]);
+  f.active.abort();
+});
+
 it("the box ignores a claimed alias and never admits replay after replacement", async () => {
   const f = await negotiatedFixture();
   await openNegotiatedHold(f);

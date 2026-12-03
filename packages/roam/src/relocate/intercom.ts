@@ -822,8 +822,8 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     let peer: Peer | undefined;
     try { peer = route(); } catch { return refuse("invalid-config"); }
     if (!peer) return refuse("unauthorized");
-    // A receiving box resolves the ID against its own table. Keep the
-    // required wire label stable for boxes running the previous release.
+    // New boxes resolve the ID against their own table. Previous-release
+    // boxes display this machine ID until they update.
     const originLabel = intercomPeerLabel(fromMachineId, origin ? peer.alias : undefined);
     if (!label(originLabel)) return refuse("invalid-config");
     const endpoints = op.kind === "deliver" ? [op.from, op.target] : [op.from];

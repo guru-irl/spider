@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { RelayPeer } from "@spider/intercom/relay-protocol";
+import { label } from "@spider/intercom/roam-link-identifiers";
 import { readPeer } from "../config";
 import type { Peer, RoamConfig } from "../contracts";
 import { loadHerdrConfig } from "../host-config";
@@ -118,7 +119,7 @@ export function sameIntercomRoute(a: Peer, b: Peer): boolean {
 
 /** Display the local peer alias, or the machine ID if it has no usable alias. */
 export function intercomPeerLabel(machineId: string, alias?: string): string {
-  return alias && alias.toLowerCase() !== "hub" ? alias : machineId;
+  return label(alias) && alias.toLowerCase() !== "hub" ? alias : machineId;
 }
 
 /** A box uses its persisted hub identity, not legacy relay labels or reach. */

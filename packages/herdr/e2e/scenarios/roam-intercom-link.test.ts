@@ -18,6 +18,15 @@ import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 
 const qualified = ({ alias, name }: LinkEndpoint) => `${alias}/${name}`;
+async function viewerLabel(source: LinkEndpoint, viewer: LinkEndpoint): Promise<string> {
+  const routes = JSON.parse(await readFile(join(viewer.root, 'roam', 'intercom-v0.json'), 'utf8')) as {
+    sendTo: { machineId: string; alias: string }[]; acceptFrom: { machineId: string; alias: string }[];
+  };
+  const peer = [...routes.sendTo, ...routes.acceptFrom].find(row => row.machineId === source.machineId);
+  if (!peer) throw new Error(`Missing viewer route for ${source.machineId}`);
+  expect(peer.alias.toLowerCase()).not.toBe('hub');
+  return peer.alias;
+}
 const remoteEntries = async (target: LinkEndpoint, text: string) => (await transcript(target.file))
   .filter(entry => entry.customType === 'intercom_message' && entry.details?.message?.content.text === text);
 
@@ -33,8 +42,10 @@ async function send(suite: Suite, source: LinkEndpoint, target: LinkEndpoint, ma
   expect(receipts[0].details?.message).toMatchObject({ id, content: { text: body } });
   if (remote) {
     expect(result.details.path).toBe('negotiated link');
-    expect(receipts[0].details?.from).toMatchObject({ remote: true, machineAlias: source.alias, machineId: source.machineId });
-    expect(receipts[0].content).toContain(`machine=${JSON.stringify(source.alias)}`);
+    const label = await viewerLabel(source, target);
+    expect(receipts[0].details?.from).toMatchObject({ remote: true, machineAlias: label, machineId: source.machineId });
+    expect(receipts[0].details?.from).not.toMatchObject({ machineAlias: 'hub' });
+    expect(receipts[0].content).toContain(`machine=${JSON.stringify(label)}`);
     expect(receipts[0].content).toContain('not from the user');
   }
   return id;
@@ -50,14 +61,16 @@ async function askAndReply(suite: Suite, asker: LinkEndpoint, recipient: LinkEnd
       ask.then(result => { throw new Error(`Ask returned before the recipient received it: ${JSON.stringify(result.details)}`); })]);
   } finally { waiting.abort(); }
   expect(received).toHaveLength(1);
-  expect(received[0].details?.from).toMatchObject({ remote: true, machineAlias: asker.alias, machineId: asker.machineId });
+  const askerLabel = await viewerLabel(asker, recipient);
+  expect(received[0].details?.from).toMatchObject({ remote: true, machineAlias: askerLabel, machineId: asker.machineId });
+  expect(received[0].details?.from).not.toMatchObject({ machineAlias: 'hub' });
   const askId = received[0].details!.message!.id;
   expect(received[0].details!.message!.linkAsk).toBe(true);
   const reply = await runLinkTool(suite, recipient.pi, `${marker}-reply`, { action: 'reply', replyTo: askId, message: answer });
   expect(reply.details).toMatchObject({ delivered: true, delivery: 'socket_delivered', replyTo: askId, messageId: expect.any(String) });
   const result = await ask;
   expect(result.details).toMatchObject({ delivery: 'replied', messageId: askId, replyId: reply.details.messageId });
-  expect(result.content[0].text).toContain(`${recipient.alias}/${recipient.id}`);
+  expect(result.content[0].text).toContain(`${await viewerLabel(recipient, asker)}/${recipient.id}`);
   expect(result.content[0].text).toContain(`\n| ${answer}`);
   expect(await receiptsById(asker, String(reply.details.messageId))).toEqual([]);
   expect(await receiptsById(recipient, askId)).toHaveLength(1);

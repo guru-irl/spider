@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { constants, openSync, writeSync, fsyncSync, closeSync, renameSync, watchFile, unwatchFile, type Stats } from "node:fs";
+import { constants, openSync, writeSync, fsyncSync, closeSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { privateDirectory } from "./staging";
 import { assertTestConfigPath } from "@spider/db-core";
@@ -15,9 +15,16 @@ export function signalHubRestoration(root: string, config: Pick<RoamConfig, "ena
 }
 export function observeHubRestoration(root: string, listener: () => void, enabled: () => boolean, interval = 1000): () => void {
   const path = marker(root);
-  const onChange = (current: Stats, prior: Stats) => {
-    if (current.ino && (current.ino !== prior.ino || current.mtimeMs !== prior.mtimeMs) && enabled()) listener();
+  const identity = () => {
+    try { const { ino, mtimeMs } = statSync(path); return { ino, mtimeMs }; }
+    catch { return undefined; }
   };
-  watchFile(path, { persistent: false, interval }, onChange);
-  return () => unwatchFile(path, onChange);
+  let prior = identity();
+  const timer = setInterval(() => {
+    const current = identity();
+    if (current && (current.ino !== prior?.ino || current.mtimeMs !== prior?.mtimeMs) && enabled()) listener();
+    prior = current;
+  }, interval);
+  timer.unref();
+  return () => clearInterval(timer);
 }

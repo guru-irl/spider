@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import nodeFs, { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, delimiter } from "node:path";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as liveness from "../../../herdr/src/client/liveness";
@@ -226,6 +227,26 @@ describe("v0 local runtime",()=>{
    expect(f.launches).toHaveLength(1);
    expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
   } finally { expire?.(); await started; }
+ });
+ it("starts after the checkout import even when no file notice arrives", async () => {
+  const {f,local,placement,sessionRow,importSession} = await launchGateFixture();
+  expect(await local.activate(f.home,placement)).toEqual({ok:true,value:undefined});
+  const waiting = deferred();
+  let expire: (() => void) | undefined;
+  f.options.limits = {...f.options.limits, readyMs:5_000};
+  f.options.clock = { ...readyClock, later(ms, fn) { expire = fn; waiting.resolve(); return readyClock.later(ms, fn); } };
+  // File notices are best effort. On macOS a watch starts only when the event loop next polls.
+  const silent = vi.spyOn(nodeFs, "watch").mockImplementation((() => Object.assign(new EventEmitter(), { close() {} })) as unknown as typeof nodeFs.watch);
+  syncBuiltinESMExports();
+  const started = local.start(f.home,placement,{ waitForSessionRow:true });
+  try {
+   expect(await Promise.race([started, waiting.promise])).toBeUndefined();
+   expect(f.launches).toHaveLength(0);
+   await importSession();
+   expect(await started).toEqual({ok:true,value:{terminal:"core:t"}});
+   expect(f.launches).toHaveLength(1);
+   expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
+  } finally { expire?.(); await started; silent.mockRestore(); syncBuiltinESMExports(); }
  });
  it("starts a session returned to the origin on the first attempt when its row is already there", async () => {
   const {f,local,placement,project,sessionRow} = await launchGateFixture("returned");

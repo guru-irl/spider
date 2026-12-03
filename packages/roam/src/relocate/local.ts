@@ -591,6 +591,10 @@ function waitForReadyRetry(clock: Clock, time: ReadinessDeadline): Promise<void>
 
 // The importer can run in another process. File notifications prompt a fresh
 // SQLite read; they are not themselves proof that an import committed.
+// Notices can also be lost: macOS registers a watch only when the event loop
+// next polls and re-arms it after each event, so a commit in either gap sends
+// nothing. A slow timer re-reads the row as well.
+const CHECKOUT_ROW_RECHECK_MS = 250;
 function waitForCheckoutRow(file: string, signal: AbortSignal, read: () => V0Result<void> | undefined): Promise<V0Result<void> | undefined> {
   const directory = dirname(file);
   try { if (realpathSync(directory) !== directory) return Promise.resolve(undefined); }
@@ -599,8 +603,10 @@ function waitForCheckoutRow(file: string, signal: AbortSignal, read: () => V0Res
     const name = basename(file), names = [name, `${name}-wal`, `${name}-journal`];
     const files = new Map<string, ReturnType<typeof watch>>();
     let folder: ReturnType<typeof watch> | undefined, closed = false;
+    let recheck: ReturnType<typeof setInterval> | undefined;
     function close() {
       closed = true;
+      clearInterval(recheck);
       signal.removeEventListener("abort", abort);
       folder?.close();
       for (const watcher of files.values()) watcher.close();
@@ -636,6 +642,7 @@ function waitForCheckoutRow(file: string, signal: AbortSignal, read: () => V0Res
     } catch { /* The individual watches or the start deadline still apply. */ }
     for (const name of names) arm(name);
     check(); // Cover a commit between the first read and watch registration.
+    if (!closed) { recheck = setInterval(check, CHECKOUT_ROW_RECHECK_MS); recheck.unref(); }
   });
 }
 

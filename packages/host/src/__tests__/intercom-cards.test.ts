@@ -1,4 +1,4 @@
-import { Theme } from "@earendil-works/pi-coding-agent";
+import { Theme, ToolExecutionComponent, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { colorToHex, parseColor, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
@@ -403,6 +403,71 @@ it.each([
   for (const width of [40, 80]) {
     expect(component.render(width).every((line: string) => visibleWidth(line) <= width)).toBe(true);
   }
+});
+
+function registeredCard(): ToolDefinition {
+  let tool!: ToolDefinition;
+  const pi = withIntercomCards({ registerTool(value: ToolDefinition) { tool = value; } } as ExtensionAPI,
+    () => "text", "desk.invalid");
+  pi.registerTool({ name: "intercom" } as ToolDefinition);
+  return tool;
+}
+
+it.each([
+  { action: "send", text: "Message sent to legacy-id", machine: null, name: "lark", display: "Message sent to lark" },
+  { action: "send", text: "Sent to legacy-id (broker accepted the message).", machine: "relay.invalid", name: "tern", display: "Sent to relay.invalid/tern (broker accepted the message)." },
+  { action: "send", text: "Reply sent to legacy-id (inferred from pending ask)", machine: null, name: "lark", display: "Reply sent to lark (inferred from pending ask)" },
+  { action: "reply", text: "Reply sent to legacy-id", machine: null, name: "lark", display: "Reply sent to lark" },
+  { action: "ask", text: "**Reply from legacy-id:**\nMessage sent to legacy-id", machine: "relay.invalid", name: null, display: "Reply from relay.invalid/12345678:\n   Message sent to legacy-id" },
+])("names the resolved target in $text", ({ action, text, machine, name, display }) => {
+  const value = { content: [{ type: "text", text }], details: { target: { machine, name, id: "12345678-9abc" } } };
+  const before = structuredClone(value);
+  expect(result(registeredCard(), value, action)).toBe(`✓  ${display}`);
+  expect(value).toEqual(before);
+});
+
+it("leaves the legacy receipt alone when target metadata is absent or invalid", () => {
+  const tool = registeredCard();
+  const content = [{ type: "text", text: "Message sent to legacy-id" }];
+  const valid = { machine: null, name: "lark", id: "12345678-9abc" };
+  for (const target of [undefined, [], { name: "lark" }, { ...valid, id: 1 }, { ...valid, id: "" },
+    { ...valid, machine: "relay\u009b" }, { ...valid, name: "bad\nname" }, { ...valid, id: "123\t45678" }]) {
+    expect(result(tool, { content, details: { target } }, "send")).toBe("✓  Message sent to legacy-id");
+  }
+});
+
+it("renders literal target names without interpreting encoded address text", () => {
+  const tool = registeredCard();
+  const value = { content: [{ type: "text" as const, text: "Sent to legacy-id (broker accepted the message)." }],
+    details: { target: { machine: "relay.invalid", name: "%1B%20/tern", id: "12345678-9abc" } } };
+  const row = tool.renderResult!(value, { isPartial: false, expanded: false }, pillTheme,
+    { args: { action: "send" }, isError: false, expanded: false } as never).render(160)[0];
+  expect(unstyled(row)).toBe("✓  Sent to relay.invalid/ %1B%20/tern  (broker accepted the message).");
+});
+
+it("redraws a Pi tool row once for a resolved target without duplicating its receipt", async () => {
+  const tool = registeredCard();
+  const args = { action: "send", to: "relay.invalid/legacy-id" };
+  const requestRender = vi.fn();
+  // Use Pi's real call/result lifecycle, with a plain theme and no terminal.
+  const row = new ToolExecutionComponent("intercom", "target-test", args, {}, {
+    renderShell: "self",
+    renderCall: (args, _theme, ctx) => tool.renderCall!(args, plain as unknown as Theme, ctx),
+    renderResult: (value, options, _theme, ctx) => tool.renderResult!(value, options, plain as unknown as Theme, ctx),
+  }, { requestRender } as ConstructorParameters<typeof ToolExecutionComponent>[5], "/project");
+  expect(row.render(160)).toContain("◆  intercom · send → relay.invalid/legacy-id");
+  const value = { content: [{ type: "text" as const, text: "Sent to old.invalid/legacy-id (broker accepted the message)." }],
+    details: { target: { machine: "relay.invalid", name: "tern", id: "12345678-9abc" } } };
+  row.updateResult(value);
+  await Promise.resolve();
+  const expected = ["", "◆  intercom · send → relay.invalid/tern", "✓  Sent to relay.invalid/tern (broker accepted the message)."];
+  expect(row.render(160)).toEqual(expected);
+  expect(requestRender).toHaveBeenCalledTimes(1);
+  row.updateResult(structuredClone(value));
+  row.setExpanded(true);
+  await Promise.resolve();
+  expect(row.render(160)).toEqual(expected);
+  expect(requestRender).toHaveBeenCalledTimes(1);
 });
 
 it.each(["list", "list-cwd"])("paints %s rows using the self accent and preserving the visible labels", async action => {

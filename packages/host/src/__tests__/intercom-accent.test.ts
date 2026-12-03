@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionCommandContext, MessageRenderer, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionChannel, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
 import type { ClientMessage, LocalSessionInfo, RemoteSessionInfo } from "@spider/intercom/types";
+import { parseColor } from "@earendil-works/pi-tui";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
@@ -108,6 +109,25 @@ it("paints calls, lists, and receipts from the live roster, then drops the tint 
     registration.onEvent({ type: "session_left", sessionId: sender.id });
     expect(roster.accent(sender.id)).toBeUndefined();
   } finally { roster.dispose(); }
+});
+
+it.each([
+  { machine: null, ink: accent, tint: "#45273a" },
+  { machine: "relay.invalid", ink: "#d6acff", tint: "#3c3246" },
+])("paints the resolved target in both rows (machine: $machine)", ({ machine, ink, tint }) => {
+  let tool!: ToolDefinition;
+  const pi = withIntercomCards({ registerTool(value: ToolDefinition) { tool = value; } } as ExtensionAPI,
+    () => "text", "desk.invalid", undefined, ({ id }) => id === local.id ? accent : undefined);
+  pi.registerTool({ name: "intercom" } as ToolDefinition);
+  const args = { action: "send", to: "typed-id" };
+  const context = { args, state: {}, invalidate() {}, expanded: false, isError: false } as never;
+  const value = { content: [{ type: "text" as const, text: "Message sent to typed-id" }],
+    details: { target: { machine, name: "reviewer", id: local.id } } };
+  const receipt = tool.renderResult!(value, { expanded: false, isPartial: false }, theme, context).render(160)[0];
+  const header = tool.renderCall!(args, theme, context).render(160)[0];
+  const pill = theme.style(" reviewer ", { fg: parseColor(tint), bg: parseColor(ink), italic: true, inverse: true });
+  expect(header).toContain((machine ? theme.fg("muted", `${machine}/`) : "") + pill);
+  expect(receipt).toContain((machine ? theme.fg("text", `${machine}/`) : "") + pill);
 });
 
 it("advertises the saved accent and sends one presence update for /color", async () => {

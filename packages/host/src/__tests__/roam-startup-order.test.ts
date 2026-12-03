@@ -1,7 +1,7 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { accentFixtureTheme } from './fixtures/accent-theme';
 import { afterEach, expect, it, vi } from "vitest";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -87,14 +87,14 @@ it("blocked startup calls no reaper usage trigger feed or organism", async () =>
   const globalVersion = global.raw.pragma("data_version", { simple: true }) as number;
   const worktreeVersion = worktree.raw.pragma("data_version", { simple: true }) as number;
   const hooks = new Map<string, Array<(event: any, ctx: any) => unknown>>();
-  const commands = new Map<string, { handler(args: string, ctx: unknown): unknown }>(), notices: string[] = [], sent: unknown[] = [];
+  const commands = new Map<string, { handler(args: string, ctx: unknown): unknown }>(), notices: string[] = [], levels: string[] = [], sent: unknown[] = [];
   const pi = {
     on(name: string, handler: (event: any, ctx: any) => unknown) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; },
     registerTool() {}, registerCommand(name: string, command: { handler(args: string, ctx: unknown): unknown }) { commands.set(name, command); },
     registerShortcut() {}, registerMessageRenderer() {}, registerEntryRenderer() {},
     sendMessage(message: unknown) { sent.push(message); }, sendUserMessage() {}, appendEntry() { trace.startupCalls.push("trigger"); },
   };
-  const ctx = { cwd, mode: "tui", hasUI: true, ui: { theme: accentFixtureTheme(), setWidget() {}, notify(text: string) { notices.push(text); } }, abort() {}, isIdle: () => true,
+  const ctx = { cwd, mode: "tui", hasUI: true, ui: { theme: accentFixtureTheme(), setWidget() {}, notify(text: string, level: string) { notices.push(text); levels.push(level); } }, abort() {}, isIdle: () => true,
     sessionManager: { getSessionId: () => "session-1", getSessionFile: () => file, getSessionName: () => null, getEntries: () => [], getBranch: () => [], getLeafId: () => null } };
   vi.spyOn(HostEmbeddingRuntime.prototype, "start").mockImplementation(() => { trace.startupCalls.push("embedding"); });
   const createPorts = admission.createAdmissionPorts;
@@ -109,10 +109,18 @@ it("blocked startup calls no reaper usage trigger feed or organism", async () =>
   const fingerprint = () => files.map(file => existsSync(file) ? createHash("sha256").update(readFileSync(file)).digest("hex") : null);
   const beforeDoctor = fingerprint();
   await commands.get("spider")!.handler("roam doctor", ctx);
-  expect(notices.join("\n")).toMatch(/legacy-upgrade-unverified.*identity unavailable/i);
-  notices.length = 0;
+  expect(notices).toEqual(["Roaming is disabled.\n"]);
+  expect(notices.join("\n")).not.toContain("legacy-upgrade-");
+  expect(levels).toEqual(["info"]);
+  notices.length = levels.length = 0;
   await commands.get("doctor")!.handler("", ctx);
-  expect(notices.join("\n")).toMatch(/legacy-upgrade-unverified.*identity unavailable/i);
+  expect(notices).toEqual(["Roaming is disabled.\n"]);
+  expect(notices.join("\n")).not.toContain("legacy-upgrade-");
+  expect(levels).toEqual(["info"]);
+  const doctor = spawnSync(process.execPath, [resolve("dist/roam/cli.mjs"), "roam", "doctor"], { encoding: "utf8" });
+  expect(doctor.status, doctor.stderr).toBe(0);
+  expect(doctor.stdout).toBe("Roaming is disabled.\n");
+  expect(doctor.stderr).toBe("");
   expect(sent).toEqual([]);
   expect(fingerprint()).toEqual(beforeDoctor);
   const session = worktree.prepare("SELECT reason FROM sessions WHERE id = ?").get("session-1") as { reason: string };

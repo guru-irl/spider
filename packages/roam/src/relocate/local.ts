@@ -914,7 +914,10 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         if (!checked?.ok) return checked ?? first;
         return await launch(time);
       } finally { time.close(); }
-    } catch { return refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
+    } catch (error) {
+      if (mode && placement.version !== 1) throw error;
+      return refusal("start-pending","The launch reply is pending; retry without starting another copy.");
+    }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {
     if (options.cutover?.sessionBlockers[id]) return refusal("legacy-record-unconverted", "The saved local session records must be settled or converted first.");

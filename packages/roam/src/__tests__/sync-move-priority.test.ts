@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { Operation, Transport } from "../contracts";
+import { loadPeerState } from "../peer-state";
 import { acquireTransferLease } from "../staging";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
@@ -176,6 +179,7 @@ it.each(["refusal", "deadline"] as const)("waits for the started exchange and re
   await busy.entered;
   const second = secondAdapter.sync(BOX);
   await vi.advanceTimersByTimeAsync(0);
+  expect(started).toEqual(["first"]);
   const move = moveAdapter.syncMoveCuts(f.peers[0], "pull", [cut]);
   let rejected: unknown;
   void move.catch(error => { rejected = error; });
@@ -183,7 +187,7 @@ it.each(["refusal", "deadline"] as const)("waits for the started exchange and re
   expect(started).toEqual(["first"]);
   busy.release();
   await first;
-  await vi.advanceTimersByTimeAsync(0);
+  await moving.entered;
   expect(started).toEqual(["first", "move"]);
   if (failure === "deadline") {
     await vi.advanceTimersByTimeAsync(f.config.limits.transferMs);
@@ -212,11 +216,7 @@ it("publishes a global batch while background sync holds all regular artifact sl
   };
   const background = sync.sync(BOX);
   await heldRead.entered;
-  const move = sync.syncGlobal(f.peers[1]);
-  void move.catch(() => {});
-  await vi.advanceTimersByTimeAsync(0);
-  expect(f.calls.some(({ machine, operation }) => machine === BOX2 && operation.kind === "inventory")).toBe(true);
-  await move;
+  await sync.syncGlobal(f.peers[1]);
   const ids = "SELECT uuid FROM global_memory ORDER BY uuid";
   expect(hub.prepare(ids).all()).toEqual([{ uuid: HUB }, { uuid: BOX2 }]);
   expect(movingBox.prepare(ids).all()).toEqual([{ uuid: HUB }, { uuid: BOX2 }]);
@@ -236,5 +236,60 @@ it("publishes a global batch through a regular slot when the move lease is held"
   try {
     await sync.syncGlobal(f.peers[0]);
     expect(movingBox.prepare("SELECT uuid FROM global_memory").all()).toEqual([{ uuid: HUB }]);
+  } finally { release?.(); }
+});
+
+it("lets a second move start while the first waits for its own busy peer", async () => {
+  const { f, sync: makeSync, gate } = fixture([BOX, BOX2]);
+  const sync = makeSync(), busy = gate(), other = gate();
+  const started: string[] = [];
+  f.hook((peer, op) => {
+    if (op.kind !== "inventory" || op.args.storeKey !== "global") return;
+    started.push(peer.machineId);
+    if (started.length === 1) return busy.wait();
+    if (peer.machineId === BOX2) return other.wait();
+  });
+  const background = sync.sync(BOX);
+  await busy.entered;
+  const waiting = sync.syncGlobal(f.peers[0]);
+  void waiting.catch(() => {});
+  const unrelated = sync.syncGlobal(f.peers[1]);
+  void unrelated.catch(() => {});
+  await other.entered;
+  expect(started).toEqual([BOX, BOX2]);
+  other.release();
+  await unrelated;
+  busy.release();
+  await Promise.all([background, waiting]);
+  expect(started).toEqual([BOX, BOX2, BOX]);
+});
+
+it("discards a superseded push while a background lease holds the regular slot", async () => {
+  const { f, sync: makeSync } = fixture([BOX]);
+  f.config.limits.peerConcurrency = 1;
+  const sync = makeSync(), remote = f.remotes.get(BOX)!;
+  const hub = f.global.db;
+  hub.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','fixture',1)").run(HUB);
+
+  // Refuse the delivery before the agent sees the import, leaving a staged push without a receipt.
+  f.hook((_peer, op) => { if (op.kind === "import") throw new Error("import not delivered"); });
+  await expect(sync.syncGlobal(f.peers[0])).rejects.toMatchObject({ code: 3 });
+  f.hook(null);
+  const pending = () => loadPeerState(hub, BOX, f.config.limits.targetBatchBytes).pending;
+  const abandoned = pending()["push:global"];
+  const abandonedFile = abandoned.batch!.file;
+  expect(existsSync(abandonedFile)).toBe(true);
+
+  // Apply the same changes under a different batch ID, so the receiver's cursor
+  // advances without a receipt for the abandoned push.
+  const replacement = await f.stores.export("global", 0, f.config.limits.targetBatchBytes, randomUUID());
+  await remote.stores.accept("global", replacement);
+  const release = acquireTransferLease(f.root, BOX2, f.config.limits.peerConcurrency);
+  expect(release).not.toBeNull();
+  try {
+    await sync.syncGlobal(f.peers[0]);
+    expect(pending()).toEqual({});
+    expect(existsSync(abandonedFile)).toBe(false);
+    expect(remote.global.db.prepare("SELECT uuid FROM global_memory").all()).toEqual([{ uuid: HUB }]);
   } finally { release?.(); }
 });

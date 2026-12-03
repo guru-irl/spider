@@ -213,7 +213,10 @@ async function main() {
 			const prior = await verified.withPanePackageLock(root, 'registry', async current => current);
 			const endpoint = await import(pathToFileURL(path.join(dir, ENDPOINT)).href);
 			try { await endpoint.stagePaneEndpointInstallation(root, dir); }
-			catch { fail('pane-package-stage-failed'); }
+			catch (error) {
+				if (error?.code === 'lock-occupied') throw error;
+				fail('pane-package-stage-failed');
+			}
 			const pruned = await verified.withPanePackageLock(root, 'registry', async current => {
 				if (current !== dir) fail('pane-package-stage-failed');
 				const changed = (!reused && !existing) || prior !== dir;

@@ -55,8 +55,9 @@ export function parsePanePackageHeader(value: unknown): PanePackageHeader {
   return header;
 }
 
-export async function readPanePackage(packageRoot: string): Promise<PanePackage> {
+export async function readPanePackage(packageRoot: string, openFile: typeof open = open): Promise<PanePackage> {
   const handles: FileHandle[] = [];
+  const identities: { dev: bigint; ino: bigint; size: bigint }[] = [];
   try {
     const root = await realpath(packageRoot);
     for (const part of ['dist', 'dist/herdr']) if (!(await lstat(join(root, part))).isDirectory()) throw invalidSource();
@@ -64,13 +65,15 @@ export async function readPanePackage(packageRoot: string): Promise<PanePackage>
     let bodySize = 0;
     const files: PanePackageFile[] = [];
     for (const path of PANE_PACKAGE_PATHS) {
-      const handle = await open(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const handle = await openFile(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       handles.push(handle);
-      const info = await handle.stat();
-      if (!info.isFile() || !Number.isSafeInteger(info.size) || info.size < 0) throw invalidSource();
-      bodySize += info.size;
+      const info = await handle.stat({ bigint: true });
+      const size = Number(info.size);
+      if (!info.isFile() || !Number.isSafeInteger(size) || size < 0) throw invalidSource();
+      bodySize += size;
       if (bodySize > PANE_PACKAGE_LIMIT - 4) throw tooLarge();
-      files.push({ path, size: info.size, sha256: EMPTY_DIGEST });
+      identities.push(info);
+      files.push({ path, size, sha256: EMPTY_DIGEST });
     }
     const header: PanePackageHeader = { version: 1, packageKey: EMPTY_DIGEST, files };
     // Digest fields have fixed widths. Reserve the exact header size before reading bodies.
@@ -91,6 +94,12 @@ export async function readPanePackage(packageRoot: string): Promise<PanePackage>
       if ((await handle.read(extra, 0, 1, null)).bytesRead) throw invalidSource();
       file.sha256 = hash(body);
       offset += body.length;
+    }
+    // A rename can replace a pathname while its open handle still reads old bytes.
+    for (const [index, file] of files.entries()) {
+      const current = await lstat(join(root, file.path), { bigint: true });
+      const opened = identities[index];
+      if (current.dev !== opened.dev || current.ino !== opened.ino || current.size !== opened.size) throw invalidSource();
     }
     header.packageKey = panePackageKey(files);
     stdin.write(JSON.stringify(header), 4, headerSize, 'utf8');

@@ -13,11 +13,11 @@ export function paneText(value: unknown, empty = false): string {
   if (typeof value !== 'string' || (!empty && !value) || /[\x00-\x1f\x7f-\x9f]/.test(value) || Buffer.byteLength(value) > 16384) return invalid('Invalid pane text');
   return value;
 }
-function paneDisplayName(value: unknown): string {
-  if (typeof value !== 'string') return invalid('Invalid pane text');
+function paneDisplayName(value: unknown, empty = false): string {
+  if (typeof value !== 'string' || (!empty && value === '')) return invalid('Invalid pane text');
   return paneText(cleanDisplayName(value), true);
 }
-const machineLabel = (value: unknown) => paneDisplayName(value) || '(unknown machine)';
+const machineLabel = (value: unknown, empty = false) => paneDisplayName(value, empty) || '(unknown machine)';
 export function paneId(value: unknown): string {
   const id = paneText(value); if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id) || id === '.' || id === '..') return invalid('Invalid pane identifier'); return id;
 }
@@ -63,7 +63,7 @@ export function parsePaneTerminal(value: unknown): PaneTerminalFacts {
   // Changing /color must not invalidate an already-bound presentation.
   const { [HERDR_LABELS.sessionAccent]: _accent, ...identityLabels } = terminal.labels;
   return { terminal, currentCwd: foreground?.cwd == null ? null : panePath(foreground.cwd), createdMs: paneNumber(raw.created_ms),
-    title: raw.title == null ? '' : paneDisplayName(raw.title), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels };
+    title: raw.title == null ? '' : paneDisplayName(raw.title, true), app: raw.app == null ? null : paneText(raw.app), status: terminal.status?.state ?? null, identityLabels };
 }
 export function parseMachineChoices(value: unknown, configured: readonly string[], local: CoreIdentity): MachineChoice[] {
   const coreId = paneId(local.coreId) as CoreId;
@@ -76,7 +76,7 @@ export function parseMachineChoices(value: unknown, configured: readonly string[
     return { name, aliases, state, coreId: row.id == null ? null : paneId(row.id) as CoreId, machineId: row.machine_id == null && row.machineId == null ? null : paneId(row.machine_id ?? row.machineId) };
   });
   for (const machine of machines) if (machine.state === 'connected' && machine.coreId === null) invalid('Connected machine has no core identity');
-  const choices: MachineChoice[] = [{ key: coreId, alias: null, label: machineLabel(localMachineLabel()), coreId, machineId: null, state: 'connected' }];
+  const choices: MachineChoice[] = [{ key: coreId, alias: null, label: machineLabel(localMachineLabel(), true), coreId, machineId: null, state: 'connected' }];
   const keys = new Set<string>([coreId]);
   for (const configuredKey of configured) {
     const key = paneText(configuredKey); if (keys.has(key)) return invalid('Duplicate machine key'); keys.add(key);
@@ -244,7 +244,7 @@ export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   for (const [key, value] of Object.entries(object(r.targetFacts))) {
     if (!key.includes('/')) return invalid('Facts key must be core-qualified'); paneAddress(key);
     const f = paneRecord(value, ['terminal', 'currentCwd', 'createdMs', 'title', 'app', 'status', 'identityLabels']);
-    targetFacts[key] = { terminal: summary(f.terminal), currentCwd: nullable(f.currentCwd, panePath), createdMs: paneNumber(f.createdMs), title: paneDisplayName(f.title), app: nullable(f.app, paneText), status: nullable(f.status, paneText), identityLabels: labels(f.identityLabels) };
+    targetFacts[key] = { terminal: summary(f.terminal), currentCwd: nullable(f.currentCwd, panePath), createdMs: paneNumber(f.createdMs), title: paneDisplayName(f.title, true), app: nullable(f.app, paneText), status: nullable(f.status, paneText), identityLabels: labels(f.identityLabels) };
   }
   const complete = bool(r.complete), omittedRows = paneNumber(r.omittedRows);
   if (complete && omittedRows !== 0) return invalid('Complete display snapshot cannot omit rows');

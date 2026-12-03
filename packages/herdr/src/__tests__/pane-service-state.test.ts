@@ -66,7 +66,7 @@ it.each([
   ['an invalid session ID', { ...homes, 'bad/id': home }],
   ['an unexpected value key', { ...homes, other: { ...home, extra: true } }],
   ['an empty machine name', { ...homes, other: { ...home, machine: '' } }],
-  ['a machine name with a control character', { ...homes, other: { ...home, machine: 'bad\u0085name' } }],
+  ['a machine name with a control character', { ...homes, other: { ...home, machine: 'bad\u0085name.invalid' } }],
   ['an oversized UTF-8 machine name', { ...homes, other: { ...home, machine: 'é'.repeat(8193) } }],
   ['a non-string core ID', { ...homes, other: { ...home, coreId: 1 } }],
   ['an invalid core ID', { ...homes, other: { ...home, coreId: 'c'.repeat(257) } }],

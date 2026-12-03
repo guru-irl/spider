@@ -92,7 +92,7 @@ const notification = v => {
     && shape(v.action, { kind: one(['focus-owner']), sessionId: str, address: str })
     && v.action.sessionId === v.sessionId && v.action.address === v.ownerAddress;
 };
-function utf8Size(text) {
+export function utf8Size(text) {
   let bytes = 0;
   for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);

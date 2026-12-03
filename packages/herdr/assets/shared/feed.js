@@ -5,6 +5,8 @@ export const FEED_REFRESH_MS = 5_000;
 const displayIgnorable = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u{e0000}-\u{e007f}]/u;
 const displaySeparator = /[\t\n\v\f\r\p{Zl}\p{Zp}]/u;
 const pictographic = /\p{Extended_Pictographic}/u;
+// Generated from Unicode 16.0.0 with Python unicodedata.combining(ch) == 9 (Virama).
+const virama = /[\u094d\u09cd\u0a4d\u0acd\u0b4d\u0bcd\u0c4d\u0ccd\u0d3b-\u0d3c\u0d4d\u0dca\u0e3a\u0eba\u0f84\u1039-\u103a\u1714-\u1715\u1734\u17d2\u1a60\u1b44\u1baa-\u1bab\u1bf2-\u1bf3\u2d7f\ua806\ua82c\ua8c4\ua953\ua9c0\uaaf6\uabed\u{10a3f}\u{11046}\u{11070}\u{1107f}\u{110b9}\u{11133}-\u{11134}\u{111c0}\u{11235}\u{112ea}\u{1134d}\u{113ce}-\u{113d0}\u{11442}\u{114c2}\u{115bf}\u{1163f}\u{116b6}\u{1172b}\u{11839}\u{1193d}-\u{1193e}\u{119e0}\u{11a34}\u{11a47}\u{11a99}\u{11c3f}\u{11d44}-\u{11d45}\u{11d97}\u{11f41}-\u{11f42}\u{1612f}]/u;
 const nonAsciiLetterOrMark = /^(?![\x00-\x7f])[\p{L}\p{M}]$/u;
 const variationSelector = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
 const emojiTag = /[\u{e0020}-\u{e007e}]/u;
@@ -25,6 +27,7 @@ export function cleanDisplayName(name) {
     if (!displayIgnorable.test(point)) kept.push(point);
     else if (last !== i - 1) continue; // An exception needs an immediately preceding kept character.
     else if (variationSelector.test(point) && !variationSelector.test(prev)) kept.push(point);
+    else if ((point === '\u200d' || point === '\u200c') && virama.test(prev)) kept.push(point);
     else if (point === '\u200d' && pictographic.test(next) && (pictographic.test(prev)
       || (prev === '\ufe0f' || /\p{Emoji_Modifier}/u.test(prev)) && pictographic.test(points[i - 2] ?? ''))) kept.push(point);
     else if (point === '\u200c' && nonAsciiLetterOrMark.test(prev) && nonAsciiLetterOrMark.test(next)

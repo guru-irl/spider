@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import * as fs from 'node:fs/promises';
-import { afterEach, expect, test, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
 import { mkdir, readFile, writeFile, rm, readdir, stat } from 'node:fs/promises';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { readJournal } from '../../../herdr/src/setup/backup.js';
@@ -30,7 +31,7 @@ expect.addEqualityTesters([(left: unknown, right: unknown) => {
 }]);
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
-  return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
+  return { ...actual, execFileSync: vi.fn((...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args)) };
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); for (const name of ['rename', 'link', 'mkdir'] as const) vi.mocked(fs[name]).mockImplementation(realFs[name] as never); });
 
@@ -58,6 +59,22 @@ test('cross-machine helper digests affect the setup fingerprint', async () => {
   await writeFile(path, JSON.stringify(manifest));
   const changed = await f.parts.preflight(f.request);
   expect(changed.fingerprint).not.toBe(first.fingerprint);
+});
+
+test('rejects different bytes offered for the same staged path', async () => {
+  const f = await releaseFixture('0.1.16', { startCores: false, localOnly: true });
+  const exec = vi.mocked(execFileSync);
+  const fallback = exec.getMockImplementation()!;
+  onTestFinished(() => { exec.mockReset(); });
+  exec.mockImplementation((...args) =>
+    args[0] === f.request.config.app.binary && Array.isArray(args[1]) && args[1][0] === '--version'
+      ? 'herdr-app 0.1.16\n' : fallback(...args));
+  const shared = join(f.root, 'packages/herdr/assets/agents/shared');
+  await mkdir(shared);
+  await writeFile(join(shared, 'feed.js'), 'export const alternate = true;\n');
+  const context = { ...f.context, modProps: [...f.context.modProps, ...['picker', 'toast', 'agent-machine-menu'].map(name => ({ directory: join(f.h.directories.app, 'mods', `spider-${name}`), props: { ...f.context.modProps[0]!.props, modId: `spider-${name}` } }))] };
+  const path = join(f.h.directories.app, 'mods/spider-agents/shared/feed.js');
+  await expect(f.parts.stageLook(f.request, context, 'export')).rejects.toMatchObject({ code: 'duplicate-install-path', message: expect.stringContaining(path) });
 });
 
 test.each(['pane/actions.js', 'pane/machine.js', 'machines/actions.js', 'machines/picker.js'])('B refuses altered helper %s before staging', async helper => {

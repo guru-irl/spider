@@ -133,7 +133,7 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows proxy move progress
     const pill = byId(draw(), 'spider-machine-pill');
     expect.soft(texts(pill)).toEqual([label]);
     expect(pill.events.on_click).toBeUndefined();
-    expect(pill.events.on_hover).toBeUndefined();
+    expect(pill.styles.hover).toBeUndefined();
     expect(pill.styles.cursor_pointer).toBeUndefined();
     return pill;
   };

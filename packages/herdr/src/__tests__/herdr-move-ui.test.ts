@@ -186,7 +186,7 @@ async function remoteRowPopup(kind: 'console' | 'remote', placed: boolean, conne
   const spaces: { id: string; name: string; machine: string | null; tabs: { id: string; name: string }[] }[] = [{ id: 's0', name: 'Local', machine: null, tabs: [{ id: 't0', name: 'Local tab' }, { id: 't2', name: 'Local target' }] }];
   if (!withoutSpace) spaces.push({ id: 'alpha.invalid/s1', name: 'Remote', machine: 'alpha.invalid', tabs: [{ id: 'alpha.invalid/t1', name: 'Current' }, { id: 'alpha.invalid/t2', name: 'Target' }] });
   const ui = await popup({ modId: 'spider-agents', nodePath: 'node', cliPath: 'cli', appBinary: 'app', feedRoot: '/fixture/feed', overlay: 'overlay', labelContract: HerdrLabelContract,
-    moveMenu: { kind, key, terminal, action: { kind: 'ipc', descriptor: { version: 1, sessionId: 'owner', generation: 'gen', ...feed.ipc } } } }, {
+    moveMenu: { kind, key, terminal } }, {
     spaces: () => spaces, panes: () => pane ? [pane] : [], terminals: () => [
       { address: terminal, labels, state: 'live' },
       ...(kind === 'remote' && placed ? [{ address: observer, state: 'live', labels: { 'spider.kind': 'remote-observer', 'spider.job': 'job', 'spider.session': 'owner' } }] : []),
@@ -221,10 +221,11 @@ it.each(['alpha.invalid', 'core-remote'])('routes a job on %s through its local 
   }
   byId(root, 'move-kill').events.on_click({}, ui.cx);
   await ui.drain();
-  const argv = panelIpcArgv('node', 'cli',
-    { version: 1, sessionId: 'owner', generation: 'gen', address: 'socket', capabilityFile: 'cap' },
-    { op: 'killJob', jobId: 'job', generation: 'gen' });
-  expect(ui.commands).toContainEqual([argv[0], argv.slice(1)]);
+  const [, argv] = ui.commands.find(([binary]: [string, unknown]) => binary === 'node')!;
+  expect(JSON.parse(argv[argv.indexOf('--descriptor') + 1])).toEqual({
+    version: 1, sessionId: 'owner', generation: 'gen', address: 'socket', capabilityFile: 'cap',
+  });
+  expect(JSON.parse(argv[argv.indexOf('--request') + 1])).toEqual({ op: 'killJob', jobId: 'job', generation: 'gen' });
 });
 
 it('does not resolve a feed owner for remote viewers, sessions or plain terminals', () => {

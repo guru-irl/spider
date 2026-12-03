@@ -70,8 +70,7 @@ test('setup stages the popup and absolute local CLI configuration with the exist
   const files = await planPaneModFiles({ assetsRoot, appHome: '/fixture/agent-machine-test', nodePath: config.nodePath, cliPath: '/fixture/herdr-cli.mjs',
     roamCliPath: config.roamCliPath, modIds: ['spider-machine-picker', 'spider-agent-machine-menu'], fonts: config.fonts });
   const installed = files.filter(({ path }) => path.includes('/spider-agent-machine-menu/'));
-  expect(installed.map(({ path }) => path.split('/').at(-1)).sort()).toEqual(['config.json', 'feed.js', 'machine.js', 'main.js', 'mod.json', 'roam-actions.js']);
-  expect(installed.find(({ path }) => path.endsWith('/shared/feed.js'))?.bytes.toString()).toBe(readFileSync(`${assetsRoot}/shared/feed.js`, 'utf8'));
+  expect(installed.map(({ path }) => path.split('/').at(-1)).sort()).toEqual(['config.json', 'machine.js', 'main.js', 'mod.json', 'roam-actions.js']);
   const settings = installed.find(({ path }) => path.endsWith('/config.json'))!;
   expect(settings.mode).toBe(0o600);
   expect(JSON.parse(settings.bytes.toString())).toEqual(config);

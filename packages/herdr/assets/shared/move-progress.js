@@ -78,9 +78,11 @@ function recovery(record, fallback) {
 }
 function namedOwner(record, name) {
   if (typeof name !== 'string') return null;
-  const label = cleanDisplayName(name).replace(/[\u2028\u2029]/g, ' ').trim();
-  if (label === record.sessionId || label === record.requestId || label === record.moveId) return null;
-  return label.slice(0, 100) || null;
+  const label = cleanDisplayName(name);
+  const isId = value => value === record.sessionId || value === record.requestId || value === record.moveId;
+  if (isId(label.trim())) return null;
+  const bounded = cleanDisplayName([...label].slice(0, 100).join('')).trim();
+  return bounded && !isId(bounded) ? bounded : null;
 }
 
 function displayMove(record, name, now, platform) {

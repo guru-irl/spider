@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { posix, win32 } from 'node:path';
+import { cleanDisplayName } from '../../assets/shared/feed.js';
 import { HERDR_LABELS } from '../contracts.js';
 import { localMachineLabel } from '../machine-label.js';
 import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
@@ -14,8 +15,7 @@ export function paneText(value: unknown, empty = false): string {
 }
 function paneDisplayName(value: unknown): string {
   if (typeof value !== 'string') return invalid('Invalid pane text');
-  // Preserve joiners and emoji tag sequences.
-  return paneText(value.replace(/(?![\u200c\u200d\u{e0020}-\u{e007f}])[\p{Cc}\p{Cf}]/gu, ''), true);
+  return paneText(cleanDisplayName(value), true);
 }
 const machineLabel = (value: unknown) => paneDisplayName(value) || '(unknown machine)';
 export function paneId(value: unknown): string {

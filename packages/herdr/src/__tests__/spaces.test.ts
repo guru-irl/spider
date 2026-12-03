@@ -658,6 +658,78 @@ it.each([['hand-moved', true], ['setup-owned', false]] as const)(
   },
 );
 
+it.each(['absent', 'finished'] as const)(
+  'refuses to close an unplaced %s terminal held by a different live session', async state => {
+    await addSession('one', 'First');
+    const initial = await setupSpaces(config, ports);
+    const [placement] = initial.tabs;
+    layout.spaces[0].tabs = [];
+    probes.set(initial.launched[0].pid, { kind: 'absent' });
+    const terminalState = ports.terminalState!;
+    ports.terminalState = async tab => tab.terminal === placement.terminal ? state : terminalState(tab);
+    probes.set(900, { kind: 'live', startIdentity: 'different-owner' });
+    await ports.processInventory.presence.record({ pid: 900, startIdentity: 'different-owner', kind: 'top-level', sessionId: 'other' as SessionId, sessionFile: null, sessionName: 'Other', hcAddress: placement.terminal });
+    const path = join(ports.journalRoot, 'spaces.json');
+    const before = await readFile(path, 'utf8');
+    const beforeJournal = JSON.parse(before);
+
+    await expect(setupSpaces(config, ports)).rejects.toMatchObject({ code: 'tab-owner-conflict' });
+    const after = await readFile(path, 'utf8');
+    const journal = JSON.parse(after);
+    expect(journal.tabs[0].sessions[0].manuallyClosed).not.toBe(true);
+    expect(journal.retired ?? []).toEqual(beforeJournal.retired ?? []);
+    expect(after).toBe(before);
+    expect(writers).toEqual(['one']);
+  },
+);
+
+it('leaves a pane closed by hand when the core retains its finished terminal', async () => {
+  await addSession('one', 'First');
+  const initial = await setupSpaces(config, ports);
+  const [placement] = initial.tabs;
+  layout.spaces[0].tabs = [];
+  probes.set(initial.launched[0].pid, { kind: 'absent' });
+  const terminalState = ports.terminalState!;
+  ports.terminalState = async tab => tab.terminal === placement.terminal ? 'finished' : terminalState(tab);
+  const notices: string[] = []; ports.reportLayout = message => notices.push(message);
+
+  expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs: [] });
+  expect(notices).toEqual(['Session "First" was closed by hand, so setup leaves it closed. Remove it from the spaces config or reopen it yourself.']);
+  const journal = JSON.parse(await readFile(join(ports.journalRoot, 'spaces.json'), 'utf8'));
+  expect(journal.retired).toEqual([placement]);
+  expect((await readCutoverRecovery(ports.journalRoot)).closedEntries).toMatchObject([{ placement }]);
+
+  expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs: [] });
+  expect(layout.spaces[0].tabs).toEqual([]);
+  expect(writers).toEqual(['one']);
+});
+
+it.each(['pane still visible', 'session resumed elsewhere'] as const)(
+  'leaves a finished terminal recorded with the %s', async situation => {
+    const file = await addSession('one', 'First');
+    const initial = await setupSpaces(config, ports);
+    const [placement] = initial.tabs;
+    probes.set(initial.launched[0].pid, { kind: 'absent' });
+    const terminalState = ports.terminalState!;
+    ports.terminalState = async tab => tab.terminal === placement.terminal ? 'finished' : terminalState(tab);
+    if (situation === 'session resumed elsewhere') {
+      layout.spaces[0].tabs = [];
+      probes.set(900, { kind: 'live', startIdentity: 'resumed' });
+      await ports.processInventory.presence.record({ pid: 900, startIdentity: 'resumed', sessionId: 'one' as SessionId, sessionFile: file, sessionName: 'First', kind: 'top-level', hcAddress: null });
+    }
+    const before = structuredClone(layout);
+    const notices: string[] = []; ports.reportLayout = message => notices.push(message);
+
+    expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs: [placement], stopped: [{ sessionId: 'one', terminal: placement.terminal }] });
+    expect(notices).toEqual([`Session "First" isn't running in terminal ${placement.terminal}, so setup left it as it is.`]);
+    const recovery = await readCutoverRecovery(ports.journalRoot, layout, config, ports);
+    expect(recovery.entries).toMatchObject([{ placement, notRunning: true }]);
+    expect(recovery.closedEntries).toBeUndefined();
+    expect(layout).toEqual(before);
+    expect(writers).toEqual(['one']);
+  },
+);
+
 it.each(['uncertain session', 'unknown recorded process'] as const)(
   'fails closed for an absent terminal with %s', async reason => {
     const file = await addSession('one', 'First');

@@ -1,4 +1,4 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { AgentSessionEvent, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { BAND_GLYPHS, bindHalfBox, bindToolCardShell, edgeInk, halfEdge, icon, isHalfEdge, isImageRow, joinToolCards, statusIcon, stripRow, type IconStyle } from "@spider/ui";
 import type { InputBandHost } from "./index.js";
@@ -38,6 +38,95 @@ function field(value: unknown, key: string): unknown {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
 }
 
+type NoticePill = { label: string; detail: string; color: "error" | "warning"; glyph: "noticeError" | "noticeTruncated" };
+const errorPill = (detail: string): NoticePill => ({ label: "error", detail, color: "error", glyph: "noticeError" });
+
+function renderNoticePill(theme: Theme, style: IconStyle, pill: NoticePill): string {
+  const title = style === "nerd" ? `${icon(style, pill.glyph)} ${pill.label}` : pill.label;
+  return renderHighlightPill(theme, pill.color, title) + " " + theme.fg("text", pill.detail);
+}
+
+function renderAbortNotice(theme: Theme, detail: string, style?: IconStyle): string {
+  const prefix = style === undefined ? "" : statusIcon(piTheme(theme, style), "fail") + " ";
+  return prefix + theme.fg("error", detail);
+}
+
+const COMPACTION_PATCH = Symbol.for("spider.transcript.compaction-notice");
+type CompactionMode = {
+  chatContainer?: Container;
+  outputPad?: number;
+  handleEvent(event: AgentSessionEvent): Promise<void>;
+  [COMPACTION_PATCH]?: CompactionSlot;
+};
+type CompactionSlot = { current?: { options: Options } };
+
+function installCompactionNotices(host: InputBandHost, options: Options): () => void {
+  const prototype = host.InteractiveMode?.prototype as unknown as CompactionMode | undefined;
+  const { Spacer, Text } = host;
+  if (!prototype || !Spacer || !Text || typeof prototype.handleEvent !== "function" ||
+    !Object.getOwnPropertyDescriptor(prototype, "handleEvent")?.writable) return () => {};
+  if (!Object.hasOwn(prototype, COMPACTION_PATCH)) {
+    const native = prototype.handleEvent;
+    const slot: CompactionSlot = {};
+    Object.defineProperty(prototype, COMPACTION_PATCH, { value: slot });
+    prototype.handleEvent = function (event) {
+      const current = slot.current;
+      if (!current || event.type !== "compaction_end" || event.result !== undefined) return native.call(this, event);
+      const children = this.chatContainer?.children;
+      const manual = event.reason === "manual";
+      const padding = manual ? this.outputPad : 1;
+      if (!Array.isArray(children) || typeof padding !== "number" || !Number.isInteger(padding) || padding < 0) return native.call(this, event);
+      let detail: string;
+      if (event.aborted) {
+        if (!manual || event.errorMessage !== undefined) return native.call(this, event);
+        detail = "Compaction cancelled";
+      } else {
+        const prefix = manual ? "Compaction failed: " : event.reason === "threshold" ? "Auto-compaction failed: " :
+          event.reason === "overflow" ? "Context overflow recovery failed: " : undefined;
+        if (!prefix || typeof event.errorMessage !== "string" || !event.errorMessage.startsWith(prefix) ||
+          !event.errorMessage.slice(prefix.length).trim()) return native.call(this, event);
+        detail = event.errorMessage;
+      }
+      const pill = event.aborted ? undefined : errorPill(detail);
+      const before = children.length;
+      // Let Pi add the spacer and message, restore Escape, and flush its queue.
+      // Only decorate the two children this event just appended.
+      return Promise.resolve(native.call(this, event)).then(() => {
+        if (slot.current !== current || this.chatContainer?.children !== children || children.length !== before + 2) return;
+        const [spacer, notice] = [children[before], children[before + 1]];
+        if (!(spacer instanceof Spacer) || field(spacer, "lines") !== 1 || !(notice instanceof Text) ||
+          notice.constructor.name !== "ThemedText" || field(notice, "paddingX") !== padding || field(notice, "paddingY") !== 0 ||
+          field(notice, "customBgFn") !== undefined || Object.hasOwn(notice, "render")) return;
+        const build = field(notice, "build");
+        if (typeof build !== "function") return;
+        try {
+          const original = build.call(notice);
+          const expected = manual ? `Error: ${detail}` : detail;
+          if (typeof original !== "string" || stripTerminalSequences(original) !== stripTerminalSequences(expected)) return;
+          const stock = notice.render;
+          const styled = new Text("", padding, 0);
+          notice.render = width => {
+            const opts = slot.current?.options;
+            if (opts) {
+              try {
+                const theme = opts.theme(), style = opts.iconStyle();
+                styled.setText(pill ? renderNoticePill(theme, style, pill) :
+                  renderAbortNotice(theme, detail, style === "text" ? undefined : style));
+                return styled.render(width);
+              } catch { /* An unsupported theme keeps Pi's own line. */ }
+            }
+            return stock.call(notice, width);
+          };
+        } catch { /* An unsupported component keeps Pi's own line. */ }
+      });
+    };
+  }
+  const slot = prototype[COMPACTION_PATCH]!;
+  const current = { options };
+  slot.current = current;
+  return () => { if (slot.current === current) slot.current = undefined; };
+}
+
 export function renderSentBand({ width, rows, colors, bar, caret, osc }: {
   width: number; rows: string[]; colors: { bg: string; ink: string };
   bar(glyph: string): string; caret: string; osc: boolean;
@@ -52,7 +141,7 @@ export function renderSentBand({ width, rows, colors, bar, caret, osc }: {
 }
 
 export function installTranscriptBands(host: InputBandHost, options: Options): () => void {
-  const off: Array<() => void> = [];
+  const off: Array<() => void> = [installCompactionNotices(host, options)];
   off.push(patch(host.AssistantMessageComponent?.prototype, options, function (render, width, opts) {
     const message = field(this, "lastMessage") as { role?: string; content?: { type?: string }[]; stopReason?: string; errorMessage?: string } | undefined;
     const content = field(this, "contentContainer") as Container | undefined;
@@ -64,7 +153,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
       typeof padding !== "number" || !Number.isInteger(padding) || padding < 0 || !host.Spacer || !host.Text) return render.call(this, width);
     const hasTools = message.content.some(block => block.type === "toolCall");
     let original: string;
-    let pill: { label: string; detail: string; color: "error" | "warning"; glyph: "noticeError" | "noticeTruncated" } | undefined;
+    let pill: NoticePill | undefined;
     if (message.stopReason === "length") {
       original = "Response was truncated before completion.";
       pill = { label: "truncated", detail: "The reply hit the length limit.", color: "warning", glyph: "noticeTruncated" };
@@ -73,7 +162,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
     } else if (!hasTools && message.stopReason === "error") {
       const detail = message.errorMessage || "Unknown error";
       original = `Error: ${detail}`;
-      pill = { label: "error", detail, color: "error", glyph: "noticeError" };
+      pill = errorPill(detail);
     } else return render.call(this, width);
     const children = content.children;
     const notice = children.at(-1), spacer = children.at(-2);
@@ -81,13 +170,7 @@ export function installTranscriptBands(host: InputBandHost, options: Options): (
       field(notice, "paddingX") !== padding || field(notice, "paddingY") !== 0 || field(notice, "customBgFn") !== undefined ||
       typeof field(notice, "text") !== "string" || stripTerminalSequences(field(notice, "text") as string) !== stripTerminalSequences(original)) return render.call(this, width);
     const current = opts.theme(), style = opts.iconStyle();
-    let line: string;
-    if (pill) {
-      const title = style === "nerd" ? `${icon(style, pill.glyph)} ${pill.label}` : pill.label;
-      line = renderHighlightPill(current, pill.color, title) + " " + current.fg("text", pill.detail);
-    } else {
-      line = statusIcon(piTheme(current, style), "fail") + " " + current.fg("error", original);
-    }
+    const line = pill ? renderNoticePill(current, style, pill) : renderAbortNotice(current, original, style);
     children[children.length - 1] = new host.Text(line, padding, 0);
     try { return render.call(this, width); } finally { children[children.length - 1] = notice; }
   }));

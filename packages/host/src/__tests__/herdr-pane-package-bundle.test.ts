@@ -75,7 +75,7 @@ printf '%s\\n' '{"version":"0.1.22","core":{"id":"fixture-core"}}'
   const install = async (modules: string) => {
     calls.push('installer');
     const result = await run([process.execPath, '-e', PANE_PACKAGE_INSTALLER, root, packageKey], {
-      stdin: pkg.stdin, modules, timeoutMs: 60_000, maxBytes: 4096,
+      stdin: pkg.stdin, modules, timeoutMs: 20_000, maxBytes: 4096,
     });
     expect(result.status, result.stderr).toBe(0);
     return JSON.parse(result.stdout.toString('utf8'));
@@ -97,7 +97,8 @@ printf '%s\\n' '{"version":"0.1.22","core":{"id":"fixture-core"}}'
   const list = { version: 1, op: 'list', cursor: null } as const;
   const page = { version: 1, op: 'list', page: { version: 1, rows: [], next: null, complete: true } };
   const handshake = { version: 1, op: 'handshake', protocol: 1, buildDigest: digest } as const;
-  const raw = (value: typeof list | typeof handshake) => run([process.execPath, '-e', PANE_ENDPOINT_BOOTSTRAP, digest, '1', JSON.stringify(value)], {
+  const renewViewers = { version: 1, op: 'renew-viewers', leases: [] } as const;
+  const raw = (value: typeof list | typeof handshake | typeof renewViewers) => run([process.execPath, '-e', PANE_ENDPOINT_BOOTSTRAP, digest, '1', JSON.stringify(value)], {
     timeoutMs: 5000, maxBytes: 4096,
   });
   expect(await install(releaseA.modules)).toEqual({ ok: true, packageKey, endpointDigest: digest, reused: false, pruned: 0 });
@@ -108,14 +109,23 @@ printf '%s\\n' '{"version":"0.1.22","core":{"id":"fixture-core"}}'
   expect(calls).toEqual(['installer', 'handshake', 'list']);
 
   const inode = (await stat(join(pushed, 'dist/herdr/pane-endpoint.mjs'))).ino;
+  // A dangling package link must not let the proof use the checkout's modules.
+  for (const name of ['better-sqlite3', 'sqlite-vec']) {
+    const fallback = join(root, 'node_modules', name);
+    await mkdir(fallback, { recursive: true });
+    await writeFile(join(fallback, 'package.json'), JSON.stringify({ main: './index.js' }));
+    await writeFile(join(fallback, 'index.js'), `throw new Error(${JSON.stringify(`Unexpected parent dependency: ${name}`)});\n`);
+  }
   await rename(dirname(releaseA.modules), join(root, 'retired-release'));
   const admitted = await raw(handshake);
   expect(admitted.status, admitted.stderr).toBe(0);
   expect(JSON.parse(admitted.stdout.toString('utf8'))).toEqual(handshake);
-  const stale = await raw(list);
-  expect(stale.status).toBe(1);
-  expect(stale.stdout).toHaveLength(0);
-  expect(JSON.parse(stale.stderr)).toEqual({ code: 'pane-endpoint-stale' });
+  for (const value of [list, renewViewers]) {
+    const stale = await raw(value);
+    expect(stale.status, `${value.op}: ${stale.stderr}`).toBe(1);
+    expect(stale.stdout).toHaveLength(0);
+    expect(JSON.parse(stale.stderr)).toEqual({ code: 'pane-endpoint-stale' });
+  }
 
   expect(await install(releaseB.modules)).toEqual({ ok: true, packageKey, endpointDigest: digest, reused: true, pruned: 0 });
   expect(await readlink(join(pushed, 'node_modules'))).toBe(releaseB.modules);

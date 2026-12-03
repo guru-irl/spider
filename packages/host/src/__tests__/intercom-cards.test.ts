@@ -436,6 +436,21 @@ it("leaves the legacy receipt alone when target metadata is absent or invalid", 
   }
 });
 
+const invalidTargetLabels = [
+  { kind: "bidi override", value: "a\u202eb.invalid" },
+  { kind: "bidi isolate", value: "a\u2066b.invalid" },
+  { kind: "zero-width space", value: "a\u200bb.invalid" },
+  { kind: "leading space", value: " fern.invalid" },
+  { kind: "braille blank", value: "\u2800" },
+];
+for (const field of ["name", "machine"] as const) {
+  it.each(invalidTargetLabels)(`leaves the legacy receipt alone for ${field} with $kind`, ({ value }) => {
+    const content = [{ type: "text", text: "Message sent to legacy-id" }];
+    const target = { machine: null, name: "lark", id: "12345678-9abc", [field]: value };
+    expect(result(registeredCard(), { content, details: { target } }, "send")).toBe("✓  Message sent to legacy-id");
+  });
+}
+
 it("renders literal target names without interpreting encoded address text", () => {
   const tool = registeredCard();
   const value = { content: [{ type: "text" as const, text: "Sent to legacy-id (broker accepted the message)." }],

@@ -8,17 +8,20 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { openDb, paths } from '@spider/db-core';
 import { buildViteFixture } from '../../../../scripts/test-fixture-build.js';
-import { observeFeedWriter } from '../../../herdr/src/feed/writer.js';
+import { claimFeedWriter, observeFeedWriter } from '../../../herdr/src/feed/writer.js';
+import { readPaneBinding } from '../../../herdr/src/panes/store.js';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import { createProductionRoamPresentationPorts, type RoamPresentationPorts } from '../herdr/roam-presentations.js';
 import * as paneSocket from '../../../herdr/src/panes/socket.js';
 import { createPaneRuntime, type PaneRuntime } from '../herdr/pane-runtime.js';
+import { handleRemotePaneRequest } from '../herdr/pane-endpoint.js';
+import { capturePaneHandoff } from '../herdr/pane-handoff.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { parsePanePresentation, parsePaneTarget } from '../../../herdr/src/panes/codec.js';
 import { hash, readPrivateJson, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
-import type { HerdrConfig, HcClient, TerminalSummary } from '../../../herdr/src/contracts.js';
+import type { HerdrConfig, HcClient, SessionFeed, TerminalSummary } from '../../../herdr/src/contracts.js';
 import type { PresentedAuxiliaryOptions, PresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliary.js';
 import type { PaneAgentRow, PanePresentation, PaneTerminalFacts } from '../../../herdr/src/panes/types.js';
 import { createRoamPlacement, createRoamPresentationOperations, rememberRoamSlot } from '../../../herdr/src/roam-placement.js';
@@ -47,7 +50,7 @@ vi.mock('../../../herdr/src/client/cli-transport.js', () => ({ invokeCli: vi.fn(
 vi.mock('../../../herdr/src/panes/hc.js', () => ({ readPaneTerminal: (...args: unknown[]) => boundary.facts(...args) }));
 vi.mock('../../../herdr/src/client/liveness.js', () => ({ isCoreAvailable: async () => true }));
 vi.mock('../herdr/bin/pane-endpoint.js', () => ({ createProductionPaneEndpointPorts: () => ({}) }));
-vi.mock('../herdr/pane-endpoint.js', () => ({ handleRemotePaneRequest: async () => ({ version: 1, op: 'list', page: { version: 1, rows: boundary.rows.filter(row => row.target?.coreId === 'core-local'), complete: boundary.localComplete, next: null } }) }));
+vi.mock('../herdr/pane-endpoint.js', () => ({ handleRemotePaneRequest: vi.fn(async () => ({ version: 1, op: 'list', page: { version: 1, rows: boundary.rows.filter(row => row.target?.coreId === 'core-local'), complete: boundary.localComplete, next: null } })) }));
 vi.mock('../herdr/pane-transport.js', () => ({ createPaneRemoteRequest: () => boundary.remote }));
 vi.mock('../../../herdr/src/panes/auxiliary.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../herdr/src/panes/auxiliary.js')>();
@@ -286,6 +289,67 @@ test.each(['live writer', 'different writer generation', 'unavailable terminal']
   await runtime.createService().reconcile();
   expect((await runtime.store.read()).presentations).toEqual([p]);
 });
+
+test.each(['replaced', 'other session', 'other generation', 'other terminal', 'other core incarnation', 'handoff', 'live', 'missing', 'moving home', 'pane handoff'] as const)(
+  'reconciles an old agent on a live terminal with %s evidence', async evidence => {
+    const { root, runtime, hc } = await fixture();
+    const app = installPlacementApp(), native = nativeAgent();
+    const p = parsePanePresentation({ ...native, slot: app.originalFocus, target: { ...native.target,
+      terminalId: 'local-shell', address: 'core-local/local-shell', identityLabels: { 'spider.session': 'session-1' } } });
+    const other = parsePanePresentation({ ...p, id: 'other-agent', target: { ...p.target, sessionId: 'session-2', generation: 'gen-2',
+      identityLabels: { 'spider.session': 'session-2' } } });
+    const terminal = facts(other).terminal, beforeTerminal = structuredClone(terminal);
+    boundary.terminals.set(p.target.terminalId, terminal);
+    boundary.facts.mockResolvedValue(facts(other));
+    boundary.localComplete = false;
+
+    const feedRoot = join(root, 'herdr'), panesRoot = join(feedRoot, 'panes');
+    const { sessionId, generation, terminalId, address } = p.target;
+    const owner = { sessionId: sessionId!, generation: generation!, terminal: { ...await hc.identity(), terminalId, address },
+      cwd: root, sessionFile: null, name: null };
+    await claimFeedWriter(feedRoot, owner);
+    if (evidence !== 'missing') {
+      const feedOwner = { ...owner,
+        sessionId: evidence === 'other session' ? other.target.sessionId! : owner.sessionId,
+        generation: evidence === 'other generation' ? other.target.generation! : owner.generation,
+        terminal: evidence === 'other terminal' ? { ...owner.terminal, terminalId: native.target.terminalId, address: native.target.address }
+          : evidence === 'other core incarnation' ? { ...owner.terminal, socket: join(root, 'different.sock') } : owner.terminal };
+      const feed: SessionFeed = { version: 1, sessionId: feedOwner.sessionId, generation: feedOwner.generation, owner: feedOwner, revision: 2, updatedAt: 1,
+        ...(evidence === 'live' ? { lifecycle: 'live' } : { lifecycle: 'closed', closeReason: evidence === 'handoff' ? 'handoff' : 'replaced' }),
+        placement: null, status: { native: null, effective: null, message: null },
+        runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [],
+        pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null },
+        approvals: [], notifications: [], ipc: null, errors: [] };
+      expect(parseFeed(JSON.stringify(feed))).not.toBeNull();
+      await writePrivateJson(join(feedRoot, 'sessions', owner.sessionId, 'session.json'), feed);
+    }
+    if (evidence === 'moving home') {
+      const db = openDb(join(root, 'spider.db'));
+      try {
+        db.exec('CREATE TABLE session_homes (session_id TEXT PRIMARY KEY, state TEXT)');
+        db.prepare("INSERT INTO session_homes VALUES (?, 'moving')").run(owner.sessionId);
+      } finally { db.close(); }
+    }
+    if (evidence === 'pane handoff') await capturePaneHandoff(panesRoot, p, null, false);
+    const slots = [p, other].map(item => ({ session: item.target.sessionId!, space: item.slot!.space, tab: item.slot!.tab }));
+    await runtime.store.update(state => ({ ...state, presentations: [p, other], slots }));
+    expect(await observeFeedWriter(feedRoot, owner.sessionId)).toMatchObject({ kind: 'alive', generation: owner.generation });
+
+    await runtime.createService().reconcile();
+
+    expect(hc.kill).not.toHaveBeenCalled();
+    expect(hc.rm).not.toHaveBeenCalled();
+    expect(hc.run).not.toHaveBeenCalled();
+    expect(hc.setLabels).not.toHaveBeenCalled();
+    expect(app.command).not.toHaveBeenCalled();
+    expect(vi.mocked(handleRemotePaneRequest).mock.calls.map(([request]) => request.op)).not.toContain('close-session');
+    expect(app.observedDisplay(p.target.terminalId)).toEqual(app.originalFocus);
+    expect(boundary.terminals.get(p.target.terminalId)).toEqual(beforeTerminal);
+    expect(await readPaneBinding(panesRoot, other.id)).toEqual(other);
+    const ended = evidence === 'replaced';
+    expect(await runtime.store.read()).toMatchObject({ presentations: ended ? [other] : [p, other], slots: ended ? [slots[1]] : slots });
+    expect(await readPaneBinding(panesRoot, p.id)).toEqual(ended ? null : p);
+  });
 
 test('a move retains the native agent until its home leaves the source', async () => {
   const { root, runtime } = await fixture();

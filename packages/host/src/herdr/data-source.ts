@@ -31,7 +31,17 @@ export interface HostDataSourceOptions {
   clock(): number;
 }
 const preview = (text: string, limit = 180): string => scrubSecrets(text).text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').slice(0, limit);
-interface OwnedFacts { rows: RunRow[]; total: number; truncated: boolean; todos: SessionFeed['todos']['rows']; approvals: SessionFeed['approvals']; notifications: StoredNotification[] }
+interface RunFacts { rows: RunRow[]; total: number; truncated: boolean }
+interface OwnedFacts { runs: RunFacts; todos: SessionFeed['todos']['rows']; approvals: SessionFeed['approvals']; notifications: StoredNotification[] }
+function feedRuns(owner: Owner, facts: RunFacts): SessionFeed['runs'] {
+  const rows = facts.rows.map((row): SessionFeed['runs']['rows'][number] => ({
+    id: row.id as SessionFeed['runs']['rows'][number]['id'], ownerSessionId: owner.sessionId,
+    name: row.name === null ? null : preview(row.name), status: row.status, childMode: row.child_mode ?? 'print',
+    canSteer: row.status === 'running' && row.child_mode === 'rpc' && Boolean(getChild(owner.sessionId, row.id)?.steer),
+    startedAt: row.started_at, finishedAt: row.ended_at, viewer: null, result: row.result === null ? null : preview(row.result, 2000),
+  }));
+  return { rows, total: facts.total, truncated: facts.truncated };
+}
 interface UsageCache { at: number; period?: ReturnType<typeof computePace>['period']; valueAt?: number; pending: boolean; publishedPending?: boolean; pace?: PaceSummary; monthCost?: SessionMonthCost }
 interface OwnerCache { sessionId: string; readAt: number; dirty: boolean; revision: number; facts: OwnedFacts | null; lastSnapshot?: SessionFeed; usage?: UsageCache }
 export interface HostSessionDataSource extends SessionDataSource { snapshot(owner: Owner, lifecycle?: SessionFeed['lifecycle']): Promise<SessionFeed> }
@@ -95,21 +105,26 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     }
     return cache.usage;
   };
-  const readFacts = (owner: Owner): OwnedFacts => {
+  const readRunDb = <T>(owner: Owner, read: (db: Db) => T): T => {
     const { db } = options.resolveRunDb(owner);
-    let rows: RunRow[]; let total: number; let truncated: boolean; let todos: OwnedFacts['todos']; let notifications: StoredNotification[];
-    try {
-      const limits = options.readConfig(owner).limits;
-      const cutoff = options.clock() - limits.completedHours * 3600000;
-      const retained = "session_id = ? AND status IN ('done', 'failed', 'cancelled') AND ended_at >= ?";
-      const values = db.raw.transaction(() => {
-        const active = new RunStore(db).listActive(owner.sessionId);
-        const completed = db.prepare(`SELECT * FROM runs WHERE ${retained} ORDER BY ended_at DESC, id LIMIT ?`).all(owner.sessionId, cutoff, limits.completedRows) as RunRow[];
-        const count = db.prepare(`SELECT COUNT(*) AS total FROM runs WHERE ${retained}`).get(owner.sessionId, cutoff) as { total: number };
-        return { rows: [...active, ...completed], total: active.length + count.total, truncated: count.total > completed.length, todos: listTodos(db, owner.sessionId).map(todo => ({ ...todo, text: preview(todo.text, 2000), sessionId: owner.sessionId })), notifications: readNotifications(db, owner.sessionId, options.clock()) };
-      })();
-      ({ rows, total, truncated, todos, notifications } = values);
-    } finally { db.close(); }
+    try { return db.raw.transaction(() => read(db))(); }
+    finally { db.close(); }
+  };
+  const readRunFacts = (db: Db, owner: Owner): RunFacts => {
+    const limits = options.readConfig(owner).limits;
+    const cutoff = options.clock() - limits.completedHours * 3600000;
+    const retained = "session_id = ? AND status IN ('done', 'failed', 'cancelled') AND ended_at >= ?";
+    const active = new RunStore(db).listActive(owner.sessionId);
+    const completed = db.prepare(`SELECT * FROM runs WHERE ${retained} ORDER BY ended_at DESC, id LIMIT ?`).all(owner.sessionId, cutoff, limits.completedRows) as RunRow[];
+    const count = db.prepare(`SELECT COUNT(*) AS total FROM runs WHERE ${retained}`).get(owner.sessionId, cutoff) as { total: number };
+    return { rows: [...active, ...completed], total: active.length + count.total, truncated: count.total > completed.length };
+  };
+  const readFacts = (owner: Owner): OwnedFacts => {
+    const facts = readRunDb(owner, db => ({
+      runs: readRunFacts(db, owner),
+      todos: listTodos(db, owner.sessionId).map(todo => ({ ...todo, text: preview(todo.text, 2000), sessionId: owner.sessionId })),
+      notifications: readNotifications(db, owner.sessionId, options.clock()),
+    }));
     const handles = options.openApprovalDbs(owner);
     let approvals: SessionFeed['approvals'];
     try {
@@ -119,7 +134,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       if (repo) approvals.push(...listPendingWithOrigin(repo.db, 'repo', label).map(({ uuid, sessionId, category, content, origin }) => ({ uuid, scope: 'repo' as const, repoKey: repo.repoKey, ownerSessionId: sessionId as Owner['sessionId'] | null, category, preview: preview(content), ...(origin && { origin }) })));
     } finally { handles.global.close(); handles.repo?.db.close(); }
     approvals = [...new Map(approvals.map(row => [JSON.stringify([row.scope, row.repoKey, row.uuid]), row])).values()];
-    return { rows, total, truncated, todos, approvals, notifications };
+    return { ...facts, approvals };
   };
   return {
     subscribe(listener) { if (disposed) return () => {}; listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -131,11 +146,15 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       if (!cache) { cache = { sessionId: owner.sessionId, readAt: now, dirty: true, revision: 0, facts: null }; caches.set(key, cache); }
       if (lifecycle === 'closed') {
         if (!cache.lastSnapshot) throw new Error('No live snapshot to close');
-        return { ...cache.lastSnapshot, lifecycle, ipc: null, revision: ++cache.revision, updatedAt: now };
+        let runs = cache.lastSnapshot.runs;
+        // Child teardown can commit after the last live update.
+        try { runs = feedRuns(owner, readRunDb(owner, db => readRunFacts(db, owner))); }
+        catch { /* A failed run read must not leave the feed live. */ }
+        return { ...cache.lastSnapshot, runs, lifecycle, ipc: null, revision: ++cache.revision, updatedAt: now };
       }
       if (cache.dirty || now - cache.readAt >= 2000 || !cache.facts) { cache.facts = readFacts(owner); cache.readAt = now; cache.dirty = false; }
       const facts = cache.facts;
-      const rows: SessionFeed['runs']['rows'] = facts.rows.map(row => ({ id: row.id as SessionFeed['runs']['rows'][number]['id'], ownerSessionId: owner.sessionId, name: row.name === null ? null : preview(row.name), status: row.status, childMode: row.child_mode ?? 'print', canSteer: row.status === 'running' && row.child_mode === 'rpc' && Boolean(getChild(owner.sessionId, row.id)?.steer), startedAt: row.started_at, finishedAt: row.ended_at, viewer: null, result: row.result === null ? null : preview(row.result, 2000) }));
+      const runs = feedRuns(owner, facts.runs);
       const usage = await accountUsage(owner, cache, now);
       const account = { ...(usage.pace ?? unavailablePace()) };
       const errors: SessionFeed['errors'] = [];
@@ -157,7 +176,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       });
       const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: ++cache.revision, updatedAt: options.clock(), owner,
         placement: live?.placement ?? null, lifecycle: 'live', status: live?.status ?? { native: null, effective: null, message: null },
-        runs: { rows, total: facts.total, truncated: facts.truncated }, todos: { rows: facts.todos.map(row => ({ ...row })), total: facts.todos.length, truncated: false },
+        runs, todos: { rows: facts.todos.map(row => ({ ...row })), total: facts.todos.length, truncated: false },
         triggers: options.scheduler.listTriggers().map(trigger => ({ name: trigger.name, kind: trigger.kind === 'once' ? 'schedule' : 'loop', nextAt: trigger.nextAt, tz: trigger.tz, state: trigger.state, prompt: preview(trigger.prompt, 80) })),
         pace: account, approvals: facts.approvals.map(row => ({ ...row })), notifications, ipc: live?.ipc ?? null, errors, monthCost: { ...(usage.monthCost ?? UNAVAILABLE_COST) },
         ...(needs ? { needs } : {}) };

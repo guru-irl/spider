@@ -2,6 +2,8 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as broker from "@spider/intercom/broker/roam-link-client";
+import * as control from "@spider/roam/relocate/control-socket";
+import type { LinkDispatchOperation } from "@spider/roam/relocate/intercom";
 import { testTmpDir } from "../../../intercom/src/test-support.js";
 import { createHostIntercomLink } from "./intercom-link.js";
 
@@ -48,6 +50,47 @@ it.each(["hub/observer", "HUB/observer", "mac/observer", `${hubId}/hub-session`]
   expect(plan).toMatchObject({ kind: "remote", sessionId: "hub-session" });
   if (plan.kind !== "remote") throw new Error("Expected a negotiated target");
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
+});
+
+it("routes a hub alias on the hub to the enrolled box", async () => {
+  const root = mkdtempSync(join(testTmpDir(), "hub-link-"));
+  onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
+  const agentDir = join(root, "agent");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  mkdirSync(join(root, "herdr"), { mode: 0o700 });
+  const write = (file: string, value: unknown) => writeFileSync(join(root, file), JSON.stringify(value), { mode: 0o600 });
+  const box = { machineId: boxId, alias: "hub", node: process.execPath, pi: "/fixture/pi", cli: "/fixture/cli",
+    core: "/fixture/core", globalRoot: "/fixture/root", agentDir: "/fixture/agent" };
+  write("roam/config.json", { enabled: true, role: "hub", machineId: hubId, hubMachineId: hubId, peers: [box], coreUnit: "fixture.service" });
+  write("roam/machine.json", { machineId: hubId });
+  write("roam/intercom-v0.json", { version: 1, sendTo: [box], acceptFrom: [] });
+  write("herdr/config.json", { mode: "core-only", globalRoot: root, agentDirectory: agentDir, machines: [],
+    core: { binary: process.execPath, config: join(root, "core.toml") }, shellRc: join(root, "shell.rc") });
+  const operations: LinkDispatchOperation[] = [];
+  vi.spyOn(control, "requestV0Read").mockImplementation(async (actualRoot, kind, request) => {
+    expect(actualRoot).toBe(root);
+    if (kind === "intercom-link-generation") {
+      expect(request).toEqual({ machineId: boxId });
+      return "current";
+    }
+    expect(kind).toBe("intercom-link");
+    const op = request as LinkDispatchOperation;
+    operations.push(op);
+    const result = { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId };
+    if (op.kind === "lookup") return { ...result, for: "lookup", outcome: op.selector.by === "id"
+      ? { kind: "refused", code: "no-match" }
+      : { kind: "matches", rows: [{ sessionId: "box-session", name: "observer", endpointEpoch: "box-epoch", pin: { kind: "resident" } }] } };
+    if (op.kind === "deliver") return { ...result, for: "deliver", outcome: { kind: "socket_delivered", id: op.message.id } };
+    throw new Error("Unexpected operation");
+  });
+  const link = createHostIntercomLink(root, { id: "hub-session", address: { sessionId: "hub-session", scopeId: null },
+    endpointEpoch: "hub-epoch", cwd: root, model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 });
+  const plan = await link.prepareLinkTarget("hub/observer");
+  expect(plan).toMatchObject({ kind: "remote", sessionId: "box-session" });
+  if (plan.kind !== "remote") throw new Error("Expected a negotiated target");
+  expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
+  expect(operations.map(op => [op.kind, op.toMachineId])).toEqual([["lookup", boxId], ["lookup", boxId], ["deliver", boxId]]);
 });
 
 it("does not contact the broker for an unrelated machine qualifier", async () => {

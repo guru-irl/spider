@@ -90,11 +90,35 @@ export function listPending(db: Db, scope: MemoryScope): MemoryRecord[] {
   return rows.map((row) => mapRow(scope, row));
 }
 
-export function approvePending(db: Db, scope: MemoryScope, uuid: string): MemoryRecord | null {
-  // Hold the write lock across the status read, cap check and activation.
+/** Origin of the winning row version, independent of the replicated memory body. */
+export function memoryOrigin(db: Db, scope: MemoryScope, uuid: string): string {
+  // Read-only listings may still open stores from before roaming schema 14.
+  if (Number(db.raw.pragma("user_version", { simple: true })) < 14) return "local";
+  const row = db.prepare(`SELECT origin_machine FROM roam_versions
+    WHERE entity = ? AND row_key = ? AND deleted = 0
+      AND origin_machine IS NOT (SELECT machine_id FROM roam_meta WHERE id = 1)`)
+    .get(tableFor(scope), uuid) as { origin_machine: string } | undefined;
+  return row?.origin_machine ?? "local";
+}
+
+export type MemoryApprovalRequester = "agent" | "user";
+
+export class PeerMemoryApprovalError extends Error {
+  constructor(readonly origin: string) {
+    super("Memory from another machine requires user approval.");
+    this.name = "PeerMemoryApprovalError";
+  }
+}
+
+export function approvePending(db: Db, scope: MemoryScope, uuid: string, requester: MemoryApprovalRequester = "agent"): MemoryRecord | null {
+  // Hold the write lock across the status and origin reads, cap check and activation.
   return db.raw.transaction(() => {
     const rec = getMemory(db, scope, uuid);
     if (!rec || rec.status !== "staged") return null;
+    if (requester !== "user") {
+      const origin = memoryOrigin(db, scope, uuid);
+      if (origin !== "local") throw new PeerMemoryApprovalError(origin);
+    }
     // Re-run cap check; MemoryOverflowError propagates ("curate then retry").
     assertWithinCap(db, scope, memoryCharLength(rec.content), DEFAULT_MEMORY_CHAR_CAP, uuid);
     setStatus(db, scope, uuid, "active");

@@ -8,6 +8,7 @@ import { getBinding, openDb, openDbReadOnlyAt, openGlobalReadOnly, openProjectRe
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { readLocal } from "@spider/db-core/roam/local-state";
 import { readLocalIdentity } from "@spider/roam/runtime";
+import { enrolledPeerAlias } from "./machine-alias";
 import { assertBoxEnrollment, createRunningIntentAuthority, participantCaptureInitialized, type ParticipantIntentOwner } from "@spider/roam/session-control";
 import { validateRoamLayout } from "@spider/db-core/roam/layout";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
@@ -731,7 +732,7 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
     },
     machineLabel(machineId) {
       const current = readLocalIdentity(paths.globalRoot);
-      return machineId === current.hubMachineId ? "Mac" : current.peers.find(peer => peer.machineId === machineId)?.alias ?? null;
+      return machineId === current.hubMachineId ? "Mac" : enrolledPeerAlias(current, machineId) ?? null;
     },
     async localMachine() {
       const machine = readMachineIdentity(paths.globalRoot);

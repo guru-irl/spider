@@ -1,5 +1,6 @@
 // packages/host/src/dispatch.ts
 import type { Db, ProjectInfo } from "@spider/db-core";
+import type { MemoryApprovalRequester } from "@spider/memory";
 import type { InjectionSnapshot } from "./injection-snapshot";
 import type { DecisionAccess } from "./decisions/actions";
 
@@ -23,6 +24,7 @@ export interface ActionCtx {
   project: ProjectInfo;      // effective context, independent of the run owner
   sessionId: string;         // pi native session id, verbatim
   toolCallId?: string;       // pi's call identity, never supplied as a tool parameter
+  memoryApprovalRequester?: MemoryApprovalRequester; // Set only by the host entry point.
   decisionAccess?: DecisionAccess; // Native session only, never resolved from tool scope.
   cwd: string;
   injectionCwd?: string;       // host cwd before action-context binding resolution; doctor mirrors the hook

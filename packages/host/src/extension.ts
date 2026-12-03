@@ -58,6 +58,7 @@ import { RETIRED_NOTIFY, dispatch, registerAction as registerGlobalAction, clear
 import { registerSlashCommands } from "./slash";
 import { removeLegacyTools } from "./legacy-removal";
 import { openApprovalSnapshot } from './herdr/memory-review';
+import { listPendingWithOrigin, memoryOriginLabels } from './pending-memory';
 import { registerHooks } from "./hooks";
 import { registerCompaction, type CompactionStatusState } from "./compaction/index.js";
 import { registerCopyButtons, type CopyButtonsHost } from "./copy-buttons/index.js";
@@ -87,6 +88,7 @@ import * as models from "@spider/models";
 import { resolveProject, openGlobal, openGlobalReadOnly, openProject, openRepo, openRepoReadOnly, openProjectReadOnly, paths, readRoamMachineRole, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 import {
   stageWrite, reviewedWrite, recall, listPending, approvePending, rejectPending, forgetMemory,
+  PeerMemoryApprovalError, type MemoryApprovalRequester,
   activeCharTotal, listActive, getReadyEmbedder, resolveEmbedder, startEmbedderSession, stopEmbedder,
   renderRememberResult, renderRecallResult, renderPending, MEMORY_CONSOLIDATE_RENAMED_MESSAGE,
 } from "@spider/memory";
@@ -596,14 +598,20 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
       const db = dbFor(scope, fullCtx);
       switch (args.sub) {
         case "pending": {
-          const recs = listPending(db, scope);
+          const recs = listPendingWithOrigin(db, scope, memoryOriginLabels(fullCtx!.globalDb));
           return { display: renderPending(recs), details: recs };
         }
         case "approve": {
           const uuid = args.uuid as string;
-          const approved = approvePending(db, scope, uuid);
-          if (!approved) return { error: `control memory approve: no staged entry '${uuid}' in scope '${scope}'` };
-          return { details: approved };
+          try {
+            const approved = approvePending(db, scope, uuid, fullCtx?.memoryApprovalRequester ?? "agent");
+            if (!approved) return { error: `control memory approve: no staged entry '${uuid}' in scope '${scope}'` };
+            return { details: approved };
+          } catch (error) {
+            if (!(error instanceof PeerMemoryApprovalError)) throw error;
+            const origin = memoryOriginLabels(fullCtx!.globalDb)(error.origin);
+            return { error: `This memory came from ${origin}. Ask the user to approve it in the memory review.` };
+          }
         }
         case "reject":
           rejectPending(db, scope, args.uuid as string);
@@ -879,6 +887,7 @@ export function buildActionCtx(
 
 async function dispatchWithDoctorSnapshot(
   pi: PiToolAPI, params: SpiderArgs, ctx: unknown, ownedActions: ReadonlyMap<string, ActionHandler>,
+  memoryApprovalRequester: MemoryApprovalRequester,
   onPartial?: (text: string) => void, signal?: AbortSignal, onSessionProject?: (project: ProjectInfo) => void, toolCallId?: string,
   decisions?: ReturnType<typeof registerDecisionSessions>,
   queueNotification?: (sessionId: string) => void,
@@ -1004,6 +1013,7 @@ async function dispatchWithDoctorSnapshot(
       ...buildActionCtx(pi, params, sessionId, cwdOf(ctx), onPartial,
         (ctx as { modelRegistry?: unknown })?.modelRegistry, signal, parentModelOf(ctx)),
       toolCallId,
+      memoryApprovalRequester,
       parentSessionFile: params.action === "run"
         ? (ctx as Partial<ExtensionContext> | undefined)?.sessionManager?.getSessionFile?.() : undefined,
       sessionDirectory: params.action === "import"
@@ -1358,7 +1368,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
 
   registerSlashCommands(pi as any, {
     run: (a, ctx) =>
-      dispatchWithDoctorSnapshot(pi, a as SpiderArgs, ctx, ownedActions) as Promise<{
+      dispatchWithDoctorSnapshot(pi, a as SpiderArgs, ctx, ownedActions, "user") as Promise<{
         content: string;
         details?: unknown;
       }>,
@@ -1533,7 +1543,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // Reuse only this call's non-explicit resolution, never a prior binding or cwd.
       let sessionProject: ProjectInfo | undefined;
       try {
-        r = await dispatchWithDoctorSnapshot(pi, args as SpiderArgs, ctx, ownedActions, onPartial, abortSignal, project => { sessionProject = project; }, toolCallId, decisions, queueDecisionNotice);
+        r = await dispatchWithDoctorSnapshot(pi, args as SpiderArgs, ctx, ownedActions, "agent", onPartial, abortSignal, project => { sessionProject = project; }, toolCallId, decisions, queueDecisionNotice);
       } catch (error) {
         if (args.on !== undefined && (error instanceof HerdrError || error instanceof RemoteRuntimeError)) {
           const detail = error instanceof HerdrError ? error : new HerdrError(error.code, error.message);

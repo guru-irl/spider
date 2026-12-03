@@ -144,7 +144,7 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
     hc: options.hc ?? (async (args: string[]) => { calls.push(['hc', args]); return { code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [] }) }; }),
     watchFolder: () => { let finish!: (paths: string[]) => void; const promise: any = new Promise(resolve => { finish = resolve; }); promise.cancel = () => { calls.push(['cancelWatch']); finish([]); }; state.watch = promise; calls.push(['watch']); return promise; },
     nextCommand: () => new Promise(resolve => { state.command = resolve; }),
-    exec: async (command: string, args: string[]) => { calls.push(['exec', command, args]); if (args.includes('panes')) return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'complete', reason: 'presented', presentation: null } }) }; const request = JSON.parse(args[args.indexOf('--request') + 1]);
+    exec: async (command: string, args: string[]) => { calls.push(['exec', command, args]); if (args[1] === 'memory') return state.memoryReply(args.slice(2)); if (args.includes('panes')) return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'complete', reason: 'presented', presentation: null } }) }; const request = JSON.parse(args[args.indexOf('--request') + 1]);
       return state.reply ? state.reply(request) : { code: 0, stdout: JSON.stringify({ ok: true, op: request.op, ...(request.op === 'openSession' ? { terminal: 'owner' } : { viewer: 'viewer' }) }) }; },
   };
   const createFeedReader = () => ({ read: async () => { calls.push(['read']); if (state.readGate) await state.readGate; if (state.failRead) throw new Error('offline');
@@ -159,6 +159,30 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
 }
 function flatten(root: any): any[] { return root && typeof root === 'object' ? [root, ...(root.items ?? []).flatMap(flatten)] : []; }
 function byId(root: any, id: string): any { return flatten(root).find(item => item.styles?.id?.[0] === id); }
+
+it('labels the received memory in the approval view without labeling local memory', async ({ onTestFinished }) => {
+  const h = panelHost();
+  onTestFinished(async () => { await h.drain(); await h.view.close(); });
+  const local = { uuid: 'local', scope: 'global', repoKey: null, ownerSessionId: null, category: 'insight', preview: 'Local note' };
+  const peer = { ...local, uuid: 'peer', preview: 'Received note', origin: 'box-preview.invalid' };
+  h.state.feeds[0].approvals = [local, peer];
+  h.state.memoryReply = (args: string[]) => {
+    expect(args).toEqual(['pending']);
+    return { code: 0, stdout: JSON.stringify({ ok: true, op: 'pending', items: [
+      { ...local, content: 'Local note', createdAt: 1 },
+      { ...peer, content: 'Received note', createdAt: 2, origin: 'box-a.invalid' },
+    ], unavailable: [] }) };
+  };
+  await h.ready; await h.drain();
+  const text = (node: any): string => typeof node === 'string' ? node : (node?.items ?? []).map(text).join(' ');
+  h.view.showMemories(h.cx);
+  expect(text(byId(h.view.render(h.cx), 'memory-peer'))).toContain('From box-preview.invalid');
+  await h.drain();
+  const view = h.view.render(h.cx);
+  expect(text(byId(view, 'memory-peer'))).toContain('From box-a.invalid');
+  expect(text(byId(view, 'memory-local'))).toContain('Local note');
+  expect(text(byId(view, 'memory-local'))).not.toContain('From ');
+});
 
 it('shows only active-space sessions and notices and switches both lists', async () => {
   const h = panelHost(), b = feed('other'); b.updatedAt = Date.now(); b.notifications = [notice(b, 'other-notice', 'attention', Date.now())];

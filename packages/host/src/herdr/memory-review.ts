@@ -4,7 +4,8 @@
 // functions as `spider control memory sub=approve|reject`, behind the CLI.
 import { openGlobal, openGlobalReadOnly, openRepo, openRepoReadOnly, type Db } from '@spider/db-core';
 import { resolveSessionRunProject } from '../session-run-db.js';
-import { approvePending, getMemory, listPending, rejectPending, MemoryOverflowError, type MemoryScope } from '@spider/memory';
+import { approvePending, getMemory, rejectPending, MemoryOverflowError, type MemoryScope } from '@spider/memory';
+import { listPendingWithOrigin, memoryOriginLabels } from '../pending-memory.js';
 
 export interface MemoryReviewDbs {
   openGlobal(): Db;
@@ -13,7 +14,7 @@ export interface MemoryReviewDbs {
   /** A registered repo's DB for a decision, or null when spider does not know the repo or it has no DB. */
   writeRepo(repoKey: string): Db | null;
 }
-export interface MemoryReviewItem { scope: MemoryScope; repoKey: string | null; uuid: string; category: string; content: string; createdAt: number }
+export interface MemoryReviewItem { scope: MemoryScope; repoKey: string | null; uuid: string; category: string; content: string; createdAt: number; origin?: string }
 export type MemoryReviewTarget = { scope: 'global'; repoKey: null; uuid: string } | { scope: 'repo'; repoKey: string; uuid: string };
 export type MemoryReviewFailure = { ok: false; code: 'unknown-repo' | 'not-pending' | 'memory-full' | 'unavailable'; message: string };
 export type MemoryReviewDecision = { ok: true; op: 'approve' | 'reject'; uuid: string } | MemoryReviewFailure;
@@ -49,19 +50,20 @@ export function openApprovalSnapshot(owner: { cwd: string; sessionId: string }):
   } catch (error) { global.close(); throw error; }
 }
 
-const item = (scope: MemoryScope, repoKey: string | null) => (record: ReturnType<typeof listPending>[number]): MemoryReviewItem =>
-  ({ scope, repoKey, uuid: record.uuid, category: record.category, content: record.content, createdAt: record.createdAt });
+const item = (scope: MemoryScope, repoKey: string | null) => ({ uuid, category, content, createdAt, origin }: ReturnType<typeof listPendingWithOrigin>[number]): MemoryReviewItem =>
+  ({ scope, repoKey, uuid, category, content, createdAt, ...(origin && { origin }) });
 
 /** Pending memories in the global DB and each requested repo, oldest first, with their full text. */
 export function listMemoryReview(dbs: MemoryReviewDbs, repoKeys: readonly string[]): { ok: true; op: 'pending'; items: MemoryReviewItem[]; unavailable: string[] } {
   const items: MemoryReviewItem[] = [], unavailable: string[] = [];
   const global = dbs.openGlobal();
-  try { items.push(...global.withRetry(() => listPending(global, 'global')).map(item('global', null)).reverse()); }
+  const label = memoryOriginLabels(global);
+  try { items.push(...global.withRetry(() => listPendingWithOrigin(global, 'global', label)).map(item('global', null)).reverse()); }
   finally { global.close(); }
   for (const repoKey of [...new Set(repoKeys)]) {
     const db = dbs.readRepo(repoKey);
     if (!db) { unavailable.push(repoKey); continue; }
-    try { items.push(...db.withRetry(() => listPending(db, 'repo')).map(item('repo', repoKey)).reverse()); }
+    try { items.push(...db.withRetry(() => listPendingWithOrigin(db, 'repo', label)).map(item('repo', repoKey)).reverse()); }
     finally { db.close(); }
   }
   return { ok: true, op: 'pending', items, unavailable };
@@ -77,7 +79,7 @@ export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject
       if (getMemory(db, target.scope, target.uuid)?.status !== 'staged')
         return { ok: false, code: 'not-pending', message: 'This memory is no longer waiting for review.' };
       if (op === 'approve') {
-        if (!approvePending(db, target.scope, target.uuid)) return { ok: false, code: 'not-pending', message: 'This memory is no longer waiting for review.' };
+        if (!approvePending(db, target.scope, target.uuid, 'user')) return { ok: false, code: 'not-pending', message: 'This memory is no longer waiting for review.' };
       } else rejectPending(db, target.scope, target.uuid);
       return { ok: true, op, uuid: target.uuid };
     });

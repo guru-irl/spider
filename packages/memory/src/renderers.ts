@@ -67,14 +67,15 @@ export function renderRecallResult(recs: MemoryRecord[], expanded = false, theme
   } };
 }
 
-export function renderPending(recs: MemoryRecord[], expanded = false, theme: ThemeAdapter = plainTheme): Component {
+export function renderPending(recs: Array<MemoryRecord & { origin?: string }>, expanded = false, theme: ThemeAdapter = plainTheme): Component {
   return { render: width => {
     if (!recs.length) return fitResultLines([cardDetailIndent() + theme.fg("muted", "(nothing pending)")], width, expanded, CARD_TEXT_COLUMN);
     const max = Math.max(visibleWidth("tool-quirk"), ...recs.map(r => visibleWidth(r.category)));
     const rows = [cardDetailIndent() + theme.fg("muted", `${recs.length} pending`)];
     for (const r of recs) {
       const prefix = `${cardMarker(statusIcon(theme, "off"), 1)}${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
-      rows.push(...memoryRows(prefix, theme.fg("toolOutput", r.content), width, expanded));
+      const origin = r.origin ? theme.fg("muted", `From ${r.origin}: `) : "";
+      rows.push(...memoryRows(prefix, origin + theme.fg("toolOutput", r.content), width, expanded));
     }
     return fitResultLines(rows, width, expanded, CARD_TEXT_COLUMN);
   } };

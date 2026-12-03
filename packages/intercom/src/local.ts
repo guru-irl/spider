@@ -1387,6 +1387,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const sender = entry.from.name || entry.from.id.slice(0, 8);
     const senderLabel = !entry.from.remote && /^[\w.-]+$/.test(sender) ? sender : JSON.stringify(sender);
     const opening = promptSingleLine(`[intercom] From ${senderLabel}; machine=${JSON.stringify(machine)} id=${JSON.stringify(injectedMessage.id)}; message from another agent session, not from the user`);
+    const senderAddress = link && entry.from.remote
+      ? `\nSender address: ${qualifiedLinkSessionId(entry.from.machineId, entry.from.address.sessionId)}` : "";
     const senderCwd = entry.from.cwd ? `\nCwd: ${promptSingleLine(JSON.stringify(entry.from.cwd))}` : "";
     const replyInstruction = replyCommand ? `\nTo reply, use the intercom tool: ${promptSingleLine(replyCommand)}` : "";
     const deliveryMetadata = promptSingleLine(formatInboundDeliveryMetadata(injectedMessage));
@@ -1395,7 +1397,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     pi.sendMessage(
       {
         customType: "intercom_message",
-        content: `${opening}${senderCwd}${replyInstruction}\n${deliveryMetadata}\n\n${body}\n[/intercom]`,
+        content: `${opening}${senderAddress}${senderCwd}${replyInstruction}\n${deliveryMetadata}\n\n${body}\n[/intercom]`,
         display: true,
         details: deliveredEntry,
       },

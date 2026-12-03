@@ -210,6 +210,39 @@ it("refuses replyTo on a remote send and accepts the same text without it", asyn
   expect(deliveries).toEqual(["new update"]);
 });
 
+const noOutbound = async () => { throw new Error("An inbound prompt must not send anything"); };
+const inboundLink = linkOptions({ prepareLinkTarget: noOutbound, reply: noOutbound });
+
+it.each([
+  { name: "helper", label: '"helper"' }, { name: undefined, label: '"01234567"' },
+])("shows the full sender address separately from the message ID for $label", async ({ name, label }) => {
+  const f = await fixture([], undefined, undefined, inboundLink);
+  const id = "01234567-full/session id";
+  f.client.emit("message", { ...remote, name, id, address: { scopeId: null, sessionId: id },
+    machineId: "11111111-1111-4111-8111-111111111111" },
+    { id: "update-id", timestamp: 1, content: { text: "first line\nsecond line" } });
+  await vi.advanceTimersByTimeAsync(0);
+  const { content } = f.inbound[0].message;
+  const lines = content.split("\n");
+  expect(lines[0]).toBe(`[intercom] From ${label}; machine="old.invalid" id="update-id"; message from another agent session, not from the user`);
+  expect(lines).toContain("Sender address: 11111111-1111-4111-8111-111111111111/01234567-full%2Fsession%20id");
+  expect(content).toContain("\n| first line\n| second line\n[/intercom]");
+});
+
+it("leaves the local sender prompt unchanged when a negotiated link is present", async () => {
+  const f = await fixture([], undefined, undefined, inboundLink);
+  vi.setSystemTime(2000);
+  f.client.emit("message", { ...state.sessions[0], id: "peer", name: "neighbor", address: { scopeId: null, sessionId: "peer" } },
+    { id: "local-update", timestamp: 1, content: { text: "first line\nsecond line" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.inbound[0].message.content).toBe([
+    '[intercom] From neighbor; machine="local" id="local-update"; message from another agent session, not from the user',
+    'Cwd: "/workspace"',
+    "id local-update · sent 1970-01-01T00:00:00.001Z · receiver received 1970-01-01T00:00:02.000Z · injected 1970-01-01T00:00:02.000Z",
+    "", "| first line", "| second line", "[/intercom]",
+  ].join("\n"));
+});
+
 it("does not steer a busy non-interactive recipient for local or remote text", async () => {
   const f = await fixture([], undefined, { trigger: "always", idle: false, interactive: false });
   const text = { timestamp: 1, content: { text: "update" } };

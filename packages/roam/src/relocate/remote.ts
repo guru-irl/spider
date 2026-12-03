@@ -367,7 +367,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           case "locate":return wrap(await local.locate(options.config.machineId,r.sessionId),"placement");
           case "owner":return {ok:true,value:{version:1,owner:await local.owner(r.sessionId)}};
           case "activate":return wrap(await local.activate(r.home,r.placement));
-          case "start":return wrap(await local.start(r.home,r.placement));
+          case "start":return wrap(await local.start(r.home, r.placement, { waitForSessionRow: true }));
           case "confirm":{
             const result = await local.confirm(r.home, r.placement, r.exact, r.admitted);
             return result.ok && r.exact ? wrap({ ok: true, value: { ...result.value, exact: true, ...(r.admitted && { admitted: true }) } }) : wrap(result);

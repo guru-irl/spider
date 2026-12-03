@@ -12,6 +12,7 @@ import { parsePaneTarget } from "@spider/herdr/panes/codec";
 import { createPanePlacementStore } from "@spider/herdr/panes/store";
 import { createRoamPlacement, rememberRoamSlot } from "@spider/herdr/roam-placement";
 import type { TerminalRegistry } from "@spider/herdr/sessions/registry";
+import { cleanDisplayName } from "../../../herdr/assets/shared/feed.js";
 import { main } from "../cli";
 import { openJournal } from "../journal";
 import { writeEnabledConfig } from "./fixtures/enabled-config";
@@ -520,8 +521,8 @@ it("lets the machine menu move a catalog session without a home row", async () =
     expect(err).toEqual([]);
     const reply = JSON.parse(out.join(""));
     expect(reply.sessions).toEqual([expect.objectContaining({ sessionId: "fresh", machineId: HUB, homeEpoch: 1, homeState: "running", status: null })]);
-    const source = readFileSync(new URL("../../../herdr/assets/agent-machine/roam-actions.js", import.meta.url), "utf8").replace(/export /g, "");
-    const create = new Function(`${source}; return createAgentRoamActions;`)();
+    const source = readFileSync(new URL("../../../herdr/assets/agent-machine/roam-actions.js", import.meta.url), "utf8").replace(/^import .*;[ \t]*$/gm, "").replace(/export /g, "");
+    const create = new Function("cleanDisplayName", `${source}; return createAgentRoamActions;`)(cleanDisplayName);
     const adapter = create({ version: 1, nodePath: "/node", roamCliPath: "/cli" }, async () => ({ code: 0, stdout: out.join("") }));
     expect(await adapter.status("fresh")).toMatchObject({ kind: "ready", home: { id: HUB }, state: "running", epoch: 1,
       machines: expect.arrayContaining([expect.objectContaining({ id: BOX, label: "box-1.invalid" })]) });

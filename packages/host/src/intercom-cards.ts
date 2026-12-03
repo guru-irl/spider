@@ -28,7 +28,7 @@ function readTarget(value: unknown): IntercomTarget | undefined {
   const clean = (text: unknown): text is string => typeof text === "string" && text.trim() !== ""
     && !/\p{Cc}/u.test(text) && intercomTerminalText(text) === text;
   const cleanLabel = (text: unknown): text is string => clean(text) && text === text.trim()
-    && /[^\s\u2800\u3164]/u.test(text);
+    && /[^\s\u2800\p{Default_Ignorable_Code_Point}]/u.test(text);
   if ((machine === null || cleanLabel(machine)) && (name === null || cleanLabel(name)) && clean(id)) return { machine, name, id };
 }
 

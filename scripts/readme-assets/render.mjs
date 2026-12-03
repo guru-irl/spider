@@ -622,7 +622,7 @@ function workspaceChrome(footer) {
   return modHtml(new Chrome().render());
 }
 const machine = new Function('div', `${cleanModule(machineSource)};return {renderMachinePill,readAgentRoamFeedback,renderAgentRoamNotice,writeAgentRoamFeedback};`)(div);
-const actions = new Function(`${cleanModule(actionsSource)};return {createAgentRoamActions,AGENT_ROAM_ACTION_TIMEOUT_MS};`)();
+const actions = new Function('cleanDisplayName', `${cleanModule(actionsSource)};return {createAgentRoamActions,AGENT_ROAM_ACTION_TIMEOUT_MS};`)(cleanDisplayName);
 const fixtureTheme = { ...color, background: '#00000000', ...look.root.colors, border: look.dock.border.color };
 const labels = { 'spider.kind': 'session', 'spider.session': owner, 'spider.session-accent': `${owner}:${ownerAccent}` };
 const target = { pane: 'pane-1', terminal: 'pi-1', sessionId: owner, labels, overlay: 'popup' };

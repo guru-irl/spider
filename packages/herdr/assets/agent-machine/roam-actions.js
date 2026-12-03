@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { cleanDisplayName } from './shared/feed.js';
 
 const token = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(value);
 const absolute = value => typeof value === 'string' && value.startsWith('/') && !value.includes('\0');
-const display = value => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 4096) : '';
+const display = value => typeof value === 'string' ? cleanDisplayName(value).trim().slice(0, 4096) : '';
 const epoch = value => Number.isSafeInteger(value) && value >= 0;
 const json = stdout => { try { return JSON.parse(stdout); } catch { return null; } };
 const unknown = { kind: 'unknown' };

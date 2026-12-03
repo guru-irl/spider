@@ -866,19 +866,28 @@ it("host reconciliation restores only a bounded pending receipt batch", async ()
 // A fake link supplies fixed transport outcomes; the real host resolver is covered separately.
 const outboxMachineId = "11111111-1111-4111-8111-111111111111";
 const outboxSessionId = "22222222-2222-4222-8222-222222222222";
-async function remoteOutboxFixture(outcome: "socket_delivered" | "unknown" | "refused" | "send-refused" | "pending" | "epoch-error" = "socket_delivered", name: string | null = "helper") {
+async function remoteOutboxFixture(outcome: "socket_delivered" | "unknown" | "refused" | "send-refused" | "send-refused-epoch-changed" | "send-refused-epoch-error" | "pending" | "epoch-error" = "socket_delivered", name: string | null = "helper") {
   const deliveries: any[] = [];
   const lookups: string[] = [];
   let finish: ((result: any) => void) | undefined;
   let epochBroken = false;
-  const link = { homeEpoch: () => { if (epochBroken) throw new Error("epoch unavailable"); return 7; }, registerLink: () => true, forSession: () => ({
+  let epoch = 7;
+  const link = { homeEpoch: () => { if (epochBroken) throw new Error("epoch unavailable"); return epoch; }, registerLink: () => true, forSession: () => ({
     prepareLinkTarget: async (selector: string) => {
       lookups.push(selector);
       if (![ `desk.invalid/${outboxSessionId}`, `${outboxMachineId}/${outboxSessionId}`, "desk.invalid/helper" ].includes(selector)) return { kind: "refused", code: "no-match" };
       if (outcome === "refused") return { kind: "refused", code: "unreachable" };
       return { kind: "remote", label: `desk.invalid/${outboxSessionId}`,
         target: { machine: "desk.invalid", machineId: outboxMachineId, name, id: outboxSessionId },
-        send: async (message: any) => { deliveries.push(message); if (outcome === "send-refused") return { kind: "refused", code: "rate-limited", id: message.id }; if (outcome === "epoch-error") { epochBroken = true; return { kind: "socket_delivered", id: message.id }; } if (outcome === "pending") return new Promise(resolve => { finish = resolve; }); return { kind: outcome, id: message.id }; },
+        send: async (message: any) => {
+          deliveries.push(message);
+          if (outcome === "send-refused-epoch-changed") epoch = 8;
+          if (outcome === "send-refused-epoch-error" || outcome === "epoch-error") epochBroken = true;
+          if (outcome.startsWith("send-refused")) return { kind: "refused", code: "rate-limited", id: message.id };
+          if (outcome === "epoch-error") return { kind: "socket_delivered", id: message.id, path: "direct", targetMachine: "desk.invalid" };
+          if (outcome === "pending") return new Promise(resolve => { finish = resolve; });
+          return { kind: outcome, id: message.id };
+        },
         ask: async () => ({ kind: "refused", code: "unsupported" }) };
     },
   }) };
@@ -918,6 +927,35 @@ it("outbox maps a send-step refusal to blocked without a target", async () => {
   expect(result.detail).toContain("Nothing was queued");
   expect(result.target).toBeUndefined();
   expect(f.deliveries).toHaveLength(1);
+});
+
+it("outbox keeps a send refusal when the source epoch changes", async () => {
+  const f = await remoteOutboxFixture("send-refused-epoch-changed");
+  const result = await f.request("desk.invalid/helper");
+  expect(result).toMatchObject({ status: "blocked", code: "delivery_failed" });
+  expect(result.target).toBeUndefined();
+  expect(result.detail).toContain("Nothing was queued");
+});
+
+it("outbox keeps a send refusal when the source epoch cannot be checked", async () => {
+  const f = await remoteOutboxFixture("send-refused-epoch-error");
+  const result = await f.request("desk.invalid/helper");
+  expect(result).toMatchObject({ status: "blocked", code: "delivery_failed" });
+  expect(result.target).toBeUndefined();
+});
+
+it("tool reports unknown when the source epoch cannot be checked after delivery", async () => {
+  const { f } = await remoteOutboxFixture("epoch-error");
+  const result = await f.execute({ action: "send", to: "desk.invalid/helper", message: "hello" });
+  expect(result.details).toMatchObject({ delivery: "unknown", outcomeKnown: false, path: "direct", targetMachine: "desk.invalid" });
+  expect(result.content[0].text).toContain("Delivery could not be confirmed");
+});
+
+it("tool keeps a send refusal when the source epoch changes", async () => {
+  const { f } = await remoteOutboxFixture("send-refused-epoch-changed");
+  const result = await f.execute({ action: "send", to: "desk.invalid/helper", message: "hello" });
+  expect(result.details).toMatchObject({ error: true, code: "rate-limited" });
+  expect(result.content[0].text).toContain("Nothing was queued");
 });
 
 it.each([

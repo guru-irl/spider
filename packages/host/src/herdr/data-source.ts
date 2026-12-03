@@ -4,7 +4,7 @@ import type { Db, RunEvent } from '@spider/db-core';
 import { RunStore, type RunRow } from '../../../subagents/src/run-store.js';
 import { getChild } from '../../../subagents/src/coordinators.js';
 import { listTodos } from '../../../todo/src/store.js';
-import { listPending } from '../../../memory/src/staging.js';
+import { listPendingWithOrigin, memoryOriginLabels } from '../pending-memory.js';
 import { scrubSecrets } from '@spider/memory';
 import type { Owner, SessionDataSource, SessionFeed, SessionNeeds, HerdrConfig, PaceSummary } from '../../../herdr/src/contracts.js';
 import type { SessionScheduler } from '../loop/index.js';
@@ -113,8 +113,10 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     const handles = options.openApprovalDbs(owner);
     let approvals: SessionFeed['approvals'];
     try {
-      approvals = listPending(handles.global, 'global').map(record => ({ uuid: record.uuid, scope: 'global', repoKey: null, ownerSessionId: null, category: record.category, preview: preview(record.content) }));
-      if (handles.repo) approvals.push(...listPending(handles.repo.db, 'repo').map(record => ({ uuid: record.uuid, scope: 'repo' as const, repoKey: handles.repo!.repoKey, ownerSessionId: record.sessionId as Owner['sessionId'] | null, category: record.category, preview: preview(record.content) })));
+      const label = memoryOriginLabels(handles.global);
+      approvals = listPendingWithOrigin(handles.global, 'global', label).map(({ uuid, category, content, origin }) => ({ uuid, scope: 'global', repoKey: null, ownerSessionId: null, category, preview: preview(content), ...(origin && { origin }) }));
+      const repo = handles.repo;
+      if (repo) approvals.push(...listPendingWithOrigin(repo.db, 'repo', label).map(({ uuid, sessionId, category, content, origin }) => ({ uuid, scope: 'repo' as const, repoKey: repo.repoKey, ownerSessionId: sessionId as Owner['sessionId'] | null, category, preview: preview(content), ...(origin && { origin }) })));
     } finally { handles.global.close(); handles.repo?.db.close(); }
     approvals = [...new Map(approvals.map(row => [JSON.stringify([row.scope, row.repoKey, row.uuid]), row])).values()];
     return { rows, total, truncated, todos, approvals, notifications };

@@ -266,7 +266,7 @@ export interface PaceSummary { scope: 'shared' | 'session'; used: number | null;
 export interface PaceLabels { month: string | null; usedCompact: string; used: string; projected: string; budget: string; remaining: string; updatedAt: string | null }
 /** One session's credits since the billing month began, as the dashboard's session table shows them. */
 export interface SessionMonthCost { credits: number | null; label: string }
-export interface ApprovalSummary { uuid: string; scope: 'global' | 'repo'; repoKey: string | null; ownerSessionId: SessionId | null; category: string; preview: string }
+export interface ApprovalSummary { uuid: string; scope: 'global' | 'repo'; repoKey: string | null; ownerSessionId: SessionId | null; category: string; preview: string; origin?: string }
 export interface JobResultSummary {
   outcome?: RemoteResult['outcome']; evidenceConflict?: boolean; exitEvidence?: JobExitEvidence;
   id: JobId; runId: RunId | null; commandPreview: string; machine: MachineName;

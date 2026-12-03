@@ -128,7 +128,7 @@ it("syncs a box's own global memory into the hub's approval queue", async () => 
   expect(f.global.db.prepare("SELECT origin_machine FROM roam_versions WHERE entity='global_memory' AND row_key=?").get(remembered.uuid))
     .toEqual({ origin_machine: BOX });
   expect(listActive(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
-  expect(approvePending(f.global.db, "global", remembered.uuid)?.status).toBe("active");
+  expect(approvePending(f.global.db, "global", remembered.uuid, "user")?.status).toBe("active");
   expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
   expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
   expect(listActive(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
@@ -160,7 +160,7 @@ it("stages repository memory before indexing it for active recall", async () => 
   const target = f.stores.openStore(source.storeKey).db;
   expect(searchMemoryFts(target, "repo", "workspace").map(({ status, content }) => ({ status, content }))).toEqual([]);
   expect(listPending(target, "repo").map(row => row.uuid)).toEqual([remembered.uuid]);
-  expect(approvePending(target, "repo", remembered.uuid)?.status).toBe("active");
+  expect(approvePending(target, "repo", remembered.uuid, "user")?.status).toBe("active");
   expect(searchMemoryFts(target, "repo", "workspace").map(row => row.uuid)).toEqual([remembered.uuid]);
 });
 

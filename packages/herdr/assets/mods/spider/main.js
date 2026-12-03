@@ -565,10 +565,12 @@ export default class SpiderPanel extends View {
     return view.children(rows.map(row => {
       const full = review.text.get(row.key), busy = review.busy.has(row.key), failure = review.failures.get(row.key);
       const text = full ? full.content : row.preview;
+      const origin = full ? full.origin : row.origin;
       return v_flex().id(`memory-${row.uuid}`).w_full().p(10).gap(8).border(1).border_color(CARD_BORDER)
         .child(h_flex().gap(8).items_center().text_size(11.5).text_color(this.muted())
           .child(div().flex_none().font_medium().child(row.category))
-          .child(div().min_w(0).truncate().tooltip(row.scope === 'global' ? 'Global memory' : row.repoKey ?? 'Repo memory').child(row.scopeLabel)))
+          .child(div().min_w(0).truncate().tooltip(row.scope === 'global' ? 'Global memory' : row.repoKey ?? 'Repo memory').child(row.scopeLabel))
+          .when(typeof origin === 'string' && origin.length > 0, e => e.child(div().min_w(0).truncate().tooltip(`From ${origin}`).child(`From ${origin}`))))
         .child(div().id(`memory-text-${row.uuid}`).w_full().whitespace_normal().text_size(12.5).text_color(full || review.loading ? t.foreground : t.dim)
           .tooltip(full || review.loading ? text : 'Full text unavailable; showing the preview').child(text))
         .when(Boolean(failure), e => e.child(div().id(`memory-error-${row.uuid}`).text_size(12).text_color(t.ansi1 ?? DANGER).child(failure)))

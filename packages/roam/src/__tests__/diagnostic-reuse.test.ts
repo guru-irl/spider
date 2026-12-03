@@ -1,13 +1,29 @@
 import { expect, it, onTestFinished, vi } from "vitest";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeSync, type BigIntStats } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { createDiagnosticSnapshotReader } from "../diagnostic-snapshot";
 
+const times = vi.hoisted(() => new Map<string, { mtimeNs: bigint; ctimeNs: bigint }>());
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  const override = (stat: BigIntStats | undefined) => stat && Object.assign(stat, times.get(`${stat.dev}:${stat.ino}`));
+  const wrap = (stat: typeof fs.lstatSync | typeof fs.fstatSync) => (pathOrFd: string | number, options?: { bigint?: boolean }) => {
+    const result = Reflect.apply(stat, undefined, [pathOrFd, options]);
+    return options?.bigint ? override(result) : result;
+  };
+  return { ...fs, lstatSync: wrap(fs.lstatSync), fstatSync: wrap(fs.fstatSync) };
+});
+
+function setTimes(file: string, timestamps: Pick<BigIntStats, "mtimeNs" | "ctimeNs">) {
+  const { dev, ino } = lstatSync(file, { bigint: true });
+  times.set(`${dev}:${ino}`, timestamps);
+}
+
 function fixture() {
   const root = mkdtempSync(join(dirname(scratchDbPath("diagnostic-reuse")), "roam-reuse-"));
-  onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { force: true, recursive: true }); });
+  onTestFinished(() => { times.clear(); vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { force: true, recursive: true }); });
   const tmp = join(root, "tmp"); mkdirSync(tmp); vi.stubEnv("TMPDIR", tmp);
   const reader = createDiagnosticSnapshotReader(), open = vi.fn(reader.open);
   const values = reader.memo(db => db.prepare("SELECT value FROM fixture ORDER BY value").pluck().all());
@@ -49,6 +65,50 @@ it("does not reuse a snapshot when only the WAL changes", () => {
     copyFileSync(writer.raw.name + "-shm", file + "-shm");
     expect(f.read(file)).toEqual(["unpublished", "visible"]);
   } finally { writer.close(); }
+  expect(readdirSync(f.tmp)).toEqual([]);
+}, 5000);
+
+it("does not reuse facts or an open copy after an unstamped SHM header change", () => {
+  const f = fixture(), file = join(f.root, "frozen.db"), writer = openDb(join(f.root, "writer.db"));
+  try {
+    writer.exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('visible')");
+    for (const suffix of ["", "-wal", "-shm"]) copyFileSync(writer.raw.name + suffix, file + suffix);
+    const shm = `${file}-shm`;
+    const { mtimeNs, ctimeNs, size } = lstatSync(shm, { bigint: true });
+    f.ageStamps(file, `${file}-wal`, shm);
+    expect(f.read(file)).toEqual(["visible"]);
+    const copy = f.reader.open(file)!;
+    try {
+      expect(f.reader.unchanged(file, copy)).toBe(true);
+      // A write to only one copy of the index header is a torn publication.
+      // Keep the observed stamp fixed, as an mmap write can do.
+      const first = readFileSync(shm)[0];
+      const fd = openSync(shm, "r+");
+      try { writeSync(fd, Buffer.from([first ^ 1]), 0, 1, 0); } finally { closeSync(fd); }
+      setTimes(shm, { mtimeNs, ctimeNs });
+      expect(lstatSync(shm, { bigint: true }).size).toBe(size);
+      expect(f.reader.unchanged(file, copy)).toBe(false);
+      expect(() => f.read(file)).toThrow(expect.objectContaining({ code: "diagnostic-snapshot-changing" }));
+    } finally { copy.close(); }
+  } finally { writer.close(); }
+  expect(readdirSync(f.tmp)).toEqual([]);
+}, 5000);
+
+it.each([
+  { name: "recent coarse", fraction: 0n, ageMs: 100, opens: 2 },
+  { name: "old coarse", fraction: 0n, ageMs: 2600, opens: 1 },
+  { name: "recent fine", fraction: 1n, ageMs: 100, opens: 1 },
+])("applies the right reuse window for $name timestamps", ({ fraction, ageMs, opens }) => {
+  const f = fixture(), file = join(f.root, "closed.db"), writer = openDb(file);
+  try { writer.exec("CREATE TABLE fixture(value TEXT); INSERT INTO fixture VALUES ('stored')"); }
+  finally { writer.close(); }
+  const second = 1_000_000_000n;
+  const time = lstatSync(file, { bigint: true }).ctimeNs / second * second + fraction;
+  setTimes(file, { mtimeNs: time, ctimeNs: time });
+  vi.spyOn(Date, "now").mockReturnValue(Number(time / 1_000_000n) + ageMs);
+  expect(f.read(file)).toEqual(["stored"]);
+  expect(f.read(file)).toEqual(["stored"]);
+  expect(f.open).toHaveBeenCalledTimes(opens);
   expect(readdirSync(f.tmp)).toEqual([]);
 }, 5000);
 

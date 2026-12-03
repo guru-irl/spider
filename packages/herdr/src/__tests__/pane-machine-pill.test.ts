@@ -165,6 +165,78 @@ test('shows the bound session refusal on a proxy and ignores an unverified bindi
   expect(byId(unverified, 'spider-machine-pill').events.on_click).toBeUndefined();
 });
 
+test.for(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows a fresh home label without changing the click target', (version, { onTestFinished }) => {
+  const now = 100_000;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  onTestFinished(() => { clock.mockRestore(); });
+  const openOverlay = vi.fn(), labels = { 'spider.kind': 'session', 'spider.session': 'session-1' };
+  const feedback = new Map<string, unknown>([['spider.leftover-homes', { at: now - 15_000, byAddress: { 'local-t1': 'box-2.invalid' } }]]);
+  const root = render(version, { p: { terminal: 'local-t1', program: pi }, labels, presentations: [], openOverlay, feedback });
+  const pill = byId(root, 'spider-machine-pill');
+  expect.soft(texts(pill)).toEqual(['box-2.invalid']);
+  pill.events.on_click?.({}, cx);
+  expect(openOverlay).toHaveBeenCalledWith(expect.objectContaining({ mod: 'spider-agent-machine-menu',
+    props: { pane: 'pane-1', terminal: 'local-t1', sessionId: 'session-1', labels } }));
+});
+
+test('an unlabelled local agent shows its fresh home but still has no click action', ({ onTestFinished }) => {
+  const now = 100_000;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  onTestFinished(() => { clock.mockRestore(); });
+  const feedback = new Map<string, unknown>([['spider.leftover-homes', { at: now, byAddress: { 'local-t1': 'box-2.invalid' } }]]);
+  const root = render('0.1.18', { p: { terminal: 'local-t1', app: 'codex', program: { name: 'shell', shell: true, agent: false } },
+    labels: {}, presentations: [], openOverlay: vi.fn(), feedback });
+  const pill = byId(root, 'spider-machine-pill');
+  expect.soft(texts(pill)).toEqual(['box-2.invalid']);
+  expect(pill.events.on_click).toBeUndefined();
+});
+
+test.for([
+  ['no shared homes', undefined],
+  ['a stale timestamp', { at: 84_999, byAddress: { 'local-t1': 'box-2.invalid' } }],
+  ['a future timestamp', { at: 100_001, byAddress: { 'local-t1': 'box-2.invalid' } }],
+  ['an empty machine name', { at: 100_000, byAddress: { 'local-t1': '' } }],
+  ['a non-string machine name', { at: 100_000, byAddress: { 'local-t1': 42 } }],
+] as const)('uses the native label for %s', ([_case, home], { onTestFinished }) => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+  onTestFinished(() => { clock.mockRestore(); });
+  const feedback = new Map<string, unknown>([['spider.leftover-homes', home]]);
+  const root = render('0.1.18', { p: { terminal: 'local-t1', program: pi }, labels: {}, presentations: [], feedback });
+  expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['desk-fixture']);
+});
+
+test('a qualified terminal ignores the shared home hint', ({ onTestFinished }) => {
+  const now = 100_000;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  onTestFinished(() => { clock.mockRestore(); });
+  const address = 'box-1.invalid/t1';
+  const feedback = new Map<string, unknown>([['spider.leftover-homes', { at: now, byAddress: { [address]: 'box-2.invalid' } }]]);
+  const root = render('0.1.18', { p: { terminal: address, program: pi }, labels: {}, presentations: [], feedback });
+  expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['Machine unavailable']);
+});
+
+test('an active move and pending feedback both take precedence over a fresh home', ({ onTestFinished }) => {
+  const now = 100_000;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  onTestFinished(() => { clock.mockRestore(); });
+  const feedback = new Map<string, unknown>([
+    ['spider.leftover-homes', { at: now, byAddress: { 'local-t1': 'box-2.invalid' } }],
+    ['spider.move-displays', { 'session-1': { kind: 'active', paneLabel: 'Moving' } }],
+    ['spider.agent-roam:session-1', { kind: 'pending', label: 'Waiting for move', expiresAt: now + 60_000 }],
+  ]);
+  const draw = makeHeader('0.1.18', { p: { terminal: 'local-t1', program: pi }, presentations: [], feedback,
+    labels: { 'spider.kind': 'session', 'spider.session': 'session-1' }, openOverlay: vi.fn() });
+  const active = byId(draw(), 'spider-machine-pill');
+  expect(texts(active)).toEqual(['Moving']);
+  expect(active.events.on_click).toBeUndefined();
+  feedback.delete('spider.move-displays');
+  const pending = byId(draw(), 'spider-machine-pill');
+  expect(texts(pending)).toContain('Waiting for move');
+  expect(pending.events.on_click).toBeUndefined();
+  feedback.delete('spider.agent-roam:session-1');
+  expect(texts(byId(draw(), 'spider-machine-pill'))).toEqual(['box-2.invalid']);
+});
+
 test('a plain shell proxy keeps its passive machine label', () => {
   const openOverlay = vi.fn();
   const row = { ...presentation, role: 'shell', target: { ...target, kind: 'terminal', sessionId: null } };

@@ -14,6 +14,7 @@ import { projectPanePresentations } from '../../assets/shared/presentations.js';
 import { applyModPatches } from '../look/patches.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 import * as moves from '../../assets/agents/move.js';
+import { createMoveDisplays, movePopupBounds, selectMoveRows } from '../../assets/shared/move-progress.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
 import * as grouping from '../../assets/agents/grouping.js';
 import * as connections from '../../assets/agents/connections.js';
@@ -357,6 +358,7 @@ it('publishes the grouped leftover homes on a feed tick and clears them on close
   onTestFinished(() => { clock.mockRestore(); });
   const h = fixture('0.1.18', { presented: true, feedRoot: true, ports: {
     projectNavigation: navigation.projectNavigation,
+    createMoveDisplays, movePopupBounds, selectMoveRows,
     globalThis: { window: {} }, window: () => ({ active: true, platform: 'macos', visible: false }),
   } });
   let closing: Promise<void> | undefined;

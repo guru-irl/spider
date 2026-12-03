@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { openDbReadOnly, paths, type Db } from "@spider/db-core";
 import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { listStoreLinks, privateStateRoot } from "@spider/db-core/roam/store-links";
-import type { MachineId, WorktreeKey } from "@spider/db-core/roam/types";
+import type { MachineId } from "@spider/db-core/roam/types";
 import { needsFailedCleanup } from "@spider/herdr/jobs/cleanup";
 import { jobJournalRoot } from "@spider/herdr/jobs/store";
 import { resolveControlMachine } from "@spider/roam/commands";
@@ -21,7 +21,11 @@ import { backgroundWarning } from "../warnings/index";
 import type { Admission } from "./admission";
 import { readHostJobJournals } from "./evidence";
 
-const refusal = (code: string, error: string) => ({ code, error });
+type WorktreeKey = Parameters<typeof privateStateRoot>[1];
+type SelfMoveRefusal = { code: string; error: string };
+type SelfMoveQueued = { text: string; details: { queued: true; destinationMachine: string } };
+
+const refusal = (code: string, error: string): SelfMoveRefusal => ({ code, error });
 const notLocal = refusal("not-local-home", "Self-move requires a verified running home on this Mac.");
 const homeChanged = refusal("home-changed", "The session home changed before the move could start.");
 const runningSubagents = refusal("subagents-running", "Wait for the session's subagents and their completion notices before moving.");
@@ -141,7 +145,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     }
   });
 
-  return async function request(args: SpiderArgs, ctx: ExtensionContext, signal?: AbortSignal) {
+  return async function request(args: SpiderArgs, ctx: ExtensionContext, signal?: AbortSignal): Promise<SelfMoveRefusal | SelfMoveQueued> {
     if (process.env.PI_SUBAGENT_CHILD === "1" || !["tui", "rpc"].includes(ctx?.mode) || ctx.isIdle())
       return refusal("not-active-session", "Only a running top-level Pi session can ask to move itself after the turn.");
     const id = ctx.sessionManager.getSessionId(), file = ctx.sessionManager.getSessionFile();

@@ -217,7 +217,7 @@ it("public v0 doctor warns on a drained offline box", async () => {
 
 it("remote doctor observation warns for a drained offline box", async () => {
   const { root, offline } = offlineBox();
-  onTestFinished(() => vi.unstubAllEnvs());
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   vi.stubEnv("HOME", root);
   vi.stubEnv("XDG_CONFIG_HOME", join(root, "config"));
   writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: B }), { mode: 0o600 });

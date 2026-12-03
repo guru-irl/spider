@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, matchesGlob, relative, resolve } from 'node:path';
+import { basename, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createArtifactRouter } from './artifact-routing.mjs';
 import { calibratedDurations, partitionPrFiles } from './balance.mjs';
@@ -11,6 +11,7 @@ import { fixtureBuilders, fixtureEntries, fixtureScope } from './fixture-bundles
 import { github } from './github.mjs';
 import { groupCount, prWorkers, rootTest, safePath, selectionHash, sorted } from './manifest.mjs';
 import { readOldPathTests } from './old-path.mjs';
+import { matches, matchesPathPolicy, selectionInfrastructurePaths } from './path-policy.mjs';
 
 const commitId = /^[\da-f]{40}$/;
 const code = /\.[cm]?[jt]sx?$/;
@@ -34,10 +35,6 @@ function validatePrCalibration(calibration) {
 export const git = (root, ...args) => execFileSync('git', args, {
   cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
 });
-const matches = (file, patterns) => patterns.reduce((included, pattern) => {
-  const excluded = pattern.startsWith('!');
-  return matchesGlob(file, excluded ? pattern.slice(1) : pattern) ? !excluded : included;
-}, false);
 const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string' && item.length > 0);
 const sourcePath = file => !file.includes('\\') && !/[\x00-\x1f]/.test(file)
   && !file.split('/').some(part => part === '' || part === '.' || part === '..');
@@ -205,8 +202,7 @@ export async function selectTests({ head, inventory, changes, mapChanges = [], m
   // too, including a PR edit that restores a file to its old mapped content.
   const affected = [...new Map([...mapChanges, ...changedFiles].map(change => [change.file, change])).values()];
   if (!map && !fallback) fallback = 'no usable selection map';
-  const selectionChange = affected.find(({ file }) => file.startsWith('scripts/selection/')
-    || file.startsWith('.github/workflows/') || file === 'scripts/test-resources.json' || file === 'scripts/test-shards.ts');
+  const selectionChange = affected.find(({ file }) => matchesPathPolicy(file, selectionInfrastructurePaths));
   if (!fallback && selectionChange) fallback = `selection infrastructure changed: ${selectionChange.file}`;
   if (!fallback) {
     try {

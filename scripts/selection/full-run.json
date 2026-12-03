@@ -1,0 +1,79 @@
+[
+  {
+    "reason": "CI configuration changed",
+    "paths": [
+      ".github/**",
+      "scripts/check-lockfile-registry.mjs",
+      "scripts/ci/roam-v14-source.sh",
+      "scripts/ci/test-files-inputs.sh",
+      "scripts/generate-roam-sql.mjs",
+      "scripts/roam-story-gate.mjs",
+      "scripts/test-durations.json",
+      "scripts/update-test-durations.mjs"
+    ]
+  },
+  {
+    "reason": "Chrome test inputs changed",
+    "paths": [
+      "package.json",
+      "playwright.config.ts",
+      "scripts/usage-dashboard-playwright.mjs",
+      "scripts/usage-dashboard-e2e-server.mjs",
+      "packages/host/src/usage/e2e/**"
+    ]
+  },
+  {
+    "reason": "Packaging, build, or release inputs changed",
+    "paths": [
+      "package.json",
+      "package-lock.json",
+      "npm-shrinkwrap.json",
+      ".gitignore",
+      ".npmignore",
+      "vite.config.mjs",
+      "vite.dashboard.config.mjs",
+      "vite.herdr.config.mjs",
+      "vite.intercom.config.mjs",
+      "vite.roam.config.mjs",
+      "scripts/assert-bundle.mjs",
+      "scripts/assert-bundle-herdr.mjs",
+      "scripts/check-package-files.cjs",
+      "scripts/check-roam-bundle.mjs",
+      "scripts/build-herdr.mjs",
+      "scripts/build-id.mjs",
+      "scripts/build-intercom.mjs",
+      "scripts/build-roam.mjs",
+      "scripts/roam-entries.json",
+      "scripts/postinstall.mjs",
+      "scripts/extension-shim.mjs",
+      "scripts/package-extension.ts",
+      "scripts/test-bundle-stamps.mjs",
+      "scripts/test-bundle-fixtures.mjs",
+      "scripts/test-bundle-cache.mjs",
+      "scripts/usage-dashboard-browser-boundary.mjs",
+      "scripts/usage-dashboard-fixtures.mjs",
+      "scripts/release/**"
+    ]
+  },
+  {
+    "reason": "Herdr harness or story inputs changed",
+    "paths": [
+      "packages/herdr/e2e/**",
+      "packages/db-core/src/__tests__/fixtures/store-links.ts",
+      "packages/herdr/src/__tests__/fixtures/herdr-0.1.13/**",
+      "packages/herdr/src/__tests__/fixtures/herdr-0.1.16/**",
+      "packages/herdr/src/__tests__/fixtures/herdr-0.1.18/**",
+      "packages/herdr/src/__tests__/fixtures/spaces-a-retained.json",
+      "packages/herdr/src/__tests__/isolated.ts",
+      "packages/herdr/src/__tests__/spaces-a-fixture.ts",
+      "packages/herdr/src/__tests__/strict-mod-api.mjs",
+      "packages/roam/src/__tests__/linked-hc-pane.test.ts",
+      "scripts/herdr-e2e.mjs",
+      "scripts/ci/install-herdr-core.sh",
+      "scripts/ci/build-legacy-intercom.sh",
+      "scripts/test-bundle.ts",
+      "scripts/test-fixture-build.ts",
+      "scripts/test-fixture-input.ts"
+    ]
+  }
+]

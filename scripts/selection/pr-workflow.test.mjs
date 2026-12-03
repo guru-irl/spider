@@ -46,7 +46,8 @@ function fixture(t, { phaseAware = true } = {}) {
   const legacy = commit();
   for (const file of ['select.mjs', 'run.mjs', 'manifest.mjs', 'fixture-bundles.mjs', 'github.mjs', 'balance.mjs',
     'artifact-routing.mjs', 'bundle-keys.mjs', 'bundle-consumers.mjs', 'old-path.mjs', 'old-path-tests.json',
-    'run-exact.mjs', 'run-phases.mjs', 'run-root-shard.mjs', 'in-flight-reporter.mjs']) {
+    'run-exact.mjs', 'run-phases.mjs', 'run-root-shard.mjs', 'in-flight-reporter.mjs', 'path-policy.mjs',
+    'full-run-required.mjs', 'full-run.json']) {
     put(`scripts/selection/${file}`, readFileSync(new URL(`./${file}`, import.meta.url)));
   }
   // Keep the fixture's phase grouping independent of the production setting.
@@ -82,7 +83,15 @@ esac
     git('checkout', '-q', '--detach', merge);
     return merge;
   };
-  const select = extra => run('select', 'Select affected tests', extra);
+  const select = (extra, { checkFullRun = false } = {}) => {
+    if (!checkFullRun) return run('select', 'Select affected tests', extra);
+    const advisory = run('select', 'Check whether full CI is required');
+    assert.equal(advisory.status, 0, advisory.stderr);
+    const decision = readFileSync(output, 'utf8').trimEnd();
+    assert.match(decision, /^decision=/);
+    writeFileSync(output, '');
+    return run('select', 'Select affected tests', { ...extra, FULL_RUN_REQUIRED: decision.slice('decision='.length) });
+  };
   const selection = () => JSON.parse(readFileSync(join(root, selectionPath), 'utf8'));
   const published = () => {
     const lines = readFileSync(output, 'utf8').trimEnd().split('\n');
@@ -112,8 +121,17 @@ test('the selection upload cannot hold up the required tests for more than two m
   assert.equal(upload['timeout-minutes'], 2);
 });
 
+test('the select job publishes the path decision without subscribing to label changes', () => {
+  const steps = workflow.jobs.select.steps;
+  const advisory = steps.find(step => step.name === 'Check whether full CI is required');
+  const selection = steps.find(step => step.name === 'Select affected tests');
+  assert.ok(advisory && steps.indexOf(advisory) < steps.indexOf(selection));
+  assert.equal(selection.env.FULL_RUN_REQUIRED, `\${{ steps.${advisory.id}.outputs.decision }}`);
+  assert.ok(!workflow.on.pull_request.types?.some(event => event === 'labeled' || event === 'unlabeled'));
+});
+
 test('all PR shards and the audit receive one selection without transferring test artifacts', t => {
-  const { put, commit, checkoutMerge, legacy, select, selection, published, restore, run, root } = fixture(t);
+  const { put, commit, checkoutMerge, legacy, select, selection, published, restore, run, root, summary } = fixture(t);
   const paths = [...tests, 'packages/example/src/c.test.ts', 'packages/example/src/d.test.ts', 'packages/example/src/e.test.ts'];
   put('scripts/selection/select.mjs', `
     import { execFileSync } from 'node:child_process';
@@ -131,10 +149,12 @@ test('all PR shards and the audit receive one selection without transferring tes
   commit();
   assert.ok(workflow.jobs.select, 'the PR must compute one selection before starting the matrix');
   const merge = checkoutMerge(base);
-  const result = select({ BASE_SHA: legacy });
+  const result = select({ BASE_SHA: legacy }, { checkFullRun: true });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(selection().head, merge);
   assert.equal(selection().mapCommit, base);
+  assert.deepEqual(selection().fullRunRequired, { required: false, reasons: [] });
+  assert.match(readFileSync(summary, 'utf8'), /^Full CI before merge: not required by changed paths\. Check the `full-ci` label at merge time\.$/m);
   const shared = published();
   const selectSteps = workflow.jobs.select.steps;
   const uploads = Object.entries(workflow.jobs).flatMap(([job, { steps = [] }]) => steps
@@ -179,7 +199,7 @@ test('all PR shards and the audit receive one selection without transferring tes
 });
 
 test('the pinned bootstrap runner accepts the fallback fifth group when the base has no selector', t => {
-  const { put, commit, checkoutMerge, legacy, base, select, selection, run } = fixture(t);
+  const { put, commit, checkoutMerge, legacy, base, select, selection, run, summary } = fixture(t);
   assert.match(workflow.env.SELECTION_BOOTSTRAP_SHA, /^[a-f\d]{40}$/);
   // The fixture's base is an immutable ancestor containing the runner files.
   // Pin it instead of fetching the real commit from the outer checkout.
@@ -187,9 +207,14 @@ test('the pinned bootstrap runner accepts the fallback fifth group when the base
   put(tests[1], 'export {};');
   commit();
   checkoutMerge(legacy);
-  const selected = select();
+  const selected = select({}, { checkFullRun: true });
   assert.equal(selected.status, 0, selected.stderr);
   assert.equal(selection().groups.length, 5);
+  const manifest = selection();
+  assert.deepEqual(manifest.fullRunRequired, { required: true, reasons: ['Selection infrastructure changed'] });
+  const notes = readFileSync(summary, 'utf8');
+  assert.match(notes, /^Full CI before merge: required \(Selection infrastructure changed\)\./m);
+  assert.ok(notes.split('\n').includes(`Hash: ${manifest.selectionHash}`));
   const tested = run('tests', 'Test selected group', { SELECTION_BOOTSTRAP_SHA: base }, 5);
   assert.equal(tested.status, 0, tested.stdout + tested.stderr);
   assert.match(tested.stdout, /Group 5\/5 is empty/);

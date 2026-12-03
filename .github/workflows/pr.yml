@@ -155,10 +155,22 @@ jobs:
       - name: Prepare selection directory
         run: mkdir -p .spider/scratch/test-results
 
+      - name: Check whether full CI is required
+        id: full-run
+        run: |
+          decision=$(node scripts/selection/full-run-required.mjs --base HEAD^1 --head HEAD)
+          printf 'decision=%s\n' "$decision" >> "$GITHUB_OUTPUT"
+          node -e '
+            const { required, reasons } = JSON.parse(process.argv[1]);
+            const answer = required ? `required (${reasons.join("; ")})` : "not required by changed paths";
+            console.log(`\nFull CI before merge: ${answer}. Check the \`full-ci\` label at merge time.`);
+          ' "$decision" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Select affected tests
         id: selection
         env:
           GH_TOKEN: ${{ github.token }}
+          FULL_RUN_REQUIRED: ${{ steps.full-run.outputs.decision }}
         run: |
           set -o pipefail
           # The merge's first parent pins the live base used to build this
@@ -169,7 +181,23 @@ jobs:
           output=.spider/scratch/test-results/test-selection.json
           # Leave room under Linux's per-variable limit when a shard reads
           # the output. Full selections store one short reason per test.
-          pack_selection() { gzip -c "$output" | base64 | tr -d '\n'; }
+          pack_selection() {
+            if [ -n "${FULL_RUN_REQUIRED:-}" ]; then
+              node --input-type=module - "$output" "$base_dir/summary" <<'JS' || return
+          import { createHash } from 'node:crypto';
+          import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+          const [output, summary] = process.argv.slice(2);
+          const { selectionHash: _hash, ...selection } = JSON.parse(readFileSync(output, 'utf8'));
+          selection.fullRunRequired = JSON.parse(process.env.FULL_RUN_REQUIRED);
+          const selectionHash = createHash('sha256').update(JSON.stringify(selection)).digest('hex');
+          writeFileSync(output, `${JSON.stringify({ ...selection, selectionHash }, null, 2)}\n`);
+          if (existsSync(summary)) {
+            writeFileSync(summary, readFileSync(summary, 'utf8').replace(/^Hash: [a-f0-9]{64}$/m, `Hash: ${selectionHash}`));
+          }
+          JS
+            fi
+            gzip -c "$output" | base64 | tr -d '\n';
+          }
           max_packed_bytes=$((96 * 1024))
           weights=(scripts/test-shards.ts scripts/test-durations.json)
           fallback='base commit has no selector'
@@ -203,7 +231,7 @@ jobs:
             weights+=(scripts/selection/old-path.mjs scripts/selection/old-path-tests.json scripts/selection/manifest.mjs)
           fi
           git archive "$base_sha" "${weights[@]}" | tar -xf - -C "$base_dir/full"
-          node --input-type=module - "$base_dir/full" "$output" "$fallback" <<'JS'
+          GITHUB_STEP_SUMMARY="$base_dir/full-summary" node --input-type=module - "$base_dir/full" "$output" "$fallback" <<'JS'
           import { execFileSync } from 'node:child_process';
           import { createHash } from 'node:crypto';
           import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -235,12 +263,16 @@ jobs:
           console.log(summary);
           if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
           JS
+          mv "$base_dir/full-summary" "$base_dir/summary"
           packed=$(pack_selection)
           if (( ${#packed} > max_packed_bytes )); then
             echo '::error::Even the full selection exceeds the job output limit.'
             exit 1
           fi
           printf 'manifest=%s\n' "$packed" >> "$GITHUB_OUTPUT"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "$base_dir/summary" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # The audit only reads successful PR runs. An upload failure must not block tests.
       # If a re-run's upload fails, the main audit may read the earlier attempt's artifact.

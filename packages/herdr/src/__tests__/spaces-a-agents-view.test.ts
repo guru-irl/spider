@@ -2168,7 +2168,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
 }
 
 
-it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and allocates only a Mac waiting tab', async version => {
+it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and opens an Unplaced agent through labels without a waiting tab', async version => {
   const h = fixture(version, { presented: true, feedRoot: true, ports: { projectNavigation: navigation.projectNavigation } }); await h.ready();
   const target = { coreId: 'core-1', terminalId: 'source', address: 'core-1/source', createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/project' };
   const current = { id: 'pres-menu', revision: 9, mode: 'proxy', role: 'agent', target, proxy: 'menu-proxy', slot: { space: 's1', tab: 'tab', pane: 'old-pane' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
@@ -2197,9 +2197,11 @@ it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and al
   byId(view.render(cx), 'move-new')!.events.on_click({}, cx); await Promise.all(pending.splice(0));
   const requests = h.execCalls.filter(args => args[0] !== '/fixture/mac-app').map(args => JSON.parse((args[1] as string[]).at(-1)!));
   expect(requests).toContainEqual(expect.objectContaining({ op: 'snapshot' }));
-  expect(requests).toContainEqual(expect.objectContaining({ op: 'move', presentationId: 'pres-menu', expectedRevision: 9, slot: { space: 's1', tab: 'new-tab', pane: null } }));
-  expect(h.execCalls.find(args => args[0] === '/fixture/mac-app')?.[1]).toEqual(expect.arrayContaining(['--space', 's1', '--mod', 'spider-pane-waiting']));
-  expect(h.commands).toContainEqual(['pane.close', { pane: 'new-waiting' }]);
+  expect(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'source-session', generation: 'source-gen', slot: null }));
+  expect(requests.map(request => request.op)).not.toContain('move');
+  expect(h.execCalls.filter(args => args[0] === '/fixture/mac-app')).toEqual([]);
+  expect(displayed).toEqual([]);
+  expect(h.commands.map(([command]) => command)).not.toContain('pane.close');
   expect(notices).toEqual([]);
   Object.assign(h.props, { moveMenu: { kind: 'pane', navigationId: 'agent:local', terminal: 'local', pane: 'local-pane' } });
   displayed.push({ pane: 'local-pane', terminal: 'local', tab: 'tab' });

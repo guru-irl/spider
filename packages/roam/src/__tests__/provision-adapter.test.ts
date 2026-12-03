@@ -11,8 +11,8 @@ import { main as roamMain } from "../cli";
 import { copyPiAuth } from "../auth";
 import { beginRelease, beginShortWrite, endShortWrite } from "../release-receipt";
 import { installBoxEnrollment } from "../enrollment";
-import { selectedSocket } from "../../../herdr/src/client/parse";
-import { releaseRequestDigest } from "../release-request";
+import { HerdrError, selectedSocket } from "../../../herdr/src/client/parse";
+import { RELEASE_ENTRIES, releaseRequestDigest } from "../release-request";
 import { inspectDestinationSettings, selectedSettingsDigests } from "../selected-files";
 // @ts-expect-error The release shim is an executable JavaScript build helper.
 import { extensionShim } from "../../../../scripts/extension-shim.mjs";
@@ -143,7 +143,14 @@ fi
         encoding: "utf8", timeout: 4000, env: { ...process.env, HOME: home, PATH: bin, SPIDER_GLOBAL_ROOT: globalRoot },
       });
       launchIO.push({ stdout: child.stdout, stderr: child.stderr });
-      if (child.status !== 0) throw new Error("fixture background launch failed");
+      if (child.status !== 0) {
+        // A terminated worker might already have written a receipt. Report the
+        // same failure class as the transport so the adapter reconciles it.
+        const errorCode = (child.error as NodeJS.ErrnoException | undefined)?.code;
+        const code = errorCode === "ETIMEDOUT" ? "cli-timeout" : errorCode === "ENOBUFS" ? "reply-too-large"
+          : child.status === null && !child.signal ? "spawn-error" : "cli-exit";
+        throw new HerdrError(code, "Fixture background launch failed", { exitCode: child.status, signal: child.signal, errorCode });
+      }
       if (launchState.loseReply) { launchState.loseReply = false; throw Object.assign(new Error("reply lost"), { code: "cli-timeout" }); }
       return { terminal: "box-1.invalid/t1" };
     },
@@ -1339,23 +1346,78 @@ it("blocks another operation while a prior background release is unresolved", as
   expect(f.launches).toHaveLength(1);
 }, 5000);
 
+// This scenario needs the files npm installs, not npm or Pi startup. The real
+// release worker still checks the staged bytes, installs, and seals its receipt.
+function replyToInstallCommands(f: ReturnType<typeof fixture>): string {
+  const log = join(f.root, "npm-calls");
+  f.launchState.workerPrelude = `import { EventEmitter as InstallChild } from 'node:events';
+import { dirname as installDir, join as installPath } from 'node:path';
+{
+  const npm = ${JSON.stringify(join(f.bin, "npm"))}, pi = ${JSON.stringify(f.peer.pi)};
+  const sync = paCp.spawnSync;
+  paCp.spawnSync = function(file, args) {
+    if (file === '/bin/sh' && args[1] === 'command -v ionice >/dev/null 2>&1') return { status: 1 };
+    if (file === pi && args[0] === '--version' && paFs.existsSync(pi)) return { status: 0, stdout: '1.2.0\\n', stderr: '' };
+    return sync.apply(this, arguments);
+  };
+  paCp.spawn = function(file, [priorityFlag, priority, executable, verb, ...args]) {
+    if (file !== 'nice' || priorityFlag !== '-n' || priority !== '19' || executable !== npm || verb !== 'install') {
+      throw new Error('Unexpected release fixture command');
+    }
+    const global = args.includes('--global'), prefix = args[args.indexOf('--prefix') + 1];
+    const files = global ? [installPath(prefix, 'bin/pi')] : ${JSON.stringify(RELEASE_ENTRIES)}.map(entry =>
+      installPath(prefix, 'node_modules/@guru-irl/spider', entry));
+    for (const target of files) {
+      paFs.mkdirSync(installDir(target), { recursive: true, mode: 0o700 });
+      paFs.writeFileSync(target, 'fixture', { mode: global ? 0o700 : 0o600 });
+    }
+    paFs.appendFileSync(${JSON.stringify(log)}, (global ? 'pi' : 'release') + '\\n');
+    const child = new InstallChild();
+    child.stderr = new InstallChild();
+    child.kill = () => false;
+    queueMicrotask(() => child.emit('close', 0, null));
+    return child;
+  };
+  paSync();
+}`;
+  return log;
+}
+
 it("abandons an old prepared release only after its deadline and an absent terminal observation", async () => {
-  const f = fixture({ spawnCore: true }), first = create!(f.options), second = create!({ ...f.options, operationId: "op-2" });
+  const f = fixture(), first = create!(f.options), second = create!({ ...f.options, operationId: "op-2" });
   const delayedLaunch = f.remote.launchRelease.bind(f.remote);
-  f.remote.launchRelease = async () => { throw Object.assign(new Error("refused"), { code: "core-changed" }); };
-  await expect(first.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "core-changed" });
   const stage = join(f.globalRoot, "roam", "provision", "op-1"), requestFile = join(stage, "release-request");
+  const name = `release-${"a".repeat(32)}-0`;
+  // Stage the tiny archive directly. Use the real request writer so cleanup
+  // and a delayed worker read the same file a normal install would publish.
+  async function prepareRelease(operationId: string) {
+    await f.remote.transport.write(f.peer, join(dirname(stage), operationId, name), f.input.bytes, f.options.limits.fileMs);
+    await f.remote.executeProvision(f.peer, { ...f.peer, ...f.destination, action: "release-prepare", operationId,
+      maximum: f.options.limits.agentBytes, chunkBytes: f.options.limits.chunkBytes, timeout: f.options.limits.importMs,
+      sha256: f.input.sha256, piVersion: f.input.pi, chunks: [{ name, size: f.input.bytes.length, sha256: f.input.sha256 }] });
+  }
+  await prepareRelease("op-1");
+  f.remote.launchRelease = async () => { throw new HerdrError("core-changed", "Fixture launch refused"); };
+  await expect(first.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "core-changed" });
+  const before = readFileSync(f.coreLists, "utf8");
+  await expect(second.cleanupSecrets(f.peer)).rejects.toMatchObject({ code: "release-in-progress", details: { blockingOperationId: "op-1" } });
   expect(existsSync(join(stage, "release-receipt.json"))).toBe(false);
-  const old = new Date(Date.now() - 120_000); utimesSync(requestFile, old, old);
+  expect(readFileSync(f.coreLists, "utf8")).toBe(before);
+  const old = new Date(0); utimesSync(requestFile, old, old);
   await second.cleanupSecrets(f.peer);
+  expect(readFileSync(f.coreLists, "utf8").slice(before.length).trim().split("\n").map(line => JSON.parse(line))).toEqual([
+    ["ls", "--all", "--json", "--label", "spider.operation=op-1", "--label", `spider.machine=${f.peer.machineId}`],
+  ]);
   expect(JSON.parse(readFileSync(join(stage, "release-receipt.json"), "utf8"))).toMatchObject({ state: "failed", reason: "release-abandoned" });
   expect(readdirSync(stage).filter(name => /^release-[a-f0-9]{32}-\d+$/.test(name))).toEqual([]);
+  const log = replyToInstallCommands(f);
   await delayedLaunch(f.peer, "op-1", requestFile);
   expect(JSON.parse(readFileSync(join(stage, "release-receipt.json"), "utf8"))).toMatchObject({ state: "failed", reason: "release-abandoned" });
-  f.remote.launchRelease = delayedLaunch; const log = releaseNpm(f);
+  expect(existsSync(log)).toBe(false);
+  f.remote.launchRelease = delayedLaunch;
+  await prepareRelease("op-2");
   expect(await second.installRelease(f.peer, f.input)).toEqual({ pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor });
-  expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
-  expect(readFileSync(join(f.root, "core-spawns"), "utf8")).toMatch(/\["ls"/);
+  expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["release", "pi"]);
 }, 5000);
 
 it("retains an expired prepared release when a labelled terminal or its core evidence is uncertain", async () => {

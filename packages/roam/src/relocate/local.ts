@@ -746,23 +746,26 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     if (known && !isDeepStrictEqual(known, placement)) throw new MoveRefusal("home-conflict", "The local launch differs from the saved context placement.");
     return readLocalArrival(options.journal, home, placement, convertedLegacyArrival(options.globalDb, home, placement));
   }
-  function proveContextStoreOrigin(placement: PlacementV1): void {
+  function proveContextStoreOrigin(placement: PlacementV1, pendingRow?: (file: string) => void): void {
     const { sessionId, historyMachine } = placement;
     const { links } = contextStoreLinks(placement, options, 0);
     const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
     try {
       const origin = db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(sessionId);
-      if (origin === undefined) throw new MoveRefusal("start-pending", "The session data has not arrived in the linked project yet. Try again shortly.");
+      if (origin === undefined) {
+        pendingRow?.(links[0].file);
+        throw new MoveRefusal("start-pending", "The session data has not arrived in the linked project yet. Try again shortly.");
+      }
       if (origin !== historyMachine) throw new MoveRefusal("home-conflict",
         `Session ${sessionId} has a different origin in the linked project: expected ${historyMachine}, found ${origin}.`);
     } finally { db.close(); }
   }
-  function proveContextLaunch(home: RunningHome, placement: PlacementV1, cwd = placement.cwd): void {
+  function proveContextLaunch(home: RunningHome, placement: PlacementV1, cwd = placement.cwd, pendingRow?: (file: string) => void): void {
     arrivalRead(() => {
       if (realpathSync(cwd) !== placement.cwd) throw new MoveRefusal("home-conflict", `Pi must open the installed working folder. Open it from ${placement.cwd} and try again.`);
       if (contextArrival(home, placement)?.finalized === false)
         throw new MoveRefusal("start-pending", "The committed arrival note is pending. Finish it with spider roam start or relocate.");
-      proveContextStoreOrigin(placement);
+      proveContextStoreOrigin(placement, pendingRow);
     });
   }
   async function finalizeArrival(home: SettledHome, placement: SessionPlacement): Promise<V0Result<void>> {
@@ -891,7 +894,28 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       }, time?.signal, time?.remaining());
     }
     try {
-      if (placement.version === 1) return await withContextReadiness(home, launch);
+      if (placement.version === 1) return await withContextReadiness(home, async time => {
+        if (mode) {
+          let file: string | undefined;
+          try { proveContextLaunch(home, placement, placement.cwd, path => { file = path; }); }
+          catch (error) {
+            if (!file || !(error instanceof MoveRefusal) || error.code !== "start-pending") throw error;
+            const pending = refusal("start-pending", error.message);
+            const watched = file;
+            const checked = await waitForCheckoutRow(watched, time.signal, () => {
+              let current: string | undefined;
+              try { proveContextLaunch(home, placement, placement.cwd, path => { current = path; }); return ready; }
+              catch (error) {
+                if (current === watched && error instanceof MoveRefusal && error.code === "start-pending") return undefined;
+                if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message);
+                throw error;
+              }
+            });
+            if (!checked?.ok) return checked ?? pending;
+          }
+        }
+        return launch(time);
+      });
       if (!mode) return await launch();
       const startedAt = options.clock.now();
       if (!await runnable(home, placement)) return refusal("start-pending", "The local running home does not authorize launch.");

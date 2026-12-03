@@ -710,6 +710,7 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
       }
     },
     acquire: (kind, id, owner, request) => budget(request, requestOptions => {
+      let replacedEndedViewer = false;
       const acquire = async (acquireOptions: PaneAcquireOptions): Promise<PaneReservation | null> => {
       check(acquireOptions.signal);
       let viewer: TerminalAddress;
@@ -780,13 +781,19 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
         }
         if (explicit && kind === 'subagent' && !disposed && !acquireOptions.signal?.aborted && code(error) === 'pane-not-owned' && s && !slots.has(s.token.id)) {
           // A finished viewer can retire its slot while this display is queued.
-          // Revalidate the viewer and reserve again for the still-current user open.
+          if (replacedEndedViewer) {
+            const terminal = await options.hc.get(viewer).catch(cause => { if (code(cause) === 'not_found') return null; throw cause; });
+            throw new HerdrError('viewer-exited', 'The viewer exited before its pane could open', { terminal: viewer, exitCode: terminal?.exitCode ?? null });
+          }
+          replacedEndedViewer = true;
           return acquire(acquireOptions);
         }
         if (explicit && kind === 'subagent' && !disposed && !acquireOptions.signal?.aborted && (code(error) === 'app-error' || code(error) === 'not_found' || code(error) === 'cli-exit')) {
           const terminal = await options.hc.get(viewer).catch(cause => { if (code(cause) === 'not_found') return null; throw cause; });
           if (!terminal || terminal.state === 'finished') {
             if (s) { s.removedTerminal = viewer; await removeSlot(s); }
+            if (replacedEndedViewer) throw new HerdrError('viewer-exited', 'The viewer exited before its pane could open', { terminal: viewer, exitCode: terminal?.exitCode ?? null });
+            replacedEndedViewer = true;
             return acquire(acquireOptions);
           }
         }

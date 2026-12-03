@@ -4,6 +4,7 @@ import { HerdrError } from '../client/parse.js';
 import { HERDR_NOTICES, herdrErrorNotice, herdrErrorNoticeKey, remoteUnavailableNotice } from '../notices.js';
 import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
 import { killTarget } from '../../assets/agents/move.js';
+import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 
 const jargon = /\b(?:lease|capability|adoption|generation|epoch|journal|descriptor|IPC|core identity|token|ancestor)\b/i;
 
@@ -82,6 +83,7 @@ describe('Herdr notices', () => {
   });
 
   it.each([
+    ['viewer-exited', 'The viewer stopped as it started. Use Run doctor in the spider panel, or run /herdr-setup to print the doctor command for this machine.'],
     ['pane-not-owned', "Herdr couldn't open or move this pane. The session still works. Try again."],
     ['owner-unplaced', "Herdr couldn't find the session pane, so it couldn't open the viewer. The session still works. Open the session pane and try again."],
     ['owner-tab-changed', 'The session moved while Herdr was opening its pane. The session still works. Try opening the pane again.'],
@@ -93,6 +95,11 @@ describe('Herdr notices', () => {
     ['run-finished', 'This run has already finished. Open its saved view instead.'],
   ])('describes %s accurately', (code, expected) => {
     expect(herdrErrorNotice(new HerdrError(code, 'private detail'))).toBe(expected);
+  });
+
+  it('explains a viewer startup failure in the pane opener', () => {
+    expect(describeOpenFailure({ ok: false, code: 'unavailable', message: 'viewer-exited' }))
+      .toBe('The viewer stopped as it started. Run doctor to check the install.');
   });
 
   it('does not catalog the suppressed pane-removal diagnostic', () => {

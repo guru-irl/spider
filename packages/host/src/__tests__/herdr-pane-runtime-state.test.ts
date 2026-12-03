@@ -314,6 +314,10 @@ test('a remote agent click labels and adopts one local proxy in the selected spa
   expect(hc.run).toHaveBeenCalledTimes(1);
   boundary.rows = [sessionRow('gen-2')]; await service.reconcile();
   expect(await open('click-reloaded', 'gen-2')).toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' }, proxy: 'proxy-1' } } });
+  const [current] = (await runtime.store.read()).presentations;
+  expect(await service.request({ version: 1, op: 'move', operationId: 'move-reloaded', presentationId: current.id, expectedRevision: current.revision,
+    slot: { space: 'local' as never, tab: 'adopted-tab-1' as never, pane: null } }))
+    .toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' }, proxy: 'proxy-1' } } });
   expect(app.adopted).toHaveLength(1);
   expect((await runtime.store.read()).presentations).toHaveLength(1); expect(hc.run).toHaveBeenCalledTimes(1);
 });

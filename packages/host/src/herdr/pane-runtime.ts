@@ -112,7 +112,7 @@ export function createPaneRuntime(input: {
     for (const choice of choices) if (choice.alias !== null && choice.coreId) knownCores.set(choice.key, choice.coreId);
     const excluded = excludedSources(settings, current.coreId);
     return { machines: choices.filter(choice => !excluded(choice)), excluded,
-      sessionHomes: () => readPaneSessionHomes(config.globalRoot, current.coreId, listed) };
+      sessionHomes: () => readPaneSessionHomes(config.globalRoot, current.coreId, listed, choices) };
   };
   const machines = async () => (await sourceSelection()).machines;
   const remote = createPaneRemoteRequest({ buildDigest: endpointDigest, exec: argv.exec, async resolveMachine(machine) {

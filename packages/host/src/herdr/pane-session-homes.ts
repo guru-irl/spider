@@ -4,34 +4,41 @@ import { join } from 'node:path';
 import { assertTestConfigPath, openDbReadOnly } from '@spider/db-core';
 import type { CoreId } from '../../../herdr/src/contracts.js';
 import { paneId, paneText } from '../../../herdr/src/panes/codec.js';
-import { PANE_SESSION_HOME_LIMIT, type PaneSessionHomes } from '../../../herdr/src/panes/types.js';
+import { PANE_SESSION_HOME_LIMIT, type PaneSessionHomeHints, type MachineChoice } from '../../../herdr/src/panes/types.js';
 import { readLocalRoamIdentity } from '../../../roam/src/local-identity.js';
 import { enrolledPeerAlias } from '../roam/machine-alias.js';
 
 // There is no state index. Bound the walk of the session ID primary key even
-// when the hub has few or no away homes. The result is a display hint, not a catalog.
+// when the hub has few or no away homes. Rows older than the newest 4,096 are dropped.
+// The result is a display hint, not a catalog.
 const HOME_SCAN_LIMIT = 4096;
 const SELECT_HOMES = `SELECT homes.session_id, homes.machine_id, homes.state, homes.destination
   FROM roam_meta AS meta CROSS JOIN session_homes AS homes
   WHERE meta.id = 1 AND meta.machine_id = ? AND (meta.store_key = 'global' OR meta.store_key IS NULL)
-  ORDER BY homes.session_id LIMIT ?`;
+    AND meta.problem IS NULL AND meta.roamable = 1 AND meta.importing = 0
+  ORDER BY homes.session_id DESC LIMIT ?`;
 
-type SessionHome = PaneSessionHomes[string];
+type SessionHome = PaneSessionHomeHints[string];
 type HomeRow = { session_id: unknown; machine_id: unknown; state: unknown; destination: unknown };
 
-function displayHome(alias: string, localCoreId: CoreId, machines: readonly Record<string, unknown>[]): SessionHome | undefined {
+function displayHome(alias: string, localCoreId: CoreId, machines: readonly Record<string, unknown>[], choices: readonly MachineChoice[]): SessionHome | undefined {
   const matches = machines.filter(row => row.name === alias || (Array.isArray(row.aliases) && row.aliases.includes(alias)));
   if (matches.length !== 1) return;
   const [row] = matches;
   if (row.id === localCoreId || machines.some(other => other !== row && other.id === row.id)) return;
-  try { return { machine: paneText(row.name), coreId: paneId(row.id) as CoreId }; }
+  try {
+    const coreId = paneId(row.id) as CoreId;
+    const configured = choices.filter(choice => choice.alias !== null && choice.coreId === coreId);
+    return { machine: configured.length === 1 ? configured[0]!.key : paneText(row.name), coreId };
+  }
   catch { return undefined; }
 }
 
 /** A failed read grants no display override, even if a previous snapshot had one. */
-export function readPaneSessionHomes(root: string, localCoreId: CoreId, machines: readonly Record<string, unknown>[]): PaneSessionHomes | undefined {
+export function readPaneSessionHomes(root: string, localCoreId: CoreId, machines: readonly Record<string, unknown>[], choices: readonly MachineChoice[]): PaneSessionHomeHints | undefined {
   try {
     const config = readLocalRoamIdentity(root, assertTestConfigPath);
+    // The parser requires box peers to be empty; the empty-list check also refuses them.
     if (config.role !== 'hub' || config.machineId !== config.hubMachineId || !config.peers.length) return;
     const db = openDbReadOnly(join(root, 'spider.db'), { busyTimeoutMs: 0 });
     if (!db) return;
@@ -42,13 +49,14 @@ export function readPaneSessionHomes(root: string, localCoreId: CoreId, machines
         if (row.state !== 'running' || row.destination !== null || typeof row.machine_id !== 'string' || row.machine_id === config.machineId) continue;
         if (!routes.has(row.machine_id)) {
           const alias = enrolledPeerAlias(config, row.machine_id);
-          routes.set(row.machine_id, alias === undefined ? undefined : displayHome(alias, localCoreId, machines));
+          routes.set(row.machine_id, alias === undefined ? undefined : displayHome(alias, localCoreId, machines, choices));
         }
         const home = routes.get(row.machine_id);
         if (!home) continue;
         let sessionId: string;
         try { sessionId = paneId(row.session_id); } catch { continue; }
         entries.set(sessionId, home);
+        // With descending IDs, the cap drops older qualifying homes.
         if (entries.size === PANE_SESSION_HOME_LIMIT) break;
       }
       if (entries.size) return Object.fromEntries(entries);

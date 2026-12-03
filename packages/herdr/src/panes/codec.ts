@@ -7,7 +7,7 @@ import { localMachineLabel } from '../machine-label.js';
 import type { ConsoleId, CoreId, CoreIdentity, Generation, Owner, OwnerPlacement, PaneId, RunId, SessionId, SpaceId, TabId, TerminalAddress, TerminalId, TerminalSummary } from '../contracts.js';
 import { HerdrError, integer, object, parseTerminal } from '../client/parse.js';
 import { PANE_SESSION_HOME_LIMIT } from './types.js';
-import type { PaneSessionHomes, LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
+import type { PaneSessionHomeHints, LegacyPlacementState, PlacementState, PaneTargetLaunch, ManualPaneChoice, FolderChoice, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PaneOpenIntent, PanePresentation, PaneServiceErrorReply, PaneServiceReply, PaneServiceRequest, PaneSlot, PaneTarget, PaneTerminalFacts, RemotePaneReply, RemotePaneRequest } from './types.js';
 export const PANE_REPLY_LIMIT: number = 1024 * 1024;
 const invalid = (message: string): never => { throw new HerdrError('invalid-pane-data', message); };
 export function paneText(value: unknown, empty = false): string {
@@ -184,7 +184,7 @@ export function parsePaneServiceRequest(value: unknown): PaneServiceRequest {
   const check = (...extra: string[]) => paneRecord(r, [...fields, ...extra]);
   const bound = () => ({ ...base, presentationId: paneId(r.presentationId), expectedRevision: paneNumber(r.expectedRevision) });
   switch (r.op) {
-    case 'snapshot': check(); return { ...base, op: r.op };
+    case 'snapshot': check('withSessionHomes'); if ('withSessionHomes' in r && r.withSessionHomes !== true) return invalid('Expected true for session homes'); return { ...base, op: r.op, ...('withSessionHomes' in r ? { withSessionHomes: true as const } : {}) };
     case 'ready-outcome': check('presentationId'); return { ...base, op: r.op, presentationId: paneId(r.presentationId) };
     case 'open': { check('intent', 'machineKey', 'coreId', 'machineId'); const intent = parsePaneOpenIntent(r.intent); if (intent.operationId !== base.operationId) return invalid('Creation operation differs'); return { ...base, op: r.op, intent, machineKey: paneText(r.machineKey), coreId: paneId(r.coreId) as CoreId, machineId: nullable(r.machineId, paneId) }; }
     case 'open-existing':
@@ -224,13 +224,13 @@ export function parseRemotePaneRequest(value: unknown): RemotePaneRequest {
     default: return invalid('Unknown remote pane operation');
   }
 }
-function parseSessionHomes(value: unknown): PaneSessionHomes {
+function parseSessionHomes(value: unknown): PaneSessionHomeHints {
   const entries = Object.entries(object(value));
   if (entries.length > PANE_SESSION_HOME_LIMIT) return invalid('Too many session homes');
-  return Object.fromEntries(entries.map(([sessionId, value]) => {
+  return Object.assign(Object.create(null), Object.fromEntries(entries.map(([sessionId, value]) => {
     const home = paneRecord(value, ['machine', 'coreId']);
     return [paneId(sessionId), { machine: paneText(home.machine), coreId: paneId(home.coreId) as CoreId }];
-  }));
+  })));
 }
 export function parsePaneServiceReply(value: unknown): PaneServiceReply {
   bounded(value); const r = object(value); version(r);

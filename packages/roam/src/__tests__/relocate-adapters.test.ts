@@ -254,12 +254,13 @@ type MoveFixture = Awaited<ReturnType<typeof contextRelocateFixture>>;
 const slotBusyReason = "Artifact transfer is waiting for a peer slot";
 const hubStaging = (f: MoveFixture) => join(f.hub.root, "roam", "staging");
 
-function holdHubTranscriptLease(f: MoveFixture, direction: "pull" | "push") {
+function holdHubTranscriptLease(f: MoveFixture, direction: "pull" | "push", maxBegins = Infinity) {
   const { journal } = f.runtime.options;
   const begin = journal.begin.bind(journal);
   const root = hubStaging(f), acquire = staging.acquireTransferLease;
   let release: (() => void) | null = null;
   let transcript: Operation | undefined;
+  let begins = 0;
   let busy = false;
   const unlock = () => { release?.(); release = null; busy = false; };
   f.onClose(unlock);
@@ -271,6 +272,7 @@ function holdHubTranscriptLease(f: MoveFixture, direction: "pull" | "push") {
   // Hold the real lock after the move's preceding store work, but before its
   // transcript operation tries to acquire the slot.
   vi.spyOn(journal, "begin").mockImplementation(operation => {
+    if (operation.id.endsWith(`-${direction}-session`) && ++begins > maxBegins && release) throw new Error("Too many transcript attempts");
     const entry = begin(operation);
     if (!transcript && operation.id.endsWith(`-${direction}-session`)) {
       transcript = operation;
@@ -279,7 +281,7 @@ function holdHubTranscriptLease(f: MoveFixture, direction: "pull" | "push") {
     }
     return entry;
   });
-  return { unlock, busy: () => busy, operation: () => transcript };
+  return { unlock, busy: () => busy, operation: () => transcript, begins: () => begins };
 }
 
 function driveTranscriptSlotWaits(f: MoveFixture, waiting: () => boolean, onWait: (attempt: number) => void = () => {}) {
@@ -360,10 +362,44 @@ it("finishes a move when the receiver's transcript slot is busy on each artifact
   expect(senderLeaseWasFree).toEqual(actions.map(() => true));
 });
 
+it("finishes a push with two busy periods separated by transfer progress", async () => {
+  const f = await contextRelocateFixture();
+  const extra = JSON.stringify({ type: "message", id: "long-entry", parentId: "entry", timestamp: "2020-01-01T00:00:00Z",
+    message: { role: "user", content: [{ type: "text", text: "x".repeat(f.config.limits.chunkBytes) }] } }) + "\n";
+  writeFileSync(f.file, readFileSync(f.file, "utf8") + extra);
+  let busyReply = false, denials = 0, acceptedChunks = 0;
+  f.hooks(async (input, run) => {
+    if (input.kind !== "artifact" || !input.move || input.move.storeKey) return run();
+    busyReply = false;
+    const { action } = input.input as { action: string };
+    if (action !== "chunk") return run();
+    if (denials === 1 && acceptedChunks === 0 || denials === 2) {
+      const reply = await run();
+      acceptedChunks++;
+      return reply;
+    }
+    const release = staging.acquireTransferLease(join(f.box.root, "roam", "staging"), origin, f.config.limits.peerConcurrency);
+    if (!release) throw new Error("Could not hold the fixture receiver's sync lease");
+    try {
+      const reply = await run();
+      expect(reply).toEqual({ ok: true, value: { version: 1, wire: { code: 3, reason: slotBusyReason } } });
+      denials++;
+      if (denials === 2) f.advance(f.config.limits.fileMs + 1);
+      busyReply = true;
+      return reply;
+    } finally { release(); }
+  });
+  const waits = driveTranscriptSlotWaits(f, () => busyReply);
+  const result = await f.relocate();
+  expect(denials, JSON.stringify(result)).toBe(2);
+  expect(result).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
+  expect(waits).toEqual([2_000, 5_000]);
+});
+
 it.each(["pull", "push"] as const)("keeps the move retryable when its %s transcript lease stays busy", async direction => {
   const f = await contextRelocateFixture();
   if (direction === "pull") expect(await f.relocate()).toMatchObject({ ok: true });
-  const lease = holdHubTranscriptLease(f, direction);
+  const lease = holdHubTranscriptLease(f, direction, direction === "pull" ? 8 : 3);
   // Pull runs out of the file budget, while push has less total transfer time.
   if (direction === "push") f.config.limits.transferMs = 12_000;
   const waits = driveTranscriptSlotWaits(f, lease.busy, attempt => {
@@ -374,6 +410,7 @@ it.each(["pull", "push"] as const)("keeps the move retryable when its %s transcr
   vi.spyOn(runtime, "readLocalIdentity").mockReturnValue(f.config);
   const exit = await main(["roam", "relocate", movingSession, target, "--json"],
     { out: chunk => out.push(chunk), err() {} }, { v0: { catalog: [{ id: movingSession, name: null }], services: f.runtime.services } });
+  expect(lease.begins()).toBe(direction === "pull" ? 8 : 3);
   expect(exit).toBe(1);
   const receipt = JSON.parse(out.join(""));
   expect(receipt).toMatchObject({ ok: false, step: direction === "pull" ? "pull-source" : "push-destination",
@@ -403,6 +440,8 @@ it.each([
   { name: "a non-slot pending reply", reason: "Artifact transfer is pending reconciliation " + "x".repeat(512),
     detail: "Artifact transfer is pending reconciliation" },
   { name: "an unsafe reply", reason: "Staging failed at /fixture/private\n", detail: "[private error message omitted]" },
+  { name: "an operation slot reply", reason: "Artifact operation is waiting for a peer slot", detail: "Artifact operation is waiting for a peer slot" },
+  { name: "a slot reply with quota detail", reason: slotBusyReason + " (quota)", detail: slotBusyReason + " (quota)" },
 ])("returns a bounded transcript refusal without waiting on $name", async ({ reason, detail }) => {
   const f = await contextRelocateFixture();
   let begins = 0;

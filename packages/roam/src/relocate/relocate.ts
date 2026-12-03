@@ -136,6 +136,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   });
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
+  let unstartedMove: RelocateId | null = null;
   let step: RelocateStep = "check";
   let entered = false;
   const refusalForError = (error: unknown): V0Refusal => {
@@ -170,13 +171,16 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     return { ok: true, value: { home, moveId: home.moveId, disposition, stop } };
   }
   const cas = async (expected: RelocateHome, next: RelocateHome, review?: { hold: WorkspaceConfigHold; placement: SessionPlacement }) => {
+    const firstMark = next.state === "moving" && next.moveId === unstartedMove;
     const result = await (next.state === "stopped" ? requireStoppedPlacements().commitStopped(expected, next, review)
       : ports.homes.compareAndSwap(expected, next)).catch(async error => {
       // A lost reply may hide an applied CAS. Never report the cached prior home.
       try { home = await ports.homes.read(request.sessionId); } catch { home = null; }
+      if (firstMark && (!home || !sameHome(home, expected))) unstartedMove = null;
       throw error;
     });
     home = result.home;
+    if (firstMark && (result.kind !== "conflict" || home?.moveId === next.moveId)) unstartedMove = null;
     if (result.kind === "conflict") refuse("home-conflict", "The session home changed during relocation.");
   };
   const wallNow = () => readiness?.clock.now() ?? Date.now();
@@ -224,12 +228,13 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     const allocated = ports.newMoveId();
     if (!ports.contextOnlyMove || !verifyStopped) reportMoveId(allocated);
     const plan = value(await ports.check(request, source, allocated, verifyStopped));
+    unstartedMove = plan.moveId;
     if (ports.contextOnlyMove && verifyStopped) reportMoveId(allocated);
     return { ...(plan.version === 1 && { version: 1 as const, destinationCuts: [] }), plan,
       completed: ["check"], captured: null, installed: null, terminal: null, result: null };
   };
   try {
-    return await ports.withSession(request.sessionId, async () => {
+    const run = async (): Promise<SettledRelocateOutcome> => {
       const checkTiming = beginTiming("check");
       entered = true;
       home = await ports.homes.read(request.sessionId);
@@ -530,6 +535,17 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         terminal: confirmed.terminal, disposition: "relocated" as const, ...branchAdvice(committed, installed, captured) };
       await complete(step, confirmTiming, { terminal: confirmed.terminal, result });
       return { ok: true, value: result };
+    };
+    return await ports.withSession(request.sessionId, async () => {
+      try { return await run(); }
+      catch (error) {
+        const refusal = refusalForError(error);
+        if (unstartedMove) {
+          try { await ports.journal.finishRefusal(unstartedMove, refusal); }
+          catch { /* Preserve the original refusal if the journal write fails. */ }
+        }
+        return { ok: false, step, home, moveId, refusal };
+      }
     });
   } catch (error) {
     if (!entered && error instanceof Error && error.name === "HerdrError" && "code" in error && error.code === "lock-occupied") {

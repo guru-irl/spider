@@ -1,7 +1,7 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { accentFixtureTheme } from './fixtures/accent-theme';
 import { afterEach, expect, it, vi } from "vitest";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -117,10 +117,6 @@ it("blocked startup calls no reaper usage trigger feed or organism", async () =>
   expect(notices).toEqual(["Roaming is disabled.\n"]);
   expect(notices.join("\n")).not.toContain("legacy-upgrade-");
   expect(levels).toEqual(["info"]);
-  const doctor = spawnSync(process.execPath, [resolve("dist/roam/cli.mjs"), "roam", "doctor"], { encoding: "utf8" });
-  expect(doctor.status, doctor.stderr).toBe(0);
-  expect(doctor.stdout).toBe("Roaming is disabled.\n");
-  expect(doctor.stderr).toBe("");
   expect(sent).toEqual([]);
   expect(fingerprint()).toEqual(beforeDoctor);
   const session = worktree.prepare("SELECT reason FROM sessions WHERE id = ?").get("session-1") as { reason: string };

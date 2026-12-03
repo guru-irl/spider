@@ -637,7 +637,7 @@ function inboundPromptMessageId(message: ContextEvent["messages"][number]): stri
   return typeof id === "string" ? id : undefined;
 }
 function promptSingleLine(text: string): string {
-  return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return stripIntercomInvisibleCharacters(text).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 function formatMessageTimestamp(timestamp: number | undefined): string | undefined {
   return typeof timestamp === "number" && Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : undefined;
@@ -1403,7 +1403,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const replyInstruction = replyCommand ? `\nTo reply, use the intercom tool: ${promptSingleLine(replyCommand)}` : "";
     const deliveryMetadata = promptSingleLine(formatInboundDeliveryMetadata(injectedMessage));
     // Only the envelope can put markers at the start of a line.
-    const body = quoteIntercomBody(entry.from.remote ? stripIntercomInvisibleCharacters(entry.bodyText) : entry.bodyText);
+    const body = quoteIntercomBody(entry.from.remote ? intercomTerminalText(entry.bodyText) : entry.bodyText);
     pi.sendMessage(
       {
         customType: "intercom_message",
@@ -1503,11 +1503,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         deliveryObserver?.observeEntries();
         const reply = from.remote ? { ...receivedMessage, content: {
           ...receivedMessage.content,
-          text: stripIntercomInvisibleCharacters(receivedMessage.content.text),
+          text: intercomTerminalText(receivedMessage.content.text),
           ...(receivedMessage.content.attachments ? { attachments: receivedMessage.content.attachments.map(attachment => ({
-            ...attachment, name: stripIntercomInvisibleCharacters(attachment.name),
-            content: stripIntercomInvisibleCharacters(attachment.content),
-            ...(attachment.language ? { language: stripIntercomInvisibleCharacters(attachment.language) } : {}),
+            ...attachment, name: intercomTerminalText(attachment.name),
+            content: intercomTerminalText(attachment.content),
+            ...(attachment.language ? { language: intercomTerminalText(attachment.language) } : {}),
           })) } : {}),
         } } : receivedMessage;
         replyWaiter.resolve(reply);
@@ -3009,9 +3009,10 @@ Usage:
             }
             const activeReplyMismatch = replyTo ? null : replyTracker.findActiveReplyTargetMismatch(sendTo);
             if (activeReplyMismatch) {
-              const senderLabel = activeReplyMismatch.from.name || activeReplyMismatch.from.id;
+              const senderLabel = stripIntercomInvisibleCharacters(activeReplyMismatch.from.name || activeReplyMismatch.from.id);
+              const askId = stripIntercomInvisibleCharacters(activeReplyMismatch.message.id);
               return {
-                content: [{ type: "text", text: `This turn is responding to an intercom ask from "${senderLabel}". Use intercom({ action: "reply", message: "..." }) or set replyTo: "${activeReplyMismatch.message.id}". Refusing non-reply send to "${targetDisplay}" to avoid a misdirected reply.` }],
+                content: [{ type: "text", text: `This turn is responding to an intercom ask from "${senderLabel}". Use intercom({ action: "reply", message: "..." }) or set replyTo: "${askId}". Refusing non-reply send to "${targetDisplay}" to avoid a misdirected reply.` }],
                 details: { error: true, replyTo: activeReplyMismatch.message.id },
               };
             }
@@ -3180,7 +3181,7 @@ Usage:
                   try { pi.appendEntry("intercom_received", { from: plan.label, message: { text: result.text }, messageId: result.replyId, timestamp: Date.now() }); }
                   catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
                   const label = "originLabel" in result && "sessionId" in plan ? qualifiedLinkSessionId(result.originLabel, plan.sessionId) : plan.label;
-                  const replyText = stripIntercomInvisibleCharacters(result.text);
+                  const replyText = intercomTerminalText(result.text);
                   const body = link ? quoteIntercomBody(replyText) : replyText;
                   return { content: [{ type: "text", text: v0RouteText(`**Reply from ${label}:**\n${body}`, route) + transcriptWarning }],
                     details: { delivery: "replied", messageId: question.id, replyId: result.replyId, ...route } };
@@ -3355,7 +3356,7 @@ Usage:
               let transcriptWarning = "";
               try { pi.appendEntry("intercom_sent", { to, message: { text: message, replyTo: askId }, messageId: sent.id, timestamp: sent.timestamp }); }
               catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
-              return { content: [{ type: "text", text: v0RouteText(`Reply sent to ${to}`, route) + transcriptWarning }],
+              return { content: [{ type: "text", text: v0RouteText(`Reply sent to ${stripIntercomInvisibleCharacters(to)}`, route) + transcriptWarning }],
                 details: { delivered: true, delivery: "socket_delivered", messageId: sent.id, replyTo: askId,
                   ...(target.message.linkAsk ? { replyPeer: { remote: true } } : {}), ...route } };
             }
@@ -3413,7 +3414,7 @@ Usage:
               transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE;
             }
             return {
-              content: [{ type: "text", text: `Reply sent to ${target.from.name || target.from.id}${transcriptWarning}` }],
+              content: [{ type: "text", text: `Reply sent to ${stripIntercomInvisibleCharacters(target.from.name || target.from.id)}${transcriptWarning}` }],
               details: { ...deliveryDetails(result), replyTo: target.message.id, replyPeer },
             };
           } catch (error) {
@@ -3437,7 +3438,9 @@ Usage:
           const lines = pendingAsks.map(({ from, message, receivedAt }) => {
             const preview = intercomTerminalText(message.content.text).replace(/\s+/g, " ").slice(0, 80);
             const elapsedSeconds = Math.max(0, Math.floor((now - receivedAt) / 1000));
-            return `- ${from.name || from.id} · ${message.id} · ${elapsedSeconds}s ago · ${preview}`;
+            const sender = stripIntercomInvisibleCharacters(from.name || from.id);
+            const id = stripIntercomInvisibleCharacters(message.id);
+            return `- ${sender} · ${id} · ${elapsedSeconds}s ago · ${preview}`;
           });
           return {
             content: [{ type: "text", text: `**Pending asks:**\n${lines.join("\n")}` }],

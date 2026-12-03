@@ -6,9 +6,16 @@ const csi = /(?:\x1b\[|\x9b)[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g;
 const osc = /(?:\x1b\]|\x9d)[^\x07\x1b\x90\x98\x9b-\x9f]*(?:\x07|\x1b\\|\x9c)/g;
 const controlString = /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9b-\x9f]*(?:\x1b\\|\x9c)/g;
 
+// Keep the joiners and the two common text and emoji presentation selectors.
+const invisibleCharacters = /(?![\u200c\u200d\ufe0e\ufe0f])\p{Default_Ignorable_Code_Point}|[\u202a-\u202e\ufff9-\ufffb]/gu;
+
+export function hasIntercomInvisibleCharacters(text: string): boolean {
+  return text.search(invisibleCharacters) !== -1;
+}
+
 /** Remove invisible and bidi controls without changing whitespace or joiners. */
 export function stripIntercomInvisibleCharacters(text: string): string {
-  return text.replace(/[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, "");
+  return text.replace(invisibleCharacters, "");
 }
 
 /** Strip controls from display text before wrapping, truncating, or styling it. */

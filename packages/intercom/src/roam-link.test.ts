@@ -153,6 +153,14 @@ describe("negotiated intercom wire contract", () => {
     expect(decodeHubToBoxLinkOperation(grouped)).toBeNull();
   });
 
+  it.each([["zero-width space", "\u200b"], ["tag character", "\u{e0061}"]])("rejects a link sender name containing a %s", (_label, character) => {
+    expect(decodeLinkOperation({ ...delivery, fromName: `Sen${character}der` })).toBeNull();
+  });
+
+  it.each([["zero-width space", "\u200b"], ["tag character", "\u{e0061}"]])("rejects a link message ID containing a %s", (_label, character) => {
+    expect(decodeLinkOperation({ ...delivery, message: { ...delivery.message, id: `message${character}-1` } })).toBeNull();
+  });
+
   it("does not route a pinned target through a different machine or scope", () => {
     expect(decodeLinkOperation({ ...delivery, toMachineId: "machine-c" })).toBeNull();
     expect(decodeLinkOperation({ ...delivery, target: { ...target, scopeId: "other" } })).toBeNull();

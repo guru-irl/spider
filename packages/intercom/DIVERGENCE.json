@@ -125,7 +125,7 @@
     {
       "path": "local.ts",
       "task": "3.6f",
-      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Remove invisible controls from remote message bodies and ask replies before model delivery.",
+      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Use the card cleaner for remote bodies, replies, and attachments before model delivery. Remove invisible characters from prompt metadata and tool result text.",
       "upstreamHash": "b99325cd8cb80b4ed41ac4f1427791eb1df916a303ba5ce5b35197eba8972f1c"
     },
     {
@@ -153,18 +153,6 @@
       "upstreamHash": null
     },
     {
-      "path": "remote-asks.test.ts",
-      "task": "3.6d",
-      "reason": "Exercise remote message and reply delivery, including invisible text removal in cards and model prompts.",
-      "upstreamHash": null
-    },
-    {
-      "path": "reply-routing.test.ts",
-      "task": "3.6d",
-      "reason": "Test that bare reply targets cannot select remote asks and qualified addresses remain usable.",
-      "upstreamHash": null
-    },
-    {
       "path": "reply-tracker.test.ts",
       "task": "3.6d",
       "reason": "Supply observed prompt messages instead of queued deliveries, with the original reply assertions unchanged.",
@@ -173,13 +161,13 @@
     {
       "path": "reply-tracker.ts",
       "task": "3.6d",
-      "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue. Restrict bare reply targets to local senders and match remote senders by qualified address.",
+      "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue. Restrict bare reply targets and bare send inference to local senders. Match remote senders by qualified address and require an explicit target for older remote asks.",
       "upstreamHash": "3782886bdb143ae11bbf68c87803153078d66d321858cc4d53c4e39b9704dbc2"
     },
     {
       "path": "roam-link-identifiers.ts",
       "task": "3.6a",
-      "reason": "Share link identifier validation without a broker protocol import cycle.",
+      "reason": "Share link identifier validation without a broker protocol import cycle. Reject characters removed by the shared invisible-text rule.",
       "upstreamHash": null
     },
     {
@@ -203,7 +191,7 @@
     {
       "path": "roam-v0.ts",
       "task": "3.6a",
-      "reason": "Define and validate the shared roaming intercom contract for the broker, agent, and tool.",
+      "reason": "Define and validate the shared roaming intercom contract for the broker, agent, and tool. Reject characters removed by the shared invisible-text rule.",
       "upstreamHash": null
     },
     {
@@ -228,7 +216,7 @@
     {
       "path": "terminal-text.ts",
       "task": "3.6a",
-      "reason": "Strip terminal controls from message text before applying display styling. Share invisible character removal with remote model text while preserving whitespace and joiners.",
+      "reason": "Strip terminal controls from message text before applying display styling. Share the Unicode invisible-text rule with identifier validation and model text. Keep whitespace, script joiners, and text and emoji presentation selectors in the invisible-text cleaner.",
       "upstreamHash": null
     },
     {

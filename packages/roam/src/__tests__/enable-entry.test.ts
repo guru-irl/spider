@@ -33,8 +33,8 @@ it.each([
     diagnostic: (message: string) => diagnostics.push(message) };
   await expect(main(["roam", "enable", "--json"], io,
     { bundleUrl: new URL("file:///home/fixture/missing-package/dist/roam/cli-main.mjs") })).resolves.toBe(1);
-  expect(JSON.parse(out.join(""))).toMatchObject({ code: 1, reason });
-  expect(JSON.parse(out.join(""))).not.toHaveProperty("message");
+  expect(JSON.parse(out.join(""))).toMatchObject({ code: 1, reason,
+    message: expect.stringContaining("installed-cli-entry-unavailable") });
   expect(err.join("")).toBe("");
   expect(diagnostics).toEqual([expect.stringContaining("installed-cli-entry-unavailable")]);
   expect(readFileSync(config, "utf8")).toBe(before);

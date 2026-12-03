@@ -102,7 +102,7 @@ jobs:
 
       - name: Herdr harness tests (pinned core, no app or SSH)
         timeout-minutes: 8
-        run: env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_HARNESS_CI=1 SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --maxWorkers 2
+        run: env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_HARNESS_CI=1 SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --maxWorkers 3
 
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs

@@ -19,6 +19,19 @@ test('skippable CI matrix jobs have literal names and preserve the required chec
   assert.equal(jobs.checks.name, 'typecheck · test · build');
 });
 
+test('main CI runs the whole Herdr harness even without PR selection', () => {
+  const ci = workflow('ci.yml');
+  const acceptance = ci.jobs['herdr-acceptance'];
+  // The job's only exception is the package-only reusable call. A main push
+  // has no package_only input, and no selection output to wait for.
+  assert.equal(acceptance.if, '${{ !inputs.package_only }}');
+  assert.equal(acceptance.needs, undefined);
+  const harness = acceptance.steps.find(step => step.run?.includes('--config packages/herdr/e2e/vitest.config.ts'));
+  assert.ok(harness, 'main must have a harness command');
+  assert.equal(harness.if, undefined);
+  assert.ok(ci.jobs.checks.needs.includes('herdr-acceptance'));
+});
+
 test('automatic maps wait for main CI, use its commit, and share its runner lock', () => {
   const ci = workflow('ci.yml');
   assert.equal(map.on.push, undefined);

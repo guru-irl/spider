@@ -56,10 +56,10 @@ function fixture(options: { role?: "hub" | "box"; homeless?: boolean } = {}) {
     refreshInitialHome: async () => admitted, whenSettled: async () => admitted, async close() {}, async freeze() {}, async unfreeze() {} });
   const relocate = vi.fn<ReturnType<typeof hub.requestV0Services>["relocate"]>(async () => ({ ok: false, step: "check", home, moveId: null,
     refusal: { code: "destination-unreachable", message: "Destination unavailable.", nextStep: "Check the destination." } }));
-  vi.spyOn(hub, "requestV0Services").mockReturnValue({ relocate } as ReturnType<typeof hub.requestV0Services>);
+  vi.spyOn(hub, "requestV0Services").mockReturnValue({ relocate } as unknown as ReturnType<typeof hub.requestV0Services>);
   const notices: string[] = [];
   const host = createHostSessionFixture({ cwd, sessionId, sessionFile: file, notify: notice => notices.push(notice) });
-  const toolContext = Object.assign(host.ctx, { hasPendingMessages: () => false, isIdle: () => false });
+  const toolContext = Object.assign(host.ctx, { hasPendingMessages: () => false, isIdle: (): boolean => false });
   spiderExtension(host.pi as never, hostUnitPorts);
   const pi = host.pi as unknown as { getAllTools(): ToolDefinition[] };
   const tool = pi.getAllTools().find(tool => tool.name === "spider")!;

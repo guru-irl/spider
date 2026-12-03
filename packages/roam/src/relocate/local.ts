@@ -901,7 +901,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         return { result, checkout };
       };
       const { result: first, checkout: file } = read();
-      if (!file) return first.ok ? await launch() : first;
+      if (first.ok) return await launch();
+      if (!file) return first;
       const remaining = options.limits.readyMs - (options.clock.now() - startedAt);
       if (remaining <= 0) return first;
       const time = readinessDeadline(options.clock, remaining);

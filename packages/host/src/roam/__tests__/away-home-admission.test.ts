@@ -526,7 +526,7 @@ it("a durably published fence still refuses after a fault before the away CAS co
     readExactHome: unexpected, fenceResident: unexpected, unfenceResident: unexpected,
     initialSource: unexpected, check: unexpected, pullSource: unexpected, pushDestination: unexpected, installDestination: unexpected,
     stopSource: async () => ({ ok: true, value: undefined }),
-    journal: { save: unexpected, load: async () => ({
+    journal: { save: unexpected, finishRefusal: unexpected, load: async () => ({
       plan: { moveId: move, source, sourcePlacement, destinationPlacement,
         startedAt: moving.updatedAt, destinationPrerequisites: [] },
       completed: ["check", "mark-moving"], captured: null, installed: null, terminal: null, result: null,

@@ -279,11 +279,11 @@ function lockTransferDatabase(directory: string, name: string): ReturnType<typeo
   }
 }
 function releaseTransferDatabase(db: ReturnType<typeof openDb>): void { try { db.exec("ROLLBACK"); } finally { db.close(); } }
-export function acquireSweepLease(root: string, maximum: number, includeMoveSlot = false): (() => void) | null {
+export function acquireSweepLease(root: string, maximum: number): (() => void) | null {
   if (!Number.isSafeInteger(maximum) || maximum < 1) throw new Error("Invalid sweep lease");
   const directory = transferLockRoot(root); privateDirectory(root); privateDirectory(directory);
-  const names = new Set(Array.from({ length: maximum }, (_, index) => `slot-${index}`));
-  if (includeMoveSlot) names.add("slot-move");
+  // Lock the reserved slot by name even if no move has created its file yet.
+  const names = new Set(["slot-move", ...Array.from({ length: maximum }, (_, index) => `slot-${index}`)]);
   for (const file of readdirSync(directory)) if (/^slot-[0-9]+\.db$/.test(file)) names.add(file.slice(0, -3));
   const held: ReturnType<typeof openDb>[] = [];
   const release = () => { for (const db of held.splice(0).reverse()) releaseTransferDatabase(db); };

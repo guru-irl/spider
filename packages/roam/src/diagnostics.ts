@@ -173,12 +173,9 @@ async function inspectMachine(machine: DiagnosticMachine, ports: DiagnosticPorts
       }
     }
   } catch { issue("Cannot inspect the usage worker. Run spider roam doctor.", "spider roam doctor"); }
-  let bundled: string | null = null, cli: string | null = null;
+  let bundled: string | null = null;
   try { bundled = await ports.bundledSqlite(machine); } catch { /* Unavailable is incompatible. */ }
-  try { cli = await ports.sqliteCli(machine); } catch { /* Unavailable is incompatible. */ }
   if (!sqliteAtLeast(bundled, 42)) issue("Bundled SQLite must be at least 3.42 for roaming capture.");
-  const cliFloor = requireCapture ? 42 : 38;
-  if (!sqliteAtLeast(cli, cliFloor)) issue(`sqlite3 CLI must be at least 3.${cliFloor} ${requireCapture ? "for roaming capture" : "to write a migrated store"}.`);
   try {
     for (const executable of await ports.listExecutables(machine)) {
       let exists = false;

@@ -21,6 +21,8 @@ function readRoutes(root: string) {
     machineId, agentDir: routes.agentDir, peer,
     resolvePeer(qualifier: string) {
       const lower = qualifier.toLowerCase();
+      // The hub labels messages as "hub" by default; box enrollment uses "mac".
+      if (role === "box" && lower === "hub") return peer(hubMachineId);
       return peer(lower) ?? peers.find(candidate => candidate.alias.toLowerCase() === lower);
     },
     generation: (toMachineId: string, signal?: AbortSignal) => role === "hub"

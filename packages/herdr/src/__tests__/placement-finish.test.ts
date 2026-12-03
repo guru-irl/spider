@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { expect, test } from 'vitest';
+import { expect, onTestFinished, test } from 'vitest';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -10,7 +10,7 @@ import { createAuxiliaryPanes } from '../jobs/placement.js';
 import { createViewerPorts } from '../../../host/src/herdr/ports.js';
 import { HerdrError } from '../client/parse.js';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
-import type { AppClient, HcRunRequest, OwnerPlacement, RunId, RunSummary, TerminalAddress } from '../contracts.js';
+import type { AppClient, HcClient, HcRunRequest, OwnerPlacement, RunId, RunSummary, TerminalAddress } from '../contracts.js';
 
 function barrier() {
   let resolve!: () => void;
@@ -19,16 +19,25 @@ function barrier() {
 }
 async function fixture(realProcess = false) {
   const h = realProcess ? await createHerdrHarness('fake') : await createInProcessViewerHarness();
-  await h.start(); const owner = h.owner!;
-  const executable = join(h.root, 'viewer.mjs'); await writeFile(executable, 'setInterval(() => {}, 1000);');
+  const executable = join(h.root, 'viewer.mjs');
+  if (realProcess) {
+    await h.start();
+    await writeFile(executable, 'setInterval(() => {}, 1000);');
+  }
+  const owner = h.owner!;
   const placement = { space: 'space', tab: 'owner-tab', pane: 'owner-pane' } as OwnerPlacement;
   const layout = new Map<TerminalAddress, OwnerPlacement>([[owner.terminal.address, placement]]);
   const launches: HcRunRequest[] = [], removed: TerminalAddress[] = [], errors: unknown[] = [];
   const entered = barrier(), release = barrier(); let hold = false;
   let status: RunSummary['status'] = 'running';
+  let closing: { viewer: TerminalAddress; checkingLifetime: boolean; observedLive: ReturnType<typeof barrier> } | undefined;
   let focusFailure: { viewer: TerminalAddress; code: string; entered: ReturnType<typeof barrier>; release: ReturnType<typeof barrier> } | undefined;
-  const hc = { ...h.hc, run: async (request: HcRunRequest) => {
+  const hc: HcClient = { ...h.hc, run: async (request: HcRunRequest) => {
     launches.push(request); if (hold) { entered.resolve(); await release.promise; } return h.hc.run(request);
+  }, get: async (address, callOptions) => {
+    const terminal = await h.hc.get(address, callOptions);
+    if (closing?.viewer === address && closing.checkingLifetime && terminal.state === 'live') closing.observedLive.resolve();
+    return terminal;
   }, rm: async (address: TerminalAddress) => { await h.hc.rm(address); removed.push(address); } };
   const app: AppClient = {
     tabTerminals: async target => [...layout].filter(([, p]) => p.space === target.space && p.tab === target.tab).map(([address]) => address), ownerPlacement: async address => { const p = layout.get(address); if (!p) throw new HerdrError('owner-unplaced', 'Pane absent'); return p; },
@@ -43,12 +52,16 @@ async function fixture(realProcess = false) {
     },
   };
   const makeLauncher = () => createViewerLauncher({ hc, owner: () => owner, viewerExecutable: executable, feedRoot: h.root,
-    runInfo: () => ({ status }),
+    runInfo: () => { if (closing) closing.checkingLifetime = true; return { status }; },
     ipcDescriptor: () => ({ version: 1, sessionId: owner.sessionId, generation: owner.generation, address: join(h.root, 'ipc.sock'), capabilityFile: join(h.root, 'ipc.cap') }) });
   const launcher = makeLauncher();
   const panes = createAuxiliaryPanes({ automaticSubagentPanes: true, hc, app, subagentViewer: launcher, discardSubagentViewer: launcher.discard, limit: 1, clock: Date.now, reportError: error => errors.push(error) });
   return { h, owner, launcher, makeLauncher, panes, launches, removed, layout, placement, errors, entered, release,
     setStatus(value: RunSummary['status']) { status = value; }, hold() { hold = true; },
+    observeClosing(viewer: TerminalAddress) {
+      closing = { viewer, checkingLifetime: false, observedLive: barrier() };
+      return closing.observedLive.promise;
+    },
     failFocus(viewer: TerminalAddress, code: string) { focusFailure = { viewer, code, entered: barrier(), release: barrier() }; return focusFailure; },
     async close() { release.resolve(); await panes.dispose(); await h.close(); expect(await h.remainingOwnedResources()).toEqual([]); },
   };
@@ -103,24 +116,28 @@ test('an explicit open reuses a live automatic viewer without changing its lifet
 
 // S31 disproved this premise: a live viewer is not necessarily a saved viewer.
 test.each(['automatic', 'explicit'] as const)('a saved open waits for an unfinished %s viewer to exit rather than returning its dying pane', async intent => {
-  const f = await fixture(intent === 'automatic'); let opening: ReturnType<typeof f.panes.acquire> | undefined;
-  try {
-    const live = (await f.panes.acquire('subagent', id, f.owner, { automatic: intent === 'automatic', timeoutMs: 1000 }))!;
-    f.setStatus('failed');
-    let opened = false;
-    opening = f.panes.acquire('subagent', id, f.owner, { timeoutMs: 1000 }).then(result => { opened = true; return result; });
-    await new Promise(resolve => setTimeout(resolve, 150));
-    expect(opened).toBe(false); expect(f.launches).toHaveLength(1);
-    f.layout.delete(live.viewer); await f.h.hc.kill(live.viewer);
-    const saved = await opening;
-    expect(saved).not.toBeNull(); expect(saved!.viewer).not.toBe(live.viewer);
-    expect((await f.h.hc.get(saved!.viewer)).state).toBe('live');
-    expect(await f.launcher(id, f.owner)).toBe(saved!.viewer);
-    expect(f.launches).toHaveLength(2); expect(f.errors).toEqual([]);
-  } finally {
-    // The failed baseline can leave a newly-created viewer or the original live.
-    f.release.resolve(); await Promise.allSettled([opening]); await f.close();
-  }
+  const f = await fixture();
+  let opening: ReturnType<typeof f.panes.acquire> | undefined;
+  const closingTest = new AbortController();
+  onTestFinished(async () => {
+    closingTest.abort();
+    await Promise.allSettled([opening]);
+    await f.close();
+  });
+  const live = (await f.panes.acquire('subagent', id, f.owner, { automatic: intent === 'automatic', timeoutMs: 1000 }))!;
+  f.setStatus('failed');
+  const observingExit = f.observeClosing(live.viewer);
+  let opened = false;
+  opening = f.panes.acquire('subagent', id, f.owner, { timeoutMs: 1000, signal: closingTest.signal }).then(result => { opened = true; return result; });
+  // Wait for the launcher's exit check, not the cached viewer lookup that precedes it.
+  await Promise.race([observingExit, opening.then(() => { throw new Error('Saved open settled before checking the closing viewer'); })]);
+  expect(opened).toBe(false); expect(f.launches).toHaveLength(1);
+  f.layout.delete(live.viewer); await f.h.hc.kill(live.viewer);
+  const saved = await opening;
+  expect(saved).not.toBeNull(); expect(saved!.viewer).not.toBe(live.viewer);
+  expect((await f.h.hc.get(saved!.viewer)).state).toBe('live');
+  expect(await f.launcher(id, f.owner)).toBe(saved!.viewer);
+  expect(f.launches).toHaveLength(2); expect(f.errors).toEqual([]);
 }, 15000);
 
 test('a reloaded launcher waits for the final live viewer before opening a saved view', async () => {

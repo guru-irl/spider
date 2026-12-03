@@ -108,7 +108,7 @@ function installPlacementApp(options: { missingTab?: boolean; startsInDestinatio
   let next = 0, allowAdoption = true;
   let onBlocked: () => void = () => {};
   // Herdr App v0.1.18 src/window.rs:2417-2520, :4252-4287, :5577-5588.
-  // Advance the separate Core listing turn on ls. Already shown or dead terminals cannot be adopted.
+  // The first listing starts adoption. A later turn applies it after checking the Core labels again.
   const ls = () => {
     options.onListing?.();
     for (const apply of pending.splice(0)) apply();
@@ -116,12 +116,16 @@ function installPlacementApp(options: { missingTab?: boolean; startsInDestinatio
       const spaceId = row.labels['herdr.space'], tabId = row.labels['herdr.tab'];
       if (address.includes('/') || row.state !== 'live' || !spaceId || placements.has(address)) continue;
       if (!allowAdoption) { onBlocked(); continue; }
-      let space = spaces.find(space => space.id === spaceId);
-      if (!space) { space = { id: spaceId, name: '', machine: null, tabs: [] }; spaces.push(space); }
-      const id = tabId || `adopted-tab-${++next}`;
-      if (!space.tabs.some(tab => tab.id === id)) space.tabs.push({ id, name: '' });
-      const placement = { space: spaceId, tab: id, pane: `pane-${address}` };
-      placements.set(address, placement); adopted.push(placement);
+      pending.push(() => {
+        const current = boundary.terminals.get(address);
+        if (placements.has(address) || current?.state !== 'live' || current.labels['herdr.space'] !== spaceId || current.labels['herdr.tab'] !== tabId) return;
+        let space = spaces.find(space => tabId && space.tabs.some(tab => tab.id === tabId)) ?? spaces.find(space => space.id === spaceId);
+        if (!space) { space = { id: spaceId, name: '', machine: null, tabs: [] }; spaces.push(space); }
+        const id = tabId || `adopted-tab-${++next}`;
+        if (!space.tabs.some(tab => tab.id === id)) space.tabs.push({ id, name: '' });
+        const placement = { space: space.id, tab: id, pane: `pane-${address}` };
+        placements.set(address, placement); adopted.push(placement);
+      });
     }
     return { spaces: spaces.map(space => ({ ...space, active: space.id === focused.space, tabs: space.tabs.map(tab => ({ ...tab, active: tab.id === focused.tab,
       settled: false, terminals: [...placements].filter(([, p]) => p.space === space.id && p.tab === tab.id).map(([terminal, p]) =>
@@ -374,6 +378,7 @@ test('reconciliation remembers a late click adoption without taking focus', asyn
 
   f.setAdoption(true);
   f.ls();
+  expect(f.observedDisplay()).toBeNull();
   const slot = { space: 'local', tab: 'adopted-tab-1', pane: 'pane-execution' };
   expect(f.ls().spaces.find(space => space.id === 'local')?.tabs.at(-1)?.terminals).toMatchObject([{ terminal: 'execution', pane: slot.pane }]);
   await service.reconcile();
@@ -543,6 +548,8 @@ test('a slow app keeps the labels and its pending receipt completes after a rest
   expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'pending', reason: 'awaiting-app' });
   expect(boundary.terminals.get('execution')?.labels).toMatchObject({ 'herdr.space': 'work', 'herdr.tab': 'remembered' });
   f.setAdoption(true);
+  f.ls();
+  expect(f.observedDisplay()).toBeNull();
   await (await f.restart()).createService().reconcile();
   expect(f.observedDisplay()).toEqual({ ...f.remembered, pane: 'pane-execution' });
   expect(await receiptState(f.root, f.move)).toBe('presented');
@@ -561,6 +568,8 @@ test('an unavailable app can come back and still need another listing to adopt',
   expect(await receiptState(f.root, f.move)).toBe('pending');
   expect(f.observedDisplay()).toBeNull();
   f.setAdoption(true);
+  f.ls();
+  expect(f.observedDisplay()).toBeNull();
   await service.reconcile();
   expect(await receiptState(f.root, f.move)).toBe('presented');
   expect(f.observedDisplay()).toEqual({ ...f.remembered, pane: 'pane-execution' });

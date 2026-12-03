@@ -193,6 +193,15 @@ it('holds the last elapsed value at 10 seconds without a move heartbeat', async 
   expect(text(h.toast())).toContain('12 s');
 });
 
+it('shows that the session moved and Herdr is still opening its pane', async () => {
+  const h = displayFixture(); await h.observe();
+  const [id] = [...h.dialogs.keys()];
+  await h.observe({ ...arrived, presentation: { state: 'pending', reasonCode: 'awaiting-app', message: 'Waiting for Herdr to show the session.' } });
+  expect([...h.dialogs.keys()]).toEqual([id]);
+  expect(text(h.toast())).toEqual(expect.arrayContaining(['spiderman is now on Build box · 28 s', 'Waiting for Herdr to show the session.']));
+  expect(text(h.pill('Build box'))).toEqual(['Now on Build box']);
+});
+
 it('uses one toast through arrival, then closes it and restores ordinary chrome', async () => {
   const h = displayFixture(); await h.observe();
   const [id] = [...h.dialogs.keys()];

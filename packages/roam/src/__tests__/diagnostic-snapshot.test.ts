@@ -5,8 +5,9 @@ import { dirname, join } from "node:path";
 import { endianness } from "node:os";
 import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
+import { seedSession } from "@spider/db-core/roam/seed";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
-import { runLocalDoctor } from "../local-diagnostics";
+import { runLocalDoctor, runLocalStatus } from "../local-diagnostics";
 import { createIntercomRegistry } from "../intercom-registry";
 import { openIntercomStore } from "../intercom-store";
 
@@ -438,6 +439,40 @@ it("doctor keeps at most one store snapshot while inspecting every registered st
   expect(peak).toBe(1);
   expect(readdirSync(temp)).toEqual([]);
   expect(files.map(file => createHash("sha256").update(readFileSync(file)).digest("hex"))).toEqual(before);
+}, 5000);
+
+it("status bounds repeat reads after a store changes without replacing its reported snapshot", () => {
+  const { root, file, temp } = fixture(), machineId = "00000000-0000-4000-8000-000000000001";
+  const key = "worktree:fixture-repo:fixture-workspace";
+  const global = openDb(join(root, "spider.db"));
+  try {
+    migrate(global, "global", { machineId, globalRoot: root });
+    const register = global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)");
+    for (const id of ["a", "b", "c", "d"]) register.run(id, join(root, id), file);
+  } finally { global.close(); }
+  const writer = openDb(file);
+  try {
+    migrate(writer, "worktree", { machineId, globalRoot: root });
+    writer.exec("INSERT INTO sessions(id,name,started_at) VALUES ('session-a','before',1)");
+    expect(seedSession(writer, "session-a", 3, key, 4_194_304).complete).toBe(true);
+    const head = () => writer.prepare("SELECT coalesce(max(seq),0) FROM roam_changes").pluck().get() as number;
+    const firstHead = head(), agedNow = Date.now() + 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(agedNow);
+    let copyingProject = false, copies = 0;
+    hooks.afterRead = fd => { if (isFile(fd, file)) copyingProject = true; };
+    hooks.beforePrivateOpen = () => {
+      if (!copyingProject) return;
+      copyingProject = false;
+      if (++copies === 1) writer.exec("UPDATE sessions SET name='later' WHERE id='session-a'");
+    };
+    const status = runLocalStatus({ root, now: agedNow });
+    expect(head()).toBeGreaterThan(firstHead);
+    expect(status.stores.filter(store => store.key === key)).toMatchObject([{ head: firstHead }]);
+    // One copy for the displayed row, one recheck of the changed source, and
+    // one for discovery. Repeated registrations need no additional copies.
+    expect(copies).toBe(3);
+    expect(readdirSync(temp)).toEqual([]);
+  } finally { writer.close(); }
 }, 5000);
 
 it("box doctor treats a non-roamable store as blocking when hub scheduling is disabled", async () => {

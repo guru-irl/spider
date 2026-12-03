@@ -1,8 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, rmSync, statSync, truncateSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readSync, rmSync, statSync, truncateSync, writeSync } from "node:fs";
 import type { BigIntStats } from "node:fs";
-import { endianness, tmpdir } from "node:os";
-import { join } from "node:path";
+import { endianness, platform, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { assertTestDbPath, openDbReadOnly, type Db } from "@spider/db-core";
 
 // SQLite's ordinary read-only open can create -wal/-shm files or modify an
@@ -42,9 +43,10 @@ class InvalidWal extends Error {
   readonly code = "diagnostic-snapshot-wal-invalid";
   constructor() { super("Cannot verify the WAL commit boundary"); }
 }
-function prefix(file: string, length: number, position = 0): Buffer {
+function prefix(file: string, length: number, position = 0, expected?: string): Buffer {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
+    if (expected !== undefined && stamp(fstatSync(fd, { bigint: true })) !== expected) throw new Changed();
     const bytes = Buffer.alloc(length);
     let offset = 0;
     while (offset < length) {
@@ -139,16 +141,108 @@ function constrainWal(walFile: string, initial: WalIndex, limit: WalIndex, publi
 function stamp(stat: BigIntStats, contentStable = true): string {
   return (contentStable ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs] : [stat.dev, stat.ino]).join(":");
 }
-function fileStamp(file: string, contentStable = true): string | null {
+function ownedFileStat(file: string): BigIntStats | null {
   try {
     const stat = lstatSync(file, { bigint: true });
     if (!stat.isFile() || stat.isSymbolicLink() || typeof process.getuid === "function" && stat.uid !== BigInt(process.getuid())) {
       throw Object.assign(new Error("Unsafe diagnostic source"), { code: "diagnostic-snapshot-unsafe" });
     }
-    return stamp(stat, contentStable);
+    return stat;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
+  }
+}
+function fileStamp(file: string, contentStable = true): string | null {
+  const stat = ownedFileStat(file);
+  return stat && stamp(stat, contentStable);
+}
+
+interface SnapshotSource {
+  main: string; walIdentity: string | null; shmIdentity: string | null; index: string | null;
+}
+interface ReusableSource extends SnapshotSource { key: string }
+function reusableSource(file: string): ReusableSource | undefined {
+  try {
+    const walFile = `${file}-wal`, shmFile = `${file}-shm`;
+    const db = ownedFileStat(file), wal = ownedFileStat(walFile), shm = ownedFileStat(shmFile);
+    if (!db || (wal === null) !== (shm === null)) return undefined;
+    const cutoff = BigInt(Date.now() - timestampWindowMs) * 1_000_000n;
+    if ([db, wal, shm].some(stat => stat && (stat.mtimeNs > cutoff || stat.ctimeNs > cutoff))) return undefined;
+    const main = stamp(db), walStamp = wal && stamp(wal), shmStamp = shm && stamp(shm);
+    // SQLite publishes the WAL boundary in shared memory without necessarily
+    // changing the SHM timestamps. Include the bytes from the checked inode.
+    const index = shmStamp === null ? null : prefix(shmFile, 96, 0, shmStamp).toString("hex");
+    if (fileStamp(file) !== main || fileStamp(walFile) !== walStamp || fileStamp(shmFile) !== shmStamp) return undefined;
+    return { main, walIdentity: wal && stamp(wal, false), shmIdentity: shm && stamp(shm, false), index,
+      key: [main, walStamp, shmStamp, index].join("|") };
+  } catch { return undefined; }
+}
+
+type OpenSnapshot = (file: string) => Db | undefined;
+interface DiagnosticSnapshotReader {
+  open: OpenSnapshot;
+  unchanged(file: string, db: Db): boolean;
+  memo<T>(inspect: (db: Db) => T): (file: string, read?: OpenSnapshot) => T | undefined;
+}
+
+/** Track verified observations without extending any snapshot's lifetime. */
+export function createDiagnosticSnapshotReader(): DiagnosticSnapshotReader {
+  const keys = new WeakMap<Db, string>();
+  const open = (file: string): Db | undefined => {
+    const source = reusableSource(file);
+    if (!source) return openDiagnosticSnapshot(file);
+    let key: string | undefined;
+    const db = openDiagnosticSnapshot(file, copied => {
+      if (copied.main === source.main && copied.walIdentity === source.walIdentity && copied.shmIdentity === source.shmIdentity &&
+          copied.index === source.index && reusableSource(file)?.key === source.key) key = source.key;
+    });
+    if (db && key) keys.set(db, key);
+    return db;
+  };
+  return {
+    open,
+    unchanged(file: string, db: Db): boolean {
+      const key = keys.get(db);
+      return key !== undefined && reusableSource(file)?.key === key;
+    },
+    memo<T>(inspect: (db: Db) => T): (file: string, read?: OpenSnapshot) => T | undefined {
+      const observations = new Map<string, { key: string; value: T }>();
+      return (file, read = open) => {
+        const prior = observations.get(file);
+        if (prior && reusableSource(file)?.key === prior.key) return prior.value;
+        const db = read(file);
+        if (!db) return undefined;
+        let value: T;
+        try { value = inspect(db); } finally { db.close(); }
+        const key = keys.get(db);
+        if (key && (prior || observations.size < 4096)) observations.set(file, { key, value });
+        return value;
+      };
+    },
+  };
+}
+function tryCloneMain(source: BigIntStats, destination: string): boolean {
+  // Apple's clone tool has a process start cost; small files are cheaper to copy.
+  if (platform() !== "darwin" || source.size < 8n * 1024n * 1024n) return false;
+  try {
+    if (lstatSync(dirname(destination), { bigint: true }).dev !== source.dev) return false;
+    // libuv's FICLONE is not available on macOS. With the source fd still
+    // open, the system's inode alias cannot resolve to a replacement at the
+    // public path, even if a writer swaps that path and restores it.
+    const pinned = `/.vol/${source.dev}/${source.ino}`, identity = lstatSync(pinned, { bigint: true });
+    if (!identity.isFile() || stamp(identity) !== stamp(source)) return false;
+    execFileSync("/bin/cp", ["-c", "--", pinned, destination], { stdio: "ignore" });
+    const copy = lstatSync(destination, { bigint: true });
+    if (!copy.isFile() || copy.nlink !== 1n || copy.dev === source.dev && copy.ino === source.ino || copy.size !== source.size) {
+      throw new Error("Cannot verify the private clone");
+    }
+    if ((copy.mode & 0o7777n) !== 0o600n) chmodSync(destination, 0o600);
+    return true;
+  } catch {
+    // An unsupported volume or a failed clone leaves the fd copy available.
+    rmSync(destination, { force: true });
+    return false;
   }
 }
 function copyStable(source: string, destination: string, expected: string, contentStable = true): BigIntStats {
@@ -160,19 +254,21 @@ function copyStable(source: string, destination: string, expected: string, conte
     if (stamp(stat, contentStable) !== expected) throw new Changed();
     const size = Number(stat.size);
     if (!Number.isSafeInteger(size) || size < 0) throw new Error("Diagnostic source is too large");
-    output = openSync(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
-    const buffer = Buffer.allocUnsafe(256 * 1024);
-    let position = 0;
-    while (position < size) {
-      const length = readSync(input, buffer, 0, Math.min(buffer.length, size - position), position);
-      if (!length) throw new Changed();
-      let written = 0;
-      while (written < length) {
-        const count = writeSync(output, buffer, written, length - written);
-        if (count <= 0) throw new Error("Cannot write diagnostic snapshot");
-        written += count;
+    if (!contentStable || !tryCloneMain(stat, destination)) {
+      output = openSync(destination, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+      const buffer = Buffer.allocUnsafe(256 * 1024);
+      let position = 0;
+      while (position < size) {
+        const length = readSync(input, buffer, 0, Math.min(buffer.length, size - position), position);
+        if (!length) throw new Changed();
+        let written = 0;
+        while (written < length) {
+          const count = writeSync(output, buffer, written, length - written);
+          if (count <= 0) throw new Error("Cannot write diagnostic snapshot");
+          written += count;
+        }
+        position += length;
       }
-      position += length;
     }
     if (stamp(fstatSync(input, { bigint: true }), contentStable) !== expected) throw new Changed();
     return stat;
@@ -183,7 +279,7 @@ function copyStable(source: string, destination: string, expected: string, conte
 }
 
 /** A bounded snapshot at an observed WAL commit, removed on close. */
-export function openDiagnosticSnapshot(file: string): Db | undefined {
+export function openDiagnosticSnapshot(file: string, observedSource?: (source: SnapshotSource) => void): Db | undefined {
   assertTestDbPath(file);
   let unpublished: { fingerprint: string; attempts: number } | undefined;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -239,6 +335,8 @@ export function openDiagnosticSnapshot(file: string): Db | undefined {
         if (limit.frames !== 0) throw new Changed();
       }
       if (tail) readIndex();
+      // Both the fd copy and clone were pinned. Verify the public name still
+      // points to the same unchanged main file before opening the private copy.
       if (fileStamp(file) !== main) throw new Changed();
       // An initially absent WAL and index must still be absent after the copy.
       if (fileStamp(walFile, false) !== wal || fileStamp(shmFile, false) !== shm ||
@@ -256,6 +354,7 @@ export function openDiagnosticSnapshot(file: string): Db | undefined {
           if (recovered.frames !== limit.frames || limit.frames !== 0 &&
               (pages !== limit.pages || recovered.first !== limit.first || recovered.second !== limit.second)) throw new Changed();
         }
+        if (!indexMoving) observedSource?.({ main, walIdentity: wal, shmIdentity: shm, index: observed?.toString("hex") ?? null });
         return { ...db, close() { try { db.close(); } finally { cleanup(directory); } } };
       } catch (error) { db.close(); throw error; }
     } catch (caught) {

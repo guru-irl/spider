@@ -32,8 +32,8 @@ import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { loadConfig } from "./config";
 import { DEFAULT_LIMITS, disabledIntercom, type Diagnostic, type RoamConfig } from "./contracts";
 import { LEGACY_MOVE_UPGRADE_ADVICE, doctorLocal, inspectStore, localCaptureRequired, readStatus, type DiagnosticMachine, type DiagnosticPorts, type DiagnosticStore, type LoadedConsumer, type PeerObservation, type RoamStatus, type UsageWorker } from "./diagnostics";
-import { listStoreKeys, StoreInventoryError, storeInventoryDiagnostic } from "./store-inventory";
-import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
+import { listStoreKeys, readStoreDiscoveryFacts, StoreInventoryError, storeInventoryDiagnostic } from "./store-inventory";
+import { createDiagnosticSnapshotReader, openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { readPendingMoves } from "./pending-moves";
 import { isPeerFailureReason } from "./peer-errors";
 import { RUNNING_INTENT_SOURCE_UNAVAILABLE } from "./supervisor";
@@ -255,12 +255,12 @@ function disabledConfig(): RoamConfig {
     syncMs: 120_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
 }
 
-function openOwned(file: string): Db | undefined {
+function openOwned(file: string, snapshot: (file: string) => Db | undefined = openDiagnosticSnapshot): Db | undefined {
   try {
     const parent = lstatSync(dirname(file)), stat = lstatSync(file);
     if (!parent.isDirectory() || parent.isSymbolicLink() || !stat.isFile() || stat.isSymbolicLink() || !own(parent) || !own(stat) ||
         realpathSync(dirname(file)) !== dirname(file)) throw new Error("unsafe store path");
-    return openDiagnosticSnapshot(file);
+    return snapshot(file);
   } catch (error) { if (missing(error)) return undefined; throw error; }
 }
 
@@ -272,15 +272,22 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
   const configFile = join(root, "roam", "config.json");
   const config = existsSync(configFile) ? loadConfig(configFile) : disabledConfig();
   const stores: DiagnosticStore[] = [], opened = new Map<string, Db>(), inventory: Diagnostic[] = [];
-  const origins = new WeakMap<Db, string>();
+  const origins = new WeakMap<Db, string>(), snapshots = createDiagnosticSnapshotReader();
+  const openSnapshot = (source: string): Db | undefined => {
+    const existing = opened.get(source);
+    // Status already owns these handles until the report is complete.
+    if (existing && snapshots.unchanged(source, existing)) return { ...existing, close() {} };
+    return snapshots.open(source);
+  };
   let locations: CataloguedPaths | undefined;
   const open = (file: string): Db | undefined => {
-    const source = resolve(file), db = openOwned(source);
+    const source = resolve(file), db = openOwned(source, input.projects === false ? openDiagnosticSnapshot : openSnapshot);
     if (db) origins.set(db, source);
     return db;
   };
   const severity = localCaptureRequired(config) ? "block" : "warning", problems = new Set<string>();
-  const readOptions = { globalPath: join(root, "spider.db"), open, onProblem(entry: string, error?: unknown) {
+  const verifiedDuplicate = snapshots.memo(() => true);
+  const readOptions = { globalPath: join(root, "spider.db"), open, readDiscoveryFacts: snapshots.memo(readStoreDiscoveryFacts), onProblem(entry: string, error?: unknown) {
     if (problems.has(entry)) return;
     problems.add(entry);
     const diagnostic = storeInventoryDiagnostic(entry, error, "warning");
@@ -289,10 +296,15 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
   const add = (file: string, scope: Scope, label: string): void => {
     let db: Db | undefined;
     try {
-      db = open(file);
+      const source = resolve(file);
+      if (opened.has(source)) {
+        // A writer may have moved on from the first observed snapshot. Check
+        // the newer source without changing the report's already-open copy.
+        verifiedDuplicate(source, open);
+        return;
+      }
+      db = open(source);
       if (!db) return;
-      const source = origins.get(db)!;
-      if (opened.has(source)) { db.close(); return; }
       let key = label;
       if (Number(db.pragma("user_version")) === SCHEMA_VERSION) {
         const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
@@ -728,9 +740,10 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
     } catch { inventory.push({ severity, reason: `${RUNNING_INTENT_SOURCE_UNAVAILABLE}: Participant intent cannot be read.`, repairCommand: null }); }
   }
   const origins = new WeakMap<Db, string>(), seen = new Set<string>(), problems = new Set<string>();
+  const snapshots = createDiagnosticSnapshotReader();
   let locations: CataloguedPaths | undefined;
-  const open = (file: string): Db | undefined => {
-    const source = resolve(file), db = openOwned(source);
+  const open = (file: string, snapshot = openDiagnosticSnapshot): Db | undefined => {
+    const source = resolve(file), db = openOwned(source, snapshot);
     if (db) origins.set(db, source);
     return db;
   };
@@ -808,8 +821,8 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
       const diagnostic = storeInventoryDiagnostic(entry, error, "warning");
       inventory.push({ ...diagnostic, reason: diagnostic.reason + snapshotProblem(error) });
     } };
-    const keys = listStoreKeys(catalogData, { ...readOptions, open(file) {
-      const db = open(file), source = resolve(file), key = locations?.files.get(source);
+    const keys = listStoreKeys(catalogData, { ...readOptions, readDiscoveryFacts: snapshots.memo(readStoreDiscoveryFacts), open(file) {
+      const db = open(file, snapshots.open), source = resolve(file), key = locations?.files.get(source);
       // Inventory verifies roaming identity with current-schema queries. Report
       // the old schema before those queries can reject a linked or mapped DB.
       if (db && key && !seen.has(source)) try {

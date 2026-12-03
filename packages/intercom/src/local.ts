@@ -3397,6 +3397,8 @@ Usage:
               catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
               return { content: [{ type: "text", text: v0RouteText(`Reply sent to ${stripIntercomInvisibleCharacters(to)}`, route) + transcriptWarning }],
                 details: { delivered: true, delivery: "socket_delivered", messageId: sent.id, replyTo: askId,
+                  target: { machine: target.from.remote ? target.from.machineAlias : null, name: target.from.name ?? null,
+                    id: target.from.address?.sessionId ?? target.from.id },
                   ...(target.message.linkAsk ? { replyPeer: { remote: true } } : {}), ...route } };
             }
             let replySource: { sessionId: string; epoch: number } | undefined;
@@ -3454,7 +3456,12 @@ Usage:
             }
             return {
               content: [{ type: "text", text: `Reply sent to ${stripIntercomInvisibleCharacters(target.from.name || target.from.id)}${transcriptWarning}` }],
-              details: { ...deliveryDetails(result), replyTo: target.message.id, replyPeer },
+              details: { ...deliveryDetails(result), replyTo: target.message.id, replyPeer,
+                target: resolvedToolTarget(target.from.id, result) ?? {
+                  machine: target.from.remote ? target.from.machineAlias : null,
+                  name: target.from.runtimeFallbackAlias ? null : target.from.name ?? null,
+                  id: target.from.address?.sessionId ?? target.from.id,
+                } },
             };
           } catch (error) {
             return {

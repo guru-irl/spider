@@ -172,7 +172,8 @@ it("explains why a negotiated plain send cannot be replied to and still lets the
   }));
   const localSend = vi.fn();
   f.client.on("send", localSend);
-  f.client.emit("message", remote, { id: "negotiated-ask", expectsReply: true, linkAsk: true, remainingMs: 10000,
+  f.client.emit("message", { ...remote, id: "live-remote", address: { sessionId: receiverId, scopeId: null } },
+    { id: "negotiated-ask", expectsReply: true, linkAsk: true, remainingMs: 10000,
     timestamp: 1, content: { text: "question" } });
   f.client.emit("message", remote, { id: "plain-send", timestamp: 2, content: { text: "update" } });
   await vi.advanceTimersByTimeAsync(0);
@@ -186,7 +187,8 @@ it("explains why a negotiated plain send cannot be replied to and still lets the
   expect(reply).not.toHaveBeenCalled();
 
   const answered = await f.execute({ action: "reply", replyTo: "negotiated-ask", message: "answer" });
-  expect(answered.details).toMatchObject({ delivered: true, replyTo: "negotiated-ask" });
+  expect(answered.details).toMatchObject({ delivered: true, replyTo: "negotiated-ask",
+    target: { machine: "old.invalid", name: "helper", id: receiverId } });
   expect(reply.mock.calls).toEqual([["negotiated-ask", expect.objectContaining({ text: "answer" }), expect.any(AbortSignal)]]);
   expect(localSend).not.toHaveBeenCalled();
 });
@@ -361,6 +363,27 @@ it.each(["send", "ask"] as const)("reports the resolved target on a negotiated %
   expect(result.details.target).toEqual({ machine: "desk.invalid", name: "Observer", id: receiverId });
   expect(result.content[0].text).toContain(`desk.invalid/${receiverId}`);
   expect(result.content[0].text).not.toContain("pretender.invalid");
+});
+
+it("reports the broker's recipient rather than a stale roster entry", async () => {
+  const f = await fixture();
+  const receiver = { ...state.sessions[0], id: "live-receiver", name: "Old name", address: { scopeId: null, sessionId: receiverId } };
+  state.sessions = [state.sessions[0], receiver];
+  f.client.send = async () => ({ id: "sent", delivered: true, delivery: "queued", outcomeKnown: true, retryable: false,
+    acceptance: { accepted: true, durable: true, location: "source" }, target: { machine: null, name: "New name", id: receiverId } });
+  const result = await f.execute({ action: "send", to: "Old name", message: "update" });
+  expect(result.details.target).toEqual({ machine: null, name: "New name", id: receiverId });
+});
+
+it("reports the resolved target on a local reply", async () => {
+  const f = await fixture();
+  const sender = { ...state.sessions[0], id: "live-sender", name: "Observer", address: { scopeId: null, sessionId: receiverId } };
+  state.sessions = [state.sessions[0], sender];
+  f.client.emit("message", sender, { id: "local-question", expectsReply: true, remainingMs: 10000,
+    timestamp: 1, content: { text: "question" } });
+  await vi.advanceTimersByTimeAsync(0);
+  const result = await f.execute({ action: "reply", replyTo: "local-question", message: "answer" });
+  expect(result.details).toMatchObject({ delivered: true, target: { machine: null, name: "Observer", id: receiverId } });
 });
 
 it.each(["send", "ask"] as const)("reports the full local session ID and name on %s", async action => {

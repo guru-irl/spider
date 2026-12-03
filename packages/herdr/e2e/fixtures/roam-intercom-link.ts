@@ -223,7 +223,7 @@ exec ${quote(process.execPath)} "$@"
     node, pi: suite.pi.launcher, cli: box.cli, core: wrapper };
   const hubConfig = join(hub.root, 'roam', 'config.json');
   const config = JSON.parse(await readFile(hubConfig, 'utf8'));
-  // The hub falls back to "hub" for display. Box enrollment persists "mac" separately.
+  // The default hub selector is "hub". Box enrollment persists its own alias separately.
   if (options.defaultHubNames) delete config.intercom.machineAlias;
   await writeFile(`${hubConfig}.next`, JSON.stringify({ ...config, peers: [peer] }), { mode: 0o600, flag: 'wx' });
   await rename(`${hubConfig}.next`, hubConfig);

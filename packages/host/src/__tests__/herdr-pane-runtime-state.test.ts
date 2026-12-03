@@ -15,7 +15,7 @@ import * as paneSocket from '../../../herdr/src/panes/socket.js';
 import { createPaneRuntime, type PaneRuntime } from '../herdr/pane-runtime.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
-import { parsePanePresentation, parsePaneTarget } from '../../../herdr/src/panes/codec.js';
+import { parsePanePresentation, parsePaneServiceReply, parsePaneTarget } from '../../../herdr/src/panes/codec.js';
 import { hash, readPrivateJson, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import type { HerdrConfig, HcClient, TerminalSummary } from '../../../herdr/src/contracts.js';
@@ -1530,6 +1530,14 @@ test.each([{ title: '', name: null }, { title: '   ', name: null }, { title: 'Ex
   expect(hc.setLabels).toHaveBeenCalledWith('new-terminal', { 'spider.pane-operation': 'open-after-finished' });
 });
 test('the target parser still rejects an empty name and accepts an absent name', () => {
-  expect(() => parsePaneTarget({ ...presentation('plain').target, name: '' })).toThrow();
+  expect(() => parsePaneTarget({ ...presentation('plain').target, name: '' })).toThrow('Invalid pane text');
   expect(parsePaneTarget({ ...presentation('plain').target, name: null }).name).toBeNull();
+});
+test('rejects a raw empty machine label but keeps fallbacks for cleaned-away text', () => {
+  const machine = { key: 'core-local', alias: null, coreId: 'core-local', machineId: null, state: 'connected' };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, presentations: [], targetFacts: {}, rows: [] };
+  const zeroWidth = '\u200b\u2060';
+  expect.soft(() => parsePaneServiceReply({ ...snapshot, machines: [{ ...machine, label: '' }] })).toThrow('Invalid pane text');
+  expect.soft(parsePaneServiceReply({ ...snapshot, machines: [{ ...machine, label: zeroWidth }] })).toMatchObject({ machines: [{ label: '(unknown machine)' }] });
+  expect.soft(parsePaneTarget({ ...presentation('plain').target, name: zeroWidth }).name).toBeNull();
 });

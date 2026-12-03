@@ -58,12 +58,14 @@ it("draws an own-session card after Pi ends the session and retires its context"
   } as Parameters<MessageRenderer>[0], { expanded: false, outputPad: 1, keyText: () => "", keyHint: () => "" }, theme)!.render(80)[1];
   const ownPill = renderIntercomPill(theme, "customMessageBg", "planner", {}, () => "#8be9fd").split(" planner ")[0] + " planner ";
   expect(draw()).toContain(ownPill);
-  // Pi runs session_shutdown, then retires the context. It can still redraw the old
-  // transcript while /resume loads the next session, or during a signal quit.
+  // Pi runs session_shutdown, then retires the context: every getter throws. It can still
+  // redraw the old transcript while /resume loads the next session, or during a signal quit.
   ended = true;
   for (const stop of host.hooks.get("session_shutdown") ?? []) await stop({ reason: "resume" }, host.ctx);
-  Object.defineProperty(host.ctx, "sessionManager", { get() { throw new Error("This extension ctx is stale after session replacement or reload."); } });
-  expect(draw()).toContain(" planner ");
+  for (const key of Object.keys(host.ctx)) {
+    Object.defineProperty(host.ctx, key, { get() { throw new Error("This extension ctx is stale after session replacement or reload."); } });
+  }
+  expect(draw()).toContain(ownPill);
 });
 
 it("paints calls, lists, and receipts from the live roster, then drops the tint on clear", async () => {
@@ -133,7 +135,9 @@ it("advertises the saved accent and sends one presence update for /color", async
   });
   const host = createHostSessionFixture({ cwd, sessionId: "accent-test", sessionName: "planner" });
   const commands = new Map<string, Parameters<ExtensionAPI["registerCommand"]>[1]>();
-  Object.assign(host.pi, { registerCommand(name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) { commands.set(name, command); } });
+  const renderers = new Map<string, MessageRenderer>();
+  Object.assign(host.pi, { registerCommand(name: string, command: Parameters<ExtensionAPI["registerCommand"]>[1]) { commands.set(name, command); },
+    registerMessageRenderer(name: string, render: MessageRenderer) { renderers.set(name, render); } });
   Object.assign(host.ctx.ui, { theme, setTheme: () => ({ success: true }) });
   host.ctx.sessionManager.getBranch = (() => [{ type: "custom", customType: "spider.accent", data: { accent: "cyan" } }]) as never;
   try {
@@ -153,10 +157,17 @@ it("advertises the saved accent and sends one presence update for /color", async
     expect.soft(registration?.session.accent).toBe("#8be9fd");
     const color = commands.get("color")!;
     const ctx = host.ctx as unknown as ExtensionCommandContext;
+    const ownCard = () => renderers.get("intercom_message")!({
+      details: { from: { ...local, id: "accent-test" }, message: { id: "msg", timestamp: 0, content: { text: "hello" } } },
+    } as Parameters<MessageRenderer>[0], { expanded: false, outputPad: 1, keyText: () => "", keyHint: () => "" }, theme)!.render(80)[1];
+    const ownPill = (hex: string) => renderIntercomPill(theme, "customMessageBg", "planner", {}, () => hex).split(" planner ")[0] + " planner ";
+    expect(ownCard()).toContain(ownPill("#8be9fd"));
     await color.handler("pink", ctx);
+    expect(ownCard()).toContain(ownPill(accent));
     const accents = () => observed.filter(frame => frame.type === "presence" && "accent" in frame);
     await vi.waitFor(() => expect(accents()).toEqual([{ type: "presence", accent }]));
     await color.handler("reset", ctx);
+    expect(ownCard()).toContain(ownPill("#82aaff"));
     await vi.waitFor(() => expect(accents()).toEqual([{ type: "presence", accent }, { type: "presence", accent: "#82aaff" }]));
   } finally {
     for (const stop of host.hooks.get("session_shutdown") ?? []) await stop({ reason: "quit" }, host.ctx);

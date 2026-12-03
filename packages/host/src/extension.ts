@@ -1099,15 +1099,15 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const sessionTargetName = (target: string) => intercomSessionNames?.lookup(target);
   // Cards outlive their session. Pi retires the context after session_shutdown, then can
   // still redraw the old transcript while /resume loads the next session or a signal quit
-  // stops. So the accent lookup keeps plain values, never the context.
+  // stops. So the accent lookup keeps plain values, never the context. Each extension
+  // instance serves one session, so the values stay valid for its old cards.
   let ownSession: { id: string; accent: string } | undefined;
-  hostPi.on("session_start", (_event, ctx) => {
-    const context = ctx as ExtensionContext;
-    ownSession = { id: sessionIdOf(context), accent: sessionAccent(context.sessionManager).hex };
-  });
-  hostPi.on("session_shutdown", () => { ownSession = undefined; });
   try {
     intercomSessionNames = registerIntercomSessionNames(activity.pi.events);
+    hostPi.on("session_start", (_event, ctx) => {
+      const context = ctx as ExtensionContext;
+      ownSession = { id: sessionIdOf(context), accent: sessionAccent(context.sessionManager).hex };
+    });
     const linkFactory = ports.linkIntercom ?? { hasConfig: hasV0IntercomConfig, create: createHostIntercomLink };
     const v0Configured = hasRoamIdentity && !legacyIntercomEnabled && linkFactory.hasConfig(paths.globalRoot);
     const link = v0Configured && roamingEnabled ? {

@@ -412,7 +412,7 @@ it("doctor reports failed and uncertain proxy placement without changing its sta
 it("shows disabled, unavailable cached state without creating files", async () => {
   const root = fixture(), out: string[] = [], err: string[] = [];
   expect(await main(["roam", "status"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
-  expect(out.join("")).toContain("Roaming is not set up.");
+  expect(out.join("")).toContain("Roaming is disabled.");
   expect(out.join("")).toMatch(/cached/i);
   expect(out.join("")).toMatch(/unavailable|unknown/i);
   expect(err).toEqual([]);
@@ -426,7 +426,9 @@ it("unconfigured status still reports cached state with unreadable old evidence"
   writeFileSync(journal, "invalid journal", { mode: 0o600 });
   const out: string[] = [], err: string[] = [];
   expect(await main(["roam", "status", "--json"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
-  expect(JSON.parse(out.join(""))).toMatchObject({ reason: "roaming-not-set-up", enabled: false, cached: true, available: false, incompleteOperations: null });
+  const status = JSON.parse(out.join(""));
+  expect(status).toMatchObject({ enabled: false, cached: true, available: false, incompleteOperations: null });
+  expect(status).not.toHaveProperty("reason");
   expect(err).toEqual([]);
   expect(readFileSync(journal, "utf8")).toBe("invalid journal");
 }, 5000);

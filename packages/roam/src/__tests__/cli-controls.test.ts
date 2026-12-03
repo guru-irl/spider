@@ -763,10 +763,10 @@ it("doctor reports an unconfigured root even with unreadable old evidence", asyn
   const journal = join(f.root, "roam", "journal.db");
   writeFileSync(journal, "invalid journal", { mode: 0o600 });
   expect(await f.invoke(["roam", "doctor"])).toBe(0);
-  expect(f.out.join("")).toBe("Roaming is not set up.\n");
+  expect(f.out.join("")).toBe("Roaming is disabled.\n");
   f.out.length = 0;
   expect(await f.invoke(["roam", "doctor", "--json"])).toBe(0);
-  expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "roaming-not-set-up", value: { enabled: false, diagnostics: [] } });
+  expect(JSON.parse(f.out.join(""))).toMatchObject({ reason: "roaming-disabled", value: { enabled: false, diagnostics: [] } });
   expect(readFileSync(journal, "utf8")).toBe("invalid journal");
 }, 5000);
 

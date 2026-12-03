@@ -780,12 +780,12 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
           throw error;
         }
         if (explicit && kind === 'subagent' && !disposed && !acquireOptions.signal?.aborted && code(error) === 'pane-not-owned' && s && !slots.has(s.token.id)) {
-          // A finished viewer can retire its slot while this display is queued.
-          if (replacedEndedViewer) {
-            const terminal = await options.hc.get(viewer).catch(cause => { if (code(cause) === 'not_found') return null; throw cause; });
-            throw new HerdrError('viewer-exited', 'The viewer exited before its pane could open', { terminal: viewer, exitCode: terminal?.exitCode ?? null });
+          // Slot retirement does not always mean the viewer exited.
+          const terminal = await options.hc.get(viewer).catch(cause => { if (code(cause) === 'not_found') return null; throw cause; });
+          if (!terminal || terminal.state === 'finished') {
+            if (replacedEndedViewer) throw new HerdrError('viewer-exited', 'The viewer exited before its pane could open', { terminal: viewer, exitCode: terminal?.exitCode ?? null });
+            replacedEndedViewer = true;
           }
-          replacedEndedViewer = true;
           return acquire(acquireOptions);
         }
         if (explicit && kind === 'subagent' && !disposed && !acquireOptions.signal?.aborted && (code(error) === 'app-error' || code(error) === 'not_found' || code(error) === 'cli-exit')) {

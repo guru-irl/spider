@@ -15,17 +15,16 @@ async function fixture() {
   const layout = new Map<TerminalAddress, OwnerPlacement>([[owner.terminal.address, placement]]);
   const ended = new Set<TerminalAddress>();
   const launches: TerminalAddress[] = [];
-  let retireOnGet: TerminalAddress | undefined;
+  let beforeGetReturns: { address: TerminalAddress; run: () => Promise<void> } | undefined;
   let removed: (() => void) | undefined;
   let removedPromise: Promise<void> = Promise.resolve();
   const hc = { ...h.hc,
     get: async (address: TerminalAddress) => {
       const terminal = await h.hc.get(address);
-      if (address === retireOnGet) {
-        retireOnGet = undefined;
-        layout.delete(address);
-        await h.hc.kill(address);
-        await removedPromise;
+      if (beforeGetReturns?.address === address) {
+        const { run } = beforeGetReturns;
+        beforeGetReturns = undefined;
+        await run();
       }
       return ended.has(address) ? { ...terminal, state: 'finished' as const, exitCode: 17 } : terminal;
     },
@@ -49,12 +48,21 @@ async function fixture() {
     }
     return current;
   };
-  let failPlacement: { code: string; gone: boolean } | undefined, failFocus = false;
+  let failPlacement: { code: string; gone: boolean; viewer?: TerminalAddress } | undefined, failFocus = false;
+  let reattachAfterAbsent: { address: TerminalAddress; placement: OwnerPlacement } | undefined;
   const app: AppClient = {
-    ownerPlacement: async address => { const p = layout.get(address); if (!p) throw new HerdrError('owner-unplaced', 'Pane absent'); return p; },
+    ownerPlacement: async address => {
+      const p = layout.get(address);
+      if (p) return p;
+      if (reattachAfterAbsent?.address === address) {
+        layout.set(address, reattachAfterAbsent.placement);
+        reattachAfterAbsent = undefined;
+      }
+      throw new HerdrError('owner-unplaced', 'Pane absent');
+    },
     tabTerminals: async target => [...layout].filter(([, p]) => p.space === target.space && p.tab === target.tab).map(([address]) => address),
     awaitPane: async (address, p) => {
-      if (failPlacement) {
+      if (failPlacement && (!failPlacement.viewer || failPlacement.viewer === address)) {
         if (failPlacement.gone) await h.hc.rm(address); else ended.add(address);
         throw new HerdrError(failPlacement.code, 'Viewer exited');
       }
@@ -73,9 +81,26 @@ async function fixture() {
     expect(await h.remainingOwnedResources()).toEqual([]);
   });
   return { h, owner, panes, launches, layout,
-    failPlacements(code = 'app-error', gone = false) { failPlacement = { code, gone }; },
+    failPlacements(code = 'app-error', gone = false, viewer?: TerminalAddress) { failPlacement = { code, gone, viewer }; },
     failNextFocus() { failFocus = true; },
-    retireNextGet(address: TerminalAddress) { retireOnGet = address; removedPromise = new Promise<void>(resolve => { removed = resolve; }); },
+    retireNextGet(address: TerminalAddress) {
+      removedPromise = new Promise<void>(resolve => { removed = resolve; });
+      beforeGetReturns = { address, run: async () => {
+        layout.delete(address);
+        await h.hc.kill(address);
+        await removedPromise;
+      } };
+    },
+    parkDuringNextGet(address: TerminalAddress) {
+      beforeGetReturns = { address, run: async () => {
+        // Reattach after the app acknowledges the park, before release checks
+        // whether it can stop the viewer. The slot retires but the viewer lives.
+        reattachAfterAbsent = { address, placement: layout.get(address)! };
+        await panes.park(id);
+        expect(await h.hc.get(address)).toMatchObject({ state: 'live' });
+        layout.delete(address);
+      } };
+    },
     onSecondLaunch(callback: (address: TerminalAddress) => Promise<void>) { afterSecondLaunch = callback; },
   };
 }
@@ -119,6 +144,19 @@ test('a second retired slot rejects without another launch', async () => {
   const error = await f.panes.acquire('subagent', id, f.owner, { timeoutMs: 30000 }).then(() => null, error => error);
   expect(f.launches).toHaveLength(2);
   expect(error).toMatchObject({ code: 'viewer-exited', details: { terminal: f.launches[1], exitCode: null } });
+});
+
+test('a live viewer behind a retired slot can still be replaced after a startup exit', async () => {
+  const f = await fixture();
+  const first = (await f.panes.acquire('subagent', id, f.owner, { timeoutMs: 30000 }))!;
+  f.parkDuringNextGet(first.viewer);
+  f.failPlacements('app-error', false, first.viewer);
+
+  const opened = await f.panes.acquire('subagent', id, f.owner, { timeoutMs: 30000 });
+
+  expect(f.launches).toHaveLength(2);
+  expect(opened?.viewer).toBe(f.launches[1]);
+  expect(f.layout.has(f.launches[1])).toBe(true);
 });
 
 test('a retired slot and an ended replacement share one allowance', async () => {

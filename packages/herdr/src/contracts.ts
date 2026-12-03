@@ -104,10 +104,11 @@ export interface AppPaneInspection {
 	tabPanes(placement: Pick<OwnerPlacement, 'space' | 'tab'>): Promise<readonly { terminal: TerminalAddress; pane: PaneId }[]>;
 	tabIndex(placement: Pick<OwnerPlacement, 'space' | 'tab'>): Promise<number>;
 	focusedPane(): Promise<OwnerPlacement | null>;
+	selectedSpace?(): Promise<SpaceId | null>;
 }
 export interface AppClient {
 	tabTerminals(placement: Pick<OwnerPlacement, 'space' | 'tab'>): Promise<readonly TerminalAddress[]>;
-	ownerPlacement(address: TerminalAddress): Promise<OwnerPlacement>;
+	ownerPlacement(address: TerminalAddress, options?: Pick<HcCallOptions, 'timeoutMs'>): Promise<OwnerPlacement>;
 	tabSpace?(tab: TabId): Promise<SpaceId | null>;
 	awaitPane(viewer: TerminalAddress, owner: OwnerPlacement,
 		options: { signal?: AbortSignal; timeoutMs: number }): Promise<PaneId>;

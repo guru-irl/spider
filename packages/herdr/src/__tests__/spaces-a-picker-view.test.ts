@@ -198,7 +198,7 @@ it('Go to lists a moved session on a box and asks the pane service to open it', 
     await h.view.activate(row.id);
     const requests = h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes')).map(call => JSON.parse(call[2].at(-1)));
     expect(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'remote-session',
-      generation: 'remote-generation', slot: { space: 's1', tab: 'tb1', pane: null } }));
+      generation: 'remote-generation', slot: null }));
     expect(h.calls.some(call => call[0] === 'exec' && call[2].includes('ipc'))).toBe(false);
   } finally { await h.view.close(); }
 });
@@ -217,7 +217,7 @@ it('keeps source-owned names and child actions without a local feed or remote ap
     await h.view.activate('session:remote-session');
     const requests = h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes')).map(call => JSON.parse(call[2].at(-1)));
     expect(requests.filter(request => request.op === 'snapshot')).toHaveLength(2);
-    expect(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'remote-session', generation: 'remote-generation', slot: { space: 's1', tab: 'tb1', pane: null } }));
+    expect(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'remote-session', generation: 'remote-generation', slot: null }));
     expect(h.calls.filter(call => call[0] === 'run' && call[1] === 'pane.focus')).toEqual([]);
   } finally { await h.view.close(); }
 });

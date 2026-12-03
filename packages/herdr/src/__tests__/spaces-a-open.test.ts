@@ -496,6 +496,6 @@ it('delegates a managed parked session to source-owned open-existing without tar
   const p = { id: 'pres-1', revision: 1, mode: 'proxy', target, proxy: 'proxy', visibility: 'visible', slot: { space: 's1', tab: 'tb1', pane: 'p1' } };
   const paneRequest = vi.fn(async (request: PaneServiceRequest): Promise<PaneServiceReply> => (request.op === 'snapshot' ? { version: 1, kind: 'snapshot', presentations: [p] } : { version: 1, kind: 'outcome', outcome: { status: 'complete', presentation: p } }) as PaneServiceReply);
   expect(await openOwnedSession(f.owner, { space: spaceId('s1'), tab: tabId('tb1') }, { ...f.ports, paneRequest })).toBe('proxy');
-  expect(paneRequest).toHaveBeenLastCalledWith(expect.objectContaining({ op: 'open-existing', sessionId: 'session', generation: 'generation' }));
+  expect(paneRequest).toHaveBeenLastCalledWith(expect.objectContaining({ op: 'open-existing', sessionId: 'session', generation: 'generation', slot: null }));
   expect(f.calls).toEqual([]); expect(f.launched).not.toHaveBeenCalled();
 });

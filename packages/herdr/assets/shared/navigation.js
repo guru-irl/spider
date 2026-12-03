@@ -221,7 +221,7 @@ function presentedNavigation(snapshot) {
       if (paneId && !paneId.includes('/')) action = { kind: 'focus', pane: paneId };
       else if (row.kind === 'subagent' && generation) action = { kind: 'pane', request: { op: 'open-auxiliary', sessionId: row.sessionId, generation, view: { kind: 'subagent', runId: row.runId } } };
       else if (row.kind === 'console' && generation) action = { kind: 'pane', request: { op: 'open-auxiliary', sessionId: row.sessionId, generation, view: { kind: 'console', consoleId: row.consoleId, machineKey: row.machineKey } } };
-      else if (row.sessionId && generation) action = { kind: 'pane', request: { op: 'open-existing', sessionId: row.sessionId, generation, slot: p ? null : snapshot.destination ? { ...snapshot.destination, pane: null } : null } };
+      else if (row.sessionId && generation) action = { kind: 'pane', request: { op: 'open-existing', sessionId: row.sessionId, generation, slot: null } };
       else if (p?.role === 'shell') action = { kind: 'pane', request: { op: 'open-existing', presentationId: p.id, expectedRevision: p.revision,
         targetIncarnation: { coreId: p.target.coreId, terminalId: p.target.terminalId, createdMs: p.target.createdMs } } };
     }

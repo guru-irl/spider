@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import type { AppClient, AppPaneInspection, HcClient, OwnerPlacement, TerminalAddress } from '../contracts.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { HERDR_LABELS, type AppClient, type AppPaneInspection, type HcClient, type OwnerPlacement, type TerminalAddress } from '../contracts.js';
 import { HerdrError } from '../client/parse.js';
 import { launchNotStarted } from '../client/launch-outcome.js';
 import { samePaneTarget } from './lifecycle.js';
@@ -94,6 +95,102 @@ export async function presentProxy(p: PanePresentation, operationId: string, por
   if (p.slot.pane && p.slot.pane !== actual.pane && await ports.verifyPlaceholder({ ...p.slot, pane: p.slot.pane }, operationId)) await command(app, 'pane.close', { pane: p.slot.pane });
   return updatePresentation(p, { slot: actual, visibility: 'visible', launch: 'acknowledged' }, ports);
 }
+export async function observedPane(app: AppClient, address: TerminalAddress, timeoutMs?: number): Promise<OwnerPlacement | null> {
+  try { return await app.ownerPlacement(address, timeoutMs === undefined ? undefined : { timeoutMs }); }
+  catch (error) {
+    if (error instanceof HerdrError && error.code === 'owner-unplaced') return null;
+    throw error;
+  }
+}
+
+const appUnavailable = (error: unknown) => error instanceof HerdrError &&
+  ['app-disconnected', 'cli-exit', 'cli-timeout', 'missing-hc'].includes(error.code);
+
+/** Supported Herdr App versions adopt a live labelled terminal without focusing it. */
+export async function labelPaneForAdoption(hc: Pick<HcClient, 'setLabels'>, address: TerminalAddress,
+  terminal: { labels: Readonly<Record<string, string>> }, destination: Pick<OwnerPlacement, 'space'> & { tab: OwnerPlacement['tab'] | null }): Promise<void> {
+  const labels = { [HERDR_LABELS.space]: destination.space, [HERDR_LABELS.tab]: destination.tab };
+  if (Object.entries(labels).some(([key, value]) => (terminal.labels[key] ?? null) !== value)) await hc.setLabels(address, labels);
+}
+
+export async function awaitAdoptedPane(app: AppClient, address: TerminalAddress, clock = Date.now, signal?: AbortSignal): Promise<OwnerPlacement | null> {
+  const deadline = clock() + 2000;
+  for (;;) {
+    signal?.throwIfAborted();
+    const placed = await observedPane(app, address, Math.max(1, deadline - clock())).catch(error => {
+      if (appUnavailable(error)) return null;
+      throw error;
+    });
+    if (placed) return placed;
+    const remaining = deadline - clock();
+    if (remaining <= 0) return null;
+    await delay(Math.min(50, remaining), undefined, { signal });
+  }
+}
+
+/** Reuse the execution owner, or launch only its local display, under the app lock. */
+export async function openExistingPane(presentation: PanePresentation, destination: PaneSlot | null, ports: PaneOpenPorts): Promise<PaneActionOutcome> {
+  const { app, hc } = ports;
+  let p = (await ports.store.read()).presentations.find(item => item.id === presentation.id);
+  if (!p || p.revision !== presentation.revision || p.visibility === 'closing' || p.visibility === 'ended') return outcome('refused', 'stale-presentation');
+  if (!app) return outcome('pending', 'awaiting-app', p);
+  const native = p.mode === 'native';
+  if (native && p.target.coreId !== (await hc.identity()).coreId) return outcome('refused', 'core-mismatch', p);
+  let display = native ? paneAddress(p.target.terminalId) : p.proxy;
+  try {
+    if (display && p.visibility !== 'parked') {
+      if (!native) await verifyProxy(display, p, ports);
+      const existing = await observedPane(app, display, 2000);
+      if (existing) {
+        if (p.slot?.pane !== existing.pane || p.slot.tab !== existing.tab || p.slot.space !== existing.space)
+          p = await updatePresentation(p, { slot: existing }, ports);
+        await command(app, 'pane.focus', { pane: existing.pane });
+        return outcome('complete', native ? 'native-presented' : 'proxy-presented', p);
+      }
+    }
+    const space = destination?.space ?? (app.selectedSpace ? await app.selectedSpace() : (await app.focusedPane())?.space);
+    if (!space || space.includes('/')) return outcome('refused', 'No local Herdr space is selected.', p);
+    const tab = destination?.tab ?? null;
+    if (!(await app.listSpaces?.())?.some(s => s.id === space && s.machine === null && (tab === null || s.tabs.some(t => t.id === tab))))
+      return outcome('refused', 'destination-missing', p);
+    if (!native) {
+      if (display && p.visibility === 'parked') {
+        const previous = await verifyProxy(display, p, ports, 'retire').catch(error => {
+          if (error instanceof HerdrError && error.code === 'not_found') return null;
+          throw error;
+        });
+        if (previous?.state !== 'live') display = null;
+      }
+      if (!display) {
+        display = await ports.findProxy(p);
+        if (!display) {
+          const claimed = await updatePresentation(p, { proxy: null, visibility: 'visible', launch: 'claimed' }, ports);
+          p = claimed;
+          try { display = await ports.launchProxy(claimed); await verifyProxy(display, claimed, ports, 'both'); }
+          catch {
+            p = await updatePresentation(claimed, { launch: 'uncertain' }, ports);
+            return outcome('pending', 'proxy-launch-uncertain', p);
+          }
+        } else await verifyProxy(display, p, ports, p.launch === 'claimed' || p.launch === 'uncertain' ? 'both' : 'target');
+        p = await updatePresentation(p, { proxy: display, visibility: 'visible', launch: 'acknowledged' }, ports);
+      }
+    }
+    if (!display) return outcome('refused', 'display-unavailable', p);
+    const terminal = native ? await hc.get(display) : await verifyProxy(display, p, ports);
+    if (terminal.address !== display || terminal.state !== 'live') return outcome('refused', 'not-live', p);
+    await labelPaneForAdoption(hc, display, terminal, { space, tab });
+    const actual = await awaitAdoptedPane(app, display);
+    if (!actual) return outcome('pending', 'awaiting-app', p);
+    p = await updatePresentation(p, { slot: actual, visibility: 'visible', launch: 'acknowledged' }, ports);
+    await command(app, 'pane.focus', { pane: actual.pane });
+    return outcome('complete', native ? 'native-presented' : 'proxy-presented', p);
+  } catch (error) {
+    if (appUnavailable(error)) return outcome('pending', 'awaiting-app', p);
+    if (error instanceof HerdrError && error.code === 'proxy-launch-uncertain') return outcome('pending', error.code, p);
+    throw error;
+  }
+}
+
 async function checkedLaunch(target: PaneTarget, operationId: string, machine: MachineChoice, ports: PaneOpenPorts): Promise<PaneTarget> {
   const verified = await ports.validateTarget(target, 'open');
   if (!samePaneTarget(target, verified) || verified.coreId !== machine.coreId || verified.address !== `${verified.coreId}/${verified.terminalId}` || verified.createdMs <= 0 || verified.identityLabels['spider.pane-operation'] !== operationId || verified.kind !== 'terminal' && verified.generation === null) throw new HerdrError('launch-identity', 'Target launch identity is unproved');

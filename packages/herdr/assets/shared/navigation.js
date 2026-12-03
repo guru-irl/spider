@@ -202,16 +202,22 @@ export function projectNavigation(snapshot) {
 function leftoverHomeMachines(feeds, homes, localCoreId, terminals) {
   const machines = new Map();
   if (!homes || !localCoreId) return machines;
-  const closed = new Map(), live = new Set();
+  const closed = new Map(), live = new Set(), ambiguous = new Set();
   for (const feed of feeds) {
     const { address, coreId } = feed.owner.terminal;
     if (coreId !== localCoreId || address.includes('/')) continue;
-    if (feed.lifecycle === 'live') live.add(address);
-    else if (!closed.has(address) || feed.updatedAt > closed.get(address).updatedAt) closed.set(address, feed);
+    if (feed.lifecycle === 'live') { live.add(address); continue; }
+    const prior = closed.get(address);
+    if (!prior || feed.updatedAt > prior.updatedAt) {
+      closed.set(address, feed);
+      ambiguous.delete(address);
+    } else if (feed.updatedAt === prior.updatedAt && feed.sessionId !== prior.sessionId) {
+      ambiguous.add(address);
+    }
   }
   const terminalsByAddress = new Map(terminals.map(terminal => [terminal.address, terminal]));
   for (const [address, feed] of closed) {
-    if (live.has(address) || !Object.hasOwn(homes, feed.sessionId)) continue;
+    if (live.has(address) || ambiguous.has(address) || !Object.hasOwn(homes, feed.sessionId)) continue;
     const terminal = terminalsByAddress.get(address);
     // These checks cannot distinguish a different program started later in the same live terminal.
     if (terminal?.created_ms != null && terminal.created_ms > feed.updatedAt) continue;

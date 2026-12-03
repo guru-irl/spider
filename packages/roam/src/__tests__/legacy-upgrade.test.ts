@@ -15,7 +15,7 @@ import { main } from "../cli";
 import { openFreezeJournal, openJournal } from "../journal";
 import * as intents from "../intent";
 import { createIntentStore } from "../intent";
-import { inspectLegacyUpgrade } from "../legacy-upgrade";
+import { inspectLegacyUpgrade, legacyUpgradeDiagnostic, type LegacyUpgradeInventory } from "../legacy-upgrade";
 import { inspectLegacyPairRouteLedger, inspectLegacyPairUpgrade } from "../legacy-pair-upgrade";
 import { parseDoctorReport } from "../remote-observations";
 import * as snapshots from "../diagnostic-snapshot";
@@ -107,39 +107,33 @@ function replica(root: string, key: string) {
   return file;
 }
 
-it("box doctor reports a loaded pair service even without a unit file", async () => {
+async function expectLegacyFinding(root: string, status: LegacyUpgradeInventory["status"], finding: RegExp) {
+  const inventory = await inspectLegacyUpgrade(root);
+  expect(inventory.status).toBe(status);
+  expect(inventory.findings.join(", ")).toMatch(finding);
+}
+
+it("box upgrade inventory reports a loaded pair service even without a unit file", async () => {
   const f = fixture();
   vi.stubEnv("HOME", f.root);
   writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: false, role: "box", machineId: hub,
     hubMachineId: box, coreUnit: "fixture.service" }), { mode: 0o600 });
   serviceFixture.loaded = true;
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*legacy intercom pair unit/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /legacy intercom pair unit/);
 });
 
 it("reports an invalid home-action cancellation state as unverified", async () => {
   const f = fixture(), global = openDb(join(f.root, "spider.db"));
   try { global.prepare("INSERT INTO roam_home_actions(move_id,session_id,expected_epoch,args_digest,cancelled) VALUES (?,?,1,?,2)")
     .run("corrupt-action", "session-corrupt", "a".repeat(64)); } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*corrupt-action/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /corrupt-action/);
 });
 
 it("reports a move reservation whose operation record is missing as unverified", async () => {
   const f = fixture();
   f.journal.begin({ id: "missing-slot", kind: "move-session", machineId: hub, expectedEpoch: null, args: { sessionId: "missing-session" } });
   f.journal.record("missing-slot", "reserved", { moveId: "missing-move", destinationMachine: box });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*missing-slot.*missing-move/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /missing-slot.*missing-move/);
 });
 
 it.each(["valid", "missing-fields", "wrong-session", "wrong-move", "wrong-epoch", "overflow"] as const)("checks a %s committed home receipt", async condition => {
@@ -149,12 +143,8 @@ it.each(["valid", "missing-fields", "wrong-session", "wrong-move", "wrong-epoch"
     moveId: condition === "wrong-move" ? "other-move" : "committed-move", updatedAt: 1 };
   try { global.prepare("INSERT INTO roam_home_actions(move_id,session_id,expected_epoch,args_digest,committed_home_json) VALUES (?,?,?,?,?)")
     .run("committed-move", "session-committed", condition === "overflow" ? Number.MAX_SAFE_INTEGER : 1, "a".repeat(64), JSON.stringify(home)); } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() }, code = await main(["roam", "doctor", "--json"], io);
-  expect(code).toBe(condition === "valid" ? 0 : 1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    condition === "valid" ? expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) })
-      : expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*committed-move/) }),
-  ]));
+  if (condition === "valid") expect(await inspectLegacyUpgrade(f.root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
+  else await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /committed-move/);
 });
 
 it("reports a lost home-action journal record as unverified without changing evidence", async () => {
@@ -163,57 +153,42 @@ it("reports a lost home-action journal record as unverified without changing evi
   try { global.prepare("INSERT INTO roam_home_actions(move_id,session_id,expected_epoch,args_digest) VALUES (?,?,1,?)")
     .run("lost-action", "session-lost", "a".repeat(64)); } finally { global.close(); }
   const files = [globalFile, journalFile, join(f.root, "roam", "config.json")], before = files.map(file => readFileSync(file));
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*session-lost.*lost-action/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /session-lost.*lost-action/);
   expect(files.map(file => readFileSync(file))).toEqual(before);
 });
 
 it("reports a corrupt journal as unverified without repairing it", async () => {
   const f = fixture(), file = join(f.root, "roam", "journal.db");
   writeFileSync(file, "corrupt fixture journal", { mode: 0o600 });
-  const before = readFileSync(file), io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-unverified/) }),
-  ]));
+  const before = readFileSync(file);
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /./);
   expect(readFileSync(file)).toEqual(before);
 });
 
 it("classifies a v0-shaped operation ID by its legacy journal kind", async () => {
   const f = fixture(), id = "v0-33333333-3333-4333-8333-333333333333";
   f.journal.begin({ id, kind: "move", machineId: hub, expectedEpoch: 1, args: {} });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(new RegExp(`legacy-upgrade-blocked.*${id}`)) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", new RegExp(`${id}`));
 });
 
-it("enabled local doctor includes the same pending legacy inventory", async () => {
+it("enabled doctor omits a pending move that the upgrade guard still blocks", async () => {
   const f = fixture(), config = join(f.root, "roam", "config.json");
   const current = JSON.parse(readFileSync(config, "utf8")); current.enabled = true;
   writeFileSync(config, JSON.stringify(current), { mode: 0o600 });
   f.journal.begin({ id: "enabled-move", kind: "move", machineId: hub, expectedEpoch: 1, args: {} });
   const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*enabled-move/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /enabled-move/);
+  await main(["roam", "doctor", "--json"], io);
+  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).not.toContainEqual(
+    expect.objectContaining({ reason: expect.stringMatching(/^legacy-upgrade-/) }),
+  );
 });
 
 it("reports lost roaming identity as unverified even when a pending move is visible", async () => {
   const f = fixture();
   f.journal.begin({ id: "known-move", kind: "move", machineId: hub, expectedEpoch: 1, args: {} });
   rmSync(join(f.root, "roam", "config.json")); rmSync(join(f.root, "roam", "machine.json"));
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "legacy-upgrade-unverified", value: { enabled: null,
-    diagnostics: [expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*known-move/) })] } });
-  expect(await main(["roam", "status", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "status-unavailable", code: 1 });
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /roaming identity unavailable.*known-move/);
 });
 
 async function withActivityDuringInventory(root: string, activity: () => void | Promise<void>) {
@@ -297,12 +272,8 @@ it("reports an inventory as unverified and names the new move when its journal c
     return db;
   });
   try {
-    const io = { out: vi.fn(), err: vi.fn() };
-    expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
+    await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /^local evidence changed during inspection, move operation concurrent-move$/);
     expect(changed).toBe(true);
-    expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-unverified: local evidence changed during inspection, move operation concurrent-move\./) }),
-    ]));
   } finally { spy.mockRestore(); }
 });
 
@@ -319,17 +290,12 @@ it("treats a null remote doctor enabled state as unavailable, not disabled", asy
   expect(findings.some(row => row.reason.startsWith("peer-enabled-mismatch:"))).toBe(false);
 });
 
-it("disabled doctor reports the unfinished legacy move and source cleanup by operation ID", async () => {
+it("the upgrade guard reports the unfinished legacy move and source cleanup by operation ID", async () => {
   const f = fixture();
   f.journal.begin({ id: "legacy-move-1", machineId: hub, expectedEpoch: 1, kind: "move", args: { sessionId: "session-1" } });
   f.journal.record("legacy-move-1", "move-source-cleanup-pending", { sessionId: "session-1", sourceMachine: hub,
     sourceCleanup: { status: "pending", reason: "move-cleanup-pending", blockers: ["move-cleanup-pending"] } });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
-  expect(report.value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*legacy-move-1.*source cleanup.*session-1.*legacy-move-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /legacy-move-1.*source cleanup.*session-1.*legacy-move-1/);
 });
 
 it.each([
@@ -337,21 +303,17 @@ it.each([
   { name: "missing", cleanup: undefined, status: "legacy-upgrade-unverified" },
   { name: "malformed pending", cleanup: { status: "pending" }, status: "legacy-upgrade-unverified" },
   { name: "invalid state", cleanup: { status: "unknown" }, status: "legacy-upgrade-unverified" },
-])("checks a terminal move's $name source-cleanup receipt", async ({ cleanup, status }) => {
+] as const)("checks a terminal move's $name source-cleanup receipt", async ({ cleanup, status }) => {
   const f = fixture(), id = "terminal-cleanup";
   f.journal.begin({ id, kind: "move", machineId: hub, expectedEpoch: 1, args: { sessionId: "terminal-session" } });
   const value: JsonObject = { home: { sessionId: "terminal-session" } };
   if (cleanup) value.sourceCleanup = cleanup as JsonObject;
   f.journal.record(id, "done", { code: 0, reason: "moved", value });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(new RegExp(`${status}.*source cleanup.*${id}`)) }),
-  ]));
+  await expectLegacyFinding(f.root, status, new RegExp(`source cleanup.*${id}`));
 });
 
 it.each(["move-session", "move-abort-cleanup", "exact-session-launch"] as const)(
-  "doctor blocks an unfinished %s journal record as the only pending operation", async kind => {
+  "the upgrade guard blocks an unfinished %s journal record as the only pending operation", async kind => {
     const f = fixture(), id = `${kind}-fixture`;
     if (kind === "move-session") {
       f.journal.begin({ id: "settled-move", kind: "move", machineId: hub, expectedEpoch: 1, args: {} });
@@ -360,13 +322,9 @@ it.each(["move-session", "move-abort-cleanup", "exact-session-launch"] as const)
     f.journal.begin({ id, kind, machineId: hub, expectedEpoch: 1, args: { sessionId: "session-slot" } });
     if (kind === "move-session") f.journal.record(id, "reserved", { moveId: "settled-move", destinationMachine: hub });
     if (kind === "move-abort-cleanup") f.journal.record(id, "abort-cleanup-request", { moveId: "settled-move", sessionId: "session-slot", check: { storeKeys: ["global"] } });
-    const io = { out: vi.fn(), err: vi.fn() };
-    expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-    const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
-    expect(report.value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "block", reason: expect.stringContaining(id) }),
-    ]));
-    expect(report.value.diagnostics.some((row: { reason: string }) => row.reason.startsWith("legacy-upgrade-blocked:"))).toBe(true);
+    const inventory = await inspectLegacyUpgrade(f.root);
+    expect(inventory.status).toBe("legacy-upgrade-blocked");
+    expect(inventory.findings).toContainEqual(expect.stringContaining(id));
   },
 );
 
@@ -405,7 +363,7 @@ it("settled destroyed-machine recovery and unfinished presentation do not block 
   expect(await inspectLegacyUpgrade(root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
 });
 
-it("doctor blocks an uncommitted legacy home action even after the move receipt is terminal", async () => {
+it("the upgrade guard blocks an uncommitted legacy home action even after the move receipt is terminal", async () => {
   const f = fixture();
   f.journal.begin({ id: "home-action-1", kind: "move", machineId: hub, expectedEpoch: 1, args: {} });
   f.journal.record("home-action-1", "done", { code: 1, reason: "move-preflight-refused" });
@@ -414,25 +372,16 @@ it("doctor blocks an uncommitted legacy home action even after the move receipt 
     db.prepare("INSERT INTO roam_home_actions(move_id,session_id,expected_epoch,args_digest) VALUES (?,?,1,?)")
       .run("home-action-1", "session-home", "a".repeat(64));
   } finally { db.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*home-action-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /home-action-1/);
 });
 
-it("doctor blocks an unresolved legacy freeze roster even without a pending move", async () => {
+it("the upgrade guard blocks an unresolved legacy freeze roster even without a pending move", async () => {
   const f = fixture(), key = "worktree:fixture-repo:fixture-workspace";
   replica(f.root, key);
   const freeze = openFreezeJournal(join(f.root, "roam", "journal.db"));
   freeze.beginFreeze("session-freeze", "freeze-move-1", 1);
   freeze.bindFreezeRoster("session-freeze", "freeze-move-1", 1, ["global", key]);
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
-  expect(report.value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*session-freeze.*freeze-move-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /session-freeze.*freeze-move-1/);
 });
 
 it("names the unfinished freeze when the freeze roster table is missing", async () => {
@@ -443,11 +392,7 @@ it("names the unfinished freeze when the freeze roster table is missing", async 
   freeze.advanceFreeze("session-missing-roster", "move-missing-roster", 1, "frozen");
   const db = openDb(file);
   try { db.exec("DROP TABLE freeze_store_rosters"); } finally { db.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-unverified:.*session-missing-roster.*move-missing-roster.*roster table unavailable/) }),
-  ]));
+  await expectLegacyFinding(root, "legacy-upgrade-unverified", /session-missing-roster.*move-missing-roster.*roster table unavailable/);
 });
 
 it("reports a lost store named by an unfinished freeze roster as unverified", async () => {
@@ -455,21 +400,13 @@ it("reports a lost store named by an unfinished freeze roster as unverified", as
   const freeze = openFreezeJournal(join(f.root, "roam", "journal.db"));
   freeze.beginFreeze("session-lost-store", "freeze-lost-store", 1);
   freeze.bindFreezeRoster("session-lost-store", "freeze-lost-store", 1, ["global", key]);
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*worktree:fixture-repo:lost-store/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /worktree:fixture-repo:lost-store/);
 });
 
 it("reports a missing abort-cleanup request as unverified", async () => {
   const f = fixture();
   f.journal.begin({ id: "orphan-abort", kind: "move-abort-cleanup", machineId: hub, expectedEpoch: 1, args: {} });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*orphan-abort/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /orphan-abort/);
 });
 
 it("reports a missing store named by unfinished abort cleanup as unverified", async () => {
@@ -481,11 +418,7 @@ it("reports a missing store named by unfinished abort cleanup as unverified", as
   const global = openDb(join(f.root, "spider.db"));
   try { global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("fixture-repo", "abort-store", checkout); }
   finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*worktree:fixture-repo:abort-store/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /worktree:fixture-repo:abort-store/);
 });
 
 it("reports a missing store named by an unfinished move check as unverified", async () => {
@@ -495,14 +428,10 @@ it("reports a missing store named by an unfinished move check as unverified", as
   const global = openDb(join(f.root, "spider.db"));
   try { global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("fixture-repo", "move-store", checkout); }
   finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*worktree:fixture-repo:move-store/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /worktree:fixture-repo:move-store/);
 });
 
-it("doctor reports frozen worktree membership with a missing freeze record as unverified", async () => {
+it("the upgrade guard reports frozen worktree membership with a missing freeze record as unverified", async () => {
   const f = fixture(), checkout = join(f.root, "worktree"), projectDir = join(checkout, ".spider"), key = "worktree:fixture-repo:workspace-1";
   mkdirSync(projectDir, { recursive: true });
   const project = openDb(join(projectDir, "project.db"));
@@ -515,11 +444,7 @@ it("doctor reports frozen worktree membership with a missing freeze record as un
   const global = openDb(join(f.root, "spider.db"));
   try { global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("fixture-repo", "workspace-1", checkout); }
   finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*session-frozen.*worktree:fixture-repo:workspace-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /session-frozen.*worktree:fixture-repo:workspace-1/);
 });
 
 it("does not block settled legacy receipts, released reservations, or stale map failure text", async () => {
@@ -536,11 +461,7 @@ it("does not block settled legacy receipts, released reservations, or stale map 
   freeze.advanceFreeze("settled-session", "settled-move", 1, "complete");
   const db = openDb(join(f.root, "spider.db"));
   try { writeLocal(db, "mapping-failure", "stale", "legacy map failed long ago"); } finally { db.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(0);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-  ]));
+  expect(await inspectLegacyUpgrade(f.root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
 });
 
 it("does not block frozen membership governed by a settled v0 home", async () => {
@@ -567,11 +488,7 @@ it("does not block frozen membership governed by a settled v0 home", async () =>
   freeze.bindFreezeRoster("session-v0-frozen", "old-settled-move", 1, ["global", key]);
   freeze.advanceFreeze("session-v0-frozen", "old-settled-move", 1, "frozen");
   freeze.advanceFreeze("session-v0-frozen", "old-settled-move", 1, "complete");
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(0);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-  ]));
+  expect(await inspectLegacyUpgrade(f.root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
 });
 
 it("does not infer a lost legacy freeze is settled from a v0 home alone", async () => {
@@ -590,14 +507,10 @@ it("does not infer a lost legacy freeze is settled from a v0 home alone", async 
     global.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,2,?,1,'running',NULL)")
       .run("session-v0-lost", box, "v0-33333333-3333-4333-8333-333333333333");
   } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*session-v0-lost.*worktree:fixture-repo:workspace-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /session-v0-lost.*worktree:fixture-repo:workspace-1/);
 });
 
-it("doctor blocks an unfinished legacy workspace preparation even after a terminal receipt", async () => {
+it("the upgrade guard blocks an unfinished legacy workspace preparation even after a terminal receipt", async () => {
   const f = fixture(), id = "workspace-move-1", checkout = join(f.root, "checkout"), oid = "a".repeat(40);
   mkdirSync(checkout);
   const snapshot = { root: checkout, repoKey: "fixture-repo", workspaceId: "fixture-workspace", moveId: id, stage: "final",
@@ -611,22 +524,14 @@ it("doctor blocks an unfinished legacy workspace preparation even after a termin
   f.journal.begin({ id, kind: "move", machineId: hub, expectedEpoch: 1, args: {} });
   f.journal.record(id, "workspace-prepare-start", { root: checkout, stage: "final", digest, snapshotJson: JSON.stringify(snapshot), previousJson: null, settingsJournalVersion: 1 });
   f.journal.record(id, "done", { code: 1, reason: "cancelled" });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*workspace-move-1.*worktree:fixture-repo:fixture-workspace/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /workspace-move-1.*worktree:fixture-repo:fixture-workspace/);
 });
 
 it("reports a replica filename and store identity mismatch as unverified", async () => {
   const f = fixture(), expected = "worktree:fixture-repo:expected", recorded = "worktree:fixture-repo:recorded", file = replica(f.root, expected);
   const db = openDb(file);
   try { db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(recorded); } finally { db.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*worktree:fixture-repo:recorded/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /worktree:fixture-repo:recorded/);
 });
 
 it("finds frozen legacy evidence in a registered project without a workspace map", async () => {
@@ -642,11 +547,7 @@ it("finds frozen legacy evidence in a registered project without a workspace map
   const global = openDb(join(f.root, "spider.db"));
   try { global.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
     .run("fixture-project", directory, file); } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*session-registered-frozen.*worktree:fixture-repo:workspace-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /session-registered-frozen.*worktree:fixture-repo:workspace-1/);
 });
 
 it("finds frozen legacy evidence in a retained replica after its mapping is published", async () => {
@@ -667,11 +568,7 @@ it("finds frozen legacy evidence in a retained replica after its mapping is publ
     global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("fixture-repo", "workspace-1", checkout);
     writeLocal(global, "mapping-redirect", key, target);
   } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*session-replica-frozen.*worktree:fixture-repo:workspace-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /session-replica-frozen.*worktree:fixture-repo:workspace-1/);
 });
 
 it("reports an orphaned mapping redirect as unverified", async () => {
@@ -680,11 +577,7 @@ it("reports an orphaned mapping redirect as unverified", async () => {
   try {
     writeLocal(global, "mapping-redirect", key, target);
   } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*worktree:fixture-repo:workspace-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /worktree:fixture-repo:workspace-1/);
 });
 
 it("does not block a published mapping's retained replica fence", async () => {
@@ -701,25 +594,17 @@ it("does not block a published mapping's retained replica fence", async () => {
     global.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)").run("fixture-repo", "workspace-1", checkout);
     writeLocal(global, "mapping-redirect", key, target);
   } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(0);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-  ]));
+  expect(await inspectLegacyUpgrade(f.root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
 });
 
-it("doctor blocks an unpublished replica mapping fence with no map intent", async () => {
+it("the upgrade guard blocks an unpublished replica mapping fence with no map intent", async () => {
   const f = fixture(), key = "worktree:fixture-repo:fenced-workspace", file = replica(f.root, key);
   const store = openDb(file);
   try { fenceReplicaForMapping(store, key); } finally { store.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*worktree:fixture-repo:fenced-workspace/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /worktree:fixture-repo:fenced-workspace/);
 });
 
-it("doctor blocks an interrupted repository map by its store key", async () => {
+it("the upgrade guard blocks an interrupted repository map by its store key", async () => {
   const f = fixture(), directory = join(f.root, "repository");
   mkdirSync(directory);
   const db = openDb(join(f.root, "spider.db"));
@@ -727,12 +612,7 @@ it("doctor blocks an interrupted repository map by its store key", async () => {
     writeLocal(db, "mapping-intent", JSON.stringify(["repo", "fixture-repo"]), { kind: "repo", identity: "fixture-repo",
       target_path: directory, store_key: "repo:fixture-repo", command_json: null, attempt_id: "attempt-1" });
   } finally { db.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
-  expect(report.value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*repo:fixture-repo/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /repo:fixture-repo/);
 });
 
 it.each(["checkpoint", "incoming"] as const)("does not classify a %s-owned v0 workspace map as legacy", async origin => {
@@ -758,36 +638,23 @@ it.each(["checkpoint", "incoming"] as const)("does not classify a %s-owned v0 wo
     else db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,2,?,1,'moving',?)")
       .run("session-v0", sourceMachine, id, destinationMachine);
   } finally { db.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(0);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-  ]));
+  expect(await inspectLegacyUpgrade(f.root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
   const store = openDb(replica(f.root, key));
   try { store.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,1,'frozen')").run("session-v0"); }
   finally { store.close(); }
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(0);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) }),
-  ]));
+  expect(await inspectLegacyUpgrade(f.root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
   if (origin === "incoming") {
     const stale = openDb(join(f.root, "spider.db"));
     try { stale.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,10,?,1,'running',NULL)")
       .run("session-v0", box, "v0-44444444-4444-4444-8444-444444444444"); } finally { stale.close(); }
-    expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-    expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*worktree:fixture-repo:workspace-1/) }),
-    ]));
+    await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /worktree:fixture-repo:workspace-1/);
     const restore = openDb(join(f.root, "spider.db"));
     try { restore.prepare("DELETE FROM session_homes WHERE session_id=?").run("session-v0"); } finally { restore.close(); }
   }
   const changed = openDb(join(f.root, "spider.db"));
   try { writeLocal(changed, "mapping-intent", JSON.stringify(["workspace", identity]), { kind: "workspace", identity,
     target_path: other, store_key: key, command_json: null, attempt_id: "attempt-not-v0" }); } finally { changed.close(); }
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*worktree:fixture-repo:workspace-1/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /worktree:fixture-repo:workspace-1/);
 });
 
 it("reports a pending handoff with an unverifiable owner as unverified", async () => {
@@ -804,15 +671,11 @@ it("reports a pending handoff with an unverifiable owner as unverified", async (
     return realKill.call(process, target, signal);
   });
   try {
-    const io = { out: vi.fn(), err: vi.fn() };
-    expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-    expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-      expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-unverified.*session-unknown.*launch-unknown/) }),
-    ]));
+    await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /session-unknown.*launch-unknown/);
   } finally { spy.mockRestore(); }
 });
 
-it.each(["live", "idle"] as const)("doctor blocks live legacy hosting when its intent view is %s", async supervision => {
+it.each(["live", "idle"] as const)("the upgrade guard blocks live legacy hosting when its intent view is %s", async supervision => {
   const f = fixture(), stateRoot = join(f.root, "herdr"), file = join(f.root, "live-session.jsonl");
   writeFileSync(file, "fixture transcript\n", { mode: 0o600 });
   const boot = await localBootId(), startIdentity = processStartIdentity(process.pid);
@@ -829,11 +692,7 @@ it.each(["live", "idle"] as const)("doctor blocks live legacy hosting when its i
       ? { kind: "live", identity: { bootId: boot!, pid: process.pid, startTime: startIdentity! }, stableSince: 1 }
       : { kind: "idle", nextAttemptAt: null },
   });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*session-live/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /session-live/);
 });
 
 it.each(["matching", "wrong-file", "stale-epoch", "legacy-launch", "legacy-home-id"] as const)("checks %s v0 ownership against an idle legacy intent", async evidence => {
@@ -865,16 +724,12 @@ it.each(["matching", "wrong-file", "stale-epoch", "legacy-launch", "legacy-home-
       .run(id, hub, evidence === "legacy-home-id" ? "old-legacy-move" : null);
     writeLocal(global, "relocate-managed", id, { sessionId: id, machineId: hub, historyMachine: hub, repoKey: "fixture-repo", workspaceId: "workspace-1", repository: cwd, cwd, file: evidence === "wrong-file" ? join(f.root, "other.jsonl") : file, stores: ["global", "worktree:fixture-repo:workspace-1"] });
   } finally { global.close(); }
-  const io = { out: vi.fn(), err: vi.fn() };
-  await main(["roam", "doctor", "--json"], io);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0]).value.diagnostics).toEqual(expect.arrayContaining([
-    evidence === "matching" ? expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^legacy-upgrade-ready/) })
-      : evidence === "legacy-home-id" ? expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^legacy-upgrade-unverified/) })
-      : expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*session-v0-owner/) }),
-  ]));
+  if (evidence === "matching") expect(await inspectLegacyUpgrade(f.root)).toEqual({ status: "legacy-upgrade-ready", findings: [] });
+  else if (evidence === "legacy-home-id") await expectLegacyFinding(f.root, "legacy-upgrade-unverified", /./);
+  else await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /session-v0-owner/);
 });
 
-it("doctor blocks an adopted launch that still has an unreconciled reservation", async () => {
+it("the upgrade guard blocks an adopted launch that still has an unreconciled reservation", async () => {
   const f = fixture(), stateRoot = join(f.root, "herdr"), file = join(f.root, "session.jsonl");
   writeFileSync(file, "fixture transcript\n", { mode: 0o600 });
   await createIntentStore(f.root).update("session-adopted", null, {
@@ -894,12 +749,7 @@ it("doctor blocks an adopted launch that still has an unreconciled reservation",
   const leases = createSessionLeases(stateRoot);
   await leases.claim(file, adopted, { leases, presence: createProcessPresence(stateRoot), processes: async () => [], probe },
     { mode: "cutover", bootId: boot });
-  const io = { out: vi.fn(), err: vi.fn() };
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  const report = JSON.parse(io.out.mock.calls.at(-1)![0]);
-  expect(report.value.diagnostics).toEqual(expect.arrayContaining([
-    expect.objectContaining({ severity: "block", reason: expect.stringMatching(/legacy-upgrade-blocked.*session-adopted.*launch-adopted/) }),
-  ]));
+  await expectLegacyFinding(f.root, "legacy-upgrade-blocked", /session-adopted.*launch-adopted/);
 });
 
 const pairGraph = "a".repeat(64);
@@ -984,12 +834,9 @@ it.each(["dangling", "existing"] as const)("does not treat a missing root below 
   const { root } = fixture(), link = join(root, "linked-parent"), destination = join(root, "target");
   if (target === "existing") mkdirSync(destination, { mode: 0o700 });
   symlinkSync(destination, link, "dir");
-  const missingRoot = join(link, "unconfigured"), io = { out: vi.fn(), err: vi.fn() };
-  expect((await inspectLegacyUpgrade(missingRoot)).status).toBe("legacy-upgrade-unverified");
+  const missingRoot = join(link, "unconfigured");
+  await expectLegacyFinding(missingRoot, "legacy-upgrade-unverified", /./);
   expect(inspectLegacyPairRouteLedger(join(missingRoot, "store.db")).inventory.status).toBe("legacy-upgrade-unverified");
-  vi.stubEnv("SPIDER_GLOBAL_ROOT", missingRoot);
-  expect(await main(["roam", "doctor", "--json"], io)).toBe(1);
-  expect(JSON.parse(io.out.mock.calls.at(-1)![0])).toMatchObject({ reason: "legacy-upgrade-unverified", value: { enabled: null } });
 });
 
 it("accepts a genuinely absent root below a safe ancestor", async () => {
@@ -1179,13 +1026,11 @@ it("classifies attached and detached global local mail without writing or leakin
     expect(await inspectLegacyUpgrade(root)).toEqual(attached);
     expect(row()).toEqual(before);
     expect(readFileSync(proof)).toEqual(bytes);
-    const io = { out: vi.fn(), err: vi.fn() };
-    expect(await main(["roam", "doctor", "--json"], io)).toBe(0);
-    const stdout = io.out.mock.calls.at(-1)![0];
-    expect(stdout).toContain("Local mailbox: 1 attached, 0 detached");
-    expect(stdout).not.toContain("private-fixture-message-id");
-    expect(stdout).not.toContain("private fixture message");
-    expect(stdout).not.toContain(proof.slice(proof.lastIndexOf("/") + 1));
+    const reason = legacyUpgradeDiagnostic(await inspectLegacyUpgrade(root)).reason;
+    expect(reason).toContain("Local mailbox: 1 attached, 0 detached");
+    expect(reason).not.toContain("private-fixture-message-id");
+    expect(reason).not.toContain("private fixture message");
+    expect(reason).not.toContain(proof.slice(proof.lastIndexOf("/") + 1));
     db.prepare("UPDATE message_mirror SET delivered_at=1 WHERE id=?").run(id);
     expect(await inspectLegacyUpgrade(root)).toEqual(attached);
     db.prepare("DELETE FROM message_mirror WHERE id=?").run(id);

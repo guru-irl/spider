@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -376,6 +376,32 @@ it("does not resolve a different core after claiming an identity", async () => {
   await expect(port.transport.bootstrapProbe(bootstrapPeer, "inventory")).rejects.toMatchObject({ code: "core-changed" });
   expect(f.calls).toHaveLength(before);
 }, 5000);
+
+it("starts provisioning and inventory nodes at idle priority", async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "priority-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const executable = (name: string, text: string) => {
+    const file = join(root, name); writeFileSync(file, `#!/bin/sh\n${text}\n`, { mode: 0o700 }); return file;
+  };
+  executable("nice", '[ "$1" = -n ] && [ "$2" = 19 ] || exit 4; shift 2; export TEST_NICE=19; exec "$@"');
+  executable("ionice", '[ "$1" = -c3 ] || exit 5; shift; export TEST_IO=idle; exec "$@"');
+  const node = executable("node-fixture", 'printf "%s %s" "$TEST_NICE" "$TEST_IO"');
+  const f = fixture(); f.consent();
+  const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
+  await port.launchRelease(handle, "op-1", `${bootstrapPeer.globalRoot}/roam/provision/op-1/release-request`);
+  const launch = f.controlCalls.find(call => call[0] === "run")!;
+  await port.executeProvision(handle, { action: "clear-secrets", operationId: "op-1", machineId: bootstrapPeer.machineId,
+    globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi });
+  const exec = f.calls.at(-1)!.argv;
+  await port.transport.bootstrapProbe(bootstrapPeer, "inventory");
+  const inventory = f.calls.at(-1)!.argv;
+  for (const call of [launch, exec, inventory]) {
+    const command = call.slice(call.indexOf("--") + 1).map(arg => arg === bootstrapPeer.node ? node : arg);
+    const result = spawnSync(command[0], command.slice(1), { encoding: "utf8", env: { ...process.env, PATH: `${root}:/usr/bin:/bin` } });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toBe("19 idle");
+  }
+});
 
 it("launches both provisioning paths as JavaScript modules", async () => {
   const f = fixture(); f.consent();

@@ -15,7 +15,7 @@ async function setup() {
   fixtures ??= await h.processFixtures();
   return { h, f: await fixtures.fixture() };
 }
-afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await fixtures?.cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); await fixtures?.cleanup(); });
 afterAll(async () => { await fixtures?.dispose(); });
 function isolate(f: any) {
   for (const key of ["HOME", "SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_FIXTURE_OBSERVED"]) vi.stubEnv(key, f.env[key]);
@@ -101,8 +101,13 @@ it("cold start advertises intent before entering an occupied launch guard", asyn
   expect(intent?.serverBuild).toBe(h.OLD_BUILD);
 });
 it("a stalled newer marker over the full launch deadline mints zero bootstrap nonces", async () => {
-  const { h, f } = await setup(); await launched(f); isolate(f); await marker(f, h.NEW_BUILD);
+  const { h, f } = await setup(); await launched(f); isolate(f);
+  // Finish the real executable probe before the clock starts advancing to pending timers.
+  await runtime.usableUsageNode(Infinity);
+  await marker(f, h.NEW_BUILD);
   const request = vi.spyOn(http, "request");
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  vi.setTimerTickMode("nextTimerAsync");
   const error = await runtime.ensureUsageServer(f.options).catch(error => error);
   expect(request.mock.calls.filter(([options]) => typeof options === "object" && "path" in options && options.path === "/local/bootstrap-nonce")).toHaveLength(0);
   expect(error.message).toBe("usage-server-busy");

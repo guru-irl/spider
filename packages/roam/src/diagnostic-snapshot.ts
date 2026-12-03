@@ -167,8 +167,13 @@ function reusableSource(file: string): ReusableSource | undefined {
     const walFile = `${file}-wal`, shmFile = `${file}-shm`;
     const db = ownedFileStat(file), wal = ownedFileStat(walFile), shm = ownedFileStat(shmFile);
     if (!db || (wal === null) !== (shm === null)) return undefined;
-    const cutoff = BigInt(Date.now() - timestampWindowMs) * 1_000_000n;
-    if ([db, wal, shm].some(stat => stat && (stat.mtimeNs > cutoff || stat.ctimeNs > cutoff))) return undefined;
+    const now = BigInt(Date.now()) * 1_000_000n;
+    const fineCutoff = now - BigInt(timestampWindowMs) * 1_000_000n;
+    const coarseCutoff = now - 2_500_000_000n;
+    // Whole-second stamps may come from a filesystem with up to 2 s ticks.
+    // This reuse guard does not change validation or timing for a fresh copy.
+    const tooRecent = (time: bigint) => time > (time % 1_000_000_000n === 0n ? coarseCutoff : fineCutoff);
+    if ([db, wal, shm].some(stat => stat && (tooRecent(stat.mtimeNs) || tooRecent(stat.ctimeNs)))) return undefined;
     const main = stamp(db), walStamp = wal && stamp(wal), shmStamp = shm && stamp(shm);
     // SQLite publishes the WAL boundary in shared memory without necessarily
     // changing the SHM timestamps. Include the bytes from the checked inode.

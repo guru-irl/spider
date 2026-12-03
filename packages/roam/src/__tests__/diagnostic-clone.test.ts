@@ -1,18 +1,23 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 
 // Stand in for the Mac system interfaces, not the database or snapshot checks.
-const mac = vi.hoisted(() => ({ files: new Map<string, () => string>(), clone: undefined as undefined | ((source: string, dest: string) => void) }));
+const mac = vi.hoisted(() => ({ files: new Map<string, () => string>(), otherVolumeRoot: "",
+  clone: undefined as undefined | ((source: string, dest: string) => void) }));
 vi.mock("node:os", async importOriginal => ({ ...await importOriginal<typeof import("node:os")>(), platform: () => "darwin" }));
 vi.mock("node:fs", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return { ...fs, lstatSync(path: string, options?: { bigint?: boolean }) {
-    return Reflect.apply(fs.lstatSync, undefined, [mac.files.get(path)?.() ?? path, options]);
+    const stat = Reflect.apply(fs.lstatSync, undefined, [mac.files.get(path)?.() ?? path, options]);
+    if (options?.bigint && mac.otherVolumeRoot && dirname(path) === mac.otherVolumeRoot) {
+      (stat as BigIntStats).dev += 1n;
+    }
+    return stat;
   } };
 });
 vi.mock("node:child_process", async importOriginal => {
@@ -29,7 +34,10 @@ vi.mock("node:child_process", async importOriginal => {
 
 function fixture() {
   const root = mkdtempSync(join(dirname(scratchDbPath("diagnostic-clone")), "roam-clone-"));
-  onTestFinished(() => { mac.files.clear(); mac.clone = undefined; vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { force: true, recursive: true }); });
+  onTestFinished(() => {
+    mac.files.clear(); mac.clone = undefined; mac.otherVolumeRoot = "";
+    vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { force: true, recursive: true });
+  });
   const tmp = join(root, "tmp"); mkdirSync(tmp); vi.stubEnv("TMPDIR", tmp);
   const file = (directory: string) => join(root, directory, "store.db");
   const writer = (directory: string, value: string) => {
@@ -88,6 +96,36 @@ it.each([false, true])("clones the pinned inode when the source path is replaced
   mac.clone = clone;
   expect(f.read()).toEqual([restored ? "original" : "replacement"]);
   expect(clone).toHaveBeenCalledTimes(restored ? 1 : 2);
+  expect(readdirSync(f.tmp)).toEqual([]);
+}, 5000);
+
+it("uses the fd copy after a clone fails leaving a partial destination", () => {
+  const f = fixture();
+  f.writer("current", "original").close();
+  const file = f.file("current");
+  vi.spyOn(Date, "now").mockReturnValue(Math.ceil(statSync(file).ctimeMs) + 100);
+  f.alias(file, () => file);
+  const clone = vi.fn((_source: string, dest: string) => {
+    writeFileSync(dest, "partial clone", { flag: "wx" });
+    throw new Error("Clone did not complete");
+  });
+  mac.clone = clone;
+  expect(f.read()).toEqual(["original"]);
+  expect(clone).toHaveBeenCalledTimes(1);
+  expect(readdirSync(f.tmp)).toEqual([]);
+}, 5000);
+
+it("uses the fd copy without invoking the clone tool on another volume", () => {
+  const f = fixture();
+  f.writer("current", "original").close();
+  const file = f.file("current");
+  vi.spyOn(Date, "now").mockReturnValue(Math.ceil(statSync(file).ctimeMs) + 100);
+  f.alias(file, () => file);
+  mac.otherVolumeRoot = f.tmp;
+  const clone = vi.fn((_source: string, dest: string) => copyFileSync(file, dest));
+  mac.clone = clone;
+  expect(f.read()).toEqual(["original"]);
+  expect(clone).not.toHaveBeenCalled();
   expect(readdirSync(f.tmp)).toEqual([]);
 }, 5000);
 

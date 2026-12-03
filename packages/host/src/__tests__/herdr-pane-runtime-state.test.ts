@@ -30,7 +30,7 @@ import * as moveProgressClient from '../../../roam/src/relocate/move-progress-cl
 import { requestV0Read } from '../../../roam/src/relocate/control-socket.js';
 import type { MoveProgress } from '../../../herdr/assets/shared/feed.js';
 import { readMovePresentationReceipt } from '../herdr/pane-move-receipts.js';
-const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], localComplete: true, remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: { spaces: [] } as unknown }));
+const boundary = vi.hoisted(() => ({ client: null as HcClient | null, title: 'Example', facts: vi.fn(), app: {} as Record<string, unknown>, rows: [] as PaneAgentRow[], localComplete: true, remote: vi.fn(), auxiliary: null as PresentedAuxiliaryOptions | null, auxiliaryActor: null as PresentedAuxiliaryPanes | null, terminals: new Map<string, TerminalSummary>(), layout: () => ({ spaces: [] } as unknown) }));
 vi.mock('../../../herdr/src/client/hc.js', () => ({ createHcClient: () => boundary.client, invokeCli: vi.fn(async (_binary, args) => {
   if (args[0] === 'machine') return { machines: [{ name: 'box-1.invalid', aliases: [], id: 'core-remote', machine_id: 'machine-1', state: 'connected' }, { name: 'box-2.invalid', aliases: [], id: 'core-second', machine_id: 'machine-2', state: 'connected' }] };
   if (args[0] === 'read') return { text: 'Ready', how: 'screen', complete: true };
@@ -43,7 +43,7 @@ vi.mock('../../../herdr/src/client/hc.js', () => ({ createHcClient: () => bounda
 }) }));
 vi.mock('../../../herdr/src/client/argv-client.js', () => ({ createArgvClient: () => ({ exec: async () => { throw new Error('Unexpected process execution'); } }) }));
 vi.mock('../../../herdr/src/client/app.js', () => ({ createAppClient: () => boundary.app }));
-vi.mock('../../../herdr/src/client/cli-transport.js', () => ({ invokeCli: vi.fn(async (_binary, args) => args[0] === 'commands' ? [] : typeof boundary.layout === 'function' ? boundary.layout() : boundary.layout) }));
+vi.mock('../../../herdr/src/client/cli-transport.js', () => ({ invokeCli: vi.fn(async (_binary, args) => args[0] === 'commands' ? [] : boundary.layout()) }));
 vi.mock('../../../herdr/src/panes/hc.js', () => ({ readPaneTerminal: (...args: unknown[]) => boundary.facts(...args) }));
 vi.mock('../../../herdr/src/client/liveness.js', () => ({ isCoreAvailable: async () => true }));
 vi.mock('../herdr/bin/pane-endpoint.js', () => ({ createProductionPaneEndpointPorts: () => ({}) }));
@@ -59,7 +59,7 @@ const hubSockets: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of hubSockets.splice(0)) await close(); for (const ports of productionPorts.splice(0)) await ports.dispose(); for (const { root, runtime } of resources.splice(0)) { await runtime.dispose(); await rm(root, { recursive: true, force: true }); } vi.restoreAllMocks(); vi.clearAllMocks(); });
 async function fixture(spaces: HerdrConfig['spaces'] = []) {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-runtime-state'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'f-'));
-  boundary.title = 'Example'; boundary.rows = []; boundary.localComplete = true; boundary.terminals.clear(); boundary.app = {}; boundary.layout = { spaces: [] }; boundary.remote.mockImplementation(async (_machine, request) => {
+  boundary.title = 'Example'; boundary.rows = []; boundary.localComplete = true; boundary.terminals.clear(); boundary.app = {}; boundary.layout = () => ({ spaces: [] }); boundary.remote.mockImplementation(async (_machine, request) => {
     if (request.op !== 'list') throw new Error('Unexpected remote effect');
     return { version: 1, op: 'list', page: { version: 1, rows: boundary.rows.filter(row => row.target?.coreId === _machine.coreId), complete: true, next: null } };
   });
@@ -94,26 +94,7 @@ function updateTerminalLabels(address: string, labels: Readonly<Record<string, s
   for (const [key, value] of Object.entries(labels)) { if (value === null) delete next[key]; else next[key] = value; }
   terminal.labels = next;
 }
-function installPlacementApp() {
-  let placeholder = false, placed = false, focused = 'owner-pane', placeholderOperation = '';
-  const slot = { space: 's1', tab: 'tb1', pane: 'proxy-pane' };
-  const space = { id: 's1', name: 'Work', machine: null, tabs: [{ id: 'tb1', name: 'Work' }] };
-  const updateLayout = () => { boundary.layout = { spaces: [{ ...space, tabs: [{ ...space.tabs[0], panes: [{ id: 'owner-pane' }, ...(placeholder ? [{ id: 'placeholder', mod: 'spider-pane-waiting', props: { operationId: placeholderOperation } }] : [])] }] }] }; };
-  updateLayout();
-  Object.assign(boundary.app, {
-    listSpaces: async () => [space], tabPanes: async () => [], tabTerminals: async () => placed ? ['proxy-1'] : [],
-    ownerPlacement: async () => { if (!placed) throw new HerdrError('owner-unplaced', 'Not placed'); return slot; },
-    focusedPane: async () => ({ ...slot, pane: focused }),
-    command: vi.fn(async (name, args) => {
-      if (name === 'pane.split') { placeholder = true; placeholderOperation = args.props.operationId; updateLayout(); return { pane: 'placeholder' }; }
-      if (name === 'pane.focus') focused = args.pane;
-      if (name === 'terminal.keep') placed = true;
-      if (name === 'pane.close') { placeholder = false; updateLayout(); }
-      return {};
-    }),
-  });
-}
-function installClickApp(options: { missingTab?: boolean; startsInDestination?: boolean; onListing?: () => void } = {}) {
+function installPlacementApp(options: { missingTab?: boolean; startsInDestination?: boolean; onListing?: () => void } = {}) {
   const remembered = { space: 'work', tab: 'remembered' } as const;
   const originalFocus = options.startsInDestination ? { ...remembered, pane: 'work-anchor' } : { space: 'local', tab: 'current', pane: 'local-anchor' };
   let focused = { ...originalFocus };
@@ -314,7 +295,7 @@ test('a move retains the native agent until its home leaves the source', async (
 });
 
 test('a remote agent click labels and adopts one local proxy in the selected space', async () => {
-  const { runtime, hc } = await fixture(); const app = installClickApp(); boundary.rows = [sessionRow()];
+  const { runtime, hc } = await fixture(); const app = installPlacementApp(); boundary.rows = [sessionRow()];
   const service = runtime.createService(); await service.reconcile();
   expect((await runtime.store.read()).presentations).toMatchObject([{ slot: null, proxy: null, launch: 'none' }]);
   const open = (id: string, generation: string) => service.request({ version: 1, op: 'open-existing', operationId: id, sessionId: 'session-1' as never, generation: generation as never, slot: null });
@@ -330,7 +311,7 @@ test('a remote agent click labels and adopts one local proxy in the selected spa
   expect((await runtime.store.read()).presentations).toHaveLength(1); expect(hc.run).toHaveBeenCalledTimes(1);
 });
 async function unplacedLocal() {
-  const f = await fixture(), app = installClickApp(), agent = nativeAgent();
+  const f = await fixture(), app = installPlacementApp(), agent = nativeAgent();
   const source = sessionRow(), target = agent.target;
   const terminal = { ...source.owner.terminal, coreId: target.coreId, address: target.address };
   const row = { ...source, target, owner: { ...source.owner, terminal }, machineKey: target.coreId };
@@ -373,7 +354,7 @@ test('a second click before adoption still opens one pane and no waiting tabs', 
   expect(f.waitingTab()).toBeNull();
 });
 
-async function movedSession(options: { native?: boolean; missingTab?: boolean; keepFails?: boolean; startsInDestination?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
+async function movedSession(options: { native?: boolean; missingTab?: boolean; startsInDestination?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
   const f = await fixture();
   const row = sessionRow('moved-generation');
   const move: ConfirmedMoveArrival = { sessionId: row.sessionId as unknown as ConfirmedMoveArrival['sessionId'],
@@ -411,61 +392,14 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; k
       .filter(row => moveId === undefined || !superseded && row.moveId === moveId) });
   hubSockets.push(hub.close);
 
-  const remembered = { space: 'work', tab: 'remembered' } as const;
-  const fallback = { space: 'local', tab: 'current' } as const;
-  await rememberRoamSlot(join(f.root, 'roam', 'placement'), row.sessionId, remembered as never);
-  const originalFocus = options.startsInDestination ? { ...remembered, pane: 'work-anchor' } : { ...fallback, pane: 'local-anchor' };
-  let focused: { space: string; tab: string; pane: string } = originalFocus;
-  let placed: typeof focused | null = null;
-  let focusAtAcknowledgment: typeof focused | null = null;
-  let placeholder: (typeof focused & { operationId: string }) | null = null;
-  let fallbackTab = false;
-  const spaces = () => [{ id: 'remote', name: 'Remote', machine: 'box-1.invalid', tabs: [] },
-    { id: 'work', name: 'Work', machine: null, tabs: options.missingTab ? [] : [{ id: 'remembered', name: 'Remembered' }] },
-    { id: 'local', name: 'Local', active: true, machine: null, tabs: [{ id: 'current', name: 'Current' }, ...(fallbackTab ? [{ id: 'new-tab', name: 'New tab' }] : [])] }];
-  const observeLayout = () => { boundary.layout = { spaces: spaces().map(space => ({ ...space,
-    tabs: space.tabs.map(tab => ({ ...tab, panes: [{ id: `${space.id}-anchor` }, ...(placeholder?.space === space.id && placeholder.tab === tab.id
-      ? [{ id: placeholder.pane, mod: 'spider-pane-waiting', props: { operationId: placeholder.operationId } }] : [])] })),
-  })) }; };
-  const keep: (typeof focused)[] = [];
-  const command = vi.fn(async (name: string, args: { pane?: string; space?: string; terminal?: string; props?: { operationId: string } }) => {
-    if (name === 'pane.split') {
-      if (args.pane !== 'work-anchor' || options.missingTab) throw new Error('No remembered split anchor');
-      placeholder = { ...remembered, pane: 'placeholder', operationId: args.props!.operationId }; observeLayout();
-      return { pane: placeholder.pane };
-    }
-    if (name === 'tab.new') {
-      if (args.space !== 'local') throw new Error('Expected the active local space');
-      fallbackTab = true;
-      placeholder = { space: 'local', tab: 'new-tab', pane: 'placeholder', operationId: args.props!.operationId }; observeLayout();
-      return { space: 'local', tab: 'new-tab', pane: placeholder.pane };
-    }
-    if (name === 'pane.focus') {
-      if (placeholder && args.pane === placeholder.pane) focused = { space: placeholder.space, tab: placeholder.tab, pane: placeholder.pane };
-      else if (placed && args.pane === placed.pane) focused = placed;
-      else if (args.pane === originalFocus.pane) focused = originalFocus;
-      else throw new Error('Unrecognized pane focus');
-    }
-    if (name === 'terminal.keep') {
-      if (args.terminal !== display || focused.pane !== placeholder?.pane) throw new Error('Expected a local display and a verified anchor');
-      const target = { space: focused.space, tab: focused.tab, pane: 'moved-pane' };
-      keep.push(target);
-      if (options.keepFails) return { error: { code: 'app-disconnected', message: 'Fixture layout write failed' } };
-      placed = target;
-      focused = target;
-    }
-    if (name === 'pane.close' && args.pane === placeholder?.pane) { placeholder = null; observeLayout(); }
-    return {};
-  });
-  observeLayout();
-  Object.assign(boundary.app, { listSpaces: async () => { if (options.changesWhileReadingLayout) superseded = true; return spaces(); }, focusedPane: async () => focused,
-    ownerPlacement: async (terminal: string) => {
-      if (terminal !== display || !placed) throw new HerdrError('owner-unplaced', 'Not placed');
-      focusAtAcknowledgment ??= focused;
-      return placed;
-    }, command });
-  return { ...f, move, row, remembered, keep, command, originalFocus, focusedPane: () => focused,
-    focusAtAcknowledgment: () => focusAtAcknowledgment, closeView: () => { placed = null; },
+  const app = installPlacementApp({ missingTab: options.missingTab, startsInDestination: options.startsInDestination });
+  await rememberRoamSlot(join(f.root, 'roam', 'placement'), row.sessionId, app.remembered as never);
+  if (options.changesWhileReadingLayout) {
+    const list = boundary.app.listSpaces as () => Promise<unknown>;
+    boundary.app.listSpaces = async () => { superseded = true; return list(); };
+  }
+  return { ...f, ...app, move, row, display,
+    observedDisplay: () => app.observedDisplay(display), closeView: () => app.closeView(display),
     updateStatus: (value: typeof status) => { status = value; }, addArrival: (arrival: ConfirmedMoveArrival) => { other = arrival; },
     setProgressUnavailable: (value: boolean) => { progressUnavailable = value; },
     holds: () => readPrivateJson(join(f.root, 'herdr', 'panes', 'move-slot-holds.json')) };
@@ -475,9 +409,9 @@ test('a confirmed move adopts a local proxy in the remembered tab without a loca
   const f = await movedSession();
   const service = f.runtime.createService();
   await service.reconcile();
-  expect(f.keep).toEqual([{ space: 'work', tab: 'remembered', pane: 'moved-pane' }]);
+  expect(f.adopted).toEqual([{ space: 'work', tab: 'remembered', pane: 'pane-proxy-1' }]);
   expect(await service.request({ version: 1, op: 'snapshot', operationId: 'verify-move' })).toMatchObject({ kind: 'snapshot', presentations: [
-    { target: { sessionId: f.move.sessionId, homeEpoch: 3, terminalId: 'execution' }, proxy: 'proxy-1', slot: f.keep[0], launch: 'acknowledged' },
+    { target: { sessionId: f.move.sessionId, homeEpoch: 3, terminalId: 'execution' }, proxy: 'proxy-1', slot: f.adopted[0], launch: 'acknowledged' },
   ] });
   expect(f.hc.run).toHaveBeenCalledTimes(1);
 });
@@ -486,52 +420,87 @@ test.each(['repeated poll', 'pane service restart'] as const)('a %s cannot reope
   const f = await movedSession();
   const service = f.runtime.createService();
   await service.reconcile();
-  expect(f.keep).toHaveLength(1);
+  expect(f.adopted).toHaveLength(1);
   f.closeView();
   const current = kind === 'pane service restart' ? (await f.restart()).createService() : service;
   await current.reconcile();
-  expect(f.keep).toHaveLength(1);
+  expect(f.adopted).toHaveLength(1);
   expect(f.hc.run).toHaveBeenCalledTimes(1);
 });
 
-test('a missing remembered tab uses a new tab in the active local space', async () => {
-  const f = await movedSession({ missingTab: true });
-  await f.runtime.createService().reconcile();
-  expect(f.keep).toEqual([{ space: 'local', tab: 'new-tab', pane: 'moved-pane' }]);
-  expect(f.command.mock.calls.map(([op]) => op)).not.toContain('pane.split');
-});
+const readReceiptFile = (root: string, move: { moveId: string }) =>
+  readPrivateJson(join(root, 'herdr', 'panes', 'move-presentations', hash(move.moveId) + '.json'));
 
-test('a native arrival with no saved tab is placed in the new tab', async () => {
+test('a native arrival stays Unplaced when its last verified tab was deleted', async () => {
   const f = await movedSession({ native: true, missingTab: true });
   await f.runtime.createService().reconcile();
-  const slot = { space: 'local', tab: 'new-tab', pane: 'moved-pane' };
-  expect(f.keep).toEqual([slot]);
-  expect((await f.runtime.store.read()).presentations).toMatchObject([{ mode: 'native', target: { alias: null }, slot }]);
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+  expect(f.observedDisplay()).toBeNull();
+  expect(f.waitingTab()).toBeNull();
+  expect(f.hc.setLabels).not.toHaveBeenCalled();
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'destination-missing' });
+});
+
+test('a returned session attaches without leaving a waiting pane on the installed app', async () => {
+  const f = await movedSession({ native: true });
+  await f.runtime.createService().reconcile();
+  expect({ display: f.observedDisplay(), waitingTab: f.waitingTab(), receipt: await readMovePresentationReceipt(f.root, f.move) }).toEqual({
+    display: { space: 'work', tab: 'remembered', pane: 'pane-execution' }, waitingTab: null, receipt: 'presented',
+  });
+});
+
+test.each([false, true])('an arrival adds a right split without taking focus (destination already selected: %s)', async startsInDestination => {
+  const f = await movedSession({ startsInDestination, native: true });
+  await f.runtime.createService().reconcile();
+  const slot = { ...f.remembered, pane: 'pane-execution' };
+  expect(f.ls().spaces.find(space => space.id === 'work')?.tabs[0].terminals.map(row => row.pane)).toEqual(['work-anchor', slot.pane]);
+  expect((await f.runtime.store.read()).presentations).toMatchObject([{ mode: 'native', slot }]);
+  expect(f.focusedPane()).toEqual(f.originalFocus);
+  expect(f.command).not.toHaveBeenCalled();
   expect(f.hc.run).not.toHaveBeenCalled();
 });
 
-test.each([{ native: false }, { native: true, missingTab: true }])('an arrival restores focus before acknowledging its placement (%j)', async options => {
-  const f = await movedSession(options);
-  await f.runtime.createService().reconcile();
-  const slot = options.native ? { space: 'local', tab: 'new-tab', pane: 'moved-pane' } : { ...f.remembered, pane: 'moved-pane' };
-  expect(f.keep).toEqual([slot]);
-  expect((await f.runtime.store.read()).presentations).toMatchObject([{ slot }]);
-  expect(f.focusAtAcknowledgment()).toEqual(f.originalFocus);
+test('a round trip restores the original Mac tab under its old ID without changing focus', async () => {
+  const f = await movedSession({ missingTab: true });
+  const old = nativeAgent();
+  await f.runtime.store.update(state => ({ ...state, slots: [], presentations: [{ ...old, slot: { ...f.remembered, pane: 'old-native' } as never }] }));
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect((await f.runtime.store.read()).presentations.filter(p => p.visibility === 'visible')).toMatchObject([
+    { mode: 'proxy', proxy: 'proxy-1', slot: { ...f.remembered, pane: 'pane-proxy-1' } },
+  ]);
+  expect((await f.runtime.store.read()).slots).toEqual([{ session: f.row.sessionId, ...f.remembered }]);
   expect(f.focusedPane()).toEqual(f.originalFocus);
+
+  const terminal = { ...f.row.owner.terminal, coreId: 'core-local' as never, terminalId: 'returned' as never, address: 'core-local/returned' as never };
+  const generation = 'returned-gen' as never;
+  const target = { ...f.row.target, coreId: terminal.coreId, terminalId: terminal.terminalId, address: terminal.address, generation, alias: null, machineId: null,
+    homeEpoch: 4, identityLabels: { ...f.row.target.identityLabels, 'spider.roam.epoch': '4' } };
+  boundary.rows = [{ ...f.row, generation, target, owner: { ...f.row.owner, generation, terminal }, machineKey: terminal.coreId }];
+  boundary.terminals.set('returned', { ...facts({ id: 'returned', target }).terminal, address: 'returned' as never });
+  const back: ConfirmedMoveArrival = { ...f.move, alias: null, terminalId: target.terminalId, homeEpoch: 4,
+    confirmedAt: Date.now(), moveId: 'v0-22222222-3333-4444-8555-666666666666' as RelocateId };
+  f.updateStatus('expired'); f.addArrival(back);
+  await service.reconcile();
+  expect((await f.runtime.store.read()).presentations.filter(p => p.visibility === 'visible')).toMatchObject([
+    { mode: 'native', target: { terminalId: 'returned' }, slot: { ...f.remembered, pane: 'pane-returned' } },
+  ]);
+  expect((await f.runtime.store.read()).slots).toEqual([{ session: f.row.sessionId, ...f.remembered }]);
+  expect(await readMovePresentationReceipt(f.root, back)).toBe('presented');
+  expect(f.focusedPane()).toEqual(f.originalFocus);
+  expect(f.command).not.toHaveBeenCalled();
 });
 
-test('an arrival can focus the new pane when already in the destination tab', async () => {
-  const f = await movedSession({ startsInDestination: true });
+test('a slow app keeps the labels and its pending receipt completes after a restart', async () => {
+  const f = await movedSession({ native: true }); holdAdoption(f);
   await f.runtime.createService().reconcile();
-  expect(f.focusedPane()).toEqual({ ...f.remembered, pane: 'moved-pane' });
-});
-
-test('a rejected keep command still restores focus to the original pane', async () => {
-  const f = await movedSession({ keepFails: true });
-  await f.runtime.createService().reconcile();
-  expect(f.keep).toHaveLength(1);
-  expect(f.focusedPane()).toEqual(f.originalFocus);
+  expect(f.observedDisplay()).toBeNull();
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'pending', reason: 'awaiting-app' });
+  expect(boundary.terminals.get('execution')?.labels).toMatchObject({ 'herdr.space': 'work', 'herdr.tab': 'remembered' });
+  f.setAdoption(true);
+  await (await f.restart()).createService().reconcile();
+  expect(f.observedDisplay()).toEqual({ ...f.remembered, pane: 'pane-execution' });
+  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
+  expect(f.command).not.toHaveBeenCalled();
 });
 
 test('retries a 20-second-old arrival missing from one inventory', async () => {
@@ -542,20 +511,16 @@ test('retries a 20-second-old arrival missing from one inventory', async () => {
   expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
   boundary.rows = [f.row];
   await service.reconcile();
-  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
+  expect(f.adopted).toEqual([{ ...f.remembered, pane: 'pane-proxy-1' }]);
   expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
 });
 
-test('retries a focused-pane error before claiming the move', async () => {
+test('an automatic arrival does not require the selected pane to be readable', async () => {
   const f = await movedSession();
-  const service = f.runtime.createService();
-  boundary.app.focusedPane = vi.fn(async () => f.focusedPane())
-    .mockRejectedValueOnce(new HerdrError('app-disconnected', 'Focus read failed'));
-  await service.reconcile();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
+  boundary.app.focusedPane = vi.fn(async () => { throw new HerdrError('app-disconnected', 'Focus read failed'); });
+  await f.runtime.createService().reconcile();
+  expect(f.focusedPane()).toEqual(f.originalFocus);
   expect(f.command).not.toHaveBeenCalled();
-  await service.reconcile();
-  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
   expect(await readMovePresentationReceipt(f.root, f.move)).toBe('presented');
 });
 
@@ -571,7 +536,7 @@ test('records failure after two minutes even if the destination inventory is una
   expect(await readMovePresentationReceipt(f.root, f.move)).toBeNull();
   now += 2_000;
   await service.reconcile();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'expired' });
   expect(f.command).not.toHaveBeenCalled();
 });
 
@@ -586,7 +551,7 @@ test('a current destination row at a newer home epoch precludes placing the old 
   const f = await movedSession({ staleEpoch: true });
   boundary.localComplete = false; // An unrelated source is not required for this decision.
   await f.runtime.createService().reconcile();
-  expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'overtaken' });
   expect(f.command).not.toHaveBeenCalled();
 });
 
@@ -621,7 +586,7 @@ test.each(['failed read', 'missing progress'] as const)('keeps the saved tab thr
   f.updateStatus('relocated');
   boundary.rows = [f.row];
   await service.reconcile();
-  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
+  expect(f.adopted).toEqual([{ ...f.remembered, pane: 'pane-proxy-1' }]);
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
   await service.reconcile();
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
@@ -651,7 +616,7 @@ test.each(['failed', 'undone'] as const)('releases the held tab for %s progress 
   f.updateStatus(state);
   await service.reconcile();
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
-  expect(f.keep).toEqual([]);
+  expect(f.adopted).toEqual([]);
 });
 
 test('an active move still has its saved tab after ten minutes without a new progress revision', async () => {
@@ -684,12 +649,12 @@ test('a local undo keeps the held tab until the restored native session is place
   expect(await f.holds()).toMatchObject({ version: 1, holds: [{ sessionId: arrival.sessionId, moveId: arrival.moveId, ...f.remembered }] });
   boundary.rows = [f.row];
   await service.reconcile();
-  expect(f.keep).toEqual([{ ...f.remembered, pane: 'moved-pane' }]);
+  expect(f.adopted).toEqual([{ ...f.remembered, pane: 'pane-execution' }]);
   expect(await readMovePresentationReceipt(f.root, arrival)).toBe('presented');
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
   f.closeView();
   await service.reconcile();
-  expect(f.keep).toHaveLength(1);
+  expect(f.adopted).toHaveLength(1);
 });
 
 test('an undo arrival on another machine does not open a pane on this Mac', async () => {
@@ -699,12 +664,12 @@ test('an undo arrival on another machine does not open a pane on this Mac', asyn
   const arrival = { ...f.move, outcome: 'undone' as const };
   f.addArrival(arrival);
   await f.runtime.createService().reconcile();
-  expect(f.keep).toEqual([]);
+  expect(f.adopted).toEqual([]);
   expect(await readMovePresentationReceipt(f.root, arrival)).toBeNull();
 });
 
 test('a failed final receipt releases the held tab without recreating it', async () => {
-  const f = await movedSession({ keepFails: true });
+  const f = await movedSession({ native: true, missingTab: true });
   const service = await sourceExitGap(f);
   expect(await f.holds()).toMatchObject({ version: 1, holds: [{ moveId: f.move.moveId }] });
   boundary.rows = [f.row];
@@ -747,7 +712,7 @@ test('receipt cleanup removes day-old evidence but keeps an active move and rece
   expect(await readMovePresentationReceipt(f.root, old)).toBeNull();
   expect(await readMovePresentationReceipt(f.root, recent)).toBe('failed');
   expect(await readMovePresentationReceipt(f.root, f.move)).toBe('failed');
-  expect(f.keep).toEqual([]);
+  expect(f.adopted).toEqual([]);
 });
 
 test.each(['progress', 'arrivals'] as const)('user pane actions run while the hub %s list is blocked', async kind => {
@@ -785,7 +750,8 @@ test('a held tab belongs only to its session and move', async () => {
   boundary.rows = [{ ...f.row, sessionId, owner: { ...f.row.owner, sessionId }, target: { ...f.row.target, sessionId,
     identityLabels: { ...f.row.target.identityLabels, 'spider.session': sessionId } } }];
   await service.reconcile();
-  expect(f.keep).toEqual([{ space: 'local', tab: 'new-tab', pane: 'moved-pane' }]);
+  expect(f.adopted).toEqual([]);
+  expect(await readReceiptFile(f.root, other)).toMatchObject({ state: 'failed', reason: 'destination-missing' });
   expect(await f.holds()).toMatchObject({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
 });
 
@@ -793,11 +759,11 @@ test('a damaged once-per-move receipt does not permit a second placement', async
   const f = await movedSession();
   const service = f.runtime.createService();
   await service.reconcile();
-  expect(f.keep).toHaveLength(1);
+  expect(f.adopted).toHaveLength(1);
   f.closeView();
   await writePrivateJson(join(f.root, 'herdr', 'panes', 'move-presentations', hash(f.move.moveId) + '.json'), null);
   await (await f.restart()).createService().reconcile();
-  expect(f.keep).toHaveLength(1);
+  expect(f.adopted).toHaveLength(1);
 });
 
 test('a claim left by an interrupted presentation does not run the layout effect', async () => {
@@ -810,15 +776,13 @@ test('a claim left by an interrupted presentation does not run the layout effect
   expect(await readMovePresentationReceipt(f.root, f.move)).toEqual('failed');
 });
 
-test('a layout failure records a reopen reason and never repeats the effect', async () => {
-  const f = await movedSession({ keepFails: true });
-  const service = f.runtime.createService();
-  await service.reconcile();
-  expect(f.keep).toHaveLength(1);
-  expect(await requestMovePresentation(f.root, f.move.moveId)).toEqual([f.move]);
-  expect(await readMovePresentationReceipt(f.root, f.move)).toEqual('failed');
-  await service.reconcile();
-  expect(f.keep).toHaveLength(1);
+test('a terminal that exits after validation gets a not-live receipt without labels', async () => {
+  const f = await movedSession({ native: true });
+  boundary.terminals.get('execution')!.state = 'finished';
+  await f.runtime.createService().reconcile();
+  expect(await readReceiptFile(f.root, f.move)).toMatchObject({ state: 'failed', reason: 'not-live' });
+  expect(f.hc.setLabels).not.toHaveBeenCalled();
+  expect(f.adopted).toHaveLength(0);
 });
 
 test('completed handoff replays after restart but a different operation cannot capture it', async () => {
@@ -942,7 +906,7 @@ test('a remote retarget label failure retains its binding until retry', async ()
 
 test.each(['moved proxy', 'closed moved proxy', 'new native terminal'])('the production slot store places the next terminal after a %s', async previous => {
   const { root, runtime, hc } = await fixture();
-  const app = installClickApp({ startsInDestination: true });
+  const app = installPlacementApp({ startsInDestination: true });
   // The legacy view is observed in the Work tab, independent of where a later click opens.
   const view = previous === 'new native terminal' ? 'native-2' : 'legacy-proxy';
   const nativePlacement = boundary.app.ownerPlacement as (address: string) => Promise<unknown>;

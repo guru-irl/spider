@@ -2992,10 +2992,14 @@ Usage:
                 };
               }
             }
+            // A roster lookup can resolve to a remote session. Only that exact session's ask can be inferred below.
+            const rosterId = cwd || v0Target ? null : await resolveSessionTarget(connectedClient, to!);
+            const rosterEntry = rosterId === null ? undefined : resolvedAddresses.get(rosterId);
+            const remoteDestination = rosterEntry?.remote ? rosterEntry : undefined;
             const target: DeliveryTarget = cwd
               ? await resolveCwdDeliveryTarget(connectedClient, { to, cwd, openProjectPaneIfMissing: v0Target ? false : openProjectPaneIfMissing, focus, signal: _signal })
               : v0Target ? { id: v0Target.id, label: to! }
-              : { id: await resolveSessionTarget(connectedClient, to!) ?? to!, label: to! };
+              : { id: rosterId ?? to!, label: to! };
             if (v0Target && target.id !== v0Target.id) {
               return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
             }
@@ -3016,7 +3020,12 @@ Usage:
                 details: { error: true, replyTo: activeReplyMismatch.message.id },
               };
             }
-            const inferredAsk = replyTo ? null : replyTracker.findUniquePendingAskFrom(sendTo);
+            const remoteAsks = remoteDestination && replyTracker.listPending().filter(context => context.from.remote === true
+              && remoteDestination.machineAlias !== undefined && context.from.machineAlias === remoteDestination.machineAlias
+              && context.from.address.sessionId === remoteDestination.address.sessionId);
+            const inferredAsk = replyTo ? null
+              : remoteAsks ? (remoteAsks.length === 1 ? remoteAsks[0]! : null)
+              : replyTracker.findUniquePendingAskFrom(sendTo);
             const effectiveReplyTo = replyTo ?? inferredAsk?.message.id;
             if (confirmSend && !(cwd && openProjectPaneIfMissing)) {
               const confirmed = await ctx.ui.confirm(

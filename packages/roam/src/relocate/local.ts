@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { basename, join, relative, isAbsolute, sep } from "node:path";
+import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { getBinding, openDbReadOnly, projectRoot } from "@spider/db-core";
-import { realpathSync } from "node:fs";
+import { realpathSync, watch } from "node:fs";
 import { openLinkedStore } from "@spider/db-core/roam/store-links";
 import { contextStoreLinks, localContextPlacement } from "./context-placement";
 import { discoverOrdinarySource } from "./ordinary-source";
@@ -552,6 +552,7 @@ interface ContextStop {
 }
 
 export interface LocalRuntime extends SessionMachinePorts, ArrivalFinalizer {
+  start(home: RunningHome, placement: SessionPlacement, options?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>>;
   confirm(home: RunningHome, placement: SessionPlacement, exact?: true, admitted?: true): Promise<V0Result<{terminal:string}>>;
   owner(id: SessionId, placement?: SessionPlacement): Promise<SessionOwner>;
   stop(id: SessionId, moving?: MovingHome | null, beforeOrdinaryCapture?: boolean, placement?: PlacementV1, contextStop?: ContextStop): Promise<V0Result<void>>;
@@ -585,6 +586,56 @@ function waitForReadyRetry(clock: Clock, time: ReadinessDeadline): Promise<void>
     const resume = () => { cancel(); time.signal.removeEventListener("abort", resume); resolve(); };
     const cancel = clock.later(Math.min(100, time.remaining()), resume);
     time.signal.addEventListener("abort", resume, { once: true });
+  });
+}
+
+// The importer can run in another process. File notifications prompt a fresh
+// SQLite read; they are not themselves proof that an import committed.
+function waitForCheckoutRow(file: string, signal: AbortSignal, read: () => V0Result<void> | undefined): Promise<V0Result<void> | undefined> {
+  const directory = dirname(file);
+  try { if (realpathSync(directory) !== directory) return Promise.resolve(undefined); }
+  catch { return Promise.resolve(undefined); }
+  return new Promise((resolve, reject) => {
+    const name = basename(file), names = [name, `${name}-wal`, `${name}-journal`];
+    const files = new Map<string, ReturnType<typeof watch>>();
+    let folder: ReturnType<typeof watch> | undefined, closed = false;
+    function close() {
+      closed = true;
+      signal.removeEventListener("abort", abort);
+      folder?.close();
+      for (const watcher of files.values()) watcher.close();
+    }
+    function abort() { close(); resolve(undefined); }
+    function check() {
+      try {
+        const result = read();
+        if (result !== undefined) { close(); resolve(result); }
+      } catch (error) { close(); reject(error); }
+    }
+    function arm(name: string) {
+      files.get(name)?.close(); files.delete(name);
+      try {
+        const watcher = watch(join(directory, name), { persistent: false }, event => {
+          if (closed) return;
+          if (event === "rename") arm(name);
+          check();
+        });
+        watcher.on("error", () => { watcher.close(); });
+        files.set(name, watcher);
+      } catch { /* The directory watcher sees creation or replacement. */ }
+    }
+    if (signal.aborted) { abort(); return; }
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      folder = watch(directory, { persistent: false }, (event, name) => {
+        if (closed || name && !names.includes(name)) return;
+        if (event === "rename" || !name) for (const item of names) arm(item);
+        check();
+      });
+      folder.on("error", () => { folder?.close(); });
+    } catch { /* The individual watches or the start deadline still apply. */ }
+    for (const name of names) arm(name);
+    check(); // Cover a commit between the first read and watch registration.
   });
 }
 
@@ -733,7 +784,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       });
     } catch { return refusal("install-failed", "The committed arrival could not be finalized."); }
   }
-  function checkLaunchReady(home: RunningHome, placement: SessionPlacement, cwd = placement.cwd): V0Result<void> {
+  function checkLaunchReady(home: RunningHome, placement: SessionPlacement, cwd = placement.cwd, pendingCheckout?: (file: string) => void): V0Result<void> {
     if (placement.version === 1) {
       try { proveContextLaunch(home, placement, cwd); return ready; }
       catch (error) {
@@ -779,23 +830,27 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     // Never use a pending batch or an unmapped replica as startup evidence.
     let row: {origin_machine:string}|undefined;
     try {
-      const db = openRoamPathReadOnly(file,path => openDbReadOnly(path,{busyTimeoutMs:1_000}));
+      const db = openRoamPathReadOnly(file,path => openDbReadOnly(path,{busyTimeoutMs:pendingCheckout ? 0 : 1_000}));
       try { row = db?.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(home.sessionId) as typeof row; }
       finally { db?.close(); }
     } catch (error) {
       const code = (error as {code?:unknown}|null)?.code;
       if (typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"))) {
+        pendingCheckout?.(file);
         return refusal("start-pending","The destination checkout database is busy.","Try again shortly.");
       }
       return refusal("destination-copy-missing","The destination checkout database could not be checked.",doctor);
     }
-    if (!row) return refusal("start-pending","The session data has not arrived in the destination checkout yet.",retry);
+    if (!row) {
+      pendingCheckout?.(file);
+      return refusal("start-pending","The session data has not arrived in the destination checkout yet.",retry);
+    }
     if (row.origin_machine !== expected.historyMachine) return refusal("home-conflict",
       `Session ${home.sessionId} has a different origin in this checkout: expected ${expected.historyMachine}, found ${row.origin_machine}.`,
       "This checkout needs manual repair. Run spider roam doctor on the destination for diagnostics before retrying.");
     return ready;
   }
-  async function start(home: RunningHome,placement: SessionPlacement): Promise<V0Result<{terminal:string}>> {
+  async function start(home: RunningHome, placement: SessionPlacement, mode?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>> {
     async function launch(time?: ReadinessDeadline): Promise<V0Result<{ terminal: string }>> {
       // Retry the read without a state lock. The spawn guard checks it again.
       if (placement.version === 1) proveContextLaunch(home, placement);
@@ -835,8 +890,31 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         return {ok:true,value:launched};
       }, time?.signal, time?.remaining());
     }
-    try { return await (placement.version === 1 ? withContextReadiness(home, launch) : launch()); }
-    catch { return refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
+    try {
+      if (placement.version === 1) return await withContextReadiness(home, launch);
+      if (!mode) return await launch();
+      const startedAt = options.clock.now();
+      if (!await runnable(home, placement)) return refusal("start-pending", "The local running home does not authorize launch.");
+      const read = () => {
+        let checkout: string | undefined;
+        const result = checkLaunchReady(home, placement, placement.cwd, file => { checkout = file; });
+        return { result, checkout };
+      };
+      const { result: first, checkout: file } = read();
+      if (!file) return first.ok ? await launch() : first;
+      const remaining = options.limits.readyMs - (options.clock.now() - startedAt);
+      if (remaining <= 0) return first;
+      const time = readinessDeadline(options.clock, remaining);
+      try {
+        const checked = await waitForCheckoutRow(file, time.signal, () => {
+          const { result, checkout } = read();
+          // If the mapping changes, do not keep waiting on the old database.
+          return checkout === file ? undefined : result;
+        });
+        if (!checked?.ok) return checked ?? first;
+        return await launch(time);
+      } finally { time.close(); }
+    } catch { return refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {
     if (options.cutover?.sessionBlockers[id]) return refusal("legacy-record-unconverted", "The saved local session records must be settled or converted first.");

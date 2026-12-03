@@ -54,6 +54,7 @@ it('cleans the same display names in feed and pane decoders', async () => {
     ['line break', 'a\nb', 'a b'],
     ['run of line breaks and tabs', 'plan\r\n\tner', 'plan ner'],
     ['bell', 'plan\u0007ner', 'planner'],
+    ['selector after a line break', 'a\n\ufe0fb', 'a b'],
   ];
   for (const [label, input, expected] of cases) {
     feed.owner.name = input;

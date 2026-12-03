@@ -17,7 +17,7 @@ import { processStartTime } from '../../../../subagents/src/process-identity.js'
 import { createPaneSourceEffects } from '../pane-source.js';
 import { handleRemotePaneRequest, probePaneProcesses, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../pane-endpoint.js';
 
-export { stagePaneEndpointInstallation } from '../pane-installation.js';
+export { stagePaneEndpointInstallation, withPanePackageLock } from '../pane-installation.js';
 
 /** Parse before creating any source resources, including the hc client. */
 export async function runPaneEndpointCli(args: readonly string[], ports: () => Promise<PaneEndpointPorts>): Promise<string> {

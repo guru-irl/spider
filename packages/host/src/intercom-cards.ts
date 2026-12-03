@@ -27,7 +27,9 @@ function readTarget(value: unknown): IntercomTarget | undefined {
   const { machine, name, id } = value as Partial<Record<keyof IntercomTarget, unknown>>;
   const clean = (text: unknown): text is string => typeof text === "string" && text.trim() !== ""
     && !/\p{Cc}/u.test(text) && intercomTerminalText(text) === text;
-  if ((machine === null || clean(machine)) && (name === null || clean(name)) && clean(id)) return { machine, name, id };
+  const cleanLabel = (text: unknown): text is string => clean(text) && text === text.trim()
+    && /[^\s\u2800\u3164]/u.test(text);
+  if ((machine === null || cleanLabel(machine)) && (name === null || cleanLabel(name)) && clean(id)) return { machine, name, id };
 }
 
 function renderResolvedTarget(theme: Theme, background: IntercomPillBackground, target: IntercomTarget,

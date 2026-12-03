@@ -12,7 +12,8 @@ import { readLocalRoamIdentity } from '../../../roam/src/local-identity.js';
 import { readPaneSessionHomes } from '../herdr/pane-session-homes.js';
 import { createPaneRuntime } from '../herdr/pane-runtime.js';
 
-vi.mock('../../../herdr/src/client/hc.js', () => ({ invokeCli: vi.fn(), createHcClient: () => ({}) }));
+// Keep alias resolution real; only the external CLI is replaced.
+vi.mock('../../../herdr/src/client/hc.js', async (importOriginal) => ({ ...await importOriginal<typeof import('../../../herdr/src/client/hc.js')>(), invokeCli: vi.fn(), createHcClient: () => ({}) }));
 vi.mock('../../../herdr/src/client/liveness.js', () => ({ isCoreAvailable: async () => true }));
 
 const hub = '11111111-1111-4111-8111-111111111111';
@@ -21,10 +22,10 @@ const other = '33333333-3333-4333-8333-333333333333';
 const move = 'v0-44444444-4444-4444-8444-444444444444';
 const unknown = '55555555-5555-4555-8555-555555555555';
 const sid = (n: number) => `00000000-0000-7000-8000-${String(n).padStart(12, '0')}`;
-const remote = { name: 'display.invalid', aliases: ['enrolled.invalid'], id: 'core-display', state: 'connected' };
+const remote = { name: 'display.invalid', host: 'enrolled.invalid', target: 'display.invalid', via: false, aliases: ['enrolled.invalid'], id: 'core-display', state: 'connected' };
 const expected = { [sid(0)]: { machine: 'display.invalid', coreId: 'core-display' } };
 
-function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, options: { dbMachine?: string; storeKey?: string; peerRole?: boolean; configured?: boolean } = {}) {
+function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, options: { dbMachine?: string; storeKey?: string; peerRole?: boolean; configured?: boolean; peerAlias?: string } = {}) {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-session-homes');
   mkdirSync(base, { recursive: true });
   const root = realpathSync(mkdtempSync(join(base, 'case-')));
@@ -46,7 +47,7 @@ function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, 
   const configFile = join(roam, 'config.json'), identityFile = join(roam, 'machine.json');
   const peerConfig = (machineId: string, alias: string) => ({ machineId, alias, node: '/fake/node', pi: '/fake/pi', cli: '/fake/cli', core: '/fake/hc', globalRoot: '/fake/state' });
   const identity = { enabled: true, role: options.peerRole ? 'box' : 'hub', machineId: hub, hubMachineId: options.peerRole ? other : hub, coreUnit: 'herdr.service',
-    peers: options.peerRole ? [] : [peerConfig(peer, 'enrolled.invalid'), peerConfig(other, 'other.invalid')] };
+    peers: options.peerRole ? [] : [peerConfig(peer, options.peerAlias ?? 'enrolled.invalid'), peerConfig(other, 'other.invalid')] };
   publish(configFile, identity);
   publish(identityFile, { machineId: hub });
   const file = join(root, 'spider.db');
@@ -60,7 +61,7 @@ function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, 
   const local: CoreIdentity = { coreId: 'core-local' as CoreIdentity['coreId'], socket: '/fake/core.sock', sessionNamespace: 'fixture' };
   const hc = { identity: async () => local, events: () => ({ subscribe: () => () => {} }),
     machines: async () => { throw new Error('Unexpected extra machine lookup'); } } as unknown as HcClient;
-  let rows: ReadonlyArray<Omit<typeof remote, 'id'> & { id: string | null }> = [remote];
+  let rows: readonly Record<string, unknown>[] = [remote];
   vi.mocked(invokeCli).mockImplementation(async (_binary, args) => {
     expect(args).toEqual(['machine', 'ls', '--json']);
     return { machines: rows };
@@ -112,16 +113,47 @@ test('shows only running away homes with an enrolled and uniquely resolved machi
 });
 
 test.for([
-  ['two matching rows', [{ ...remote, name: 'other.invalid', aliases: [], id: 'core-other' }, { ...remote, name: 'second.invalid', aliases: ['other.invalid'], id: 'core-second' }]],
-  ['local core ID', [{ ...remote, name: 'other.invalid', aliases: [], id: 'core-local' }]],
-  ['a core ID shared by another row', [{ ...remote, name: 'other.invalid', aliases: [], id: 'core-other' }, { ...remote, name: 'duplicate.invalid', aliases: [], id: 'core-other' }]],
-  ['a missing core ID', [{ ...remote, name: 'other.invalid', aliases: [], state: 'disconnected', id: null }]],
+  ['two matching rows', [{ ...remote, host: 'unrelated.invalid', name: 'other.invalid', aliases: [], id: 'core-other' }, { ...remote, host: 'other.invalid', name: 'second.invalid', aliases: ['other.invalid'], id: 'core-second' }]],
+  ['local core ID', [{ ...remote, host: 'unrelated.invalid', name: 'other.invalid', aliases: [], id: 'core-local' }]],
+  ['a core ID shared by another row', [{ ...remote, host: 'unrelated.invalid', name: 'other.invalid', aliases: [], id: 'core-other' }, { ...remote, host: 'unrelated.invalid', name: 'duplicate.invalid', aliases: [], id: 'core-other' }]],
+  ['a missing core ID', [{ ...remote, host: 'unrelated.invalid', name: 'other.invalid', aliases: [], state: 'disconnected', id: null }]],
 ] as const)('omits a route with %s', async ([_label, rows], { onTestFinished }) => {
   const f = fixture(onTestFinished);
   f.setMachines([remote, ...rows.map(row => ({ ...row, aliases: [...row.aliases] }))]);
   f.put(sid(0), peer);
   f.put(sid(1), other);
   expect(await f.snapshot()).toHaveProperty('sessionHomes', expected);
+});
+
+test('resolves an enrolled alias that matches only the raw machine host', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.setMachines([{ name: 'display.invalid', host: 'enrolled.invalid', target: 'display.invalid', via: false, id: 'core-display', state: 'connected' }]);
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toEqual({ [sid(0)]: { machine: 'display.invalid', coreId: 'core-display' } });
+});
+
+test('resolves an enrolled alias that matches only an ssh target with via', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.setMachines([{ name: 'display.invalid', host: 'gateway.invalid', target: 'user@enrolled.invalid', via: true, id: 'core-display', state: 'connected' }]);
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toEqual({ [sid(0)]: { machine: 'display.invalid', coreId: 'core-display' } });
+});
+
+test('omits a home when one machine name and another host match its alias', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.setMachines([
+    { name: 'enrolled.invalid', host: 'first.invalid', target: 'first.invalid', via: false, id: 'core-first', state: 'connected' },
+    { name: 'second.invalid', host: 'enrolled.invalid', target: 'second.invalid', via: false, id: 'core-second', state: 'connected' },
+  ]);
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toBeUndefined();
+});
+
+test('normalizes an uppercase enrolled alias with a trailing dot', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished, { peerAlias: 'ENROLLED.INVALID.' });
+  f.setMachines([{ name: 'enrolled.invalid', host: 'display.invalid', target: 'display.invalid', via: false, id: 'core-display', state: 'connected' }]);
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toEqual({ [sid(0)]: { machine: 'enrolled.invalid', coreId: 'core-display' } });
 });
 
 test('ignores a stale fence and removes a home override after a committed return', async ({ onTestFinished }) => {

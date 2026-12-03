@@ -8,7 +8,7 @@ import { jobJournalRoot } from "@spider/herdr/jobs/store";
 import { resolveControlMachine } from "@spider/roam/commands";
 import type { RoamConfig } from "@spider/roam/contracts";
 import { parseV0Control } from "@spider/roam/relocate/cli";
-import { readManagedHome, sameManagedHome } from "@spider/roam/relocate/home";
+import { readExactHome, sameManagedHome } from "@spider/roam/relocate/home";
 import { inspectBackgroundScratch } from "@spider/roam/relocate/local-writers";
 import { requestV0Services, V0SessionCallError } from "@spider/roam/relocate/service";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
@@ -68,8 +68,18 @@ async function checkWork(catalog: Db, root: string, sessionId: SessionId) {
   }
 }
 
+type CheckedHome = { kind: "homed"; home: RunningHome } | { kind: "unhomed" };
+
+function sameCheckedHome(current: CheckedHome | null, expected: CheckedHome): boolean {
+  if (!current) return false;
+  return expected.kind === "unhomed" ? current.kind === "unhomed"
+    : current.kind === "homed" && sameManagedHome(current.home, expected.home);
+}
+
 type PendingMove = {
-  home: RunningHome;
+  checkedHome: CheckedHome;
+  sessionId: SessionId;
+  sourceMachine: MachineId;
   file: string;
   destinationMachine: MachineId;
   phase: "queued" | "ended" | "submitting";
@@ -83,25 +93,28 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
   const sessionMatches = (ctx: ExtensionContext, id: SessionId, file: string) =>
     ctx.sessionManager.getSessionId() === id && ctx.sessionManager.getSessionFile() === file;
 
-  async function check(config: RoamConfig, sessionId: SessionId, expected?: RunningHome) {
+  async function check(config: RoamConfig, sessionId: SessionId, expected?: CheckedHome) {
     let catalog: Db | undefined;
     try {
       catalog = readDb(join(root, "spider.db"));
       if (!catalog || !catalog.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND machine_id=? AND (store_key='global' OR store_key IS NULL)").get(config.machineId))
         return unavailable;
       const db = catalog;
-      const localHome = () => {
+      const localHome = (): CheckedHome | null => {
         const { kind, home: admitted } = inspectAdmission();
-        const home = readManagedHome(db, sessionId);
-        return kind === "ordinary" && home?.state === "running" && home.machineId === config.machineId &&
+        if (kind !== "ordinary") return null;
+        const record = readExactHome(db, sessionId);
+        if (record.kind === "absent") return admitted === null ? { kind: "unhomed" } : null;
+        const home = record.home;
+        return home?.state === "running" && home.machineId === config.machineId &&
           admitted?.sessionId === home.sessionId && admitted.machineId === home.machineId && admitted.epoch === home.epoch &&
-          admitted.moveId === home.moveId && "state" in admitted && admitted.state === "running" ? home : null;
+          admitted.moveId === home.moveId && "state" in admitted && admitted.state === "running" ? { kind: "homed", home } : null;
       };
-      const home = localHome();
-      if (!home || expected && !sameManagedHome(home, expected)) return expected ? homeChanged : notLocal;
+      const checkedHome = localHome();
+      if (!checkedHome || expected && !sameCheckedHome(checkedHome, expected)) return expected ? homeChanged : notLocal;
       const blocked = await checkWork(catalog, root, sessionId);
       if (blocked) return blocked;
-      return sameManagedHome(localHome(), home) ? { home } : homeChanged;
+      return sameCheckedHome(localHome(), checkedHome) ? { checkedHome } : homeChanged;
     } catch { return unavailable; }
     finally { catalog?.close(); }
   }
@@ -109,25 +122,24 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
   pi.on("session_start", reset);
   pi.on("session_shutdown", reset);
   pi.on("agent_end", (_event, ctx) => {
-    if (pending?.phase === "queued" && sessionMatches(ctx, pending.home.sessionId, pending.file)) pending.phase = "ended";
+    if (pending?.phase === "queued" && sessionMatches(ctx, pending.sessionId, pending.file)) pending.phase = "ended";
   });
   pi.on("before_agent_start", (_event, ctx) => {
-    if (pending?.phase !== "submitting" || !sessionMatches(ctx, pending.home.sessionId, pending.file)) return;
+    if (pending?.phase !== "submitting" || !sessionMatches(ctx, pending.sessionId, pending.file)) return;
     ctx.abort();
     warnMove(ctx, "This session is moving. Check spider roam status before starting more work.");
   });
   pi.on("agent_settled", async (event, ctx) => {
     const move = pending;
     if (!move || move.phase === "submitting") return;
-    const { home, file, destinationMachine } = move;
-    const { sessionId } = home;
+    const { checkedHome, sessionId, sourceMachine, file, destinationMachine } = move;
     if (event.aborted || move.phase !== "ended" || !sessionMatches(ctx, sessionId, file)) { pending = undefined; return; }
     move.phase = "submitting";
     const warn = (message: string) => { if (pending === move) warnMove(ctx, message); };
     try {
       const config = readLocalIdentity(root);
-      const checked = config.enabled && config.role === "hub" && config.machineId === home.machineId &&
-        resolveControlMachine(destinationMachine, config) === destinationMachine ? await check(config, sessionId, home) : homeChanged;
+      const checked = config.enabled && config.role === "hub" && config.machineId === sourceMachine &&
+        resolveControlMachine(destinationMachine, config) === destinationMachine ? await check(config, sessionId, checkedHome) : homeChanged;
       if (pending !== move) return;
       if ("error" in checked || !ctx.isIdle() || ctx.hasPendingMessages() || !sessionMatches(ctx, sessionId, file)) {
         warn("error" in checked ? checked.error : "Self-move cancelled because the session is no longer idle.");
@@ -175,7 +187,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     if (ticket !== generation || signal?.aborted || ctx.isIdle() || !sessionMatches(ctx, sessionId, file))
       return refusal("session-changed", "The session changed before the move could be queued.");
     if (pending) return refusal("move-already-requested", "A self-move is already queued or in progress.");
-    pending = { home: checked.home, file, destinationMachine, phase: "queued" };
+    pending = { checkedHome: checked.checkedHome, sessionId, sourceMachine: config.machineId, file, destinationMachine, phase: "queued" };
     return { text: `Move to ${control.machine} queued for after this turn.`, details: { queued: true, destinationMachine } };
   };
 }

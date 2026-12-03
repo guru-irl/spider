@@ -1,4 +1,6 @@
 import type { Db } from "@spider/db-core";
+import { compareHlc } from "@spider/db-core/roam/hlc";
+import type { Hlc } from "@spider/db-core/roam/types";
 import type { MemoryScope, MemoryRecord, AddMemoryInput } from "./types";
 import { firstThreatMessage } from "./scanner";
 import { assertWithinCap, DEFAULT_MEMORY_CHAR_CAP, memoryCharLength } from "./overflow";
@@ -90,15 +92,37 @@ export function listPending(db: Db, scope: MemoryScope): MemoryRecord[] {
   return rows.map((row) => mapRow(scope, row));
 }
 
-/** Origin of the winning row version, independent of the replicated memory body. */
+/** Origin of the recorded text. A local metadata write does not take ownership of it. */
 export function memoryOrigin(db: Db, scope: MemoryScope, uuid: string): string {
   // Read-only listings may still open stores from before roaming schema 14.
   if (Number(db.raw.pragma("user_version", { simple: true })) < 14) return "local";
-  const row = db.prepare(`SELECT origin_machine FROM roam_versions
-    WHERE entity = ? AND row_key = ? AND deleted = 0
-      AND origin_machine IS NOT (SELECT machine_id FROM roam_meta WHERE id = 1)`)
-    .get(tableFor(scope), uuid) as { origin_machine: string } | undefined;
-  return row?.origin_machine ?? "local";
+  const entity = tableFor(scope);
+  const version = db.prepare(`SELECT origin_machine, deleted,
+      (SELECT machine_id FROM roam_meta WHERE id = 1) AS local_machine
+    FROM roam_versions WHERE entity = ? AND row_key = ?`).get(entity, uuid) as
+    { origin_machine: string; local_machine: string | null; deleted: number } | undefined;
+  if (!version) return "local";
+  if (!version.deleted && version.origin_machine !== version.local_machine) return version.origin_machine;
+
+  // Receives append losing changes too. Replay only versions that won at the
+  // time, in store sequence order, and compare the exact text of winning puts.
+  // A local delete has no new text. An uncaptured write changes no ledger entry.
+  const changes = db.prepare(`SELECT hlc_ms AS ms, hlc_count AS count, origin_machine AS machine,
+      origin_stream AS stream, json_extract(body_json, '$.content') AS content
+    FROM roam_changes WHERE entity = ? AND row_key = ? ORDER BY seq`).iterate(entity, uuid) as
+    IterableIterator<Hlc & { content: string | null }>;
+  let winner: Hlc | undefined;
+  let text: string | null = null;
+  let origin = "local";
+  for (const change of changes) {
+    if (winner && compareHlc(change, winner) <= 0) continue;
+    winner = change;
+    if (change.content === null) continue;
+    if (change.machine !== version.local_machine) origin = change.machine;
+    else if (change.content !== text) origin = "local";
+    text = change.content;
+  }
+  return origin;
 }
 
 export type MemoryApprovalRequester = "agent" | "user";

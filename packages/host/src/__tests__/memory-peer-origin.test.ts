@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -10,7 +11,7 @@ import { validateBatch } from "@spider/db-core/roam/codec";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { addMemory, getMemory } from "@spider/memory";
+import { addMemory, getMemory, tagMemory } from "@spider/memory";
 import spiderExtension from "../extension";
 import { createHerdrDataSource } from "../herdr/data-source";
 import type { Owner } from "../../../herdr/src/contracts";
@@ -42,6 +43,13 @@ function hubFixture(cleanup: (fn: () => void) => void, enrolled = true) {
   return hub;
 }
 
+async function applyMemoryFrom(source: ReturnType<typeof createReplica>, hub: ReturnType<typeof createReplica>) {
+  const artifact = await exportBatch(source.db, { after: 0, targetBytes: 16_384, batchId: randomUUID() }, { encode: (_entity, body) => body });
+  const now = Date.now();
+  const batch = await validateBatch(artifact, { storeKey: hub.storeKey, senderMachine: PEER, senderStream: artifact.header.senderStream, now });
+  applyBatch(hub.db, batch, { hubMachine: HUB, now, sessionHome: () => null, effects: createReplicaEffects(() => {}) });
+}
+
 async function receiveMemory(hub: ReturnType<typeof createReplica>, cleanup: (fn: () => void) => void, scope: "global" | "repo" = "global") {
   const source = createReplica(scope, PEER);
   const table = scope === "global" ? "global_memory" : "memory";
@@ -50,10 +58,7 @@ async function receiveMemory(hub: ReturnType<typeof createReplica>, cleanup: (fn
   source.db.prepare(`UPDATE ${table} SET machine_id = ? WHERE uuid = ?`).run(HUB, uuid);
   enableMemoryCapture(source.db, source.storeKey);
   enableMemoryCapture(hub.db, hub.storeKey);
-  const artifact = await exportBatch(source.db, { after: 0, targetBytes: 16_384, batchId: "memory-origin" }, { encode: (_entity, body) => body });
-  const now = Date.now();
-  const batch = await validateBatch(artifact, { storeKey: hub.storeKey, senderMachine: PEER, senderStream: artifact.header.senderStream, now });
-  applyBatch(hub.db, batch, { hubMachine: HUB, now, sessionHome: () => null, effects: createReplicaEffects(() => {}) });
+  await applyMemoryFrom(source, hub);
   expect(hub.db.prepare(`SELECT machine_id, source, status FROM ${table} WHERE uuid = ?`).get(uuid))
     .toEqual({ machine_id: HUB, source: "user", status: "staged" });
   return uuid;
@@ -157,6 +162,62 @@ it("falls back to the recorded machine ID when the alias is unavailable", async 
   expect((await run("pending")).details).toMatchObject([{ uuid, origin: PEER }]);
   expect((await run("approve", uuid)).content[0]).toMatchObject({ text: expect.stringContaining(PEER) });
   expect(getMemory(hub.db, "global", uuid)?.status).toBe("staged");
+});
+
+it.for([
+  ["a tag edit", (hub: ReturnType<typeof createReplica>, uuid: string) => tagMemory(hub.db, uuid, null)],
+  ["a byte-identical content rewrite", (hub: ReturnType<typeof createReplica>, uuid: string) => {
+    hub.db.prepare("UPDATE global_memory SET content = ?, updated_at = created_at + 1 WHERE uuid = ?").run(CONTENT, uuid);
+  }],
+] as const)("keeps peer text in user approval after %s", async ([_edit, touch], { onTestFinished }) => {
+  const hub = hubFixture(onTestFinished);
+  const run = toolFixture(hub, onTestFinished);
+  const uuid = await receiveMemory(hub, onTestFinished);
+  touch(hub, uuid);
+  expect(hub.db.prepare("SELECT origin_machine FROM roam_versions WHERE entity = 'global_memory' AND row_key = ?").get(uuid))
+    .toEqual({ origin_machine: HUB });
+  const approval = await run("approve", uuid);
+  expect(approval.content[0]).toMatchObject({ text: expect.stringMatching(/^Error:.*box-a\.invalid.*ask the user/i) });
+  expect(getMemory(hub.db, "global", uuid)).toMatchObject({ status: "staged", content: CONTENT });
+  expect((await run("pending")).details).toMatchObject([{ uuid, origin: ALIAS }]);
+});
+
+it("ignores a losing version when finding the origin of unchanged peer text", async ({ onTestFinished }) => {
+  const hub = hubFixture(onTestFinished);
+  const run = toolFixture(hub, onTestFinished);
+  const older = createReplica("global", PEER);
+  onTestFinished(() => older.close());
+  const newer = createReplica("global", PEER);
+  onTestFinished(() => newer.close());
+  const { uuid } = addMemory(older.db, "global", { category: "convention", content: "Old fixture text." });
+  newer.db.prepare(`INSERT INTO global_memory (uuid, category, content, scope, status, source, created_at)
+    VALUES (?, 'convention', ?, 'global', 'active', 'user', 1)`).run(uuid, CONTENT);
+  // Pin the newer clock ahead of the older one without depending on which time
+  // SQLite samples while the two fixtures are being created.
+  enableMemoryCapture(older.db, older.storeKey);
+  newer.db.prepare("UPDATE roam_meta SET hlc_ms = ? WHERE id = 1")
+    .run(older.db.prepare("SELECT hlc_ms + 1 FROM roam_meta WHERE id = 1").pluck().get());
+  enableMemoryCapture(newer.db, newer.storeKey);
+  enableMemoryCapture(hub.db, hub.storeKey);
+  await applyMemoryFrom(newer, hub);
+  await applyMemoryFrom(older, hub);
+  expect(getMemory(hub.db, "global", uuid)).toMatchObject({ status: "staged", content: CONTENT });
+  tagMemory(hub.db, uuid, HUB);
+  expect((await run("approve", uuid)).isError).toBe(true);
+  expect((await run("pending")).details).toMatchObject([{ uuid, origin: ALIAS }]);
+});
+
+it("keeps approval with the user for a text edit that capture did not record", async ({ onTestFinished }) => {
+  const hub = hubFixture(onTestFinished);
+  const run = toolFixture(hub, onTestFinished);
+  const uuid = await receiveMemory(hub, onTestFinished);
+  hub.db.prepare("UPDATE roam_meta SET capture_enabled = 0 WHERE id = 1").run();
+  const edited = "Use short labels for fixtures.";
+  hub.db.prepare("UPDATE global_memory SET content = ? WHERE uuid = ?").run(edited, uuid);
+  const approval = await run("approve", uuid);
+  expect(approval.content[0]).toMatchObject({ text: expect.stringMatching(/^Error:.*box-a\.invalid.*ask the user/i) });
+  expect(getMemory(hub.db, "global", uuid)).toMatchObject({ status: "staged", content: edited });
+  expect((await run("pending")).details).toMatchObject([{ uuid, origin: ALIAS }]);
 });
 
 it("keeps local approvals unchanged, including after the hub edits a received row", async ({ onTestFinished }) => {

@@ -256,6 +256,34 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
   }
 }
 
+it('keeps machine order during a failed list read and updates it on recovery', async ({ onTestFinished }) => {
+  const test = fixture('0.1.18', { presented: true });
+  onTestFinished(() => test.view.close());
+  const frame = () => {
+    const root = test.view.render(test.cx);
+    const dot = byId(root, 'machine-dot-remote:box-4.invalid')!;
+    return {
+      headings: all(root).map(node => node.id).filter(id => id?.startsWith('machine:')),
+      color: call(dot, 'bg'),
+      status: call(dot, 'tooltip'),
+      reconnect: Boolean(byId(root, 'machine-reconnect-box-4.invalid')),
+    };
+  };
+  const connectedOrder = ['machine:', 'machine:box-1.invalid', 'machine:box-4.invalid', 'machine:box-2.invalid', 'machine:box-3.invalid', 'machine:box-5.invalid'];
+  const nameOrder = ['machine:', 'machine:box-1.invalid', 'machine:box-2.invalid', 'machine:box-3.invalid', 'machine:box-4.invalid', 'machine:box-5.invalid'];
+  await test.ready();
+  expect(frame()).toEqual({ headings: connectedOrder, color: [palette.ansi2], status: ['connected'], reconnect: false });
+
+  test.failRemote();
+  await test.ready();
+  expect.soft(frame()).toEqual({ headings: connectedOrder, color: [palette.dim], status: ['unknown'], reconnect: false });
+
+  test.failRemote(false);
+  test.inventory.find(machine => machine.name === 'box-4.invalid')!.state = 'disconnected';
+  await test.ready();
+  expect(frame()).toEqual({ headings: nameOrder, color: [palette.dim], status: ['disconnected'], reconnect: true });
+});
+
 it('0.1.16: keeps a viewed Done agent in priority order until it is left', () => {
   const test = fixture('0.1.16', { presented: true });
   test.state.set('agents.sort', 'priority');

@@ -769,7 +769,19 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     files.push({ path: layoutPath, bytes: Buffer.from(JSON.stringify(layout, null, 2)), observedTargetHash: installedLayout.hash });
     files.push(...await railFiles(request.config.app.home));
     for (const font of fonts.files) files.push({ path: join(request.config.app.home, 'fonts', font.fileName), bytes: font.bytes });
-    for (const copy of context.modProps.filter(copy => !['spider-toast', rail].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(patches.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(copy.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(copy.directory, 'shared', name), bytes: await readFile(join(assets, 'shared', name)) });
+    // Self-contained mods can already have a copy of a shared module.
+    const stagedByPath = new Map(files.map(file => [resolve(file.path), file.bytes]));
+    for (const copy of context.modProps.filter(copy => !['spider-toast', rail].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(patches.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(copy.props.modId) ? ['pane-service-state.js'] : [])]) {
+      const path = resolve(copy.directory, 'shared', name);
+      const bytes = await readFile(join(assets, 'shared', name));
+      const staged = stagedByPath.get(path);
+      if (staged) {
+        if (!staged.equals(bytes)) throw new HerdrError('duplicate-install-path', `Conflicting staged bytes: ${path}`);
+        continue;
+      }
+      stagedByPath.set(path, bytes);
+      files.push({ path, bytes });
+    }
     const mods = join(request.config.app.home, 'mods');
     const panel = (await panelFiles(appVersion, Boolean(patches.crossMachine))).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes }));
     for (const [kind, records] of Object.entries(additional) as [LookModKind, readonly LookPatch[]][]) {

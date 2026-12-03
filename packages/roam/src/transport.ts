@@ -27,6 +27,10 @@ type CoreObservation = CoreFence;
 interface Resolved { peer: Peer; core: CoreObservation; invalidated?: 'core-changed' | 'peer-invalidated' }
 type Route = { kind: 'enrolled'; peer: Peer } | { kind: 'bootstrap'; peer: BootstrapPeer };
 
+function lowPriorityNode(node: string, ...args: string[]): string[] {
+  return ['nice', '-n', '19', 'ionice', '-c3', node, ...args];
+}
+
 function coreChanged(): HerdrError & { retryable: true } {
   return Object.assign(new HerdrError('core-changed', 'Herdr core identity changed; resolve the peer again'), { retryable: true as const });
 }
@@ -304,7 +308,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         if (expectedCore && !sameCore(core, expectedCore)) throw coreChanged();
         const stdin = Buffer.from(JSON.stringify({ ...request, coreId: core.remote }));
         if (stdin.length > 300_000) throw new HerdrError('invalid-bootstrap-request', 'Invalid bootstrap probe request');
-        const bytes = await client.exec(target.alias, [target.node, '-e', BOOTSTRAP_SCRIPT],
+        const bytes = await client.exec(target.alias, lowPriorityNode(target.node, '-e', BOOTSTRAP_SCRIPT),
           { timeoutMs: remainingMs, maxBytes: Math.min(maxBytes, 64 * 1024), stdin, signal });
         const inventory = parseBootstrapInventory(bytes, target, checks.length, coreUnit);
         if (legacyHome === undefined) return inventory;
@@ -414,7 +418,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       if (!approved) throw new HerdrError('consent-required', 'Provisioning consent must be recorded before installation');
       try {
         return (await bracket({ kind: 'enrolled', peer: state.peer }, state, DEFAULT_LIMITS.launchMs, signal =>
-          client.run(state.peer.alias, [state.peer.node, '--input-type=module', '-e', getProvisionRemoteScript(), requestFile],
+          client.run(state.peer.alias, lowPriorityNode(state.peer.node, '--input-type=module', '-e', getProvisionRemoteScript(), requestFile),
             { 'spider.operation': operationId, 'spider.machine': state.peer.machineId }, { signal }))).value;
       } catch (error) {
         if (error instanceof UnsupportedProvisioningNodeError) throw error;
@@ -457,7 +461,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
           catch { throw new HerdrError('invalid-provision-request', 'Invalid provisioning request'); }
           try {
             if (stdin.length > 2 * 1024 * 1024) throw new HerdrError('invalid-provision-request', 'Provisioning request is too large');
-            return await client.exec(state.peer.alias, [state.peer.node, '--input-type=module', '-e', getProvisionRemoteScript()],
+            return await client.exec(state.peer.alias, lowPriorityNode(state.peer.node, '--input-type=module', '-e', getProvisionRemoteScript()),
               { timeoutMs: remainingMs, maxBytes: request.action === 'agent-private-modes' ? 2 * 1024 * 1024 : 64 * 1024, stdin, signal });
           } finally { stdin.fill(0); }
         });

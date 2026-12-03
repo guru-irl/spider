@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { DEFAULT_LIMITS } from "../contracts";
@@ -268,6 +268,37 @@ interface Fixture {
   ports: WorkspaceImportPorts; calls: string[][];
   setRepository(value: string | null): void; setPrevious(value: WorkspaceSnapshot | null): void; setArtifact(value: string | null, id?: string): void;
 }
+// Templates are finished before their first copy and never change afterwards.
+// Cache the directory walk, not files: Git may replace any entry in a copy.
+type TemplateEntry = { path: string; directoryMode: number | null };
+const templateEntries = new Map<string, TemplateEntry[]>();
+function copyTemplate(name: string, destination: string): void {
+  const source = join(templateRoot, name);
+  let entries = templateEntries.get(name);
+  if (!entries) {
+    const planned: TemplateEntry[] = [];
+    function walk(path: string) {
+      const file = join(source, path), stat = lstatSync(file);
+      if (stat.isFile()) { planned.push({ path, directoryMode: null }); return; }
+      if (!stat.isDirectory()) throw new Error("Unexpected workspace template entry");
+      planned.push({ path, directoryMode: stat.mode & 0o7777 });
+      for (const child of readdirSync(file)) walk(join(path, child));
+    }
+    walk("");
+    entries = planned;
+    templateEntries.set(name, entries);
+  }
+  const mask = process.umask();
+  for (const { path, directoryMode } of entries) {
+    const target = join(destination, path);
+    if (directoryMode === null) copyFileSync(join(source, path), target, constants.COPYFILE_FICLONE);
+    else {
+      mkdirSync(target, { mode: directoryMode });
+      if (directoryMode & mask) chmodSync(target, directoryMode);
+    }
+  }
+}
+
 function fixture(state: "base" | "prepared" | "completed-unrecorded" | "working-applied" | "sparse-prepared" | "sparse-unrecorded" = "base"): Fixture {
   const root = mkdtempSync(join(dirname(scratchDbPath("workspace-import")), "workspace-import-"));
   roots.push(root);
@@ -275,7 +306,7 @@ function fixture(state: "base" | "prepared" | "completed-unrecorded" | "working-
   for (const name of ["source", "origin.git", "destination", "unrelated", "received.bundle"]) {
     const templateName = name !== "destination" || state === "base" ? name : state === "sparse-prepared" || state === "sparse-unrecorded" ? "sparse-prepared-destination" :
       state === "working-applied" ? "working-applied-destination" : "prepared-destination";
-    cpSync(join(templateRoot, templateName), join(root, name), { recursive: true });
+    copyTemplate(templateName, join(root, name));
   }
   for (const checkout of [destination, unrelated]) {
     const config = join(checkout, ".git", "config");

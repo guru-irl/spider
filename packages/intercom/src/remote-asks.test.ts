@@ -325,6 +325,23 @@ it.each([["ID", remote.id], ["name", remote.name!]])("keeps a remote ask pending
   expect((await f.execute({ action: "pending" })).content[0].text).toContain("remote-question");
 });
 
+it("infers a send's reply only from the remote session the send resolved to", async () => {
+  const f = await fixture();
+  f.client.emit("message", remote, received("remote-question", true));
+  f.handlers.get("turn_end")({}, f.ctx);
+  // Same session ID and name on another machine.
+  state.sessions.push({ ...remote, machineId: "machine-3", machineAlias: "box-2.invalid", activationEpoch: "remote-2", endpointEpoch: "remote-2" });
+  const sent: { to: string; replyTo?: string }[] = [];
+  f.client.on("send", (to: string, options: { replyTo?: string }) => sent.push({ to, replyTo: options.replyTo }));
+  const other = await f.execute({ action: "send", to: "box-2.invalid/helper", message: "Fixture note" });
+  expect(other.content[0].text).toBe("Message sent to box-2.invalid/helper");
+  expect(sent).toEqual([{ to: remote.id, replyTo: undefined }]);
+  expect((await f.execute({ action: "pending" })).content[0].text).toContain("remote-question");
+  const asker = await f.execute({ action: "send", to: "box-1.invalid/helper", message: "Fixture answer" });
+  expect(asker.content[0].text).toBe("Reply sent to box-1.invalid/helper (inferred from pending ask)");
+  expect(sent[1]).toEqual({ to: remote.id, replyTo: "remote-question" });
+});
+
 it("replies to a new ask after answering the initiating ask in the same run", async () => {
   const f = await fixture();
   const localSender = { id: "local-peer", name: "reviewer", cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 };

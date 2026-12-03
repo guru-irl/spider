@@ -1,5 +1,6 @@
 /// <reference lib="es2024.string" />
-import { hasIntercomInvisibleCharacters } from "./terminal-text.js";
+// Extensionless like broker/protocol.ts: roam test children load this source with a resolver that adds .ts.
+import { hasIntercomInvisibleCharacters } from "./terminal-text";
 
 // Keep the v0 bounds and add the link's Unicode safety rules.
 export function identifier(value: unknown, limit = 256): value is string {

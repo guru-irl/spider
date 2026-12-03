@@ -365,7 +365,7 @@ export const SPIDER_PARAMETERS = {
     code: { type: "string", description: "Code to run for action 'exec'/'exec_file'." },
     language: { type: "string", description: "Language for action 'exec' (javascript, shell, python, ruby, go, rust, php, perl, r, elixir, csharp, typescript)." },
     timeout: { type: "number", description: "Max execution time in ms for action 'exec'/'exec_file'." },
-    background: { type: "boolean", description: "Capture stdout and stderr in durable files from launch. If `timeout` elapses while the process runs, detach with exitCode:null and return log and receipt paths. For remote jobs with `on`, a spider.job_done notice arrives in this session when the job ends; do not poll. Local jobs do not send this notice. Without `timeout`, wait for the real exit." },
+    background: { type: "boolean", description: "Capture stdout and stderr in durable files from launch. If `timeout` elapses while the process runs, detach with exitCode:null and return log and receipt paths. For remote jobs with `on`, a spider.job_done notice arrives in this session when the job ends; do not poll. Local jobs do not send this notice. Without `timeout`, wait for the real exit. Stopping a foreground command (Escape, timeout, or the output cap) stops its descendants, including those in a new session, so use `background: true` for long-lived servers." },
     commands: {
       type: "array",
       description: "Batch commands for action 'batch': each runs sequentially. Give each {language, code} (+ optional timeout).",

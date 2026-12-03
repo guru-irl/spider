@@ -30,7 +30,6 @@ import { homedir, userInfo } from "node:os";
 import { isAbsolute, join, posix } from "node:path";
 import { roamingCliEntry } from "./package-layout";
 import { inspectLocalConsumers, isPendingLaunchDiagnostic, localHubServiceDiagnostics, localPendingMoveDiagnostics, localPendingLaunchDiagnostics, localStoreInventoryDiagnostics, localHostingWarningDiagnostics, localMoveSetupDiagnostics, localPublicationDiagnostics, localPrivateTransferDiagnostics, runLocalDoctor, runLocalStatus } from "./local-diagnostics";
-import { inspectLegacyUpgrade, legacyUpgradeDiagnostic } from "./legacy-upgrade";
 import { parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { mapRepository, RepoMapDirectoryError } from "@spider/db-core/roam/repo-map";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
@@ -594,7 +593,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         const earlyWarnings = warnings?.filter(row => row.count < 3) ?? [];
         value = { ...observation, ...(warnings ? { warnings: warnings.filter(row => row.count === 3) } : {}),
           ...(earlyWarnings.length ? { earlyWarnings } : {}) };
-      } else value = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectUpgrade: true, inspectIntercomDoctor: true,
+      } else value = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectCutover: true, inspectIntercomDoctor: true,
         intercomDoctor: options?.intercomDoctor, hubLaunchd: options?.v0?.lifecycle?.launchd });
       io.out(`${JSON.stringify({ version: 1, machineId: config.machineId, kind: argv[2], value })}\n`);
       return 0;
@@ -754,19 +753,19 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   }
   if (argv[0] === "roam" && argv[1] === "status") {
     try {
-      const identity = existsSync(join(root, "roam", "config.json")) ? readLocalIdentity(root) : null;
-      if (!identity && (await inspectLegacyUpgrade(root)).status !== "legacy-upgrade-ready") throw new Error("Roaming identity unavailable");
+      const identity = lstatSync(join(root, "roam", "config.json"), { throwIfNoEntry: false }) ? readLocalIdentity(root) : null;
       // A session-scoped status reads only the global store, so it stays fast however many project stores exist.
       const scope = argv[2] !== undefined && argv[2] !== "--json" ? argv[2] : undefined;
       const status = runLocalStatus({ root, ...(scope === undefined ? {} : { sessionId: scope }) });
       if (jsonOutput) {
-        const local = identity ? { role: identity.role, hubMachineId: identity.hubMachineId } : {};
+        const local = identity ? { role: identity.role, hubMachineId: identity.hubMachineId } : { reason: "roaming-not-set-up" };
         io.out(`${JSON.stringify({ ...status, ...local, ...(status.enabled ? { code: 0, reason: "status-complete", operationId: "", home: null, epoch: null, repairCommand: null } : {}) })}\n`);
       }
       else {
         const number = (value: number | null) => value === null ? "unknown" : String(value);
         const timestamp = (value: number | null) => value === null ? "unknown" : new Date(value).toISOString();
-        io.out(`Roaming is ${status.enabled ? "enabled" : "disabled"}. Status is cached${status.complete ? "" : " and incomplete or unavailable"}.\n`);
+        const state = identity ? (status.enabled ? "enabled" : "disabled") : "not set up";
+        io.out(`Roaming is ${state}. Status is cached${status.complete ? "" : " and incomplete or unavailable"}.\n`);
         for (const home of status.homes) io.out(`Home ${clean(home.sessionId)}: ${clean(home.machineId)} (epoch ${home.epoch}).\n`);
         for (const session of status.sessions) io.out(sessionStatusText(session));
         for (const session of status.homeConflicts) io.out(`Home conflict: ${clean(session)}.\n`);
@@ -791,30 +790,32 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (argv[0] === "roam" && argv[1] === "doctor") {
     try {
       if (argv.length === 2) {
-        let config: ReturnType<typeof readLocalIdentity> | undefined;
+        if (!lstatSync(join(root, "roam", "config.json"), { throwIfNoEntry: false })) {
+          if (jsonOutput) io.out(`${JSON.stringify(outcome(0, "roaming-not-set-up", { enabled: false, diagnostics: [], consumers: [] }))}\n`);
+          else io.out("Roaming is not set up.\n");
+          return 0;
+        }
+        let config: ReturnType<typeof readLocalIdentity>;
         try { config = readLocalIdentity(root); }
-        catch { /* The inventory distinguishes an unconfigured root from unreadable legacy evidence. */ }
-        if (!config || !config.enabled) {
-          const inventory = await inspectLegacyUpgrade(root), diagnostic = legacyUpgradeDiagnostic(inventory);
-          if (!config && inventory.status !== "legacy-upgrade-ready") {
-            if (jsonOutput) io.out(`${JSON.stringify({ ...outcome(1, inventory.status), value: { enabled: null, diagnostics: [diagnostic], consumers: [] } })}\n`);
-            else io.out(`${clean(diagnostic.reason)}\n`);
-            return 1;
-          }
-          const rows: Awaited<ReturnType<typeof peerEnabledDiagnostics>> = [diagnostic];
-          if (config?.role === "hub" && config.peers.length) {
+        catch {
+          const reason = "Cannot read the local roaming configuration or machine identity. No data was changed.";
+          const diagnostic = { severity: "block", reason, repairCommand: null };
+          if (jsonOutput) io.out(`${JSON.stringify(outcome(1, "roaming-config-unavailable", { enabled: null, diagnostics: [diagnostic], consumers: [] }))}\n`);
+          else io.out(`${reason}\n`);
+          return 1;
+        }
+        if (!config.enabled) {
+          const rows: Awaited<ReturnType<typeof peerEnabledDiagnostics>> = [];
+          if (config.role === "hub" && config.peers.length) {
             try {
               const herdr = loadHerdrConfig(root), transport = createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers });
               rows.push(...await peerEnabledDiagnostics(config, transport));
             } catch { rows.push(...config.peers.map(peer => ({ reason: `peer-enabled-unavailable:${peer.machineId}`, severity: "warning" as const, repairCommand: "spider roam doctor" }))); }
           }
-          if (config) {
-            rows.push(...localStoreInventoryDiagnostics(root));
-            rows.push(...await localPendingLaunchDiagnostics({ root, machineId: config.machineId }));
-          }
+          rows.push(...localStoreInventoryDiagnostics(root), ...await localPendingLaunchDiagnostics({ root, machineId: config.machineId }));
           rows.push(...localHostingWarningDiagnostics(root), ...localMoveSetupDiagnostics(root), ...await localPublicationDiagnostics(root));
-          if (config?.role === "hub") rows.push(...localHubServiceDiagnostics(root, options?.v0?.lifecycle?.launchd), ...localPendingMoveDiagnostics(root));
-          if (config?.role === "box") {
+          if (config.role === "hub") rows.push(...localHubServiceDiagnostics(root, options?.v0?.lifecycle?.launchd), ...localPendingMoveDiagnostics(root));
+          if (config.role === "box") {
             rows.push(...corePinDiagnostics(inspectSupervisorCorePin(root, process.env), config.machineId));
             rows.push({ severity: "info", reason: `Recorded core unit ${config.coreUnit ?? "unavailable"} (diagnostic only).`, repairCommand: null });
           }
@@ -822,13 +823,13 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
           if (jsonOutput) io.out(`${JSON.stringify({ ...outcome(code, code ? "doctor-blocked" : "roaming-disabled"), value: { enabled: false, diagnostics: rows, consumers: [] } })}\n`);
           else {
             io.out(`${MOVE_REFUSAL_MESSAGES["roaming-disabled"]}\n`);
-            for (const row of rows) if (config || !row.reason.startsWith("legacy-upgrade-ready:")) io.out(`${clean(corePinDiagnosticText(row.reason))}\n`);
+            for (const row of rows) io.out(`${clean(corePinDiagnosticText(row.reason))}\n`);
           }
           return code;
         }
       }
       let report: Awaited<ReturnType<typeof runLocalDoctor>>;
-      if (argv.length === 2) report = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectUpgrade: true, inspectIntercomDoctor: true,
+      if (argv.length === 2) report = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectCutover: true, inspectIntercomDoctor: true,
         publicV0: true, intercomDoctor: options?.intercomDoctor, hubLaunchd: options?.v0?.lifecycle?.launchd });
       else {
         let config: ReturnType<typeof readLocalIdentity>;
@@ -843,7 +844,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         const herdr = loadHerdrConfig(root);
         report = await remoteDoctor(createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers }), peer, config);
         report = { ...report, consumers: report.enabled ? report.consumers : [], diagnostics: [
-          ...(report.enabled ? report.diagnostics : report.diagnostics.filter(row => row.reason.startsWith("legacy-upgrade-") ||
+          ...report.diagnostics.filter(row => !row.reason.startsWith("legacy-upgrade-") && (report.enabled ||
             row.reason.startsWith("core-pin-") || row.reason.startsWith("store-") || isPendingLaunchDiagnostic(row) ||
             isMoveSetupDiagnostic(row) || row.severity === "info" || row.severity === "warning" && row.code === HOSTING_WARNING_CODE)),
           ...(report.enabled !== config.enabled ? [{ reason: `peer-enabled-mismatch:${peer.machineId}`, severity: "warning" as const,

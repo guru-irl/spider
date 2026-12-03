@@ -442,6 +442,9 @@ const invalidTargetLabels = [
   { kind: "zero-width space", value: "a\u200bb.invalid" },
   { kind: "leading space", value: " fern.invalid" },
   { kind: "braille blank", value: "\u2800" },
+  { kind: "joiner only", value: "\u200d" },
+  { kind: "non-joiner and selector only", value: "\u200c\ufe0f" },
+  { kind: "text selector only", value: "\ufe0e" },
 ];
 for (const field of ["name", "machine"] as const) {
   it.each(invalidTargetLabels)(`leaves the legacy receipt alone for ${field} with $kind`, ({ value }) => {

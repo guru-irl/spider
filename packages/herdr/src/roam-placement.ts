@@ -97,13 +97,14 @@ export async function rememberRoamSlot(stateRoot: string, session: string, slot:
 
 /** Restore a verified Mac tab. An outbound proxy may replace a tab lost with its native pane. */
 export function selectRoamArrivalSlot(state: PlacementState, session: SessionId, previous: PanePresentation | null,
-  spaces: readonly AppSpaceInfo[], held: PaneSlot | null, recreateTab: boolean): PaneSlot | null {
+  spaces: readonly AppSpaceInfo[], held: PaneSlot | null, outboundProxy: boolean): PaneSlot | null {
   const saved = (previous?.slot?.pane ? previous.slot : null) ?? state.slots.find(row => row.session === session) ?? held;
   if (!saved) return null;
   const local = spaces.filter(space => space.machine === null && space.id === saved.space);
   if (local.length !== 1) return null;
   const matchingTabs = spaces.flatMap(space => space.tabs.filter(tab => tab.id === saved.tab).map(tab => ({ space, tab })));
-  if (matchingTabs.length === 0 && recreateTab) return { space: local[0].id, tab: saved.tab as TabId, pane: null };
+  const lostWithNativePane = outboundProxy && previous?.mode === 'native' && previous.visibility === 'visible' && saved === previous.slot;
+  if (matchingTabs.length === 0 && lostWithNativePane) return { space: local[0].id, tab: saved.tab as TabId, pane: null };
   return matchingTabs.length === 1 && matchingTabs[0].space === local[0] ? { space: local[0].id, tab: matchingTabs[0].tab.id, pane: null } : null;
 }
 

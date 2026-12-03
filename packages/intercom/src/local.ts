@@ -48,6 +48,16 @@ const V0_TEXT_TOO_LARGE = `Remote intercom text is too large. Use at most ${V0_T
 function v0TextLimitError() {
   return { content: [{ type: "text" as const, text: V0_TEXT_TOO_LARGE }], details: { error: true, code: "invalid" } };
 }
+
+const REMOTE_UNSUPPORTED_OPTIONS = ["cwd", "attachments", "replyTo", "supersedes", "retryOf", "messageId", "openProjectPaneIfMissing", "focus"] as const;
+function remoteOptionsRefusal(params: Partial<Record<typeof REMOTE_UNSUPPORTED_OPTIONS[number], unknown>>) {
+  const unsupported = REMOTE_UNSUPPORTED_OPTIONS.filter(option => params[option] !== undefined);
+  if (unsupported.length === 0) return undefined;
+  const replyAdvice = unsupported.includes("replyTo")
+    ? " Omit replyTo for a fresh remote send. To reply to an ask, use the reply action with the ask's message ID." : "";
+  return { content: [{ type: "text" as const, text: `Remote intercom supports text only; unsupported options: ${unsupported.join(", ")}.${replyAdvice}` }],
+    details: { error: true, code: "unsupported" } };
+}
 const V0_REFUSAL_TEXT: Record<V0Code, string> = {
   moving: "Session is moving. Retry after it settles.",
   offline: "Session is not connected. No message was queued.",
@@ -2764,8 +2774,6 @@ Usage:
       const messageId = params.messageId?.trim() || undefined;
       const supersedes = params.supersedes?.trim() || undefined;
       const retryOf = params.retryOf?.trim() || undefined;
-      const unsupportedV0Options = cwd !== undefined || attachments !== undefined || params.replyTo !== undefined || params.supersedes !== undefined ||
-        params.retryOf !== undefined || params.messageId !== undefined || openProjectPaneIfMissing !== undefined || focus !== undefined;
 
       switch (action) {
         case "list": {
@@ -2930,12 +2938,8 @@ Usage:
                 if (!link && from.v0HomeEpoch === undefined) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
                 }
-                if (unsupportedV0Options) {
-                  const text = params.replyTo !== undefined
-                    ? "Omit replyTo for a remote send. To reply to an ask, use the reply action with the ask's message ID."
-                    : "Remote intercom sends support text only; cwd, attachments, retry, and pane options are unavailable.";
-                  return { content: [{ type: "text", text }], details: { error: true, code: "unsupported" } };
-                }
+                const unsupported = remoteOptionsRefusal(params);
+                if (unsupported) return unsupported;
                 if (!v0TextFits(message)) return v0TextLimitError();
                 if (confirmSend && !(await ctx.ui.confirm("Send message", `Send to "${plan.label}":\n\n${message}${attachmentText}`))) {
                   return { content: [{ type: "text", text: "Message cancelled by user" }], details: {} };
@@ -3127,10 +3131,8 @@ Usage:
                 if (!link && from.v0HomeEpoch === undefined) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
                 }
-                if (unsupportedV0Options) {
-                  return { content: [{ type: "text", text: "Remote intercom supports text only; cwd, attachments, reply, retry, and pane options are unavailable." }],
-                    details: { error: true, code: "unsupported" } };
-                }
+                const unsupported = remoteOptionsRefusal(params);
+                if (unsupported) return unsupported;
                 if (!v0TextFits(message)) return v0TextLimitError();
                 if (config.confirmSend && ctx.hasUI && !(await ctx.ui.confirm("Send message", `Send to "${plan.label}":\n\n${message}`))) {
                   return { content: [{ type: "text", text: "Message cancelled by user" }], details: {} };
@@ -3317,7 +3319,9 @@ Usage:
               };
             }
             if (link && target.from.remote && !target.message.expectsReply && !target.message.linkAsk && !target.message.v0RelayAsk) {
-              return { content: [{ type: "text", text: "The original message was sent without an ask. Use a fresh remote send without replyTo." }],
+              const pendingAdvice = !replyTo && replyTracker.listPending().length > 0
+                ? "\nTo answer a pending ask, pass its message ID in replyTo." : "";
+              return { content: [{ type: "text", text: `Message ${JSON.stringify(target.message.id)} was sent without an ask. Use a fresh remote send without replyTo.${pendingAdvice}` }],
                 details: { error: true, code: "unsupported" } };
             }
             const generation = runtimeGeneration;

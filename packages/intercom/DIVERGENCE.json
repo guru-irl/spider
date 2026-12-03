@@ -125,7 +125,7 @@
     {
       "path": "local.ts",
       "task": "3.6f",
-      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Explain that a negotiated plain send has no reply grant and takes a fresh send without replyTo. Show the qualified sender address in negotiated remote prompts without changing local messages.",
+      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages.",
       "upstreamHash": "b99325cd8cb80b4ed41ac4f1427791eb1df916a303ba5ce5b35197eba8972f1c"
     },
     {
@@ -161,7 +161,7 @@
     {
       "path": "reply-tracker.ts",
       "task": "3.6d",
-      "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue.",
+      "reason": "Retain explicit reply threads after a live waiter expires. Infer replies from the observed prompt rather than the delivery queue. Match a remote sender's full machine and session address on explicit replies.",
       "upstreamHash": "3782886bdb143ae11bbf68c87803153078d66d321858cc4d53c4e39b9704dbc2"
     },
     {

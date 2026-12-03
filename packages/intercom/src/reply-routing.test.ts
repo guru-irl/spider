@@ -1,7 +1,7 @@
 import test from "./test-support.js";
 import assert from "node:assert/strict";
 import { ReplyTracker } from "./reply-tracker.js";
-import type { Message, SessionInfo } from "./types.js";
+import type { Message, RemoteSessionInfo, SessionInfo } from "./types.js";
 
 function createSession(id: string, name: string): SessionInfo {
   return {
@@ -23,6 +23,22 @@ function createMessage(id: string, text: string, expectsReply = true): Message {
     content: { text },
   };
 }
+
+test("an explicit reply accepts the printed remote sender address", () => {
+  const tracker = new ReplyTracker();
+  const from: RemoteSessionInfo = {
+    remote: true, id: "logical-peer", address: { sessionId: "peer/session id", scopeId: null },
+    machineId: "11111111-1111-4111-8111-111111111111", machineAlias: "box.invalid", homeEpoch: 1,
+    activationEpoch: "activation", endpointEpoch: "endpoint", name: "helper", cwd: "/workspace",
+    model: "test-model", startedAt: 1, lastActivity: 1,
+  };
+  tracker.recordIncomingMessage(from, createMessage("ask-1", "Question"), 1000);
+
+  const address = "11111111-1111-4111-8111-111111111111/peer%2Fsession%20id";
+  assert.equal(tracker.resolveReplyTarget({ to: address, replyTo: "ask-1" }, 1001).from.id, "logical-peer");
+  assert.throws(() => tracker.resolveReplyTarget({ to: "other/peer%2Fsession%20id", replyTo: "ask-1" }, 1001), /is not from/);
+  assert.throws(() => tracker.resolveReplyTarget({ to: "11111111-1111-4111-8111-111111111111/other", replyTo: "ask-1" }, 1001), /is not from/);
+});
 
 test("reply ignores answered asks when selecting the next message in the same run", () => {
   const tracker = new ReplyTracker();

@@ -354,10 +354,16 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     }
     const value = result.information || result.issues ? { information: result.information, issues: result.issues } : null;
     const message = result.message.split("\n").map(clean).join("\n");
-    // In-process callers can capture the local text without widening the public JSON outcome.
-    if (json && result.code !== 0) io.diagnostic?.(message);
-    return emitOutcome(io, { ...outcome(result.code, result.reason, value),
-      ...(result.repairCommand ? { repairCommand: result.repairCommand } : {}) }, json, `${message}\n`);
+    const response = { ...outcome(result.code, result.reason, value),
+      ...(result.repairCommand ? { repairCommand: result.repairCommand } : {}) };
+    if (json && result.code !== 0) {
+      io.diagnostic?.(message);
+      if (argv[1] === "enable") {
+        io.out(`${JSON.stringify({ ...safeControlOutcome(response), message: message.slice(0, 4096) })}\n`);
+        return result.code;
+      }
+    }
+    return emitOutcome(io, response, json, `${message}\n`);
   }
   if (argv[0] === "roam" && (argv[1] === "stop" || argv[1] === "start")) {
     const { json, control } = parseSessionAction(argv);

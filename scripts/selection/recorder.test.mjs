@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 
+import { readKernelTrace } from './kernel-trace.mjs';
 import { buildSelectionMap } from './map.mjs';
 import { reduce } from './reduce.mjs';
 import { selectTests } from './select.mjs';
@@ -836,6 +837,201 @@ test('recovers the tracked directory from a split getdents64 call', t => {
   });
   assert.deepEqual(records[id].reads, ['packages/example/src/native.txt']);
   assert.equal(records[id].incomplete, false);
+});
+
+test('a missing file-open entry makes every test incomplete in the shard JSON', t => {
+  const other = 'packages/example/src/other.test.ts';
+  const resumed = '4 <... openat resumed>) = 3';
+  const shard = fixtureRecords(t, {
+    results: [{ name: id }, { name: other }],
+    snapshots: [
+      { test: id, worker: true, pid: 3, ended: true, cpuMs: 1, paths: [] },
+      { test: other, worker: true, pid: 5, ended: true, cpuMs: 1, paths: [] },
+    ],
+    trackedInputs: ['native.txt', 'other.txt'],
+    kernelStatus: 0,
+    kernelTrace: `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+1 clone(child_stack=NULL, flags=SIGCHLD) = 5
+3 clone(child_stack=NULL, flags=SIGCHLD) = 4
+${resumed}
+4 openat(AT_FDCWD, "native.txt", O_RDONLY <unfinished ...>
+5 openat(AT_FDCWD, "other.txt", O_RDONLY) = 3<$ROOT/other.txt>
+4 <... openat resumed>) = 3<$ROOT/native.txt>
+4 +++ exited with 0 +++
+3 +++ exited with 0 +++
+5 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`,
+  });
+  const record = JSON.parse(JSON.stringify(shard));
+  assert.equal(record.stats.kernelTrace, 'unpaired syscall');
+  assert.deepEqual(record.stats.kernelLifecycle, {
+    unpairedSyscalls: [{ pid: 4, lineNumber: 4, name: 'openat' }],
+    unpairedCount: 1,
+  });
+  for (const name of [id, other]) {
+    assert.equal(record.records[name].incomplete, true);
+    assert.deepEqual(record.records[name].capture.kernelGaps, ['unpaired syscall']);
+    assert.deepEqual(record.records[name].reads, []);
+  }
+});
+
+function parseStrace(t, log, { tracked = [], owners = [[3, id]] } = {}) {
+  const { root, workspace } = fixture(t);
+  const file = join(workspace, 'strace.log');
+  writeFileSync(file, log.replaceAll('$ROOT', root));
+  return readKernelTrace(file, { root, tracked, owners: new Map(owners) });
+}
+
+for (const [label, partial, resumed, leaderLine, expectedGaps] of [
+  ['unfinished execve', 'execve("$ROOT/program", ["program"], NULL <unfinished ...>', 'execve',
+    '3 openat(AT_FDCWD, "waiting", O_RDONLY <unfinished ...>\n', ['unfinished syscall']],
+  ['PID-change execveat', 'execveat(AT_FDCWD, "$ROOT/program", ["program"], NULL, 0 <pid changed to 3 ...>',
+    'execveat', '', []],
+]) {
+  test(`follows a thread taking over the leader after ${label}`, t => {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+4 open("prior", O_RDONLY) = 3<$ROOT/prior>
+4 clone(child_stack=NULL, flags=SIGCHLD) = 6
+${leaderLine}4 ${partial}
+${leaderLine ? '6 open("child", O_RDONLY) = 3<$ROOT/child>\n' : ''}3 +++ superseded by execve in pid 4 +++
+3 <... ${resumed} resumed>) = 0
+3 open("later", O_RDONLY) = 3<$ROOT/later>
+${leaderLine ? '' : '6 open("child", O_RDONLY) = 3<$ROOT/child>\n'}6 +++ exited with 0 +++
+3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`, { tracked: ['child', 'later', 'prior', 'program'] });
+    assert.equal(trace.error, undefined);
+    const result = trace.byTest.get(id);
+    assert.deepEqual([...result.reads].sort(), ['child', 'later', 'prior', 'program']);
+    assert.deepEqual([...result.exited].sort(), [3, 4, 6]);
+    assert.deepEqual([...result.gaps], expectedGaps);
+  });
+}
+
+test('does not trust an exec takeover across test owners', t => {
+  const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+4 execve("/bin/sh", ["sh"], NULL <pid changed to 3 ...>
+3 +++ superseded by execve in pid 4 +++
+3 <... execve resumed>) = 0
+3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`, { owners: [[3, id], [4, 'other.test.ts']] });
+  assert.equal(trace.error, 'thread exec crossed test ownership');
+});
+
+for (const [leader, after, error] of [
+  [5, '', 'invalid thread exec handoff'],
+  [3, '4 +++ exited with 0 +++\n', 'PID reused in trace'],
+]) {
+  test(`rejects inconsistent thread exec lifecycle evidence: ${error}`, t => {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+4 execve("/bin/sh", ["sh"], NULL <pid changed to ${leader} ...>
+3 +++ superseded by execve in pid 4 +++
+3 <... execve resumed>) = 0
+${after}3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`);
+    assert.equal(trace.error, error);
+  });
+}
+
+for (const suffix of [
+  '4 execve("/bin/sh", ["sh"], NULL <pid changed to 3 ...>\n',
+  '3 +++ superseded by execve in pid 4 +++\n3 <... execve resumed>) = 0\n',
+]) {
+  test(`rejects a thread exec missing ${suffix.startsWith('4') ? 'its handoff marker' : 'its entry'}`, t => {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+${suffix}`);
+    assert.equal(trace.error, 'invalid thread exec handoff');
+  });
+}
+
+test('does not discard a leader read before test attribution during thread exec', t => {
+  const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+1 openat(AT_FDCWD, "waiting", O_RDONLY <unfinished ...>
+4 execve("/bin/sh", ["sh"], NULL <pid changed to 1 ...>
+1 +++ superseded by execve in pid 4 +++
+1 <... execve resumed>) = 0
+1 +++ exited with 0 +++
+`);
+  assert.equal(trace.error, 'thread exec displaced an unattributed syscall');
+});
+
+test('does not silently discard a leader clone during thread exec', t => {
+  const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+3 clone(child_stack=NULL, flags=SIGCHLD <unfinished ...>
+4 execve("/bin/sh", ["sh"], NULL <pid changed to 3 ...>
+3 +++ superseded by execve in pid 4 +++
+3 <... execve resumed>) = 0
+3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`);
+  assert.equal(trace.error, 'thread exec displaced an uncertain syscall');
+});
+
+for (const name of ['clone', 'clone3', 'fork', 'vfork']) {
+  test(`keeps a missing ${name} entry fatal even without a visible child`, t => {
+    const line = `3 <... ${name} resumed>) = 6`;
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+${line}
+3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`);
+    assert.equal(trace.error, 'unpaired syscall');
+    assert.deepEqual(trace.lifecycle.unpairedSyscalls, [{ pid: 3, lineNumber: 2, name }]);
+  });
+}
+
+for (const [label, partial, line, name] of [
+  ['before test ownership', '', '1 <... openat resumed>) = 3', 'openat'],
+  ['malformed resume marker', '', '3 <... openat resume>) = 3', null],
+  ['different pending call', '3 clone3({flags=0} <unfinished ...>\n', '3 <... openat resumed>) = 3', 'openat'],
+  ['exec without a handoff', '', '3 <... execve resumed>) = 0', 'execve'],
+  // Model a handoff marker concatenated to the leader's still-open output line.
+  ['run-on exec handoff', `3 clone(child_stack=NULL, flags=CLONE_THREAD) = 4
+4 execve("/bin/sh", ["sh"], NULL <unfinished ...>
+3 openat(AT_FDCWD, "waiting", O_RDONLY3 +++ superseded by execve in pid 4 +++
+`, '3 <... execve resumed>) = 0', 'execve'],
+]) {
+  test(`keeps an ambiguous resume fatal: ${label}`, t => {
+    const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+${partial}${line}
+3 +++ exited with 0 +++
+1 +++ exited with 0 +++
+`);
+    assert.equal(trace.error, 'unpaired syscall');
+    assert.deepEqual(trace.lifecycle.unpairedSyscalls, [{ pid: Number(line[0]), lineNumber: partial.split('\n').length + 1, name }]);
+  });
+}
+
+test('keeps only the first unpaired resume before stopping the parse', t => {
+  const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 <... getdents64 resumed>, [${'x'.repeat(300)}]) = 12
+3 <... openat resumed>) = 3
+not a trace row
+`);
+  assert.equal(trace.error, 'unpaired syscall');
+  assert.deepEqual(trace.lifecycle, {
+    unpairedSyscalls: [{ pid: 3, lineNumber: 2, name: 'getdents64' }],
+    unpairedCount: 1,
+  });
+});
+
+test('an unpaired recvmsg diagnostic stores no line text', t => {
+  const trace = parseStrace(t, `1 clone(child_stack=NULL, flags=SIGCHLD) = 3
+3 <... recvmsg resumed>{msg_iov=[{iov_base="message data"}]}, 0) = 12
+`);
+  assert.equal(trace.error, 'unpaired syscall');
+  assert.deepEqual(trace.lifecycle, {
+    unpairedSyscalls: [{ pid: 3, lineNumber: 2, name: 'recvmsg' }],
+    unpairedCount: 1,
+  });
 });
 
 test('joins written pathnames and resolved fd targets without discarding tracked aliases', t => {

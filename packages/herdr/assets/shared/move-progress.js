@@ -197,7 +197,9 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
   };
   const publishHomes = (byAddress, now) => {
     const stamp = byAddress === null ? null : JSON.stringify(byAddress);
-    if (stamp === homesStamp && (stamp === null || Number.isFinite(homesAt) && now - homesAt < HOME_REFRESH_MS)) return;
+    const fresh = Number.isFinite(homesAt) && now >= homesAt && now - homesAt < HOME_REFRESH_MS;
+    // The pane header rejects a stamp in its future, so a clock step back restamps at once.
+    if (stamp === homesStamp && (stamp === null || fresh)) return;
     setShared(LEFTOVER_HOMES_KEY, stamp === null ? null : { at: now, byAddress });
     homesStamp = stamp; homesAt = stamp === null ? undefined : now;
   };

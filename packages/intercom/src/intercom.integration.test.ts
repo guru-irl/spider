@@ -1,5 +1,5 @@
-import { afterAll, afterEach, vi } from "vitest";
-import test, { testTmpDir, waitForSocketClose, startTestBroker } from "./test-support.js";
+import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
+import test, { testTmpDir, waitForSocketClose, startTestBroker, stopTestBroker } from "./test-support.js";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -1010,6 +1010,40 @@ test("broker rejects unknown replyTo values instead of delivering forged replies
     await cleanup();
   }
 });
+
+it("rejects a reply to a delivered local send and accepts a reply to a live local ask", async () => {
+  const root = mkdtempSync(path.join(testTmpDir(), "thread-"));
+  const sender = new IntercomClient(), receiver = new IntercomClient();
+  let broker: ChildProcess | undefined;
+  onTestFinished(async () => {
+    try {
+      await Promise.allSettled([sender.disconnect(), receiver.disconnect()]);
+      if (broker) await stopTestBroker(broker);
+    } finally { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); }
+  });
+  vi.stubEnv("PI_CODING_AGENT_DIR", root);
+  broker = startTestBroker(process.execPath, [brokerEntry], {
+    cwd: repoDir, env: { ...process.env, HOME: root, USERPROFILE: root }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  await waitForBrokerReady(broker);
+  await connectClientWithScope(sender, undefined, "sender", "thread-sender");
+  await connectClientWithScope(receiver, undefined, "receiver", "thread-receiver");
+  const returned: Message[] = [];
+  sender.on("message", (_from, message) => returned.push(message));
+
+  const plainReceipt = once(receiver, "message");
+  expect(await sender.send("receiver", { text: "an update", messageId: "plain" })).toMatchObject({ delivered: true });
+  expect((await plainReceipt)[1]).toMatchObject({ id: "plain" });
+  expect(await receiver.send("sender", { text: "thanks", replyTo: "plain" })).toMatchObject({ delivered: false, reason: expect.stringMatching(/pending ask/i) });
+
+  const askReceipt = once(receiver, "message");
+  expect(await sender.send("receiver", { text: "a question", messageId: "ask", expectsReply: true })).toMatchObject({ delivered: true });
+  expect((await askReceipt)[1]).toMatchObject({ id: "ask", expectsReply: true });
+  const replyReceipt = once(sender, "message");
+  expect(await receiver.send("sender", { text: "an answer", replyTo: "ask" })).toMatchObject({ delivered: true });
+  await replyReceipt;
+  expect(returned).toMatchObject([{ replyTo: "ask", content: { text: "an answer" } }]);
+}, 5000);
 
 test("broker disconnects a connection that exceeds the local rate limit", { concurrency: false }, async () => {
   const { cleanup } = await setupClients();

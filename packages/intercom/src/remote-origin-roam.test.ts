@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import type { RemoteSessionInfo } from "./protocol.js";
-import { INTERCOM_HOST_EVENT } from "./host-api.js";
+import { INTERCOM_HOST_EVENT, type LinkSessionPort, type LinkToolOptions } from "./host-api.js";
 const state = vi.hoisted(() => ({ clients: [] as any[], sessions: [] as any[], receipts: [] as any[] }));
 vi.mock("./broker/spawn.js", () => ({ spawnBrokerIfNeeded: async () => undefined }));
 vi.mock("./broker/client.js", async () => {
@@ -26,12 +26,15 @@ const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { session
   activationEpoch: "old-generation", endpointEpoch: "old-generation", name: "helper", cwd: "/workspace", model: "fixture", startedAt: 1, lastActivity: 1 };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; vi.useRealTimers(); vi.unstubAllEnvs(); });
-async function fixture(restored: any[] = [], host?: (request: any) => void, turn?: { trigger: string; idle: boolean; interactive: boolean }) {
+async function fixture(restored: any[] = [], host?: (request: any) => void,
+  turn?: { trigger: string; idle: boolean; interactive: boolean }, link?: LinkToolOptions) {
   const root = mkdtempSync(join(testTmpDir(), "origin-session-"));
+  let shutdown: (() => Promise<void>) | undefined;
+  cleanups.push(async () => { try { await shutdown?.(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  vi.stubEnv("PI_CODING_AGENT_DIR", root);
   const sessionFile = join(root, "session.jsonl");
-  writeFileSync(sessionFile, restored.map(entry => JSON.stringify(entry)).join("\n"));
+  writeFileSync(sessionFile, restored.map(entry => JSON.stringify(entry) + "\n").join(""));
   if (turn) {
-    vi.stubEnv("PI_CODING_AGENT_DIR", root);
     mkdirSync(join(root, "intercom"));
     writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ inboundTrigger: turn.trigger }));
   }
@@ -43,10 +46,12 @@ async function fixture(restored: any[] = [], host?: (request: any) => void, turn
   const pi = { on: (name: string, fn: any) => handlers.set(name, fn), events: { on: (name: string, fn: any) => { events.on(name, fn); return () => events.off(name, fn); }, emit: (name: string, payload: any) => events.emit(name, payload) },
     registerTool: (tool: any) => tools.push(tool), registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, getSessionName: () => "own", getActiveTools: () => [], sendMessage(message: any, options: any) { inbound.push({ message, options }); },
     appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data, id: `entry-${entries.length}` }) };
-  state.sessions = [{ id: "own", name: "own", cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 }, remote];
-  extension(pi as any); handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
+  state.sessions = [{ id: "own", name: "own", address: { sessionId: "own", scopeId: null }, endpointEpoch: "own-epoch",
+    cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 }, remote];
+  extension(pi as any, undefined, link);
+  shutdown = () => handlers.get("session_shutdown")({ reason: "reload" }, ctx);
+  handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
-  cleanups.push(async () => { await handlers.get("session_shutdown")({ reason: "reload" }, ctx); rmSync(root, { recursive: true, force: true }); });
   return { client, inbound, entries, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
 }
 
@@ -149,6 +154,60 @@ it.each(["always", "replies", "never"])("applies %s to idle remote asks and send
   }
   await vi.advanceTimersByTimeAsync(0);
   expect(f.inbound.map(entry => entry.options)).toEqual(Array(4).fill(trigger === "always" ? { triggerTurn: true } : { deliverAs: "steer" }));
+});
+
+const linkOptions = (port: LinkSessionPort): LinkToolOptions => ({
+  homeEpoch: () => undefined, registerLink: id => id === "own", forSession: () => port,
+});
+
+it("explains why a negotiated plain send cannot be replied to and still lets the marked ask be answered", async () => {
+  let grant = "negotiated-ask";
+  const reply = vi.fn<LinkSessionPort["reply"]>(async (id, message) => {
+    if (id !== grant) return { kind: "refused", code: "changed", id: message.id };
+    grant = "";
+    return { kind: "socket_delivered", id: message.id };
+  });
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async () => { throw new Error("A reply must not resolve the sender again"); }, reply,
+  }));
+  const localSend = vi.fn();
+  f.client.on("send", localSend);
+  f.client.emit("message", remote, { id: "negotiated-ask", expectsReply: true, linkAsk: true, remainingMs: 10000,
+    timestamp: 1, content: { text: "question" } });
+  f.client.emit("message", remote, { id: "plain-send", timestamp: 2, content: { text: "update" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.inbound[0].message.content).toContain('action: "reply", replyTo: "negotiated-ask"');
+  expect(f.inbound[1].message.content).not.toContain("To reply, use the intercom tool");
+
+  const refused = await f.execute({ action: "reply", replyTo: "plain-send", message: "thanks" });
+  expect(refused.details).toMatchObject({ error: true, code: "unsupported" });
+  expect(refused.content[0].text).toMatch(/sent without an ask.*send without replyTo/i);
+  expect(localSend).not.toHaveBeenCalled();
+  expect(reply).not.toHaveBeenCalled();
+
+  const answered = await f.execute({ action: "reply", replyTo: "negotiated-ask", message: "answer" });
+  expect(answered.details).toMatchObject({ delivered: true, replyTo: "negotiated-ask" });
+  expect(reply.mock.calls).toEqual([["negotiated-ask", expect.objectContaining({ text: "answer" }), expect.any(AbortSignal)]]);
+  expect(localSend).not.toHaveBeenCalled();
+});
+
+it("refuses replyTo on a remote send and accepts the same text without it", async () => {
+  const deliveries: string[] = [];
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async to => to !== "old.invalid/helper" ? { kind: "refused", code: "no-match" } : {
+      kind: "remote", label: "old.invalid/peer", sessionId: "peer",
+      send: async message => { deliveries.push(message.text); return { kind: "socket_delivered", id: message.id }; },
+      ask: async message => ({ kind: "refused", code: "unsupported", id: message.id }),
+    },
+    reply: async (_id, message) => ({ kind: "refused", code: "changed", id: message.id }),
+  }));
+  const send = { action: "send", to: "old.invalid/helper", message: "new update" };
+  const refused = await f.execute({ ...send, replyTo: "plain-send" });
+  expect(refused.details).toMatchObject({ error: true, code: "unsupported" });
+  expect(refused.content[0].text).toMatch(/omit replyTo.*reply.*ask/i);
+  expect(deliveries).toEqual([]);
+  expect((await f.execute(send)).details).toMatchObject({ delivered: true, path: "negotiated link" });
+  expect(deliveries).toEqual(["new update"]);
 });
 
 it("does not steer a busy non-interactive recipient for local or remote text", async () => {

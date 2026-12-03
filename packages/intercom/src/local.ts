@@ -2648,6 +2648,8 @@ ${link ? `
 A bare name or ID selects only on this machine. Use machine/name or machine/full-session-ID for another machine.
 For intercom, ${listHelp}; list-cwd and status are always local.
 Remote sends, asks, and replies are text only and are not queued.
+Answer an ask with reply and its message ID in replyTo. You can omit to.
+To respond to a plain remote send, use a fresh send without replyTo.
 A remote ask uses the configured timeout, up to ${V0_ASK_MAX_MS / 60_000} minutes.
 If the result is no_reply or unknown, check the recipient before sending again.
 ` : advertiseV0 ? `
@@ -2694,7 +2696,7 @@ Usage:
         language: Type.Optional(Type.String()),
       }))),
       replyTo: Type.Optional(Type.String({
-        description: "Message ID to reply to (for threading or responding to an 'ask'). Surrounding whitespace is trimmed; blank strings are treated as omitted.",
+        description: `Message ID to reply to (for threading or responding to an 'ask'). Surrounding whitespace is trimmed; blank strings are treated as omitted.${link ? " For remote messages, use it only with reply to answer an ask. Omit it on a fresh remote send." : ""}`,
       })),
       messageId: Type.Optional(Type.String({
         description: "Message ID for actions that operate on an existing message, such as 'cancel'. Surrounding whitespace is trimmed; blank strings are treated as omitted.",
@@ -2927,8 +2929,10 @@ Usage:
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
                 }
                 if (unsupportedV0Options) {
-                  return { content: [{ type: "text", text: "Remote intercom supports text only; cwd, attachments, reply, retry, and pane options are unavailable." }],
-                    details: { error: true, code: "unsupported" } };
+                  const text = params.replyTo !== undefined
+                    ? "Omit replyTo for a remote send. To reply to an ask, use the reply action with the ask's message ID."
+                    : "Remote intercom sends support text only; cwd, attachments, retry, and pane options are unavailable.";
+                  return { content: [{ type: "text", text }], details: { error: true, code: "unsupported" } };
                 }
                 if (!v0TextFits(message)) return v0TextLimitError();
                 if (confirmSend && !(await ctx.ui.confirm("Send message", `Send to "${plan.label}":\n\n${message}${attachmentText}`))) {
@@ -3309,6 +3313,10 @@ Usage:
                 content: [{ type: "text", text: "Cannot message the current session" }],
                 details: { error: true },
               };
+            }
+            if (link && target.from.remote && !target.message.expectsReply && !target.message.linkAsk && !target.message.v0RelayAsk) {
+              return { content: [{ type: "text", text: "The original message was sent without an ask. Use a fresh remote send without replyTo." }],
+                details: { error: true, code: "unsupported" } };
             }
             const generation = runtimeGeneration;
             if (target.message.v0RelayAsk || target.message.linkAsk || link && target.from.remote) {

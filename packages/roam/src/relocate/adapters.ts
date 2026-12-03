@@ -358,7 +358,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     },
     async start(home:RunningHome,placement:SessionPlacement):Promise<V0Result<{terminal:string}>> {
       if (home.machineId === options.config.machineId) return local.start(home, placement, { waitForSessionRow: true });
-      const timeout = options.limits.controlMs + (placement.version === 1 ? 0 : options.limits.readyMs);
+      const timeout = options.limits.controlMs + options.limits.readyMs;
       try{const reply=await rpc(home.machineId,{version:1,kind:"start",home,placement},timeout);if(!reply.ok)return reply;text(reply.value.terminal);return {ok:true,value:{terminal:reply.value.terminal}};}catch{return refusal("start-pending","The destination launch reply is pending.");}
     },
     async confirm(home:RunningHome,placement:SessionPlacement,exact?:true,admitted?:true):Promise<V0Result<{terminal:string}>> {

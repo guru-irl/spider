@@ -110,6 +110,15 @@ it("does not admit a native reopen while the exact committed note is pending", a
   expect(f.launches).toEqual([]);
 });
 
+it("gives a remote linked start the readiness wait on top of the control deadline", async () => {
+  const f = await contextRelocateFixture();
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: true, value: { home: { machineId: receiver, state: "running" } } });
+  // The box can wait up to readyMs for the linked session row before it launches pi.
+  const { controlMs, readyMs } = f.config.limits;
+  expect(f.calls.filter(call => call.input.kind === "start").map(call => call.timeoutMs)).toEqual([controlMs + readyMs]);
+});
+
 it("admits a finalized arrival through the current verified repo link", async () => {
   const f = await contextRelocateFixture();
   const moved = await f.relocate();

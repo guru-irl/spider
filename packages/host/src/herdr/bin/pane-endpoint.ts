@@ -63,6 +63,7 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
     return createPaneSourceEffects({ config, readSourceConfig: readConfig, source: p, hc: ownedClient ??= createHcClient({ binary: config.core.binary, env }), resolveOwner, packageRoot, env });
   })();
   const source = (): Promise<PaneSourceInventoryPorts> => sourcePromise ??= (async () => {
+    if (isPushedPanePackage(globalRoot, packageRoot)) await checkPushedModules(packageRoot);
     const config = await readConfig();
     const root = join(globalRoot, 'herdr'), presence = createProcessPresence(root), registry = createTerminalRegistry(root);
     const identity = () => observeCoreIdentity(config.core.binary, env, { timeoutMs: 5000 });
@@ -102,7 +103,6 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
     protocol: 1, buildDigest, resolveOwner,
     async dispose() { await ownedClient?.dispose(); },
     async listRows(cursor, consoleCores) {
-      if (isPushedPanePackage(globalRoot, packageRoot)) await checkPushedModules(packageRoot);
       return readPaneSourceInventory(cursor, await source(), true, consoleCores);
     },
     locateFolder: async cwd => (await effects()).locateFolder(cwd),

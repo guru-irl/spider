@@ -1,14 +1,16 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { Type } from "typebox";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-  type ContextEventResult, type ExtensionAPI,
+  type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, InMemoryCredentialStore, InMemoryModelsStore, type FauxResponseFactory, type Message } from "@earendil-works/pi-ai";
 import { openDbAt, paths } from "@spider/db-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { configValues, controlConfig } from "../control";
 import { createHostSessionFixture } from "../__tests__/fixtures/pi-events";
+import { protectAdmissionApi, type Admission, type AdmissionGate } from "../roam/admission";
 import { executeDecisionAction } from "./actions";
 import { registerDecisionSessions } from "./session";
 import { openDecisionStore } from "./store";
@@ -28,70 +30,78 @@ afterEach(() => {
 });
 function wire(pi: ExtensionAPI, now: () => number, minutes = () => 20) {
   const sessions = registerDecisionSessions(pi, () => true, {
-    openStore(_cwd, id) {
-      const db = openDbAt(join(cwd, "project.db"), "worktree");
+    openStore(root, id) {
+      const db = openDbAt(join(root, "project.db"), "worktree");
       return { store: openDecisionStore(db, id), close: () => db.close() };
     },
   });
   const dispose = installStatusNudge(pi, { active: sessions.active, minutes, now });
   return { ...sessions, dispose };
 }
-function controlled(manager: SessionManager, minutes?: () => number) {
+function controlled(manager: SessionManager, minutes?: () => number, gate?: AdmissionGate) {
   const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager });
-  const mounted = wire({ ...fixture.pi, appendEntry: manager.appendCustomEntry.bind(manager) } as unknown as ExtensionAPI,
-    () => performance.now(), minutes);
+  const api = { ...fixture.pi, appendEntry: manager.appendCustomEntry.bind(manager) } as unknown as ExtensionAPI;
+  const mounted = wire(gate ? protectAdmissionApi(api, gate) : api, () => performance.now(), minutes);
   function emit(type: string, extra = {}) {
-    return (fixture.hooks.get(type) ?? []).flatMap(handler =>
-      (handler({ type, messages: [], ...extra }, fixture.ctx) as ContextEventResult | undefined)?.messages ?? []);
+    for (const handler of fixture.hooks.get(type) ?? []) handler({ type, ...extra }, fixture.ctx);
   }
   return {
     ...mounted, emit,
-    reminders: () => emit("context_with_system").filter(message => message.role === "custom").map(message => message.content),
+    reminders: () => manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "spider.status_nudge"),
     start: () => emit("session_start", { reason: "startup" }),
     shutdown: () => emit("session_shutdown", { reason: "reload" }),
   };
 }
 
-it("counts only active time and nudges once at the next model step", () => {
+it("counts only active time and appends at most one reminder per window", () => {
   vi.useFakeTimers({ toFake: ["performance"] });
   const manager = SessionManager.inMemory(cwd);
   let pi = controlled(manager);
   pi.start();
   try {
     vi.advanceTimersByTime(120 * minute);
-    expect(pi.reminders()).toEqual([]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(0);
     pi.emit("agent_start");
     vi.advanceTimersByTime(19 * minute + 59_000);
     pi.emit("turn_end");
-    expect(pi.reminders()).toEqual([]);
+    expect(pi.reminders()).toHaveLength(0);
     vi.advanceTimersByTime(1_000);
-    expect(pi.reminders()).toEqual([nudge]);
-    expect(pi.reminders()).toEqual([]);
-    expect(pi.reminders()).toEqual([]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(1);
+    for (let turn = 0; turn < 3; turn++) pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(1);
     vi.advanceTimersByTime(20 * minute);
-    expect(pi.reminders()).toEqual([nudge]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(2);
 
     const session = pi.active()!;
     executeDecisionAction({ action: "status", op: "set", headline: "Cache is ready", done: [], now: ["Test writes"], next: ["Review results"] },
       { store: session.store, canPost: true, onChange: change => session.notify(change) });
-    expect(pi.reminders()).toEqual([]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(2);
     vi.advanceTimersByTime(10 * minute);
     pi.emit("agent_end");
+    vi.advanceTimersByTime(120 * minute);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(2);
     pi.shutdown();
     pi.dispose();
 
     pi = controlled(manager);
     pi.start();
-    vi.advanceTimersByTime(120 * minute);
     pi.emit("agent_start");
     vi.advanceTimersByTime(10 * minute - 1);
-    expect(pi.reminders()).toEqual([]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(2);
     vi.advanceTimersByTime(1);
-    expect(pi.reminders()).toEqual([nudge]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(3);
     vi.advanceTimersByTime(61 * minute);
-    expect(pi.reminders()).toEqual([nudge]);
-    expect(pi.reminders()).toEqual([]);
-    expect(JSON.stringify(manager.getEntries())).not.toContain(nudge);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(4);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(4);
   } finally { pi.shutdown(); pi.dispose(); }
 
   vi.stubEnv("PI_SUBAGENT_CHILD", "1");
@@ -100,7 +110,8 @@ it("counts only active time and nudges once at the next model step", () => {
   try {
     child.emit("agent_start");
     vi.advanceTimersByTime(20 * minute);
-    expect(child.reminders()).toEqual([]);
+    child.emit("turn_end");
+    expect(child.reminders()).toHaveLength(4);
   } finally { child.shutdown(); child.dispose(); }
 });
 
@@ -118,49 +129,117 @@ it("uses configured active minutes and reports invalid values with fallback", ()
   try {
     pi.emit("agent_start");
     vi.advanceTimersByTime(5 * minute);
-    expect(pi.reminders()).toEqual([nudge]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(1);
     writeFileSync(join(local, "config.json"), JSON.stringify({ [key]: 0 }));
     expect(read().errors).toContainEqual(expect.stringContaining(`invalid ${key}`));
     expect(read().config[key]).toBe(20);
     vi.advanceTimersByTime(5 * minute);
-    expect(pi.reminders()).toEqual([]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(1);
   } finally { pi.shutdown(); pi.dispose(); }
 });
 
-it("sends the reminder to the provider without adding it to the transcript", async () => {
+it("retries a reminder at the next turn boundary if admission blocked the send", () => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  let kind: Admission["kind"] = "ordinary";
+  const inspect = (): Admission => ({ kind, home: null, blockers: [] });
+  const pi = controlled(SessionManager.inMemory(cwd), undefined, {
+    inspect, refreshInitialHome: async () => inspect(), whenSettled: async () => inspect(),
+    async close() {}, async freeze() {}, async unfreeze() {},
+  });
+  pi.start();
+  try {
+    pi.emit("agent_start");
+    vi.advanceTimersByTime(20 * minute);
+    kind = "control-only";
+    expect(() => pi.emit("turn_end")).not.toThrow();
+    expect(pi.reminders()).toHaveLength(0);
+
+    // No clock advance: a failed append must not consume this window.
+    kind = "ordinary";
+    pi.emit("turn_end");
+    expect(pi.reminders()).toMatchObject([{ content: nudge, display: false }]);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(1);
+  } finally { pi.shutdown(); pi.dispose(); }
+});
+
+async function runToolLoop(crossAfterTurn?: number) {
+  const root = mkdtempSync(join(cwd, "transcript-"));
   let now = 0;
-  const requests: string[] = [];
+  let turns = 0;
+  const requests: Message[][] = [];
   const faux = fauxProvider({ models: [{ id: "decisions-nudge-test" }], tokensPerSecond: 100000 });
-  faux.setResponses([context => {
-    requests.push(JSON.stringify(context.messages));
-    return fauxAssistantMessage("Done.");
-  }]);
+  const capture: FauxResponseFactory = context => {
+    requests.push(structuredClone(context.messages));
+    const turn = requests.length;
+    if (turn === crossAfterTurn) now = 20 * minute;
+    return turn <= 2
+      ? fauxAssistantMessage(fauxToolCall("fixture_tool", {}, { id: `call-${turn}` }), { stopReason: "toolUse" })
+      : fauxAssistantMessage("Done.");
+  };
+  // Leave one response available so an unexpected extra turn is observable.
+  faux.setResponses([capture, capture, capture, capture]);
   const runtime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
   runtime.registerNativeProvider(faux.provider);
   const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
-  const agentDir = join(cwd, "agent");
-  mkdirSync(agentDir);
-  const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager: settings, noExtensions: true,
+  const loader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager: settings, noExtensions: true,
     noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true, systemPromptOverride: () => "Test status reminder.",
     extensionFactories: [pi => {
       wire(pi, () => now);
-      pi.on("agent_start", () => { now += 20 * minute; });
+      pi.on("turn_end", () => { turns++; });
+      pi.registerTool({
+        name: "fixture_tool", label: "Fixture tool", description: "Return a fixture result", parameters: Type.Object({}),
+        async execute(id) { return { content: [{ type: "text", text: `Result for ${id}` }], details: {} }; },
+      });
     }],
   });
   await loader.reload();
-  const manager = SessionManager.inMemory(cwd);
-  const { session } = await createAgentSession({ cwd, agentDir, resourceLoader: loader, modelRuntime: runtime,
-    model: faux.getModel(), settingsManager: settings, sessionManager: manager, noTools: "all" });
+  const manager = SessionManager.inMemory(root);
+  const { session } = await createAgentSession({ cwd: root, agentDir: root, resourceLoader: loader, modelRuntime: runtime,
+    model: faux.getModel(), settingsManager: settings, sessionManager: manager, tools: ["fixture_tool"] });
   try {
     const errors: string[] = [];
     await session.bindExtensions({ mode: "tui", onError: error => errors.push(error.error) });
     await session.prompt("Review the cache.");
     expect(errors).toEqual([]);
-    expect(requests[0]).toContain(nudge);
-    expect(JSON.stringify(session.messages)).not.toContain(nudge);
-    expect(JSON.stringify(manager.getEntries())).not.toContain(nudge);
+    return { turns, requests, entries: manager.getEntries() };
   } finally {
-    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    session.dispose();
+    try { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
+    finally { session.dispose(); }
   }
+}
+
+it("keeps the reminder in each later provider request without adding a turn", async () => {
+  const baseline = await runToolLoop();
+  const { turns, requests, entries } = await runToolLoop(1);
+  expect(baseline.turns).toBe(3);
+  expect(turns).toBe(baseline.turns);
+  expect(requests).toHaveLength(turns);
+  for (const [i, request] of requests.slice(1).entries()) {
+    expect(request.slice(0, requests[i].length), `request ${i + 2} extends request ${i + 1}`).toEqual(requests[i]);
+  }
+
+  const isReminder = (message: Message) => message.role === "user" && Array.isArray(message.content) &&
+    message.content.some(block => block.type === "text" && block.text === nudge);
+  expect(requests.map(request => request.filter(isReminder).length)).toEqual([0, 1, 1]);
+  const reminder = requests[1].findIndex(isReminder);
+  expect(requests[1][reminder - 1]).toMatchObject({ role: "toolResult", toolCallId: "call-1" });
+  expect(requests[2].filter(message => message.role === "toolResult")).toMatchObject([
+    { toolCallId: "call-1", isError: false, content: [{ type: "text", text: "Result for call-1" }] },
+    { toolCallId: "call-2", isError: false, content: [{ type: "text", text: "Result for call-2" }] },
+  ]);
+  expect(entries.filter(entry => entry.type === "custom_message")).toMatchObject([
+    { customType: "spider.status_nudge", display: false, content: nudge },
+  ]);
+});
+
+it("stores a reminder at the final turn without starting another provider request", async () => {
+  const { turns, requests, entries } = await runToolLoop(3);
+  expect(turns).toBe(3);
+  expect(requests).toHaveLength(3);
+  expect(entries.filter(entry => entry.type === "custom_message")).toMatchObject([
+    { customType: "spider.status_nudge", display: false, content: nudge },
+  ]);
 });

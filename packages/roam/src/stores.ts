@@ -164,11 +164,11 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     try { catalogReplica(globalDb, key, db); }
     catch { /* Catalog recovery retries this committed store. */ }
   }
-  function retryCleanup(artifact: BatchArtifact, root: string): void {
+  function retryCleanup(artifact: BatchArtifact, root: string, movePriority: boolean): void {
     let release: (() => void) | null = null;
     try {
       if (!existsSync(join(root, "incoming", artifact.header.senderMachine, "quota.db"))) return;
-      release = acquireTransferLease(root, artifact.header.senderMachine, config.limits.peerConcurrency);
+      release = acquireTransferLease(root, artifact.header.senderMachine, config.limits.peerConcurrency, movePriority);
       if (!release) return;
       const staging = openStaging(root, artifact.header.senderMachine, config.limits);
       try { cleanReceipt(artifact, staging); } finally { staging.close(); }
@@ -195,7 +195,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid committed cursor");
       return row?.last_seq ?? 0;
     },
-    async accept(key, artifact, beforeApply) {
+    async accept(key, artifact, beforeApply, movePriority = false) {
       beforeApply?.();
       if (artifact.header.storeKey !== key || artifact.header.count === 0) throw new Error("Invalid nonempty import");
       // Sync matches the export header to the enrolled peer before accepting it.
@@ -209,10 +209,10 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       const isStaged = !staged.startsWith(`..${sep}`) && !staged.startsWith("/") && staged.split(sep).length === 3;
       if (already) {
         catalogCommitted(key, openStore(key).db);
-        if (isStaged) retryCleanup(artifact, root);
+        if (isStaged) retryCleanup(artifact, root, movePriority);
         return already;
       }
-      const release = isStaged ? acquireTransferLease(root, artifact.header.senderMachine, config.limits.peerConcurrency) : null;
+      const release = isStaged ? acquireTransferLease(root, artifact.header.senderMachine, config.limits.peerConcurrency, movePriority) : null;
       if (isStaged && !release) throw Object.assign(new Error("Peer import is busy"), { retryable: true });
       let staging: ReturnType<typeof openStaging> | null = null;
       let validFile: string | undefined;

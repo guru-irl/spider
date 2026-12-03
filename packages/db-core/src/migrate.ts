@@ -214,9 +214,9 @@ export function migrate(
     !(db.prepare("PRAGMA table_info(session_homes)").all() as Array<{ name: string }>).some(column => column.name === "state");
   const needsDecisions = () => actualScope === "worktree" && db.prepare(`
     SELECT count(*) FROM sqlite_master
-    WHERE (type = 'table' AND name IN ('decisions', 'status_reports'))
+    WHERE (type = 'table' AND name IN ('decisions', 'status_reports', 'status_pull_requests'))
        OR (type = 'index' AND name = 'idx_decisions_session_answer_seq' AND tbl_name = 'decisions')
-  `).pluck().get() !== 3;
+  `).pluck().get() !== 4;
   const needsConversations = () => actualScope === "repo" && (db.prepare(`
     SELECT count(*) FROM sqlite_master
     WHERE (type = 'table' AND name IN ('conversation_meta', 'conversation_sessions', 'conversation_messages',

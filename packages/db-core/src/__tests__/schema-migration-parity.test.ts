@@ -13,7 +13,7 @@
 // migrate it forward, then require its table set to match a fresh db's. Any future
 // table added to a *_SCHEMA without a migration step fails here, by name.
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdirSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDbAt } from "../registry";
@@ -24,16 +24,12 @@ import { V10, V11, V12, V13 } from "./fixtures/historical-schemas";
 import { migrate as migrateV13 } from "./fixtures/historical-v13-migrate";
 import DatabaseConstructor from "better-sqlite3";
 
-const scratch = join(
-  dirname(fileURLToPath(import.meta.url)),
-  "..",
-  ".spider",
-  "scratch",
-  `parity-${process.pid}`,
-);
+const scratchRoot = join(dirname(fileURLToPath(import.meta.url)), "..", ".spider", "scratch");
+let scratch: string;
 
 beforeEach(() => {
-  mkdirSync(scratch, { recursive: true });
+  mkdirSync(scratchRoot, { recursive: true });
+  scratch = mkdtempSync(join(scratchRoot, "parity-"));
 });
 afterEach(() => {
   rmSync(scratch, { recursive: true, force: true });
@@ -119,11 +115,11 @@ function fullSchemaShape(raw: DatabaseConstructor.Database) {
 }
 
 function featureTables(db: ReturnType<typeof openDb>) {
-  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('decisions', 'status_reports') ORDER BY name")
+  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('decisions', 'status_pull_requests', 'status_reports') ORDER BY name")
     .pluck().all();
 }
 
-it("adds both decision tables and the partial answer index in a single v13 worktree migration", () => {
+it("adds the decision and status tables and the partial answer index in a single v13 worktree migration", () => {
   const db = openDb(join(scratch, "deployed-v13-worktree.db"));
   try {
     db.exec(V13.worktree);
@@ -134,7 +130,7 @@ it("adds both decision tables and the partial answer index in a single v13 workt
 
     // Inspect the same connection. A second open would repair missing v14 objects.
     expect(db.pragma("user_version")).toBe(14);
-    expect(featureTables(db)).toEqual(["decisions", "status_reports"]);
+    expect(featureTables(db)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
     expect(db.prepare("SELECT name, [unique], partial FROM pragma_index_list('decisions')").all())
       .toContainEqual({ name: "idx_decisions_session_answer_seq", unique: 1, partial: 1 });
     expect(db.prepare("SELECT name FROM pragma_index_info('idx_decisions_session_answer_seq') ORDER BY seqno").pluck().all())
@@ -148,7 +144,7 @@ it("adds decisions to a deployed worktree v14 without a new wire version", () =>
   const path = join(scratch, "deployed.db");
   const original = openDbAt(path, "worktree");
   try {
-    original.exec(`DROP TABLE IF EXISTS decisions; DROP TABLE IF EXISTS status_reports;
+    original.exec(`DROP TABLE IF EXISTS decisions; DROP TABLE IF EXISTS status_reports; DROP TABLE IF EXISTS status_pull_requests;
       INSERT INTO todos (session_id, seq, text, created_at, uuid)
       VALUES ('native-session', 1, 'Keep the existing todo', 123, 'legacy-todo')`);
   } finally { original.close(); }
@@ -159,8 +155,8 @@ it("adds decisions to a deployed worktree v14 without a new wire version", () =>
   const repaired = openDbAt(path, "worktree");
   let schemaVersion: unknown;
   try {
-    expect(featureTables(repaired)).toEqual(["decisions", "status_reports"]);
-    expect(featureTables(fresh)).toEqual(["decisions", "status_reports"]);
+    expect(featureTables(repaired)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
+    expect(featureTables(fresh)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
     expect(repaired.pragma("user_version")).toBe(14);
     expect(repaired.prepare("SELECT text FROM todos").pluck().get()).toBe("Keep the existing todo");
     expect(fullSchemaShape(repaired.raw)).toEqual(fullSchemaShape(fresh.raw));
@@ -175,6 +171,9 @@ it("adds decisions to a deployed worktree v14 without a new wire version", () =>
   const reopened = openDbAt(path, "worktree");
   try {
     expect(reopened.pragma("schema_version")).toBe(schemaVersion);
+    reopened.exec("DROP TABLE status_pull_requests");
+    migrate(reopened, "worktree");
+    expect(featureTables(reopened)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
     reopened.exec("DROP INDEX idx_decisions_session_answer_seq");
     migrate(reopened, "worktree");
     expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_decisions_session_answer_seq'").get())
@@ -187,16 +186,16 @@ it("keeps roam capture on with the decision tables", () => {
     const path = join(scratch, `capture-${deployed}.db`);
     const original = openDbAt(path, "worktree");
     try {
-      if (deployed) original.exec("DROP TABLE IF EXISTS decisions; DROP TABLE IF EXISTS status_reports");
+      if (deployed) original.exec("DROP TABLE IF EXISTS decisions; DROP TABLE IF EXISTS status_reports; DROP TABLE IF EXISTS status_pull_requests");
       // Capture is opt-in. Model an enabled worktree without changing the shipped default.
       original.exec("UPDATE roam_meta SET capture_enabled = 1 WHERE id = 1");
     } finally { original.close(); }
     const reopened = openDbAt(path, "worktree");
     try {
-      expect(featureTables(reopened)).toEqual(["decisions", "status_reports"]);
+      expect(featureTables(reopened)).toEqual(["decisions", "status_pull_requests", "status_reports"]);
       expect(validateRoamLayout(reopened, "worktree", "inspect").triggerDrift).toEqual([]);
       expect(reopened.prepare("SELECT capture_enabled FROM roam_meta WHERE id = 1").pluck().get()).toBe(1);
-      expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('decisions', 'status_reports')").all()).toEqual([]);
+      expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('decisions', 'status_pull_requests', 'status_reports')").all()).toEqual([]);
     } finally { reopened.close(); }
   }
 });
@@ -261,7 +260,7 @@ const GRANDFATHERED = new Set([
 
 // Real migration tests cover these shared-DDL tables without copying their
 // definitions into the source scan.
-const CHECKED_BY_WORKTREE_MIGRATIONS = new Set(["decisions", "status_reports"]);
+const CHECKED_BY_WORKTREE_MIGRATIONS = new Set(["decisions", "status_pull_requests", "status_reports"]);
 const CHECKED_BY_REPO_MIGRATIONS = new Set([
   "conversation_meta", "conversation_sessions", "conversation_messages",
   "conversation_fts", "conversation_progress", "conversation_lease",

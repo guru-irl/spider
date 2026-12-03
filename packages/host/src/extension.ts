@@ -25,6 +25,8 @@ import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDec
 import { registerDecisionScreens } from "./decisions/screens";
 import { hasDecisionUi, nativeDecisionCwd, registerDecisionSessions, resolveDecisionProject, type DecisionSessionPorts } from "./decisions/session";
 import { DecisionDatabaseError, openDecisionStore } from "./decisions/store";
+import { readPullRequestOrigin } from "./decisions/pull-request-fetch";
+import { isPullRequestNumber } from "./decisions/pull-requests";
 import { installDecisionDelivery } from "./decisions/delivery";
 import { DEFAULT_STATUS_NUDGE_MINUTES, statusNudgeMinutes } from "./decisions/config";
 import { installDecisionBlocked } from "./decisions/blocked";
@@ -242,7 +244,7 @@ export const SPIDER_PARAMETERS = {
     mark: { type: "string", description: "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror)." },
     force: { type: "boolean", description: "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch. todo op=clear: remove all todos in the current session, including open items (default removes only done items; session selectors are rejected)." },
     consolidate: { type: "boolean", description: "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived." },
-    op: { type: "string", enum: ["get", "set", "unset", "add", "list", "toggle", "remove", "clear", "sessions", "view", "distill", "approve", "reject", "post", "update", "withdraw"], description: "Sub-op. control config: get/set/unset. todo: add/list/toggle/remove/clear/sessions/view. ask: post/update/withdraw/list. status: set/view. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing." },
+    op: { type: "string", enum: ["get", "set", "unset", "add", "list", "toggle", "remove", "clear", "sessions", "view", "distill", "approve", "reject", "post", "update", "withdraw", "pr"], description: "Sub-op. control config: get/set/unset. todo: add/list/toggle/remove/clear/sessions/view. ask: post/update/withdraw/list. status: set/view/pr. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing." },
     key: { type: "string", description: "control config key." },
     value: { description: "control config value (for op='set')." },
     sub: { type: "string", description: "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget)." },
@@ -332,6 +334,8 @@ export const SPIDER_PARAMETERS = {
     ] },
     multiSelect: { type: "boolean", description: "ask: allow multiple choices. Defaults to false." },
     waiting: { type: "boolean", description: "ask: true when work has stopped for this decision. Defaults to false." },
+    add: { type: "array", items: { type: "string" }, description: "status pr: add PR numbers from the session's GitHub origin, GitHub PR URLs, or Azure DevOps PR URLs. At most 20 saved PRs. Omit add and remove to list them." },
+    remove: { type: "array", items: { type: "string" }, description: "status pr: remove PRs using the same reference forms as add." },
     headline: { type: "string", description: "status set: one line naming the state of the work." },
     done: { type: "array", items: { type: "string" }, description: "status set: required one-line bullets, or []." },
     now: { type: "array", items: { type: "string" }, description: "status set: at least one one-line bullet about what is in progress." },
@@ -892,6 +896,12 @@ async function dispatchWithDoctorSnapshot(
         decisions?.active()?.sessionId === sessionId;
       return { error: capable ? "Decisions are not available yet. Ask in your final reply instead." : DECISION_NO_UI };
     }
+    const usesOrigin = local.action === "status" && local.op === "pr" &&
+      [local.add, local.remove].some(refs => Array.isArray(refs) && refs.some(isPullRequestNumber));
+    const origin = usesOrigin ? await readPullRequestOrigin(cwd) : undefined;
+    if (sessionIdOf(ctx) !== sessionId || nativeDecisionCwd(ctx) !== cwd) {
+      return { error: "The active session changed. Run the command again in the session that owns the report." };
+    }
     let actionCtx: ActionCtx;
     try { actionCtx = buildActionCtx(pi, { ...local, cwd }, sessionId, cwd); }
     catch (error) {
@@ -902,6 +912,19 @@ async function dispatchWithDoctorSnapshot(
       const store = openDecisionStore(actionCtx.db, sessionId);
       actionCtx.decisionAccess = {
         store, canPost,
+        pullRequests: {
+          origin,
+          edited(added) {
+            const active = decisions?.active();
+            if (active?.sessionId !== sessionId) return;
+            active.notify({ kind: "pull-requests" });
+            if (added) active.refreshPullRequests(false);
+          },
+          refresh() {
+            const active = decisions?.active();
+            if (active?.sessionId === sessionId) active.refreshPullRequests();
+          },
+        },
         onChange(change) {
           const active = decisions?.active();
           if (active?.sessionId === sessionId) active.notify(change);
@@ -1463,7 +1486,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     name: "spider",
     label: "spider",
     description:
-      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; subagents ALWAYS run in the background and report back when done; message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. status view reads the latest report. Update the status report with status set when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. Posting a decision or a status report notifies the user automatically; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one.",
+      "spider: unified memory, context/search, todos, and subagents on one shared DB. Set `action` to the verb. Key params by action: search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; subagents ALWAYS run in the background and report back when done; message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. status view reads the latest report. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Update the status report with status set when a long task starts, after each milestone, and when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. Posting a decision or a status report notifies the user automatically; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; todo→op:add/list/toggle/remove/clear/sessions/view(+text, id or session); control→command('doctor'|'config'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one.",
     parameters: SPIDER_PARAMETERS,
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),
     renderResult: (result: any, options: any, theme: any, context: any) => flushLeft(renderSpiderResult(result, options, theme,

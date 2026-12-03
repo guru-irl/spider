@@ -5,6 +5,7 @@ import {
 import { ReaderPane } from "../components/reader.js";
 import type { DecisionId } from "./decision-screen.js";
 import { renderDecisionFrame, type DecisionFramePorts } from "./screen-frame.js";
+import { renderStatusPullRequest, type StatusPullRequest } from "./status-pull-request.js";
 
 interface StatusContent {
   readonly headline: string;
@@ -25,6 +26,7 @@ export interface StatusSeenSnapshot {
 export interface StatusScreenPorts extends DecisionFramePorts {
   readStatus(): readonly StatusView[];
   readOpen(): readonly WaitingDecision[];
+  readPullRequests?(): readonly StatusPullRequest[];
   currentSessionId: string;
   previousView?: StatusSeenSnapshot;
   openDecision(id: DecisionId): void;
@@ -53,6 +55,7 @@ export class StatusScreen implements Component {
   private readonly previousReports: ReadonlyMap<string, StatusContent>;
   private reports: readonly StatusView[] = [];
   private waiting: readonly WaitingDecision[] = [];
+  private pullRequests: readonly StatusPullRequest[] = [];
   private selected: DecisionId | undefined;
   private reveal = false;
   private hits: WaitingHit[] = [];
@@ -68,6 +71,7 @@ export class StatusScreen implements Component {
   private read(): void {
     this.reports = this.ports.readStatus();
     this.waiting = this.ports.readOpen();
+    this.pullRequests = this.ports.readPullRequests?.() ?? [];
     if (!this.waiting.some(row => row.id === this.selected)) this.selected = this.waiting[0]?.id;
   }
 
@@ -148,6 +152,12 @@ export class StatusScreen implements Component {
       const seen = new Set(previous);
       for (const text of bullets) write(marked(theme.fg("text", text), !seen.has(text)), theme.fg("dim", `  ${bullet}`));
     };
+    const renderPullRequests = () => {
+      if (!this.pullRequests.length) return;
+      rows.push("", theme.fg("muted", "Pull requests"));
+      const indent = width >= 8 ? "  " : "";
+      for (const row of this.pullRequests) rows.push(indent + renderStatusPullRequest(row, width - indent.length, theme));
+    };
     const renderWaiting = () => {
       if (this.waiting.length === 0) return;
       rows.push("", theme.fg("muted", "Waiting on you"));
@@ -160,6 +170,7 @@ export class StatusScreen implements Component {
     };
     if (!this.reports.some(row => row.sessionId === currentSessionId)) {
       rows.push(theme.fg("muted", "No status report yet."));
+      renderPullRequests();
       renderWaiting();
     }
     for (const { sessionId, sessionName, createdAt, report } of this.reports) {
@@ -170,6 +181,7 @@ export class StatusScreen implements Component {
         write(theme.fg("muted", sessionName) + theme.fg("dim", ` · ${statusAge(createdAt, now).label}`));
       }
       write(marked(theme.bold(theme.fg("text", report.headline)), report.headline !== previous?.headline));
+      if (current) renderPullRequests();
       section("Done", report.done, previous?.done, "✓ ");
       section("Now", report.now, previous?.now);
       section("Next", report.next, previous?.next);

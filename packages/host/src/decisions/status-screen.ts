@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import type { StatusSeenSnapshot, StatusView } from "@spider/ui";
+import type { StatusPullRequest, StatusSeenSnapshot, StatusView } from "@spider/ui";
+import { pullRequestView } from "./pull-requests";
 import { isDeepStrictEqual } from "node:util";
 import type { DecisionSession } from "./session";
 
@@ -40,6 +41,10 @@ export function sessionStatusView(session: DecisionSession): StatusView | undefi
   const name = session.ctx.sessionManager.getSessionName();
   const display = name ? stripTerminalSequences(name).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim() : "";
   return { sessionId: session.sessionId, sessionName: display || "Untitled session", createdAt: status.createdAt, report: status.report };
+}
+
+export function sessionStatusPullRequests(session: DecisionSession): StatusPullRequest[] {
+  return session.store.listPullRequests().map(pullRequestView);
 }
 
 export function recordStatusView(

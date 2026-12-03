@@ -89,7 +89,7 @@ describe("registered decision actions", () => {
     const h = mounted();
     const schema = h.tool.parameters.properties;
     expect(schema.action.enum).toEqual(expect.arrayContaining(["ask", "status"]));
-    expect(schema.op.enum).toEqual(expect.arrayContaining(["post", "update", "withdraw", "set", "list", "view"]));
+    expect(schema.op.enum).toEqual(expect.arrayContaining(["post", "update", "withdraw", "set", "list", "view", "pr"]));
     for (const [field, rule] of [["title", /60/], ["why", /40/], ["options", /2 to 4/], ["headline", /one line/i], ["reason", /withdraw/i]] as const) {
       expect(schema[field].description).toMatch(rule);
     }
@@ -97,6 +97,8 @@ describe("registered decision actions", () => {
     for (const payload of [post, status, { ...update, recommended: null }]) {
       expect(validateToolArguments(validatedTool, { type: "toolCall", id: "schema", name: "spider", arguments: payload })).toEqual(payload);
     }
+    const prEdit = { action: "status", op: "pr", add: ["42"], remove: ["23"] };
+    expect(validateToolArguments(validatedTool, { type: "toolCall", id: "schema", name: "spider", arguments: prEdit })).toEqual(prEdit);
     await h.start();
     const posted = await h.run(post);
     expect(posted.details).toMatchObject({ id: "D1", state: "open" });

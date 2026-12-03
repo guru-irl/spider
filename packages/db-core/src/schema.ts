@@ -177,7 +177,7 @@ CREATE TABLE IF NOT EXISTS curator_state (
 );
 ${CONVERSATIONS_SCHEMA}`;
 
-// Local to the worktree. Roam does not capture either table.
+// Local to the worktree. Roam does not capture these tables.
 export const DECISIONS_SCHEMA: string = `
 CREATE TABLE IF NOT EXISTS decisions (
   session_id TEXT NOT NULL,
@@ -211,6 +211,18 @@ CREATE TABLE IF NOT EXISTS status_reports (
   report_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (session_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS status_pull_requests (
+  session_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  url TEXT NOT NULL,
+  generation TEXT NOT NULL,
+  title TEXT,
+  state TEXT CHECK (state IN ('open', 'draft')),
+  last_attempt INTEGER,
+  rate_limited INTEGER NOT NULL DEFAULT 0 CHECK (rate_limited IN (0, 1)),
+  PRIMARY KEY (session_id, key)
 );
 `;
 

@@ -3,6 +3,7 @@ import { openProject, openRoamingCatalogReadOnly, resolveProject, type ProjectIn
 import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import { cwdOf, sessionIdOf } from "../session-context";
 import type { DecisionChange } from "./actions";
+import { createPullRequestFetcher, PullRequestRefresh, type PullRequestFetcher } from "./pull-request-fetch";
 import { openDecisionStore, type DecisionStore } from "./store";
 import type { AnswerDraft, AnsweredDecision } from "./types";
 
@@ -10,6 +11,7 @@ type OwnedStore = { store: DecisionStore; close(): void };
 export type DecisionSessionPorts = {
   openStore?(cwd: string, sessionId: string): OwnedStore;
   canPost?(): boolean;
+  fetchPullRequest?: PullRequestFetcher;
 };
 
 export function nativeDecisionCwd(ctx: unknown): string | undefined {
@@ -25,6 +27,7 @@ export function hasDecisionUi(ctx: unknown): boolean {
 export class DecisionSession {
   private readonly listeners = new Set<(change: DecisionChange) => void>();
   private closed = false;
+  private readonly pullRequests: PullRequestRefresh;
 
   constructor(
     readonly sessionId: string,
@@ -32,7 +35,14 @@ export class DecisionSession {
     private readonly ownedStore: OwnedStore,
     private readonly ordinaryWorkAllowed: () => boolean,
     private readonly onAnswerSaved: () => void,
-  ) {}
+    fetchPullRequest: PullRequestFetcher = createPullRequestFetcher(),
+  ) {
+    this.pullRequests = new PullRequestRefresh(this.store, fetchPullRequest, {
+      now: () => Date.now(), admitted: () => this.admitted(), changed: () => this.notify({ kind: "pull-requests" }),
+    });
+  }
+
+  refreshPullRequests(includeStale = true): void { void this.pullRequests.refresh(includeStale); }
 
   get store(): DecisionStore { return this.ownedStore.store; }
   admitted(): boolean {
@@ -59,6 +69,7 @@ export class DecisionSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.pullRequests.close();
     this.listeners.clear();
     this.ownedStore.close();
   }
@@ -100,7 +111,7 @@ export function registerDecisionSessions(
     if (!sessionId || !cwd) return;
     try {
       const ownedStore = (ports.openStore ?? openSessionStore)(cwd, sessionId);
-      current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed, onAnswerSaved);
+      current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed, onAnswerSaved, ports.fetchPullRequest);
     } catch { /* Tool calls map database errors to the /doctor refusal. */ }
   });
   pi.on("session_shutdown", close);

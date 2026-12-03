@@ -3,13 +3,13 @@ import { getMarkdownTheme, type ExtensionAPI } from "@earendil-works/pi-coding-a
 import type { KeyId } from "@earendil-works/pi-tui";
 import {
   coverTranscript, DecisionScreen, FULLSCREEN_READER_OVERLAY, StatusScreen, renderDecisionPreview, statusAge,
-  type DockLink, type IconStyle, type ScreenDraft, type StatusView,
+  type DockLink, type IconStyle, type ScreenDraft, type StatusPullRequest, type StatusView,
 } from "@spider/ui";
 import { piTheme } from "../agents/theme-adapter";
 import { DECISION_DB_UNAVAILABLE } from "./actions";
 import { decisionShortcut, DEFAULT_DECISION_SHORTCUT, DEFAULT_STATUS_SHORTCUT } from "./config";
 import { hasDecisionUi, nativeDecisionCwd, type DecisionSession } from "./session";
-import { sessionStatusView, recordStatusView } from "./status-screen";
+import { sessionStatusView, sessionStatusPullRequests, recordStatusView } from "./status-screen";
 import { DecisionInputError } from "./store";
 import type { DecisionId } from "./types";
 
@@ -29,7 +29,7 @@ export interface DecisionScreens {
 
 type Overlay = { done?: () => void } & (
   | { kind: "decisions"; screen?: DecisionScreen; initialId?: DecisionId }
-  | { kind: "status"; screen?: StatusScreen }
+  | { kind: "status"; screen?: StatusScreen; pullRequests: readonly StatusPullRequest[] }
 );
 type Activation = {
   session: DecisionSession;
@@ -80,8 +80,16 @@ export function registerDecisionScreens(
       const previous = state.status;
       try { state.status = sessionStatusView(state.session); } catch { /* Leave the last view intact. */ }
       const ageChanged = Date.now() >= next;
-      if (state.overlay?.kind === "status" && (ageChanged || !isDeepStrictEqual(previous, state.status))) {
-        state.overlay.screen?.refresh();
+      if (state.overlay?.kind === "status") {
+        const overlay = state.overlay;
+        let prChanged = false;
+        try {
+          const rows = sessionStatusPullRequests(state.session);
+          prChanged = !isDeepStrictEqual(overlay.pullRequests, rows);
+          overlay.pullRequests = rows;
+        } catch { /* Leave the last list intact. */ }
+        state.session.refreshPullRequests();
+        if (prChanged || ageChanged || !isDeepStrictEqual(previous, state.status)) overlay.screen?.refresh();
       }
       if (ageChanged || previous?.createdAt !== state.status?.createdAt) repaintDock();
       armAge(state);
@@ -130,10 +138,13 @@ export function registerDecisionScreens(
         };
         if (overlay.kind === "status") {
           state.status = sessionStatusView(session);
+          overlay.pullRequests = sessionStatusPullRequests(session);
+          session.refreshPullRequests();
           const previousView = recordStatusView(pi, session, state.status, readOpen(session).map(({ id, title }) => ({ id, title })));
           const screen = new StatusScreen({
             ...frame, shortcutHint: statusHint, currentSessionId: session.sessionId, previousView,
-            readStatus: () => state.status ? [state.status] : [], readOpen: () => readOpen(session), openDecision, now: Date.now,
+            readStatus: () => state.status ? [state.status] : [], readOpen: () => readOpen(session),
+            readPullRequests: () => overlay.pullRequests, openDecision, now: Date.now,
           });
           overlay.screen = screen;
           repaintDock();
@@ -166,7 +177,7 @@ export function registerDecisionScreens(
     } catch { failed(); }
   };
   const openDecision = (id?: DecisionId): void => open({ kind: "decisions", initialId: id });
-  const openStatus = (): void => open({ kind: "status" });
+  const openStatus = (): void => open({ kind: "status", pullRequests: [] });
 
   // Keep the commands and dock usable even if Pi rejects a configured shortcut.
   const decisionDescription = "Open the session's Decisions screen";
@@ -211,6 +222,11 @@ export function registerDecisionScreens(
         armAge(state);
         repaintDock();
         if (state.overlay?.kind === "status") state.overlay.screen?.refresh();
+      } else if (change.kind === "pull-requests") {
+        if (state.overlay?.kind === "status") {
+          state.overlay.pullRequests = sessionStatusPullRequests(session);
+          state.overlay.screen?.refresh();
+        }
       } else {
         const next = readOpen(session).length;
         if (next !== state.openCount) {

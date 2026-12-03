@@ -103,6 +103,7 @@ export { FULLSCREEN_READER_OVERLAY, ReaderPane, TabbedReader, type ReaderAnchor,
 export { coverTranscript, prepareTranscriptCover } from "./components/cover-transcript.js";
 export { DecisionScreen, renderDecisionPreview, type DecisionScreenPorts, type DecisionView, type ScreenDraft } from "./decisions/decision-screen.js";
 export { StatusScreen, statusAge, type StatusSeenSnapshot, type StatusView } from "./decisions/status-screen.js";
+export { renderStatusPullRequest, type StatusPullRequest } from "./decisions/status-pull-request.js";
 export type { DockLink } from "./decisions/links.js";
 export { renderDiffView } from "./components/diff-view";
 export { renderTable } from "./components/table";

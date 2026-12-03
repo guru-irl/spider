@@ -18,6 +18,7 @@ import { cleanModule, loadSidebar, modExport, stockSource } from './herdr-look.m
 import { createUiModules } from '../../packages/herdr/src/__tests__/strict-mod-api.mjs';
 import { assignSpaceIdentities, identityPill } from '../../packages/herdr/assets/shared/look.js';
 import { italicName } from '../../packages/herdr/assets/shared/italic.js';
+import { cleanDisplayName } from '../../packages/herdr/assets/shared/feed.js';
 
 const src = fileURLToPath(new URL('.', import.meta.url));
 const root = resolve(src, '../..');
@@ -667,7 +668,7 @@ const panelHtml = modHtml(panel.notificationsView(v_flex(), closePanel, space, '
 
 async function moveScenes() {
   const [progressSource, rowSource, toastSource] = await Promise.all(moveModPaths.map(source));
-  const progress = modExport(progressSource, {}, '{ createMoveDisplays, MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, dismissMoveToast }');
+  const progress = modExport(progressSource, { cleanDisplayName }, '{ createMoveDisplays, MOVE_DISPLAYS_KEY, MOVE_POPUPS_KEY, dismissMoveToast }');
   const row = modExport(rowSource, { div, h_flex, v_flex }, '{ renderMoveStatus, renderMoveRow }');
   const sessionId = moveSession;
   const moveLabels = { ...labels, 'spider.session': sessionId };

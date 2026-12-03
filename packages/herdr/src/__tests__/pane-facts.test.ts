@@ -71,6 +71,24 @@ test('control characters malformed ids and relative folders refuse', () => {
   expect(parseConsoleId('console-' + '1'.repeat(64))).toBe('console-' + '1'.repeat(64));
   expect(() => parseConsoleId('console-1')).toThrow();
 });
+test('cleans inventory names without dropping the page or changing identifiers', () => {
+  const name = '\u202ePlan\u200bner\u0000 👩\u200d💻', empty = '\u202e\u200b\u007f';
+  const consoleId = 'console-' + 'a'.repeat(64);
+  const target = { ...targetFixture, name, cwd: '/home/example/work\u200b' };
+  const owner = { sessionId: 'session-1', generation: 'gen-1', name, cwd: target.cwd, sessionFile: null,
+    terminal: { coreId: target.coreId, terminalId: target.terminalId, address: target.address, socket: '/fixture/core.sock', sessionNamespace: 'fixture' } };
+  const row = { sessionId: 'session-1', generation: 'gen-1', name, owner, target, status: 'working', updatedAt: 1,
+    machineKey: 'box-1.invalid', unavailableReason: null, children: [{ runId: 'run-1', name: empty, status: 'working' }],
+    consoles: [{ consoleId, name, machineKey: 'box-1.invalid', target: null }] };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, presentations: [], targetFacts: {}, rows: [row],
+    machines: [{ coreId: 'core-remote', machineId: 'machine-1', alias: row.machineKey, key: row.machineKey, label: name, state: 'connected' }] };
+  expect(parsePaneServiceReply(snapshot)).toMatchObject({ rows: [{ name: 'Planner 👩\u200d💻', owner: { name: 'Planner 👩\u200d💻', cwd: target.cwd },
+    target: { name: 'Planner 👩\u200d💻', cwd: target.cwd }, children: [{ runId: 'run-1', name: null }], consoles: [{ consoleId, name: 'Planner 👩\u200d💻' }] }],
+    machines: [{ key: row.machineKey, label: 'Planner 👩\u200d💻' }] });
+  expect(parsePaneTerminal({ ...terminalFixture, title: empty }).title).toBe('');
+  expect(() => parsePaneTarget({ ...target, sessionId: 'ses\u200bsion-1' })).toThrow('Invalid pane identifier');
+});
+
 test('legacy null generation displays but cannot authorize close', () => {
   const legacy = parsePaneTarget({ ...targetFixture, generation: null });
   expect(legacy.generation).toBeNull();

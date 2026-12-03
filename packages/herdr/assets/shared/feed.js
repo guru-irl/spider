@@ -2,6 +2,10 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 export const FEED_DISCONNECT_MS = 20_000;
 export const FEED_REFRESH_MS = 5_000;
+export function cleanDisplayName(name) {
+  // Preserve joiners and emoji tag sequences.
+  return name.replace(/(?![\u200c\u200d\u{e0020}-\u{e007f}])[\p{Cc}\p{Cf}]/gu, '');
+}
 const obj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const str = v => typeof v === 'string' && v.length > 0 && !v.includes('\0');
 const string = v => typeof v === 'string';
@@ -115,6 +119,8 @@ export function parseFeed(text) {
     if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
     if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId) || feed.todos.rows.some(t => t.sessionId !== feed.sessionId)) return null;
     if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
+    if (feed.owner.name !== null) feed.owner.name = cleanDisplayName(feed.owner.name);
+    for (const run of feed.runs.rows) if (run.name !== null) run.name = cleanDisplayName(run.name);
     return feed;
   } catch { return null; }
 }

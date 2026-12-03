@@ -76,7 +76,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const modules = createUiModules(), kit = modules['gpui-kit'], base = modules['gpui-base'];
   const moveExports = (asset: string, names: string) => {
     const source = readFileSync(new URL(`../../assets/${asset}`, import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
-    return new Function('div', 'h_flex', 'v_flex', `${source}; return { ${names} };`)(kit.div, base.h_flex, base.v_flex);
+    return new Function('div', 'h_flex', 'v_flex', 'cleanDisplayName', `${source}; return { ${names} };`)(kit.div, base.h_flex, base.v_flex, feed.cleanDisplayName);
   };
   const moves = version === '0.1.18' && presented ? {
     ...moveExports('shared/move-progress.js', 'createMoveDisplays, movePopupBounds, selectMoveRows'),

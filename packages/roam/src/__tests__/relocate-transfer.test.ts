@@ -15,6 +15,7 @@ import { readLocal } from "@spider/db-core/roam/local-state";
 import { DEFAULT_LIMITS, disabledIntercom, type Transport } from "../contracts";
 import * as sessionSocket from "../session-socket";
 import { openJournal } from "../journal";
+import { openIdleWalReader } from "./fixtures/idle-wal";
 import { transferArtifact, handleArtifactRequest } from "../artifacts";
 import { openStaging } from "../staging";
 import type { ArtifactManifest } from "../contracts";
@@ -50,6 +51,11 @@ function stopFixture() {
 const fixtures: {close():void}[]=[];
 afterEach(()=>{lockRead.after=undefined;vi.restoreAllMocks();for(const f of fixtures.splice(0).reverse())f.close();});
 const hub="11111111-1111-4111-8111-111111111111",box="22222222-2222-4222-8222-222222222222";
+function openFixtureJournal(file: string) {
+ const journal = openJournal(file);
+ fixtures.push(openIdleWalReader(file));
+ return journal;
+}
 function transferFixture(linked=false, withProjectConfig=false) {
  const global=createReplica("global",hub),target=createReplica("global",box);fixtures.push(global,target);
  const base=join(global.root,"source"),repository=join(target.root,"repo");mkdirSync(base);mkdirSync(repository);
@@ -67,7 +73,7 @@ function transferFixture(linked=false, withProjectConfig=false) {
  if(linked){sourceRoot=join(global.root,"linked");git(base,"worktree","add","-b","feature",sourceRoot);}
  mkdirSync(join(sourceRoot,"sub"));writeFileSync(join(sourceRoot,"file.txt"),"staged\n");git(sourceRoot,"add","file.txt");writeFileSync(join(sourceRoot,"file.txt"),"unstaged\n");writeFileSync(join(sourceRoot,"untracked.txt"),"untracked\n");
  const file=join(global.root,"session.jsonl");writeFileSync(file,JSON.stringify({type:"session",version:3,id,cwd:join(sourceRoot,"sub"),timestamp:"2020-01-01T00:00:00Z"})+"\n"+JSON.stringify({type:"message",id:"entry-1",parentId:null,timestamp:"2020-01-01T00:00:00Z",message:{role:"user",content:[{type:"text",text:"synthetic"}]}})+"\n");
- const journal=openJournal(join(global.root,"journal.db")),targetJournal=openJournal(join(target.root,"journal.db"));
+ const journal=openFixtureJournal(join(global.root,"journal.db")),targetJournal=openFixtureJournal(join(target.root,"journal.db"));
  const limits={...DEFAULT_LIMITS,chunkBytes:512,retryDelaysMs:[0]};
  const sourceHome={sessionId:id,machineId:hub,epoch:1,state:"running" as const,destination:null,moveId:null,updatedAt:1};
  const sourcePlacement={sessionId:id,machineId:hub,repoKey:"fixture-repo",workspaceId:"fixture-workspace",repository:base,cwd:join(sourceRoot,"sub"),file,stores:["global" as const],historyMachine:hub};
@@ -83,10 +89,13 @@ function transferFixture(linked=false, withProjectConfig=false) {
 }
 async function receiveArtifactLocally(manifest:ArtifactManifest,source:RelocateAdapterOptions,destination:RelocateAdapterOptions,fault?:"lost"|"corrupt") {
  let injected=false;
+ const root=join(destination.root,"roam","staging"), sender=source.config.machineId;
+ let reader: ReturnType<typeof openIdleWalReader> | undefined;
  const transport:Transport={...source.transport,exec:async(_peer,argv,options)=>{
    if(argv[0]!=="roam"||argv[1]!=="artifact"||argv[2]!=="receive")throw new Error("unexpected argv");
-   const store=openStaging(join(destination.root,"roam","staging"),source.config.machineId,destination.limits);
+   const store=openStaging(root,sender,destination.limits);
    try{
+    reader ??= openIdleWalReader(join(root,"incoming",sender,"quota.db"));
     const input=JSON.parse(argv[3]);let bytes=options.stdin;
     const inject=!injected && input.action==="chunk" && bytes;
     if(inject && fault==="corrupt"){bytes=Buffer.from(bytes!);bytes[0]^=1;injected=true;}
@@ -96,8 +105,10 @@ async function receiveArtifactLocally(manifest:ArtifactManifest,source:RelocateA
    }finally{store.close();}
  }};
  const peer={machineId:destination.config.machineId,alias:"peer",node:"node",pi:"pi",cli:"cli",core:"core",globalRoot:destination.root};
- const result=await transferArtifact(peer,manifest,{transport,journal:source.journal,root:join(source.root,"roam","staging"),limits:source.limits,operationId:`${manifest.id}-push`});
- if(result.code!==0)throw new Error(JSON.stringify(result));
+ try {
+  const result=await transferArtifact(peer,manifest,{transport,journal:source.journal,root:join(source.root,"roam","staging"),limits:source.limits,operationId:`${manifest.id}-push`});
+  if(result.code!==0)throw new Error(JSON.stringify(result));
+ } finally { reader?.close(); }
 }
 describe("v0 real transfer",()=>{
  it.each([false, true])("returns to an unchanged checkout with config review acknowledged=%s", async acknowledged => {
@@ -325,8 +336,8 @@ describe("v0 real transfer",()=>{
    await comparison.reconcile();
    await comparison.sync(comparison.full);
    compareMovedState(comparison.scoped, comparison.full, id);
-   const journal = openJournal(join(root, "journal.db"));
-   const fullSender = { ...f.options, journal: openJournal(join(root, "source-journal.db")) };
+   const journal = openFixtureJournal(join(root, "journal.db"));
+   const fullSender = { ...f.options, journal: openFixtureJournal(join(root, "source-journal.db")) };
    const fullOptions: RelocateAdapterOptions = { ...f.destination, root, journal,
     globalDb: comparison.full.global,
     git: { ...f.destination.git, journal, scratch: join(root, "roam", "staging") },

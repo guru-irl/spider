@@ -24,6 +24,13 @@ import { adoption } from './intercom-fork.test.js';
 const intercom = (id: string, args: Record<string, string>) => ({ steps: [{ tool: { id, name: 'intercom', arguments: args } }] });
 const result = (event: ObservedEvent) => event.result as { content: { text?: string }[]; details: Record<string, unknown> };
 const received = (event: ObservedEvent, body: string) => event.type === 'message_end' && event.customType === 'intercom_message' && JSON.stringify(event.content).includes(body);
+// A model answers an ask from another machine in a later turn by copying the prompt's reply hint.
+const hintedReplyTo = (event: ObservedEvent): string => {
+  const prompt = typeof event.content === 'string' ? event.content : JSON.stringify(event.content);
+  const id = /replyTo: \\?"([^"\\]+)\\?"/.exec(prompt)?.[1];
+  if (!id) throw new Error('intercom-reply-hint-missing');
+  return id;
+};
 
 export async function coldCliStartup(invoke: Suite['invoke'], entry: string, env: Readonly<Record<string, string>>): Promise<number> {
   const started = Date.now();
@@ -144,9 +151,7 @@ async function actions(suite: Suite): Promise<void> {
       send: parentTurns(intercom('send', { action: 'send', to: 'box-1.invalid/helper', message: 'synthetic intercom message' })),
       'ask-name': parentTurns(intercom('ask-name', { action: 'ask', to: 'box-1.invalid/helper', message: 'question by name' })),
       pending: parentTurns(intercom('pending', { action: 'pending' })),
-      'reply-name': parentTurns(intercom('reply-name', { action: 'reply', message: 'answer by name' })),
       'ask-id': parentTurns(intercom('ask-id', { action: 'ask', to: ids[2], message: 'question by id' })),
-      'reply-id': parentTurns(intercom('reply-id', { action: 'reply', message: 'answer by id' })),
     });
     await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: values });
     const roster = await call(sessions[0], 'roster');
@@ -182,6 +187,8 @@ async function actions(suite: Suite): Promise<void> {
     await sessions[1].waitEvent('agent_settled', event => event.at >= question1.at, deadline(30_000));
     const pending = await call(sessions[1], 'pending');
     expect(JSON.stringify(pending.result)).toContain('question by name');
+    values['reply-name'] = parentTurns(intercom('reply-name', { action: 'reply', replyTo: hintedReplyTo(question1), message: 'answer by name' }));
+    await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: values });
     const reply1 = await call(sessions[1], 'reply-name');
     expect(result(reply1).details.delivered).toBe(true);
     const answer1 = await sessions[0].toolResult('ask-name', deadline(30_000));
@@ -191,6 +198,8 @@ async function actions(suite: Suite): Promise<void> {
     await sessions[0].prompt(mark('ask-id'));
     const question2 = await sessions[2].waitEvent('message_end', event => received(event, 'question by id'), deadline(60_000));
     await sessions[2].waitEvent('agent_settled', event => event.at >= question2.at, deadline(30_000));
+    values['reply-id'] = parentTurns(intercom('reply-id', { action: 'reply', replyTo: hintedReplyTo(question2), message: 'answer by id' }));
+    await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: values });
     const reply2 = await call(sessions[2], 'reply-id');
     expect(result(reply2).details.delivered).toBe(true);
     const answer2 = await sessions[0].toolResult('ask-id', deadline(30_000));
@@ -363,7 +372,6 @@ async function outages(suite: Suite): Promise<void> {
     first: parentTurns(intercom('first', { action: 'send', to: 'box-1.invalid/helper', message: 'queued first' })),
     second: parentTurns(intercom('second', { action: 'send', to: 'box-1.invalid/helper', message: 'queued second' })),
     cancelSend: parentTurns(intercom('cancelSend', { action: 'send', to: 'box-1.invalid/helper', message: 'cancelled private body' })),
-    lateReply: parentTurns(intercom('lateReply', { action: 'reply', message: 'late answer after link-down' })),
     expiry: parentTurns(intercom('expiry', { action: 'send', to: 'box-1.invalid/helper', message: 'expiring private body' })),
     barrier: parentTurns(intercom('barrier', { action: 'send', to: 'box-1.invalid/helper', message: 'recovery barrier' })),
   };
@@ -400,7 +408,7 @@ async function outages(suite: Suite): Promise<void> {
     await sessions[1].waitEvent('agent_settled', event => event.at >= releaseAt, deadline(30_000));
     expect((await sessions[1].events()).some(event => received(event, 'expiring undelivered question'))).toBe(false);
     await sessions[0].prompt(mark('ask'));
-    await sessions[1].waitEvent('message_end', event => received(event, 'outage question'), deadline(60_000));
+    const outageQuestion = await sessions[1].waitEvent('message_end', event => received(event, 'outage question'), deadline(60_000));
     await setLinkFault(hub, [box.alias]); await setLinkFault(box, [hub.alias]);
     const firstFailure = await waitFor('one transient edge failure preserves the active wait', () => edge(hub, box),
       state => state?.status === 'recovering' && state.failures === 1, deadline(30_000));
@@ -473,6 +481,8 @@ async function outages(suite: Suite): Promise<void> {
     const activation = localPresence.find(session => session.id === ids[0] && !!session.activationEpoch && session.activationEpoch !== beforeReload!.activationEpoch)!.activationEpoch;
     await waitFor('helper sees the reloaded sender activation', () => box.probe.listSessions(),
       list => list.some(session => session.remote === true && session.id === ids[0] && session.activationEpoch === activation && session.reachability === 'live'), reloadDeadline);
+    values.lateReply = parentTurns(intercom('lateReply', { action: 'reply', replyTo: hintedReplyTo(outageQuestion), message: 'late answer after link-down' }));
+    await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: values });
     const lateReply = await call(sessions[1], 'lateReply');
     expect(result(lateReply).details.delivered).toBe(true);
     await sessions[0].waitEvent('message_end', event => received(event, 'late answer after link-down'), deadline(60_000));
@@ -542,13 +552,9 @@ async function topology(suite: Suite): Promise<void> {
     hubToB: parentTurns(intercom('hubToB', { action: 'send', to: 'box-2.invalid/beta', message: 'hub to beta after transition' })),
     bToHub: parentTurns(intercom('bToHub', { action: 'send', to: 'hub.invalid/coordinator', message: 'beta to hub after transition' })),
     askOriginalA: parentTurns(intercom('askOriginalA', { action: 'ask', to: 'box-2.invalid/beta', message: 'original peer question A' })),
-    replyOriginalB: parentTurns(intercom('replyOriginalB', { action: 'reply', message: 'original peer answer B' })),
     askOriginalB: parentTurns(intercom('askOriginalB', { action: 'ask', to: 'box-1.invalid/alpha', message: 'original peer question B' })),
-    replyOriginalA: parentTurns(intercom('replyOriginalA', { action: 'reply', message: 'original peer answer A' })),
     askFreshA: parentTurns(intercom('askFreshA', { action: 'ask', to: 'box-2.invalid/beta-peer', message: 'fresh peer question A' })),
-    replyFreshB: parentTurns(intercom('replyFreshB', { action: 'reply', message: 'fresh peer answer B' })),
     askFreshB: parentTurns(intercom('askFreshB', { action: 'ask', to: 'box-1.invalid/alpha-peer', message: 'fresh peer question B' })),
-    replyFreshA: parentTurns(intercom('replyFreshA', { action: 'reply', message: 'fresh peer answer A' })),
   };
   await scripts(suite, values);
   phase('network-setup');
@@ -815,6 +821,8 @@ async function topology(suite: Suite): Promise<void> {
       await sessions[asker].prompt(mark(askMarker));
       const injected = await sessions[recipient].waitEvent('message_end', event => received(event, question), deadline(60_000));
       await sessions[recipient].waitEvent('agent_settled', event => event.at >= injected.at, deadline(30_000));
+      values[replyMarker] = parentTurns(intercom(replyMarker, { action: 'reply', replyTo: hintedReplyTo(injected), message: answer }));
+      await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: values });
       const reply = await call(sessions[recipient], replyMarker);
       expect(result(reply).details.delivered).toBe(true);
       const answered = await sessions[asker].toolResult(askMarker, deadline(30_000));

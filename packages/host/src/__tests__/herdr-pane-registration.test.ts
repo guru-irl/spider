@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, test, vi } from 'vitest';
-import { parsePaneTarget } from '../../../herdr/src/panes/codec.js';
+import { parsePaneTarget, parsePlacementState } from '../../../herdr/src/panes/codec.js';
 import { confirmPresentationClose } from '../../../herdr/src/panes/lifecycle.js';
 import { projectPanePresentations } from '../../../herdr/assets/shared/presentations.js';
 import { reconcilePaneRegistrations } from '../herdr/pane-registration.js';
@@ -9,7 +9,7 @@ import type { PaneAgentRow, PanePresentation, PaneTarget, PlacementState } from 
 const target = parsePaneTarget({ coreId: 'core-mac', terminalId: 't1', address: 'core-mac/t1', createdMs: 10, identityLabels: { 'spider.session': 'session-1', 'spider.pane-operation': 'open-1' }, alias: null, machineId: null, kind: 'session', sessionId: 'session-1', generation: 'gen-1', homeEpoch: 0, runId: null, consoleId: null, name: 'Example', cwd: '/home/example' });
 const row = { sessionId: 'session-1', generation: 'gen-1', target, unavailableReason: null, owner: { sessionId: 'session-1', generation: 'gen-1', terminal: { coreId: 'core-mac', terminalId: 't1', address: 'core-mac/t1', socket: '/owned/core.sock', sessionNamespace: 'fixture' }, cwd: '/home/example', sessionFile: null, name: 'Example' } } as unknown as Extract<PaneAgentRow, { unavailableReason: null }>;
 const empty = (): PlacementState => ({ version: 2, revision: 0, presentations: [], slots: [], attempts: [], choices: [], launches: [] });
-function fixture(state = empty()) { const store = { read: async () => state, update: async (change: (s: PlacementState) => PlacementState) => state = { ...change(state), revision: state.revision + 1 } }; const nativePlacement = vi.fn(async () => ({ space: 's1', tab: 'tb1', pane: 'p1' } as never)); return { store, nativePlacement }; }
+function fixture(initial = empty()) { let state = parsePlacementState(initial); const store = { read: async () => parsePlacementState(state), update: async (change: (s: PlacementState) => PlacementState) => state = parsePlacementState({ ...change(parsePlacementState(state)), revision: state.revision + 1 }) }; const nativePlacement = vi.fn(async () => ({ space: 's1', tab: 'tb1', pane: 'p1' } as never)); return { store, nativePlacement }; }
 test('native Mac sessions register native with no proxy launch claim', async () => {
   const f = fixture(); await reconcilePaneRegistrations({ ...f, localCoreId: 'core-mac', rows: [row] });
   expect((await f.store.read()).presentations).toMatchObject([{ mode: 'native', role: 'agent', proxy: null, launch: 'acknowledged', target }]);
@@ -53,4 +53,39 @@ test('reload cannot rebind a closing pane or a different terminal incarnation', 
 test('remote discovery records unplaced identity without creating a program or local proxy', async () => {
   const f = fixture(); await reconcilePaneRegistrations({ ...f, localCoreId: 'another-core', rows: [row] });
   expect((await f.store.read()).presentations).toMatchObject([{ mode: 'proxy', target, proxy: null, slot: null, launch: 'none' }]); expect(f.nativePlacement).not.toHaveBeenCalled();
+});
+
+const replacement = { ...row, sessionId: 'session-2' as never, generation: 'gen-2' as never,
+  owner: { ...row.owner, sessionId: 'session-2' as never, generation: 'gen-2' as never },
+  target: { ...target, sessionId: 'session-2' as never, generation: 'gen-2' as never, identityLabels: { 'spider.session': 'session-2' } } };
+const presentation = (): PanePresentation => ({ id: 'existing', revision: 4, mode: 'native', role: 'agent', target, proxy: null,
+  slot: { space: 's1', tab: 'tb1', pane: 'p1' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null } as PanePresentation);
+
+test('a replacement session takes over the same pane and bumps its revision', async () => {
+  const p = presentation(), f = fixture({ ...empty(), presentations: [p] });
+  await reconcilePaneRegistrations({ ...f, localCoreId: 'core-mac', rows: [replacement] });
+  expect((await f.store.read()).presentations).toEqual([{ ...p, revision: 5, target: replacement.target }]);
+});
+
+test.each(['closing', 'ended'] as const)('a replacement leaves a %s presentation untouched', async visibility => {
+  const p = { ...presentation(), visibility, closeOperationId: visibility === 'closing' ? 'close-1' : null };
+  const f = fixture({ ...empty(), presentations: [p] });
+  await reconcilePaneRegistrations({ ...f, localCoreId: 'core-mac', rows: [replacement] });
+  expect((await f.store.read()).presentations).toEqual([p]);
+});
+
+test('a replacement with unavailable or duplicate ownership cannot take over', async () => {
+  const p = presentation();
+  const unavailable = { ...replacement, owner: null, target: null, unavailableReason: 'not-in-hc' as const, children: [] as [], consoles: [] as [] };
+  for (const rows of [[unavailable], [replacement, replacement]]) {
+    const f = fixture({ ...empty(), presentations: [p] });
+    await reconcilePaneRegistrations({ ...f, localCoreId: 'core-mac', rows });
+    expect((await f.store.read()).presentations).toEqual([p]);
+  }
+});
+
+test('a replacement cannot take over a recreated terminal', async () => {
+  const p = presentation(), f = fixture({ ...empty(), presentations: [p] });
+  await reconcilePaneRegistrations({ ...f, localCoreId: 'core-mac', rows: [{ ...replacement, target: { ...replacement.target, createdMs: 11 } }] });
+  expect((await f.store.read()).presentations).toEqual([p]);
 });

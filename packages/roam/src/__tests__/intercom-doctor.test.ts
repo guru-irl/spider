@@ -194,7 +194,7 @@ function offlineBox() {
   const save = (path: string, value: unknown) => writeFileSync(join(root, path), JSON.stringify(value), { mode: 0o600 });
   save("roam/config.json", { enabled: true, role: "box", machineId: B, hubMachineId: A, coreUnit: "fixture.service" });
   save("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: A, alias: "hub" }] });
-  save("herdr/config.json", { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: join(root, "agent"),
+  save("herdr/config.json", { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: process.env.PI_CODING_AGENT_DIR ?? join(root, "agent"),
     core: { binary: join(root, "hc"), config: join(root, "herdr.toml") }, shellRc: join(root, ".bashrc"), machines: [] });
   const offline: IntercomReadiness = { intercomUnique: true, legacyDrained: false, federation: false,
     intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", otherExtensions: [] } };
@@ -220,7 +220,6 @@ it("remote doctor observation warns for a drained offline box", async () => {
   onTestFinished(() => vi.unstubAllEnvs());
   vi.stubEnv("HOME", root);
   vi.stubEnv("XDG_CONFIG_HOME", join(root, "config"));
-  vi.stubEnv("PI_CODING_AGENT_DIR", join(root, "agent"));
   writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: B }), { mode: 0o600 });
   writeFileSync(join(root, "roam", "active-release.json"), JSON.stringify(`/fixture/spider-releases/${"a".repeat(64)}/node_modules/@guru-irl/spider`), { mode: 0o600 });
   const readiness = vi.spyOn(intercomReadiness, "inspectIntercomReadiness").mockResolvedValue(offline);

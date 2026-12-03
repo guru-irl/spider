@@ -71,6 +71,8 @@ const exec = new Set(['execve', 'execveat']);
 const directories = new Set(['getdents', 'getdents64']);
 const descriptors = new Set(['recvmsg', 'recvmmsg']);
 const unsupported = new Set(['unshare', 'setns', 'chroot', 'pivot_root', 'mount', 'umount2']);
+const callName = /^\w+(?=\()/;
+const localRead = name => fileOpen.has(name) || directories.has(name);
 
 function readTraceEvents(file) {
   const rings = new Map();
@@ -150,7 +152,11 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
     notePath(row, `unresolved: ${kind}`);
   }
   let rootPid;
+  let lineNumber = 0;
+  let pidChange;
+  const execHandoffs = [];
   for (const line of lines(file)) {
+    lineNumber++;
     const row = /^(\d+)\s+(\S.*)$/.exec(line ?? '');
     if (!row) return { error: 'unattributed or truncated trace line' };
     const pid = Number(row[1]);
@@ -158,8 +164,33 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
     const tracee = task(pid);
     let body = row[2];
     if (tracee.exited) return { error: 'PID reused in trace' };
+    const superseded = /^\+\+\+ superseded by execve in pid (\d+) \+\+\+$/.exec(body);
+    if (pidChange && (pid !== pidChange.leader || Number(superseded?.[1]) !== pidChange.tid)) {
+      return { error: 'invalid thread exec handoff' };
+    }
     if (body.startsWith('--- ')) continue;
-    tracee.firstEvent ??= /^\w+(?=\()/.exec(body)?.[0] ?? (body.startsWith('+++ ') ? 'exit' : 'other');
+    tracee.firstEvent ??= callName.exec(body)?.[0] ?? (body.startsWith('+++ ') ? 'exit' : 'other');
+    if (superseded) {
+      const tid = Number(superseded[1]);
+      const oldThread = tasks.get(tid);
+      const partial = pending.get(tid);
+      if (tid === pid || !oldThread || oldThread.exited || !exec.has(partial && callName.exec(partial)?.[0])) {
+        return { error: 'invalid thread exec handoff' };
+      }
+      const displaced = pending.get(pid);
+      if (displaced !== undefined) {
+        if (!localRead(callName.exec(displaced)?.[0])) return { error: 'thread exec displaced an uncertain syscall' };
+        tracee.gaps.add('unfinished syscall');
+      }
+      // Linux gives the execing thread the leader's PID. Keep both histories and
+      // their fork edges, but move the in-flight exec and retire the old TID.
+      pending.set(pid, partial);
+      pending.delete(tid);
+      oldThread.exited = true;
+      execHandoffs.push({ leader: pid, tid, displacedRead: displaced !== undefined });
+      pidChange = undefined;
+      continue;
+    }
     const exit = /^\+\+\+ (?:exited with (\d+)|killed by SIG\w+(?: \(core dumped\))?) \+\+\+$/.exec(body);
     if (exit) {
       tracee.exited = true;
@@ -167,18 +198,26 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
       if (pending.delete(pid)) tracee.gaps.add('unfinished syscall');
       continue;
     }
-    if (body.endsWith('<unfinished ...>')) {
+    // A non-leader exec may be split by another tracee or end its entry
+    // line with the PID change just before strace prints the handoff.
+    const changed = /^(execve(?:at)?\(.*) <pid changed to (\d+) \.\.\.>$/.exec(body);
+    if (changed || body.endsWith('<unfinished ...>')) {
       if (pending.has(pid)) return { error: 'overlapping syscalls' };
-      // The separator before <unfinished ...> is strace's, not a part of
-      // the syscall. A resumed getdents64 continues with a comma.
-      pending.set(pid, body.slice(0, -'<unfinished ...>'.length).trimEnd());
+      pending.set(pid, (changed?.[1] ?? body.slice(0, -'<unfinished ...>'.length)).trimEnd());
+      if (changed) pidChange = { tid: pid, leader: Number(changed[2]) };
       continue;
     }
     const split = body.startsWith('<... ');
     if (split) {
       const resumed = /^<\.\.\. (\w+) resumed>(.*)$/.exec(body);
       const partial = pending.get(pid);
-      if (!resumed || !partial?.startsWith(`${resumed[1]}(`)) return { error: 'unpaired syscall' };
+      if (!resumed || !partial?.startsWith(`${resumed[1]}(`)) {
+        // Other trace lines may be missing too. Do not trust any test in this shard.
+        return { error: 'unpaired syscall', lifecycle: {
+          unpairedSyscalls: [{ pid, lineNumber, name: resumed?.[1] ?? null }],
+          unpairedCount: 1,
+        } };
+      }
       pending.delete(pid);
       body = partial + resumed[2];
     }
@@ -242,6 +281,7 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
     } else if (!descriptors.has(name)) tracee.gaps.add('unrecognized syscall');
   }
 
+  if (pidChange) return { error: 'invalid thread exec handoff' };
   const first = tasks.get(rootPid);
   const unlinked = [];
   let missingExits = 0;
@@ -321,5 +361,16 @@ export function readKernelTrace(file, { root, tracked, owners, ringFile, tracerS
     for (const child of tracee.children) todo.push([child, name]);
   }
   if (visited !== tasks.size) return { error: 'disconnected trace process', lifecycle };
+  // Only trust the handoff after both PIDs' ancestries have been checked.
+  function ownerOf(pid) {
+    for (; pid !== undefined; pid = tasks.get(pid).parent) {
+      if (owners.has(pid)) return owners.get(pid);
+    }
+  }
+  for (const { leader, tid, displacedRead } of execHandoffs) {
+    const owner = ownerOf(leader);
+    if (owner !== ownerOf(tid)) return { error: 'thread exec crossed test ownership', lifecycle };
+    if (!owner && displacedRead) return { error: 'thread exec displaced an unattributed syscall', lifecycle };
+  }
   return { byTest, lifecycle };
 }

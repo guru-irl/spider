@@ -16,7 +16,7 @@ import { encodePaneServiceRequest, parsePaneServiceRequest, parsePaneServiceRepl
 import { createPaneInventoryCache, createPaneServiceInventory, filterInventoryConsoles } from './inventory.js';
 import { HERDR_LABELS } from '../contracts.js';
 import { confirmPresentationClose, parkPresentation, reconcilePendingClose, reconcilePresentationExit, samePaneTarget, type PaneLifecyclePorts } from './lifecycle.js';
-import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneTerminalFacts } from './types.js';
+import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneSessionHomes, PaneTerminalFacts } from './types.js';
 export interface PaneService {
   request(input: PaneServiceRequest): Promise<PaneServiceReply>;
   reconcile(): Promise<void>;
@@ -28,6 +28,7 @@ export type PaneSourceExcluded = (route: { coreId: string | null; alias: string 
 export interface PaneSourceSelection {
   machines: readonly MachineChoice[];
   excluded: PaneSourceExcluded;
+  sessionHomes?(): PaneSessionHomes | undefined;
 }
 export interface PaneServicePorts<Arrival extends PaneMoveArrival = PaneMoveArrival> extends Pick<PaneLifecyclePorts, 'validateTarget' | 'closeSession'> {
   root: string; store: PanePlacementStore; hc: HcClient; app: AppClient | null;
@@ -354,7 +355,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
       const selection = sourceSelection;
       const visible = selection ? { ...state, presentations: state.presentations.filter(p => !excludedPresentation(p, selection.excluded)) } : state;
       requestRefresh();
-      return paneSnapshot(visible, machines, privateInventory(), facts);
+      return paneSnapshot(visible, machines, privateInventory(), facts, selection?.sessionHomes?.());
     }
     const state = await ports.store.read();
     if (request.op === 'present-ready') {

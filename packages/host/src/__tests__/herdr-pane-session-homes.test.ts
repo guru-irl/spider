@@ -149,6 +149,26 @@ test('omits a home when one machine name and another host match its alias', asyn
   expect((await f.snapshot()).sessionHomes).toBeUndefined();
 });
 
+test('keeps homes when an unrelated machine row has no host or target', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.setMachines([
+    { name: 'partial.invalid', id: 'core-partial', state: 'disconnected' },
+    { name: 'display.invalid', host: 'enrolled.invalid', target: 'display.invalid', via: false, id: 'core-display', state: 'connected' },
+  ]);
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toEqual({ [sid(0)]: { machine: 'display.invalid', coreId: 'core-display' } });
+});
+
+test('a machine row with no host still counts by name toward ambiguity', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.setMachines([
+    { name: 'enrolled.invalid', id: 'core-partial', state: 'connected' },
+    { name: 'display.invalid', host: 'enrolled.invalid', target: 'display.invalid', via: false, id: 'core-display', state: 'connected' },
+  ]);
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toBeUndefined();
+});
+
 test('normalizes an uppercase enrolled alias with a trailing dot', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished, { peerAlias: 'ENROLLED.INVALID.' });
   f.setMachines([{ name: 'enrolled.invalid', host: 'display.invalid', target: 'display.invalid', via: false, id: 'core-display', state: 'connected' }]);

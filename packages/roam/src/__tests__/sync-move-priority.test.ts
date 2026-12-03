@@ -2,6 +2,7 @@ import { sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { Operation, Transport } from "../contracts";
+import { acquireTransferLease } from "../staging";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
 import type { StoreCut } from "../move-store-cuts";
@@ -222,4 +223,18 @@ it("publishes a global batch while background sync holds all regular artifact sl
   heldRead.release();
   expect((await background).map(row => [row.code, row.reason])).toEqual([[0, "pulled"], [0, "pushed"]]);
   expect(hub.prepare(ids).all()).toEqual([{ uuid: HUB }, { uuid: BOX }, { uuid: BOX2 }]);
+});
+
+it("publishes a global batch through a regular slot when the move lease is held", async () => {
+  const { f, sync: makeSync } = fixture([BOX2]);
+  f.config.limits.peerConcurrency = 1;
+  const sync = makeSync();
+  const hub = f.global.db, movingBox = f.remotes.get(BOX2)!.global.db;
+  hub.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight','fixture',1)").run(HUB);
+  const release = acquireTransferLease(f.root, BOX, f.config.limits.peerConcurrency, true);
+  expect(release).not.toBeNull();
+  try {
+    await sync.syncGlobal(f.peers[0]);
+    expect(movingBox.prepare("SELECT uuid FROM global_memory").all()).toEqual([{ uuid: HUB }]);
+  } finally { release?.(); }
 });

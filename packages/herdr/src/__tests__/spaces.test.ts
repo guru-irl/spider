@@ -566,7 +566,7 @@ it('keeps hand-reorganised tabs in a mixed layout across setup runs', async () =
   expect(await readFile(path, 'utf8')).toBe(persisted);
 });
 
-it('adopts a renamed and merged tab whose pi owners exited, and leaves parked and finished terminals alone', async () => {
+it('adopts a merged tab after its owners exit and keeps a closed finished pane closed', async () => {
   for (const [id, name] of [['one', 'First'], ['two', 'Second'], ['three', 'Third'], ['four', 'Fourth'], ['five', 'Fifth']]) await addSession(id, name);
   const initial = await setupSpaces(config, ports);
   const space = layout.spaces[0], [first, second, third, fourth, fifth] = space.tabs;
@@ -581,20 +581,21 @@ it('adopts a renamed and merged tab whose pi owners exited, and leaves parked an
   const notices: string[] = []; ports.reportLayout = message => notices.push(message);
   const commands = vi.fn(ports.app.command); ports.app.command = commands;
   const verifyOwner = vi.spyOn(ports, 'verifyOwner');
-  const tabs = initial.tabs.map((placement, index) => index < 3 ? { ...placement, tab: first.id } : placement);
-  const stoppedNotices = ['First', 'Second', 'Third', 'Fourth', 'Fifth'].map((label, index) =>
+  const tabs = initial.tabs.slice(0, 4).map((placement, index) => index < 3 ? { ...placement, tab: first.id } : placement);
+  const stoppedNotices = ['First', 'Second', 'Third', 'Fourth'].map((label, index) =>
     `Session "${label}" isn't running in terminal ${initial.tabs[index].terminal}, so setup left it as it is.`);
-  const stopped = initial.launched.map(({ sessionId }, index) => ({ terminal: initial.tabs[index].terminal, sessionId }));
+  const stopped = initial.launched.slice(0, 4).map(({ sessionId }, index) => ({ terminal: initial.tabs[index].terminal, sessionId }));
+  const closedNotice = 'Session "Fifth" was closed by hand, so setup leaves it closed. Remove it from the spaces config or reopen it yourself.';
 
   expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs, stopped });
   expect(await spaceSetup.planSpaceCutover(config, ports)).toEqual([]);
-  expect(notices.sort()).toEqual([...stoppedNotices, 'Tab "Combined" in space "Space A" was reorganised by hand. Setup kept it as it is.'].sort());
+  expect(notices.sort()).toEqual([...stoppedNotices, closedNotice, 'Tab "Combined" in space "Space A" was reorganised by hand. Setup kept it as it is.'].sort());
   const recovery = await readCutoverRecovery(ports.journalRoot);
   expect(recovery.entries.filter(entry => entry.manuallyMoved).map(entry => entry.target.sessionId)).toEqual(['one', 'two', 'three']);
-  expect(recovery.closedEntries).toBeUndefined();
+  expect(recovery.closedEntries).toMatchObject([{ placement: initial.tabs[4] }]);
   notices.length = 0;
   expect(await setupSpaces(config, ports)).toEqual({ launched: [], tabs, stopped });
-  expect(notices.sort()).toEqual(stoppedNotices.sort());
+  expect(notices.sort()).toEqual([...stoppedNotices, closedNotice].sort());
   expect(commands).not.toHaveBeenCalled();
   expect(verifyOwner).not.toHaveBeenCalled();
   expect(messages).toEqual([]);

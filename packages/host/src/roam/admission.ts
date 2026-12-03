@@ -52,6 +52,7 @@ export interface AdmissionPorts {
   /** Enabled legacy Mac controls also need the file lease and move socket. */
   lockUntracked?(): boolean;
   localMachine(): Promise<MachineId>;
+  machineLabel?(machineId: MachineId): string | null;
   knownParticipant(sessionId: string): boolean;
   /** Null excludes discovery; unchanged revisions require no admission lookup. */
   captureVersion?(): string | null;
@@ -146,9 +147,13 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   function publish(kind: Admission["kind"], home: Home | null, detail?: string, setupFailure?: MoveSetupFailure): void {
     admission = { kind, home, blockers: detail ? [{ kind: "admission", id: sessionId, detail }] : [], ...(setupFailure ? { setupFailure } : {}) };
   }
+  function displayMachine(machine: MachineId): string {
+    try { return ports.machineLabel?.(machine)?.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 256) || machine; }
+    catch { return machine; }
+  }
   function reason(): string {
     const detail = admission.blockers[0]?.detail;
-    return detail ?? (admission.home ? homeMessage(admission.home.machineId) : VERIFY);
+    return detail ?? (admission.home ? homeMessage(displayMachine(admission.home.machineId)) : VERIFY);
   }
   // A later activation must not adopt a lock while an earlier release is still in flight.
   function sequence(work: () => Promise<void>): Promise<void> {
@@ -372,7 +377,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           const machine = await ports.localMachine();
           if (ticket !== generation) return;
           if (!machine || (home ? home.sessionId !== id || home.machineId !== machine : state.origin !== machine || epoch !== 1)) {
-            publishResult("blocked", home, home?.machineId ? homeMessage(home.machineId) : VERIFY); return;
+            publishResult("blocked", home, home?.machineId ? homeMessage(displayMachine(home.machineId)) : VERIFY); return;
           }
           if (!file) { publishResult("blocked", home, VERIFY); return; }
           if (!held) {
@@ -723,6 +728,10 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
       cache().warned.add(id);
       if (context?.hasUI) backgroundWarning(context, reason, "roam");
       else process.stderr.write(reason + "\n");
+    },
+    machineLabel(machineId) {
+      const current = readLocalIdentity(paths.globalRoot);
+      return machineId === current.hubMachineId ? "Mac" : current.peers.find(peer => peer.machineId === machineId)?.alias ?? null;
     },
     async localMachine() {
       const machine = readMachineIdentity(paths.globalRoot);

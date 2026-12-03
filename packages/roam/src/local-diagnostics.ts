@@ -53,6 +53,7 @@ import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
 import { readManagedHome } from "./relocate/home";
 import { invalidStopRecordRows } from "./relocate/local-records";
 import { readCachedSessionStatus } from "./relocate/session-stop-store";
+import { lookupExactRelocateSession } from "./relocate/session-catalog";
 import type { SessionId } from "./relocate/types";
 
 function missing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
@@ -921,7 +922,7 @@ function cachedObservation(db: Db, machineId: string, now: number): PeerObservat
 
 /** Read only local, previously observed state; never contact or start a peer. */
 export function runLocalStatus(input: { root: string; now?: number; sessionId?: string }): RoamStatus {
-  // One session's status needs only the global store; skipping the others avoids a snapshot of every project store.
+  // A scoped status skips the project inventory, but may read the session's bound project.
   const scoped = input.sessionId !== undefined;
   const local = openLocalInventory({ root: input.root, projects: !scoped }), now = input.now ?? Date.now();
   let journal: Db | undefined;
@@ -957,6 +958,13 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
           status.complete = false;
           const id = typeof row.session_id === "string" ? row.session_id.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 256) : "unknown";
           status.diagnostics.push({ severity: "warning", repairCommand: "spider roam doctor", reason: `Cannot read cached status for session ${id}.` });
+        }
+        if (scoped && rows.length === 0 && local.config.role === "hub" && local.config.machineId === local.config.hubMachineId) {
+          const id = input.sessionId as SessionId;
+          const cached = readCachedSessionStatus(globalDb, id, now);
+          if (cached.reason === "unmanaged-session" && lookupExactRelocateSession(globalDb, id)) {
+            sessions.push({ ...cached, machineId: local.config.hubMachineId, homeEpoch: 1, homeState: "running", reason: null });
+          }
         }
       } catch {
         status.complete = false;

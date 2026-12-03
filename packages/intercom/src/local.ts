@@ -13,7 +13,7 @@ import { spawnBrokerIfNeeded } from "./broker/spawn.js";
 import { formatLinkRoster, SessionListOverlay } from "./ui/session-list.js";
 import { ComposeOverlay, type ComposeResult } from "./ui/compose.js";
 import { InlineMessageComponent } from "./ui/inline-message.js";
-import { intercomTerminalText } from "./terminal-text.js";
+import { intercomTerminalText, stripIntercomInvisibleCharacters } from "./terminal-text.js";
 import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.js";
 import { EXTENSION_BUS_FEATURE } from "./types.js";
 import type { Attachment, BrokerMessage, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
@@ -1403,7 +1403,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const replyInstruction = replyCommand ? `\nTo reply, use the intercom tool: ${promptSingleLine(replyCommand)}` : "";
     const deliveryMetadata = promptSingleLine(formatInboundDeliveryMetadata(injectedMessage));
     // Only the envelope can put markers at the start of a line.
-    const body = quoteIntercomBody(entry.bodyText);
+    const body = quoteIntercomBody(entry.from.remote ? stripIntercomInvisibleCharacters(entry.bodyText) : entry.bodyText);
     pi.sendMessage(
       {
         customType: "intercom_message",
@@ -1501,7 +1501,16 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         const receiptId = randomUUID();
         pi.appendEntry("intercom_waiter_receipt", { receiptId, messageId: receivedMessage.id, askId: replyWaiter.replyTo, from: replyWaiter.from, sessionId: currentSessionId, activationEpoch });
         deliveryObserver?.observeEntries();
-        replyWaiter.resolve(receivedMessage);
+        const reply = from.remote ? { ...receivedMessage, content: {
+          ...receivedMessage.content,
+          text: stripIntercomInvisibleCharacters(receivedMessage.content.text),
+          ...(receivedMessage.content.attachments ? { attachments: receivedMessage.content.attachments.map(attachment => ({
+            ...attachment, name: stripIntercomInvisibleCharacters(attachment.name),
+            content: stripIntercomInvisibleCharacters(attachment.content),
+            ...(attachment.language ? { language: stripIntercomInvisibleCharacters(attachment.language) } : {}),
+          })) } : {}),
+        } } : receivedMessage;
+        replyWaiter.resolve(reply);
         return;
       }
     }
@@ -3171,7 +3180,8 @@ Usage:
                   try { pi.appendEntry("intercom_received", { from: plan.label, message: { text: result.text }, messageId: result.replyId, timestamp: Date.now() }); }
                   catch { transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE; }
                   const label = "originLabel" in result && "sessionId" in plan ? qualifiedLinkSessionId(result.originLabel, plan.sessionId) : plan.label;
-                  const body = link ? quoteIntercomBody(result.text) : result.text;
+                  const replyText = stripIntercomInvisibleCharacters(result.text);
+                  const body = link ? quoteIntercomBody(replyText) : replyText;
                   return { content: [{ type: "text", text: v0RouteText(`**Reply from ${label}:**\n${body}`, route) + transcriptWarning }],
                     details: { delivery: "replied", messageId: question.id, replyId: result.replyId, ...route } };
                 }

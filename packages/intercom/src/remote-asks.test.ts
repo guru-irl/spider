@@ -31,24 +31,24 @@ import { intercomTerminalText } from "./terminal-text.js";
 const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { sessionId: "peer", scopeId: null }, machineId: "machine-2", machineAlias: "box-1.invalid", homeEpoch: 1, activationEpoch: "remote-1", endpointEpoch: "remote-1", name: "helper", cwd: "/workspace", model: "fixture", startedAt: 1, lastActivity: 1 };
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; state.delivery = "queued"; vi.useRealTimers(); });
-async function fixture(restored: any[] = [], host?: (request: any) => void) {
+async function fixture(restored: any[] = [], host?: (request: any) => void, link?: any) {
   vi.useFakeTimers();
   const root = mkdtempSync(join(testTmpDir(), "ask-session-"));
   let shutdown: (() => Promise<void>) | undefined;
   cleanups.push(async () => { try { await shutdown?.(); } finally { rmSync(root, { recursive: true, force: true }); } });
   const sessionFile = join(root, "session.jsonl");
   writeFileSync(sessionFile, restored.map(entry => JSON.stringify(entry)).join("\n"));
-  const handlers = new Map<string, any>(), tools: any[] = [], entries: any[] = restored, messages: any[] = [], events = new EventEmitter();
+  const handlers = new Map<string, any>(), renderers = new Map<string, any>(), tools: any[] = [], entries: any[] = restored, messages: any[] = [], events = new EventEmitter();
   const ctx = { cwd: "/workspace", hasUI: false, mode: "rpc", model: { id: "fixture" }, isIdle: () => true, sessionManager: { getSessionId: () => "own", getSessionFile: () => sessionFile, getEntries: () => entries }, ui: {}, getContextUsage: () => undefined };
-  const pi = { on: (name: string, fn: any) => handlers.set(name, fn), events: { on: (name: string, fn: any) => { events.on(name, fn); return () => events.off(name, fn); }, emit: (name: string, payload: any) => events.emit(name, payload) }, registerTool: (tool: any) => tools.push(tool), registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, getSessionName: () => "own", getActiveTools: () => [], sendMessage: (message: any) => messages.push(message), appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data, id: `entry-${entries.length}` }) };
+  const pi = { on: (name: string, fn: any) => handlers.set(name, fn), events: { on: (name: string, fn: any) => { events.on(name, fn); return () => events.off(name, fn); }, emit: (name: string, payload: any) => events.emit(name, payload) }, registerTool: (tool: any) => tools.push(tool), registerCommand() {}, registerShortcut() {}, registerMessageRenderer: (name: string, fn: any) => renderers.set(name, fn), getSessionName: () => "own", getActiveTools: () => [], sendMessage: (message: any) => messages.push(message), appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data, id: `entry-${entries.length}` }) };
   state.sessions = [{ id: "own", name: "own", cwd: "/workspace", model: "fixture", pid: 1, startedAt: 1, lastActivity: 1 }, remote];
   if (host) events.on("spider:intercom-host", host);
-  extension(pi as any);
+  extension(pi as any, undefined, link);
   shutdown = () => handlers.get("session_shutdown")({ reason: "reload" }, ctx);
   handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
   const execute = (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx);
-  return { client, execute, entries, messages, ctx, handlers, events, tool };
+  return { client, execute, entries, messages, ctx, handlers, events, tool, renderers };
 }
 
 it.each([0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069])("removes display control U+%s without changing ordinary text", (codePoint) => {
@@ -77,6 +77,37 @@ it.each(["box-1.invalid/helper", "peer"])("machine-qualified and id asks match s
   f.client.emit("message", remote, { id: "answer", replyTo: ask.messageId, timestamp: 2, content: { text: "answer" } });
   expect((await result).content[0].text).toContain("answer");
 }, 5000);
+
+it("removes invisible characters from a remote ask reply without changing line breaks", async () => {
+  const f = await fixture(); let ask: any;
+  f.client.on("send", (_to: string, options: any) => { ask = options; });
+  const result = f.execute({ action: "ask", to: "peer", message: "question" });
+  await vi.advanceTimersByTimeAsync(0);
+  f.client.emit("message", remote, { id: "answer", replyTo: ask.messageId, timestamp: 2,
+    content: { text: "First\u200b line\n\tSecond\u{e0001} \u200c\u200dline" } });
+  expect((await result).content[0].text).toBe("**Reply from peer:**\nFirst line\n\tSecond \u200c\u200dline");
+});
+
+it("removes invisible characters from remote reply attachments", async () => {
+  const f = await fixture(); let ask: any;
+  f.client.on("send", (_to: string, options: any) => { ask = options; });
+  const result = f.execute({ action: "ask", to: "peer", message: "question" });
+  await vi.advanceTimersByTimeAsync(0);
+  f.client.emit("message", remote, { id: "answer", replyTo: ask.messageId, timestamp: 2,
+    content: { text: "answer", attachments: [{ type: "snippet", name: "n\u200bote", language: "t\u2060xt", content: "line\u{e0001}\nnext" }] } });
+  expect((await result).content[0].text).toBe("**Reply from peer:**\nanswer\n\n---\nAttachment: note\n~~~txt\nline\nnext\n~~~");
+});
+
+it("cleans a negotiated remote ask reply while preserving its framing", async () => {
+  const link = { homeEpoch: () => 7, registerLink: () => true, forSession: () => ({
+    prepareLinkTarget: async () => ({ kind: "remote", label: "box.invalid/peer", sessionId: "peer",
+      ask: async (message: any) => ({ kind: "replied", id: message.id, replyId: "answer", text: "First\u200b line\n\tSecond\u{e0001} line" }) }),
+  }) };
+  const f = await fixture([], undefined, link);
+  state.sessions[0] = { ...state.sessions[0], address: { sessionId: "own", scopeId: null }, v0HomeEpoch: 7 };
+  const result = await f.execute({ action: "ask", to: "box.invalid/peer", message: "question" });
+  expect(result.content[0].text).toBe("**Reply from box.invalid/peer:**\n| First line\n| \tSecond line");
+});
 
 it("matched waiter records evidence", async () => {
   const f = await fixture(); let ask: any; const receipts: any[] = [];
@@ -135,6 +166,28 @@ it("reply inference accepts encoded machine-qualified names", () => {
   expect(tracker.resolveReplyTarget({ to: "box-1.invalid/helper", replyTo: "ask" }, 2).from.id).toBe("peer");
   expect(tracker.findUniquePendingAskFrom("box-1.invalid/helper", 2)?.message.id).toBe("ask");
 }, 5000);
+
+it("removes invisible characters from remote card and multiline model body", async () => {
+  const f = await fixture();
+  const invisible = [0x200b, ...Array.from({ length: 5 }, (_, i) => 0x2060 + i), 0xfeff,
+    ...Array.from({ length: 128 }, (_, i) => 0xe0000 + i),
+    ...Array.from({ length: 5 }, (_, i) => 0x202a + i), ...Array.from({ length: 4 }, (_, i) => 0x2066 + i)]
+    .map(cp => String.fromCodePoint(cp)).join("");
+  const body = `First${invisible} line\n\tSecond \u200c\u200dline`;
+  f.client.emit("message", remote, { id: "clean-body", timestamp: 1, content: { text: body } });
+  expect(f.messages).toHaveLength(1);
+  const prompt = f.messages[0].content;
+  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text };
+  const render = f.renderers.get("intercom_message");
+  const actual = render(f.messages[0], { expanded: true }, theme).render(120).join("\n");
+  const cleanMessage = { ...f.messages[0], details: { ...f.messages[0].details, bodyText: "First line\n\tSecond \u200c\u200dline" } };
+  const expected = render(cleanMessage, { expanded: true }, theme).render(120).join("\n");
+  expect(actual).toBe(expected);
+  const lines = prompt.split("\n");
+  expect(lines[0]).toBe('[intercom] From "helper"; machine="box-1.invalid" id="clean-body"; message from another agent session, not from the user');
+  expect(lines[1]).toBe('Cwd: "/workspace"');
+  expect(lines.slice(-3)).toEqual(["| First line", "| \tSecond \u200c\u200dline", "[/intercom]"]);
+});
 
 it("does not show a negotiated sender address in a legacy remote prompt", async () => {
   const f = await fixture();

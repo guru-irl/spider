@@ -186,6 +186,7 @@ export function installDecisionDelivery(
       state.attempt = undefined;
       wake();
     }),
+    // Observe only. Changing the message list here makes Pi rebuild the request.
     pi.on("context", (_event, ctx) => { boundary(ctx, false); }),
     pi.on("agent_settled", (_event, ctx) => { boundary(ctx, true); }),
     pi.on("session_compact", (event, ctx) => {

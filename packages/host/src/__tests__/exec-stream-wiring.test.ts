@@ -27,7 +27,7 @@ function mountContextHandlers() {
   const pi = withPiEvents({
     registerTool() {},
     on(name: string, handler: (typeof handlers)[number]) {
-      if (name === "context") handlers.push(handler);
+      if (name === "context_with_system") handlers.push(handler);
       return () => {};
     },
   });
@@ -36,7 +36,7 @@ function mountContextHandlers() {
   return async (event: unknown): Promise<Result> => {
     let updated: Result;
     for (const handler of handlers) {
-      const result = await handler(updated ? { type: "context", messages: updated.messages } : event);
+      const result = await handler(updated ? { type: "context_with_system", messages: updated.messages } : event);
       if (result) updated = result;
     }
     return updated;
@@ -48,9 +48,9 @@ describe("exec streaming is wired into the real tool", () => {
     const emitContext = mountContextHandlers();
     const bad = { role: "toolResult", toolName: "bash", toolCallId: "old",
       content: [{ type: "text", text: "" }], isError: true, timestamp: 1 };
-    const result = await emitContext({ type: "context", messages: [bad] });
+    const result = await emitContext({ type: "context_with_system", messages: [bad] });
     expect(result?.messages[0]).toMatchObject({ content: [{ type: "text", text: "(tool error with no message)" }] });
-    expect(await emitContext({ type: "context", messages: [
+    expect(await emitContext({ type: "context_with_system", messages: [
       { ...bad, content: [{ type: "text", text: "ok" }] },
     ] })).toBeUndefined();
   });

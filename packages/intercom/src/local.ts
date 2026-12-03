@@ -2271,6 +2271,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (!getLiveContext(ctx)) return;
     initiatingIntercomId = event.messageType === "custom" ? inboundPromptMessageId(event.message) : undefined;
   });
+  // Observe only. Changing the message list here makes Pi rebuild the request.
   pi.on("context", (event, ctx) => {
     if (!getLiveContext(ctx)) return;
     const ids = new Set<string>();

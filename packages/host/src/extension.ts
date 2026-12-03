@@ -44,7 +44,7 @@ import { flushLeft, icon, isAbsolutePathList, isToolSelectorList } from "@spider
 // THE single spider pi extension entry. Composes the whole surface:
 // one `spider` tool + control routing + every contract hook. Later phases
 // attach action handlers via registerAction (re-exported below).
-import type { CacheWarmingDecisionEventResult, ContextEvent, ExtensionAPI, ExtensionContext, MessageRenderer } from "@earendil-works/pi-coding-agent";
+import type { CacheWarmingDecisionEventResult, ContextWithSystemEvent, ExtensionAPI, ExtensionContext, MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { registerLoopSchedule, type SessionScheduler, type LoopArgs, type ScheduleArgs } from "./loop/index";
 import { registerAutoReload } from "./auto-reload.js";
 import { trackReloadActivity } from "./reload-activity.js";
@@ -1176,11 +1176,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     registerGlobalAction(name, ownedHandler, true);
   };
   const agentsUI = registerAgentsUI(pi as any);
-  // Only error results need this backstop: empty successful reads are valid, and rewriting
-  // them makes pi replace the message list, disrupting prompt caching for ordinary sessions.
-  pi.on("context", (event: unknown) => {
+  // Empty successful reads are valid. Repair errors without moving system updates.
+  pi.on("context_with_system", (event: unknown) => {
     if (!ordinaryWorkAllowed()) return undefined;
-    try { return repairBlankToolResults((event as ContextEvent)?.messages ?? []); }
+    try { return repairBlankToolResults((event as ContextWithSystemEvent)?.messages ?? []); }
     catch { return undefined; }
   });
   const organism = new HostOrganismRuntime(getEmbedder, report => {

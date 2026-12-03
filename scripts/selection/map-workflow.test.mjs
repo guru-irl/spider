@@ -83,13 +83,24 @@ test('manual main maps share the main queue and record only the current commit',
 test('the recorder wraps the same root shard runner and reduces only a complete report', t => {
   const job = map.jobs.record;
   assert.deepEqual(job.strategy.matrix.shard, [1, 2, 3, 4, 5, 6]);
-  assert.equal(planRootShards(process.cwd(), job.strategy.matrix.shard.length).maxWorkers, 2);
   const inventory = job.steps.find(step => step.name?.startsWith('Test recorder'));
   assert.match(inventory.run, /vitest list --filesOnly --json/);
   assert.doesNotMatch(inventory.run, /--shard|old-path/);
   const record = job.steps.find(step => step.name === 'Record test shard');
   const reduce = job.steps.find(step => step.name === 'Reduce process snapshots');
   assert.match(reduce.run, /reduce\.mjs .*"\$SELECTION_WORK\/vitest\.json"/);
+
+  // Record under the same conditions as CI's root shards, whose timings the PR
+  // selector reuses to balance its own shards.
+  const shards = workflow('ci.yml').jobs.test;
+  const workers = text => text.match(/run-root-shard\.mjs .* (\d+)(?: \|\| .*)?$/m)?.[1];
+  const ciWorkers = workers(shards.steps.find(step => step.run?.includes('run-root-shard.mjs')).run);
+  assert.ok(ciWorkers);
+  assert.equal(workers(record.run), ciWorkers);
+  assert.equal(job['runs-on'], shards['runs-on']);
+  const plan = planRootShards(process.cwd(), job.strategy.matrix.shard.length, Number(ciWorkers));
+  assert.equal(plan.shards.length, job.strategy.matrix.shard.length);
+  assert.ok(plan.shards.every(files => files.length > 0));
 
   const scratch = resolve('.spider/scratch');
   mkdirSync(scratch, { recursive: true });
@@ -111,7 +122,7 @@ test('the recorder wraps the same root shard runner and reduces only a complete 
   const failedCase = run('case');
   assert.equal(failedCase.status, 0, failedCase.stderr);
   assert.deepEqual(readFileSync(join(cwd, 'invocation'), 'utf8').trimEnd().split('\n'),
-    [join(cwd, 'raw'), 'node', 'scripts/selection/run-root-shard.mjs', '2/6', join(cwd, 'vitest.json')]);
+    [join(cwd, 'raw'), 'node', 'scripts/selection/run-root-shard.mjs', '2/6', join(cwd, 'vitest.json'), ciWorkers]);
 });
 
 test('a scoreboard failure cannot stop a valid map from being published', () => {

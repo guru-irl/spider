@@ -8,12 +8,14 @@ import type { Owner, PaneReservation } from '../../../herdr/src/contracts.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { parsePaneInventoryPage, parseRemotePaneReply } from '../../../herdr/src/panes/codec.js';
 import { createPaneRuntime } from '../herdr/pane-runtime.js';
-const boundary = vi.hoisted(() => ({ service: null as PaneServicePorts | null, auxiliary: null as PresentedAuxiliaryOptions | null, openPresented: vi.fn(), page: null as unknown, reply: null as unknown, labels: {} as Record<string, string>, state: { version: 2, revision: 0, slots: [], attempts: [], presentations: [], launches: [], choices: [] } as unknown as PlacementState }));
+import type { PaneFolderMachine } from '../herdr/pane-folders.js';
+import type { PaneEndpointRoute } from '../herdr/pane-transport.js';
+const boundary = vi.hoisted(() => ({ resolveMachine: null as null | ((machine: PaneFolderMachine) => Promise<PaneEndpointRoute>), service: null as PaneServicePorts | null, auxiliary: null as PresentedAuxiliaryOptions | null, openPresented: vi.fn(), page: null as unknown, reply: null as unknown, labels: {} as Record<string, string>, state: { version: 2, revision: 0, slots: [], attempts: [], presentations: [], launches: [], choices: [] } as unknown as PlacementState }));
 vi.mock('../../../herdr/src/panes/service.js', () => ({ createPaneService: (ports: PaneServicePorts) => { boundary.service = ports; return {}; } }));
 vi.mock('../../../herdr/src/panes/auxiliary.js', () => ({ createPresentedAuxiliaryPanes: (ports: PresentedAuxiliaryOptions) => { boundary.auxiliary = ports; return { openPresented: boundary.openPresented }; } }));
 vi.mock('../../../herdr/src/panes/store.js', () => ({ createPanePlacementStore: () => ({ read: async () => boundary.state, update: async (change: (state: PlacementState) => PlacementState) => { boundary.state = change(boundary.state); } }) }));
 vi.mock('../herdr/bin/pane-endpoint.js', () => ({ createProductionPaneEndpointPorts: () => ({}) }));
-vi.mock('../herdr/pane-transport.js', () => ({ createPaneRemoteRequest: () => async (_machine: unknown, request: { op: string }) => request.op === 'list' ? { op: 'list', page: boundary.page } : boundary.reply }));
+vi.mock('../herdr/pane-transport.js', () => ({ createPaneRemoteRequest: (ports: { resolveMachine: (machine: PaneFolderMachine) => Promise<PaneEndpointRoute> }) => { boundary.resolveMachine = ports.resolveMachine; return async (_machine: unknown, request: { op: string }) => request.op === 'list' ? { op: 'list', page: boundary.page } : boundary.reply; } }));
 vi.mock('../../../herdr/src/client/app.js', () => ({ createAppClient: () => ({ ownerPlacement: async () => ({ space: 'space-1', tab: 'tab-1', pane: 'pane-1' }) }) }));
 vi.mock('../../../herdr/src/client/argv-client.js', () => ({ createArgvClient: () => ({}) }));
 vi.mock('../../../herdr/src/client/hc.js', () => ({ invokeCli: async () => ({ machines: [{ id: 'core-source', name: 'box-1.invalid', state: 'connected', aliases: [] }, { id: 'core-other', name: 'box-2.invalid', state: 'connected', aliases: [] }] }) }));
@@ -21,7 +23,7 @@ vi.mock('../../../herdr/src/panes/hc.js', () => ({ readPaneTerminal: async () =>
 const owner: Owner = { sessionId: 'session-1' as never, generation: 'generation-1' as never, terminal: { coreId: 'core-source' as never, terminalId: 't1' as never, address: 'core-source/t1' as never, socket: '/home/example/core.sock', sessionNamespace: 'test' }, cwd: '/home/example', sessionFile: null, name: 'agent' };
 const target: PaneTarget = { coreId: 'core-source' as never, terminalId: 't2' as never, address: 'core-source/t2' as never, createdMs: 1, identityLabels: {}, alias: 'box-1.invalid', machineId: null, kind: 'subagent', sessionId: owner.sessionId, generation: owner.generation, homeEpoch: null, runId: 'run-1' as never, consoleId: null, name: 'child', cwd: '/home/example' };
 function fixture() {
-  const config = parseHerdrConfig({ mode: 'full', app: { binary: '/usr/bin/false', home: '/home/example/app' }, core: { binary: '/usr/bin/false', config: '/home/example/core.toml' }, globalRoot: '/home/example/state', agentDirectory: '/home/example/agent', shellRc: '/home/example/rc', machines: [{ name: 'box-1.invalid', paneSource: true, nodePath: '/usr/bin/node', runtime: { directory: '/home/example/jobs', commands: {} } }, { name: 'box-2.invalid', paneSource: true, nodePath: '/usr/bin/node', runtime: { directory: '/home/example/jobs', commands: {} } }], spaces: [] });
+  const config = parseHerdrConfig({ mode: 'full', app: { binary: '/usr/bin/false', home: '/home/example/app' }, core: { binary: '/usr/bin/false', config: '/home/example/core.toml' }, globalRoot: '/home/example/state', agentDirectory: '/home/example/agent', shellRc: '/home/example/rc', machines: [{ name: 'box-1.invalid', paneSource: true, nodePath: '/usr/bin/node', globalRoot: '/srv/spider/global', runtime: { directory: '/home/example/jobs', commands: {} } }, { name: 'box-2.invalid', paneSource: true, nodePath: '/usr/bin/node', runtime: { directory: '/home/example/jobs', commands: {} } }], spaces: [] });
   const runtime = createPaneRuntime({ config, hc: { identity: async () => ({ coreId: 'core-local', socket: '/home/example/core.sock', sessionNamespace: 'test' }), setLabels: async (_address: unknown, labels: Record<string, string>) => { boundary.labels = labels; } } as never, env: {}, packageRoot: '/home/example/package', endpointBytes: Buffer.from('endpoint') });
   runtime.createService();
   return { runtime, service: boundary.service!, auxiliary: boundary.auxiliary!, reservation: { id: 'run-1', owner, kind: 'subagent', viewer: 't-local', pane: 'pane-1' } as PaneReservation };
@@ -104,4 +106,11 @@ test('production binding validates the live view before storing or labelling it'
   await expect(auxiliary.bindTarget(reservation, target, { observe: false })).rejects.toThrow(/generation/);
   expect((await runtime.store.read()).presentations).toEqual([]);
   expect(boundary.labels).toEqual({});
+});
+
+test('runtime routes the selected source with its configured root', async () => {
+  const { service } = fixture();
+  const machine = (await service.machines()).find(row => row.coreId === 'core-source')!;
+  if (!machine.coreId) throw new Error('Expected the selected source core');
+  expect(await boundary.resolveMachine!({ ...machine, coreId: machine.coreId })).toMatchObject({ on: 'core-source', nodePath: '/usr/bin/node', globalRoot: '/srv/spider/global' });
 });

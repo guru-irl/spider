@@ -953,7 +953,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           const configured = request.config.machines.find(machine => machine.name === destination.alias);
           if (!configured?.nodePath) throw new HerdrError('machine-changed', 'Endpoint diagnostic route is unavailable');
           const coreId = await diagnosticCore(configured, destination.coreId);
-          return { on: coreId, coreId, nodePath: configured.nodePath };
+          return { on: coreId, coreId, nodePath: configured.nodePath, globalRoot: configured.globalRoot };
         } });
         for (const configured of sources) {
           if (runtimeAvailability?.shouldSkip(configured.name)) continue;

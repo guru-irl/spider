@@ -171,3 +171,27 @@ test('box to box mapping never probes the Mac filesystem', async () => {
   expect(request.mock.calls[0][0].coreId).toBe('core-1'); expect(request.mock.calls[1][0].coreId).toBe('core-2');
   expect(request.mock.calls[1][1]).toMatchObject({ op: 'resolve-folder', repoKey: 'repo-1', workspaceId: 'workspace-1', relativeCwd: 'src' });
 });
+
+
+test('remote folder requests pass the configured machine root', async () => {
+  const digest = 'a'.repeat(64), identity = { coreId: 'core-2' as CoreId, alias: 'box-2.invalid', machineId: 'machine-2' };
+  const exec = vi.fn(async (_on: string, args: string[]) => {
+    const value = JSON.parse(args.at(-1)!);
+    return Buffer.from(JSON.stringify(value.op === 'handshake' ? { version: 1, op: 'handshake', protocol: 1, buildDigest: digest } : { version: 1, op: 'resolve-folder', result: { status: 'no-mapping', cwd: null, exists: null } }));
+  });
+  const request = createPaneFolderRemoteRequest({ exec, buildDigest: digest, resolveMachine: async () => ({ on: 'box-2.invalid', coreId: identity.coreId, nodePath: '/usr/bin/node', globalRoot: '/srv/spider/global' }) });
+  await request(identity, { version: 1, op: 'resolve-folder', repoKey: 'https://example.invalid/team/repo.git', workspaceId: 'workspace-1', relativeCwd: 'src' });
+  expect(exec.mock.calls.map(([, args]) => args.slice(0, 3))).toEqual([['/usr/bin/env', 'SPIDER_GLOBAL_ROOT=/srv/spider/global', '/usr/bin/node'], ['/usr/bin/env', 'SPIDER_GLOBAL_ROOT=/srv/spider/global', '/usr/bin/node']]);
+});
+
+test('remote folder reads refuse a changed machine root', async () => {
+  const digest = 'a'.repeat(64), identity = { coreId: 'core-2' as CoreId, alias: 'box-2.invalid', machineId: 'machine-2' };
+  const route = { on: 'box-2.invalid', coreId: identity.coreId, nodePath: '/usr/bin/node', globalRoot: '/srv/old' };
+  const resolveMachine = vi.fn().mockResolvedValueOnce(route).mockResolvedValue({ ...route, globalRoot: '/srv/new' });
+  const exec = vi.fn(async (_on: string, args: string[]) => {
+    const value = JSON.parse(args.at(-1)!);
+    return Buffer.from(JSON.stringify(value.op === 'handshake' ? { version: 1, op: 'handshake', protocol: 1, buildDigest: digest } : { version: 1, op: 'resolve-folder', result: { status: 'no-mapping', cwd: null, exists: null } }));
+  });
+  const request = createPaneFolderRemoteRequest({ exec, buildDigest: digest, resolveMachine });
+  await expect(request(identity, { version: 1, op: 'resolve-folder', repoKey: 'https://example.invalid/team/repo.git', workspaceId: 'workspace-1', relativeCwd: 'src' })).rejects.toMatchObject({ code: 'pane-machine-mismatch' });
+});

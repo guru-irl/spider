@@ -1,8 +1,32 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { access, chmod, readFile, stat, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { HerdrError } from '../../../herdr/src/client/parse.js';
+import { runRemoteObserver } from '../../../herdr/src/jobs/observer.js';
 import type { HerdrHarness } from '../../../herdr/src/__tests__/isolated.js';
-import { mountedFixture, heldObserverScenario, assertNoNativeNotes, launchScenario, installFixtureRuntime, closePaneScenario } from './herdr-wiring-fixture.js';
+import { createClientFixture } from '../../../herdr/src/__tests__/testutil.js';
+import { installFastCoreTransport } from './herdr-setup-fast-core.js';
+import { mountedFixture, heldObserverScenario, assertNoNativeNotes, closePaneScenario } from './herdr-wiring-fixture.js';
+
+let restoreFixtureTransport: (() => void) | undefined;
+vi.mock('./herdr-fixture-inventory.testutil.js', async importOriginal => {
+  const fixture = await importOriginal<typeof import('./herdr-fixture-inventory.testutil.js')>();
+  return {
+    ...fixture,
+    async createHostHerdrHarness(mode: 'fake' | 'hc') {
+      const h = await fixture.createHostHerdrHarness(mode);
+      if (mode === 'fake') {
+        // Only the harness's hc binary takes the socket path. The mount still
+        // uses recorded-hc, and payloads, viewers and streams stay subprocesses.
+        // During overlapping cleanup the older harness goes back to processes.
+        restoreFixtureTransport?.();
+        restoreFixtureTransport = installFastCoreTransport(h);
+      }
+      return h;
+    },
+  };
+});
 
 const readyProbe = vi.hoisted(() => ({ active: undefined as {
   root: string; core: string; armed: string; seen: string; observed?: string; receipt?: string;
@@ -57,7 +81,6 @@ vi.mock('node:fs/promises', async importOriginal => {
 });
 
 async function installReadyProbe(h: HerdrHarness, overlap?: (address: string) => Promise<void>): Promise<void> {
-  const { writeFile } = await import('node:fs/promises');
   const probe = { root: h.root, core: join(h.directories.local, 'core.json'), armed: join(h.root, 'ready-armed'), seen: join(h.root, 'ready-seen'), overlap };
   readyProbe.active = probe;
   if (overlap) return;
@@ -83,16 +106,19 @@ if (process.argv.includes('--remote-observer')) {
   vi.stubEnv('NODE_OPTIONS', `${process.env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload).href}`.trim());
 }
 
-afterEach(() => { readyProbe.active = undefined; vi.unstubAllEnvs(); vi.resetModules(); });
+afterEach(() => {
+  restoreFixtureTransport?.();
+  restoreFixtureTransport = undefined;
+  readyProbe.active = undefined;
+  vi.unstubAllEnvs();
+});
 
 it('a pane observer closed before startup returns zero without touching a core', async () => {
-  const { runRemoteObserver } = await import('../../../herdr/src/jobs/observer.js'); const signal = new AbortController(); signal.abort();
+  const signal = new AbortController(); signal.abort();
   expect(await runRemoteObserver({ hcBinary: process.execPath, address: 'remote.invalid/t1' as never, nonce: 'closed', exitFile: resolve('.spider/scratch/no-observer-gate'), env: {}, signal: signal.signal, holdOpen: true })).toBe(0);
 });
 
 it('a naturally finished observer returns the attach exit code without a removal gate', async () => {
-  const { createClientFixture } = await import('../../../herdr/src/__tests__/testutil.js');
-  const { runRemoteObserver } = await import('../../../herdr/src/jobs/observer.js'); const { writeFile, chmod } = await import('node:fs/promises');
   const core = await createClientFixture(); const binary = join(core.root, 'attach');
   try {
     await writeFile(binary, '#!/bin/sh\nexit 23\n'); await chmod(binary, 0o700);
@@ -101,8 +127,6 @@ it('a naturally finished observer returns the attach exit code without a removal
 }, 20000);
 
 it('a short-job pane observer stays open after acknowledgement and exits zero when closed', async () => {
-  const { createClientFixture } = await import('../../../herdr/src/__tests__/testutil.js');
-  const { runRemoteObserver } = await import('../../../herdr/src/jobs/observer.js'); const { writeFile, chmod, access } = await import('node:fs/promises');
   const core = await createClientFixture(); const binary = join(core.root, 'attach'), closed = join(core.root, 'closed'), exitFile = join(core.root, 'removed.json');
   const abort = new AbortController(); let settled = false;
   try {
@@ -132,7 +156,6 @@ it.each(['observer', 'console'] as const)('publishes the %s ready file without e
   await closePaneScenario('fake', pane, undefined, undefined, {
     beforeStart: installReadyProbe,
     async afterOpen() {
-      const { access, readFile, stat } = await import('node:fs/promises');
       expect(readyProbe.active?.observed).toBe('missing');
       const receipt = readyProbe.active!.receipt!;
       expect(JSON.parse(await readFile(receipt, 'utf8'))).toMatchObject({ version: 1, jobId: expect.any(String), nonce: expect.stringMatching(/^[a-f0-9]{32}$/), acknowledgedAt: expect.any(Number) });
@@ -183,7 +206,6 @@ it.each([
   ['inventory-error', /^Injected inventory error \(hc get t\d+\)$/],
   ['viewer-error', /^Injected viewer error \(hc rm t\d+\)$/],
 ] as const)('reports an unrelated %s', async (order, message) => {
-  const { HerdrError } = await import('../../../herdr/src/client/parse.js');
   let caught: unknown;
   try { await closePaneScenario('fake', 'observer', undefined, order); }
   catch (error) { caught = error; }

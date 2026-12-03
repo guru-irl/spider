@@ -45,7 +45,7 @@ vi.mock("node:fs", async importOriginal => {
     if (fixtureFlush.skip && typeof args[0] === "string" && pairScenarioOwnsPath(args[0])) fixtureFds.add(fd);
     return fd;
   }, fsyncSync(fd: number) {
-    if (!fixtureFds.has(fd)) fs.fsyncSync(fd);
+    if (!(fixtureFlush.skip && fixtureFds.has(fd))) fs.fsyncSync(fd);
   }, closeSync(fd: number) { fixtureFds.delete(fd); fs.closeSync(fd); } };
 });
 

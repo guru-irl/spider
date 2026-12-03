@@ -417,6 +417,9 @@ test('pane headers share one snapshot process instead of starting one each', asy
   for (const view of views) m.initPaneHeaderProjection(view, context, host);
   await Promise.all(jobs);
   expect(host.exec).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(host.exec.mock.calls[0][1].at(-1))).toEqual({
+    version: 1, op: 'snapshot', operationId: expect.any(String),
+  });
   for (const view of views) expect(view.machineSnapshot.presentations[0].id).toBe('pres-1');
   for (const view of views) m.closePaneHeaderProjection(view);
 });

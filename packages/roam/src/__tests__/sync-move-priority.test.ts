@@ -78,7 +78,7 @@ it.each(["global publication", "saved cut"] as const)("starts %s before queued b
   const { f, sync: makeSync, gate } = fixture([BOX, BOX2, BOX3]);
   f.config.limits.peerConcurrency = 1;
   const sync = makeSync(), busy = gate();
-  const cutGate = kind === "saved cut" ? gate() : undefined;
+  const moving = gate(), other = gate();
   const started: string[] = [];
   const target = kind === "global publication" ? f.peers[2] : f.peers[1];
   const remote = f.remotes.get(target.machineId)!;
@@ -88,34 +88,60 @@ it.each(["global publication", "saved cut"] as const)("starts %s before queued b
     if (op.kind !== "inventory") return;
     if (peer.machineId === target.machineId && op.args.storeKey === (kind === "global publication" ? "global" : key)) {
       started.push("move");
-      return cutGate?.wait();
+      return moving.wait();
     } else if (op.args.storeKey === "global") {
       started.push(peer.machineId);
       if (peer.machineId === BOX) return busy.wait();
+      if (kind === "saved cut" && peer.machineId === BOX3) return other.wait();
     }
   });
   const first = sync.sync(BOX);
   const queued = [sync.sync(BOX2)];
   await busy.entered;
   // The cut case queues background work for the move's own peer, followed by another peer.
-  if (cutGate) queued.push(sync.sync(BOX3));
+  if (kind === "saved cut") queued.push(sync.sync(BOX3));
   const move = kind === "global publication" ? sync.syncGlobal(target) : sync.syncMoveCuts(target, "pull", [cut]);
   void move.catch(() => {});
-  // Let runnable promise continuations reach the transport without releasing the held exchange.
-  await vi.advanceTimersByTimeAsync(0);
+  await moving.entered;
   expect(started).toEqual([BOX, "move"]);
-  if (cutGate) {
+  if (kind === "saved cut") {
     busy.release();
     await first;
-    await vi.advanceTimersByTimeAsync(0);
-    expect(started).toEqual([BOX, "move"]);
-    cutGate.release();
+    await other.entered;
+    expect(started).toEqual([BOX, "move", BOX3]);
+    other.release();
   }
+  moving.release();
   await move;
   busy.release();
   const results = await Promise.all([first, ...queued]);
   expect(results.flat()).toEqual([]);
-  expect(started.filter(label => label !== "move")).toEqual(kind === "saved cut" ? [BOX, BOX2, BOX3] : [BOX, BOX2]);
+  expect(started.filter(label => label !== "move")).toEqual(kind === "saved cut" ? [BOX, BOX3, BOX2] : [BOX, BOX2]);
+});
+
+it("runs other peers' background work while a move waits for the move slot", async () => {
+  const { f, sync: makeSync, gate } = fixture([BOX, BOX2, BOX3]);
+  const sync = makeSync(), moving = gate(), other = gate();
+  const started: string[] = [];
+  f.hook((peer, op) => {
+    if (op.kind !== "inventory" || op.args.storeKey !== "global") return;
+    started.push(peer.machineId);
+    if (peer.machineId === BOX) return moving.wait();
+    if (peer.machineId === BOX3) return other.wait();
+  });
+  const first = sync.syncGlobal(f.peers[0]);
+  void first.catch(() => {});
+  await moving.entered;
+  const waiting = sync.syncGlobal(f.peers[1]);
+  void waiting.catch(() => {});
+  const samePeer = sync.sync(BOX2);
+  const unrelated = sync.sync(BOX3);
+  await other.entered;
+  expect(started).toEqual([BOX, BOX3]);
+  other.release();
+  moving.release();
+  await Promise.all([first, waiting, samePeer, unrelated]);
+  expect(started).toEqual([BOX, BOX3, BOX2, BOX2]);
 });
 
 it.each(["refusal", "deadline"] as const)("waits for the started exchange and resumes same-peer background work after move %s", async failure => {

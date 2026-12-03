@@ -80,16 +80,13 @@ type CatalogQueue = {
 const catalogQueues = new Map<string, CatalogQueue>();
 function pumpSyncQueue(key: string, queue: CatalogQueue): void {
   const blockedPeers = new Set(queue.activePeers);
-  const blockedBackground = new Set<SyncSlots>();
   for (const jobs of [queue.moves, queue.background]) {
     for (let i = 0; i < jobs.length;) {
       const job = jobs[i], { machineId, slots } = job;
       const peerBlocked = machineId !== undefined && blockedPeers.has(machineId);
-      // Even if this job can't start, a later job for this peer can't pass it.
+      // A blocked job keeps its place for this peer only. Other peers can use free slots.
       if (machineId !== undefined) blockedPeers.add(machineId);
-      // Keep each adapter's background FIFO, including while its head waits for a move.
-      if (peerBlocked && jobs === queue.background) blockedBackground.add(slots);
-      if (peerBlocked || blockedBackground.has(slots) || slots.active >= slots.capacity) { i++; continue; }
+      if (peerBlocked || slots.active >= slots.capacity) { i++; continue; }
       jobs.splice(i, 1);
       slots.active++;
       queue.active++;

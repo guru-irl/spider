@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { openDbAt, paths } from "@spider/db-core";
 import { parseConfig } from "../config";
 import { runLocalDoctor } from "../local-diagnostics";
+import * as intercomReadiness from "../intercom-readiness";
 import type { IntercomReadiness } from "../intercom-readiness";
+import { main } from "../cli";
 import { createIntercomRegistry } from "../intercom-registry";
 
 import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom-pair-fixture";
@@ -211,6 +213,27 @@ it("public v0 doctor warns on a drained offline box", async () => {
   save("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: "invalid" });
   const invalidRoutes = await runLocalDoctor({ ...input, publicV0: true });
   expect(invalidRoutes.diagnostics).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^intercom-legacy-drained:/) }));
+});
+
+it("remote doctor observation warns for a drained offline box", async () => {
+  const { root, offline } = offlineBox();
+  writeFileSync(join(root, "roam", "active-release.json"), JSON.stringify(`/fixture/spider-releases/${"a".repeat(64)}/node_modules/@guru-irl/spider`), { mode: 0o600 });
+  const readiness = vi.spyOn(intercomReadiness, "inspectIntercomReadiness").mockResolvedValue(offline);
+  try {
+    const observe = async () => {
+      let out = "", err = "";
+      expect(await main(["--global-root", root, "roam", "observe", "doctor"], { out: text => { out += text; }, err: text => { err += text; } })).toBe(0);
+      expect(err).toBe("");
+      return JSON.parse(out).value.diagnostics as Array<{ severity: string; reason: string }>;
+    };
+    const rows = await observe();
+    expect(rows).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^intercom-broker-offline:/) }));
+    expect(rows.some(item => item.severity === "block" && /^intercom-(legacy-drained|federation):/.test(item.reason))).toBe(false);
+    readiness.mockResolvedValue({ ...offline, intercomEvidence: { ...offline.intercomEvidence, legacy: "legacy-pending-asks" } });
+    const pending = await observe();
+    expect(pending).toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringContaining("intercom-legacy-drained: legacy-pending-asks") }));
+    expect(pending.some(item => item.reason.startsWith("intercom-broker-offline:"))).toBe(false);
+  } finally { readiness.mockRestore(); }
 });
 
 it.each([

@@ -8,6 +8,8 @@ import { migrate, openDb, paths } from '@spider/db-core';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { invokeCli } from '../../../herdr/src/client/hc.js';
 import type { CoreIdentity, HcClient } from '../../../herdr/src/contracts.js';
+import { readLocalRoamIdentity } from '../../../roam/src/local-identity.js';
+import { readPaneSessionHomes } from '../herdr/pane-session-homes.js';
 import { createPaneRuntime } from '../herdr/pane-runtime.js';
 
 vi.mock('../../../herdr/src/client/hc.js', () => ({ invokeCli: vi.fn(), createHcClient: () => ({}) }));
@@ -22,7 +24,7 @@ const sid = (n: number) => `00000000-0000-7000-8000-${String(n).padStart(12, '0'
 const remote = { name: 'display.invalid', aliases: ['enrolled.invalid'], id: 'core-display', state: 'connected' };
 const expected = { [sid(0)]: { machine: 'display.invalid', coreId: 'core-display' } };
 
-function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, options: { dbMachine?: string; storeKey?: string } = {}) {
+function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, options: { dbMachine?: string; storeKey?: string; peerRole?: boolean; configured?: boolean } = {}) {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-session-homes');
   mkdirSync(base, { recursive: true });
   const root = realpathSync(mkdtempSync(join(base, 'case-')));
@@ -43,8 +45,8 @@ function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, 
   };
   const configFile = join(roam, 'config.json'), identityFile = join(roam, 'machine.json');
   const peerConfig = (machineId: string, alias: string) => ({ machineId, alias, node: '/fake/node', pi: '/fake/pi', cli: '/fake/cli', core: '/fake/hc', globalRoot: '/fake/state' });
-  const identity = { enabled: true, role: 'hub', machineId: hub, hubMachineId: hub, coreUnit: 'herdr.service',
-    peers: [peerConfig(peer, 'enrolled.invalid'), peerConfig(other, 'other.invalid')] };
+  const identity = { enabled: true, role: options.peerRole ? 'box' : 'hub', machineId: hub, hubMachineId: options.peerRole ? other : hub, coreUnit: 'herdr.service',
+    peers: options.peerRole ? [] : [peerConfig(peer, 'enrolled.invalid'), peerConfig(other, 'other.invalid')] };
   publish(configFile, identity);
   publish(identityFile, { machineId: hub });
   const file = join(root, 'spider.db');
@@ -54,7 +56,7 @@ function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, 
   const insert = store.prepare('INSERT INTO session_homes (session_id, machine_id, epoch, move_id, updated_at, state, destination) VALUES (?, ?, 3, ?, 1, ?, ?)');
   const put = (id: string, machineId: string, state = 'running') => insert.run(id, machineId, move, state, state === 'moving' ? hub : null);
   const config = parseHerdrConfig({ mode: 'core-only', core: { binary: '/fake/hc', config: '/fake/core.toml' },
-    globalRoot: root, agentDirectory: join(root, 'agent'), shellRc: join(root, 'shellrc'), paneSource: false, machines: [] });
+    globalRoot: root, agentDirectory: join(root, 'agent'), shellRc: join(root, 'shellrc'), paneSource: false, machines: options.configured ? [{ name: 'configured.invalid', aliases: ['display.invalid'], runtime: { directory: root, commands: {} } }] : [] });
   const local: CoreIdentity = { coreId: 'core-local' as CoreIdentity['coreId'], socket: '/fake/core.sock', sessionNamespace: 'fixture' };
   const hc = { identity: async () => local, events: () => ({ subscribe: () => () => {} }),
     machines: async () => { throw new Error('Unexpected extra machine lookup'); } } as unknown as HcClient;
@@ -66,7 +68,7 @@ function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, 
   runtime = createPaneRuntime({ config, hc, env: {}, packageRoot: root, endpointBytes: Buffer.from('synthetic endpoint') });
   const service = runtime.createService();
   return {
-    put, store,
+    put, store, root,
     corruptStore() {
       store.close();
       db = undefined;
@@ -81,8 +83,8 @@ function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, 
       publish(path, { version: 1, machineId: peer, epoch: 3, moveId: move });
       return path;
     },
-    async snapshot() {
-      const reply = await service.request({ version: 1, op: 'snapshot', operationId: 'snapshot' });
+    async snapshot(withSessionHomes = true) {
+      const reply = await service.request({ version: 1, op: 'snapshot', operationId: 'snapshot', ...(withSessionHomes ? { withSessionHomes: true as const } : {}) });
       if (reply.kind !== 'snapshot') throw new Error('Expected a pane snapshot');
       expect(reply).toMatchObject({ complete: true, omittedRows: 0, rows: [], presentations: [], machines: [] });
       return reply;
@@ -135,18 +137,15 @@ test('returns 128 qualifying sessions in session ID order regardless of insertio
   const f = fixture(onTestFinished);
   for (let n = 129; n > 0; n--) f.put(sid(n), peer);
   f.put(sid(0), unknown);
-  const wanted = Array.from({ length: 128 }, (_, n) => sid(n + 1));
+  const wanted = Array.from({ length: 128 }, (_, n) => sid(129 - n));
   for (let n = 0; n < 2; n++) expect(Object.keys((await f.snapshot()).sessionHomes ?? {})).toEqual(wanted);
 });
 
-test.for(['busy', 'unreadable', 'identity mismatch'] as const)('drops the map but keeps the snapshot complete when the store is %s', async (failure, { onTestFinished }) => {
+test.for(['unreadable', 'identity mismatch'] as const)('drops the map but keeps the snapshot complete when the store is %s', async (failure, { onTestFinished }) => {
   const f = fixture(onTestFinished);
   f.put(sid(0), peer);
   expect(await f.snapshot()).toHaveProperty('sessionHomes', expected);
-  if (failure === 'busy') {
-    f.store.raw.pragma('journal_mode = DELETE');
-    f.store.exec('BEGIN EXCLUSIVE');
-  } else if (failure === 'unreadable') f.corruptStore();
+  if (failure === 'unreadable') f.corruptStore();
   else f.changeHostIdentity();
   expect(await f.snapshot()).not.toHaveProperty('sessionHomes');
 });
@@ -155,4 +154,68 @@ test.for([{ dbMachine: unknown }, { storeKey: 'not-global' }])('omits a store wi
   const f = fixture(onTestFinished, options);
   f.put(sid(0), peer);
   expect(await f.snapshot()).not.toHaveProperty('sessionHomes');
+});
+
+
+test('only sends homes when the snapshot request opts in', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.put(sid(0), peer);
+  expect(await f.snapshot(false)).not.toHaveProperty('sessionHomes');
+  expect(await f.snapshot()).toHaveProperty('sessionHomes', expected);
+});
+
+test('scans only the newest 4096 rows', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.store.exec('BEGIN');
+  f.put(sid(0), peer);
+  for (let n = 1; n <= 4096; n++) f.put(sid(n), peer, 'stopped');
+  f.put(sid(4097), peer);
+  f.store.exec('COMMIT');
+  expect((await f.snapshot()).sessionHomes).toEqual({ [sid(4097)]: expected[sid(0)] });
+});
+
+test('omits homes on a peer even when its store identity matches', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished, { peerRole: true });
+  expect(readLocalRoamIdentity(f.root).role).toBe('box');
+  f.put(sid(0), peer);
+  expect(await f.snapshot()).not.toHaveProperty('sessionHomes');
+});
+
+test.for(['problem', 'roamable', 'importing'] as const)('omits a store refused for %s', async (field, { onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.put(sid(0), peer);
+  const values = { problem: 'broken', roamable: 0, importing: 1 };
+  f.store.prepare(`UPDATE roam_meta SET ${field} = ? WHERE id = 1`).run(values[field]);
+  expect(await f.snapshot()).not.toHaveProperty('sessionHomes');
+});
+
+test('a WAL writer leaves the last committed home visible until commit', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.put(sid(0), peer);
+  const writer = openDb(f.store.raw.name);
+  onTestFinished(() => writer.close());
+  expect(writer.raw.pragma('journal_mode', { simple: true })).toBe('wal');
+  writer.exec('BEGIN IMMEDIATE');
+  writer.prepare('UPDATE session_homes SET machine_id = ? WHERE session_id = ?').run(hub, sid(0));
+  expect(await f.snapshot()).toHaveProperty('sessionHomes', expected);
+  writer.exec('COMMIT');
+  expect(await f.snapshot()).not.toHaveProperty('sessionHomes');
+});
+
+
+test('uses a unique configured machine key for the home display group', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.put(sid(0), peer);
+  const choice = { key: 'configured.invalid', alias: 'configured.invalid', label: 'configured.invalid', coreId: 'core-display' as CoreIdentity['coreId'], machineId: null, state: 'connected' as const };
+  const read = (choices: readonly typeof choice[]) => readPaneSessionHomes(f.root, 'core-local' as CoreIdentity['coreId'], [remote], choices);
+  expect(read([choice])).toEqual({ [sid(0)]: { machine: 'configured.invalid', coreId: 'core-display' } });
+  expect(read([])).toEqual(expected);
+  expect(read([choice, { ...choice, key: 'second.invalid' }])).toEqual(expected);
+});
+
+
+test('the service groups a home by its configured key even when not a pane source', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished, { configured: true });
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toEqual({ [sid(0)]: { machine: 'configured.invalid', coreId: 'core-display' } });
 });

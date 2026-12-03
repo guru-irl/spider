@@ -69,7 +69,7 @@ interface RequestBase { version: 1; operationId: string }
 interface PresentationRequest extends RequestBase { presentationId: string; expectedRevision: number }
 /** Target-bearing handoff and close requests still require source-owned validation before effects. */
 export type PaneServiceRequest =
-  | (RequestBase & { op: 'snapshot' })
+  | (RequestBase & { op: 'snapshot'; withSessionHomes?: true })
   | (RequestBase & { op: 'ready-outcome'; presentationId: string })
   | (RequestBase & { op: 'open'; intent: PaneOpenIntent; machineKey: string; coreId: CoreId; machineId: string | null })
   | (PresentationRequest & { op: 'open-existing'; targetIncarnation: Pick<PaneTarget, 'coreId' | 'terminalId' | 'createdMs'> })
@@ -84,14 +84,14 @@ export type PaneServiceRequest =
 export const PANE_SERVICE_BUILD_PROBE = 'spider-doctor-build-check';
 export interface PaneServiceBuild { entrySha256: string; startedAt: string; pid: number }
 export const PANE_SESSION_HOME_LIMIT = 128;
-export type PaneSessionHomes = Readonly<Record<string, { machine: string; coreId: CoreId }>>;
+export type PaneSessionHomeHints = Readonly<Record<string, { machine: string; coreId: CoreId }>>;
 /** A private, bounded snapshot. Render adapters must project away source Owner fields. */
 export interface PaneServiceSnapshot {
   version: 1; kind: 'snapshot'; complete: boolean; omittedRows: number; revision: number; machines: readonly MachineChoice[];
   presentations: readonly PanePresentation[]; rows: readonly PaneAgentRow[];
   targetFacts: Readonly<Record<string, PaneTerminalFacts>>;
-  /** Committed away homes for display, not pane sources or action targets. */
-  sessionHomes?: PaneSessionHomes;
+  /** Display only. Actions must re-resolve through connected snapshot machines, never these hints. */
+  sessionHomes?: PaneSessionHomeHints;
 }
 export type PaneServiceReply = PaneServiceSnapshot | { version: 1; kind: 'outcome'; outcome: PaneActionOutcome; serviceBuild?: PaneServiceBuild };
 export interface PaneServiceErrorReply { version: 1; kind: 'error'; code: string }

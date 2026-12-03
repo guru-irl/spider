@@ -350,7 +350,14 @@ async function renderFrames(paneColumns = { herdr: [43, 26], roaming: [46, 46], 
       assert.ok(text.endsWith(placeholder), `Missing footer placeholder: ${text}`);
       return tui.sliceByColumn(row, 0, tui.visibleWidth(text.slice(0, -placeholder.length).trimEnd()), true);
     }
+    // A running view's footer moon follows the wall clock. Pin Date.now while the view
+    // renders, so every render draws the same moon frame.
     function workerView(columns) {
+      const wallClock = Date.now;
+      Date.now = now;
+      try { return renderWorkerView(columns); } finally { Date.now = wallClock; }
+    }
+    function renderWorkerView(columns) {
       const view = viewer.createPiRunView({ ui: nonInteractive, cwd: '/demo/shop-api', runName: worker.name, ownerName: owner, themeName: piTheme });
       try {
         view.setRunInfo({ protocol: 2, iconStyle: 'nerd', accent: 'bright-red' });

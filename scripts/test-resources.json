@@ -124,6 +124,19 @@
       "reason": "Example, README, configuration and roaming guards read document text."
     },
     {
+      "id": "usage-doc-contract",
+      "inputs": [
+        "docs/guide/usage.md",
+        "docs/reference.md",
+        "docs/README.md"
+      ],
+      "tests": [
+        "packages/host/src/usage/__tests__/redesign-retirement.test.ts"
+      ],
+      "related": [],
+      "reason": "The usage guide tests read these documents without importing them."
+    },
+    {
       "id": "fixtures",
       "inputs": [
         "packages/*/src/**/fixtures/**"
@@ -226,7 +239,8 @@
     {
       "id": "bundle-reader-inventory",
       "inputs": [
-        "packages/*/src/**/__tests__/**/*.{ts,mjs}",
+        "packages/*test*/src/**/*.{ts,mjs}",
+        "packages/*/src/**/*test*/**/*.{ts,mjs}",
         "packages/*/src/**/*test*.{ts,mjs}"
       ],
       "tests": [

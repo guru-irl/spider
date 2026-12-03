@@ -252,6 +252,7 @@ test('runs the complete inventory for Vite config and Vitest setup changes', asy
 test('runs the complete inventory when selection infrastructure or workflows change', async () => {
   for (const file of ['scripts/selection/select.mjs', 'scripts/selection/subdir/helper.mjs',
     'scripts/test-resources.json', 'scripts/test-shards.ts', 'scripts/selection/known-flakes.json',
+    'scripts/selection/.fixtures/probe.json', '.github/workflows/.hidden.yml',
     '.github/workflows/pr.yml', '.github/workflows/ci.yml']) {
     for (const status of ['A', 'M', 'D']) {
       const result = await fixture({ changes: [changed(file, status), changed('packages/one/src/product.ts')] });
@@ -451,6 +452,16 @@ test('runs doc guards and tests naming or reading a README', async () => {
     files: [file], records: { [c]: row({ reads: [0] }) } }), b, c, docGuard);
 });
 
+test('selects the usage guide contract for docs-only edits without a recording', async () => {
+  const usageGuard = 'packages/host/src/usage/__tests__/redesign-retirement.test.ts';
+  for (const file of ['docs/guide/usage.md', 'docs/reference.md', 'docs/README.md']) {
+    const result = await fixture({ inventory: [...inventory, usageGuard], records: { [usageGuard]: row() },
+      changes: [changed(file)] });
+    assert.equal(result.mode, 'scoped', file);
+    assertSelected(result, docGuard, usageGuard);
+  }
+});
+
 test('a removed README still selects its guards and tests naming it', async () => {
   const file = 'packages/one/README.md';
   assertSelected(await fixture({ changes: [changed(file, 'D')], names: { [file]: [b] },
@@ -493,6 +504,13 @@ test('runs the bundle reader inventory guard when a test adds a literal consumer
   const bundleGuard = 'packages/host/src/__tests__/bundle-readers.test.ts';
   const result = await fixture({ inventory: [...inventory, bundleGuard], records: { [bundleGuard]: row() }, changes: [changed(a)] });
   assertSelected(result, a, bundleGuard);
+});
+
+test('runs the bundle reader inventory guard for helpers in test-named directories', async () => {
+  const bundleGuard = 'packages/host/src/__tests__/bundle-readers.test.ts';
+  const result = await fixture({ inventory: [...inventory, bundleGuard], records: { [bundleGuard]: row() },
+    changes: [changed('packages/one/src/testing/nested/helper.mjs', 'A')] });
+  assertSelected(result, bundleGuard);
 });
 
 test('runs bundle executors and readers for build config', async () => {

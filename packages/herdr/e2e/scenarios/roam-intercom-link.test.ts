@@ -21,9 +21,10 @@ const qualified = ({ alias, name }: LinkEndpoint) => `${alias}/${name}`;
 const remoteEntries = async (target: LinkEndpoint, text: string) => (await transcript(target.file))
   .filter(entry => entry.customType === 'intercom_message' && entry.details?.message?.content.text === text);
 
-async function send(suite: Suite, source: LinkEndpoint, target: LinkEndpoint, marker: string) {
+async function send(suite: Suite, source: LinkEndpoint, target: LinkEndpoint, marker: string,
+  to = source.machineId === target.machineId ? target.name : qualified(target)) {
   const body = `${marker} fixture message`, remote = source.machineId !== target.machineId;
-  const result = await runLinkTool(suite, source.pi, marker, { action: 'send', to: remote ? qualified(target) : target.name, message: body });
+  const result = await runLinkTool(suite, source.pi, marker, { action: 'send', to, message: body });
   await suite.evidence(`${marker}.json`, result);
   expect(result.details).toMatchObject({ delivered: true, delivery: 'socket_delivered', messageId: expect.any(String) });
   const id = String(result.details.messageId);
@@ -39,9 +40,9 @@ async function send(suite: Suite, source: LinkEndpoint, target: LinkEndpoint, ma
   return id;
 }
 
-async function askAndReply(suite: Suite, asker: LinkEndpoint, recipient: LinkEndpoint, marker: string) {
+async function askAndReply(suite: Suite, asker: LinkEndpoint, recipient: LinkEndpoint, marker: string, to = qualified(recipient)) {
   const question = `${marker} question`, answer = `${marker} answer`;
-  const ask = runLinkTool(suite, asker.pi, `${marker}-ask`, { action: 'ask', to: qualified(recipient), message: question });
+  const ask = runLinkTool(suite, asker.pi, `${marker}-ask`, { action: 'ask', to, message: question });
   const waiting = new AbortController();
   let received: Awaited<ReturnType<typeof waitForMessage>>;
   try {
@@ -64,7 +65,7 @@ async function askAndReply(suite: Suite, asker: LinkEndpoint, recipient: LinkEnd
 }
 
 async function exchange(suite: Suite, homed = false): Promise<void> {
-  const fixture = await linkFixture(suite);
+  const fixture = await linkFixture(suite, homed ? {} : { defaultHubNames: true });
   const { hub, box } = homed ? await fixture.homed() : {
     hub: await fixture.resident('hub', 'hub-session'), box: await fixture.resident('box', 'box-session'),
   };
@@ -94,6 +95,36 @@ async function exchange(suite: Suite, homed = false): Promise<void> {
   expect(receipts.hub).toHaveLength(1);
   expect(receipts.box).toHaveLength(1);
   await suite.evidence('link-deliveries.json', { configuredBoxRoutesToHub, hubPin, boxPin, generation, receipts, rawRefusal: rejected.json });
+  if (!homed) await checkDefaultNames(suite, fixture, hub);
+}
+
+async function checkDefaultNames(suite: Suite, fixture: LinkFixture, hub: LinkEndpoint): Promise<void> {
+  const box = await fixture.homedBox();
+  const hubPin = await pin(hub), boxPin = await pin(box);
+  expect(hubPin.pin).toEqual({ kind: 'resident' });
+  expect(boxPin.pin).toMatchObject({ kind: 'homed' });
+
+  const inboundId = await send(suite, hub, box, 'default-hub-label');
+  const refused = await runLinkTool(suite, box.pi, 'reply-to-send', { action: 'reply', replyTo: inboundId, message: 'not an ask reply' });
+  expect(refused.details).toMatchObject({ error: true, code: 'unsupported' });
+  expect(refused.content[0].text).toMatch(/sent without an ask.*send without replyTo/i);
+
+  const byName = await send(suite, box, hub, 'send-by-default-name', `hub/${hub.name}`);
+  const [receipt] = await receiptsById(box, inboundId);
+  const address = receipt.content?.split('\n').find(line => line.startsWith('Sender address: '))?.slice('Sender address: '.length);
+  expect(address).toBe(`${hub.machineId}/${hub.id}`);
+  if (!address) throw new Error('The inbound prompt did not provide a sender address');
+  const byAddress = await send(suite, box, hub, 'send-by-copied-address', address);
+  expect(byAddress).not.toBe(byName);
+
+  await askAndReply(suite, hub, box, 'ask-homed-box-by-id', `${box.machineId}/${box.id}`);
+  expect(await remoteEntries(hub, 'not an ask reply')).toEqual([]);
+  expect(await receiptsById(hub, byName)).toHaveLength(1);
+  expect(await receiptsById(hub, byAddress)).toHaveLength(1);
+  expect(await receiptsById(box, inboundId)).toHaveLength(1);
+  const noReturnRoute = await fixture.configuredBoxRoutesToHub();
+  expect(noReturnRoute).toEqual([]);
+  await suite.evidence('default-hub-names.json', { hubPin, boxPin, noReturnRoute, inboundId, refused, byName, byAddress });
 }
 
 async function replyOnly(suite: Suite): Promise<void> {

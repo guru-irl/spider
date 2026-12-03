@@ -51,6 +51,7 @@ export interface LinkFixture {
   launch(machine: V0FixtureMachine, session: Pick<LinkEndpoint, 'id' | 'file' | 'cwd'>, name: string): Promise<LinkEndpoint>;
   resident(side: Side, name: string): Promise<LinkEndpoint>;
   homed(): Promise<{ hub: LinkEndpoint; box: LinkEndpoint }>;
+  homedBox(): Promise<LinkEndpoint>;
   startHub(): Promise<OwnedProcess>;
   startBroker(side: Side): Promise<OwnedProcess>;
   negotiate(source: PinnedEndpoint, target: PinnedEndpoint, retired?: string): Promise<string>;
@@ -165,7 +166,8 @@ const timingPreload = fileURLToPath(new URL('./roam-intercom-timing.mjs', import
 const pollHook = fileURLToPath(new URL('./roam-intercom-poll-hook.mjs', import.meta.url));
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
-export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true; pollFault?: true; traceLegacy?: boolean } = {}): Promise<LinkFixture> {
+export async function linkFixture(suite: Suite, options: { hub?: Release; box?: Release; remoteInbound?: 'replies'; timing?: true;
+  pollFault?: true; traceLegacy?: boolean; defaultHubNames?: true } = {}): Promise<LinkFixture> {
   if (process.platform !== 'linux' || !suite.cores) throw new HarnessError('missing-prerequisite', 'The intercom link story needs two owned Linux cores');
   const { local, dest, machine: boxAlias, wrapper, hc } = suite.cores;
   const dir = suite.ownPath(mkdtempSync(join(suite.root, 'i')));
@@ -221,10 +223,13 @@ exec ${quote(process.execPath)} "$@"
     node, pi: suite.pi.launcher, cli: box.cli, core: wrapper };
   const hubConfig = join(hub.root, 'roam', 'config.json');
   const config = JSON.parse(await readFile(hubConfig, 'utf8'));
-  await writeFile(hubConfig, JSON.stringify({ ...config, peers: [peer] }), { mode: 0o600 });
+  // The hub falls back to "hub" for display. Box enrollment persists "mac" separately.
+  if (options.defaultHubNames) delete config.intercom.machineAlias;
+  await writeFile(`${hubConfig}.next`, JSON.stringify({ ...config, peers: [peer] }), { mode: 0o600, flag: 'wx' });
+  await rename(`${hubConfig}.next`, hubConfig);
   await writeFile(join(hub.root, 'roam', 'intercom-v0.json'), JSON.stringify({ version: 1, sendTo: [peer], acceptFrom: [] }), { mode: 0o600 });
   await writeFile(join(box.root, 'roam', 'intercom-v0.json'), JSON.stringify({ version: 1, sendTo: [],
-    acceptFrom: [{ machineId: hub.machineId, alias: hub.alias }] }), { mode: 0o600 });
+    acceptFrom: [{ machineId: hub.machineId, alias: options.defaultHubNames ? 'mac' : hub.alias }] }), { mode: 0o600 });
   for (const { agent } of [hub, box]) {
     const intercom = join(agent, 'intercom');
     await mkdir(intercom, { mode: 0o700 });
@@ -243,7 +248,8 @@ exec ${quote(process.execPath)} "$@"
   async function launch(machine: V0FixtureMachine, session: { id: string; file: string; cwd: string }, name: string): Promise<LinkEndpoint> {
     const { id, file, cwd } = session;
     const pi = await launchFixturePi(suite, machine.env, cwd, file, name, id, `${name}-${sessions.length + 1}`, sessions);
-    return { ...session, name, pi, root: machine.root, agent: machine.agent, machineId: machine.machineId, alias: machine.alias };
+    const alias = machine === hub && options.defaultHubNames ? 'hub' : machine.alias;
+    return { ...session, name, pi, root: machine.root, agent: machine.agent, machineId: machine.machineId, alias };
   }
   async function resident(side: Side, name: string): Promise<LinkEndpoint> {
     const machine = machines[side], id = randomUUID(), cwd = join(dir, 'p'), file = join(machine.agent, 'sessions', `${id}.jsonl`);
@@ -254,13 +260,17 @@ exec ${quote(process.execPath)} "$@"
     ].map(row => JSON.stringify(row)).join('\n') + '\n', { mode: 0o600 });
     return launch(machine, { id, cwd, file }, name);
   }
-  async function homed() {
-    const { ids, files, cwds } = await stageV0Homes(suite, 'link', hub, [hub, box], [hub, box]);
-    const endpoints = await Promise.all([hub, box].map((machine, i) => {
+  async function homedEndpoints(sides: readonly Side[]) {
+    const { ids, files, cwds } = await stageV0Homes(suite, 'link', hub, [hub, box], sides.map(side => machines[side]));
+    return Promise.all(sides.map((side, i) => {
+      const machine = machines[side];
       sessionControlPath(join(machine.root, 'roam', 's'), ids[i]);
-      return launch(machine, { id: ids[i], file: files[i], cwd: cwds[i] }, i === 0 ? 'hub-home' : 'box-home');
+      return launch(machine, { id: ids[i], file: files[i], cwd: cwds[i] }, `${side}-home`);
     }));
-    return { hub: endpoints[0], box: endpoints[1] };
+  }
+  async function homed() {
+    const [hub, box] = await homedEndpoints(['hub', 'box']);
+    return { hub, box };
   }
   async function startHub(): Promise<OwnedProcess> {
     const log = suite.ownPath(join(suite.root, 'hub-service.log'));
@@ -306,6 +316,6 @@ exec ${quote(process.execPath)} "$@"
     expect(await currentHubLinkGeneration(hub.root, box.machineId)).toBe(generation);
     return generation!;
   }
-  return { hub, box, peer, builds: build, launch, resident, homed, startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub,
-    timingFile, armPollFault, clearPollFault, legacyBoxCalls, boxHelper, changeRoute };
+  return { hub, box, peer, builds: build, launch, resident, homed, homedBox: async () => (await homedEndpoints(['box']))[0],
+    startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub, timingFile, armPollFault, clearPollFault, legacyBoxCalls, boxHelper, changeRoute };
 }

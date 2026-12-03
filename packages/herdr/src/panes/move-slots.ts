@@ -76,7 +76,7 @@ export function createPaneMoveSlots(root: string, clock: () => number): PaneMove
         if (index !== -1) { holds[index] = { ...holds[index], expiresAt }; continue; }
         if (holds.length >= MOVE_PROGRESS_LIMIT) continue;
         const panes = state.presentations.filter(p => p.role === 'agent' && p.target.sessionId === sessionId && p.slot && p.visibility !== 'closing');
-        const slot = state.choices.find(row => row.session === sessionId) ?? state.slots.find(row => row.session === sessionId)
+        const slot = state.slots.find(row => row.session === sessionId) ?? state.choices.find(row => row.session === sessionId)
           ?? (panes.length === 1 ? panes[0].slot : null);
         if (slot) holds.push({ ...key, space: slot.space, tab: slot.tab, expiresAt });
       }

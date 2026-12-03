@@ -713,6 +713,15 @@ test.each(['failed read', 'missing progress'] as const)('keeps the saved tab thr
   expect(await f.holds()).toEqual({ version: 1, holds: [] });
 });
 
+test('a move holds the acknowledged tab rather than an obsolete manual choice', async () => {
+  const f = await movedSession();
+  f.updateStatus('moving');
+  await f.runtime.store.update(state => ({ ...state, choices: [{ session: f.row.sessionId,
+    space: 'local' as never, tab: 'current' as never, revision: 1 }] }));
+  await f.runtime.createService().reconcile();
+  expect(await f.holds()).toMatchObject({ version: 1, holds: [{ sessionId: f.move.sessionId, moveId: f.move.moveId, ...f.remembered }] });
+});
+
 test('a failed progress read leaves the hold file alone even when a hold is due to expire', async () => {
   let now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);

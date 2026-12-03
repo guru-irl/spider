@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { paths } from '@spider/db-core';
 import { afterEach, expect, test, vi } from 'vitest';
 import { HerdrError } from '../client/parse.js';
-import { selectRemoteSessionSlot } from '../spaces/remote-placement.js';
 import { servePaneRequests } from '../panes/socket.js';
 import { createPaneService, type PaneServicePorts } from '../panes/service.js';
 import { createPaneInventoryCache } from '../panes/inventory.js';
@@ -755,10 +754,10 @@ test('capped display snapshots retain the full private placement inventory', asy
   const rows = Array.from({ length: 270 }, (_, i) => ({ sessionId: `session-${i}`, generation: 'gen-1', name: i === 269 || i === 0 ? 'Builder' : `Other-${i}`, status: 'working', updatedAt: 1, machineKey: 'box-1.invalid', unavailableReason: null, owner: { ...owner, sessionId: `session-${i}` }, target: { ...f.presentation.target, sessionId: `session-${i}` }, children: [], consoles: [] }));
   f.ports.inventory = async (_machine, _signal, cursor) => ({ version: 1, rows: (cursor ? rows.slice(256) : rows.slice(0, 256)) as never, next: cursor ? null : 'page-2', complete: true });
   f.ports.dispatch = async (_request, _beforeLaunch, inventory) => {
-    const selection = selectRemoteSessionSlot({ row: inventory.rows[0], rows: inventory.rows, inventoryComplete: inventory.complete, inventoryStale: inventory.stale,
-      config: { spaces: [{ name: 'Work', sessions: [{ name: 'Builder' }] }] } as never,
-      state: { ...(await f.ports.store.read()), presentations: [] }, layout: { spaces: [] }, capabilities: await f.ports.appCapabilities() });
-    return { status: 'refused', reason: selection.kind === 'unplaced' ? selection.reason : 'placed', presentation: null };
+    expect(inventory).toMatchObject({ complete: true, stale: false });
+    expect(inventory.rows).toHaveLength(270);
+    expect(inventory.rows.filter(row => row.name === 'Builder').map(row => row.sessionId).sort()).toEqual(['session-0', 'session-269']);
+    return { status: 'refused', reason: 'duplicate-name', presentation: null };
   };
   const service = createPaneService(f.ports);
   await service.reconcile();
@@ -766,7 +765,7 @@ test('capped display snapshots retain the full private placement inventory', asy
   expect(display).toMatchObject({ kind: 'snapshot', complete: false, omittedRows: 14 });
   if (display.kind !== 'snapshot') throw new Error('Expected display snapshot');
   expect(display.rows).toHaveLength(256);
-  expect(await service.request({ version: 1, op: 'move', operationId: 'private-placement', presentationId: 'p1', expectedRevision: 1, slot: { space: 's1' as never, tab: 'tab-1' as never, pane: null } })).toMatchObject({ outcome: { reason: 'name-ambiguous' } });
+  expect(await service.request({ version: 1, op: 'move', operationId: 'private-placement', presentationId: 'p1', expectedRevision: 1, slot: { space: 's1' as never, tab: 'tab-1' as never, pane: null } })).toMatchObject({ outcome: { reason: 'duplicate-name' } });
   await service.stop();
 });
 

@@ -275,6 +275,18 @@ it.each(['base', 'installed'] as const)('shows a folder-named source owner and i
   } finally { await h.view.close(); }
 });
 
+it.each(['base', 'installed'] as const)('shows a real folder named Agent and its child in the %s picker', async variant => {
+  const h = host({ feeds: [], ...(variant === 'installed' ? { configured: true, pickerSource: patchedPickerSource('0.1.18') } : {}) });
+  h.state.paneSnapshot = sourceSnapshot(null, '/work/Agent');
+  try {
+    await h.view.ready;
+    await h.view.paneService?.refresh();
+    const labels = text(h.view.render());
+    expect(labels).toContain('Agent');
+    expect(labels).toContain('Source child');
+  } finally { await h.view.close(); }
+});
+
 it('hides an unnamed source owner and its child without a verified folder', async () => {
   const h = host({ feeds: [] });
   h.state.paneSnapshot = sourceSnapshot(null, null);

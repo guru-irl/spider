@@ -424,7 +424,8 @@ describe("roaming v0 relay forwarding", () => {
   });
 });
 
-async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>, fakeHubTime = false) {
+async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>, fakeHubTime = false,
+  afterHubDelivery?: (delivery: HubLinkDelivery) => Promise<void>) {
   const hub = machine(HUB), box = machine(ORIGIN);
   writeFileSync(join(hub.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: hub.id, hubMachineId: hub.id,
     peers: [peer(box)], discoveryRoots: [], coreUnit: "core.service", intercom: { enabled: false, machineAlias: hub.alias } }));
@@ -496,7 +497,9 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
         for (const waiter of hubCallWaiters.filter(waiter => waiter.count <= state.hubCalls)) waiter.resolve();
         await onHubDelivery?.(request.delivery);
       }
-      return requestLinkBroker(dir, request, signal);
+      const result = await requestLinkBroker(dir, request, signal);
+      if (request.kind === "deliver") await afterHubDelivery?.(request.delivery);
+      return result;
     },
     currentLink: id => state.current && id === box.id ? link : null,
     checkCurrent: async candidate => state.current && candidate === link,
@@ -873,9 +876,11 @@ it("the hub does not admit a local ask without its waiter or a reply without its
 
 
 it("the hub releases an ask's forwarding slot on receipt while its answer is pending", async () => {
-  let release!: () => void;
+  let release!: () => void, releaseAsk!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const f = await negotiatedFixture(async delivery => { if (delivery.message.id.startsWith("parallel-")) await gate; });
+  const askGate = new Promise<void>(resolve => { releaseAsk = resolve; });
+  const f = await negotiatedFixture(async delivery => { if (delivery.message.id.startsWith("parallel-")) await gate; }, false,
+    async delivery => { if (delivery.message.id === "wait-for-answer") await askGate; });
   try {
     const hold = await openNegotiatedHold(f);
     const ask: Extract<LinkDelivery, { delivery: "ask" }> = { ...f.delivery(f.boxPin, f.hubPin, "wait-for-answer"), delivery: "ask", timeoutMs: 60_000 };
@@ -884,14 +889,15 @@ it("the hub releases an ask's forwarding slot on receipt while its answer is pen
       .then(outcome => { settled = true; return outcome; });
     await f.waitForMessage(ask.message.id);
     expect(await f.received()).toEqual([{ id: ask.message.id, origin: "origin.invalid" }]);
-    const sends = Array.from({ length: 4 }, (_, n) => f.forward(f.delivery(f.boxPin, f.hubPin, `parallel-${n}`)));
+    const sends = Array.from({ length: 3 }, (_, n) => f.forward(f.delivery(f.boxPin, f.hubPin, `parallel-${n}`)));
     try {
-      await f.waitForHubCalls(5);
-      expect(f.state.hubCalls).toBe(5);
+      await f.waitForHubCalls(4);
+      const fourth = await f.forward(f.delivery(f.boxPin, f.hubPin, "parallel-3"));
+      expect(fourth).toMatchObject({ outcome: { kind: "socket_delivered" } });
       expect(settled).toBe(false);
-    } finally { release(); await Promise.all(sends); }
+    } finally { releaseAsk(); release(); await Promise.all(sends); }
     const reply = { ...f.delivery(f.hubPin, f.boxPin, "answer-after-delivery"), delivery: "reply" as const, replyTo: ask.message.id };
     expect(await f.local(reply)).toMatchObject({ outcome: { kind: "socket_delivered", id: reply.message.id } });
     expect(await pending).toMatchObject({ kind: "replied", id: ask.message.id });
-  } finally { release(); f.active.abort(); }
+  } finally { releaseAsk(); release(); f.active.abort(); }
 });

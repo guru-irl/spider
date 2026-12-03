@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, matchesGlob, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, onTestFinished } from 'vitest';
+import { parseCLI } from 'vitest/node';
 import { parse } from 'yaml';
 import { prWorkers } from '../../../../scripts/selection/manifest.mjs';
 
@@ -32,7 +33,13 @@ const expectWholeHarnessRun = (command: string): void => {
   expect(command).toContain('SPIDER_HERDR_HARNESS_CI=1');
   expect(command).toContain(` ${coreAssignment} node `);
   for (const key of ['PI_SUBAGENT_CHILD', 'PI_SUBAGENT_RUN_ID', 'PI_SPIDER_DB_PATH', 'PI_SPIDER_SESSION_ID', 'SPIDER_HERDR_E2E', 'SPIDER_HERDR_APP_TESTS', 'SPIDER_HERDR_E2E_RUN_ROOT', 'SPIDER_HERDR_E2E_OPTIONS', 'XDG_RUNTIME_DIR']) expect(command).toContain(`-u ${key} `);
-  expect(command.split('vitest.mjs run')[1]!.trim().split(/\s+/)).toEqual(['--config', 'packages/herdr/e2e/vitest.config.ts', '--maxWorkers', '2']);
+  const args = command.split('vitest.mjs ')[1]!.trim().split(/\s+/);
+  const { filter, options } = parseCLI(['vitest', ...args]);
+  expect(filter).toEqual([]);
+  expect(options).toMatchObject({ run: true, config: 'packages/herdr/e2e/vitest.config.ts', maxWorkers: 3 });
+  // A filter or extra flag could override the suite, pool, or failure policy.
+  const flags = args.filter(arg => arg.startsWith('-')).map(arg => arg.split('=', 1)[0]).sort();
+  expect(flags).toEqual(['--config', '--maxWorkers']);
 };
 const gitAt = (cwd: string, ...args: string[]): string => execFileSync('git', [
   '-c', 'user.name=Workflow Fixture', '-c', 'user.email=workflow@example.invalid', '-c', 'commit.gpgsign=false', ...args,

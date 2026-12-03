@@ -26,6 +26,7 @@ const KNOWN = "new-menu.agents";
 const FADE_MS = 140;
 const STRIP_HEIGHT = 6;
 const EDGE_DWELL_MS = 250;
+const EDGE_DWELL_RADIUS = 4;
 export const TAB_BAR_HEIGHT = 26;
 // The native popup snaps to an 8 px window margin. Reserve that above the row only.
 const NATIVE_POPUP_TOP_OFFSET = 8;
@@ -35,7 +36,7 @@ export function initTabAutoHide(view, cx) {
   const state = view.tabAuto = { visible: false, opaque: false, leaving: false, fadeTimer: null, strip: false, row: false, width: 0, menu: null, rename: null, plus: false, agents: [], handle: cx.focus_handle() };
   const cancel = () => { state.timer?.cancel(); state.timer = null; };
   let edgeDwell = null;
-  state.cancelEdgeDwell = () => { edgeDwell?.cancel(); edgeDwell = null; };
+  state.cancelEdgeDwell = () => { edgeDwell?.timer.cancel(); edgeDwell = null; };
   const held = () => state.strip || state.row || view.pressed !== null || state.menu || state.rename || state.plus;
   // Leave time for the pointer to cross from the strip to the native popup.
   const hide = () => {
@@ -184,14 +185,16 @@ export function initTabAutoHide(view, cx) {
       return;
     }
     state.width = width;
-    if (edgeDwell) return;
-    edgeDwell = cx.timer.after(EDGE_DWELL_MS, cx => {
+    const point = event.position;
+    if (edgeDwell && Math.hypot(point.x - edgeDwell.x, point.y - edgeDwell.y) <= EDGE_DWELL_RADIUS) return;
+    state.cancelEdgeDwell();
+    edgeDwell = { x: point.x, y: point.y, timer: cx.timer.after(EDGE_DWELL_MS, cx => {
       edgeDwell = null;
       if (props()?.autoHideTabsEdge !== true || !globalThis.window.is_window_active()) return;
       show(cx);
       // The revealed strip or row takes over on hover. If neither does, close as usual.
       hide();
-    });
+    }) };
   };
   state.hold = () => show(cx);
   state.release = () => { hide(); cx.notify(); };

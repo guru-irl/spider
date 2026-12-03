@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, renameSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { paths } from "@spider/db-core";
+import { paths, readLocalRoamMachineRole } from "@spider/db-core";
 import { createWorkerEmbedder, stopEmbeddingWorkers, type WorkerEmbedder } from "./worker";
 import { embeddingDiagnostic } from "./drain-state";
 import { safeReviewError } from "../review-diagnostics";
@@ -44,7 +44,7 @@ export function isEmbedderLoaded(): boolean {
 
 /** Hot paths never wait for setup. The shared initialization continues in the background. */
 export function getReadyEmbedder(cfg?: EmbedderConfig): Embedder | null {
-  if (lifecycle.stopping) return null;
+  if (lifecycle.stopping || readLocalRoamMachineRole() === "box") return null;
   const ready = processCache[embedderKey]?.embedder;
   if (ready) return ready;
   void resolveEmbedder(cfg).catch(() => { /* Retryable initialization failure; use FTS for this call. */ });
@@ -72,10 +72,10 @@ export async function waitForEmbedder(
 }
 
 export function resolveEmbedder(cfg?: EmbedderConfig, now: () => number = Date.now): Promise<Embedder | null> {
-  if (lifecycle.stopping) return Promise.resolve(null);
+  if (lifecycle.stopping || readLocalRoamMachineRole() === "box") return Promise.resolve(null);
   const existing = processCache[embedderKey];
   if (existing && (existing.retryAt === undefined || now() < existing.retryAt)) return existing.promise;
-  const slot: EmbedderSlot = { promise: Promise.resolve().then(() => lifecycle.stopping || processCache[embedderKey] !== slot ? null : initializeEmbedder(cfg, failure => {
+  const slot: EmbedderSlot = { promise: Promise.resolve().then(() => lifecycle.stopping || processCache[embedderKey] !== slot || readLocalRoamMachineRole() === "box" ? null : initializeEmbedder(cfg, failure => {
     slot.lastError = safeReviewError(failure);
     embeddingDiagnostic(`embedding worker: ${slot.lastError}`);
     if (slot.embedder) slot.promise = Promise.resolve(null);

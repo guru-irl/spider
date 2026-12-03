@@ -38,7 +38,7 @@ function agentsFactory(version: SpacesAVersion, presented: boolean, host: Record
   return factory(host);
 }
 
-function fixture(version: SpacesAVersion, count: number, finished: number, presented = false) {
+function fixture(version: SpacesAVersion, count: number, finished: number, presented = false, initialShared?: [string, unknown][]) {
   const now = Date.now(), contract = HerdrLabelContract;
   const state: any = { agents: [], terminals: [], panes: [], spaces: [{ id: 'space', name: 'Work', tabs: [] }], feeds: [], errors: [],
     focus: { space: 'space', tab: 'tab0', pane: 'pane0', agent: 't0' }, machines: [{ name: null, layout: 'ready' }], inventory: [] };
@@ -71,7 +71,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     spawn(fn: (cx: any) => unknown) { const task = Promise.resolve().then(() => fn(cx)); task.catch(() => {}); return task; },
     sleep: async () => {},
   };
-  const commands: ((command: string) => void)[] = [], sharedState = new Map<string, unknown>(), execCalls: unknown[][] = [], runCalls: unknown[][] = [];
+  const commands: ((command: string) => void)[] = [], sharedState = new Map<string, unknown>(initialShared), execCalls: unknown[][] = [], runCalls: unknown[][] = [];
   const nextCommand = () => new Promise<string>(resolve => commands.push(resolve));
   const modules = createUiModules(), kit = modules['gpui-kit'], base = modules['gpui-base'];
   const moveExports = (asset: string, names: string) => {
@@ -311,6 +311,81 @@ it.each([['one active move', 1, false], ['four concurrent moves', 4, false], ['a
     } finally { await h.view.close(); }
   },
 );
+
+const leftoverHomesKey = 'spider.leftover-homes';
+const leftoverHome = { machine: 'box-1.invalid', coreId: 'core-box' };
+function leftoverHomeFixture(initialShared?: [string, unknown][]) {
+  const h = fixture('0.1.18', 1, 0, true, initialShared);
+  h.state.feeds[0].lifecycle = 'closed';
+  const snapshot = { version: 1 as const, kind: 'snapshot' as const, complete: true, omittedRows: 0, revision: 1,
+    rows: [], presentations: [], machines: [], targetFacts: {}, sessionHomes: { s0: leftoverHome } };
+  h.state.paneSnapshot = snapshot;
+  const tick = async () => { await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush(); };
+  const homes = async (sessionHomes: NonNullable<Parameters<typeof navigation.indexPaneNavigation>[0]['sessionHomes']>) => {
+    const reply = { ...snapshot, sessionHomes };
+    h.state.paneSnapshot = h.view.spiderPaneSnapshot = reply;
+    h.view.spiderPaneIndex = navigation.indexPaneNavigation(reply);
+    h.view.spiderPaneRevision++;
+    h.view.spiderRequestRefresh();
+    await h.flush();
+  };
+  return { h, tick, homes };
+}
+
+it('bounds shared writes for steady, changed, and cleared leftover homes', async ({ onTestFinished }) => {
+  const start = 1_000_000;
+  let now = start;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const { h, tick, homes } = leftoverHomeFixture();
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= h.view.close();
+  onTestFinished(close);
+  await h.ready();
+  const before = h.sharedWrites;
+  const at = (offset: number, machine = leftoverHome.machine) => ({ at: start + offset, byAddress: { t0: machine } });
+  await tick();
+  expect.soft(h.sharedState.get(leftoverHomesKey)).toEqual(at(0));
+  for (let i = 1; i <= 10; i++) {
+    now = start + i * 1000;
+    await tick();
+    expect.soft(h.sharedWrites - before).toBe(1 + Math.floor(i / 5));
+    expect.soft(h.sharedState.get(leftoverHomesKey)).toEqual(at(Math.floor(i / 5) * 5000));
+  }
+
+  const next = { machine: 'box-2.invalid', coreId: 'core-next' };
+  await homes({ s0: next });
+  now = start + 11_000;
+  await tick();
+  expect.soft(h.sharedWrites - before).toBe(4);
+  expect.soft(h.sharedState.get(leftoverHomesKey)).toEqual(at(11_000, next.machine));
+
+  await homes({});
+  now = start + 12_000;
+  await tick();
+  expect.soft(h.sharedWrites - before).toBe(5);
+  expect(h.sharedState.get(leftoverHomesKey)).toBeNull();
+  now = start + 13_000;
+  await tick();
+  await close();
+  expect(h.sharedWrites - before).toBe(5);
+});
+
+it('a reloaded sidebar uses the shared timestamp and clears a published home once on close', async ({ onTestFinished }) => {
+  const now = 1_000_000;
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+  const published = { at: now - 1000, byAddress: { t0: leftoverHome.machine } };
+  const { h, tick } = leftoverHomeFixture([[leftoverHomesKey, published]]);
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= h.view.close();
+  onTestFinished(close);
+  await h.ready();
+  await tick();
+  expect.soft(h.sharedWrites).toBe(0);
+  expect.soft(h.sharedState.get(leftoverHomesKey)).toEqual(published);
+  await close();
+  expect(h.sharedWrites).toBe(1);
+  expect(h.sharedState.get(leftoverHomesKey)).toBeNull();
+});
 
 it('exposes stable content stamps while heartbeats change and new content replaces a feed', async () => {
   const snapshots = [

@@ -56,7 +56,7 @@ export function createPaneServiceState(config, { exec, timer, request, index, re
       let timeout;
       try {
         const reply = await Promise.race([
-          request(config, (program, args, options) => exec(program, args, { ...options, timeout: refreshMs }), { op: 'snapshot' }),
+          request(config, (program, args, options) => exec(program, args, { ...options, timeout: refreshMs }), { op: 'snapshot', withSessionHomes: true }),
           new Promise((_, reject) => { timeout = timer.every(refreshMs, () => reject(new Error('Pane service timed out'))); }),
         ]);
         const snapshot = validateSnapshot(reply);

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CustomEditor, InteractiveMode, Theme, initTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Container, KeybindingsManager, TUI_KEYBINDINGS, getKeybindings, setKeybindings, stripTerminalSequences, visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import { Container, KeybindingsManager, Spacer, Text, TUI_KEYBINDINGS, getKeybindings, setKeybindings, stripTerminalSequences, visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { registerCompaction } from "../compaction/index.js";
@@ -55,7 +55,8 @@ function session() {
   editor.onEscape = () => { originalEscape++; };
   const view = Object.assign(Object.create(InteractiveMode.prototype), {
     isInitialized: true, ui: tui, options: { tuiMode: "fullscreen" }, footer: { invalidate() {} }, programStatus: { handleEvent() {} },
-    defaultEditor: editor, editor, statusContainer: new Container(), flushCompactionQueue: async () => {},
+    defaultEditor: editor, editor, statusContainer: new Container(), chatContainer: new Container(), outputPad: 1,
+    flushCompactionQueue: async () => {},
     runtimeHost: { session: { abortCompaction: () => { aborts++; }, settingsManager: { getShowTerminalProgress: () => false } } },
   });
   const ctx = {
@@ -65,7 +66,7 @@ function session() {
     ui: { theme, setEditorComponent() {}, getEditorComponent: () => undefined, notify: (text: string, level: string) => notices.push({ text, level }) },
     compact: (options: typeof pending) => { pending = options; started = view.handleEvent({ type: "compaction_start", reason: "manual" }); },
   };
-  registerInputBand(api, { CustomEditor, InteractiveMode }, () => ({}), shared);
+  registerInputBand(api, { CustomEditor, InteractiveMode, Spacer, Text }, () => ({}), shared);
   registerCompaction(api, { readConfig: () => ({}), modelsPath, status: shared });
   const emit = async (name: string, event: unknown = {}) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
   const begin = async () => { await emit("agent_end"); await started; };
@@ -74,7 +75,12 @@ function session() {
   return { ctx, view, editor, notices, emit, begin, end, registry,
     rows: (width: number) => plain(view.statusContainer.render(width)),
     setUsage: (percent: number) => { usage = { ...usage, percent }; },
-    fail: (message: string) => pending?.onError(new Error(message)),
+    // Pi emits compaction_end before the extension compact callback receives the rejection.
+    fail: async (message: string, aborted: boolean) => {
+      await view.handleEvent({ type: "compaction_end", reason: "manual", result: undefined, aborted, willRetry: false,
+        errorMessage: aborted ? undefined : `Compaction failed: ${message}` });
+      pending!.onError(new Error(message));
+    },
     aborts: () => aborts, originalEscape: () => originalEscape, pending: () => pending,
   };
 }
@@ -128,10 +134,14 @@ it("starts a fresh trigger after a session change without an old callback cleari
   expect(f.pending()).toBe(current);
 });
 
-it("clears trigger values on error and retains the error notification", async () => {
+it.each([
+  ["cancelled", "Compaction cancelled", true, "Compaction cancelled"],
+  ["failed", "summary unavailable", false, "error Compaction failed: summary unavailable"],
+] as const)("shows exactly one notice for a %s Spider-triggered compaction", async (_outcome, message, aborted, expected) => {
   const f = session(); await f.emit("session_start", { reason: "startup" }); await f.begin();
-  f.fail("summary unavailable");
-  expect(f.notices).toEqual([{ text: "Compaction failed: summary unavailable", level: "error" }]);
+  await f.fail(message, aborted);
+  expect(f.notices).toEqual([]);
+  expect(plain(f.view.chatContainer.render(80)).map(row => row.trim().replace(/ +/gu, " "))).toEqual(["", expected]);
   await f.view.handleEvent({ type: "compaction_start", reason: "manual" });
   expect(f.rows(80).join("\n")).not.toContain("threshold");
 });

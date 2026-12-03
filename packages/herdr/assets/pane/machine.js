@@ -90,14 +90,12 @@ export function renderAgentRoamNotice(feedback, theme, compact = false) {
 }
 
 function captureAgentMachinePane({ pane, header, binding }) {
-  if (!header.address) return null;
-  if (binding && (binding.role !== 'agent' || binding.target.kind !== 'session')) return null;
-  const proxy = binding?.mode === 'proxy';
-  if (proxyKind(header.labels) && !proxy) return null;
-  const sessionId = proxy ? binding.target.sessionId : header.labels['spider.session'];
-  if (!sessionToken(sessionId) || !proxy && (header.labels['spider.kind'] !== 'session' || binding && binding.target.sessionId !== sessionId)) return null;
-  const keys = proxy ? ['spider.kind', 'spider.pane-id', 'spider.target-core', 'spider.target-terminal'] : ['spider.kind', 'spider.session'];
-  return { pane, terminal: header.address, sessionId, labels: Object.fromEntries(keys.map(key => [key, header.labels[key]])) };
+  // A proxy binding identifies a terminal, not the current roaming home of its session.
+  if (!header.address || header.address.includes('/') || binding?.mode === 'proxy' || proxyKind(header.labels)) return null;
+  const sessionId = header.labels['spider.session'];
+  if (!sessionToken(sessionId) || header.labels['spider.kind'] !== 'session') return null;
+  if (binding && (binding.role !== 'agent' || binding.target.kind !== 'session' || binding.target.sessionId !== sessionId)) return null;
+  return { pane, terminal: header.address, sessionId, labels: { 'spider.kind': 'session', 'spider.session': sessionId } };
 }
 
 export function renderMachinePill(fact, theme, font, control) {

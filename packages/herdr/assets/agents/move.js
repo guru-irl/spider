@@ -5,11 +5,17 @@
 export function classifyPane(pane, terminal, feeds, contract, freshAfter) {
   if (!pane?.terminal) return { kind: 'mod' };
   const labels = terminal?.labels ?? {}, names = contract?.labels ?? {}, kinds = contract?.kinds ?? {};
+  const machine = pane.terminal.includes('/') ? pane.terminal.split('/')[0] : null;
   const feed = feeds.find(value => value.owner?.terminal?.address === pane.terminal)
-    ?? feeds.find(value => value.sessionId === labels[names.session]);
+    ?? feeds.find(value => {
+      const owner = value.owner?.terminal;
+      if (value.sessionId !== labels[names.session] || !owner?.coreId) return false;
+      // A bare owner address belongs to the local feed's core. An alias alone cannot prove core identity.
+      return machine === null ? owner.address === owner.terminalId
+        : machine === owner.coreId && owner.address === `${owner.coreId}/${owner.terminalId}`;
+    });
   const descriptor = feed?.lifecycle === 'live' && feed.ipc && feed.updatedAt >= freshAfter
     ? { version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc } : null;
-  const machine = pane.terminal.includes('/') ? pane.terminal.split('/')[0] : null;
   const base = { pane: true, terminal: pane.terminal, machine, descriptor, ownsSession: feed?.owner?.terminal?.address === pane.terminal };
   const kind = labels[names.kind];
   if (['pane-proxy', 'roam-proxy'].includes(kind)) return { ...base, kind: 'mod' };

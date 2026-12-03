@@ -317,6 +317,40 @@ it('0.1.16: focuses the native local pane when no pane snapshot is available', a
   await test.view.close();
 });
 
+it('groups the old pane under its home without changing local focus or Reconnect', async ({ onTestFinished }) => {
+  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  onTestFinished(() => h.view.close());
+  await h.ready();
+  const closed = feed.parseFeed(JSON.stringify({ ...emptyRunName, lifecycle: 'closed', closeReason: 'quit', ipc: null,
+    owner: { ...emptyRunName.owner, terminal: { ...emptyRunName.owner.terminal, address: 'local', terminalId: 'local', coreId: 'local-core' } },
+    runs: { rows: [], total: 0, truncated: false },
+  }));
+  expect(closed).not.toBeNull();
+  h.view.spiderFeeds = [closed];
+  const snapshot = { version: 1 as const, kind: 'snapshot' as const, revision: 1, complete: true, omittedRows: 0,
+    machines: [], targetFacts: {}, rows: [], presentations: [] };
+  h.view.spiderPaneSnapshot = snapshot;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot);
+  const before = h.view.render(h.cx);
+  const reconnectIds = (root: unknown) => all(root).map(node => node.id).filter(id => id?.startsWith('machine-reconnect-'));
+  expect(reconnectIds(before)).toEqual(['machine-reconnect-box-2.invalid']);
+
+  const moved = { ...snapshot, sessionHomes: { [emptyRunName.sessionId]: { machine: 'box-1.invalid', coreId: 'core-1' } } };
+  h.view.spiderPaneSnapshot = moved;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(moved);
+  const notifications = h.notifications;
+  const after = h.view.render(h.cx);
+  expect(reconnectIds(after)).toEqual(reconnectIds(before));
+  byId(after, 'ag-local')?.events.on_click?.();
+  expect(h.commands.filter(([command]) => command === 'pane.focus')).toEqual([['pane.focus', { pane: 'p2' }]]);
+  expect(h.execCalls).toEqual([]);
+  const ids = (root: unknown) => all(root).map(node => node.id);
+  expect(ids(before).indexOf('ag-local')).toBeLessThan(ids(before).indexOf('machine:box-1.invalid'));
+  expect(ids(after).indexOf('ag-local')).toBeGreaterThan(ids(after).indexOf('machine:box-1.invalid'));
+  expect(ids(after).indexOf('ag-local')).toBeLessThan(ids(after).indexOf('machine:box-4.invalid'));
+  expect(h.notifications).toBeGreaterThan(notifications);
+});
+
 it('0.1.16: falls back to native remote rows only until a pane snapshot is available', async () => {
   const test = fixture('0.1.16', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   await test.ready();

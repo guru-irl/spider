@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, it, vi } from 'vitest';
-import { readFile, rename as renameFile, stat, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { bus } from '@spider/db-core';
 import { mountedFixture } from './herdr-wiring-fixture.js';
@@ -105,25 +105,20 @@ it('renews the heartbeat after rename while a snapshot is stalled', async () => 
   try {
     const originalOwner = f.mount.owner();
     const heartbeatPath = join(f.config.globalRoot, 'herdr/sessions', f.owner!.sessionId, 'heartbeat.json');
-    const initial = JSON.parse(await readFile(heartbeatPath, 'utf8'));
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(initial.updatedAt);
+    const frozen = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(frozen);
     // A stalled snapshot cannot renew the heartbeat through a feed publish.
     timing.pausePlacement = async () => { entered(); await blocked; };
     Reflect.set(f.pi, 'getSessionName', () => 'Sample Session');
     rename = f.emit('session_info_changed');
     await snapshotStarted;
-    // Equal timestamps must not hide a completed renewal.
-    const heartbeat = initial.updatedAt + 2000;
-    const replacement = `${heartbeatPath}.fixture`;
-    await writeFile(replacement, JSON.stringify({ ...initial, updatedAt: heartbeat }), { mode: 0o600 });
-    await renameFile(replacement, heartbeatPath);
-    const before = await stat(heartbeatPath);
+    // Only the scheduled heartbeat can write this timestamp.
+    const heartbeat = frozen + 2000;
     const heartbeatWritten = new Promise<void>((resolve, reject) => {
       timing.onHeartbeat = (pending, at) => { if (at === heartbeat) void pending.then(resolve, reject); };
     });
     clock.mockReturnValue(heartbeat);
     await heartbeatWritten;
-    expect((await stat(heartbeatPath)).ino).not.toBe(before.ino);
     expect(f.mount.owner()).toBe(originalOwner);
     expect(JSON.parse(await readFile(heartbeatPath, 'utf8'))).toMatchObject({
       sessionId: originalOwner!.sessionId, generation: originalOwner!.generation, updatedAt: heartbeat,

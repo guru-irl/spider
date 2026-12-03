@@ -5,6 +5,9 @@ import { cleanDisplayName } from './feed.js';
 export const MOVE_DISPLAYS_KEY = 'spider.move-displays';
 export const MOVE_POPUPS_KEY = 'spider.move-popups';
 const MOVE_MODEL_KEY = 'spider.move-model';
+const LEFTOVER_HOMES_KEY = 'spider.leftover-homes';
+// Refresh a live hint before the pane header's 15 s age limit.
+const HOME_REFRESH_MS = 5000;
 const STALE_MS = 10_000;
 const ARRIVAL_MS = 6_000;
 const MAX_SESSIONS = 64;
@@ -171,6 +174,9 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
   let value = null, live = false;
   let displayStamp = JSON.stringify(shared(MOVE_DISPLAYS_KEY) ?? null);
   let popupStamp = JSON.stringify(shared(MOVE_POPUPS_KEY) ?? null);
+  const publishedHomes = getLeftoverHomes ? shared(LEFTOVER_HOMES_KEY) : null;
+  let homesStamp = publishedHomes == null ? null : JSON.stringify(publishedHomes.byAddress);
+  let homesAt = publishedHomes?.at;
   const persist = () => {
     if (!sessionStorage) return;
     if (!records.size && !results.size && !retired.size) {
@@ -189,8 +195,13 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
     if (nextDisplay !== displayStamp) { setShared(MOVE_DISPLAYS_KEY, displays); displayStamp = nextDisplay; }
     if (nextPopup !== popupStamp) { setShared(MOVE_POPUPS_KEY, popups); popupStamp = nextPopup; }
   };
-  const tick = (now = Date.now()) => {
-    if (getLeftoverHomes) setShared('spider.leftover-homes', { at: now, byAddress: getLeftoverHomes() });
+  const publishHomes = (byAddress, now) => {
+    const stamp = byAddress === null ? null : JSON.stringify(byAddress);
+    if (stamp === homesStamp && (stamp === null || Number.isFinite(homesAt) && now - homesAt < HOME_REFRESH_MS)) return;
+    setShared(LEFTOVER_HOMES_KEY, stamp === null ? null : { at: now, byAddress });
+    homesStamp = stamp; homesAt = stamp === null ? undefined : now;
+  };
+  const tickMoves = now => {
     if (!records.size && !results.size && displayStamp === 'null' && popupStamp === 'null') {
       live = false; persist(); return;
     }
@@ -300,15 +311,20 @@ export function createMoveDisplays({ shared, setShared, openOverlay, closeOverla
           removeOverlay(results.get(id)); results.delete(id);
         }
       }
-      tick(now);
+      tickMoves(now);
     },
-    tick,
+    tick(now = Date.now()) {
+      const byAddress = getLeftoverHomes?.();
+      // A reloading sidebar has no model yet. Wait for it before clearing a hint.
+      if (byAddress !== undefined) publishHomes(byAddress, now);
+      tickMoves(now);
+    },
     close() {
       for (const entry of [...records.values(), ...results.values()]) removeOverlay(entry);
       records.clear(); results.clear(); retired.clear(); value = null; live = false;
       sessionStorage?.removeItem(MOVE_MODEL_KEY);
       publish(null, null);
-      if (getLeftoverHomes) setShared('spider.leftover-homes', null);
+      if (getLeftoverHomes) publishHomes(null);
     },
   };
 }

@@ -43,7 +43,7 @@ vi.mock('../../../herdr/src/client/hc.js', () => ({ createHcClient: () => bounda
 }) }));
 vi.mock('../../../herdr/src/client/argv-client.js', () => ({ createArgvClient: () => ({ exec: async () => { throw new Error('Unexpected process execution'); } }) }));
 vi.mock('../../../herdr/src/client/app.js', () => ({ createAppClient: () => boundary.app }));
-vi.mock('../../../herdr/src/client/cli-transport.js', () => ({ invokeCli: vi.fn(async (_binary, args) => args[0] === 'commands' ? [] : boundary.layout) }));
+vi.mock('../../../herdr/src/client/cli-transport.js', () => ({ invokeCli: vi.fn(async (_binary, args) => args[0] === 'commands' ? [] : typeof boundary.layout === 'function' ? boundary.layout() : boundary.layout) }));
 vi.mock('../../../herdr/src/panes/hc.js', () => ({ readPaneTerminal: (...args: unknown[]) => boundary.facts(...args) }));
 vi.mock('../../../herdr/src/client/liveness.js', () => ({ isCoreAvailable: async () => true }));
 vi.mock('../herdr/bin/pane-endpoint.js', () => ({ createProductionPaneEndpointPorts: () => ({}) }));
@@ -112,6 +112,82 @@ function installPlacementApp() {
       return {};
     }),
   });
+}
+function installClickApp(options: { missingTab?: boolean; startsInDestination?: boolean; onListing?: () => void } = {}) {
+  const remembered = { space: 'work', tab: 'remembered' } as const;
+  const originalFocus = options.startsInDestination ? { ...remembered, pane: 'work-anchor' } : { space: 'local', tab: 'current', pane: 'local-anchor' };
+  let focused = { ...originalFocus };
+  const spaces = [{ id: 'work', name: 'Work', machine: null, tabs: options.missingTab ? [] : [{ id: 'remembered', name: 'Remembered' }] },
+    { id: 'local', name: 'Local', machine: null, tabs: [{ id: 'current', name: 'Current' }] }];
+  const placements = new Map<string, { space: string; tab: string; pane: string }>([['local-shell', { space: 'local', tab: 'current', pane: 'local-anchor' }]]);
+  if (!options.missingTab) placements.set('work-shell', { ...remembered, pane: 'work-anchor' });
+  const mods = new Map<string, { space: string; tab: string; pane: string }>();
+  const adopted: { space: string; tab: string; pane: string }[] = [];
+  const pending: (() => void)[] = [];
+  let next = 0, allowAdoption = true;
+  let onBlocked: () => void = () => {};
+  // Herdr App v0.1.18 src/window.rs:2417-2520, :4252-4287, :5577-5588.
+  // Advance the separate Core listing turn on ls. Already shown or dead terminals cannot be adopted.
+  const ls = () => {
+    options.onListing?.();
+    for (const apply of pending.splice(0)) apply();
+    for (const [address, row] of boundary.terminals) {
+      const spaceId = row.labels['herdr.space'], tabId = row.labels['herdr.tab'];
+      if (address.includes('/') || row.state !== 'live' || !spaceId || placements.has(address)) continue;
+      if (!allowAdoption) { onBlocked(); continue; }
+      let space = spaces.find(space => space.id === spaceId);
+      if (!space) { space = { id: spaceId, name: '', machine: null, tabs: [] }; spaces.push(space); }
+      const id = tabId || `adopted-tab-${++next}`;
+      if (!space.tabs.some(tab => tab.id === id)) space.tabs.push({ id, name: '' });
+      const placement = { space: spaceId, tab: id, pane: `pane-${address}` };
+      placements.set(address, placement); adopted.push(placement);
+    }
+    return { spaces: spaces.map(space => ({ ...space, active: space.id === focused.space, tabs: space.tabs.map(tab => ({ ...tab, active: tab.id === focused.tab,
+      settled: false, terminals: [...placements].filter(([, p]) => p.space === space.id && p.tab === tab.id).map(([terminal, p]) =>
+        ({ terminal, pane: p.pane, status: 'idle', app: null, name: null, sub_agents: [] })),
+    })) })), recent: [] };
+  };
+  const command = vi.fn(async (name: string, args: { pane?: string; space?: string; terminal?: string; mod?: string }) => {
+    // Real mod allocations remain invisible as panes in ls. Keep the legacy commands
+    // here so a reintroduction fails on the layout/command assertions, not a missing fake.
+    if (name === 'pane.split' || name === 'tab.new') {
+      const anchor = [...placements.values()].find(p => p.pane === args.pane);
+      const space = spaces.find(space => space.id === (args.space ?? anchor?.space));
+      if (!space || !args.mod) throw new Error('Unrecognized mod allocation');
+      const tab = anchor?.tab ?? `waiting-tab-${++next}`;
+      if (!anchor) space.tabs.push({ id: tab, name: 'Waiting' });
+      const pane = `waiting-pane-${++next}`;
+      focused = { space: space.id, tab, pane }; mods.set(pane, focused); return focused;
+    }
+    if (name === 'pane.focus') {
+      const found = [...placements.values(), ...mods.values()].find(p => p.pane === args.pane);
+      if (!found) throw new Error('Unrecognized pane focus');
+      focused = found;
+    } else if (name === 'terminal.keep') {
+      // window.rs:2863-2888, :2931-2968. Return pending before changing the layout or focus.
+      const placement = { ...focused, pane: `pane-${args.terminal}` };
+      pending.push(() => { placements.set(args.terminal!, placement); focused = placement; });
+      return { pending: true, terminal: args.terminal, tab: placement.tab, pane: placement.pane };
+    } else if (name === 'pane.close') mods.delete(args.pane!);
+    else throw new Error(`Unexpected app command ${name}`);
+    return {};
+  });
+  boundary.layout = ls;
+  Object.assign(boundary.app, {
+    listSpaces: async () => ls().spaces, focusedPane: async () => focused,
+    selectedSpace: async () => focused.space,
+    ownerPlacement: async (terminal: string) => {
+      const placement = ls().spaces.flatMap(space => space.tabs.flatMap(tab => tab.terminals.filter(row => row.terminal === terminal).map(row => ({ space: space.id, tab: tab.id, pane: row.pane }))));
+      if (placement.length !== 1) throw new HerdrError('owner-unplaced', 'Not placed');
+      return placement[0];
+    }, command,
+  });
+  return { command, remembered, originalFocus, adopted, ls,
+    focusedPane: () => focused, observedDisplay: (address: string) => placements.get(address) ?? null,
+    waitingTab: () => [...mods.values()][0]?.tab ?? null,
+    closeView: (address: string) => { placements.delete(address); updateTerminalLabels(address, { 'herdr.space': null, 'herdr.tab': null }); },
+    setAdoption: (allowed: boolean, blocked: () => void = () => {}) => { allowAdoption = allowed; onBlocked = blocked; },
+  };
 }
 function sessionRow(generation = 'gen-1'): Extract<PaneAgentRow, { unavailableReason: null }> {
   const target = { ...presentation('execution').target, kind: 'session' as const, sessionId: 'session-1' as never, generation: generation as never, homeEpoch: 0, name: 'Builder' };
@@ -237,21 +313,66 @@ test('a move retains the native agent until its home leaves the source', async (
   } finally { db.close(); }
 });
 
-test('a discovered remote session without a slot opens in its configured space', async () => {
-  const { runtime, hc } = await fixture([{ name: 'Work', sessions: [{ name: 'Builder' }] }]); installPlacementApp(); boundary.rows = [sessionRow()];
+test('a remote agent click labels and adopts one local proxy in the selected space', async () => {
+  const { runtime, hc } = await fixture(); const app = installClickApp(); boundary.rows = [sessionRow()];
   const service = runtime.createService(); await service.reconcile();
   expect((await runtime.store.read()).presentations).toMatchObject([{ slot: null, proxy: null, launch: 'none' }]);
-  const result = await service.request({ version: 1, op: 'open-existing', operationId: 'click-session', sessionId: 'session-1' as never, generation: 'gen-1' as never, slot: null });
-  expect(result).toMatchObject({ outcome: { status: 'complete', reason: 'proxy-presented', presentation: { slot: { space: 's1', tab: 'tb1', pane: 'proxy-pane' } } } });
+  const open = (id: string, generation: string) => service.request({ version: 1, op: 'open-existing', operationId: id, sessionId: 'session-1' as never, generation: generation as never, slot: null });
+  expect(await open('click-session', 'gen-1')).toMatchObject({ outcome: { status: 'complete', reason: 'proxy-presented', presentation: { slot: { space: 'local', tab: 'adopted-tab-1', pane: 'pane-proxy-1' } } } });
+  expect(boundary.terminals.get('proxy-1')?.labels['herdr.space']).toBe('local');
+  expect(boundary.terminals.get('proxy-1')?.labels['herdr.tab']).toBeUndefined();
+  expect(app.focusedPane()).toEqual({ space: 'local', tab: 'adopted-tab-1', pane: 'pane-proxy-1' });
+  expect(app.waitingTab()).toBeNull();
   expect(hc.run).toHaveBeenCalledTimes(1);
   boundary.rows = [sessionRow('gen-2')]; await service.reconcile();
-  const afterReload = await service.request({ version: 1, op: 'open-existing', operationId: 'click-reloaded', sessionId: 'session-1' as never, generation: 'gen-2' as never, slot: null });
-  expect(afterReload).toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' }, proxy: 'proxy-1' } } });
-  const current = (await runtime.store.read()).presentations[0];
-  expect(await service.request({ version: 1, op: 'move', operationId: 'move-reloaded', presentationId: current.id, expectedRevision: current.revision, slot: { space: 's1' as never, tab: 'tb1' as never, pane: null } }))
-    .toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' } } } });
+  expect(await open('click-reloaded', 'gen-2')).toMatchObject({ outcome: { status: 'complete', presentation: { target: { generation: 'gen-2' }, proxy: 'proxy-1' } } });
+  expect(app.adopted).toHaveLength(1);
   expect((await runtime.store.read()).presentations).toHaveLength(1); expect(hc.run).toHaveBeenCalledTimes(1);
 });
+async function unplacedLocal() {
+  const f = await fixture(), app = installClickApp(), agent = nativeAgent();
+  const source = sessionRow(), target = agent.target;
+  const terminal = { ...source.owner.terminal, coreId: target.coreId, address: target.address };
+  const row = { ...source, target, owner: { ...source.owner, terminal }, machineKey: target.coreId };
+  boundary.rows = [row];
+  boundary.terminals.set(target.terminalId, { ...facts(agent).terminal, address: target.terminalId as never });
+  return { ...f, ...app, row, observedDisplay: () => app.observedDisplay(target.terminalId) };
+}
+
+function holdAdoption(f: { setAdoption(allowed: boolean, onBlocked?: () => void): void }) {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  f.setAdoption(false, () => { now += 5_000; });
+}
+
+const click = (f: Awaited<ReturnType<typeof unplacedLocal>>, operationId: string) =>
+  ({ version: 1 as const, op: 'open-existing' as const, operationId, sessionId: f.row.sessionId, generation: f.row.generation, slot: null });
+
+test('an Unplaced local agent click opens one new tab in the selected space and focuses it', async () => {
+  const f = await unplacedLocal();
+  const service = f.runtime.createService();
+  await service.reconcile();
+  expect(f.observedDisplay()).toBeNull();
+  expect(await service.request(click(f, 'open-local'))).toMatchObject({ outcome: { status: 'complete' } });
+  expect(f.observedDisplay()).toEqual({ space: 'local', tab: 'adopted-tab-1', pane: 'pane-execution' });
+  expect(f.focusedPane()).toEqual(f.observedDisplay());
+  expect(f.waitingTab()).toBeNull();
+  expect(f.command.mock.calls.map(([op]) => op)).toEqual(['pane.focus']);
+  expect(f.hc.run).not.toHaveBeenCalled();
+});
+
+test('a second click before adoption still opens one pane and no waiting tabs', async () => {
+  const f = await unplacedLocal(); holdAdoption(f);
+  const service = f.runtime.createService(); await service.reconcile();
+  expect(await service.request(click(f, 'first-click'))).toMatchObject({ outcome: { status: 'pending', reason: 'awaiting-app' } });
+  expect(await service.request(click(f, 'second-click'))).toMatchObject({ outcome: { status: 'pending', reason: 'awaiting-app' } });
+  f.setAdoption(true);
+  expect(await service.request(click(f, 'focus-adopted'))).toMatchObject({ outcome: { status: 'complete' } });
+  expect(f.adopted).toEqual([{ space: 'local', tab: 'adopted-tab-1', pane: 'pane-execution' }]);
+  expect(f.command.mock.calls.map(([op]) => op)).toEqual(['pane.focus']);
+  expect(f.waitingTab()).toBeNull();
+});
+
 async function movedSession(options: { native?: boolean; missingTab?: boolean; keepFails?: boolean; startsInDestination?: boolean; staleEpoch?: boolean; superseded?: boolean; changesWhileReadingLayout?: boolean } = {}) {
   const f = await fixture();
   const row = sessionRow('moved-generation');
@@ -821,31 +942,12 @@ test('a remote retarget label failure retains its binding until retry', async ()
 
 test.each(['moved proxy', 'closed moved proxy', 'new native terminal'])('the production slot store places the next terminal after a %s', async previous => {
   const { root, runtime, hc } = await fixture();
-  const slot = { space: 's2' as never, tab: 'tb2' as never, pane: 'old-pane' as never };
-  let focused = slot;
-  const placements = new Map<string, typeof slot>([[previous === 'new native terminal' ? 'native-2' : 'legacy-proxy', slot]]);
-  const spaces = [{ id: 's2', name: 'Moved', machine: null, tabs: [{ id: 'tb2', name: 'Moved' }] }];
-  Object.assign(boundary.app, { listSpaces: async () => spaces, focusedPane: async () => focused,
-    tabPanes: async () => [...placements].map(([terminal, p]) => ({ terminal, pane: p.pane })),
-    ownerPlacement: async (address: string) => { const p = placements.get(address); if (!p) throw new HerdrError('owner-unplaced', 'Not placed'); return p; },
-    tabTerminals: async () => [...placements.keys()],
-    command: async (name: string, args: Record<string, string>) => {
-      if (name === 'pane.split') return { pane: 'placeholder' };
-      if (name === 'pane.focus') focused = { ...slot, pane: args.pane as never };
-      if (name === 'terminal.keep') { focused = { ...slot, pane: 'new-pane' as never }; placements.set(args.terminal, focused); }
-      if (name === 'terminal.park') placements.delete(args.terminal);
-      return {};
-    } });
-  let placeholder = false;
-  boundary.layout = { spaces: [{ id: 's2', machine: null, tabs: [{ id: 'tb2', panes: [{ id: 'old-pane' }] }] }] };
-  const command = boundary.app.command as (name: string, args: Record<string, string>) => Promise<Record<string, unknown>>;
-  boundary.app.command = async (name: string, args: Record<string, string> & { props?: { operationId: string } }) => {
-    const reply = await command(name, args);
-    if (name === 'pane.split') placeholder = true;
-    if (name === 'pane.close') placeholder = false;
-    boundary.layout = { spaces: [{ id: 's2', machine: null, tabs: [{ id: 'tb2', panes: [{ id: 'old-pane' }, ...(placeholder ? [{ id: 'placeholder', mod: 'spider-pane-waiting', props: { operationId: args.props?.operationId ?? 'open-next' } }] : [])] }] }] };
-    return reply;
-  };
+  const app = installClickApp({ startsInDestination: true });
+  // The legacy view is observed in the Work tab, independent of where a later click opens.
+  const view = previous === 'new native terminal' ? 'native-2' : 'legacy-proxy';
+  const nativePlacement = boundary.app.ownerPlacement as (address: string) => Promise<unknown>;
+  let legacyShown = true;
+  boundary.app.ownerPlacement = async (address: string) => address === view && legacyShown ? app.originalFocus : nativePlacement(address);
   const owner = { ...sessionRow().owner, terminal: { ...sessionRow().owner.terminal, coreId: 'core-local' as never, terminalId: 'native-2' as never, address: 'native-2' as never } };
   const legacy = { address: 'legacy-proxy' as never, state: 'live' as const, labels: { 'spider.kind': 'roam-proxy', 'spider.session': 'session-1', 'spider.owner-core': 'core-remote', 'spider.owner-terminal': 'box-1.invalid/old' }, parent: null, status: null, exitCode: null, reason: null, signal: null, finishedAt: null };
   boundary.terminals.set(previous === 'new native terminal' ? 'native-2' : 'legacy-proxy', previous === 'new native terminal' ? { ...legacy, address: 'native-2' as never, labels: {} } : legacy);
@@ -858,12 +960,12 @@ test.each(['moved proxy', 'closed moved proxy', 'new native terminal'])('the pro
     registry: { list: async () => previous === 'new native terminal' ? [{ owner, recordedAt: 1 }] : [] } as never,
     presentation: { resolveTarget: async () => row.target, presentReadyTarget: target => operations.presentReadyTarget(target) } });
   await placement.reconcile([]);
-  expect((await runtime.store.read()).slots).toEqual([{ session: 'session-1', space: 's2', tab: 'tb2' }]);
-  if (previous === 'closed moved proxy') { boundary.terminals.set('legacy-proxy', { ...legacy, state: 'finished' }); placements.delete('legacy-proxy'); }
+  expect((await runtime.store.read()).slots).toEqual([{ session: 'session-1', space: 'work', tab: 'remembered' }]);
+  if (previous === 'closed moved proxy') { boundary.terminals.set('legacy-proxy', { ...legacy, state: 'finished' }); legacyShown = false; }
   await placement.reconcile([]);
   await service.reconcile();
   expect(await service.request({ version: 1, op: 'open-existing', operationId: 'open-next', sessionId: row.sessionId, generation: row.generation, slot: null }))
-    .toMatchObject({ outcome: { status: 'complete', presentation: { slot: { space: 's2', tab: 'tb2' }, target: { terminalId: 'next' } } } });
+    .toMatchObject({ outcome: { status: 'complete', presentation: { slot: { space: 'work', tab: 'adopted-tab-1' }, target: { terminalId: 'next' } } } });
   expect(hc.run).toHaveBeenCalledTimes(1);
   expect((await runtime.store.read()).presentations).toHaveLength(1);
 });

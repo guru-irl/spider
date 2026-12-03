@@ -867,7 +867,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         return code;
       }
       io.out(`${report.enabled ? "Roaming is enabled." : MOVE_REFUSAL_MESSAGES["roaming-disabled"]}\n`);
-      if (report.enabled) io.out("sqlite3 CLI requires 3.38 to write a migrated store and 3.42 for roaming capture.\n");
       for (const consumer of report.consumers) io.out(`${clean(consumer.machine)}: ${consumer.kind} PID ${consumer.pid} loaded build ${clean(consumer.build)}${consumer.roamSchema === null ? "" : `, roaming schema ${consumer.roamSchema}`}.\n`);
       for (const diagnostic of report.diagnostics) io.out(`${clean(corePinDiagnosticText(diagnostic.reason))}\n`);
       return code;

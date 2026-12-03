@@ -364,7 +364,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     if (owner === current && !stopped && options.admitted?.() !== false) await publishSessionFeed(join(need(config).globalRoot, 'herdr'), feed);
   }, context ? availabilityReporter(context) : undefined));
   const publish = () => { publishing = feedResult(writeFeed()); return publishing; };
-  const closeFeed = async (final = false, handoff: 'disposed' | 'wrong-generation' = 'disposed', closeReason?: 'quit') => {
+  const closeFeed = async (final = false, handoff: 'disposed' | 'wrong-generation' = 'disposed', closeReason?: 'replaced') => {
     const current = owner, currentSource = source, currentConfig = config, generation = lifecycle;
     const currentTranscript = transcript, currentEndpoint = endpoint;
     stopped = true; unsubscribe?.(); unsubscribe = undefined;
@@ -852,7 +852,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     // Reload hands a completed visible open to the next activation.
     if (event.reason === 'reload') await Promise.allSettled([...pendingRunOpens, ...pendingSessionOpens]);
     const replacement = event.reason === 'new' || event.reason === 'resume' || event.reason === 'fork';
-    await closeFeed(event.reason === 'quit' || replacement, 'disposed', replacement ? 'quit' : undefined); await closeResources(); context = null;
+    await closeFeed(event.reason === 'quit' || replacement, 'disposed', replacement ? 'replaced' : undefined); await closeResources(); context = null;
   }));
   const guard: HerdrMount['guard'] = async event => {
     if (event.input.on !== undefined && owner && !stopped) {
@@ -868,7 +868,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
   return { drainRoamFeeds: async () => { await publishing; await heartbeatPending; }, owner: () => owner, enabled: () => Boolean(owner && !stopped), publishSessionAccent, queueNotification(sessionId) {
       if (!owner || owner.sessionId !== sessionId || !source || !config || stopped || disposed || options.admitted?.() === false) return false;
       void publish().catch(report); return true;
-    }, findKillJobs: id => findOwnedKillJobs(id, need(owner), journalRoot()), killJob: id => cancelJob(id, need(owner)), prepareSessionReplacement: () => closeFeed(true, 'wrong-generation', 'quit'),
+    }, findKillJobs: id => findOwnedKillJobs(id, need(owner), journalRoot()), killJob: id => cancelJob(id, need(owner)), prepareSessionReplacement: () => closeFeed(true, 'wrong-generation', 'replaced'),
     prepareSessionQuit: async () => { try { await endpoint?.dispose('quit'); } catch (error) { report(error); } finally { endpoint = null; } }, execution: () => ({ ...(owner ? { owner } : {}), ...(remote ? { remote } : {}), ...(!remote ? { remoteUnavailableReason: remoteUnavailableReason ?? HERDR_NOTICES.remoteDisabled.text } : {}), environmentPolicy: env => environment(env), ...(owner && config ? { supervisorHcBinary: config.core.binary } : {}) }), guard,
     async dispose() { if (disposed) return; disposed = true; ++lifecycle; for (const off of offs) off(); await coreProbe?.catch(report); agentConsoles.dispose(); await closeFeed(); await viewers.dispose(); await jobs.dispose(); status.dispose(); shortcuts?.dispose(); await routing?.dispose(); await sessions.dispose(); await closeResources(); },
   };

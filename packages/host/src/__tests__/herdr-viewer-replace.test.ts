@@ -87,9 +87,9 @@ async function replaceCase(reason: 'new' | 'resume' | 'fork') {
   }).finally(() => { viewerExited = true; });
   // The held child exits during the real registered subagent shutdown hook, as in S33.
   // Keep the kill port deterministic by waiting for the actual IPC end frame.
-  let cancelled = false;
+  let cancelled = false, endedBeforeCancellation = false;
   registerChild(sessionId, id, { pid: 0, wait: () => new Promise(() => {}), detach() {}, kill() { f.store.cancel(id); },
-    async killAsync() { cancelled = true; f.store.cancel(id); await expect.poll(() => frames.some(frame => frame.kind === 'end')).toBe(true); },
+    async killAsync() { endedBeforeCancellation = frames.some(frame => frame.kind === 'end'); cancelled = true; f.store.cancel(id); await expect.poll(() => frames.some(frame => frame.kind === 'end')).toBe(true); },
   });
   const events: { type: string; reason?: string }[] = [];
   const runner = { hasHandlers: (name: string) => f.hooks.has(name), async emit(event: { type: string; reason?: string }) { events.push(event); await f.emit(event.type, event); } };
@@ -118,16 +118,18 @@ async function replaceCase(reason: 'new' | 'resume' | 'fork') {
   });
   try {
     await expect.poll(() => text).toContain('[running');
+    const before = (await feeds.read())!;
     if (reason === 'new') await runtime.newSession();
     else if (reason === 'resume') await runtime.switchSession(target.getSessionFile()!);
     else await runtime.fork(f.manager.getEntries().find(entry => entry.type === 'message' && entry.message.role === 'user')!.id);
     expect(events.map(event => [event.type, event.reason])).toEqual(reason === 'fork' ? [['session_before_fork', undefined], ['session_shutdown', reason]] : [['session_before_switch', reason], ['session_shutdown', reason]]);
     expect(cancelled).toBe(true);
+    expect(endedBeforeCancellation).toBe(true);
     expect(frames.find(frame => frame.kind === 'end')?.data).toEqual({ reason: 'wrong-generation' });
-    expect((await feeds.read())?.lifecycle).toBe('live');
-    now += 30000; changed();
-    await expect.poll(() => text, { timeout: 3000 }).toContain('Owning session unavailable for 30 seconds. Saved log is read-only.');
-    expect(viewerExited).toBe(false); expect(text).not.toContain('Owning session closed.');
+    expect(await feeds.read()).toMatchObject({ generation: before.generation, revision: before.revision + 1, lifecycle: 'closed', closeReason: 'replaced' });
+    changed();
+    await expect.poll(() => text, { timeout: 3000 }).toContain('Owning session changed. Saved log is read-only.');
+    expect(viewerExited).toBe(false);
     input.write('do not deliver this draft\n'); await expect.poll(() => text).toContain('[refused]');
     const finalAttempts = attempts; now += 90000; changed(); await new Promise(resolve => setTimeout(resolve, 350));
     expect(attempts).toBe(finalAttempts); expect(viewerExited).toBe(false);

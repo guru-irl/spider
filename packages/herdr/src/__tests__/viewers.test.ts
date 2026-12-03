@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, onTestFinished, vi } from 'vitest';
 import { projectTranscript } from '../viewers/transcript.js';
 import { HerdrError } from '../client/parse.js';
 import { runViewer, createViewerFeedSource, type ViewerStreamClient } from '../viewers/program.js';
@@ -214,7 +214,8 @@ describe('external run viewer', () => {
       await expect.poll(() => notices).toContain('Owning session closed');
     } finally { releaseSubscription(); abort.abort(); await running; rmSync(root, { recursive: true, force: true }); }
   }, 10000);
-  it('keeps a closed session read-only and reconnects the same viewer with its cursor and draft', async () => {
+  it.each([undefined, 'quit'] as const)('keeps a closed session (%s) read-only and reconnects the same viewer with its cursor and draft', async closeReason => {
+    vi.useFakeTimers();
     const first = transport(), next = transport(); const stdin = new PassThrough(); const abort = new AbortController();
     let value = feed('generation-a'); let changed = () => {}; let exited = false; const generations: string[] = []; const sends: string[] = [];
     const running = runViewer({ runId, sessionId: descriptor.sessionId, feedRoot: '/fixture', stdout: new PassThrough(), stdin,
@@ -223,17 +224,18 @@ describe('external run viewer', () => {
       createClient: d => { generations.push(d.generation); return d.generation === 'generation-a' ? first.client : next.client; },
       submitSteer: async (_client, text) => { sends.push(text); return { accepted: true, delivered: true, queued: false, delivery: 'delivered' }; },
     }).then(() => { exited = true; });
-    try {
-      await flush(); first.push({ kind: 'snapshot', runId, cursor: '0' as RunCursor, data: { run: summary() } }); first.push(textFrame('1', 'saved log\n'));
-      value = { ...value, revision: 2, lifecycle: 'closed', ipc: null }; changed(); await flush();
-      stdin.write('not sent\n'); await flush(); expect(sends).toEqual([]); expect(exited).toBe(false);
-      stdin.write('draft'); value = feed('generation-b', value.updatedAt + 1); changed();
-      await expect.poll(() => next.cursors).toEqual(['1']);
-      next.push({ kind: 'snapshot', runId, cursor: '1' as RunCursor, data: { run: summary() } }); stdin.write(' continued\n'); await flush();
-      expect(generations).toEqual(['generation-a', 'generation-b']); expect(sends).toEqual(['draft continued']);
-      value = { ...value, revision: 2, lifecycle: 'closed', ipc: null }; changed(); await flush();
-      first.drop(); next.drop(); await flush(); expect(exited).toBe(false);
-    } finally { abort.abort(); await running; }
+    onTestFinished(async () => { abort.abort(); try { await running; } finally { vi.useRealTimers(); } });
+    await vi.advanceTimersByTimeAsync(1);
+    first.push({ kind: 'snapshot', runId, cursor: '0' as RunCursor, data: { run: summary() } }); first.push(textFrame('1', 'saved log\n'));
+    value = { ...value, revision: 2, lifecycle: 'closed', ipc: null, ...(closeReason ? { closeReason } : {}) }; changed();
+    await vi.advanceTimersByTimeAsync(1);
+    stdin.write('not sent\n'); await vi.advanceTimersByTimeAsync(1); expect(sends).toEqual([]); expect(exited).toBe(false);
+    stdin.write('draft'); value = feed('generation-b', value.updatedAt + 1); changed();
+    await vi.advanceTimersByTimeAsync(100); expect(next.cursors).toEqual(['1']);
+    next.push({ kind: 'snapshot', runId, cursor: '1' as RunCursor, data: { run: summary() } }); stdin.write(' continued\n'); await vi.advanceTimersByTimeAsync(1);
+    expect(generations).toEqual(['generation-a', 'generation-b']); expect(sends).toEqual(['draft continued']);
+    value = { ...value, revision: 2, lifecycle: 'closed', ipc: null }; changed(); await vi.advanceTimersByTimeAsync(1);
+    first.drop(); next.drop(); await vi.advanceTimersByTimeAsync(1); expect(exited).toBe(false);
   });
   it.each(['missing', 'no-endpoint', 'closed'] as const)('processes a lifecycle notification promptly while the owner is %s', async state => {
     vi.useFakeTimers(); const t = transport(); const abort = new AbortController(); let changed = () => {};

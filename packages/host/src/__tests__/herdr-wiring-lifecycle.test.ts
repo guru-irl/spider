@@ -22,10 +22,12 @@ it.each((['startup', 'reload', 'new', 'resume', 'fork'] as const).flatMap(reason
   try {
     const old = f.owner;
     await f.emit('session_shutdown', { reason });
-    if (active) expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ generation: old!.generation, lifecycle: 'live' });
-    const sessionId = ['new', 'resume', 'fork'].includes(reason) ? 'destination-' + reason : f.h.owner!.sessionId;
+    const replaced = reason === 'new' || reason === 'resume' || reason === 'fork';
+    if (active) expect(JSON.parse(await readFile(f.feedPath, 'utf8'))).toMatchObject({ generation: old!.generation,
+      ...(replaced ? { lifecycle: 'closed', closeReason: 'replaced' } : { lifecycle: 'live' }) });
+    const sessionId = replaced ? 'destination-' + reason : f.h.owner!.sessionId;
     Reflect.set(f.ctx.sessionManager, 'getSessionId', () => sessionId);
-    const sessionFile = ['new', 'resume', 'fork'].includes(reason) ? join(f.h.root, reason + '.jsonl') : null;
+    const sessionFile = replaced ? join(f.h.root, reason + '.jsonl') : null;
     if (sessionFile) {
       const { mkdir, writeFile, chmod } = await import('node:fs/promises');
       await writeFile(sessionFile, JSON.stringify({ type: 'session', id: sessionId, cwd: f.ctx.cwd }) + '\n');

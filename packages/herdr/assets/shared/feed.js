@@ -3,7 +3,7 @@
 export const FEED_DISCONNECT_MS = 20_000;
 export const FEED_REFRESH_MS = 5_000;
 const displayIgnorable = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u{e0000}-\u{e007f}]/u;
-const displaySeparator = /[\p{Zl}\p{Zp}]/u;
+const displaySeparator = /[\t\n\v\f\r\p{Zl}\p{Zp}]/u;
 const pictographic = /\p{Extended_Pictographic}/u;
 const nonAsciiLetterOrMark = /^(?![\x00-\x7f])[\p{L}\p{M}]$/u;
 const variationSelector = /[\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/u;
@@ -12,11 +12,17 @@ const emojiTag = /[\u{e0020}-\u{e007e}]/u;
 export function cleanDisplayName(name) {
   if (!displayIgnorable.test(name) && !displaySeparator.test(name)) return name;
   const points = [...name], kept = [];
-  let last = -2;
+  let last = -2, separated = false;
   for (let i = 0; i < points.length; i++) {
     const point = points[i], prev = points[i - 1] ?? '', next = points[i + 1] ?? '';
-    if (displaySeparator.test(point)) kept.push(' ');
-    else if (!displayIgnorable.test(point)) kept.push(point);
+    if (displaySeparator.test(point)) {
+      // A run of line breaks, tabs or separators reads as one space, even with removed characters inside it.
+      // The space is no base for a selector or joiner, so `last` stays put.
+      if (!separated) kept.push(' ');
+      separated = true;
+      continue;
+    }
+    if (!displayIgnorable.test(point)) kept.push(point);
     else if (last !== i - 1) continue; // An exception needs an immediately preceding kept character.
     else if (variationSelector.test(point) && !variationSelector.test(prev)) kept.push(point);
     else if (point === '\u200d' && pictographic.test(next) && (pictographic.test(prev)
@@ -31,6 +37,7 @@ export function cleanDisplayName(name) {
       i = end;
     } else continue;
     last = i;
+    separated = false;
   }
   return kept.join('');
 }

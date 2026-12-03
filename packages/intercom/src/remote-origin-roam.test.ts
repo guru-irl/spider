@@ -246,7 +246,7 @@ it("refuses replyTo on a remote send and accepts the same text without it", asyn
   const deliveries: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({
     prepareLinkTarget: async to => to !== "old.invalid/helper" ? { kind: "refused", code: "no-match" } : {
-      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", name: "helper", id: "peer" },
+      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "helper", id: "peer" },
       send: async message => { deliveries.push(message.text); return { kind: "socket_delivered", id: message.id }; },
       ask: async message => ({ kind: "refused", code: "unsupported", id: message.id }),
     },
@@ -265,7 +265,7 @@ it.each(["send", "ask"] as const)("names every unsupported option on a remote %s
   const dispatched: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({
     prepareLinkTarget: async () => ({
-      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", name: "helper", id: "peer" },
+      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "helper", id: "peer" },
       send: async message => { dispatched.push(message.text); return { kind: "socket_delivered", id: message.id }; },
       ask: async message => { dispatched.push(message.text); return { kind: "no_reply", id: message.id }; },
     }),
@@ -353,14 +353,14 @@ it.each(["send", "ask"] as const)("reports the resolved target on a negotiated %
   const f = await fixture([], undefined, undefined, linkOptions({
     prepareLinkTarget: async to => to !== `hub/${receiverId}` ? { kind: "refused", code: "no-match" } : {
       kind: "remote", label: `desk.invalid/${receiverId}`,
-      target: { machine: "desk.invalid", name: "Observer", id: receiverId },
+      target: { machine: "desk.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "Observer", id: receiverId },
       send: async message => ({ kind: "socket_delivered", id: message.id }),
       ask: async message => ({ kind: "replied", id: message.id, replyId: "answer", text: "ready", originLabel: "pretender.invalid" }),
     },
     reply: noOutbound,
   }));
   const result = await f.execute({ action, to: `hub/${receiverId}`, message: "update" });
-  expect(result.details.target).toEqual({ machine: "desk.invalid", name: "Observer", id: receiverId });
+  expect(result.details.target).toEqual({ machine: "desk.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "Observer", id: receiverId });
   expect(result.content[0].text).toContain(`desk.invalid/${receiverId}`);
   expect(result.content[0].text).not.toContain("pretender.invalid");
 });

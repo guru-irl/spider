@@ -81,7 +81,7 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
       return {
         kind: "remote",
         label: qualifiedLinkSessionId(machine, row.sessionId),
-        target: { machine, name: row.name ?? null, id: row.sessionId },
+        target: { machine, machineId: toMachineId, name: row.name ?? null, id: row.sessionId },
         send: (message, signal) => deliver(routes.submit, { ...delivery, operationId: randomUUID(), delivery: "send", message }, signal),
         ask: (message, timeoutMs, signal) => submitLinkAsk(routes.agentDir,
           { ...delivery, operationId: randomUUID(), delivery: "ask", message, timeoutMs }, routes.submit, signal),

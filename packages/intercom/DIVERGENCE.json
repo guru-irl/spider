@@ -100,13 +100,13 @@
     {
       "path": "extension-api.ts",
       "task": "3.6d",
-      "reason": "Preserve acceptance, delivery uncertainty and consumption in outbox acknowledgements.",
+      "reason": "Preserve acceptance, delivery uncertainty and consumption in outbox acknowledgements. Expose the pinned recipient for negotiated remote delivery.",
       "upstreamHash": "2a8f8740640368e911f4ae5f020cf7428d8f85c7a173489ca3d1d9f840825235"
     },
     {
       "path": "host-api.ts",
       "task": "3.6f",
-      "reason": "Declare admitted endpoints, owned reconciliation, and broker-first route resolution ports. Refresh a first home through the owning process admission gate. Expose the session-scoped negotiated intercom port and optional roster. Carry the negotiated recipient name and ID with the viewer-local machine alias. Expose the viewer-local peer table for roster display.",
+      "reason": "Declare admitted endpoints, owned reconciliation, and broker-first route resolution ports. Refresh a first home through the owning process admission gate. Expose the session-scoped negotiated intercom port and optional roster. Carry the negotiated recipient name and ID with the viewer-local machine alias. Expose the viewer-local peer table for roster display. Include the pinned machine ID in negotiated target plans.",
       "upstreamHash": null
     },
     {
@@ -125,7 +125,7 @@
     {
       "path": "local.ts",
       "task": "3.6f",
-      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Use the card cleaner for remote bodies, replies, and attachments before model delivery. Remove invisible characters from prompt metadata and tool result text. Infer a send's reply from a remote ask only when the send resolved to that remote session. Report the resolved recipient for successful sends, asks, and replies. Name negotiated ask replies from the outbound lookup, not the reply frame. Pass viewer-local peer aliases to the remote roster formatter.",
+      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Use the card cleaner for remote bodies, replies, and attachments before model delivery. Remove invisible characters from prompt metadata and tool result text. Infer a send's reply from a remote ask only when the send resolved to that remote session. Report the resolved recipient for successful sends, asks, and replies. Name negotiated ask replies from the outbound lookup, not the reply frame. Pass viewer-local peer aliases to the remote roster formatter. Route qualified extension outbox requests over the negotiated link, validate message IDs, identify recipients for approval, and report delivery outcomes.",
       "upstreamHash": "b99325cd8cb80b4ed41ac4f1427791eb1df916a303ba5ce5b35197eba8972f1c"
     },
     {
@@ -246,13 +246,13 @@
     {
       "path": "remote-origin-roam.test.ts",
       "task": "3.6a",
-      "reason": "Check resolved local and negotiated targets, reply targets, and broker recipient precedence without trusting reply labels.",
+      "reason": "Check resolved local and negotiated targets, including the pinned machine ID, reply targets, and broker recipient precedence without trusting reply labels.",
       "upstreamHash": null
     },
     {
       "path": "remote-asks.test.ts",
       "task": "3.6a",
-      "reason": "Supply resolved target metadata when exercising negotiated ask replies.",
+      "reason": "Supply resolved target metadata when exercising negotiated ask replies. Check qualified outbox delivery, request IDs, recipient approval, refusals, uncertainty, bare roster routing and text-only validation.",
       "upstreamHash": null
     }
   ]

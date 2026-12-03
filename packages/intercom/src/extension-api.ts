@@ -39,6 +39,7 @@ export interface IntercomOutboxResultV1 {
   extensionId?: string;
   extensionName?: string;
   messageId?: string;
+  target?: { id: string; machineId: string; machineAlias: string };
   detail?: string;
   delivery?: DeliveryState;
   outcomeKnown?: boolean;

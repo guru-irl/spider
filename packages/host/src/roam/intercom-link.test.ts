@@ -48,7 +48,7 @@ it.each(["hub/hub-session", "HUB/observer", "desk.invalid/observer", `${hubId}/h
   const { link } = enrolledBox();
   const plan = await link.prepareLinkTarget(selector);
   expect(plan).toMatchObject({ kind: "remote", label: "desk.invalid/hub-session",
-    target: { machine: "desk.invalid", name: "observer", id: "hub-session" } });
+    target: { machine: "desk.invalid", machineId: hubId, name: "observer", id: "hub-session" } });
   if (plan.kind !== "remote") throw new Error("Expected a negotiated target");
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
 });

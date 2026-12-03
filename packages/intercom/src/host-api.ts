@@ -30,7 +30,7 @@ export interface IntercomResolveRequest {
 export type LinkTargetPlan = LinkRefusal | {
   kind: "remote";
   label: string;
-  target: IntercomTarget & { machine: string };
+  target: IntercomTarget & { machine: string; machineId: string };
   send(message: V0Text, signal?: AbortSignal): Promise<LinkOutcome>;
   ask(message: V0Text, timeoutMs: number, signal?: AbortSignal): Promise<LinkAskOutcome | Extract<LinkOutcome, { kind: "refused" }>>;
 };

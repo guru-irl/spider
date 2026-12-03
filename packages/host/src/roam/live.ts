@@ -21,7 +21,9 @@ export { inspectLiveOwner } from "./live-owner.js";
 type Producers = Parameters<typeof createProducerDrain>[0];
 type Evidence = Parameters<typeof createBlockerPorts>[0];
 export interface LiveFreezeInput {
-  globalRoot: string; sessionId: string; machineId: string; context(): ExtensionContext | undefined; bootId?: () => Promise<string>;
+  globalRoot: string; sessionId: string; machineId: string; bootId?: () => Promise<string>;
+  /** Returns the same session-start context while live, then undefined at shutdown. */
+  context(): ExtensionContext | undefined;
   gate: AdmissionGate; stores: readonly Db[]; expectedStores: readonly StoreKey[]; routeStores: readonly Db[]; address: SessionAddress;
   /** Open move-only stores on first freeze, not ordinary session admission. */
   resolveStores?(): readonly Db[];
@@ -54,11 +56,14 @@ export function createLiveFreezePorts(input: LiveFreezeInput): LiveFreezePorts {
     async inspect(fence) {
       const ctx = input.context();
       if (!ctx || ctx.sessionManager.getSessionId() !== input.sessionId) throw new Error("Participant context unavailable");
-      const file = ctx.sessionManager.getSessionFile(), leaf = ctx.sessionManager.getLeafId();
+      const file = ctx.sessionManager.getSessionFile(), leaf = ctx.sessionManager.getLeafId(), cwd = ctx.cwd;
       if (!file || !leaf) throw new Error("Participant transcript unavailable");
       const owner = await inspectLiveOwner(join(input.globalRoot, "herdr"), input.sessionId, file, input.bootId);
-      return { file, cwd: ctx.cwd, leaf, owner, blockers: await inspectBlockers(ctx, input.stores, fence && input.intercom ? { ...blockers,
-        intercom: async () => (await input.intercom!.ports.inspect(fence)).blockers } : blockers) };
+      if (input.context() !== ctx) throw new Error("Participant context unavailable");
+      const evidence = await inspectBlockers(ctx, input.stores, fence && input.intercom ? { ...blockers,
+        intercom: async () => (await input.intercom!.ports.inspect(fence)).blockers } : blockers);
+      if (input.context() !== ctx) throw new Error("Participant context unavailable");
+      return { file, cwd, leaf, owner, blockers: evidence };
     },
   };
 }

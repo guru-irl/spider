@@ -197,11 +197,17 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
       return refusal("invalid-destination", "Choose a configured destination other than this Mac.");
     if (pending) return refusal("move-already-requested", "A self-move is already queued or in progress.");
     const ticket = generation;
+    const ended = () => ticket !== generation || signal?.aborted;
+    const changed = () => refusal("session-changed", "The session changed before the move could be queued.");
     const checked = await check(config, sessionId);
+    if (ended()) return changed();
     if ("error" in checked) return checked;
-    if (checked.checkedHome.kind === "unhomed" && !await canStopUnhomed(ctx, signal)) return paneRequired;
-    if (ticket !== generation || signal?.aborted || ctx.isIdle() || !sessionMatches(ctx, sessionId, file))
-      return refusal("session-changed", "The session changed before the move could be queued.");
+    if (checked.checkedHome.kind === "unhomed") {
+      const canStop = await canStopUnhomed(ctx, signal);
+      if (ended()) return changed();
+      if (!canStop) return paneRequired;
+    }
+    if (ctx.isIdle() || !sessionMatches(ctx, sessionId, file)) return changed();
     if (pending) return refusal("move-already-requested", "A self-move is already queued or in progress.");
     pending = { checkedHome: checked.checkedHome, sessionId, sourceMachine: config.machineId, file, destinationMachine, phase: "queued" };
     return { text: `Move to ${control.machine} queued for after this turn.`, details: { queued: true, destinationMachine } };

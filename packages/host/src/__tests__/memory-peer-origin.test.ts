@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { expect, it, vi } from "vitest";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { openDb, openDbReadOnly, setGlobalDbPathForTests } from "@spider/db-core";
+import { openDb, openDbReadOnly, openRepo, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
+import { runHerdrCli } from "@spider/herdr/setup/cli";
 import { createReplica } from "@spider/db-core/testutil";
 import { applyBatch } from "@spider/db-core/roam/apply";
 import { validateBatch } from "@spider/db-core/roam/codec";
@@ -16,6 +17,7 @@ import spiderExtension from "../extension";
 import { createHerdrDataSource } from "../herdr/data-source";
 import type { Owner } from "../../../herdr/src/contracts";
 import { createMemoryReviewDbs, decideMemoryReview, listMemoryReview } from "../herdr/memory-review";
+import { createProductionHerdrCliPorts } from "../herdr/ports";
 import { renderSpiderResult } from "../render-result";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events";
 
@@ -43,14 +45,16 @@ function hubFixture(cleanup: (fn: () => void) => void, enrolled = true) {
   return hub;
 }
 
-async function applyMemoryFrom(source: ReturnType<typeof createReplica>, hub: ReturnType<typeof createReplica>) {
+type MemoryStore = Pick<ReturnType<typeof createReplica>, "db" | "storeKey">;
+
+async function applyMemoryFrom(source: MemoryStore, hub: MemoryStore) {
   const artifact = await exportBatch(source.db, { after: 0, targetBytes: 16_384, batchId: randomUUID() }, { encode: (_entity, body) => body });
   const now = Date.now();
   const batch = await validateBatch(artifact, { storeKey: hub.storeKey, senderMachine: PEER, senderStream: artifact.header.senderStream, now });
   applyBatch(hub.db, batch, { hubMachine: HUB, now, sessionHome: () => null, effects: createReplicaEffects(() => {}) });
 }
 
-async function receiveMemory(hub: ReturnType<typeof createReplica>, cleanup: (fn: () => void) => void, scope: "global" | "repo" = "global") {
+async function receiveMemory(hub: MemoryStore, cleanup: (fn: () => void) => void, scope: "global" | "repo" = "global") {
   const source = createReplica(scope, PEER);
   const table = scope === "global" ? "global_memory" : "memory";
   cleanup(() => source.close());
@@ -77,7 +81,19 @@ function toolFixture(hub: ReturnType<typeof createReplica>, cleanup: (fn: () => 
   cleanup(async () => { for (const close of shutdown) await close({ reason: "quit" }, ctx); });
   spiderExtension(pi as never, hostUnitPorts);
   const tool = tools.find(candidate => candidate.name === "spider")!;
-  return (sub: string, uuid?: string) => tool.execute(sub, { action: "control", command: "memory", scope: "global", cwd: hub.root, sub, uuid }, undefined, undefined, ctx as never);
+  return (sub: string, uuid?: string, scope: "global" | "repo" = "global") =>
+    tool.execute(sub, { action: "control", command: "memory", scope, cwd: hub.root, sub, uuid }, undefined, undefined, ctx as never);
+}
+
+async function approveViaCli(root: string, uuid: string, env: NodeJS.ProcessEnv) {
+  const ports = createProductionHerdrCliPorts(root, { ...env, SPIDER_GLOBAL_ROOT: root });
+  let output = "";
+  try {
+    const exitCode = await runHerdrCli(["memory", "approve", "--scope", "global", "--uuid", uuid], {
+      ...ports, stdout: text => { output += text; },
+    });
+    return { exitCode, reply: JSON.parse(output) };
+  } finally { await ports.dispose(); }
 }
 
 it("lists received memory under the enrolled alias in the tool output", async ({ onTestFinished }) => {
@@ -86,6 +102,7 @@ it("lists received memory under the enrolled alias in the tool output", async ({
   const uuid = await receiveMemory(hub, onTestFinished);
   const pending = await run("pending");
   expect(pending.details).toMatchObject([{ uuid, origin: ALIAS }]);
+  expect((pending.details as unknown[])[0]).not.toHaveProperty("machineId");
   expect(pending.content[0]).toMatchObject({ text: expect.stringContaining(ALIAS) });
 });
 
@@ -109,6 +126,46 @@ it("lets the agent reject received memory but not approve it", async ({ onTestFi
   expect(getMemory(hub.db, "global", uuid)?.status).toBe("staged");
   expect((await run("reject", uuid)).details).toMatchObject({ ok: true, uuid });
   expect(getMemory(hub.db, "global", uuid)?.status).toBe("rejected");
+});
+
+it("refuses repo memory approval through the tool when the text came from a peer", async ({ onTestFinished }) => {
+  const hub = hubFixture(onTestFinished);
+  const run = toolFixture(hub, onTestFinished);
+  const db = openRepo(resolveProject(hub.root));
+  onTestFinished(() => db.close());
+  db.prepare("UPDATE roam_meta SET machine_id = ? WHERE id = 1").run(HUB);
+  const uuid = await receiveMemory({ db, storeKey: "repo:fixture-repo" }, onTestFinished, "repo");
+  expect(await run("approve", uuid, "repo")).toMatchObject({ isError: true,
+    content: [{ text: expect.stringMatching(/^Error:.*box-a\.invalid.*memory review/i) }],
+  });
+  expect(getMemory(db, "repo", uuid)?.status).toBe("staged");
+});
+
+it.for([
+  ["PI_CODING_AGENT", { PI_CODING_AGENT: "true" }],
+  ["PI_SUBAGENT_CHILD", { PI_SUBAGENT_CHILD: "1" }],
+  ["PI_SPIDER_TOP_SESSION_ID", { PI_SPIDER_TOP_SESSION_ID: "fixture-session" }],
+] as const)("refuses CLI approval of peer text from an agent shell marked by %s", async ([_marker, env], { onTestFinished }) => {
+  const hub = hubFixture(onTestFinished);
+  const uuid = await receiveMemory(hub, onTestFinished);
+  expect(await approveViaCli(hub.root, uuid, env)).toMatchObject({ exitCode: 1,
+    reply: { ok: false, message: expect.stringMatching(/memory review panel/i) },
+  });
+  expect(getMemory(hub.db, "global", uuid)?.status).toBe("staged");
+});
+
+it("approves peer text through the CLI when launched like the panel", async ({ onTestFinished }) => {
+  const hub = hubFixture(onTestFinished);
+  const uuid = await receiveMemory(hub, onTestFinished);
+  expect(await approveViaCli(hub.root, uuid, {})).toEqual({ exitCode: 0, reply: { ok: true, op: "approve", uuid } });
+  expect(getMemory(hub.db, "global", uuid)?.status).toBe("active");
+});
+
+it("still approves local text through the CLI from an agent shell", async ({ onTestFinished }) => {
+  const hub = hubFixture(onTestFinished);
+  const { uuid } = addMemory(hub.db, "global", { category: "convention", content: CONTENT, status: "staged" });
+  expect(await approveViaCli(hub.root, uuid, { PI_CODING_AGENT: "true" })).toEqual({ exitCode: 0, reply: { ok: true, op: "approve", uuid } });
+  expect(getMemory(hub.db, "global", uuid)?.status).toBe("active");
 });
 
 it("lists the persisted origin for Herdr and lets the user approve that memory", async ({ onTestFinished }) => {

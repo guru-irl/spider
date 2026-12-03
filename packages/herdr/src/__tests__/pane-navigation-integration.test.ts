@@ -120,6 +120,15 @@ test('equal-time closed feeds for different sessions leave the row local in eith
   expect([feeds, [...feeds].reverse()].map(order => groupWithPane({ ...input, feeds: order }))).toEqual([null, null]);
 });
 
+test('a home on the local core does not create a second local heading', () => {
+  const input = leftoverSnapshot();
+  input.localMachineName = 'desk-fixture';
+  input.paneSnapshot = { ...input.paneSnapshot!, sessionHomes: { moved: { machine: input.localMachineName, coreId: input.coreId } } };
+  const groups = groupAgentsByMachine(navigationAgents(input), input.terminals, input.contract, [], undefined, input.localMachineName);
+  expect(groups.map(({ machine, label, members }) => ({ machine, label, addresses: members.map(row => row.address) })))
+    .toEqual([{ machine: null, label: 'desk-fixture', addresses: ['t-left'] }]);
+});
+
 test('moving the leftover row does not change availability or actions for inventory rows', () => {
   const input = leftoverSnapshot();
   input.paneSnapshot = { ...input.paneSnapshot!, rows: [row] };

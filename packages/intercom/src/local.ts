@@ -2660,7 +2660,7 @@ ${link ? `
 A bare name or ID selects only on this machine. Use machine/name or machine/full-session-ID for another machine.
 For intercom, ${listHelp}; list-cwd and status are always local.
 Remote sends, asks, and replies are text only and are not queued.
-Answer an ask with reply and its message ID in replyTo. You can omit to.
+Answer an ask with reply and its message ID in replyTo. You can omit \`to\`.
 To respond to a plain remote send, use a fresh send without replyTo.
 A remote ask uses the configured timeout, up to ${V0_ASK_MAX_MS / 60_000} minutes.
 If the result is no_reply or unknown, check the recipient before sending again.

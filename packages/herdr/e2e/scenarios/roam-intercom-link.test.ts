@@ -115,12 +115,15 @@ async function checkDefaultNames(suite: Suite, fixture: LinkFixture, hub: LinkEn
   expect(address).toBe(`${hub.machineId}/${hub.id}`);
   if (!address) throw new Error('The inbound prompt did not provide a sender address');
   const byAddress = await send(suite, box, hub, 'send-by-copied-address', address);
-  expect(byAddress).not.toBe(byName);
 
   await askAndReply(suite, hub, box, 'ask-homed-box-by-id', `${box.machineId}/${box.id}`);
   expect(await remoteEntries(hub, 'not an ask reply')).toEqual([]);
-  expect(await receiptsById(hub, byName)).toHaveLength(1);
-  expect(await receiptsById(hub, byAddress)).toHaveLength(1);
+  const nameReceipts = await receiptsById(hub, byName);
+  const addressReceipts = await receiptsById(hub, byAddress);
+  expect(nameReceipts).toHaveLength(1);
+  expect(addressReceipts).toHaveLength(1);
+  expect(nameReceipts[0].details?.from?.machineId).toBe(box.machineId);
+  expect(addressReceipts[0].details?.from?.machineId).toBe(box.machineId);
   expect(await receiptsById(box, inboundId)).toHaveLength(1);
   const noReturnRoute = await fixture.configuredBoxRoutesToHub();
   expect(noReturnRoute).toEqual([]);

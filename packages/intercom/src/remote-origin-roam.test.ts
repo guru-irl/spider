@@ -52,7 +52,7 @@ async function fixture(restored: any[] = [], host?: (request: any) => void,
   shutdown = () => handlers.get("session_shutdown")({ reason: "reload" }, ctx);
   handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
-  return { client, inbound, entries, handlers, ctx, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
+  return { client, inbound, entries, handlers, ctx, tool, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
 }
 
 it("asks the production host to reconcile a restored owner before replay", async () => {
@@ -300,6 +300,11 @@ it.each(["send", "ask"] as const)("names every unsupported option on a legacy re
 
 const noOutbound = async () => { throw new Error("An inbound prompt must not send anything"); };
 const inboundLink = linkOptions({ prepareLinkTarget: noOutbound, reply: noOutbound });
+
+it("names the optional reply destination in negotiated tool help", async () => {
+  const f = await fixture([], undefined, undefined, inboundLink);
+  expect(f.tool.description).toContain("You can omit `to`.");
+});
 
 it.each([
   { name: "helper", label: '"helper"' }, { name: undefined, label: '"01234567"' },

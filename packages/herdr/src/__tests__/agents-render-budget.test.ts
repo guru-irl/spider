@@ -370,6 +370,23 @@ it('bounds shared writes for steady, changed, and cleared leftover homes', async
   expect(h.sharedWrites - before).toBe(5);
 });
 
+it('refreshes a leftover home after the clock steps back', async ({ onTestFinished }) => {
+  const start = 1_000_000;
+  let now = start;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const { h, tick } = leftoverHomeFixture();
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= h.view.close();
+  onTestFinished(close);
+  await h.ready();
+  await tick();
+  expect.soft(h.sharedState.get(leftoverHomesKey)).toEqual({ at: start, byAddress: { t0: leftoverHome.machine } });
+  // The pane header ignores a hint stamped in its future, so the sidebar must restamp it.
+  now = start - 60_000;
+  await tick();
+  expect(h.sharedState.get(leftoverHomesKey)).toEqual({ at: start - 60_000, byAddress: { t0: leftoverHome.machine } });
+});
+
 it('a reloaded sidebar uses the shared timestamp and clears a published home once on close', async ({ onTestFinished }) => {
   const now = 1_000_000;
   vi.spyOn(Date, 'now').mockReturnValue(now);

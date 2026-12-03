@@ -139,7 +139,7 @@ export class Picker extends View {
         if (target.ownerId && !visible.has(target.ownerId)) return false;
         if (target.kind === 'agent') {
           const folderName = cwd => typeof cwd === 'string' && cwd.length > 0
-            && target.name !== 'Agent' && agentDisplayName(null, null, cwd) === target.name;
+            && agentDisplayName(null, null, cwd) === target.name;
           const feedName = this.feeds.some(feed => feed.sessionId === target.sessionId
             && ((feed.owner.name && feed.owner.name === target.name) || folderName(feed.owner.cwd)));
           const labelName = terminals.some(terminal => (terminal.address === target.terminal || target.sessionId && terminal.labels?.[labels.session] === target.sessionId)

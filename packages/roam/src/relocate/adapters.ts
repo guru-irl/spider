@@ -130,16 +130,17 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     const deadline = performance.now() + limits.transferMs;
     const delays = limits.retryDelaysMs.length ? limits.retryDelaysMs : DEFAULT_LIMITS.retryDelaysMs;
     let result = await run(limits);
-    const waitUntil = Math.min(deadline, performance.now() + limits.fileMs);
+    let waited = 0;
     // A peer-slot refusal has no in-flight I/O. Restart the same journaled
-    // operation after its lease is released, so sync can finish on either side.
+    // operation after its lease is released; the file window counts only waits.
     for (let attempt = 0; result.code === 3 && result.reason === ARTIFACT_PEER_SLOT_BUSY; attempt++) {
-      const remaining = Math.floor(waitUntil - performance.now());
+      const remaining = Math.min(limits.fileMs - waited, Math.floor(deadline - performance.now()));
       if (remaining <= 0) break;
       const delay = Math.min(remaining, 0x7fff_ffff, Math.max(1, delays[Math.min(attempt, delays.length - 1)]));
       await new Promise<void>(resolve => clock.later(delay, resolve));
+      waited += delay;
       const now = performance.now();
-      if (waitUntil - now < 1) break;
+      if (deadline - now < 1) break;
       result = await run({ ...limits, transferMs: Math.floor(deadline - now) });
     }
     return result;

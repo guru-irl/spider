@@ -977,28 +977,27 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
   const stageFor = (file: InstallFile) => journal.modStages?.find(stage => file.path.startsWith(stage.destination + sep));
   const priority = (file: InstallFile) => !file.path.includes(sep + 'mods' + sep) ? 3 : basename(file.path) === 'mod.json' ? 0 : basename(file.path) === 'main.js' ? 2 : 1;
   const ordered = [...files].sort((a, b) => priority(a) - priority(b));
-  const apply = async (f: InstallFile, stage?: ModStage): Promise<void> => {
+  const apply = async (f: InstallFile, stage?: ModStage): Promise<boolean> => {
     if (stage && (stage.state !== 'created' || stage.removing)) throw new HerdrError('mod-publication-conflict', 'Mod staging allocation is incomplete');
     const target = stage ? join(stage.path, relative(stage.destination, f.path)) : f.path;
     const current = await snapshot(target);
     if (f.copyFrom) {
-      if (current.bytes !== null) return;
+      if (current.bytes !== null) return false;
       const source = await snapshot(f.copyFrom);
-      if (source.bytes === null) return;
-      try { await atomicWrite(target, source.bytes, f.mode, null); writes.push(f.path); if (!stage) completed.push(f.path); }
-      catch (error) { if (!(error instanceof HerdrError) || error.code !== 'concurrent-settings-edit') throw error; }
-      return;
+      if (source.bytes === null) return false;
+      try { await atomicWrite(target, source.bytes, f.mode, null); }
+      catch (error) { if (!(error instanceof HerdrError) || error.code !== 'concurrent-settings-edit') throw error; return false; }
+      return true;
     }
     if (f.snapshotOnly) {
       if (current.hash !== f.expected) throw new HerdrError('concurrent-settings-edit', `Changed after backup: ${f.path}`);
-      return;
+      return false;
     }
-    if (current.hash === digest(f.bytes)) return;
+    if (current.hash === digest(f.bytes)) return false;
     const entry = journal.entries.find(e => e.path === f.path)!;
     if (current.hash !== f.expected && !(entry.after === digest(f.bytes) && current.hash === entry.before)) throw new HerdrError('concurrent-settings-edit', `Changed after backup: ${f.path}`);
     await atomicWrite(target, f.bytes, f.mode ?? entry.mode, current.hash);
-    writes.push(f.path);
-    if (!stage) completed.push(f.path);
+    return true;
   };
   const staged = new Set(ordered.filter(file => stageFor(file)));
   let failure: unknown;
@@ -1007,7 +1006,27 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
     for (const stage of [...journal.modStages ?? []]) {
       const group = ordered.filter(file => stageFor(file) === stage);
       if (!group.length) continue;
-      for (const file of group) await apply(file, stage);
+      const targets = group.map(file => relative(stage.destination, file.path));
+      const distinct = new Set(targets.map(path => path.toLowerCase()));
+      // Keep aliases, unusual names and copies with a separate source serial.
+      const independent = process.platform !== 'win32' && distinct.size === group.length && group.every((file, i) => {
+        const parts = targets[i]!.split(sep);
+        return !file.copyFrom && resolve(file.path) === file.path && parts.every((part, j) =>
+          /^[A-Za-z0-9._-]+$/.test(part) && !part.endsWith('.') && (j === parts.length - 1 || !distinct.has(parts.slice(0, j + 1).join(sep).toLowerCase())));
+      });
+      if (independent) {
+        // The mod is invisible until rename. Drain started writes even if one
+        // fails, before verifying the tree or returning to setup recovery.
+        const batchSize = 8;
+        for (let i = 0; i < group.length; i += batchSize) {
+          const batch = group.slice(i, i + batchSize);
+          const results = await Promise.allSettled(batch.map(file => apply(file, stage)));
+          for (const [j, result] of results.entries()) {
+            if (result.status === 'rejected') throw result.reason;
+            if (result.value) writes.push(batch[j]!.path);
+          }
+        }
+      } else for (const file of group) if (await apply(file, stage)) writes.push(file.path);
       if (stage.state !== 'created') throw new HerdrError('mod-publication-conflict', 'Mod staging allocation is incomplete');
       await rejectSymlinks(stage.path);
       const info = await lstat(stage.path);
@@ -1030,7 +1049,7 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
       await saveJournal(root, journal);
     }
     // Existing mods receive their manifest first, helpers next, and entry point last.
-    for (const file of ordered) if (!staged.has(file)) await apply(file);
+    for (const file of ordered) if (!staged.has(file) && await apply(file)) { writes.push(file.path); completed.push(file.path); }
     return writes;
   } catch (error) { failure = error; throw error; }
   finally {

@@ -1,6 +1,7 @@
 import { afterEach, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { stripTypeScriptTypes } from "node:module";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
@@ -9,6 +10,7 @@ import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import * as bootstrap from "../bootstrap-script";
 import { openJournal } from "../journal";
 import { inspectLegacyPairServices } from "../legacy-pair-upgrade";
+import { inspectLegacyUpgrade } from "../legacy-upgrade";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -131,6 +133,37 @@ it("remote pair inventory reads a live journal WAL from private snapshots only",
     expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
     expect(suffixes.map(suffix => readFileSync(file + suffix))).toEqual(before);
   } finally { held.close(); }
+});
+
+it.each([
+  ["matching", false, "legacy-upgrade-ready"],
+  ["mismatched", true, "legacy-upgrade-blocked"],
+] as const)("remote pair inventory classifies a %s global mailbox route like the local inventory", async (_label, mismatch, expected) => {
+  const f = fixture(), file = join(f.globalRoot, "spider.db"), machineId = "00000000-0000-4000-8000-000000000001";
+  const roam = join(f.globalRoot, "roam"); mkdirSync(roam, { mode: 0o700 });
+  writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
+  writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: false, role: "hub", machineId, hubMachineId: machineId, coreUnit: "fixture.service" }), { mode: 0o600 });
+  const db = openDb(file);
+  try {
+    migrate(db, "global", { machineId, globalRoot: f.globalRoot });
+    db.prepare("INSERT INTO message_mirror (id,from_session,to_session,kind,body,created_at) VALUES (?,?,?,?,?,?)")
+      .run(1, "sender", "recipient", "notify", "fixture-secret", 123);
+  } finally { db.close(); }
+  chmodSync(file, 0o600);
+  const digest = createHash("sha256").update(JSON.stringify([file, 1, "sender", "recipient", "notify", "fixture-secret", 123])).digest("hex");
+  const routes = join(f.globalRoot, "intercom-routes"); mkdirSync(routes, { mode: 0o700 });
+  const proof = join(routes, `1-${mismatch ? "0".repeat(64) : digest}.json`);
+  writeFileSync(proof, JSON.stringify({ kind: "local", messageId: "fixture-message" }), { mode: 0o600 });
+  const before = [readFileSync(file), readFileSync(proof)];
+  expect((await inspectLegacyUpgrade(f.globalRoot)).status).toBe(expected);
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: expected });
+  expect([readFileSync(file), readFileSync(proof)]).toEqual(before);
+});
+
+it("remote pair inventory blocks a global route when the mailbox is missing", () => {
+  const f = fixture(), routes = join(f.globalRoot, "intercom-routes"); mkdirSync(routes, { mode: 0o700 });
+  writeFileSync(join(routes, `1-${"0".repeat(64)}.json`), JSON.stringify({ kind: "local", messageId: "fixture-message" }), { mode: 0o600 });
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
 });
 
 it.each([false, true])("remote pair inventory checks registered project route ledgers (present: %s)", present => {

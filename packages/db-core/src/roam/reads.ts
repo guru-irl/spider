@@ -25,7 +25,11 @@ export function catalogPath(source: RoamCatalogSource): string {
   return "raw" in source ? source.raw.name : source.globalPath;
 }
 
-export interface ReadStoreOptions { globalPath?: string; open?(file: string): Db | undefined }
+export interface ReadStoreOptions {
+  globalPath?: string;
+  open?(file: string): Db | undefined;
+  onMissingGitCommonDir?(): void;
+}
 function replicaPath(globalPath: string, key: StoreKey): string {
   return join(dirname(globalPath), "roam", "stores", `${createHash("sha256").update(key).digest("hex")}.db`);
 }
@@ -121,6 +125,7 @@ function unlinkedStorePath(source: RoamCatalogSource, key: StoreKey, options: Re
   if (redirect) return redirect;
   if (key.startsWith("worktree:")) return join(mapped.path, ".spider", "project.db");
   const common = gitCommonDir(mapped.path);
+  if (!common) options.onMissingGitCommonDir?.();
   return join(common ? join(common, "spider") : join(mapped.path, ".spider"), "repo.db");
 }
 

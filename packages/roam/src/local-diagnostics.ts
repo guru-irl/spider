@@ -348,34 +348,48 @@ function openLocalInventory(input: { root: string; projects?: boolean }) {
 
 interface DoctorProject { project_key: string; db_path: string; git_common_dir: string | null }
 type DoctorCatalog = RoamCatalog;
-interface CataloguedPaths { files: ReadonlyMap<string, StoreKey>; complete: boolean }
+interface CataloguedPaths { files: ReadonlyMap<string, StoreKey>; identities: ReadonlySet<string>; complete: boolean }
+
+function storeFileIdentity(file: string): string | undefined {
+  const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (stat?.isFile() && stat.ino !== 0n) return `${stat.dev}:${stat.ino}`;
+}
 
 function hasOnlyRegistration(locations: CataloguedPaths | undefined, source: string): boolean {
-  return locations !== undefined && locations.complete && !locations.files.has(source);
+  if (!locations?.complete) return false;
+  try {
+    const identity = storeFileIdentity(source);
+    return identity !== undefined && !locations.identities.has(identity);
+  } catch { return false; }
 }
 
 /** Resolve ownership from the catalog, even when an old store has no roaming tables. */
 function cataloguedPaths(catalog: DoctorCatalog): CataloguedPaths {
-  const links = listStoreLinks(catalog), files = new Map<string, StoreKey>();
+  const links = listStoreLinks(catalog), files = new Map<string, StoreKey>(), identities = new Set<string>();
   let complete = true;
   for (const link of links) {
     if (typeof link.file === "string" && isAbsolute(link.file)) files.set(resolve(link.file), link.key);
     else complete = false;
+    identities.add(`${link.dev}:${link.ino}`);
   }
-  const claimed = new Set([...links.map(link => link.key), ...pendingSnapshots(catalog).map(snapshot => snapshot.key)]);
+  const linked = new Set(links.map(link => link.key));
+  const pending = new Set(pendingSnapshots(catalog).map(snapshot => snapshot.key));
   const mapped: StoreKey[] = [
     ...catalog.repos.map(({ repo_key }): StoreKey => `repo:${repo_key}`),
     ...catalog.worktrees.map(({ repo_key, workspace_id }): StoreKey => `worktree:${repo_key}:${workspace_id}`),
   ];
   for (const key of mapped) {
-    if (claimed.has(key)) continue;
+    if (pending.has(key)) { complete = false; continue; }
+    if (linked.has(key)) continue;
     try {
       // With linked keys excluded, this is a path lookup, not a SQLite open.
-      const file = resolve(roamStorePath(catalog, key, { open: openOwned }));
+      const file = resolve(roamStorePath(catalog, key, { onMissingGitCommonDir() { complete = false; } }));
       if (!files.has(file)) files.set(file, key);
+      const identity = storeFileIdentity(file);
+      if (identity !== undefined) identities.add(identity);
     } catch { complete = false; }
   }
-  return { files, complete };
+  return { files, identities, complete };
 }
 
 function readDoctorCatalog(db: Db, projects: DoctorProject[], globalPath: string): DoctorCatalog {

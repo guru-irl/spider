@@ -128,15 +128,41 @@ test.each([6, -1])('passing through the top band and leaving at y=%i never revea
   expect(s.full()).toBe(false);
   expect(s.resizeCalls).toEqual([]);
 });
-test('moving within the top band keeps the original dwell deadline', async () => {
+test('sliding sideways along the top band for 400 ms does not reveal the bar', async () => {
   vi.useFakeTimers();
   const s = await scene(true, false, { edge: true, savedHeight: 0 });
-  const move = s.byId('tabs-strip')?.styles.on_window_mouse_move[0];
-  move(edgePointer(20, 2), s.cx);
+  moveAtEdge(s, 20, 2);
+  // 120 pairs of 2 px and 3 px moves cover 600 px in 400 ms.
+  for (let step = 1; step <= 240; step++) {
+    vi.advanceTimersByTime(Math.floor(step * 400 / 240) - Math.floor((step - 1) * 400 / 240));
+    expect(s.full()).toBe(false);
+    moveAtEdge(s, 20 + Math.floor(step * 2.5), 2);
+  }
+  expect(s.resizeCalls).toEqual([]);
+});
+test('resting at the top edge reveals the bar after 250 ms', async () => {
+  vi.useFakeTimers();
+  const s = await scene(true, false, { edge: true, savedHeight: 0 });
+  moveAtEdge(s, 20, 2);
   vi.advanceTimersByTime(EDGE_DWELL - 1);
-  expect.soft(s.full()).toBe(false);
-  expect.soft(s.resizeCalls).toEqual([]);
-  move(edgePointer(21, 3), s.cx);
+  expect(s.full()).toBe(false);
+  expect(s.resizeCalls).toEqual([]);
+  vi.advanceTimersByTime(1);
+  expect(s.full()).toBe(true);
+  expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }]);
+});
+test('small jitter around the resting point keeps the top-edge dwell deadline', async () => {
+  vi.useFakeTimers();
+  const s = await scene(true, false, { edge: true, savedHeight: 0 });
+  moveAtEdge(s, 20, 2);
+  vi.advanceTimersByTime(80);
+  moveAtEdge(s, 21, 3);
+  vi.advanceTimersByTime(80);
+  moveAtEdge(s, 19, 3);
+  vi.advanceTimersByTime(EDGE_DWELL - 161);
+  moveAtEdge(s, 18, 2);
+  expect(s.full()).toBe(false);
+  expect(s.resizeCalls).toEqual([]);
   vi.advanceTimersByTime(1);
   expect(s.full()).toBe(true);
   expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }]);

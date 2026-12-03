@@ -308,7 +308,7 @@ export function acquireTransferLease(root: string, peer: string, maximum: number
   let slot: ReturnType<typeof openDb> | null = null;
   try {
     if (movePriority) slot = lock("slot-move");
-    else for (let index = 0; index < maximum && !slot; index++) slot = lock(`slot-${index}`);
+    for (let index = 0; index < maximum && !slot; index++) slot = lock(`slot-${index}`);
   } catch (error) { peerLock.close(); throw error; }
   if (!slot) { release(peerLock); return null; }
   return () => { try { release(slot!); } finally { release(peerLock); } };

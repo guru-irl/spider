@@ -996,7 +996,9 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     }); } catch { return refusal("install-failed", "Local stopped membership could not be frozen."); }
   }
   async function stop(id: SessionId,moving: MovingHome|null=null,beforeOrdinaryCapture=false,placement?: PlacementV1,contextStop?: ContextStop): Promise<V0Result<void>> {
-    const time = contextStop?.time;
+    // Context Stop supplies its existing deadline. Other moving-source callers
+    // must not fall back to the process lock's shorter generic timeout.
+    const time = contextStop?.time ?? (moving ? readinessDeadline(options.clock, options.limits.readyMs) : undefined);
     async function checkGenericStop(): Promise<V0Result<void> | undefined> {
       // An unreadable home does not authorize a managed pi to run.
       const current = await options.homes.read(id).catch(() => null);
@@ -1068,7 +1070,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         onFailure?.({ substep: "freeze-membership", at: options.clock.now(), pid: null, startIdentity: null, ...errorDiagnostic(error) });
       } catch { /* Diagnostics cannot replace the original refusal. */ }
       return refusal("stop-check-failed","The stopped source membership could not be frozen.");
-    }
+    } finally { if (!contextStop) time?.close(); }
   }
   function retainedLocalCopy(id: SessionId): boolean {
     const db = options.globalDb;

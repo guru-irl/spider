@@ -250,5 +250,11 @@
     "file": "main.js",
     "anchor": ".child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle))",
     "replacement": "/* The by-machine view names the agent alone; its space is in the space list. */.when(!(byMachine && more), el => el.child(full && more ? (spaceIdentities.has(a.space) ? spaceIcon(a.space, a.space_name) : div().min_w(0).max_w(120).truncate().font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(idle ? t.muted : t.foreground).child(name)) : nameText(name, idle)))"
+  },
+  {
+    "id": "a-agents-row-machine-once",
+    "file": "main.js",
+    "anchor": ".when(Boolean(machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.dim).child(machine)))",
+    "replacement": "/* A row under its space's heading leaves the machine to the heading's pill, unless the agent runs elsewhere. */.when(Boolean(machine) && (byPriority || a.pinned || spaces().find(space => space.id === a.space)?.machine !== machine), el => el.child(div().text_size(10).font_family(spiderProps().fonts?.paths ?? \"CaskaydiaCove Nerd Font\").text_color(t.dim).child(machine)))"
   }
 ]

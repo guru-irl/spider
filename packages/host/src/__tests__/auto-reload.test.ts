@@ -1,6 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { extensionShim } from "../../../../scripts/extension-shim.mjs";
+import { boxReloadFiles, publishFile } from "./fixtures/box-reload.js";
 import { paths } from "@spider/db-core";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -344,9 +346,9 @@ type ExtensionMode = ExtensionContext["mode"];
 type Command = { handler: (args: string, context: ExtensionCommandContext) => Promise<void> };
 type Hook = (event: unknown, context: ExtensionContext) => unknown;
 
-function fixtureHarness(directory: string, loaded: typeof initial = initial, query = "?build=fixture", busy: () => boolean = () => false) {
-  const file = join(directory, "extension.js");
-  installReadyBuild(file, loaded);
+function fixtureHarness(directory: string, loaded: typeof initial = initial, query = "?build=fixture", busy: () => boolean = () => false, boxBundle?: string) {
+  const file = boxBundle ?? join(directory, "extension.js");
+  if (!boxBundle) installReadyBuild(file, loaded);
   const hooks = new Map<string, Hook[]>();
   const commands = new Map<string, Command>();
   const listeners = new Set<(data: string) => unknown>();
@@ -991,6 +993,22 @@ describe("automatic reload", () => {
     expect(harness.reload).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps using the loaded bundle for a linked install even when a box pointer exists", async () => {
+    const box = boxReloadFiles(directory);
+    box.install("b", banner(newer));
+    box.activate("b");
+    installReadyBuild(harness.file, updated);
+    const old = harness;
+    old.reload.mockImplementationOnce(async () => {
+      harness = fixtureHarness(directory, updated);
+      await harness.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(old.reload).toHaveBeenCalledOnce();
+    expect(harness.notify).toHaveBeenCalledExactlyOnceWith("Spider updated to bbbbbbb.", "info");
+  });
+
   it("does not keep the process alive for the polling timer", async () => {
     const intervals = vi.spyOn(globalThis, "setInterval");
     try {
@@ -1008,5 +1026,190 @@ describe("automatic reload", () => {
     expect(harness.listeners.size).toBe(0);
     await vi.advanceTimersByTimeAsync(90_000);
     expect(harness.sent).toEqual([]);
+  });
+});
+
+describe("box automatic reload", () => {
+  function setup() {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    vi.useFakeTimers();
+    const root = join(paths.scratch("worktree", process.cwd()), "auto-reload-tests");
+    mkdirSync(root, { recursive: true });
+    const directory = mkdtempSync(join(realpathSync(root), "box-"));
+    const activations: Array<ReturnType<typeof fixtureHarness>> = [];
+    onTestFinished(async () => {
+      for (const activation of activations) await activation.emit("session_shutdown", { reason: "quit" });
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+      delete (globalThis as Record<symbol, unknown>)[Symbol.for("spider.auto-reload.v1")];
+    });
+    const box = boxReloadFiles(directory);
+    box.install("a", banner(initial));
+    box.install("b", banner(updated));
+    box.install("c", banner(updated));
+    box.activate("a");
+    const activation = (id: "a" | "b" | "c") => {
+      const harness = fixtureHarness(directory, id === "a" ? initial : updated, "?build=fixture", () => false, box.bundle(id));
+      activations.push(harness);
+      return harness;
+    };
+    return { ...box, old: activation("a"), activation };
+  }
+  const poll = (count = 1) => vi.advanceTimersByTimeAsync(count * 30_000);
+
+  it("confirms a remote switch twice and waits until Pi becomes idle", async () => {
+    const { old, activate } = setup();
+    await old.emit("session_start", { reason: "startup" });
+    activate("b");
+    await poll();
+    expect(old.sent).toEqual([]);
+    old.state.streaming = true;
+    await poll();
+    expect(old.sent).toEqual([]);
+    old.state.streaming = false;
+    await poll();
+    expect(old.reload).toHaveBeenCalledOnce();
+  });
+
+  it("confirms the release path twice even when replacement bundles have the same build", async () => {
+    const { old, activate } = setup();
+    await old.emit("session_start", { reason: "startup" });
+    activate("b");
+    await poll();
+    activate("c");
+    await poll();
+    expect(old.sent).toEqual([]);
+    await poll();
+    expect(old.reload).toHaveBeenCalledOnce();
+  });
+
+  it("does not fall back to polling the loaded box bundle when the pointer is missing", async () => {
+    const { old, pointer, install, activate } = setup();
+    await old.emit("session_start", { reason: "startup" });
+    unlinkSync(pointer);
+    install("a", banner(newer));
+    await poll(3);
+    expect(old.sent).toEqual([]);
+    activate("b");
+    await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+  });
+
+  it.each(["disabled", "rpc"] as const)("does not reload when %s, then observes the switch when eligible", async gate => {
+    const { old, activate } = setup();
+    if (gate === "disabled") old.state.enabled = false;
+    else old.state.mode = "rpc";
+    await old.emit("session_start", { reason: "startup" });
+    activate("b");
+    await poll(3);
+    expect(old.sent).toEqual([]);
+    old.state.enabled = true;
+    old.state.mode = "tui";
+    await old.emit("session_start", { reason: "startup" });
+    await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    "missing pointer", "malformed pointer", "oversized pointer", "public pointer", "relative path", "noncanonical path",
+    "wrong prefix", "linked pointer", "linked release", "missing stamp", "wrong stamp", "old shim", "public shim",
+  ] as const)("requires two valid observations after rejecting: %s", async failure => {
+    const box = setup();
+    const { old, pointer, shim, release, writeShim, bundle, activate } = box;
+    await old.emit("session_start", { reason: "startup" });
+    activate("b");
+    await poll();
+    const stamp = `${bundle("b")}.ready`;
+    switch (failure) {
+      case "missing pointer": unlinkSync(pointer); break;
+      case "malformed pointer": publishFile(pointer, "{broken"); break;
+      case "oversized pointer": publishFile(pointer, JSON.stringify(release("b")) + " ".repeat(16_384)); break;
+      case "public pointer": publishFile(pointer, JSON.stringify(release("b")), 0o644); break;
+      case "relative path": publishFile(pointer, JSON.stringify("spider-releases/b")); break;
+      case "noncanonical path": publishFile(pointer, JSON.stringify(`${release("b")}/.`)); break;
+      case "wrong prefix": {
+        const outside = release("b", dirname(pointer));
+        const file = join(outside, "dist", "extension.js");
+        mkdirSync(dirname(file), { recursive: true });
+        publishFile(file, banner(updated));
+        publishFile(`${file}.ready`, banner(updated));
+        publishFile(shim, extensionShim(file));
+        publishFile(pointer, JSON.stringify(outside));
+        break;
+      }
+      case "linked pointer": {
+        renameSync(pointer, `${pointer}.real`);
+        symlinkSync(`${pointer}.real`, pointer);
+        break;
+      }
+      case "linked release": {
+        renameSync(release("b"), `${release("b")}.real`);
+        symlinkSync(`${release("b")}.real`, release("b"));
+        break;
+      }
+      case "missing stamp": unlinkSync(stamp); break;
+      case "wrong stamp": publishFile(stamp, banner(initial)); break;
+      case "old shim": writeShim("a"); break;
+      case "public shim": publishFile(shim, extensionShim(bundle("b")), 0o644); break;
+    }
+    await poll(2);
+    expect(old.sent).toEqual([]);
+    if (failure === "linked release") {
+      unlinkSync(release("b"));
+      renameSync(`${release("b")}.real`, release("b"));
+    }
+    publishFile(stamp, banner(updated));
+    activate("b");
+    await poll();
+    expect(old.sent).toEqual([]);
+    await poll();
+    expect(old.reload).toHaveBeenCalledOnce();
+  });
+
+  it.each(["pointer", "shim", "stamp"] as const)("rechecks the %s after queuing, then reloads the replacement", async changed => {
+    const box = setup(), { old } = box;
+    const replacement = box.activation("c");
+    old.state.dispatch = false;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.sent).toHaveLength(1);
+    if (changed === "pointer") box.writePointer("c");
+    else if (changed === "shim") box.writeShim("c");
+    else publishFile(`${box.bundle("b")}.ready`, banner(initial));
+    await old.dispatchQueued();
+    expect(old.reload).not.toHaveBeenCalled();
+    box.activate("c");
+    old.reload.mockImplementationOnce(async () => {
+      await old.emit("session_shutdown", { reason: "reload" });
+      await replacement.emit("session_start", { reason: "reload" });
+    });
+    old.state.dispatch = true;
+    await poll();
+    expect(old.sent).toHaveLength(1);
+    await poll(4);
+    expect(old.reload).toHaveBeenCalledOnce();
+    expect(replacement.notify).toHaveBeenCalledExactlyOnceWith("Spider updated to bbbbbbb.", "info");
+    expect(replacement.reload).not.toHaveBeenCalled();
+    expect(old.listeners.size).toBe(0);
+    expect(replacement.listeners.size).toBe(1);
+  });
+
+  it("suppresses a failed target across reloads without suppressing a different release with the same build", async () => {
+    const box = setup(), { old } = box;
+    old.reload.mockRejectedValueOnce(new Error("reload failed"));
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(4);
+    expect(old.reload).toHaveBeenCalledOnce();
+    expect(old.notify).not.toHaveBeenCalled();
+    const stillOld = box.activation("a");
+    await stillOld.emit("session_start", { reason: "reload" });
+    await poll(4);
+    expect(stillOld.sent).toEqual([]);
+    box.activate("c");
+    await poll(2);
+    expect(stillOld.reload).toHaveBeenCalledOnce();
   });
 });

@@ -444,6 +444,29 @@ it('N3 keeps the notice when a recent saved loss ages during an outage', async (
   expect(h.notices.map(notice => notice.details)).toEqual([expect.objectContaining({ jobId: id, exitCode: null, complete: false })]);
 });
 
+it('notifies when recent finish evidence arrives during an old job recovery probe', async () => {
+  const h = await fixture(), store = await saveJob(h, now - 2 * 3_600_000, childRun, { hasNativeFinish: false });
+  const reading = deferred(), response = deferred<JobOutput>(), reconciled = deferred();
+  cleanup(() => response.resolve(missingOutput));
+  h.options.outputCollector.collect = () => { h.reads.push(Date.now() - now); reading.resolve(); return response.promise; };
+  let observations = 0;
+  h.options.observedJobMessages = async () => { if (++observations === 2) reconciled.resolve(); return []; };
+  const monitor = h.monitor({ adoptedRunId: childRun });
+  const activation = monitor.activate(h.owner);
+  await Promise.race([reading.promise, activation]);
+  expect(h.reads).toEqual([0]);
+  const recentFinish = { ...finish, finishedAt: now - 120_000 };
+  h.emit({ type: 'finished', terminal: `${on}/t1` as TerminalAddress, data: recentFinish, seq: 2 });
+  const refresh = monitor.reconcile();
+  await reconciled.promise;
+  response.resolve(missingOutput);
+  await activation;
+  await refresh;
+  await monitor.reconcile();
+  expect((await store.read()).jobs[0]).toMatchObject({ originalFinish: recentFinish, phase: unknownExit, outputLost: true });
+  expect(h.notices.map(notice => notice.details)).toEqual([expect.objectContaining({ jobId: id, exitCode: null, complete: false })]);
+});
+
 it('N4 bounds a saved future retry to five minutes even across reload', async () => {
   const h = await fixture(), store = await saveJob(h, now - 300_000, childRun);
   const journal = await store.read();

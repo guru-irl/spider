@@ -446,8 +446,8 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
   function recordOutputLoss(job: JournalJob, address: TerminalAddress, probeOnce: boolean, summary = job.output?.summary): JobFinish {
     const finishedAt = options.clock();
     const result = { exitCode: null, reason: 'unknown', signal: null, finishedAt };
-    // Only losses already old at activation are quiet on their recovery probe.
-    if (probeOnce && quietOldOutput.has(job) && job.notice === 'pending') job.notice = 'observed';
+    // Only losses old at activation and still old are quiet on their recovery probe.
+    if (probeOnce && quietOldOutput.has(job) && options.clock() - lastOutputActivityAt(job) > lossNoticeMaxAgeMs && job.notice === 'pending') job.notice = 'observed';
     job.phase = { kind: 'finished', address, result };
     job.output = { complete: false, summary: `Remote output lost: no receipt was available.${summary ? `\n${summary}` : ''}` };
     job.outputLost = true;

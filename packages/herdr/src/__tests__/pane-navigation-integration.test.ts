@@ -217,6 +217,27 @@ test('a leftover local row yields to its session\'s own pane in its home machine
   expect(alone).toEqual([expect.objectContaining({ id: 'session:native-1', machine: null, pane: 'p-left', action: { kind: 'focus', pane: 'p-left' } })]);
   expect(alone[0].leftoverHomes).toBeUndefined();
 });
+test('a session that moved twice is listed from its pane on its home machine, not the pane it left on the machine before', () => {
+  const remote = nativeRemote();
+  // The session ran here, then on box-1, and now runs on box-2; Herdr lists box-1's old pane before box-2's.
+  const input = { ...remote,
+    spaces: [...remote.spaces, { id: 'remote-2', index: 2, name: 'Remote 2', machine: 'box-2.invalid', active: false, tabs: [{ id: 'remote-2-tab', name: 'Remote 2', active: false, status: null }] }],
+    agents: [{ address: 't-left', pane: 'p-left', space: 's1', tab: 'tb1', title: 'Local', space_name: 'Work', status: 'idle', pinned: false, focused: false, program: { name: 'pi' } }, ...remote.agents,
+      { address: 'box-2.invalid/t3', pane: 'box-2.invalid/p3', space: 'remote-2', tab: 'remote-2-tab', title: 'Native', space_name: 'Remote 2', status: 'idle', pinned: false, focused: false, program: { name: 'pi' } }],
+    terminals: [{ address: 't-left', parent: null, state: 'live', status: null, labels: { 'spider.kind': 'session', 'spider.session': 'native-1' } }, ...remote.terminals,
+      { address: 'box-2.invalid/t3', parent: null, state: 'live', status: null, labels: { 'spider.kind': 'session', 'spider.session': 'native-1' } }],
+    panes: [...remote.panes, { pane: 'p-left', terminal: 't-left', tab: 'tb1', cwd: '/project' }, { pane: 'box-2.invalid/p3', terminal: 'box-2.invalid/t3', tab: 'remote-2-tab', cwd: '/home/box' }],
+    feeds: [leftoverFeed('native-1')],
+    paneSnapshot: { ...remote.paneSnapshot!, sessionHomes: { 'native-1': { machine: 'box-2.invalid', coreId: 'core-box-2' as CoreId } } } } as NavigationSnapshot;
+  const top = projectNavigation(input).filter(target => target.ownerId === null);
+  expect(top).toEqual([expect.objectContaining({ id: 'session:native-1', machine: 'box-2.invalid', pane: 'box-2.invalid/p3',
+    action: { kind: 'focus', pane: 'box-2.invalid/p3' } })]);
+  expect(top[0].leftoverHomes).toEqual([{ address: 't-left', machine: 'box-2.invalid' }]);
+  // Without box-2's pane, the leftover row here groups under box-2; box-1's old pane still doesn't win.
+  const fallback = projectNavigation({ ...input, agents: input.agents.slice(0, 2) } as NavigationSnapshot).filter(target => target.ownerId === null);
+  expect(fallback).toEqual([expect.objectContaining({ id: 'session:native-1', machine: null, groupMachine: 'box-2.invalid', pane: 'p-left',
+    action: { kind: 'focus', pane: 'p-left' } })]);
+});
 test('a service row for the same session keeps the agent listed once without a remote focus', () => {
   const known = nativeRemote();
   const target9 = parsePaneTarget({ ...execution, terminalId: 't9', address: 'core-box/t9', sessionId: 'native-1' });

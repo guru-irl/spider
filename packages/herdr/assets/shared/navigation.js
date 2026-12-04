@@ -250,9 +250,15 @@ function presentedNavigation(snapshot) {
       ...(machine === null ? { groupMachine: leftoverMachines.get(agent.address) } : { machine, pane: pane.pane, status: terminal?.status ? statusOf(terminal) : null }) }];
   });
   // Live local facts first: the first fact for a session wins, and a remote pane must never hide a local agent.
-  // A leftover row whose session now lives elsewhere comes last, so it never hides that session's own pane there.
-  const native = [...facts.filter(fact => !fact.machine && !fact.groupMachine), ...facts.filter(fact => fact.machine),
-    ...facts.filter(fact => !fact.machine && fact.groupMachine)];
+  // Then each moved session's pane on its home machine, then leftover rows grouped by that home, then other machines'
+  // panes, so neither a leftover here nor a pane left on an earlier machine hides the session where it runs now.
+  const homes = service.sessionHomes;
+  const atHome = fact => {
+    const sessionId = fact.labels['spider.session'];
+    return typeof sessionId === 'string' && !!homes && Object.hasOwn(homes, sessionId) && homes[sessionId].machine === fact.machine;
+  };
+  const native = [...facts.filter(fact => !fact.machine && !fact.groupMachine), ...facts.filter(fact => fact.machine && atHome(fact)),
+    ...facts.filter(fact => !fact.machine && fact.groupMachine), ...facts.filter(fact => fact.machine && !atHome(fact))];
   const projected = projectPanePresentations({ agents: service.rows, presentations: service.presentations, native, localCoreId: snapshot.coreId,
     localMachineName: snapshot.localMachineName ?? service.machines?.find(machine => machine.alias === null)?.label,
     includeChildren: snapshot.includeChildren, includeRetained: snapshot.includeRetained });

@@ -133,7 +133,7 @@ export function createPaneServiceInventory(options: {
   root: string;
   readPage(machine: MachineChoice, signal: AbortSignal, cursor?: string | null): Promise<PaneInventoryPage>;
   clock(): number;
-}, cache = createPaneInventoryCache(options.root, options.clock)): (machine: MachineChoice, signal: AbortSignal) => Promise<RemoteInventorySnapshot> {
+}, cache: Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> = createPaneInventoryCache(options.root, options.clock)): (machine: MachineChoice, signal: AbortSignal) => Promise<RemoteInventorySnapshot> {
   const ports: PaneInventoryPorts = { ...cache, clock: options.clock,
     async readPage(machine, cursor, signal) {
       const page = parsePaneInventoryPage(await options.readPage(machine, signal!, cursor));

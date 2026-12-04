@@ -119,11 +119,14 @@ export function projectPanePresentations(input) {
     rows.push(row);
   }
   for (const fact of input.native) {
-    if (!fact.isAgent || !isLocalAddress(fact.address, input.localCoreId) || knownAddresses.has(fact.address)
+    const remote = typeof fact.machine === 'string' && typeof fact.pane === 'string';
+    if (!fact.isAgent || !remote && !isLocalAddress(fact.address, input.localCoreId) || knownAddresses.has(fact.address)
       || excludedNativeKinds.has(fact.labels['spider.kind']) || fact.labels['spider.session'] && knownSessions.has(fact.labels['spider.session'])) continue;
     const row = base('session', null, null, input, null);
     row.sessionId = fact.labels['spider.session'] ?? null; row.name = agentDisplayName(fact.sessionName, fact.name, fact.cwd); row.displayTerminal = fact.address;
-    row.space = fact.space; row.tab = fact.tab; row.status = 'unknown'; rows.push(row);
+    row.space = fact.space; row.tab = fact.tab; row.status = 'unknown';
+    if (remote) { row.machine = fact.machine; row.machineLabel = fact.machine; row.machineKey = fact.machine; row.nativeRemotePane = fact.pane; }
+    rows.push(row);
     knownAddresses.add(fact.address); if (row.sessionId) knownSessions.add(row.sessionId);
   }
   return rows;

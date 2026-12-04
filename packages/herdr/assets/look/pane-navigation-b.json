@@ -2,7 +2,7 @@
   {
     "id": "pane-b-remote-focus",
     "file": "navigation.js",
-    "anchor": "      if (paneId && !paneId.includes('/')) action = { kind: 'focus', pane: paneId };",
-    "replacement": "      if (paneId && !paneId.includes('/') && !(snapshot.paneServiceConfigured && row.execution && (!snapshot.coreId || row.execution.coreId !== snapshot.coreId))) action = { kind: 'focus', pane: paneId };"
+    "anchor": "      if (paneId && (!paneId.includes('/') || paneId === remotePane)) action = { kind: 'focus', pane: paneId };",
+    "replacement": "      if (paneId && (!paneId.includes('/') || paneId === remotePane) && !(snapshot.paneServiceConfigured && row.execution && (!snapshot.coreId || row.execution.coreId !== snapshot.coreId))) action = { kind: 'focus', pane: paneId };"
   }
 ]

@@ -201,13 +201,17 @@ export function projectNavigation(snapshot) {
 
 function presentedNavigation(snapshot) {
   const service = snapshot.paneSnapshot;
-  const native = snapshot.agents.filter(agent => !agent.address.includes('/')).map(agent => {
+  // Another machine's agent counts only from its own pane in that machine's space here.
+  const native = snapshot.agents.flatMap(agent => {
+    const machine = machineOfAddress(agent.address);
     const terminal = snapshot.terminals.find(value => value.address === agent.address);
     const pane = snapshot.panes.find(value => value.terminal === agent.address);
-    const space = snapshot.spaces.find(value => (value.machine ?? null) === null && value.tabs.some(tab => tab.id === (pane?.tab ?? agent.tab)));
+    const space = snapshot.spaces.find(value => (value.machine ?? null) === machine && value.tabs.some(tab => tab.id === (pane?.tab ?? agent.tab)));
+    if (machine !== null && (!pane || !space)) return [];
     const owner = sessionOwner(terminal, snapshot.feeds);
-    return { address: agent.address, sessionName: owner?.name ?? null, name: terminalDisplayName(agent, terminal) || null, isAgent: true,
-      cwd: pane?.cwd || owner?.cwd || null, labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null };
+    return [{ address: agent.address, sessionName: owner?.name ?? null, name: terminalDisplayName(agent, terminal) || null, isAgent: true,
+      cwd: pane?.cwd || owner?.cwd || null, labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null,
+      ...(machine === null ? {} : { machine, pane: pane.pane }) }];
   });
   const projected = projectPanePresentations({ agents: service.rows, presentations: service.presentations, native, localCoreId: snapshot.coreId,
     localMachineName: snapshot.localMachineName ?? service.machines?.find(machine => machine.alias === null)?.label,
@@ -217,15 +221,16 @@ function presentedNavigation(snapshot) {
     const source = service.rows.find(value => value.sessionId === row.sessionId);
     const p = row.presentationId && service.presentations.find(value => value.id === row.presentationId);
     const display = row.displayTerminal?.startsWith(snapshot.coreId + '/') ? row.displayTerminal.slice(snapshot.coreId.length + 1) : row.displayTerminal;
+    const remotePane = row.nativeRemotePane ?? null;
     const pane = display && !display.includes('/') ? snapshot.panes.find(value => value.terminal === display) : null;
     const fallback = display && !display.includes('/') ? snapshot.agents.find(value => value.address === display) : null;
-    const paneId = pane?.pane ?? fallback?.pane ?? null;
+    const paneId = pane?.pane ?? fallback?.pane ?? remotePane;
     const generation = row.generation ?? parent?.generation ?? source?.generation;
     const id = row.kind === 'subagent' ? `run:${row.sessionId}:${row.runId}` : row.kind === 'console' ? `console:${row.sessionId}:${row.consoleId}`
       : row.sessionId ? `session:${row.sessionId}` : p ? `presentation:${p.id}` : `agent:${row.displayTerminal}`;
     let action = null;
     if (!row.unavailableReason) {
-      if (paneId && !paneId.includes('/')) action = { kind: 'focus', pane: paneId };
+      if (paneId && (!paneId.includes('/') || paneId === remotePane)) action = { kind: 'focus', pane: paneId };
       else if (row.kind === 'subagent' && generation) action = { kind: 'pane', request: { op: 'open-auxiliary', sessionId: row.sessionId, generation, view: { kind: 'subagent', runId: row.runId } } };
       else if (row.kind === 'console' && generation) action = { kind: 'pane', request: { op: 'open-auxiliary', sessionId: row.sessionId, generation, view: { kind: 'console', consoleId: row.consoleId, machineKey: row.machineKey } } };
       else if (row.sessionId && generation) action = { kind: 'pane', request: { op: 'open-existing', sessionId: row.sessionId, generation, slot: null } };

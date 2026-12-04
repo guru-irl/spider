@@ -49,6 +49,31 @@ test.each(['0.1.13', '0.1.16'])('%s configured remote presentations focus throug
   const beforeIdentity = project({ ...unknownCore, coreId: null, paneServiceConfigured: true }).find((item: any) => item.id === 'session:writer');
   expect(beforeIdentity.action).toMatchObject({ kind: 'pane', request: { op: 'open-existing', sessionId: 'writer', generation: 'gen-1' } });
 });
+const nativeRemote = (space = 'remote', paneTab = 'remote-tab') => {
+  const base = snapshot([], []);
+  return { ...base,
+    agents: [{ address: 'box-1.invalid/t9', pane: 'box-1.invalid/p9', space, tab: paneTab, title: 'Native', space_name: 'Remote', status: 'idle', pinned: false, focused: false, program: { name: 'pi' } }],
+    terminals: [{ address: 'box-1.invalid/t9', parent: null, state: 'live', status: null, labels: { 'spider.kind': 'session', 'spider.session': 'native-1' } }],
+    panes: [...base.panes, { pane: 'box-1.invalid/p9', terminal: 'box-1.invalid/t9', tab: paneTab, cwd: '/home/box' }] } as NavigationSnapshot;
+};
+test('an agent in its own pane in its machine space is listed under that machine and focuses that pane', () => {
+  const top = projectNavigation(nativeRemote()).filter(target => target.ownerId === null);
+  expect(top).toEqual([expect.objectContaining({ id: 'session:native-1', machine: 'box-1.invalid', space: 'remote', pane: 'box-1.invalid/p9',
+    action: { kind: 'focus', pane: 'box-1.invalid/p9' } })]);
+  expect(navigationAgents(nativeRemote())).toEqual([expect.objectContaining({ address: 'box-1.invalid/t9', space_name: 'Remote' })]);
+});
+test('an agent from another machine outside that machine space stays unlisted', () => {
+  expect(projectNavigation(nativeRemote('s1', 'tb1')).filter(target => target.ownerId === null)).toEqual([]);
+});
+test('a service row for the same session keeps the agent listed once without a remote focus', () => {
+  const known = nativeRemote();
+  const target9 = parsePaneTarget({ ...execution, terminalId: 't9', address: 'core-box/t9', sessionId: 'native-1' });
+  const serviceRow = parsePaneAgentRow({ ...row, sessionId: 'native-1', owner: { ...row.owner!, sessionId: 'native-1', terminal: { ...row.owner!.terminal, terminalId: 't9', address: 'core-box/t9' } }, target: target9 });
+  const top = projectNavigation({ ...known, paneSnapshot: { ...known.paneSnapshot!, rows: [serviceRow] } } as NavigationSnapshot).filter(target => target.ownerId === null);
+  expect(top).toHaveLength(1);
+  expect(top[0]).toMatchObject({ id: 'session:native-1' });
+  expect(top[0].action?.kind === 'focus' && top[0].action.pane.includes('/')).toBe(false);
+});
 test('owner-only pane navigation never walks child or console history', () => {
   const input = snapshot(), service = input.paneSnapshot!;
   let reads = 0;

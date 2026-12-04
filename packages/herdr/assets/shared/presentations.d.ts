@@ -11,6 +11,8 @@ export interface NativePresentationFact {
 export interface NavigationPresentation {
   kind: 'session' | 'terminal' | 'subagent' | 'console'; presentationId: string | null;
   generation: Generation | null; machineKey: string | null; machine: string | null; groupMachine?: string;
+  /** Leftover local panes of this session that yielded to it, with their home machine. */
+  leftoverHomes?: { address: string; machine: string }[];
   sessionId: SessionId | null; runId: RunId | null; consoleId: ConsoleId | null;
   execution: PaneTarget | null; displayTerminal: TerminalAddress | null; unavailableReason: string | null;
   space: SpaceId | null; tab: TabId | null; name: string; machineLabel: string; status: string;

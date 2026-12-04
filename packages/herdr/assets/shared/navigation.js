@@ -57,6 +57,8 @@ function sessionOwner(terminal, feeds) {
 }
 
 const terminalDisplayName = (agent, terminal) => terminal?.labels?.['spider.display-name'] || agent.title || terminal?.name;
+// pi titles its terminal "π - <session> - <cwd name>"; the pane header reads the session name the same way.
+const piSessionName = title => /^\u03c0 - (.+) - [^/]*$/.exec(title ?? '')?.[1] ?? null;
 
 export function sessionDisplayName(agent, terminal, feeds, cwd) {
   const owner = sessionOwner(terminal, feeds);
@@ -209,9 +211,10 @@ function presentedNavigation(snapshot) {
     const space = snapshot.spaces.find(value => (value.machine ?? null) === machine && value.tabs.some(tab => tab.id === (pane?.tab ?? agent.tab)));
     if (machine !== null && (!pane || !space)) return [];
     const owner = sessionOwner(terminal, snapshot.feeds);
-    return [{ address: agent.address, sessionName: owner?.name ?? null, name: terminalDisplayName(agent, terminal) || null, isAgent: true,
+    const remoteName = machine === null || terminal?.labels?.['spider.display-name'] ? null : piSessionName(agent.title);
+    return [{ address: agent.address, sessionName: owner?.name ?? remoteName, name: terminalDisplayName(agent, terminal) || null, isAgent: true,
       cwd: pane?.cwd || owner?.cwd || null, labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null,
-      ...(machine === null ? {} : { machine, pane: pane.pane }) }];
+      ...(machine === null ? {} : { machine, pane: pane.pane, status: terminal?.status ? statusOf(terminal) : null }) }];
   });
   // Local facts first: the first fact for a session wins, and a remote pane must never hide a local agent.
   const native = [...facts.filter(fact => !fact.machine), ...facts.filter(fact => fact.machine)];

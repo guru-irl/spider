@@ -303,6 +303,21 @@ test('menu close reaches a native pane in another machine\'s space; park stays l
   expect(h.calls.filter(c => c[0] === 'run')).toEqual([['run', 'pane.close', { pane: 'box-1.invalid/p9' }]]);
 });
 
+test('menu close asks before ending a pi session, here or on another machine', async () => {
+  const h = renderHarness('0.1.13'); h.state.labels = {};
+  h.state.pane = { ...h.state.pane, terminal: 'local-t1', program: { key: 'pi', name: 'pi', agent: true } };
+  await module().routeMenuPaneCommand('close', { pane: 'pane-1', terminal: 'local-t1' }, h.host);
+  h.state.pane = { ...h.state.pane, pane: 'box-1.invalid/p9', tab: 'box-1.invalid/tb2', terminal: 'box-1.invalid/t9', program: { name: 'node' } };
+  h.state.labels = { 'spider.kind': 'session' };
+  h.host.spaces = () => [{ id: 'box-1.invalid/s2', machine: 'box-1.invalid', active: true, tabs: [{ id: 'box-1.invalid/tb2', active: true }] }];
+  await module().routeMenuPaneCommand('close', { pane: 'box-1.invalid/p9', terminal: 'box-1.invalid/t9' }, h.host);
+  expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
+  const dialogs = h.calls.filter(c => c[0] === 'overlay').map(c => c[1]);
+  expect(dialogs.map(d => [d.mod, d.props.title, d.props.command])).toEqual([
+    ['confirm', 'Close this session?', { name: 'pane.close', args: { pane: 'pane-1' } }],
+    ['confirm', 'Close this session?', { name: 'pane.close', args: { pane: 'box-1.invalid/p9' } }]]);
+});
+
 test('an unavailable service cannot send a proxy back natively', async () => {
   const h = renderHarness('0.1.13'); h.host.exec = async () => { throw new Error('offline'); };
   await module().routeMenuPaneCommand('park', { pane: 'pane-1', terminal: 'proxy-1' }, h.host);

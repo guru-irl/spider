@@ -1158,6 +1158,36 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(glyph && call(glyph, 'size')).toEqual([14]);
   });
 
+  it(`${version}: names each space heading's machine in a square pill, but not machine headings`, async () => {
+    const test = fixture(version);
+    await test.ready();
+    test.state.set('agents.sort', 'grouped');
+    const grouped = test.view.render(test.cx);
+    const pill = byId(grouped, 'space-machine-sp-s1');
+    expect(pill?.children).toEqual(['desk-fixture']);
+    expect(pill && call(pill, 'bg')).toEqual(['#ffffff14']);
+    expect(pill && call(pill, 'rounded')).toEqual([0]);
+    expect(byId(grouped, 'sp-s1')!.children.flatMap(all)).toContain(pill);
+    expect(all(grouped).some(node => node.id === 'space-machine-pinned')).toBe(false);
+    test.state.set('agents.sort', 'machine');
+    expect(all(test.view.render(test.cx)).some(node => node.id?.startsWith('space-machine-'))).toBe(false);
+  });
+
+  it(`${version}: names an agent without its space shape in the by-machine view`, async () => {
+    const test = fixture(version);
+    await test.ready();
+    const shapes = (sort: string) => {
+      test.state.set('agents.sort', sort);
+      const row = byId(test.view.render(test.cx), 'ag-local');
+      return { row, shapes: row ? row.children.flatMap(all).filter(node => node.svg?.startsWith('mods/spider-agents/space-')).length : -1 };
+    };
+    const byMachine = shapes('machine');
+    expect(byMachine.row).toBeDefined();
+    expect(byMachine.shapes).toBe(0);
+    expect(byMachine.row!.children.flatMap(all).flatMap(node => node.children).filter(value => typeof value === 'string')).not.toContain('Work');
+    expect(shapes('priority').shapes).toBe(1);
+  });
+
   it(`${version}: restores all folded space pills and blocked native child attention`, async () => {
     const test = fixture(version);
     seedConsoles(test);

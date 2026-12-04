@@ -73,6 +73,10 @@ function all(root: unknown): RecordedNode[] {
   const node = nodes.get(root);
   return node ? [node, ...node.items.flatMap(all)] : [];
 }
+// Every node drawn inside a recorded node.
+function within(node: RecordedNode | undefined): RecordedNode[] {
+  return node ? node.items.flatMap(all) : [];
+}
 function text(root: unknown): string[] {
   return all(root).flatMap(node => node.items.filter((item): item is string => typeof item === 'string'));
 }
@@ -93,7 +97,7 @@ const palette = { chrome: '#161618', foreground: '#ededed', muted: '#b8b8ba', di
   hover: '#262628', selected: '#29292a', raised: '#303031', accent: '#ededed', ansi1: '#ff5555',
   ansi2: '#50fa7b', blocked: '#ffcb6b', working: '#ededed', idle: '#88888b', done: '#88888b', unknown: '#88888b' };
 
-function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean; zoom?: number } = {}) {
+function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean; zoom?: number; localMachineName?: string } = {}) {
   const spaces = options.spaces ?? [
     { ...remoteA, folder: '/fixture/remote', status: null },
     { ...localB, folder: '/fixture/branch-b', status: null },
@@ -134,7 +138,7 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(),
     image: () => element(), svg: (path: string) => element(path),
     Scrollbar: { vertical: () => element() }, ScrollHandle: { new: () => ({ scroll_to_item: (index: number) => scrolls.push(index) }) },
-    props: () => ({ modId: 'spider-spaces', fonts: { paths: options.pathFont } }),
+    props: () => ({ modId: 'spider-spaces', fonts: { paths: options.pathFont }, ...(options.localMachineName ? { localMachineName: options.localMachineName } : {}) }),
     spaces: () => spaces, panes: () => [], machines: () => { machineReads++; return []; },
     run, openOverlay: (value: unknown) => overlays.push(value), exec: async (...args: unknown[]) => { execCalls.push(args); return { code: 1, stdout: '', stderr: '' }; },
     hc: async (...args: unknown[]) => { hcCalls.push(args); return { code: 0, stdout: '{"machines":[]}', stderr: '' }; },
@@ -226,7 +230,8 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(rendered.filter(node => node.svg?.startsWith('mods/spider-agents/space-')).map(node => node.svg).slice(0, 2)).toEqual([
       'mods/spider-agents/space-triangle.svg', 'mods/spider-agents/space-octagon.svg',
     ]);
-    expect(rendered.filter(node => node.id?.startsWith('spaces-machine-')).map(node => node.id)).toEqual(['spaces-machine-box-1.invalid', 'spaces-machine-box-2.invalid']);
+    expect(rendered.some(node => node.id?.startsWith('spaces-machine-'))).toBe(false);
+    expect(rendered.filter(node => node.id?.startsWith('space-machine-')).map(node => node.items)).toEqual([['box-1.invalid'], ['box-2.invalid']]);
     expect(text(root)).toContain('topic');
     expect(text(root)).not.toContain('repo');
     expect(rendered.some(node => node.id?.startsWith('machine-'))).toBe(false);
@@ -251,10 +256,10 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(fixture.reads).not.toContain('machines.folded');
   });
 
-  it(`${version}: creates a local space after remote focus and lists the remote space under its machine`, () => {
+  it(`${version}: creates a local space after remote focus and lists the remote space with its machine`, () => {
     const fixture = renderFixture(version, { spaces: [{ ...remoteA, active: true, folder: '/fixture/remote', status: null }] });
     const root = fixture.view.render();
-    expect(text(root)).toEqual(['box-1.invalid', 'Remote A', 'New space']);
+    expect(text(root)).toEqual(['Remote A', 'box-1.invalid', 'New space']);
     expect(all(root).some(node => node.id === 'space-r1')).toBe(true);
     all(root).find(node => node.id === 'space-new')!.events.on_click({}, fixture.cx);
     expect(fixture.commands).toContainEqual(['space.new', { machine: '' }]);
@@ -454,24 +459,25 @@ it('0.1.16: cancels an obsolete local git watch when its space disappears', () =
   expect(fixture.view.git[gitKey]).toBeUndefined();
 });
 
-it('0.1.16: scrolls to the active row, local first, then remote rows after their machine headers', () => {
+it('0.1.16: scrolls to the active row, local rows first, then other machines\' rows', () => {
   const fixture = renderFixture('0.1.16');
   fixture.view.render();
   expect(fixture.scrolls).toEqual([1]);
   fixture.spaces[0].active = true;
   fixture.spaces[3].active = false;
   fixture.view.render();
-  expect(fixture.scrolls).toEqual([1, 3]);
+  expect(fixture.scrolls).toEqual([1, 2]);
 });
 
 it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spaces as plain rows that only select', version => {
   for (const width of [268, 76]) {
     const fixture = renderFixture(version, { width });
     const rendered = all(fixture.view.render());
-    const header = rendered.find(node => node.id === 'spaces-machine-box-1.invalid')!;
     const row = rendered.find(node => node.id === 'space-r1')!;
-    expect(Object.keys(header.events)).toEqual([]);
+    const pill = within(row).find(node => node.id === 'space-machine-box-1.invalid');
+    expect(rendered.some(node => node.id?.startsWith('spaces-machine-'))).toBe(false);
     expect(Object.keys(row.events)).toEqual(['on_click']);
+    expect(pill ? Object.keys(pill.events) : null).toEqual(width === 268 ? [] : null);
     row.events.on_click({}, fixture.cx);
     expect(fixture.commands).toContainEqual(['space.select', { id: 'r1' }]);
     expect(fixture.commands.filter(([name]) => name === 'space.move')).toEqual([]);
@@ -479,6 +485,19 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spac
     expect(row.calls.find(([name]) => name === 'tooltip')?.[1]).toEqual(['Remote A on box-1.invalid']);
     expect(rendered.some(node => node.items.includes('Remote A'))).toBe(width === 268);
   }
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s names this computer in a pill on each local row when its name is known', version => {
+  const named = all(renderFixture(version, { localMachineName: 'home.invalid' }).view.render());
+  for (const id of ['space-s1', 'space-s2']) {
+    const pill = within(named.find(node => node.id === id)).find(node => node.id === 'space-machine-home.invalid');
+    expect(pill?.items).toEqual(['home.invalid']);
+    expect(pill?.calls.find(([name]) => name === 'bg')?.[1]).toEqual(['#ffffff14']);
+    expect(pill?.calls.find(([name]) => name === 'rounded')?.[1]).toEqual([0]);
+  }
+  const unnamed = all(renderFixture(version).view.render());
+  expect(within(unnamed.find(node => node.id === 'space-s1')).some(node => node.id?.startsWith('space-machine-'))).toBe(false);
+  expect(within(unnamed.find(node => node.id === 'space-s1')).length).toBeGreaterThan(0);
 });
 
 it('italicizes other machines\' space names in the installed clone', () => {

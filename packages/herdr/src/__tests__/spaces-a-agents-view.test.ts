@@ -20,7 +20,7 @@ import { replaySpacesBRecipe } from './spaces-b-fixture.js';
 import * as grouping from '../../assets/agents/grouping.js';
 import * as connections from '../../assets/agents/connections.js';
 import * as consoleGroups from '../../assets/agents/console-groups.js';
-import { HerdrLabelContract } from '../contracts.js';
+import { HerdrLabelContract, type CoreId } from '../contracts.js';
 import { modApi } from './strict-mod-api.mjs';
 import { loadSpacesAFiles, replaySpacesARecipe, loadPublishedSpacesARecipe, type SpacesAPatch, type SpacesAVersion } from './spaces-a-fixture.js';
 
@@ -337,7 +337,7 @@ it('groups the old pane under its home without changing local focus or Reconnect
   const reconnectIds = (root: unknown) => all(root).map(node => node.id).filter(id => id?.startsWith('machine-reconnect-'));
   expect(reconnectIds(before)).toEqual(['machine-reconnect-box-2.invalid']);
 
-  const moved = { ...snapshot, sessionHomes: { [emptyRunName.sessionId]: { machine: 'box-1.invalid', coreId: 'core-1' } } };
+  const moved = { ...snapshot, sessionHomes: { [emptyRunName.sessionId]: { machine: 'box-1.invalid', coreId: 'core-1' as CoreId } } };
   h.view.spiderPaneSnapshot = moved;
   h.view.spiderPaneIndex = navigation.indexPaneNavigation(moved);
   const notifications = h.notifications;
@@ -374,7 +374,7 @@ it('publishes the grouped leftover homes on a feed tick and clears them on close
   h.view.spiderFeeds = [closed];
   const snapshot = { version: 1 as const, kind: 'snapshot' as const, revision: 1, complete: true, omittedRows: 0,
     machines: [], targetFacts: {}, rows: [], presentations: [],
-    sessionHomes: { [emptyRunName.sessionId]: { machine: 'box-1.invalid', coreId: 'core-1' } } };
+    sessionHomes: { [emptyRunName.sessionId]: { machine: 'box-1.invalid', coreId: 'core-1' as CoreId } } };
   h.view.spiderPaneSnapshot = snapshot;
   h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot);
   h.view.render(h.cx);

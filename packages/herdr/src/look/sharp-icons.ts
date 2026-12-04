@@ -21,6 +21,8 @@ export function italicizeClone(source: string, mod: string): string {
     source = source.replace('.child(target.name)', '.child(italicName(SpiderItalicTextView, `parked-${id}`, target.name, target.action ? t.foreground : t.dim))');
   } else if (mod === 'spaces') {
     one('.child(w.name))', '.child(italicName(SpiderItalicTextView, `space-${w.id}`, w.name, t.foreground)))');
+    // Releases before the machine groups have no remote rows.
+    if (source.includes('.child(remoteName))')) one('.child(remoteName))', '.child(italicName(SpiderItalicTextView, `space-${w.id}`, remoteName, t.foreground)))');
   } else if (mod === 'pane') {
     one('.child(sessionName ?? spiderName)', '.child(italicName(SpiderItalicTextView, `pane-name-${p.pane}`, sessionName ?? spiderName, namePill?.text ?? t.foreground))');
     one('.child(spiderParent)))', '.child(italicName(SpiderItalicTextView, `pane-parent-${p.pane}`, spiderParent, parentPill?.text ?? t.muted ?? t.dim))))');

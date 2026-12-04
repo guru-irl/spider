@@ -10,5 +10,35 @@
     "file": "main.js",
     "anchor": "else run(it[1], it[2]);",
     "replacement": "else if (it[1] === \"terminal.park\" && (it[2]?.terminal?.includes(\"/\") || terminals().find(t => t.address === it[2]?.terminal)?.labels?.[\"spider.kind\"] === \"roam-proxy\")) notify({ title: \"Send back works only for this computer's panes for now\", level: \"warning\" });\n    else run(it[1], it[2]);"
+  },
+  {
+    "id": "a-menu-new-space-items",
+    "file": "main.js",
+    "anchor": "case \"space\":",
+    "replacement": "case \"new-space\":\n      // One row per machine, this computer first; a machine that isn't ready is listed but can't be chosen.\n      return (Array.isArray(p.machines) ? p.machines : []).map((m) => [m.label, \"space.new\", { machine: m.name ?? \"\" }, { note: m.note ?? null, disabled: !m.ready }]);\n    case \"space\":"
+  },
+  {
+    "id": "a-menu-choose-enabled",
+    "file": "main.js",
+    "anchor": "if (!it) return;",
+    "replacement": "if (!it || it[3]?.disabled) return;"
+  },
+  {
+    "id": "a-menu-keys-skip-disabled",
+    "file": "main.js",
+    "anchor": "if (e.key === \"down\") this.at = (this.at + 1) % list.length;\n        else if (e.key === \"up\") this.at = (this.at + list.length - 1) % list.length;",
+    "replacement": "if (e.key === \"down\" || e.key === \"up\") {\n          // The arrow keys pass over rows that can't be chosen.\n          const step = e.key === \"down\" ? 1 : list.length - 1;\n          for (let n = 1, at = this.at; n <= list.length; n++) { at = (at + step) % list.length; if (!list[at][3]?.disabled) { this.at = at; break; } }\n        }"
+  },
+  {
+    "id": "a-menu-row-disabled",
+    "file": "main.js",
+    "anchor": ".text_color(t.foreground)\n            .when(i === this.at, (el) => el.bg(t.selected))\n            .hover((s) => s.bg(t.hover))\n            .on_click((_e, cx) => this.choose(i, cx))",
+    "replacement": ".text_color(it[3]?.disabled ? t.dim : t.foreground)\n            .when(i === this.at, (el) => el.bg(t.selected))\n            .when(!it[3]?.disabled, (el) => el.hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.choose(i, cx)))"
+  },
+  {
+    "id": "a-menu-row-note",
+    "file": "main.js",
+    "anchor": ".child(shortcut(it[1], it[2]))",
+    "replacement": ".child(it[3]?.note ?? shortcut(it[1], it[2]))"
   }
 ]

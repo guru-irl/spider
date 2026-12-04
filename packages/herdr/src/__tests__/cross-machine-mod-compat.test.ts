@@ -120,6 +120,27 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(h.calls).toEqual([['close', 'old'], ['run', 'tab.new', { space: 's1' }]]);
   });
 
+  test(`${version}: New space menu makes the space on the chosen machine and passes over unready ones`, () => {
+    const h = environment(); const output = replaySpacesBRecipe(version, loadSpacesAFiles(version), fragments(version));
+    h.state.props = { tab: 'new-space', overlay: 'old', machines: [
+      { name: null, label: 'desk-fixture', note: 'This computer', ready: true },
+      { name: 'box-1.invalid', label: 'box-1.invalid', note: null, ready: true },
+      { name: 'box-2.invalid', label: 'box-2.invalid', note: 'Unreachable', ready: false },
+    ] };
+    const menu = view(output.menu!['main.js']!, 'Menu', h.ports, inertCx);
+    const root = menu.render(cx);
+    expect(texts(byId(root, 'mi-0'))).toEqual(expect.arrayContaining(['desk-fixture', 'This computer']));
+    expect(texts(byId(root, 'mi-2'))).toEqual(expect.arrayContaining(['box-2.invalid', 'Unreachable']));
+    expect(byId(root, 'mi-2').events.on_click).toBeUndefined();
+    // Down twice from this computer passes over the unready machine and wraps back.
+    root.events.on_key_down({ key: 'down' }, cx);
+    root.events.on_key_down({ key: 'down' }, cx);
+    menu.render(cx).events.on_key_down({ key: 'enter' }, cx);
+    expect(h.calls).toEqual([['close', 'old'], ['run', 'space.new', { machine: '' }]]);
+    byId(menu.render(cx), 'mi-1').events.on_click({}, cx);
+    expect(h.calls.slice(2)).toEqual([['close', 'old'], ['run', 'space.new', { machine: 'box-1.invalid' }]]);
+  });
+
   test(`${version}: layout terminal block has no split action`, () => {
     const h = environment(); h.state.panes = [];
     h.state.props = { tab: 'pane', target: { pane: 'layout-block', terminal: 't1' }, overlay: 'old' };

@@ -53,11 +53,12 @@ type EffectiveProject = { info: ProjectInfo; worktree?: StoreLink; repo?: StoreL
 // sibling the arrival's project DB. A project allocation needs its own association.
 type FolderResolution = EffectiveProject | { info?: never; repo: StoreLink };
 
-type RegistryConnection = { handle: Db; dev: number; ino: number; openDb: typeof openDb; close(): void };
+type RegistryConnection = { handle: Db; dev: number; ino: number; openDb: typeof openDb; close(): void; handles?: Set<WeakRef<Db["raw"]>> };
 // A rebuilt extension reloads this module without restarting the process.
 const REGISTRIES = Symbol.for("spider.db-core.registry-connections.v2");
 const host = globalThis as typeof globalThis & { [REGISTRIES]?: Map<string, RegistryConnection> };
 const registries = host[REGISTRIES] ??= new Map<string, RegistryConnection>();
+
 
 let _globalDbPathOverride: string | null = null;
 /** Test-only: inject a scratch global DB path. Pass null to reset. */
@@ -91,9 +92,6 @@ export function openGlobal(): Db {
       migrate(existing.handle, "global");
       return existing.handle;
     }
-    registries.delete(path);
-  } else {
-    existing?.close();
   }
   assertTestDbPath(path);
   if (existsSync(path)) accessSync(path, constants.R_OK | constants.W_OK);
@@ -101,15 +99,26 @@ export function openGlobal(): Db {
   const db = openDbAt(path, "global", { checkpointOnClose: false });
   let identity: Stats;
   try { identity = statSync(path); } catch (error) { db.close(); throw error; }
-  // Callers borrow the handle, including callers that outlast the bind. Only
-  // process shutdown closes the underlying connection, not a session reload.
+  // Borrowers may outlive a reload. The exit hook must close live writers
+  // without keeping retired writers alive after their last borrower is gone.
+  const handles = existing?.handles ?? new Set<WeakRef<Db["raw"]>>();
+  // An older bundle tracked only its current writer, with a separate hook.
+  if (existing && !existing.handles) handles.add(new WeakRef(existing.handle.raw));
+  for (const ref of handles) if (!ref.deref()?.open) handles.delete(ref);
+  handles.add(new WeakRef(db.raw));
   const handle: Db = { ...db, close() {} };
   function close() {
-    if (registries.get(path)?.handle === handle) registries.delete(path);
+    if (registries.get(path)?.close !== close) return;
+    registries.delete(path);
     process.off("exit", close);
-    if (db.raw.open) db.close();
+    for (const ref of handles) {
+      const connection = ref.deref();
+      if (connection?.open) connection.close();
+    }
+    handles.clear();
   }
-  registries.set(path, { handle, dev: identity.dev, ino: identity.ino, openDb, close });
+  if (existing) process.off("exit", existing.close);
+  registries.set(path, { handle, dev: identity.dev, ino: identity.ino, openDb, close, handles });
   process.once("exit", close);
   return handle;
 }

@@ -68,6 +68,23 @@ test('remote list excludes stale owner and proxy duplicates', async () => {
   const page = await readPaneSourceInventory(null, p);
   expect(page.rows).toEqual([]); expect(page.complete).toBe(false);
 });
+test('two presence generations for the same PID share a probe and only the live generation is shown', async () => {
+  const p = source();
+  const current = { ...presence, pid: process.pid };
+  p.listPresence = async () => [{ ...current, startIdentity: 'older-start' }, current];
+  // The runner stays alive for the case. Exercise the real PID check without
+  // starting a process simply to supply its fixed start identity.
+  p.probe = vi.fn(async pid => { process.kill(pid, 0); return { kind: 'live' as const, startIdentity: current.startIdentity }; });
+  expect(await readPaneSourceInventory(null, p)).toMatchObject({ complete: true, rows: [{ name: 'Builder' }] });
+  expect(p.probe).toHaveBeenCalledTimes(2);
+});
+test('bulk discovery rechecks the surviving processes after reading their feeds', async () => {
+  let afterFeed = false;
+  const probeMany: NonNullable<PaneSourceInventoryPorts['probeMany']> = async pids => new Map(pids.map(pid => [pid,
+    afterFeed ? { kind: 'absent' as const } : { kind: 'live' as const, startIdentity: presence.startIdentity }]));
+  const p = { ...source(), probeMany, async readFeed() { afterFeed = true; return feed; } };
+  expect(await readPaneSourceInventory(null, p)).toMatchObject({ complete: false, rows: [] });
+});
 test('a process that exits during discovery grants no target authority', async () => {
   const p = source(); p.probe = vi.fn().mockResolvedValueOnce({ kind: 'live', startIdentity: 'start-1' }).mockResolvedValue({ kind: 'absent' });
   const page = await readPaneSourceInventory(null, p);

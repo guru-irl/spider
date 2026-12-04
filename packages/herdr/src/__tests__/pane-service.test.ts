@@ -13,7 +13,7 @@ import { createPaneInventoryCache } from '../panes/inventory.js';
 import { createPanePlacementStore } from '../panes/store.js';
 import { parseMachineChoice, parseMachineChoices, parsePanePresentation, parsePaneServiceReply, parsePlacementState } from '../panes/codec.js';
 import type { PanePlacementStore, PlacementState } from '../panes/types.js';
-import type { HcClient } from '../contracts.js';
+import type { HcClient, HcEvent } from '../contracts.js';
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 function inMemoryStore(): PanePlacementStore {
@@ -72,7 +72,7 @@ test.each(['unreachable', 'connecting'])('machine state %s does not prevent a pa
 });
 test('subscription readiness does not start inventory before the first operation', async () => {
   const f = await fixture();
-  f.ports.subscribe = changed => { changed(); return () => {}; };
+  f.ports.subscribe = changed => { changed({ type: 'snapshot', seq: 0, terminals: [] }); return () => {}; };
   const service = createPaneService(f.ports);
   try {
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -82,9 +82,36 @@ test('subscription readiness does not start inventory before the first operation
     expect(f.ports.inventory).toHaveBeenCalledTimes(1);
   } finally { await service.stop(); }
 });
+test('a core heartbeat does not make the idle service reread placement', async ({ onTestFinished }) => {
+  const f = await fixture(true), read = vi.spyOn(f.ports.store, 'read');
+  let notify!: (event: HcEvent) => void;
+  f.ports.subscribe = listener => { notify = listener; return () => {}; };
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  try {
+    await service.reconcile();
+    read.mockClear();
+    notify({ type: 'heartbeat', seq: 1 });
+  } finally { await service.stop(); }
+  expect(read).not.toHaveBeenCalled();
+});
+test('idle reconciliation does not renew empty display leases or run a second machine sweep', async ({ onTestFinished }) => {
+  const f = await fixture(true);
+  const ports = { ...f.ports, hasLeaseWork: () => false };
+  const service = createPaneService(ports);
+  onTestFinished(() => service.stop());
+  try {
+    await service.reconcile();
+    vi.mocked(ports.machines).mockClear();
+    f.tick();
+    await service.reconcile();
+  } finally { await service.stop(); }
+  expect(ports.machines).toHaveBeenCalledTimes(1);
+  expect(ports.renewLeases).not.toHaveBeenCalled();
+});
 test('one mutation reconciles once even when its own effects emit core events', async () => {
   const f = await fixture(); let changed = () => {};
-  f.ports.subscribe = listener => { changed = listener; return () => {}; };
+  f.ports.subscribe = listener => { changed = () => listener({ type: 'status', seq: 1, terminal: 't8' as never, data: { status: null } }); return () => {}; };
   f.ports.dispatch = async () => { changed(); await Promise.resolve(); changed(); return { status: 'complete', reason: 'applied', presentation: f.presentation }; };
   const service = createPaneService(f.ports);
   try {

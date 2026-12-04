@@ -134,18 +134,19 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     if (name === 'layout.resize' && args?.id === 'agents') agents.size = { weight: args.weight };
     return null;
   };
+  const listMachines = () => { machineReads++; return options.machines ?? []; };
   const ports: Record<string, unknown> = {
     View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(),
     image: () => element(), svg: (path: string) => element(path),
     Scrollbar: { vertical: () => element() }, ScrollHandle: { new: () => ({ scroll_to_item: (index: number) => scrolls.push(index) }) },
     props: () => ({ modId: 'spider-spaces', fonts: { paths: options.pathFont }, ...(options.localMachineName ? { localMachineName: options.localMachineName } : {}) }),
-    spaces: () => spaces, panes: () => [], machines: () => { machineReads++; return options.machines ?? []; },
+    spaces: () => spaces, panes: () => [], machines: listMachines,
     run, openOverlay: (value: unknown) => overlays.push(value), exec: async (...args: unknown[]) => { execCalls.push(args); return { code: 1, stdout: '', stderr: '' }; },
     hc: async (...args: unknown[]) => { hcCalls.push(args); return { code: 0, stdout: '{"machines":[]}', stderr: '' }; },
     theme: () => palette, shared: (key: string) => shared.get(key) ?? null, setShared: (key: string, value: unknown) => shared.set(key, value),
     watchFolder: () => Promise.resolve([]), window: () => options.checking ? null : ({ active: false, platform: 'macos' }), layout: () => sidebar,
     localStorage: { getItem: (key: string) => { reads.push(key); return stored.get(key) ?? null; }, setItem: (key: string, value: string) => stored.set(key, value) },
-    checking: () => options.checking ?? false, herdr: version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false },
+    checking: () => options.checking ?? false, herdr: { ...(version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false }), machines: listMachines },
     settings: () => ({ zoom: options.zoom ?? 1 }),
     ...sidebarApi, localSpaces, localSpaceRows, localSpaceCreateArgs, assignSpaceIdentities, threadKeylines,
     SpiderItalicTextView: {}, italicName: (_view: unknown, id: string, name: string, color: string) => { italicNames.push([id, name, color]); return element().child(name); },
@@ -153,6 +154,11 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
   const recipe = options.published ? loadPublishedSpacesARecipe(version) : null;
   const original = recipe ? replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).spaces!['main.js']! : spacesSource(version);
   const source = options.italics ? italicizeClone(original, 'spaces') : original;
+  // Like the app, a Herdr name the module doesn't import by name is not defined; only the namespace import reaches it.
+  const imported = new Set([...source.matchAll(/import \{([^}]*)\} from "herdr";/g)].flatMap(match => match[1].split(',')).map(name => name.trim()).filter(Boolean));
+  for (const name of ['props', 'spaces', 'machines', 'panes', 'run', 'openOverlay', 'exec', 'hc', 'theme', 'shared', 'setShared', 'watchFolder', 'window', 'layout', 'settings', 'checking']) {
+    if (!imported.has(name)) ports[name] = () => { throw new ReferenceError(`${name} is not defined`); };
+  }
   const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import [^\n]+$/gm, '')
     .replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const View = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return Spaces;`)(ports);
@@ -507,7 +513,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s asks which machine for a ne
   expect(asked.machineReads()).toBe(0);
   all(root).find(node => node.id === 'space-new')!.events.on_click({}, asked.cx);
   expect(asked.commands.filter(([name]) => name === 'space.new')).toEqual([]);
-  expect(asked.overlays).toEqual([{ mod: 'menu', kind: 'popup', width: 220, height: 134, props: { tab: 'new-space', machines: [
+  expect(asked.overlays).toEqual([{ mod: 'spider-menu', kind: 'popup', width: 220, height: 134, props: { tab: 'new-space', machines: [
     { name: null, label: 'home.invalid', note: 'This computer', ready: true },
     { name: 'box-1.invalid', label: 'box-1.invalid', note: null, ready: true },
     { name: 'box-2.invalid', label: 'box-2.invalid', note: 'Unreachable', ready: false },

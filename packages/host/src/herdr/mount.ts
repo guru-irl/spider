@@ -22,7 +22,7 @@ import { isCoreAvailable } from '@spider/herdr/client/liveness';
 import { createAppClient } from '@spider/herdr/client/app';
 import { parseHerdrConfig } from '@spider/herdr/config';
 import { registerHerdrStatusContribution } from '@spider/herdr/status/register';
-import { publishSessionFeed, publishSessionHeartbeat, sessionFeedWritePending, coalesceFeedWrites } from '@spider/herdr/feed/publisher';
+import { publishSessionFeed, publishSessionHeartbeat, publishUnchangedSessionFeed, sessionFeedWritePending, coalesceFeedWrites } from '@spider/herdr/feed/publisher';
 import { agentDisplayName, FEED_DISCONNECT_MS } from '../../../herdr/assets/shared/feed.js';
 import { startSessionEndpoint, type SessionEndpoint, type SessionEndpointPorts } from '@spider/herdr/feed/ipc-server';
 import { createAuxiliaryPanes, type AuxiliaryPaneActor } from '@spider/herdr/jobs/placement';
@@ -56,7 +56,7 @@ import { trackAvailability } from '@spider/herdr/client/availability';
 import { HERDR_NOTICES, VIEW_ON_MAC_MESSAGE, herdrErrorNotice, remoteUnavailableNotice, inactiveHerdrNotice, type InactiveReason } from '@spider/herdr/notices';
 import { shouldNotifyHerdrError } from './notice-deduper.js';
 import type { HcClient, HerdrConfig, Owner, Disposable, AuxiliaryPanes, RunId, JobId, JobRecord, MachineName, TerminalAddress, RemoteExecutionPort, ExecutionEnvironmentPolicy, SessionFeed, TerminalIdentity, CoreIdentity } from '@spider/herdr';
-import { createHerdrDataSource } from './data-source.js';
+import { createHerdrDataSource, sameFeedContent } from './data-source.js';
 import { openApprovalSnapshot } from './memory-review.js';
 import { createRunTranscriptSource, sessionTranscriptRoot } from './run-transcript.js';
 import { createHerdrViews } from './views.js';
@@ -72,6 +72,19 @@ import { coreStartedAt, disabledHerdrEnvironment, verifiedHerdrFile, readAppLayo
 export const RECORDED_TRANSCRIPT_QUERY = "SELECT payload FROM run_events WHERE run_id=? AND +session_id=? AND type='child_transcript' ORDER BY id DESC LIMIT 1";
 
 export type { HostHerdrOptions } from './ports.js';
+
+export interface FeedPublication { source: ReturnType<typeof createHerdrDataSource>; root: string; feed: SessionFeed; receipt?: symbol }
+/** Reuse only the exact content and writer receipt previously published by this source. */
+export async function publishFeedSnapshot(root: string, source: ReturnType<typeof createHerdrDataSource>, owner: Owner,
+  feed: SessionFeed, previous: FeedPublication | undefined, admitted: () => boolean): Promise<FeedPublication | undefined> {
+  if (!admitted()) return previous;
+  if (previous?.source === source && previous.root === root && sameFeedContent(previous.feed, feed)
+    && await publishUnchangedSessionFeed(root, owner, feed.updatedAt, previous.receipt)) return previous;
+  if (!admitted()) return previous;
+  let receipt: symbol | undefined;
+  await publishSessionFeed(root, feed, value => { receipt = value; });
+  return admitted() ? { source, root, feed, receipt } : previous;
+}
 
 /** The IPC server keeps its wire validation and returns this acknowledgement unchanged. */
 export function bindHerdrRunSteer(sessionId: string, isCurrent: () => boolean, actionContext: () => unknown): SessionEndpointPorts['steerRun'] {
@@ -220,6 +233,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
   const runtimePaths = new Map<string, string>();
   let policy: SshPolicy | null = null, environment: ExecutionEnvironmentPolicy = disabledHerdrEnvironment, epoch = 0;
   let source: ReturnType<typeof createHerdrDataSource> | null = null, transcript: ReturnType<typeof createRunTranscriptSource> | null = null;
+  let lastPublished: FeedPublication | undefined;
   let unsubscribe: (() => void) | undefined;
   let routing: Disposable | undefined, shortcuts: Disposable | undefined;
   let stopped = false, coreLost = false, disposed = false, lifecycle = 0, publishing: Promise<void> = Promise.resolve();
@@ -361,7 +375,11 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     if (!current || !currentSource || stopped || options.admitted?.() === false) return;
     // Keep the published text and its content hash on the same owner name during a rename.
     const feed = await currentSource.snapshot({ ...current });
-    if (owner === current && !stopped && options.admitted?.() !== false) await publishSessionFeed(join(need(config).globalRoot, 'herdr'), feed);
+    if (owner !== current || stopped || options.admitted?.() === false) return;
+    const root = join(need(config).globalRoot, 'herdr');
+    const admitted = () => owner === current && source === currentSource && !stopped && options.admitted?.() !== false;
+    const published = await publishFeedSnapshot(root, currentSource, current, feed, lastPublished, admitted);
+    if (admitted()) lastPublished = published;
   }, context ? availabilityReporter(context) : undefined));
   const publish = () => { publishing = feedResult(writeFeed()); return publishing; };
   const disposeEndpoint = async (reason: 'quit' | 'wrong-generation') => {
@@ -393,7 +411,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
         }
       } catch (error) { report(error); }
     }
-    currentSource?.dispose(); if (source === currentSource) source = null;
+    currentSource?.dispose(); if (source === currentSource) { source = null; lastPublished = undefined; }
     currentTranscript?.dispose(); if (transcript === currentTranscript) transcript = null;
     await currentEndpoint?.dispose('disposed'); if (endpoint === currentEndpoint) endpoint = null;
   };

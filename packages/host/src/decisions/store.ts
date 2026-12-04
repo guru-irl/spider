@@ -103,6 +103,8 @@ function validateAnswer(answer: DecisionAnswer, decision: DecisionFields): Decis
   return { kind: "options", labels };
 }
 
+export interface NeedsStamp { source: object; dataVersion: number; changes: number }
+
 export interface DecisionStore {
   list(): Decision[];
   post(fields: DecisionFields): OpenDecision;
@@ -118,6 +120,7 @@ export interface DecisionStore {
   editPullRequests(add: readonly PullRequestRef[], remove: readonly PullRequestRef[]): StoredPullRequest[];
   savePullRequestResult(row: StoredPullRequest, result: PullRequestResult, at: number): boolean;
   readNeeds(): SessionNeeds | undefined;
+  needsStamp(): NeedsStamp;
 }
 
 type DecisionRow = {
@@ -168,6 +171,7 @@ function fieldParams(fields: DecisionFields) {
 }
 
 export function openDecisionStore(db: Db, sessionId: string, now: () => number = () => Date.now()): DecisionStore {
+  let needsVersion: ReturnType<Db['prepare']> | undefined, needsChanges: ReturnType<Db['prepare']> | undefined;
   const write = <T>(fn: () => T): T => db.withRetry(() => db.raw.transaction(fn).immediate());
   function expectOpen(id: DecisionId): OpenDecision {
     const row = db.prepare("SELECT * FROM decisions WHERE session_id = ? AND number = ? AND state = 'open'")
@@ -192,6 +196,11 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
   }
   return {
     readNeeds: () => readSessionNeeds(db, sessionId),
+    needsStamp() {
+      needsVersion ??= db.prepare('PRAGMA data_version').pluck();
+      needsChanges ??= db.prepare('SELECT total_changes()').pluck();
+      return { source: db.raw, dataVersion: Number(needsVersion.get()), changes: Number(needsChanges.get()) };
+    },
     list() {
       const rows = db.prepare("SELECT * FROM decisions WHERE session_id = ? ORDER BY number").all(sessionId) as DecisionRow[];
       return rows.map(fromRow);

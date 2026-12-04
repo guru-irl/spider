@@ -118,18 +118,26 @@ export function projectPanePresentations(input) {
     if (presentation.role === 'agent') { row.status = 'unavailable'; row.unavailableReason = 'source-unavailable'; }
     rows.push(row);
   }
+  const nativeRows = new Map();
   for (const fact of input.native) {
     const remote = typeof fact.machine === 'string' && typeof fact.pane === 'string';
     if (!fact.isAgent || !remote && !isLocalAddress(fact.address, input.localCoreId) || knownAddresses.has(fact.address)
-      || excludedNativeKinds.has(fact.labels['spider.kind']) || fact.labels['spider.session'] && knownSessions.has(fact.labels['spider.session'])) continue;
+      || excludedNativeKinds.has(fact.labels['spider.kind'])) continue;
+    const sessionId = fact.labels['spider.session'];
+    if (sessionId && knownSessions.has(sessionId)) {
+      // A leftover that yields only to its session's own pane listed earlier still names its home on its pane header.
+      const owner = nativeRows.get(sessionId);
+      if (owner && fact.groupMachine && !remote) (owner.leftoverHomes ??= []).push({ address: fact.address, machine: fact.groupMachine });
+      continue;
+    }
     const row = base('session', null, null, input, null);
-    row.sessionId = fact.labels['spider.session'] ?? null; row.name = agentDisplayName(fact.sessionName, fact.name, fact.cwd); row.displayTerminal = fact.address;
+    row.sessionId = sessionId ?? null; row.name = agentDisplayName(fact.sessionName, fact.name, fact.cwd); row.displayTerminal = fact.address;
     // A retained feed can name the group, but not the session or its actions.
     if (fact.groupMachine) row.groupMachine = fact.groupMachine;
     row.space = fact.space; row.tab = fact.tab; row.status = remote && fact.status ? fact.status : 'unknown';
     if (remote) { row.machine = fact.machine; row.machineLabel = fact.machine; row.machineKey = fact.machine; row.nativeRemotePane = fact.pane; }
     rows.push(row);
-    knownAddresses.add(fact.address); if (row.sessionId) knownSessions.add(row.sessionId);
+    knownAddresses.add(fact.address); if (row.sessionId) { knownSessions.add(row.sessionId); nativeRows.set(row.sessionId, row); }
   }
   return rows;
 }

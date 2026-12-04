@@ -210,9 +210,12 @@ test('a leftover local row yields to its session\'s own pane in its home machine
   const top = projectNavigation(input).filter(target => target.ownerId === null);
   expect(top).toEqual([expect.objectContaining({ id: 'session:native-1', machine: 'box-1.invalid', pane: 'box-1.invalid/p9',
     action: { kind: 'focus', pane: 'box-1.invalid/p9' } })]);
+  // The leftover pane still names its home on its header, though its row yields.
+  expect(top[0].leftoverHomes).toEqual([{ address: 't-left', machine: 'box-1.invalid' }]);
   // Without that pane, the leftover row still groups under the home and focuses locally.
   const alone = projectNavigation({ ...input, agents: input.agents.slice(0, 1) }).filter(target => target.ownerId === null);
   expect(alone).toEqual([expect.objectContaining({ id: 'session:native-1', machine: null, pane: 'p-left', action: { kind: 'focus', pane: 'p-left' } })]);
+  expect(alone[0].leftoverHomes).toBeUndefined();
 });
 test('a service row for the same session keeps the agent listed once without a remote focus', () => {
   const known = nativeRemote();

@@ -370,6 +370,23 @@ it('bounds shared writes for steady, changed, and cleared leftover homes', async
   expect(h.sharedWrites - before).toBe(5);
 });
 
+it(`keeps a leftover home when its session's own pane on the home machine is listed first`, async ({ onTestFinished }) => {
+  const now = 1_000_000;
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+  const { h, tick } = leftoverHomeFixture();
+  const program = { key: 'agent', name: 'Agent', icon: null, agent: true };
+  h.state.spaces.push({ id: 'remote', name: 'Remote', machine: leftoverHome.machine, tabs: [{ id: 'remote-tab', name: 'Remote', named: true }] });
+  h.state.agents.push({ address: 'box-1.invalid/t9', pane: 'box-1.invalid/p9', tab: 'remote-tab', space: 'remote', space_name: 'Remote', status: 'idle', seq: 9, focused: false, title: 'Remote', program });
+  h.state.terminals.push({ address: 'box-1.invalid/t9', parent: null, state: 'live', status: 'idle', program, labels: { 'spider.session': 's0' } });
+  h.state.panes.push({ pane: 'box-1.invalid/p9', tab: 'remote-tab', terminal: 'box-1.invalid/t9', title: 'Remote', program, focused: false });
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= h.view.close();
+  onTestFinished(close);
+  await h.ready();
+  await tick();
+  expect(h.sharedState.get(leftoverHomesKey)).toEqual({ at: now, byAddress: { t0: leftoverHome.machine } });
+});
+
 it('refreshes a leftover home after the clock steps back', async ({ onTestFinished }) => {
   const start = 1_000_000;
   let now = start;

@@ -41,6 +41,7 @@ export interface NavigationTarget {
   status: string; machine: string | null; retained: boolean; action: NavigationAction | null; disabledReason?: string;
   /** Sidebar group only; execution and availability still use machine. */
   groupMachine?: string;
+  leftoverHomes?: { address: string; machine: string }[];
 }
 export interface PaneNavigationIndex {
   snapshot: PaneNavigationSnapshot; sources: ReadonlyMap<string, PaneAgentRow>; hidden: ReadonlyMap<string, number>; key: string;

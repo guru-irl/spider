@@ -1559,6 +1559,26 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(test.commands.filter(([name]) => name === 'space.move' || name === 'space.new')).toEqual([]);
   });
 
+  it(`${version}: leaves an agent's machine to its space heading's pill unless the agent runs elsewhere`, async () => {
+    const machineText = (test: ReturnType<typeof fixture>, sort: string, id: string) => {
+      test.state.set('agents.sort', sort);
+      const row = byId(test.view.render(test.cx), id);
+      return row ? row.children.flatMap(all).flatMap(node => node.children).filter(value => value === 'box-1.invalid').length : -1;
+    };
+    const remote = fixture(version);
+    Object.assign(remote.nativeAgents[0], { space: 'remote-space', space_name: 'Remote' });
+    remote.spaces.push({ id: 'remote-space', index: 2, name: 'Remote', machine: 'box-1.invalid', active: false, tabs: [] } as any);
+    await remote.ready();
+    expect(machineText(remote, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(0);
+    expect(machineText(remote, 'priority', 'ag-box-1.invalid/unpinned')).toBe(1);
+    // The pinned group's heading has no pill, so a pinned row still names its machine.
+    expect(machineText(remote, 'grouped', 'ag-box-1.invalid/pinned')).toBe(1);
+    // An agent in a space on this computer runs elsewhere, so its row keeps the machine.
+    const elsewhere = fixture(version);
+    await elsewhere.ready();
+    expect(machineText(elsewhere, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(1);
+  });
+
   it(`${version}: disables a disconnected remote pane but keeps a local proxy selectable`, async () => {
     const test = fixture(version);
     test.inventory[0].state = 'disconnected';

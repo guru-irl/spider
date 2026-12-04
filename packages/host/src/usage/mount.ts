@@ -47,6 +47,12 @@ function guarded(callback: () => void, source: string, warn: (message: string) =
   };
 }
 
+// Pi exposes this method at runtime but omits it from ReadonlySessionManager.
+function getEntryCount(manager: ExtensionContext["sessionManager"]): number | undefined {
+  const counted = manager as typeof manager & { getEntryCount?: () => number };
+  return typeof counted.getEntryCount === "function" ? counted.getEntryCount() : undefined;
+}
+
 /** Owns only the terminal footer, never the independent spider agents widget. */
 export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: UsageRuntime, config: UsageConfig, admitted: () => boolean = () => true): { refresh(): void; configure(config: UsageConfig): void; dispose(): void } {
   let current = ctx;
@@ -56,6 +62,12 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
   let workingSince: number | undefined;
   let file: string | undefined, sessionId: string | undefined;
   let count = 0, cursor: string | undefined;
+  // Pi counts unique IDs, but getEntries retains duplicate records in loaded sessions.
+  let trackedCount: number | undefined;
+  let previousManager: ExtensionContext["sessionManager"] | undefined;
+  let sessionName: string | null = null;
+  let contextDirty = true;
+  let contextCache: { count: number | undefined; leaf: string | null | undefined; model: string; value: NonNullable<FooterInput["context"]> } | undefined;
   let component: ReturnType<typeof createUsageFooter> | undefined;
   let tick: ReturnType<typeof setInterval> | undefined;
   const subscriptions: (() => void)[] = [];
@@ -91,14 +103,29 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       footerOwnership = "unclaimed";
     }
     if (footerOwnership === "replaced") return;
-    // pi 0.87.x sums ALL getEntries(), including abandoned branches and summaries.
-    // Tree navigation intentionally re-reduces that same list, not getBranch().
-    const entries = manager.getEntries();
-    if (reset || replaced || entries.length < count || (count > 0 && entries[count - 1]?.id !== cursor)) totals.reset(entries);
-    else totals.append(entries.slice(count));
-    count = entries.length; cursor = entries[count - 1]?.id;
-    file = nextFile; sessionId = nextId;
+    // Pi sums ALL entries, including abandoned branches and summaries. On newer
+    // hosts the count is constant-time; older hosts retain the full-scan path.
+    const entryCount = getEntryCount(manager);
+    const tracked = entryCount !== undefined && typeof manager.getLeafId === "function";
+    const leaf = tracked ? manager.getLeafId() : undefined;
+    const managerChanged = previousManager !== manager;
+    if (!tracked || reset || replaced || managerChanged || entryCount !== trackedCount) {
+      const entries = manager.getEntries();
+      const nextName = pi.getSessionName() ?? null;
+      if (reset || replaced || managerChanged || entries.length < count || (count > 0 && entries[count - 1]?.id !== cursor)) totals.reset(entries);
+      else totals.append(entries.slice(count));
+      count = entries.length; cursor = entries[count - 1]?.id; trackedCount = entryCount; sessionName = nextName;
+    }
+    file = nextFile; sessionId = nextId; previousManager = manager;
     const model = current.model;
+    const modelKey = model ? JSON.stringify([model.provider, model.id, model.api, model.contextWindow]) : "";
+    if (!tracked || reset || replaced || managerChanged || contextDirty || !contextCache ||
+        contextCache.count !== entryCount || contextCache.leaf !== leaf || contextCache.model !== modelKey) {
+      contextDirty = true;
+      const value = current.getContextUsage() ?? { percent: 0, contextWindow: model?.contextWindow ?? 0 };
+      contextCache = { count: entryCount, leaf, model: modelKey, value };
+      contextDirty = false;
+    }
     const subscription = !!model && (model.provider === "kimi-coding" ||
       (current.modelRegistry.isUsingOAuth(model) && current.modelRegistry.getProvider(model.provider)?.auth?.oauth?.isSubscription === true));
     const runtimeSnapshot = runtime.snapshot();
@@ -114,9 +141,9 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
     };
     input = {
       iconStyle: appearance.iconStyle,
-      cwd: displayCwd(current.cwd), branch: null, statuses: new Map(), sessionName: pi.getSessionName() ?? null, inPane: appearance.inPane,
+      cwd: displayCwd(current.cwd), branch: null, statuses: new Map(), sessionName, inPane: appearance.inPane,
       modelId: model?.id ?? null, modelName: model?.name?.trim() || null, thinking: model?.reasoning ? (pi.getThinkingLevel?.() ?? current.thinkingLevel ?? "off") : "off",
-      context: current.getContextUsage() ?? { percent: 0, contextWindow: model?.contextWindow ?? 0 },
+      context: contextCache.value,
       subscription, totals: totals.snapshot(), monthlyBudget: settings.monthlyBudget, monthUsed: pace.used, monthPeriodStart: pace.period.start,
       calibration: settings.calibration === "off" ? calibrationFallback("off") : runtimeSnapshot.calibration ?? calibrationFallback(),
       counter: { availability: snapshot?.availability === "available" ? "available" : snapshot?.availability === "disabled" ? "disabled" : "unavailable", snapshot: snapshot?.latest ?? null },
@@ -172,14 +199,17 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
     releaseFooter();
   }
   if (isParentTui(current)) {
-    const update = (_event: unknown, next: ExtensionContext) => { current = next; refresh(); };
+    const update = (_event: unknown, next: ExtensionContext) => { current = next; contextDirty = true; refresh(); };
     subscriptions.push(pi.on("agent_start", () => {
+      contextDirty = true;
       workingSince ??= Date.now();
       component?.setWorking(workingSince);
     }), pi.on("agent_end", () => {
+      contextDirty = true;
       workingSince = undefined;
       component?.setWorking();
-    }), pi.on("message_end", update), pi.on("turn_end", update), pi.on("agent_settled", update),
+    }), pi.on("message_update", () => { contextDirty = true; }),
+      pi.on("message_end", update), pi.on("turn_end", update), pi.on("agent_settled", update),
       pi.on("session_compact", update), pi.on("session_info_changed", update), pi.on("model_select", (event, next) => { current = next; saveModelNames(); update(event, next); }), pi.on("thinking_level_select", update),
       pi.on("session_tree", (_event, next) => { current = next; refresh(true); }),
       pi.on("session_start", (_event, next) => {

@@ -206,7 +206,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       const fixture = renderFixture(version, { width });
       const rendered = all(fixture.view.render());
       const shapes = rendered.filter(node => node.svg?.startsWith('mods/spider-agents/space-'));
-      expect(shapes.map(node => node.calls.find(([name]) => name === 'size')?.[1])).toEqual([[14], [14]]);
+      expect(shapes.map(node => node.calls.find(([name]) => name === 'size')?.[1])).toEqual([[14], [14], [14], [14]]);
       expect(rendered.filter(node => node.calls.some(([name]) => name === 'mode')).map(node => node.calls.find(([name]) => name === 'mode')?.[1])).toEqual([['scrolling']]);
       expect(rendered.some(node => node.calls.some(([name]) => name === 'overflow_y_scrollbar'))).toBe(false);
       if (version === '0.1.16' && width === 268) {
@@ -215,17 +215,18 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     }
   });
 
-  it(`${version}: renders flat local shapes in stored order without machine activity or automatic moves`, async () => {
+  it(`${version}: renders local shapes in stored order, then other machines' spaces, without machine activity or automatic moves`, async () => {
     const fixture = renderFixture(version);
     await fixture.flush();
     fixture.view.git[JSON.stringify([null, '/fixture/branch-b'])] = { name: 'repo', repo: 'same-repo', branch: 'topic', linked: true, ahead: 2, behind: 1 };
     fixture.view.git[JSON.stringify([null, '/fixture/branch-a'])] = { name: 'repo', repo: 'same-repo', branch: 'main', linked: false, ahead: 0, behind: 0 };
     const root = fixture.view.render();
     const rendered = all(root);
-    expect(rendered.filter(node => /^space-(?:s|r)\d+$/.test(node.id ?? '')).map(node => node.id)).toEqual(['space-s2', 'space-s1']);
-    expect(rendered.filter(node => node.svg?.startsWith('mods/spider-agents/space-')).map(node => node.svg)).toEqual([
+    expect(rendered.filter(node => /^space-(?:s|r)\d+$/.test(node.id ?? '')).map(node => node.id)).toEqual(['space-s2', 'space-s1', 'space-r1', 'space-r2']);
+    expect(rendered.filter(node => node.svg?.startsWith('mods/spider-agents/space-')).map(node => node.svg).slice(0, 2)).toEqual([
       'mods/spider-agents/space-triangle.svg', 'mods/spider-agents/space-octagon.svg',
     ]);
+    expect(rendered.filter(node => node.id?.startsWith('spaces-machine-')).map(node => node.id)).toEqual(['spaces-machine-box-1.invalid', 'spaces-machine-box-2.invalid']);
     expect(text(root)).toContain('topic');
     expect(text(root)).not.toContain('repo');
     expect(rendered.some(node => node.id?.startsWith('machine-'))).toBe(false);
@@ -250,11 +251,11 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(fixture.reads).not.toContain('machines.folded');
   });
 
-  it(`${version}: creates a local space after remote focus and in the empty state`, () => {
+  it(`${version}: creates a local space after remote focus and lists the remote space under its machine`, () => {
     const fixture = renderFixture(version, { spaces: [{ ...remoteA, active: true, folder: '/fixture/remote', status: null }] });
     const root = fixture.view.render();
-    expect(text(root)).toEqual(['New space']);
-    expect(all(root).some(node => node.id === 'space-r1')).toBe(false);
+    expect(text(root)).toEqual(['box-1.invalid', 'Remote A', 'New space']);
+    expect(all(root).some(node => node.id === 'space-r1')).toBe(true);
     all(root).find(node => node.id === 'space-new')!.events.on_click({}, fixture.cx);
     expect(fixture.commands).toContainEqual(['space.new', { machine: '' }]);
   });
@@ -453,12 +454,37 @@ it('0.1.16: cancels an obsolete local git watch when its space disappears', () =
   expect(fixture.view.git[gitKey]).toBeUndefined();
 });
 
-it('0.1.16: scrolls the active local row without counting hidden remote spaces', () => {
+it('0.1.16: scrolls to the active row, local first, then remote rows after their machine headers', () => {
   const fixture = renderFixture('0.1.16');
   fixture.view.render();
   expect(fixture.scrolls).toEqual([1]);
   fixture.spaces[0].active = true;
   fixture.spaces[3].active = false;
   fixture.view.render();
-  expect(fixture.scrolls).toEqual([1]);
+  expect(fixture.scrolls).toEqual([1, 3]);
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spaces as plain rows that only select', version => {
+  for (const width of [268, 76]) {
+    const fixture = renderFixture(version, { width });
+    const rendered = all(fixture.view.render());
+    const header = rendered.find(node => node.id === 'spaces-machine-box-1.invalid')!;
+    const row = rendered.find(node => node.id === 'space-r1')!;
+    expect(Object.keys(header.events)).toEqual([]);
+    expect(Object.keys(row.events)).toEqual(['on_click']);
+    row.events.on_click({}, fixture.cx);
+    expect(fixture.commands).toContainEqual(['space.select', { id: 'r1' }]);
+    expect(fixture.commands.filter(([name]) => name === 'space.move')).toEqual([]);
+    expect(fixture.overlays).toEqual([]);
+    expect(row.calls.find(([name]) => name === 'tooltip')?.[1]).toEqual(['Remote A on box-1.invalid']);
+    expect(rendered.some(node => node.items.includes('Remote A'))).toBe(width === 268);
+  }
+});
+
+it('italicizes other machines\' space names in the installed clone', () => {
+  for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+    const fixture = renderFixture(version, { published: true, italics: true, spaces: [localA, remoteA] });
+    fixture.view.render();
+    expect.soft(fixture.italicNames).toEqual([['space-s1', 'Branch A', palette.foreground], ['space-r1', 'Remote A', palette.foreground]]);
+  }
 });

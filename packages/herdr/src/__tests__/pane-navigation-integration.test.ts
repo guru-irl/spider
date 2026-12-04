@@ -189,6 +189,21 @@ test('a local agent keeps its row when a remote pane with the same session is li
   const top = projectNavigation(local).filter(target => target.ownerId === null);
   expect(top).toEqual([expect.objectContaining({ id: 'session:native-1', machine: null, pane: 'p7', action: { kind: 'focus', pane: 'p7' } })]);
 });
+test('a leftover local row yields to its session\'s own pane in its home machine space', () => {
+  const remote = nativeRemote();
+  const input = { ...remote,
+    agents: [{ address: 't-left', pane: 'p-left', space: 's1', tab: 'tb1', title: 'Local', space_name: 'Work', status: 'idle', pinned: false, focused: false, program: { name: 'pi' } }, ...remote.agents],
+    terminals: [{ address: 't-left', parent: null, state: 'live', status: null, labels: { 'spider.kind': 'session', 'spider.session': 'native-1' } }, ...remote.terminals],
+    panes: [...remote.panes, { pane: 'p-left', terminal: 't-left', tab: 'tb1', cwd: '/project' }],
+    feeds: [leftoverFeed('native-1')],
+    paneSnapshot: { ...remote.paneSnapshot!, sessionHomes: { 'native-1': { machine: 'box-1.invalid', coreId: 'core-box' } } } } as NavigationSnapshot;
+  const top = projectNavigation(input).filter(target => target.ownerId === null);
+  expect(top).toEqual([expect.objectContaining({ id: 'session:native-1', machine: 'box-1.invalid', pane: 'box-1.invalid/p9',
+    action: { kind: 'focus', pane: 'box-1.invalid/p9' } })]);
+  // Without that pane, the leftover row still groups under the home and focuses locally.
+  const alone = projectNavigation({ ...input, agents: input.agents.slice(0, 1) }).filter(target => target.ownerId === null);
+  expect(alone).toEqual([expect.objectContaining({ id: 'session:native-1', machine: null, pane: 'p-left', action: { kind: 'focus', pane: 'p-left' } })]);
+});
 test('a service row for the same session keeps the agent listed once without a remote focus', () => {
   const known = nativeRemote();
   const target9 = parsePaneTarget({ ...execution, terminalId: 't9', address: 'core-box/t9', sessionId: 'native-1' });

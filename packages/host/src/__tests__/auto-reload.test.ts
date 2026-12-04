@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { extensionShim } from "../../../../scripts/extension-shim.mjs";
-import { boxReloadFiles, publishFile } from "./fixtures/box-reload.js";
+import { boxReloadFiles, publishBoxShim, publishFile } from "./fixtures/box-reload.js";
 import { paths } from "@spider/db-core";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -1134,7 +1133,7 @@ describe("box automatic reload", () => {
         mkdirSync(dirname(file), { recursive: true });
         publishFile(file, banner(updated));
         publishFile(`${file}.ready`, banner(updated));
-        publishFile(shim, extensionShim(file));
+        publishBoxShim(shim, file);
         publishFile(pointer, JSON.stringify(outside));
         break;
       }
@@ -1151,7 +1150,7 @@ describe("box automatic reload", () => {
       case "missing stamp": unlinkSync(stamp); break;
       case "wrong stamp": publishFile(stamp, banner(initial)); break;
       case "old shim": writeShim("a"); break;
-      case "public shim": publishFile(shim, extensionShim(bundle("b")), 0o644); break;
+      case "public shim": publishBoxShim(shim, bundle("b"), 0o644); break;
     }
     await poll(2);
     expect(old.sent).toEqual([]);

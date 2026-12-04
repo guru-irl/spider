@@ -144,6 +144,8 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     panel.background = pane.background = edits.blur.panel;
   }
   if (release && 'paneBackground' in release) panel.background = pane.background = release.paneBackground;
+  // Earlier looks froze the whole top row to pin the rail, which also froze the sidebar edge.
+  delete root.resizable;
   body.children.push({ id: 'spider', type: 'block', content: { mod: names.spider, props: { ...names.props?.spider, ...(names.rail ? { rail: true } : {}) } } });
   if (names.rail) {
     // Like the spider block, these come from setup, never the previous installed layout.
@@ -153,7 +155,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     const index = children.findIndex(child => child.id === 'work' || child === work);
     if (index < 0) throw new HerdrError('layout-anchor-mismatch', 'Expected work at the root before adding notification-rail');
     const width = 44;
-    root.resizable = false;
+    // min and max pin the rail; the row stays resizable so the sidebar edge can still be dragged.
     children.splice(index + 1, 0, { id: 'notification-rail', type: 'block', size: { px: width }, min: width, max: width, radius: 0,
       content: { mod: names.rail, props: { ...names.props?.rail, ...(entries.length ? { entries: entries.map(railEntryButton) } : {}) } } });
   }

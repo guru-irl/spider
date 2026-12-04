@@ -267,7 +267,10 @@ describe('generated glass layout', () => {
     const children = result.children as { id: string; size?: unknown }[];
     expect(children.map(child => child.id)).toEqual(['sidebar', 'work', 'notification-rail']);
     expect(children[1]?.size).toBeUndefined();
-    expect(result.resizable).toBe(false);
+    // The rail's own min and max pin it; the row itself stays resizable so the sidebar edge can be dragged.
+    expect(result).not.toHaveProperty('resizable');
+    const reinstalled = buildGlassLayout({ ...structuredClone(input), resizable: false }, { ...names, release: '0.1.18', rail: 'spider-rail', props: { rail } }, result);
+    expect(reinstalled).not.toHaveProperty('resizable');
     expect(children[2]).toMatchObject({ id: 'notification-rail', type: 'block', size: { px: 44 }, min: 44, max: 44, radius: 0, content: { mod: 'spider-rail', props: rail } });
     expect(nodes(result).find(node => node.id === 'panel')).toMatchObject({ hidden: true, radius: 0, size: { px: 368 }, background: '#16161833', padding: 5 });
     expect(nodes(result).find(node => node.id === 'panel-body').children.map((child: { id: string }) => child.id)).toEqual(['files', 'changes', 'spider']);

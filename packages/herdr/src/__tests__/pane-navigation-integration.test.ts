@@ -65,6 +65,16 @@ test('an agent in its own pane in its machine space is listed under that machine
 test('an agent from another machine outside that machine space stays unlisted', () => {
   expect(projectNavigation(nativeRemote('s1', 'tb1')).filter(target => target.ownerId === null)).toEqual([]);
 });
+test('an agent from another machine shows its pi session name and the status its terminal reports', () => {
+  const remote = nativeRemote();
+  const titled = { ...remote, agents: [{ ...remote.agents[0], title: 'π - writer - project' }],
+    terminals: [{ ...remote.terminals[0], status: { state: 'working' } }] } as NavigationSnapshot;
+  expect(projectNavigation(titled).filter(target => target.ownerId === null))
+    .toEqual([expect.objectContaining({ id: 'session:native-1', name: 'writer', status: 'working', machine: 'box-1.invalid' })]);
+  const labelled = { ...titled, terminals: [{ ...titled.terminals[0], labels: { ...titled.terminals[0].labels, 'spider.display-name': 'Box agent' } }] } as NavigationSnapshot;
+  expect(projectNavigation(labelled).filter(target => target.ownerId === null)).toEqual([expect.objectContaining({ name: 'Box agent', status: 'working' })]);
+  expect(projectNavigation(remote).filter(target => target.ownerId === null)).toEqual([expect.objectContaining({ name: 'Native', status: 'unknown' })]);
+});
 test('a local agent keeps its row when a remote pane with the same session is listed first', () => {
   const remote = nativeRemote();
   const local = { ...remote,

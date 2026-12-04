@@ -6,7 +6,7 @@ export interface NativePresentationFact {
   address: TerminalAddress; space: SpaceId | null; tab: TabId | null; name: string | null;
   isAgent: boolean; labels: Readonly<Record<string, string>>; cwd?: string | null; sessionName?: string | null;
   /** Set only for another machine's agent whose own pane sits in that machine's space. */
-  machine?: string; pane?: string;
+  machine?: string; pane?: string; status?: string | null;
 }
 export interface NavigationPresentation {
   kind: 'session' | 'terminal' | 'subagent' | 'console'; presentationId: string | null;

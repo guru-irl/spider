@@ -12,6 +12,37 @@ export interface JobRegistrationPorts {
   activationFailed?(error: unknown): void;
   jobIdsForToolResult(result: unknown): readonly JobId[];
 }
+function observeJobMessages(ctx: ExtensionContext, generation: Owner['generation']): () => Promise<readonly JobId[]> {
+  let cache: { manager: ExtensionContext['sessionManager']; sessionId: string; leaf: string | null; ids: readonly JobId[] } | undefined;
+  return async () => {
+    const manager = ctx?.sessionManager;
+    const scan = () => (manager?.getBranch?.() ?? []).flatMap(entry => {
+      const notice = jobNoticeIdentity(entry); return notice?.generation === generation ? [notice.jobId] : [];
+    });
+    if (!manager || typeof manager.getLeafId !== 'function' || typeof manager.getEntry !== 'function' || typeof manager.getSessionId !== 'function') {
+      cache = undefined; return scan();
+    }
+    const sessionId = manager.getSessionId(), leaf = manager.getLeafId();
+    if (cache?.manager === manager && cache.sessionId === sessionId) {
+      if (leaf === cache.leaf) return cache.ids;
+      const appended: JobId[] = [];
+      let cursor: string | null | undefined = leaf;
+      while (cursor && cursor !== cache.leaf) {
+        const entry = manager.getEntry(cursor);
+        if (!entry) { cursor = undefined; break; }
+        const notice = jobNoticeIdentity(entry);
+        if (notice?.generation === generation) appended.push(notice.jobId);
+        cursor = entry.parentId;
+      }
+      if (cursor === cache.leaf) {
+        const ids = appended.length ? [...cache.ids, ...appended.reverse()] : cache.ids;
+        cache = { manager, sessionId, leaf, ids }; return ids;
+      }
+    }
+    const ids = scan();
+    cache = { manager, sessionId, leaf, ids }; return ids;
+  };
+}
 export function registerHerdrJobs(pi: ExtensionAPI, ports: JobRegistrationPorts): Disposable {
   let monitor: JobMonitor | null = null;
   let ownerGeneration: Owner['generation'] | null = null;
@@ -31,7 +62,7 @@ export function registerHerdrJobs(pi: ExtensionAPI, ports: JobRegistrationPorts)
       if (!owner) return;
       const options = ports.monitorOptions(owner, ctx);
       const next = createJobMonitor({ ...options,
-        observedJobMessages: async () => (ctx?.sessionManager?.getBranch?.() ?? []).flatMap(entry => { const notice = jobNoticeIdentity(entry); return notice?.generation === owner.generation ? [notice.jobId] : []; }),
+        observedJobMessages: observeJobMessages(ctx, owner.generation),
         notifier: notice => {
           if (disposed || generation !== activation) throw new HerdrError('activation-ended', 'Notice remains uncertain after its owning activation ended');
           // A busy agent reads follow-ups only after all its work ends, so it would keep waiting on a finished job.

@@ -8,7 +8,7 @@ import { observeJobIdentity } from './identity.js';
 import type { HcClient, JobId, Owner, RunId, TerminalAddress } from '../contracts.js';
 import { closeAgentConsoles as closeRunConsoles } from '../remote/console.js';
 import { HerdrError } from '../client/parse.js';
-import { createJobStore, ensurePrivateDirectory, type JobJournal } from './store.js';
+import { createJobStore, ensurePrivateDirectory, type JobJournal, type JournalJob } from './store.js';
 import { needsFailedCleanup } from './cleanup.js';
 
 export interface ChildJobWriter { id: RunId; pid: number; startIdentity: string }
@@ -146,6 +146,7 @@ export async function prepareJobRecovery(journal: JobJournal, adopted: boolean, 
 /** Called before ordinary result reconciliation. Failed kills keep their durable intent. */
 export async function reconcileJobRecovery(journal: JobJournal, options: {
   hc: HcClient; discovered: ReadonlyMap<JobId, TerminalAddress>; clock(): number; persist(): Promise<void>; reportError(error: unknown): void;
+  deferToOutputProbe?(job: JournalJob): boolean;
 }): Promise<void> {
   const pending = pendingRecovery.get(journal);
   if (pending) {
@@ -160,6 +161,8 @@ export async function reconcileJobRecovery(journal: JobJournal, options: {
       const job = journal.jobs.find(job => job.id === id);
       const forget = () => { journal.writer!.crashJobs = journal.writer!.crashJobs!.filter(value => value !== id); if (!journal.writer!.crashJobs.length) delete journal.writer!.crashJobs; };
       if (!job || job.callerOwned || job.settledMarked || job.phase.kind === 'launch-failed' || job.phase.kind === 'finished') { forget(); await options.persist(); continue; }
+      // Keep cancellation intent until the monitor has checked the old end evidence.
+      if (options.deferToOutputProbe?.(job)) continue;
       const address = 'address' in job.phase ? job.phase.address : options.discovered.get(id);
       if (!address) continue; // A launch reply may have been lost; the labelled snapshot can still arrive.
       let expired = false;

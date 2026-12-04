@@ -407,7 +407,7 @@ it('refreshes decisions after local and external writes without reading them on 
 });
 
 it('updates real scheduler triggers at the due boundary and on replacement', async ({ onTestFinished }) => {
-  vi.stubEnv('PI_SUBAGENT_CHILD', '0'); onTestFinished(() => vi.unstubAllEnvs());
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0'); onTestFinished(() => { vi.unstubAllEnvs(); });
   let scheduler!: SessionScheduler;
   const f = fixture(onTestFinished, false, false, () => scheduler = new SessionScheduler({ appendEntry() {}, sendUserMessage() {} } as never,
     { resolveTimeZone: tz => tz ?? 'UTC', parseAt: value => Date.parse(value), formatInZone: at => new Date(at).toISOString(), parseCron: () => ({}), nextCronAt: () => start + 60000 }));

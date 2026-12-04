@@ -1082,7 +1082,7 @@
       "inputHashes": {
         "agents/main.js": "964949b7030ec58b449ee4adb7dede8facbbf7ed556aaef13140a40dafea59fb",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "f9c0799068984fe289df2b8aa50231435977c7269ee15cea4544d52f31d3bd25",
+        "menu/main.js": "dad704dcca9d9fac435ab2fca19a74ca0cd66e6ed441ef5442f3c0be062fe483",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "394ec4218f24263735083b90dc7a7c5f607ab58f9a7a74b823707509e806cb1a",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1103,7 +1103,7 @@
       "outputHashes": {
         "agents/main.js": "1cd64820e4dba14b177b11ad1528d6b8a4ba5fbc793559e75f465fa9715bb193",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "5e42755adfc73c639e7ba71f5b874142374add9be582545074f27d18f601d1cf",
+        "menu/main.js": "d6c98beec90bb8bb324bd6288ababecc1437b97d448a54ac32faf87acc41cd7f",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "d791282e0c629d5d18349e590f63ccee1b34356dcb1c696cfcde853b673fd422",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1133,7 +1133,7 @@
       "inputHashes": {
         "agents/main.js": "9cff100b1d490737d73bcd539af12e2214ac312e170897a6c831172950147fcf",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "1c27a92ca6378feb166a34adef317aaa2a4f4ee0e969d2fd3737cc3850ac84eb",
+        "menu/main.js": "d0e5597c516e0f23bcb15f2b21a7a2d8e1a915ddb66b58ceb19a0dd16563a86c",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1154,7 +1154,7 @@
       "outputHashes": {
         "agents/main.js": "9d09b550db25c2e969a3c10d2c5bc29e6ef218f8c509ca23429ce2128d0cb4aa",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "0a01cd643742b531152c273c21258802d62a990d5dbfc5559e1bd07f1f783f24",
+        "menu/main.js": "a51cbefc9ade5d8575078d36399cbd9f02b1f957d1be97d8dda3b1c11b7e30a9",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "7945aa416d069b473828471b66ef29034764a710ddf2cefcbb5c32a6d98acc0b",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1184,7 +1184,7 @@
       "inputHashes": {
         "agents/main.js": "c0f9cd54fe81156375c8e3b83b3e3426defb45b6234aaea55651609ed73a3744",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "b91ebcf60b26184ca860845b9bdce6ab2e37a1cbdaeb57bc475bbb35a43cfb13",
+        "menu/main.js": "f3597afb204d91e5822ce9f4d7844bec0dc5e5d3738a5601b5f1b3f599f53427",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1205,7 +1205,7 @@
       "outputHashes": {
         "agents/main.js": "74d3536a00fe1dc5e0e9fa338da274b97371d32d0ff395b5a0ffe79bd1bac9bf",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "47aa07769d95a86cc0b1793fc39bb87e9f0e16fb9cd1c62ea2dfcad0a1b1d566",
+        "menu/main.js": "4f034fb7375a7f920758b31893799b4c52dcafd81ff147f4860d7022d50c3400",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "7945aa416d069b473828471b66ef29034764a710ddf2cefcbb5c32a6d98acc0b",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

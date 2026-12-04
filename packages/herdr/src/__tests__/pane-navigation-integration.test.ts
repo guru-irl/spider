@@ -13,7 +13,7 @@ import { pickerRows } from '../../assets/picker/model.js';
 import { openExistingPane, type PaneOpenPorts } from '../panes/open.js';
 import { expect, test, vi } from 'vitest';
 import { parsePaneAgentRow, parsePaneTarget, parsePanePresentation, parsePaneSlot } from '../panes/codec.js';
-import { HerdrLabelContract } from '../contracts.js';
+import { HerdrLabelContract, type CoreId } from '../contracts.js';
 import { HerdrError } from '../client/parse.js';
 import { indexPaneNavigation, projectNavigation, navigationAgents, type NavigationSnapshot } from '../../assets/shared/navigation.js';
 import { moveTarget, beginPresentationDrag, dropPresentation, menuItems } from '../../assets/agents/move.js';
@@ -30,8 +30,8 @@ function snapshot(presentations: PanePresentation[] = [presentation], rows: Pane
     feeds: [], machines: [], contract: HerdrLabelContract, now: 100, completedHours: 24, completedRows: 50,
     paneSnapshot: { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, rows, presentations, machines: [], targetFacts: {} } } as NavigationSnapshot;
 }
-const movedHome = { machine: 'box-2.invalid', coreId: 'core-box-2' };
-const nextHome = { machine: 'box-3.invalid', coreId: 'core-box-3' };
+const movedHome = { machine: 'box-2.invalid', coreId: 'core-box-2' as CoreId };
+const nextHome = { machine: 'box-3.invalid', coreId: 'core-box-3' as CoreId };
 const localFocus = { kind: 'focus', pane: 'p-left' };
 function leftoverFeed(sessionId = 'moved', updatedAt = 90, coreId = 'core-local', lifecycle: 'closed' | 'live' = 'closed') {
   const parsed = parseFeed(JSON.stringify({ ...emptyRunName, sessionId, updatedAt, lifecycle,
@@ -123,7 +123,7 @@ test('equal-time closed feeds for different sessions leave the row local in eith
 test('a home on the local core does not create a second local heading', () => {
   const input = leftoverSnapshot();
   input.localMachineName = 'desk-fixture';
-  input.paneSnapshot = { ...input.paneSnapshot!, sessionHomes: { moved: { machine: input.localMachineName, coreId: input.coreId } } };
+  input.paneSnapshot = { ...input.paneSnapshot!, sessionHomes: { moved: { machine: input.localMachineName, coreId: input.coreId as CoreId } } };
   const groups = groupAgentsByMachine(navigationAgents(input), input.terminals, input.contract, [], undefined, input.localMachineName);
   expect(groups.map(({ machine, label, members }) => ({ machine, label, addresses: members.map(row => row.address) })))
     .toEqual([{ machine: null, label: 'desk-fixture', addresses: ['t-left'] }]);
@@ -206,7 +206,7 @@ test('a leftover local row yields to its session\'s own pane in its home machine
     terminals: [{ address: 't-left', parent: null, state: 'live', status: null, labels: { 'spider.kind': 'session', 'spider.session': 'native-1' } }, ...remote.terminals],
     panes: [...remote.panes, { pane: 'p-left', terminal: 't-left', tab: 'tb1', cwd: '/project' }],
     feeds: [leftoverFeed('native-1')],
-    paneSnapshot: { ...remote.paneSnapshot!, sessionHomes: { 'native-1': { machine: 'box-1.invalid', coreId: 'core-box' } } } } as NavigationSnapshot;
+    paneSnapshot: { ...remote.paneSnapshot!, sessionHomes: { 'native-1': { machine: 'box-1.invalid', coreId: 'core-box' as CoreId } } } } as NavigationSnapshot;
   const top = projectNavigation(input).filter(target => target.ownerId === null);
   expect(top).toEqual([expect.objectContaining({ id: 'session:native-1', machine: 'box-1.invalid', pane: 'box-1.invalid/p9',
     action: { kind: 'focus', pane: 'box-1.invalid/p9' } })]);

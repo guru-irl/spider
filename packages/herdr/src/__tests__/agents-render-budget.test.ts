@@ -12,7 +12,7 @@ import * as navigation from '../../assets/shared/navigation.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 import { beginPresentationDrag } from '../../assets/agents/move.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
-import { HerdrLabelContract } from '../contracts.js';
+import { HerdrLabelContract, type CoreId } from '../contracts.js';
 import { createUiModules } from './strict-mod-api.mjs';
 import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type SpacesAVersion } from './spaces-a-fixture.js';
 import { replaySpacesBRecipe } from './spaces-b-fixture.js';
@@ -313,7 +313,7 @@ it.each([['one active move', 1, false], ['four concurrent moves', 4, false], ['a
 );
 
 const leftoverHomesKey = 'spider.leftover-homes';
-const leftoverHome = { machine: 'box-1.invalid', coreId: 'core-box' };
+const leftoverHome = { machine: 'box-1.invalid', coreId: 'core-box' as CoreId };
 function leftoverHomeFixture(initialShared?: [string, unknown][]) {
   const h = fixture('0.1.18', 1, 0, true, initialShared);
   h.state.feeds[0].lifecycle = 'closed';
@@ -352,7 +352,7 @@ it('bounds shared writes for steady, changed, and cleared leftover homes', async
     expect.soft(h.sharedState.get(leftoverHomesKey)).toEqual(at(Math.floor(i / 5) * 5000));
   }
 
-  const next = { machine: 'box-2.invalid', coreId: 'core-next' };
+  const next = { machine: 'box-2.invalid', coreId: 'core-next' as CoreId };
   await homes({ s0: next });
   now = start + 11_000;
   await tick();

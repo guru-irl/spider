@@ -18,12 +18,9 @@ export interface PaneSnapshot {
   rect?: { left: number; top: number; width: number; height: number } | null;
 }
 export type Destination = { space: SpaceId; tab: TabId } | null;
-export type PaneNavigationSnapshot = PaneServiceSnapshot & {
-  sessionHomes?: Readonly<Record<string, { machine: string; coreId: string }>>;
-};
 export interface NavigationSnapshot {
   localMachineName?: string;
-  paneSnapshot?: PaneNavigationSnapshot | null;
+  paneSnapshot?: PaneServiceSnapshot | null;
   coreId: string; destination: Destination; agents: readonly NativeAgent[]; terminals: readonly AgentTerminal[];
   panes: readonly PaneSnapshot[]; spaces: readonly SpaceSnapshot[]; feeds: readonly SessionFeed[];
   contract: HerdrLabelContract; machines: readonly { name: string | null; layout: string; coreId?: string }[];
@@ -44,9 +41,9 @@ export interface NavigationTarget {
   leftoverHomes?: { address: string; machine: string }[];
 }
 export interface PaneNavigationIndex {
-  snapshot: PaneNavigationSnapshot; sources: ReadonlyMap<string, PaneAgentRow>; hidden: ReadonlyMap<string, number>; key: string;
+  snapshot: PaneServiceSnapshot; sources: ReadonlyMap<string, PaneAgentRow>; hidden: ReadonlyMap<string, number>; key: string;
 }
-export function indexPaneNavigation(snapshot: PaneNavigationSnapshot): PaneNavigationIndex;
+export function indexPaneNavigation(snapshot: PaneServiceSnapshot): PaneNavigationIndex;
 export function projectNavigation(snapshot: NavigationSnapshot): NavigationTarget[];
 export function sessionDisplayName(agent: NativeAgent, terminal: AgentTerminal | null, feeds: readonly SessionFeed[], cwd?: string | null): string;
 

@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { applyBatch, MappingFenceError } from "@spider/db-core/roam/apply";
-import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, parseRoamJson, storeScope, validateBatch } from "@spider/db-core/roam/codec";
+import { assertBatchHeader, batchRecord, HARD_BATCH_BYTES, parseRoamJson, storeScope, validateBatch } from "@spider/db-core/roam/codec";
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -28,7 +28,7 @@ import type { StagingStore } from "./staging";
 
 type ImportRequest = { kind: "import"; key: StoreKey; sourceMachine: string; transferId: string;
   artifact: string; sha256: string; header: BatchHeader };
-type ExportRequest = { kind: "export"; key: StoreKey; after: number; targetBytes: number; batchId: string };
+type ExportRequest = { kind: "export"; key: StoreKey; after: number; targetBytes: number; batchId: string; relayRefs?: true };
 type AssembleRequest = { kind: "assemble"; sourceMachine: string; transferId: string; artifact: string; sha256: string };
 type Request = { kind: "release-export"; exportId: string; sha256: string } | { kind: "stores" } | { kind: "inventory"; key: StoreKey } | { kind: "enable-capture"; key: StoreKey } | { kind: "recheck-store"; key: StoreKey } | ImportRequest | ExportRequest | AssembleRequest
   | { kind: "split"; artifact: string; digest: string; head: string; pageBytes: number; index: number }
@@ -77,13 +77,15 @@ function parseRequest(operation: Operation, ports: AgentPorts): Request {
     return { kind: operation.kind, key };
   }
   if (operation.kind === "export") {
-    fields(args, ["storeKey", "after", "targetBytes", "batchId"]);
-    if (typeof args.after !== "number" || !Number.isSafeInteger(args.after) || args.after < 0 ||
+    const relayRefs = "relayRefsV1" in args;
+    fields(args, ["storeKey", "after", "targetBytes", "batchId", ...(relayRefs ? ["relayRefsV1"] : [])]);
+    if ((relayRefs && (args.relayRefsV1 !== true || ports.config.role !== "box")) || typeof args.after !== "number" || !Number.isSafeInteger(args.after) || args.after < 0 ||
         typeof args.targetBytes !== "number" || !Number.isSafeInteger(args.targetBytes) || args.targetBytes < 1 ||
         args.targetBytes > ports.config.limits.hardBatchBytes || !validUnicode(args.batchId) || !args.batchId) {
       throw new Error("Invalid export request");
     }
-    return { kind: "export", key: storeKey(args.storeKey), after: args.after, targetBytes: args.targetBytes, batchId: args.batchId };
+    return { kind: "export", key: storeKey(args.storeKey), after: args.after, targetBytes: args.targetBytes, batchId: args.batchId,
+      ...(relayRefs && { relayRefs: true }) };
   }
   if (operation.kind === "split") {
     fields(args, ["artifactId", "manifestDigest", "head", "pageBytes", "index"]);
@@ -145,6 +147,7 @@ function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
   if (!isMachineId(meta.stream_id) || !Number.isSafeInteger(through) || through < 0) throw new Error("Invalid store inventory");
   return { protocol: 1, schema: 14, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
     through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1,
+    ...(ports.config.role === "box" && { relayRefsV1: true }),
     ...(key.startsWith("worktree:") ? { sessions: (db.prepare("SELECT id FROM sessions ORDER BY id").all() as { id: string }[]).map(row => row.id) } : {}) };
 }
 function receiptRow(db: Store["db"], machine: string, batchId: string): ReceiptRow | undefined {
@@ -222,7 +225,7 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
   const store = openStore(ports, request.key);
   let saved = ports.journal.read(operation.id).find(action => action.action === "export-snapshot");
   if (!saved) {
-    const batch = await exportBatch(store.db, { after: request.after, targetBytes: request.targetBytes, batchId: request.batchId }, store.policy);
+    const batch = await exportBatch(store.db, request, store.policy);
     try {
       ports.journal.record(operation.id, "export-snapshot", { file: batch.file, byteLength: batch.byteLength,
         sha256: batch.sha256, header: { ...batch.header } });
@@ -244,9 +247,8 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
       const bytes = readPrivate(batch.file, HARD_BATCH_BYTES);
       if (bytes.length !== batch.byteLength || hash(bytes) !== batch.sha256) throw new Error("Export snapshot changed");
       const line = bytes.toString("utf8").split("\n")[1];
-      const record = parseRoamJson(line);
-      assertRecordChange(record, request.key);
-      throw new Error(`Roaming row ${record.entity}/${record.rowKey} exceeds the configured batch limit`);
+      const record = batchRecord(parseRoamJson(line), request.key);
+      if (!("relayedChangeId" in record)) throw new Error(`Roaming row ${record.entity}/${record.rowKey} exceeds the configured batch limit`);
     }
     throw new Error("Export exceeds the configured batch limit");
   }

@@ -8,12 +8,12 @@ import type { ValidatedScopedExchange } from "./scoped-codec";
 import { portableEnvelope, proveCommittedScopedClosure, proveScopedPrefix, readScopedCursor } from "./scoped-prefix";
 import { readScopedReceipt, writeScopedReceipt, type ScopedReceipt } from "./scoped-receipts";
 import type { ScopedPresentReceiver } from "./scoped-types";
-import { assertRecordChange, isRoamUuid, normalizeHomeProjection } from "./codec";
+import { assertRecordChange, batchRecord, isRoamUuid, normalizeHomeProjection } from "./codec";
 import { DESCRIPTORS } from "./descriptors";
 import { compareHlc, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "./row-authority";
-import type { ApplyReceipt, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
+import type { ApplyReceipt, BatchRecord, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
 
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 // Match the memory package's default without making replication enforce write limits.
@@ -46,6 +46,11 @@ export function readPeerRowSkips(db: Db): ReadonlyMap<MachineId, RowSkipCounts> 
 
 export class CursorMismatchError extends Error {
   constructor() { super("Roaming cursor does not match the batch sequence"); this.name = "CursorMismatchError"; }
+}
+
+/** The hub may ask for the original records after an otherwise valid omission lacks local proof. */
+export class MissingRelayProofError extends Error {
+  constructor() { super("Unproved relayed roaming row: change is not in the destination ledger"); this.name = "MissingRelayProofError"; }
 }
 
 export class MappingFenceError extends Error {
@@ -90,7 +95,7 @@ type BaseRow = { rowid: number; body: JsonObject };
 type SessionHome = (sessionId: string) => ReplicationHome;
 
 /** Read the private snapshot again so replacement after validation cannot change the import. */
-function readChanges(batch: ValidatedBatch): RecordChange[] {
+function readChanges(batch: ValidatedBatch): BatchRecord[] {
   const directory = lstatSync(dirname(batch.file));
   if (!directory.isDirectory() || (directory.mode & 0o7777) !== 0o700 ||
       (typeof process.getuid === "function" && directory.uid !== process.getuid())) throw new Error("Unsafe roaming batch directory");
@@ -108,11 +113,7 @@ function readChanges(batch: ValidatedBatch): RecordChange[] {
   const lines = bytes.toString("utf8").slice(0, -1).split("\n");
   const header = JSON.parse(lines[0]) as unknown;
   if (!isDeepStrictEqual(header, batch.header)) throw new Error("Roaming batch header changed after validation");
-  return lines.slice(1).map(line => {
-    const record: unknown = JSON.parse(line);
-    assertRecordChange(record, batch.header.storeKey);
-    return record;
-  });
+  return lines.slice(1).map(line => batchRecord(JSON.parse(line), batch.header.storeKey));
 }
 
 function asClock(row: ClockRow): Hlc {
@@ -496,13 +497,24 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
     const receivingOnHub = !unassignedTarget && meta.machine_id === options.hubMachine;
     const peer = receivingOnHub && header.senderMachine !== options.hubMachine ? header.senderMachine : null;
     const skipped: RowSkipCounts = { relayed: 0, home: 0, unauthorized: 0 };
-    const applicable = changes.filter(change => {
+    let relaySource: ReturnType<Db["prepare"]> | undefined;
+    const applicable: RecordChange[] = [];
+    for (const change of changes) {
+      if ("relayedChangeId" in change) {
+        if (peer === null) throw new Error("Unexpected relayed roaming record");
+        relaySource ??= db.prepare("SELECT origin_machine, entity FROM roam_changes WHERE change_id = ?");
+        const source = relaySource.get(change.relayedChangeId) as { origin_machine: MachineId; entity: Entity } | undefined;
+        if (!source) throw new MissingRelayProofError();
+        if (peerRowSkip(peer, source.origin_machine, source.entity) !== "relayed") throw new Error("Unproved relayed roaming row: change belongs to the sender");
+        skipped.relayed++;
+        continue;
+      }
       const skip = peer !== null ? peerRowSkip(peer, change.clock.machine, change.entity)
         : receivingOnHub && change.entity === "session_homes" ? "home" : null;
-      if (skip) { skipped[skip]++; return false; }
+      if (skip) { skipped[skip]++; continue; }
       assertAuthorAndClock(change, header.senderMachine, options);
-      return true;
-    });
+      applicable.push(change);
+    }
     const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
       .get(header.senderMachine, header.senderStream) as { last_seq: number } | undefined;
     if ((cursor?.last_seq ?? 0) !== header.after) throw new CursorMismatchError();

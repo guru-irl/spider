@@ -891,7 +891,7 @@
           "id": "b-navigation-list",
           "file": "main.js",
           "anchor": "const list = filterTopLevelAgents(snapshot.agents, snapshot.terminals, p.labelContract);",
-          "replacement": "const paneNavigation = paneIndex ? this.spiderProjectNavigation(snapshot, paneIndex, input.focus, now) : null;\n    if (paneNavigation) {\n      // Publish only the home hints that survived presentation and inventory matching.\n      const homes = paneNavigation.list.flatMap(a => a.navigation?.groupMachine ? [[a.address, a.navigation.groupMachine]] : []);\n      paneNavigation.leftoverHomes = homes.length ? Object.fromEntries(homes.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : null;\n      snapshot.paneNavigation = paneNavigation;\n    }\n    /* spider-look:b-native-list-fallback */const list = paneNavigation?.list ?? filterTopLevelAgents(snapshot.agents, snapshot.terminals, p.labelContract);"
+          "replacement": "const paneNavigation = paneIndex ? this.spiderProjectNavigation(snapshot, paneIndex, input.focus, now) : null;\n    if (paneNavigation) {\n      // Publish only the home hints that survived presentation and inventory matching, including a leftover whose row yielded to its session's own pane.\n      const homes = paneNavigation.list.flatMap(a => [...(a.navigation?.groupMachine ? [[a.address, a.navigation.groupMachine]] : []),\n        ...(a.navigation?.leftoverHomes ?? []).map(home => [home.address, home.machine])]);\n      paneNavigation.leftoverHomes = homes.length ? Object.fromEntries(homes.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : null;\n      snapshot.paneNavigation = paneNavigation;\n    }\n    /* spider-look:b-native-list-fallback */const list = paneNavigation?.list ?? filterTopLevelAgents(snapshot.agents, snapshot.terminals, p.labelContract);"
         },
         {
           "id": "b-navigation-collapse",
@@ -1180,7 +1180,7 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "8e708d7caaedf324198d735235706cf98614625a789b2dcf054ebdab88c3393b",
+      "recordsHash": "bb878ff4bf715c9b1825b2973b928bd3f2b738e70efa718b08b9135f4ddcf811",
       "inputHashes": {
         "agents/main.js": "c0f9cd54fe81156375c8e3b83b3e3426defb45b6234aaea55651609ed73a3744",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1203,7 +1203,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "53c04bd093ab1d7c20ca11d15fbafeff1603379aa8f2fb62700bc503e2eee931",
+        "agents/main.js": "82be9c6a1e1042140bc1a1295766c6581222e2283e909673f5b66ac843d7ac5c",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "4f034fb7375a7f920758b31893799b4c52dcafd81ff147f4860d7022d50c3400",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

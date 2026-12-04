@@ -281,6 +281,7 @@ function presentedNavigation(snapshot) {
       generation, presentationId: p?.id ?? null, expectedRevision: p?.revision ?? null,
       terminal: row.execution?.address ?? row.displayTerminal, pane: paneId, space: row.space, tab: row.tab, name: row.name, path: row.cwd,
       status: row.status, machine: row.machine, ...(row.groupMachine ? { groupMachine: row.groupMachine } : {}),
+      ...(row.leftoverHomes ? { leftoverHomes: row.leftoverHomes } : {}),
       retained: row.kind === 'subagent' && ['done', 'failed', 'cancelled'].includes(row.status), action,
       disabledReason: row.unavailableReason === 'not-in-hc' ? 'Not in an hc terminal' : row.unavailableReason || (!action ? 'Owning session unavailable' : undefined) };
     targets.push(target);

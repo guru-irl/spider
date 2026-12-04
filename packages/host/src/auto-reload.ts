@@ -1,6 +1,9 @@
-import { closeSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { paths } from "@spider/db-core";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import type { LoadedBundle } from "./build-id.js";
 import type { InteractiveReloadActivity } from "./reload-activity.js";
@@ -17,8 +20,9 @@ function buildKey(identity: Readonly<BuildIdentity>): string {
   return `${identity.sha}${identity.dirty ? "-dirty" : ""}@${identity.builtAt} v${identity.version}`;
 }
 
-function readBuild(url: string): BuildIdentity | null {
-  const fd = openSync(new URL(url), "r");
+function readBuild(url: string, box = false): BuildIdentity | null {
+  const file = new URL(url);
+  const fd = box ? openBoxFile(file).fd : openSync(file, "r");
   try {
     const line = Buffer.alloc(4096);
     let used = 0;
@@ -32,16 +36,103 @@ function readBuild(url: string): BuildIdentity | null {
   }
 }
 
-function readReadyBuild(url: string): BuildIdentity | null {
-  const first = readBuild(url);
+function readReadyBuild(url: string, box = false): BuildIdentity | null {
+  const first = readBuild(url, box);
   if (!first) return null;
   const stampUrl = new URL(url);
   stampUrl.search = "";
   stampUrl.hash = "";
   stampUrl.pathname += ".ready";
-  const stamp = readBuild(stampUrl.href);
-  const current = readBuild(url);
+  const stamp = readBuild(stampUrl.href, box);
+  const current = readBuild(url, box);
   return stamp && current && buildKey(first) === buildKey(stamp) && buildKey(first) === buildKey(current) ? current : null;
+}
+
+type BoxBundle = { file: string; prefix: string };
+type ReloadTarget = { key: string; identity: BuildIdentity };
+
+function releasePrefix(release: string): string | undefined {
+  if (!isAbsolute(release) || resolve(release) !== release) return;
+  // Provision installs each archive under its SHA-256, inside one npm prefix.
+  return /^(\/.+)\/spider-releases\/[a-f0-9]{64}\/node_modules\/@guru-irl\/spider$/.exec(release)?.[1];
+}
+
+function loadedBoxBundle(url: string): BoxBundle | undefined {
+  const parsed = new URL(url);
+  if (parsed.protocol !== "file:") return;
+  const file = fileURLToPath(parsed);
+  const release = dirname(dirname(file));
+  const prefix = releasePrefix(release);
+  if (prefix && file === join(release, "dist", "extension.js")) return { file, prefix };
+}
+
+function boxDirectory(path: string): boolean {
+  if (!isAbsolute(path) || resolve(path) !== path || realpathSync(path) !== path) return false;
+  const uid = process.getuid?.();
+  if (uid === undefined) return false;
+  // A private directory can protect descendants, but not a writable ancestor.
+  const chain = [path];
+  for (let parent = dirname(path); parent !== chain.at(-1); parent = dirname(parent)) chain.push(parent);
+  let protectedPath = false;
+  for (const component of chain.reverse()) {
+    const stat = lstatSync(component);
+    if (!stat.isDirectory() || (stat.uid !== uid && stat.uid !== 0) || (!protectedPath && (stat.mode & 0o022))) return false;
+    if (stat.uid === uid && (stat.mode & 0o077) === 0) protectedPath = true;
+  }
+  return true;
+}
+
+function openBoxFile(path: string | URL, privateMode = false) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 ||
+        (privateMode ? (stat.mode & 0o7777) !== 0o600 : (stat.mode & 0o7022) !== 0)) throw new Error("Unsafe box release file");
+    return { fd, stat };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function readBoxText(file: string, limit: number): string | undefined {
+  if (!boxDirectory(dirname(file))) return;
+  const { fd, stat } = openBoxFile(file, true);
+  try {
+    if (stat.size > limit) return;
+    const bytes = Buffer.alloc(stat.size + 1);
+    let count = 0;
+    while (count < bytes.length) {
+      const read = readSync(fd, bytes, count, bytes.length - count, count);
+      if (!read) break;
+      count += read;
+    }
+    const after = fstatSync(fd);
+    if (count !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) return;
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function boxKey(file: string, identity: Readonly<BuildIdentity>): string {
+  return JSON.stringify([file, buildKey(identity)]);
+}
+
+function readBoxTarget(loaded: BoxBundle): ReloadTarget | undefined {
+  const pointer = readBoxText(join(paths.globalRoot, "roam", "active-release.json"), 4096);
+  if (pointer === undefined) return;
+  const release: unknown = JSON.parse(pointer);
+  if (typeof release !== "string" || releasePrefix(release) !== loaded.prefix) return;
+  const file = join(release, "dist", "extension.js");
+  if (file === loaded.file || !boxDirectory(dirname(file))) return;
+  const shim = readBoxText(join(getAgentDir(), "extensions", "spider.ts"), 64 * 1024);
+  if (!shim?.startsWith("// spider STABLE shim, generated from scripts/extension-shim.mjs.\n")) return;
+  // Check the generated declaration without requiring the rest of the shim to match this release's template.
+  const declarations = shim.split("\n").filter(line => line.startsWith("  const bundle = "));
+  if (declarations.length !== 1 || declarations[0] !== `  const bundle = ${JSON.stringify(file)};`) return;
+  const identity = readReadyBuild(pathToFileURL(file).href, true);
+  if (identity) return { key: boxKey(file, identity), identity };
 }
 
 export function registerAutoReload(
@@ -81,13 +172,25 @@ export function registerAutoReload(
   const global = globalThis as Record<symbol, unknown>;
   const shared = (global[key] ??= { attempted: new Set<string>() }) as {
     attempted: Set<string>;
-    notice?: { key: string; identity: BuildIdentity };
+    notice?: ReloadTarget;
     active?: { stop: () => void };
+    box?: { loadedFile: string; attempted: Set<string> };
+  };
+  const box = loadedBoxBundle(bundle.url);
+  const boxState = box ? (shared.box ??= { loadedFile: box.file, attempted: new Set<string>() }) : undefined;
+  const attempted = boxState?.attempted ?? shared.attempted;
+  const loadedKey = box ? boxKey(box.file, bundle.identity) : buildKey(bundle.identity);
+  const readTarget = (): ReloadTarget | undefined => {
+    if (box) return readBoxTarget(box);
+    const identity = readReadyBuild(bundle.url);
+    if (!identity) return;
+    const key = buildKey(identity);
+    if (key !== loadedKey) return { key, identity };
   };
   let timer: ReturnType<typeof setInterval> | undefined;
   let stopInput: (() => void) | undefined;
   let previous: string | undefined;
-  let pending: { key: string; identity: BuildIdentity; token: string } | undefined;
+  let pending: ReloadTarget & { token: string } | undefined;
   let lastActivity = Date.now();
   const activity = () => { lastActivity = Date.now(); };
   const eligible = (ctx: ExtensionContext) =>
@@ -126,11 +229,10 @@ export function registerAutoReload(
       }
       if (target) {
         try {
-          const installed = readReadyBuild(bundle.url);
-          if (!installed || buildKey(installed) !== target.key) { previous = undefined; return; }
+          if (readTarget()?.key !== target.key) { previous = undefined; return; }
         } catch { previous = undefined; return; }
-        if (shared.attempted.has(target.key)) return;
-        shared.attempted.add(target.key);
+        if (attempted.has(target.key)) return;
+        attempted.add(target.key);
         shared.notice = target;
       }
       try {
@@ -164,10 +266,16 @@ export function registerAutoReload(
     stop();
     shared.active?.stop();
     activity();
+    // Only a different loaded release proves the switch happened. The command
+    // may fail, or the shim may change between the final check and Pi loading it.
+    if (box && boxState && boxState.loadedFile !== box.file) {
+      boxState.loadedFile = box.file;
+      attempted.clear();
+    }
     if (event.reason === "reload" && shared.notice) {
       const notice = shared.notice;
       shared.notice = undefined;
-      if (eligible(ctx) && buildKey(bundle.identity) === notice.key) {
+      if (eligible(ctx) && loadedKey === notice.key) {
         ctx.ui.notify(`Spider updated to ${notice.identity.sha.slice(0, 7)}.`, "info");
       }
     }
@@ -178,13 +286,13 @@ export function registerAutoReload(
     timer = setInterval(() => {
       try {
         if (!admitted() || !enabled(ctx.cwd)) { previous = undefined; return; }
-        const installed = readReadyBuild(bundle.url);
-        if (!installed || buildKey(installed) === buildKey(bundle.identity)) { previous = undefined; return; }
-        const key = buildKey(installed);
+        const target = readTarget();
+        if (!target) { previous = undefined; return; }
+        const { key } = target;
         const confirmed = key === previous;
         previous = key;
-        if (confirmed && !shared.attempted.has(key) && !pending && ready(ctx)) {
-          pending = { key, identity: installed, token: randomUUID() };
+        if (confirmed && !attempted.has(key) && !pending && ready(ctx)) {
+          pending = { ...target, token: randomUUID() };
           try { pi.sendUserMessage(`/spider-reload ${AUTO_RELOAD_ARG}${pending.token}`, { expandPromptTemplates: true }); }
           catch { pending = undefined; }
         }

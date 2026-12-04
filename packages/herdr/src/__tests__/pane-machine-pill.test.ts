@@ -212,7 +212,8 @@ test('a qualified terminal ignores the shared home hint', ({ onTestFinished }) =
   const address = 'box-1.invalid/t1';
   const feedback = new Map<string, unknown>([['spider.leftover-homes', { at: now, byAddress: { [address]: 'box-2.invalid' } }]]);
   const root = render('0.1.18', { p: { terminal: address, program: pi }, labels: {}, presentations: [], feedback });
-  expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['Machine unavailable']);
+  // Its own address names the machine; the hint for that address is never read.
+  expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['box-1.invalid']);
 });
 
 test('an active move and pending feedback both take precedence over a fresh home', ({ onTestFinished }) => {

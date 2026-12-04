@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
+import { peerRowSkip } from "./row-authority";
 import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit } from "./scoped-codec";
 import {
   portableEnvelope, readScopedStoreIdentity, scopedChangeDigest, scopedHomeDigest, scopedParentRun, scopedRunRoots, type ScopedLedgerRow,
@@ -58,7 +59,7 @@ function encodedHeader(header: BatchHeader): Buffer { return Buffer.from(`${JSON
 
 export async function exportBatch(
   db: Db,
-  request: { after: number; targetBytes: number; batchId: string },
+  request: { after: number; targetBytes: number; batchId: string; relayRefs?: true },
   policy: ExportPolicy,
 ): Promise<BatchArtifact> {
   if (!Number.isSafeInteger(request.after) || request.after < 0 || !Number.isSafeInteger(request.targetBytes) ||
@@ -86,11 +87,13 @@ export async function exportBatch(
     const rows = changeRows(db, meta.store_key, "seq > ?").iterate(request.after) as IterableIterator<ChangeRow>;
     for (const row of rows) {
       if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
-      const { record, cache } = project(row, sender, policy);
+      const { record, cache } = request.relayRefs === true && peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed"
+        ? { record: { seq: row.seq, relayedChangeId: row.change_id }, cache: null }
+        : project(row, sender, policy);
       const line = Buffer.from(`${JSON.stringify(record)}\n`);
       const singleton: BatchHeader = { ...header, after: row.seq - 1, through: row.seq, count: 1 };
       if (encodedHeader(singleton).length + line.length > HARD_BATCH_BYTES) {
-        throw new Error(`Roaming row ${record.entity}/${record.rowKey} exceeds the hard wire limit`);
+        throw new Error(`Roaming row ${row.entity}/${row.row_key} exceeds the hard wire limit`);
       }
       const next: BatchHeader = { ...header, through: row.seq, count: records.length + 1 };
       const size = encodedHeader(next).length + recordBytes + line.length;

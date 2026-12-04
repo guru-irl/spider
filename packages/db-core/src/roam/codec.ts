@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { DESCRIPTORS } from "./descriptors";
 import { assertHlc, validUnicode } from "./hlc";
 import { peerRowSkip } from "./row-authority";
-import type { BatchArtifact, BatchHeader, Entity, JsonObject, RecordChange, Scope, StoreKey, ValidatedBatch } from "./types";
+import type { BatchArtifact, BatchHeader, BatchRecord, Entity, JsonObject, RecordChange, Scope, StoreKey, ValidatedBatch } from "./types";
 
 export const HARD_BATCH_BYTES: number = 16 * 1024 * 1024;
 const MAX_SKEW_MS = 5 * 60 * 1000;
@@ -203,6 +203,17 @@ export function assertRecordChange(value: unknown, key: StoreKey): asserts value
   }
 }
 
+export function batchRecord(value: unknown, key: StoreKey): BatchRecord {
+  if (object(value) && "relayedChangeId" in value) {
+    if (!exactKeys(value, ["seq", "relayedChangeId"]) || !nonnegative(value.seq) || value.seq === 0 || !nonempty(value.relayedChangeId)) {
+      throw new Error("Invalid relayed roaming record");
+    }
+    return { seq: value.seq, relayedChangeId: value.relayedChangeId };
+  }
+  assertRecordChange(value, key);
+  return value;
+}
+
 function owned(stat: Stats, mode: number, kind: "file" | "directory"): void {
   if ((typeof process.getuid === "function" && stat.uid !== process.getuid()) ||
       (stat.mode & 0o7777) !== mode || !(kind === "file" ? stat.isFile() : stat.isDirectory())) {
@@ -286,14 +297,19 @@ export async function validateBatch(
   }
   const changes = new Set<string>();
   for (let index = 1; index < rows.length; index++) {
-    let record: unknown;
-    try { record = parseRoamJson(rows[index]); } catch { throw new Error("Invalid roaming record JSON"); }
-    assertRecordChange(record, header.storeKey);
-    if (record.seq !== header.after + index || changes.has(record.changeId)) throw new Error("Invalid roaming sequence or duplicate change");
-    const skip = expected.peerToHub && peerRowSkip(expected.senderMachine, record.clock.machine, record.entity);
-    if (!skip && record.clock.ms > expected.now && record.clock.ms - expected.now > MAX_SKEW_MS)
-      throw new Error("Remote roaming clock exceeds future skew limit");
-    changes.add(record.changeId);
+    let value: unknown;
+    try { value = parseRoamJson(rows[index]); } catch { throw new Error("Invalid roaming record JSON"); }
+    const record = batchRecord(value, header.storeKey);
+    const id = "relayedChangeId" in record ? record.relayedChangeId : record.changeId;
+    if (record.seq !== header.after + index || changes.has(id)) throw new Error("Invalid roaming sequence or duplicate change");
+    if ("relayedChangeId" in record) {
+      if (expected.peerToHub !== true) throw new Error("Unexpected relayed roaming record");
+    } else {
+      const skip = expected.peerToHub && peerRowSkip(expected.senderMachine, record.clock.machine, record.entity);
+      if (!skip && record.clock.ms > expected.now && record.clock.ms - expected.now > MAX_SKEW_MS)
+        throw new Error("Remote roaming clock exceeds future skew limit");
+    }
+    changes.add(id);
   }
   const file = writePrivateBatch(dirname(artifact.file), bytes);
   return Object.freeze({ file, byteLength: bytes.length, sha256: artifact.sha256, header: Object.freeze({ ...header }) }) as ValidatedBatch;

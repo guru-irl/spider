@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import type { Db } from "@spider/db-core";
-import { CursorMismatchError } from "@spider/db-core/roam/apply";
+import { CursorMismatchError, MissingRelayProofError } from "@spider/db-core/roam/apply";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { assertBatchHeader, isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import type { ApplyReceipt, Home, JsonObject, StoreKey } from "@spider/db-core/roam/types";
@@ -227,12 +227,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       return result;
     }).immediate();
   }
-  function attempt(peer: Peer, direction: "pull" | "push", key: StoreKey, after: number, through?: number): PendingBatch | undefined {
+  function attempt(peer: Peer, direction: "pull" | "push", key: StoreKey, after: number, through?: number,
+    relayRefs?: "requested"): PendingBatch | undefined {
     const name = `${direction}:${key}`;
     return updatePeerState(peer, state => {
       if (state.pending[name]) return state.pending[name];
       if (through !== undefined && after >= through) return undefined;
-      return state.pending[name] = { id: randomUUID(), key, after, targetBytes: state.targetBytes, batch: null, exported: null };
+      return state.pending[name] = { id: randomUUID(), key, after, targetBytes: state.targetBytes, batch: null, exported: null,
+        ...(relayRefs && { relayRefs }) };
     });
   }
   function checkpoint<T>(peer: Peer, direction: "pull" | "push", pending: PendingBatch, change: (current: PendingBatch) => T): T {
@@ -293,17 +295,23 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     if (info.roamable === false && key.startsWith("worktree:") && Array.isArray(info.sessions) && info.sessions.every(id => typeof id === "string" && id.length > 0))
       throw new QuarantinedStore(info.sessions as string[]);
     if (info.roamable !== true) throw new SyncFailure(1, "Peer store is quarantined or invalid");
+    let acceptRelayRefs = config.role === "hub" && !movePriority && info.relayRefsV1 === true;
     for (;;) {
       remaining?.();
       const cursor = stores.cursor(key, peer.machineId, info.stream);
-      const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through);
+      const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through, acceptRelayRefs ? "requested" : undefined);
       if (!pending) break;
       const value = pending.exported ?? await remote(peer, "export", { storeKey: key, after: pending.after,
-        targetBytes: pending.targetBytes, batchId: pending.id }, pending.id, remaining, move);
+        targetBytes: pending.targetBytes, batchId: pending.id, ...(pending.relayRefs && { relayRefsV1: true }) }, pending.id, remaining, move);
       assertBatchHeader(value.header);
       const header = value.header;
       if (header.storeKey !== key || header.senderMachine !== peer.machineId || header.senderStream !== info.stream || header.after !== pending.after || header.batchId !== pending.id) throw new SyncFailure(1, "Conflicting export header");
       checkpoint(peer, "pull", pending, current => { current.exported ??= value; });
+      if (pending.relayRefs === "missing-proof") {
+        acceptRelayRefs = false;
+        await supersededPull(peer, pending, value, movePriority, remaining, move);
+        continue;
+      }
       const candidate = { header, file: "", sha256: object(value.artifact) ? value.artifact.sha256 as string : "", byteLength: object(value.artifact) ? value.artifact.byteLength as number : 0 };
       const currentReceipt = () => (stores as Partial<StoreAdapter>).receipt?.(key, candidate) ?? null;
       if (stores.cursor(key, peer.machineId, header.senderStream) !== pending.after && !currentReceipt()) {
@@ -335,6 +343,11 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         remaining?.(); assertNotRevoked(peer);
         try { receipt = await stores.accept(key, { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength }, exchange?.move?.beforeAccept, movePriority); }
         catch (error) {
+          if (error instanceof MissingRelayProofError && pending.relayRefs === "requested") {
+            // Commit the cleanup decision before releasing the remote snapshot. Recovery must not pull it again.
+            checkpoint(peer, "pull", pending, current => { current.relayRefs = "missing-proof"; });
+            continue;
+          }
           if (!(error instanceof CursorMismatchError) || stores.cursor(key, peer.machineId, header.senderStream) === pending.after || currentReceipt()) throw error;
           await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
         }

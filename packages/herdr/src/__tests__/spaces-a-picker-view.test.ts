@@ -165,7 +165,7 @@ it.each(['0.1.13', '0.1.16'])('%s picker retains service routing and disables st
   } finally { staleClock.mockRestore(); await stale.view.close(); }
 });
 
-it.each(['0.1.13', '0.1.16'])('%s picker never focuses a remote native pane when its feed reader fails', async version => {
+it.each(['0.1.13', '0.1.16'])('%s picker focuses only a remote agent\'s own pane in its machine space when its feed reader fails', async version => {
   const h = host({ configured: true, pickerSource: patchedPickerSource(version) });
   const address = 'box-1.invalid/t2';
   h.state.agents.push({ ...agent(address, 'remote-pane', 'Remote'), space: remoteSpace.id, tab: remoteSpace.tabs[0].id });
@@ -175,8 +175,12 @@ it.each(['0.1.13', '0.1.16'])('%s picker never focuses a remote native pane when
   try {
     await h.view.ready; for (let i = 0; i < 30; i++) await Promise.resolve();
     const native = h.view.rows().find((item: any) => item.id === `agent:${address}`);
+    expect.soft(native?.enabled).toBe(true);
     if (native?.enabled) await h.view.activate(native.id);
-    expect.soft(h.calls.filter(call => call[0] === 'run' && call[1] === 'pane.focus' && call[2].pane === 'remote-pane')).toEqual([]);
+    expect.soft(h.calls.filter(call => call[0] === 'run' && call[1] === 'pane.focus')).toEqual([['run', 'pane.focus', { pane: 'remote-pane' }]]);
+    const opens = h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes'))
+      .map(call => { try { return JSON.parse(call[2].at(-1)); } catch { return null; } }).filter(request => String(request?.op ?? '').startsWith('open'));
+    expect.soft(opens).toEqual([]);
     expect.soft(h.view.rows().find((item: any) => item.id === 'session:remote-session')).toBeDefined();
   } finally { await h.view.close(); }
 });

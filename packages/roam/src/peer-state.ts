@@ -5,6 +5,7 @@ import type { PeerObservation } from "./diagnostics";
 export interface PendingBatch {
   id: string; key: StoreKey; after: number; targetBytes: number;
   batch: BatchArtifact | null; exported: JsonObject | null;
+  relayRefs?: "requested" | "missing-proof";
 }
 export interface PeerState {
   ungathered?: import("./store-inventory").UngatheredStore[]; readablePulled?: boolean;

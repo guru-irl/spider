@@ -22,6 +22,7 @@ export interface Change {
   writerSession: string | null; writerEpoch: number | null; schema: 14; body: JsonObject | null;
 }
 export interface RecordChange extends Change { seq: number }
+export type BatchRecord = RecordChange | { seq: number; relayedChangeId: string };
 export interface BatchHeader {
   protocol: 1; schema: 14; batchId: string; senderMachine: MachineId; senderStream: string;
   storeKey: StoreKey; after: number; through: number; count: number;

@@ -92,7 +92,8 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
   const lifetime = new AbortController();
   let shutdownPromise: Promise<void> | undefined;
   // Event readiness is quick; a collection can require many sequential SSH reads.
-  const outputBudgetMs = 60000;
+  const outputBudgetMs = 60_000;
+  const lossNoticeMaxAgeMs = 3_600_000;
   const collections = new Map<JobId, { task: Promise<void>; firstIncomplete: Promise<void>; readSettled(): boolean; done: Promise<void> }>();
   const outputWarnings = new Set<JobId>();
   const recoveringNotices = new Set<JobId>();
@@ -167,7 +168,8 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
       lostOriginals.delete(address); finishedOriginals.delete(address);
     }
   }
-  const liveOriginal = (job: JournalJob): TerminalAddress | null => { const address = addressOf(job); return address && !job.uncertain && !job.originalFinish && job.phase.kind !== 'finished' && !lostOriginals.has(address) && !finishedOriginals.has(address) ? address : null; };
+  const originalEnded = (job: JournalJob) => Boolean(job.originalFinish || job.terminalExpired);
+  const liveOriginal = (job: JournalJob): TerminalAddress | null => { const address = addressOf(job); return address && !job.uncertain && !originalEnded(job) && job.phase.kind !== 'finished' && !lostOriginals.has(address) && !finishedOriginals.has(address) ? address : null; };
   async function release(job: JournalJob): Promise<void> {
     const hold = holds.get(job.id); if (hold) { clearTimeout(hold); holds.delete(job.id); }
     const observer = observers.get(job.id);
@@ -433,21 +435,46 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     await options.notifier(notice);
     job.noticeDelivered = true; await persist(); await markSettled(job);
   }
+  function recordOutputLoss(job: JournalJob, address: TerminalAddress, summary = job.output?.summary): JobFinish {
+    const finishedAt = options.clock();
+    const result = { exitCode: null, reason: 'unknown', signal: null, finishedAt };
+    // No notice remains due for an old loss.
+    if (job.notice === 'pending' && finishedAt - job.updatedAt > lossNoticeMaxAgeMs) job.notice = 'observed';
+    job.phase = { kind: 'finished', address, result };
+    job.output = { complete: false, summary: `Remote output lost: no receipt was available.${summary ? `\n${summary}` : ''}` };
+    job.outputLost = true;
+    job.updatedAt = finishedAt;
+    return result;
+  }
+  async function settleMissingOutput(job: JournalJob, address: TerminalAddress, output?: JobOutput): Promise<boolean> {
+    if (!output || output.receipt || output.complete || job.phase.kind === 'finished' || job.evidenceConflict || !originalEnded(job)) return false;
+    const result = recordOutputLoss(job, address, output.summary);
+    await persist();
+    waiter(job.id).resolve(result);
+    await deliver(job);
+    return true;
+  }
   async function collect(job: JournalJob, signal?: AbortSignal): Promise<void> {
+    if (job.outputLost) { await deliver(job); return; }
     if (journal.writer?.crashJobs?.includes(job.id)) return;
     if (job.evidenceConflict && job.output?.complete) return;
     if (job.settledMarked && job.phase.kind === 'finished' && job.output?.complete) { await deliver(job); return; }
     const address = addressOf(job); if (!address || !job.nonce) return;
     if (stopping || closed) return;
     if (collections.has(job.id)) { if (outputWarnings.has(job.id)) await settleUnavailableOutput(job, address); return; }
-    let expired = false, markIncomplete!: () => void;
+    let expired = false, budgetElapsed = false, markIncomplete!: () => void;
+    let lastIncomplete: JobOutput | undefined;
     const firstIncomplete = new Promise<void>(resolve => { markIncomplete = resolve; });
     const read = (async () => {
+      let retryMs = 100;
       while (true) {
         const output = await options.outputCollector.collect(job);
-        if (expired || output.receipt || output.complete || job.phase.kind === 'finished' || !job.originalFinish && !job.terminalExpired) return output;
+        if (expired || output.receipt || output.complete || job.phase.kind === 'finished' || !originalEnded(job)) return output;
+        lastIncomplete = output;
         markIncomplete();
-        await delay(100, undefined, { signal: lifetime.signal });
+        await delay(retryMs, undefined, { signal: lifetime.signal });
+        if (expired) return output;
+        retryMs = Math.min(retryMs * 2, 5000);
       }
     })();
     let readDone = false;
@@ -466,26 +493,36 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
           if (!(error instanceof HerdrError) || error.code !== 'output-unavailable') throw error;
           const wasRunning = await running;
           running = observable().catch(() => false);
-          if (!wasRunning && !await running) throw error;
+          if (!wasRunning && !await running) { budgetElapsed = true; throw error; }
           markIncomplete();
         }
       }
     };
     const task = Promise.race([read, boundedRead()])
-      .then(output => serial(() => applyOutput(job, output)), error => serial(async () => {
+      .then(output => serial(() => applyOutput(job, output)), error => {
         if (signal?.aborted || lifetime.signal.aborted) return;
         expired = true;
-        if (!outputWarnings.has(job.id)) {
-          outputWarnings.add(job.id);
-          report(error instanceof HerdrError && error.code === 'output-unavailable' ? new HerdrError(error.code, error.message, { jobId: job.id, machine: job.machine }) : error);
-        }
-        await settleUnavailableOutput(job, address);
-        if (job.phase.kind === 'finished' && job.output && !job.evidenceConflict) { await deliver(job); await markSettled(job); }
-      }));
-    // A timed-out read still owns this job's collection slot. Do not queue a
-    // second read behind it in the host collector; accept its eventual result.
-    const done = read.then(async output => { await task; if (expired && !stopping && !closed) await serial(() => applyOutput(job, output)); }, () => task)
-      .catch(report).finally(() => { if (collections.get(job.id)?.task === task) collections.delete(job.id); });
+        return serial(async () => {
+          if (stopping || closed) return;
+          if (budgetElapsed && await settleMissingOutput(job, address, lastIncomplete)) return;
+          if (!outputWarnings.has(job.id)) {
+            outputWarnings.add(job.id);
+            report(error instanceof HerdrError && error.code === 'output-unavailable' ? new HerdrError(error.code, error.message, { jobId: job.id, machine: job.machine }) : error);
+          }
+          await settleUnavailableOutput(job, address);
+          if (job.phase.kind === 'finished' && job.output && !job.evidenceConflict) { await deliver(job); await markSettled(job); }
+        });
+      });
+    // A timed-out read still owns this job's slot. If no read confirmed a
+    // missing receipt yet, the in-flight response can still resolve the job.
+    const done = read.then(async output => {
+      await task;
+      if (expired && !stopping && !closed) await serial(async () => {
+        if (stopping || closed) return;
+        if (budgetElapsed && await settleMissingOutput(job, address, output)) return;
+        await applyOutput(job, output);
+      });
+    }, () => task).catch(report).finally(() => { if (collections.get(job.id)?.task === task) collections.delete(job.id); });
     collections.set(job.id, { task, firstIncomplete, readSettled: () => readDone, done });
   }
   async function settleUnavailableOutput(job: JournalJob, address: TerminalAddress): Promise<void> {
@@ -495,7 +532,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     await persist();
   }
   async function applyOutput(job: JournalJob, output: JobOutput): Promise<void> {
-    if (closed) return;
+    if (closed || job.outputLost) return;
     const address = addressOf(job); if (!address) return;
     const receipt = output.receipt;
     if (job.phase.kind === 'finished' && !receipt) { await deliver(job); await markSettled(job); return; }
@@ -520,17 +557,17 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
   async function reconcileJob(job: JournalJob, signal?: AbortSignal): Promise<void> {
     if (job.phase.kind === 'launch-failed') { queueFailedCleanup(job); return; }
     const awaitingNativeFinish = job.handoffCancelled && !job.uncertain && !job.originalFinish && !job.terminalExpired;
-    if (job.settledMarked || job.phase.kind === 'finished' && job.output?.complete && !awaitingNativeFinish) { await deliver(job); queueRelease(job); return; }
+    if (job.outputLost || job.settledMarked || job.phase.kind === 'finished' && job.output?.complete && !awaitingNativeFinish) { await deliver(job); queueRelease(job); return; }
     let address = addressOf(job);
     if (!address && discovered.has(job.id)) { address = discovered.get(job.id)!; job.phase = { kind: 'disconnected', address, lastSeq: 0 }; await persist(); }
     if (address) {
       if (lostOriginals.has(address)) job.uncertain = true;
       let terminal = await waitForEvents(stream!.lookup(address), signal);
-      job.terminalExpired = false;
       if (!terminal) {
         try { terminal = await waitForEvents(options.hc.get(address), signal, 'Remote job terminal is unavailable'); }
-        catch (error) { if (error && typeof error === 'object' && 'code' in error && error.code === 'not_found') job.terminalExpired = true; else { report(error); } }
+        catch (error) { if (terminalMissing(error)) job.terminalExpired = true; else report(error); }
       }
+      if (terminal) job.terminalExpired = false;
       if (terminal && terminal.labels[HERDR_LABELS.job] === job.id && terminal.labels[HERDR_LABELS.session] === job.owner.sessionId) {
         if (terminal.state === 'finished' && !job.uncertain && (job.phase.kind !== 'finished' || job.handoffCancelled && job.phase.result.reason === 'cancelled') && !job.originalFinish) job.originalFinish = { exitCode: terminal.exitCode, reason: terminal.reason ?? 'unknown', signal: terminal.signal, finishedAt: terminal.finishedAt ?? options.clock() };
       }
@@ -559,10 +596,15 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     owner = nextOwner; store = createJobStore(options.journalRoot, nextOwner.sessionId, options.child?.id ?? options.adoptedRunId);
     journal = await store.read();
     persistedState = !options.child && !options.adoptedRunId ? undefined : JSON.stringify({ ...journal, revision: 0, updatedAt: 0 });
+    const expiredBefore = options.clock() - outputBudgetMs;
     for (const job of journal.jobs) {
       if (job.evidenceConflict && job.exitEvidence && !hasExitData(job.exitEvidence.native)) {
         job.evidenceConflict = false; delete job.exitEvidence;
       }
+      // Older journals left budget-exhausted jobs disconnected. Do not restart
+      // reads for persisted end evidence older than a full collection window.
+      if (job.phase.kind === 'disconnected' && job.nonce && originalEnded(job) && !job.output?.complete && !job.evidenceConflict && !job.settledMarked &&
+          Math.max(job.updatedAt, job.originalFinish?.finishedAt ?? 0) <= expiredBefore) recordOutputLoss(job, job.phase.address);
     }
     const previousWriterStopped = await prepareJobRecovery(journal, Boolean(options.adoptedRunId), options.callerCrashed);
     const noticeCandidates = noticeRecoveryCandidates(journal, nextOwner, previousWriterStopped);

@@ -196,7 +196,7 @@ export async function reconcileJobRecovery(journal: JobJournal, options: {
 export async function foregroundJobsStopped(journal: JobJournal, hc: HcClient): Promise<boolean> {
   if (journal.writer?.crashJobs?.length) return false;
   for (const job of journal.jobs) {
-    if (job.callerOwned || job.settledMarked || job.phase.kind === 'launch-failed') continue;
+    if (job.callerOwned || job.settledMarked || job.outputLost || job.phase.kind === 'launch-failed') continue;
     if (!('address' in job.phase)) return false;
     try { if ((await hc.get(job.phase.address)).state !== 'finished') return false; }
     catch (error) { if (!(error && typeof error === 'object' && 'code' in error && error.code === 'not_found')) throw error; }
@@ -231,7 +231,7 @@ export function createJobHandoff(options: {
     closedConsoles.add(id);
   };
   // Launch failures are returned by the tool call, so no result remains unread.
-  const settled = (journal: JobJournal) => journal.jobs.every(job => job.settledMarked && job.notice !== 'pending' || job.phase.kind === 'launch-failed' && !needsFailedCleanup(job));
+  const settled = (journal: JobJournal) => journal.jobs.every(job => (job.settledMarked || job.outputLost) && job.notice !== 'pending' || job.phase.kind === 'launch-failed' && !needsFailedCleanup(job));
   const markSettled = async (journal: JobJournal) => {
     journal.child = { ...journal.child!, ended: true, settled: true };
     journal.revision++;
@@ -264,7 +264,8 @@ export function createJobHandoff(options: {
       if (!await foregroundJobsStopped(latest, options.hc) || lifetime.signal.aborted) return;
       await closeConsoles(child.id);
     }
-    if (!settled(latest) || latest.jobs.some(job => job.notice === 'submitted')) return;
+    // A loss notice is submitted at most once and needs no acknowledgement for release.
+    if (!settled(latest) || latest.jobs.some(job => job.notice === 'submitted' && !job.outputLost)) return;
     await monitor.finishCleanup?.();
     await monitor.shutdown('reload');
     const completed = await createJobStore(options.root, options.owner.sessionId, child.id).read();

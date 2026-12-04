@@ -1158,51 +1158,8 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(glyph && call(glyph, 'size')).toEqual([14]);
   });
 
-  it(`${version}: names each space heading's machine in a square pill, but not machine headings`, async () => {
-    const test = fixture(version);
-    await test.ready();
-    test.state.set('agents.sort', 'grouped');
-    const grouped = test.view.render(test.cx);
-    const pill = byId(grouped, 'space-machine-sp-s1');
-    expect(pill?.children).toEqual(['desk-fixture']);
-    expect(pill && call(pill, 'bg')).toEqual(['#ffffff14']);
-    expect(pill && call(pill, 'rounded')).toEqual([0]);
-    expect(byId(grouped, 'sp-s1')!.children.flatMap(all)).toContain(pill);
-    expect(all(grouped).some(node => node.id === 'space-machine-pinned')).toBe(false);
-    test.state.set('agents.sort', 'machine');
-    expect(all(test.view.render(test.cx)).some(node => node.id?.startsWith('space-machine-'))).toBe(false);
-  });
 
-  it(`${version}: names the machine of a space that holds only parked sessions`, async () => {
-    const test = fixture(version);
-    test.spaces.push({ id: 's2', index: 2, name: 'Home', machine: null, active: false, tabs: [] });
-    test.spaces.push({ id: 'remote-space', index: 3, name: 'Remote', machine: 'box-1.invalid', active: false, tabs: [] } as any);
-    test.targets.push(
-      { id: 'session:home', kind: 'agent', ownerId: null, sessionId: 'home', terminal: 'local', pane: null, space: 's2', tab: 'tab', name: 'Parked', status: 'idle', machine: null, retained: false, action: null },
-      { id: 'session:away', kind: 'agent', ownerId: null, sessionId: 'away', terminal: 'box-1.invalid/parked', pane: null, space: 'remote-space', tab: 'tab', name: 'Away', status: 'idle', machine: 'box-1.invalid', retained: false, action: null },
-    );
-    await test.ready();
-    test.state.set('agents.sort', 'grouped');
-    const root = test.view.render(test.cx);
-    expect(byId(root, 'parked-session:home')).toBeDefined();
-    expect(byId(root, 'space-machine-sp-s2')?.children).toEqual(['desk-fixture']);
-    expect(byId(root, 'space-machine-sp-remote-space')?.children).toEqual(['box-1.invalid']);
-  });
 
-  it(`${version}: names an agent without its space shape in the by-machine view`, async () => {
-    const test = fixture(version);
-    await test.ready();
-    const shapes = (sort: string) => {
-      test.state.set('agents.sort', sort);
-      const row = byId(test.view.render(test.cx), 'ag-local');
-      return { row, shapes: row ? row.children.flatMap(all).filter(node => node.svg?.startsWith('mods/spider-agents/space-')).length : -1 };
-    };
-    const byMachine = shapes('machine');
-    expect(byMachine.row).toBeDefined();
-    expect(byMachine.shapes).toBe(0);
-    expect(byMachine.row!.children.flatMap(all).flatMap(node => node.children).filter(value => typeof value === 'string')).not.toContain('Work');
-    expect(shapes('priority').shapes).toBe(1);
-  });
 
   it(`${version}: restores all folded space pills and blocked native child attention`, async () => {
     const test = fixture(version);
@@ -1559,25 +1516,6 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(test.commands.filter(([name]) => name === 'space.move' || name === 'space.new')).toEqual([]);
   });
 
-  it(`${version}: leaves an agent's machine to its space heading's pill unless the agent runs elsewhere`, async () => {
-    const machineText = (test: ReturnType<typeof fixture>, sort: string, id: string) => {
-      test.state.set('agents.sort', sort);
-      const row = byId(test.view.render(test.cx), id);
-      return row ? row.children.flatMap(all).flatMap(node => node.children).filter(value => value === 'box-1.invalid').length : -1;
-    };
-    const remote = fixture(version);
-    Object.assign(remote.nativeAgents[0], { space: 'remote-space', space_name: 'Remote' });
-    remote.spaces.push({ id: 'remote-space', index: 2, name: 'Remote', machine: 'box-1.invalid', active: false, tabs: [] } as any);
-    await remote.ready();
-    expect(machineText(remote, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(0);
-    expect(machineText(remote, 'priority', 'ag-box-1.invalid/unpinned')).toBe(1);
-    // The pinned group's heading has no pill, so a pinned row still names its machine.
-    expect(machineText(remote, 'grouped', 'ag-box-1.invalid/pinned')).toBe(1);
-    // An agent in a space on this computer runs elsewhere, so its row keeps the machine.
-    const elsewhere = fixture(version);
-    await elsewhere.ready();
-    expect(machineText(elsewhere, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(1);
-  });
 
   it(`${version}: disables a disconnected remote pane but keeps a local proxy selectable`, async () => {
     const test = fixture(version);
@@ -2282,6 +2220,89 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
   });
 }
 
+
+// Sidebar machine pills and names: every release, including the one in use (0.1.18).
+for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+  it(`${version}: names each space heading's machine in a square pill, but not machine headings`, async () => {
+    const test = fixture(version);
+    await test.ready();
+    test.state.set('agents.sort', 'grouped');
+    const grouped = test.view.render(test.cx);
+    const pill = byId(grouped, 'space-machine-sp-s1');
+    expect(pill?.children).toEqual(['desk-fixture']);
+    expect(pill && call(pill, 'bg')).toEqual(['#ffffff14']);
+    expect(pill && call(pill, 'rounded')).toEqual([0]);
+    expect(byId(grouped, 'sp-s1')!.children.flatMap(all)).toContain(pill);
+    expect(all(grouped).some(node => node.id === 'space-machine-pinned')).toBe(false);
+    test.state.set('agents.sort', 'machine');
+    expect(all(test.view.render(test.cx)).some(node => node.id?.startsWith('space-machine-'))).toBe(false);
+  });
+  it(`${version}: names the machine of a space that holds only parked sessions`, async () => {
+    const test = fixture(version);
+    test.spaces.push({ id: 's2', index: 2, name: 'Home', machine: null, active: false, tabs: [] });
+    test.spaces.push({ id: 'remote-space', index: 3, name: 'Remote', machine: 'box-1.invalid', active: false, tabs: [] } as any);
+    test.targets.push(
+      { id: 'session:home', kind: 'agent', ownerId: null, sessionId: 'home', terminal: 'local', pane: null, space: 's2', tab: 'tab', name: 'Parked', status: 'idle', machine: null, retained: false, action: null },
+      { id: 'session:away', kind: 'agent', ownerId: null, sessionId: 'away', terminal: 'box-1.invalid/parked', pane: null, space: 'remote-space', tab: 'tab', name: 'Away', status: 'idle', machine: 'box-1.invalid', retained: false, action: null },
+    );
+    await test.ready();
+    test.state.set('agents.sort', 'grouped');
+    const root = test.view.render(test.cx);
+    expect(byId(root, 'parked-session:home')).toBeDefined();
+    expect(byId(root, 'space-machine-sp-s2')?.children).toEqual(['desk-fixture']);
+    expect(byId(root, 'space-machine-sp-remote-space')?.children).toEqual(['box-1.invalid']);
+  });
+  it(`${version}: names an agent without its space shape in the by-machine view`, async () => {
+    const test = fixture(version);
+    await test.ready();
+    const shapes = (sort: string) => {
+      test.state.set('agents.sort', sort);
+      const row = byId(test.view.render(test.cx), 'ag-local');
+      return { row, shapes: row ? row.children.flatMap(all).filter(node => node.svg?.startsWith('mods/spider-agents/space-')).length : -1 };
+    };
+    const byMachine = shapes('machine');
+    expect(byMachine.row).toBeDefined();
+    expect(byMachine.shapes).toBe(0);
+    expect(byMachine.row!.children.flatMap(all).flatMap(node => node.children).filter(value => typeof value === 'string')).not.toContain('Work');
+    expect(shapes('priority').shapes).toBe(1);
+  });
+  it(`${version}: leaves an agent's machine to its space heading's pill unless the agent runs elsewhere`, async () => {
+    const machineText = (test: ReturnType<typeof fixture>, sort: string, id: string) => {
+      test.state.set('agents.sort', sort);
+      const row = byId(test.view.render(test.cx), id);
+      return row ? row.children.flatMap(all).flatMap(node => node.children).filter(value => value === 'box-1.invalid').length : -1;
+    };
+    const remote = fixture(version);
+    Object.assign(remote.nativeAgents[0], { space: 'remote-space', space_name: 'Remote' });
+    remote.spaces.push({ id: 'remote-space', index: 2, name: 'Remote', machine: 'box-1.invalid', active: false, tabs: [] } as any);
+    await remote.ready();
+    expect(machineText(remote, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(0);
+    expect(machineText(remote, 'priority', 'ag-box-1.invalid/unpinned')).toBe(1);
+    // The pinned group's heading has no pill, so a pinned row still names its machine.
+    expect(machineText(remote, 'grouped', 'ag-box-1.invalid/pinned')).toBe(1);
+    // An agent in a space on this computer runs elsewhere, so its row keeps the machine.
+    const elsewhere = fixture(version);
+    await elsewhere.ready();
+    expect(machineText(elsewhere, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(1);
+  });
+}
+
+it(`0.1.18 with Spaces B: leaves an agent's machine to its space heading's pill unless the agent runs elsewhere`, async () => {
+  const machineText = (test: ReturnType<typeof fixture>, sort: string, id: string) => {
+    test.state.set('agents.sort', sort);
+    const row = byId(test.view.render(test.cx), id);
+    return row ? row.children.flatMap(all).flatMap(node => node.children).filter(value => value === 'box-1.invalid').length : -1;
+  };
+  const remote = fixture('0.1.18', { presented: true });
+  Object.assign(remote.nativeAgents[0], { space: 'remote-space', space_name: 'Remote' });
+  remote.spaces.push({ id: 'remote-space', index: 2, name: 'Remote', machine: 'box-1.invalid', active: false, tabs: [] } as any);
+  await remote.ready();
+  expect(machineText(remote, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(0);
+  expect(machineText(remote, 'priority', 'ag-box-1.invalid/unpinned')).toBe(1);
+  const elsewhere = fixture('0.1.18', { presented: true });
+  await elsewhere.ready();
+  expect(machineText(elsewhere, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(1);
+});
 
 it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and opens an Unplaced agent through labels without a waiting tab', async version => {
   const h = fixture(version, { presented: true, feedRoot: true, ports: { projectNavigation: navigation.projectNavigation } }); await h.ready();

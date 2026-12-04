@@ -22,15 +22,19 @@ const SELECT_HOMES = `SELECT homes.session_id, homes.machine_id, homes.state, ho
 type SessionHome = PaneSessionHomeHints[string];
 type HomeRow = { session_id: unknown; machine_id: unknown; state: unknown; destination: unknown };
 
+function normalizeAlias(alias: string): string {
+  return alias.toLowerCase().replace(/\.$/, '');
+}
+
 // machineAliases throws for a row without a host, or without a target and via. Such a
 // row must not discard every hint, and it still counts by name toward ambiguity.
 function rowAliases(row: Record<string, unknown>): string[] {
   try { return machineAliases(row); }
-  catch { return typeof row.name === 'string' && row.name ? [row.name.toLowerCase().replace(/\.$/, '')] : []; }
+  catch { return typeof row.name === 'string' && row.name ? [normalizeAlias(row.name)] : []; }
 }
 
 function displayHome(alias: string, localCoreId: CoreId, machines: readonly Record<string, unknown>[], choices: readonly MachineChoice[]): SessionHome | undefined {
-  const key = alias.toLowerCase().replace(/\.$/, '');
+  const key = normalizeAlias(alias);
   const matches = machines.filter(row => rowAliases(row).includes(key));
   if (matches.length !== 1) return;
   const [row] = matches;
@@ -49,6 +53,13 @@ export function readPaneSessionHomes(root: string, localCoreId: CoreId, machines
     const config = readLocalRoamIdentity(root, assertTestConfigPath);
     // The parser requires box peers to be empty; the empty-list check also refuses them.
     if (config.role !== 'hub' || config.machineId !== config.hubMachineId || !config.peers.length) return;
+    const seenAliases = new Set<string>();
+    const collidingAliases = new Set<string>();
+    for (const peer of config.peers) {
+      const key = normalizeAlias(peer.alias);
+      if (seenAliases.has(key)) collidingAliases.add(key);
+      seenAliases.add(key);
+    }
     const db = openDbReadOnly(join(root, 'spider.db'), { busyTimeoutMs: 0 });
     if (!db) return;
     try {
@@ -58,7 +69,7 @@ export function readPaneSessionHomes(root: string, localCoreId: CoreId, machines
         if (row.state !== 'running' || row.destination !== null || typeof row.machine_id !== 'string' || row.machine_id === config.machineId) continue;
         if (!routes.has(row.machine_id)) {
           const alias = enrolledPeerAlias(config, row.machine_id);
-          routes.set(row.machine_id, alias === undefined ? undefined : displayHome(alias, localCoreId, machines, choices));
+          routes.set(row.machine_id, alias === undefined || collidingAliases.has(normalizeAlias(alias)) ? undefined : displayHome(alias, localCoreId, machines, choices));
         }
         const home = routes.get(row.machine_id);
         if (!home) continue;

@@ -25,7 +25,7 @@ const sid = (n: number) => `00000000-0000-7000-8000-${String(n).padStart(12, '0'
 const remote = { name: 'display.invalid', host: 'enrolled.invalid', target: 'display.invalid', via: false, aliases: ['enrolled.invalid'], id: 'core-display', state: 'connected' };
 const expected = { [sid(0)]: { machine: 'display.invalid', coreId: 'core-display' } };
 
-function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, options: { dbMachine?: string; storeKey?: string; peerRole?: boolean; configured?: boolean; peerAlias?: string } = {}) {
+function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, options: { dbMachine?: string; storeKey?: string; peerRole?: boolean; configured?: boolean; peerAlias?: string; otherAlias?: string; thirdAlias?: string } = {}) {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-session-homes');
   mkdirSync(base, { recursive: true });
   const root = realpathSync(mkdtempSync(join(base, 'case-')));
@@ -47,7 +47,7 @@ function fixture(onTestFinished: (cleanup: () => void | Promise<void>) => void, 
   const configFile = join(roam, 'config.json'), identityFile = join(roam, 'machine.json');
   const peerConfig = (machineId: string, alias: string) => ({ machineId, alias, node: '/fake/node', pi: '/fake/pi', cli: '/fake/cli', core: '/fake/hc', globalRoot: '/fake/state' });
   const identity = { enabled: true, role: options.peerRole ? 'box' : 'hub', machineId: hub, hubMachineId: options.peerRole ? other : hub, coreUnit: 'herdr.service',
-    peers: options.peerRole ? [] : [peerConfig(peer, options.peerAlias ?? 'enrolled.invalid'), peerConfig(other, 'other.invalid')] };
+    peers: options.peerRole ? [] : [peerConfig(peer, options.peerAlias ?? 'enrolled.invalid'), peerConfig(other, options.otherAlias ?? 'other.invalid'), ...(options.thirdAlias ? [peerConfig(unknown, options.thirdAlias)] : [])] };
   publish(configFile, identity);
   publish(identityFile, { machineId: hub });
   const file = join(root, 'spider.db');
@@ -174,6 +174,21 @@ test('normalizes an uppercase enrolled alias with a trailing dot', async ({ onTe
   f.setMachines([{ name: 'enrolled.invalid', host: 'display.invalid', target: 'display.invalid', via: false, id: 'core-display', state: 'connected' }]);
   f.put(sid(0), peer);
   expect((await f.snapshot()).sessionHomes).toEqual({ [sid(0)]: { machine: 'enrolled.invalid', coreId: 'core-display' } });
+});
+
+test.for(['ENROLLED.INVALID', 'enrolled.invalid.', 'ENROLLED.INVALID.'] as const)('omits both peers whose aliases collide after normalization: %s', async (otherAlias, { onTestFinished }) => {
+  const f = fixture(onTestFinished, { otherAlias, thirdAlias: 'distinct.invalid' });
+  f.setMachines([remote, { name: 'distinct.invalid', host: 'distinct.invalid', target: 'distinct.invalid', via: false, id: 'core-distinct', state: 'connected' }]);
+  f.put(sid(0), peer);
+  f.put(sid(1), other);
+  f.put(sid(2), unknown);
+  expect((await f.snapshot()).sessionHomes).toEqual({ [sid(2)]: { machine: 'distinct.invalid', coreId: 'core-distinct' } });
+});
+
+test('omits a home when a colliding enrolled peer has no sessions', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished, { otherAlias: 'ENROLLED.INVALID' });
+  f.put(sid(0), peer);
+  expect((await f.snapshot()).sessionHomes).toBeUndefined();
 });
 
 test('ignores a stale fence and removes a home override after a committed return', async ({ onTestFinished }) => {

@@ -65,6 +65,15 @@ test('an agent in its own pane in its machine space is listed under that machine
 test('an agent from another machine outside that machine space stays unlisted', () => {
   expect(projectNavigation(nativeRemote('s1', 'tb1')).filter(target => target.ownerId === null)).toEqual([]);
 });
+test('a local agent keeps its row when a remote pane with the same session is listed first', () => {
+  const remote = nativeRemote();
+  const local = { ...remote,
+    agents: [...remote.agents, { address: 't7', pane: 'p7', space: 's1', tab: 'tb1', title: 'Local', space_name: 'Work', status: 'idle', pinned: false, focused: false, program: { name: 'pi' } }],
+    terminals: [...remote.terminals, { address: 't7', parent: null, state: 'live', status: null, labels: { 'spider.kind': 'session', 'spider.session': 'native-1' } }],
+    panes: [...remote.panes, { pane: 'p7', terminal: 't7', tab: 'tb1', cwd: '/project' }] } as NavigationSnapshot;
+  const top = projectNavigation(local).filter(target => target.ownerId === null);
+  expect(top).toEqual([expect.objectContaining({ id: 'session:native-1', machine: null, pane: 'p7', action: { kind: 'focus', pane: 'p7' } })]);
+});
 test('a service row for the same session keeps the agent listed once without a remote focus', () => {
   const known = nativeRemote();
   const target9 = parsePaneTarget({ ...execution, terminalId: 't9', address: 'core-box/t9', sessionId: 'native-1' });

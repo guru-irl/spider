@@ -202,7 +202,7 @@ export function projectNavigation(snapshot) {
 function presentedNavigation(snapshot) {
   const service = snapshot.paneSnapshot;
   // Another machine's agent counts only from its own pane in that machine's space here.
-  const native = snapshot.agents.flatMap(agent => {
+  const facts = snapshot.agents.flatMap(agent => {
     const machine = machineOfAddress(agent.address);
     const terminal = snapshot.terminals.find(value => value.address === agent.address);
     const pane = snapshot.panes.find(value => value.terminal === agent.address);
@@ -213,6 +213,8 @@ function presentedNavigation(snapshot) {
       cwd: pane?.cwd || owner?.cwd || null, labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null,
       ...(machine === null ? {} : { machine, pane: pane.pane }) }];
   });
+  // Local facts first: the first fact for a session wins, and a remote pane must never hide a local agent.
+  const native = [...facts.filter(fact => !fact.machine), ...facts.filter(fact => fact.machine)];
   const projected = projectPanePresentations({ agents: service.rows, presentations: service.presentations, native, localCoreId: snapshot.coreId,
     localMachineName: snapshot.localMachineName ?? service.machines?.find(machine => machine.alias === null)?.label,
     includeChildren: snapshot.includeChildren, includeRetained: snapshot.includeRetained });

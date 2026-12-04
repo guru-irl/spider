@@ -199,6 +199,20 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
   });
 
+  test(`${version}: focused header closes a native pane in another machine's space`, async () => {
+    const h = renderHarness(version);
+    h.state.props = { pane: 'box-1.invalid/p9' }; h.state.labels = {};
+    h.state.pane = { ...h.state.pane, pane: 'box-1.invalid/p9', tab: 'box-1.invalid/tb2', terminal: 'box-1.invalid/t9', program: { name: 'zsh', shell: true } };
+    h.host.spaces = () => [{ id: 'box-1.invalid/s2', machine: 'box-1.invalid', active: true, tabs: [{ id: 'box-1.invalid/tb2', active: true }] }];
+    const pane = h.create('pane', 'Pane'); pane.machineSnapshot = { presentations: [], targetFacts: {} };
+    h.dispatch('park');
+    await vi.waitFor(() => expect(h.calls.filter(c => c[0] === 'notify')).toHaveLength(1));
+    h.dispatch('close');
+    await vi.waitFor(() => expect(h.calls.some(c => c[0] === 'run' || c[0] === 'overlay')).toBe(true));
+    expect(h.calls.filter(c => c[0] === 'notify').map(c => c[1].title)).toEqual(["Send back works only for this computer's panes for now"]);
+    expect(h.calls.filter(c => c[0] === 'run' || c[0] === 'overlay')).toEqual([['run', 'pane.close', { pane: 'box-1.invalid/p9' }]]);
+  });
+
   test(`${version}: local pi retains the native confirmation`, () => {
     const h = renderHarness(version); h.state.pane = { ...h.state.pane, terminal: 'local-t1', program: { key: 'pi', name: 'pi', agent: true } }; h.state.labels = {};
     const pane = h.create('pane', 'Pane'); pane.machineSnapshot = { presentations: [], targetFacts: {} }; pane.hovered = true;
@@ -276,6 +290,17 @@ test('native menu close still works when the service is unavailable', async () =
   h.host.exec = async () => { throw new Error('offline'); };
   await module().routeMenuPaneCommand('close', { pane: 'pane-1', terminal: 'local-t1' }, h.host);
   expect(h.calls.filter(c => c[0] === 'run')).toEqual([['run', 'pane.close', { pane: 'pane-1' }]]);
+});
+
+test('menu close reaches a native pane in another machine\'s space; park stays local-only', async () => {
+  const h = renderHarness('0.1.13');
+  h.state.pane = { ...h.state.pane, pane: 'box-1.invalid/p9', tab: 'box-1.invalid/tb2', terminal: 'box-1.invalid/t9' }; h.state.labels = {};
+  h.host.spaces = () => [{ id: 's1', machine: null, active: false, tabs: [{ id: 'tab-1', active: true }] },
+    { id: 'box-1.invalid/s2', machine: 'box-1.invalid', active: true, tabs: [{ id: 'box-1.invalid/tb2', active: true }] }];
+  await module().routeMenuPaneCommand('close', { pane: 'box-1.invalid/p9', terminal: 'box-1.invalid/t9' }, h.host);
+  await module().routeMenuPaneCommand('park', { pane: 'box-1.invalid/p9', terminal: 'box-1.invalid/t9' }, h.host);
+  expect(h.calls.filter(c => c[0] === 'notify').map(c => c[1].title)).toEqual(["Send back works only for this computer's panes for now"]);
+  expect(h.calls.filter(c => c[0] === 'run')).toEqual([['run', 'pane.close', { pane: 'box-1.invalid/p9' }]]);
 });
 
 test('an unavailable service cannot send a proxy back natively', async () => {

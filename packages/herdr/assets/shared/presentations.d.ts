@@ -5,6 +5,8 @@ import type { PaneAgentRow, PanePresentation, PaneTarget } from '../../src/panes
 export interface NativePresentationFact {
   address: TerminalAddress; space: SpaceId | null; tab: TabId | null; name: string | null;
   isAgent: boolean; labels: Readonly<Record<string, string>>; cwd?: string | null; sessionName?: string | null;
+  /** Set only for another machine's agent whose own pane sits in that machine's space. */
+  machine?: string; pane?: string;
 }
 export interface NavigationPresentation {
   kind: 'session' | 'terminal' | 'subagent' | 'console'; presentationId: string | null;
@@ -13,6 +15,8 @@ export interface NavigationPresentation {
   execution: PaneTarget | null; displayTerminal: TerminalAddress | null; unavailableReason: string | null;
   space: SpaceId | null; tab: TabId | null; name: string; machineLabel: string; status: string;
   cwd: string | null; children: NavigationPresentation[];
+  /** The pane of a native fact from another machine's own space; the only remote pane a row may focus. */
+  nativeRemotePane?: string;
 }
 export interface PanePresentationProjectionInput {
   localMachineName?: string;

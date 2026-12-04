@@ -246,8 +246,10 @@ function presentedNavigation(snapshot) {
       cwd: pane?.cwd || owner?.cwd || null, labels: terminal?.labels ?? {}, space: space?.id ?? null, tab: pane?.tab ?? agent.tab ?? null,
       ...(machine === null ? { groupMachine: leftoverMachines.get(agent.address) } : { machine, pane: pane.pane }) }];
   });
-  // Local facts first: the first fact for a session wins, and a remote pane must never hide a local agent.
-  const native = [...facts.filter(fact => !fact.machine), ...facts.filter(fact => fact.machine)];
+  // Live local facts first: the first fact for a session wins, and a remote pane must never hide a local agent.
+  // A leftover row whose session now lives elsewhere comes last, so it never hides that session's own pane there.
+  const native = [...facts.filter(fact => !fact.machine && !fact.groupMachine), ...facts.filter(fact => fact.machine),
+    ...facts.filter(fact => !fact.machine && fact.groupMachine)];
   const projected = projectPanePresentations({ agents: service.rows, presentations: service.presentations, native, localCoreId: snapshot.coreId,
     localMachineName: snapshot.localMachineName ?? service.machines?.find(machine => machine.alias === null)?.label,
     includeChildren: snapshot.includeChildren, includeRetained: snapshot.includeRetained });

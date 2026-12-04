@@ -33,8 +33,12 @@ export async function canonicalSessionFile(file: string): Promise<string> {
 }
 export async function privateDirectory(path: string): Promise<void> {
   const parent = dirname(path); if (parent !== path) await privateDirectory(parent);
-  try { await mkdir(path, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  const info = await lstat(path); if (!info.isDirectory() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'State directories cannot be symlinks');
+  const info = await lstat(path).catch(async error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    try { await mkdir(path, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+    return lstat(path);
+  });
+  if (!info.isDirectory() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'State directories cannot be symlinks');
 }
 export async function readPrivateJson(path: string, inspect?: (handle: FileHandle) => Promise<void>, maximumBytes: number = 1024 * 1024): Promise<unknown | null> {
   let parent = dirname(path);

@@ -15,7 +15,7 @@ import { createTerminalRegistry, readPrivateJson } from '../../../../herdr/src/s
 import { parseFeed } from '../../../../herdr/assets/shared/feed.js';
 import { processStartTime } from '../../../../subagents/src/process-identity.js';
 import { createPaneSourceEffects } from '../pane-source.js';
-import { handleRemotePaneRequest, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../pane-endpoint.js';
+import { handleRemotePaneRequest, probePaneProcesses, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../pane-endpoint.js';
 
 export { stagePaneEndpointInstallation } from '../pane-installation.js';
 
@@ -64,6 +64,7 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
         try { process.kill(pid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? { kind: 'absent' as const } : { kind: 'unknown' as const }; }
         const startIdentity = processStartTime(pid); return startIdentity ? { kind: 'live' as const, startIdentity } : { kind: 'unknown' as const };
       },
+      ...(process.platform === 'darwin' ? { probeMany: probePaneProcesses } : {}),
       async readFeed(sessionId) {
         paneId(sessionId);
         const raw = await readPrivateJson(join(root, 'sessions', sessionId, 'session.json'));

@@ -51,7 +51,7 @@ main { overflow: hidden; }
 .herdr { display: grid; grid-template-columns: var(--herdr-sidebar-width) minmax(0, 1fr) var(--geo-rail); overflow: hidden;
   font: 13px/1.35 "README Mono", monospace; }
 .herdr.roaming { --herdr-sidebar-width: var(--roaming-sidebar-width); }
-.herdr, .move-outcomes { background: var(--workspace-gradient), var(--herdr-desktop); }
+.herdr, .move-outcomes { background: var(--herdr-backdrop) center / cover no-repeat; }
 .sidebar { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border-right: 1px solid var(--pane-border); }
 .brand { height: 46px; flex: none; }
 .mod-svg > svg { display: block; width: 100%; height: 100%; }

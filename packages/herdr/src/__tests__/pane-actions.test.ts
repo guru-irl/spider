@@ -278,6 +278,17 @@ test('native menu close still works when the service is unavailable', async () =
   expect(h.calls.filter(c => c[0] === 'run')).toEqual([['run', 'pane.close', { pane: 'pane-1' }]]);
 });
 
+test('menu close and park reach a native pane in another machine\'s space', async () => {
+  const h = renderHarness('0.1.13');
+  h.state.pane = { ...h.state.pane, pane: 'box-1.invalid/p9', tab: 'box-1.invalid/tb2', terminal: 'box-1.invalid/t9' }; h.state.labels = {};
+  h.host.spaces = () => [{ id: 's1', machine: null, active: false, tabs: [{ id: 'tab-1', active: true }] },
+    { id: 'box-1.invalid/s2', machine: 'box-1.invalid', active: true, tabs: [{ id: 'box-1.invalid/tb2', active: true }] }];
+  await module().routeMenuPaneCommand('close', { pane: 'box-1.invalid/p9', terminal: 'box-1.invalid/t9' }, h.host);
+  await module().routeMenuPaneCommand('park', { pane: 'box-1.invalid/p9', terminal: 'box-1.invalid/t9' }, h.host);
+  expect(h.calls.filter(c => c[0] === 'notify')).toEqual([]);
+  expect(h.calls.filter(c => c[0] === 'run')).toEqual([['run', 'pane.close', { pane: 'box-1.invalid/p9' }], ['run', 'terminal.park', { terminal: 'box-1.invalid/t9' }]]);
+});
+
 test('an unavailable service cannot send a proxy back natively', async () => {
   const h = renderHarness('0.1.13'); h.host.exec = async () => { throw new Error('offline'); };
   await module().routeMenuPaneCommand('park', { pane: 'pane-1', terminal: 'proxy-1' }, h.host);

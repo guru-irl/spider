@@ -103,7 +103,8 @@ export function paneActionPorts(host, nativeClose, nativePark) {
 export function capturePaneAction(host, paneId, snapshot) {
   const pane = host.panes().find(row => row.pane === paneId);
   if (!pane) return null;
-  const space = host.spaces().find(row => row.machine === null && row.tabs?.some(tab => tab.id === pane.tab));
+  // Any machine's space: remote space and tab ids carry their machine, so the tab picks one space.
+  const space = host.spaces().find(row => row.tabs?.some(tab => tab.id === pane.tab));
   if (!space) return null;
   const terminal = host.terminals().find(row => row.address === pane.terminal);
   const header = { address: pane.terminal ?? null, programIsAgent: Boolean(pane.program?.agent || pane.app), nativeTitle: pane.title ?? '', nativeStatus: pane.status ?? null,

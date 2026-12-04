@@ -99,6 +99,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
   const collections = new Map<JobId, { task: Promise<void>; firstIncomplete: Promise<void>; readSettled(): boolean; done: Promise<void> }>();
   const outputWarnings = new Set<JobId>();
   const oldOutputProbes = new WeakSet<JournalJob>();
+  const quietOldOutput = new WeakSet<JournalJob>();
   const recoveringNotices = new Set<JobId>();
   const unreturned = new Set<JobId>();
   let noticeRecoveryRead: Promise<() => void> | undefined;
@@ -442,20 +443,20 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     await options.notifier(notice);
     job.noticeDelivered = true; await persist(); await markSettled(job);
   }
-  function recordOutputLoss(job: JournalJob, address: TerminalAddress, summary = job.output?.summary): JobFinish {
+  function recordOutputLoss(job: JournalJob, address: TerminalAddress, probeOnce: boolean, summary = job.output?.summary): JobFinish {
     const finishedAt = options.clock();
     const result = { exitCode: null, reason: 'unknown', signal: null, finishedAt };
-    // No notice remains due for an old loss.
-    if (job.notice === 'pending' && finishedAt - lastOutputActivityAt(job) > lossNoticeMaxAgeMs) job.notice = 'observed';
+    // Only losses already old at activation are quiet on their recovery probe.
+    if (probeOnce && quietOldOutput.has(job) && job.notice === 'pending') job.notice = 'observed';
     job.phase = { kind: 'finished', address, result };
     job.output = { complete: false, summary: `Remote output lost: no receipt was available.${summary ? `\n${summary}` : ''}` };
     job.outputLost = true;
     job.updatedAt = finishedAt;
     return result;
   }
-  async function settleMissingOutput(job: JournalJob, address: TerminalAddress, output: JobOutput): Promise<boolean> {
+  async function settleMissingOutput(job: JournalJob, address: TerminalAddress, output: JobOutput, probeOnce: boolean): Promise<boolean> {
     if (output.receipt || output.complete || job.phase.kind === 'finished' || job.evidenceConflict || !originalEnded(job)) return false;
-    const result = recordOutputLoss(job, address, output.summary);
+    const result = recordOutputLoss(job, address, probeOnce, output.summary);
     await persist();
     waiter(job.id).resolve(result);
     await deliver(job);
@@ -477,8 +478,9 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
       let retryMs = 100;
       for (;;) {
         lifetime.signal.throwIfAborted();
+        const endedBefore = originalEnded(job);
         const output = await options.outputCollector.collect(job);
-        if (probeOnce || deadline.signal.aborted || output.receipt || output.complete || job.phase.kind === 'finished' || !originalEnded(job)) return output;
+        if (probeOnce || deadline.signal.aborted && endedBefore || output.receipt || output.complete || job.phase.kind === 'finished' || !originalEnded(job)) return output;
         sawIncomplete = true;
         markIncomplete();
         try { await delay(retryMs, undefined, { signal: backoffSignal }); }
@@ -520,7 +522,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
       const hadRetry = job.outputRetryAt !== undefined;
       delete job.outputRetryAt;
       // Shutdown drains this receipt to the journal but must not declare another loss.
-      if (!stopping && (probeOnce ? needsOldOutputProbe(job) : deadline.signal.aborted) && await settleMissingOutput(job, address, output)) return;
+      if (!stopping && (probeOnce ? needsOldOutputProbe(job) : deadline.signal.aborted) && await settleMissingOutput(job, address, output, probeOnce)) return;
       await applyOutput(job, output);
       if (hadRetry) await persist();
     });
@@ -622,6 +624,8 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     persistedState = !options.child && !options.adoptedRunId ? undefined : JSON.stringify({ ...journal, revision: 0, updatedAt: 0 });
     const expiredBefore = options.clock() - outputBudgetMs;
     for (const job of journal.jobs) {
+      if (job.outputRetryAt !== undefined) job.outputRetryAt = Math.min(job.outputRetryAt, options.clock() + outputRetryMs);
+      if (options.clock() - lastOutputActivityAt(job) > lossNoticeMaxAgeMs) quietOldOutput.add(job);
       if (job.evidenceConflict && job.exitEvidence && !hasExitData(job.exitEvidence.native)) {
         job.evidenceConflict = false; delete job.exitEvidence;
       }
@@ -685,8 +689,10 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
         } else if (event.type === 'finished' || event.type === 'lost' || event.type === 'restarted' || event.type === 'removed') {
           const job = journal.jobs.find(j => addressOf(j) === event.terminal);
           if (job) {
-            if (event.type === 'finished' && !job.uncertain && job.phase.kind !== 'finished') job.originalFinish = event.data;
-            else if (event.type === 'lost' || event.type === 'restarted') { job.uncertain = true; if (job.phase.kind !== 'finished') job.phase = { kind: 'disconnected', address: event.terminal, lastSeq: event.seq }; }
+            if (event.type === 'finished') {
+              delete job.outputRetryAt;
+              if (!job.uncertain && job.phase.kind !== 'finished') job.originalFinish = event.data;
+            } else if (event.type === 'lost' || event.type === 'restarted') { job.uncertain = true; if (job.phase.kind !== 'finished') job.phase = { kind: 'disconnected', address: event.terminal, lastSeq: event.seq }; }
             await collect(job);
           }
         } else if (event.type === 'snapshot' || event.type === 'missed') await reconcileAll();

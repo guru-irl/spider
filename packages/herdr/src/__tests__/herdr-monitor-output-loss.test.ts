@@ -359,3 +359,107 @@ it('backs off after receipt misses and completes with output when the receipt ap
   expect((await store.read()).jobs[0]).toMatchObject({ phase: { kind: 'finished', result: receiptFinish }, output: { complete: true, summary: 'Final output' } });
   expect(h.notices.map(notice => notice.details)).toEqual([expect.objectContaining({ jobId: id, exitCode: 23, reason: 'exited', signal: null, complete: true })]);
 });
+
+async function saveLiveJob(h: Awaited<ReturnType<typeof fixture>>) {
+  const store = await saveJob(h, now, childRun, { hasNativeFinish: false, terminalExpired: false });
+  const journal = await store.read();
+  journal.jobs[0].callerOwned = true;
+  await store.write(journal);
+  await h.hc.run({ argv: ['node'], cwd: null, on, parent: null, outliveParent: true, background: true, noNotify: true,
+    labels: { [HERDR_LABELS.job]: id, [HERDR_LABELS.session]: h.owner.sessionId, [HERDR_LABELS.machine]: on, [HERDR_LABELS.kind]: 'exec',
+      [HERDR_LABELS.ownerCore]: h.owner.terminal.coreId, [HERDR_LABELS.ownerTerminal]: h.owner.terminal.terminalId, [HERDR_LABELS.run]: childRun } });
+  return store;
+}
+
+it('N1 rereads after a pre-finish missing response arrives past the deadline', async () => {
+  const h = await fixture(), store = await saveLiveJob(h);
+  const reading = deferred(), response = deferred<JobOutput>(), noticed = deferred();
+  const notify = h.options.notifier;
+  h.options.outputCollector.collect = async () => {
+    h.reads.push(Date.now() - now);
+    if (h.reads.length === 1) { reading.resolve(); return response.promise; }
+    return finalOutput(finish.finishedAt);
+  };
+  const monitor = h.monitor({ adoptedRunId: childRun, notifier: notice => { notify(notice); noticed.resolve(); } });
+  cleanup(() => response.resolve(missingOutput));
+  const activation = monitor.activate(h.owner);
+  await Promise.race([reading.promise, activation]);
+  expect(h.reads).toEqual([0]);
+  await vi.advanceTimersByTimeAsync(10_000);
+  h.complete(`${on}/t1` as TerminalAddress);
+  await vi.advanceTimersByTimeAsync(110_000);
+  await activation;
+  await monitor.reconcile();
+  response.resolve(missingOutput);
+  await noticed.promise;
+  expect(h.reads).toEqual([0, 120_000]);
+  expect((await store.read()).jobs[0]).toMatchObject({ phase: { kind: 'finished', result: { exitCode: 23 } }, output: { complete: true } });
+  expect(h.notices.map(notice => notice.details)).toEqual([expect.objectContaining({ exitCode: 23, complete: true })]);
+});
+
+it('N2 retries promptly on a finish after an earlier read error', async () => {
+  const h = await fixture(), store = await saveLiveJob(h);
+  h.options.outputCollector.collect = async () => {
+    h.reads.push(Date.now() - now);
+    if (h.reads.length === 1) throw new HerdrError('machine-unavailable', 'Fixture offline');
+    return finalOutput(finish.finishedAt);
+  };
+  const monitor = h.monitor({ adoptedRunId: childRun });
+  await monitor.activate(h.owner);
+  await monitor.reconcile();
+  expect(h.reads).toEqual([0]);
+  vi.setSystemTime(now + 30_000);
+  h.complete(`${on}/t1` as TerminalAddress);
+  await monitor.reconcile();
+  expect(h.reads).toEqual([0, 30_000]);
+  expect((await store.read()).jobs[0]).toMatchObject({ phase: { kind: 'finished', result: { exitCode: 23 } }, output: { complete: true } });
+  expect(h.notices.map(notice => notice.details)).toEqual([expect.objectContaining({ exitCode: 23, complete: true })]);
+});
+
+it('N3 notifies for a long-running job whose terminal vanishes while watched', async () => {
+  const h = await fixture(), store = await saveJob(h, now - 2 * 3_600_000, childRun, { hasNativeFinish: false, terminalExpired: false });
+  const monitor = h.monitor({ adoptedRunId: childRun });
+  await monitor.activate(h.owner);
+  await vi.advanceTimersByTimeAsync(budget);
+  await monitor.reconcile();
+  expect((await store.read()).jobs[0]).toMatchObject({ phase: unknownExit, outputLost: true });
+  await monitor.reconcile();
+  expect(h.notices.map(notice => notice.details)).toEqual([expect.objectContaining({ jobId: id, exitCode: null, complete: false })]);
+});
+
+it('N3 keeps the notice when a recent saved loss ages during an outage', async () => {
+  const h = await fixture(), store = await saveJob(h, now - 59 * 60_000, childRun);
+  h.options.outputCollector.collect = async () => {
+    h.reads.push(Date.now() - now);
+    if (h.reads.length === 1) throw new HerdrError('machine-unavailable', 'Fixture offline');
+    return missingOutput;
+  };
+  const monitor = h.monitor({ adoptedRunId: childRun });
+  await monitor.activate(h.owner);
+  expect(h.reads).toEqual([0]);
+  vi.setSystemTime(now + 300_000);
+  await monitor.reconcile();
+  expect(h.reads).toEqual([0, 300_000]);
+  expect((await store.read()).jobs[0]).toMatchObject({ phase: unknownExit, outputLost: true });
+  expect(h.notices.map(notice => notice.details)).toEqual([expect.objectContaining({ jobId: id, exitCode: null, complete: false })]);
+});
+
+it('N4 bounds a saved future retry to five minutes even across reload', async () => {
+  const h = await fixture(), store = await saveJob(h, now - 300_000, childRun);
+  const journal = await store.read();
+  journal.jobs[0].outputRetryAt = now + 86_400_000;
+  await store.write(journal);
+  h.options.outputCollector.collect = async () => { h.reads.push(Date.now() - now); return finalOutput(now - 300_000); };
+  const first = h.monitor({ adoptedRunId: childRun });
+  await first.activate(h.owner);
+  expect(h.reads).toEqual([]);
+  await first.shutdown('reload');
+  vi.setSystemTime(now + 299_999);
+  const reloaded = h.monitor({ adoptedRunId: childRun });
+  await reloaded.activate({ ...h.owner, generation: 'reloaded' as typeof h.owner.generation });
+  expect(h.reads).toEqual([]);
+  vi.setSystemTime(now + 300_000);
+  await reloaded.reconcile();
+  expect(h.reads).toEqual([300_000]);
+  expect((await store.read()).jobs[0]).toMatchObject({ phase: { kind: 'finished', result: { exitCode: 23 } }, output: { complete: true } });
+});

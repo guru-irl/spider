@@ -15,6 +15,7 @@ import { chromium } from 'playwright';
 import { createServer } from 'vite';
 import * as panelData from '../../packages/herdr/assets/mods/spider/data.js';
 import { cleanModule, loadSidebar, modExport, stockSource } from './herdr-look.mjs';
+import { duskWallpaper } from './wallpaper.mjs';
 import { createUiModules } from '../../packages/herdr/src/__tests__/strict-mod-api.mjs';
 import { assignSpaceIdentities, identityPill } from '../../packages/herdr/assets/shared/look.js';
 import { italicName } from '../../packages/herdr/assets/shared/italic.js';
@@ -76,16 +77,13 @@ const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, mono, displa
 const color = { ...herdrTheme.colors, ...Object.fromEntries(herdrTheme.ansi.map((value, i) => [`ansi${i}`, value])) };
 const herdrVersion = '0.1.18';
 const { root: { background: gradient }, paneBackground, workBody } = look.spacesA[herdrVersion];
-// Invert the layout gradient at a clear, mid-height sidebar sample to
-// approximate the blurred desktop. The reference pixels are not embedded.
-const desktop = '#b4b4b4';
 const sidebarWidth = 232, roamingSidebarWidth = 284;
 const vars = {
   ...herdrTheme.colors, accent: '#82aaff', 'pane-border': look.pane.border.color, 'pane-gap': `${look.pane.gap}px`,
-  'pane-radius': `${look.pane.radius}px`, 'pane-bg': paneBackground, 'herdr-desktop': desktop,
+  'pane-radius': `${look.pane.radius}px`, 'pane-bg': paneBackground, 'herdr-backdrop': duskWallpaper(gradient),
   'herdr-sidebar-width': `${sidebarWidth}px`, 'roaming-sidebar-width': `${roamingSidebarWidth}px`, 'herdr-focus': color[look.pane.focus.color],
   'herdr-pane-line': `${look.pane.border.width}px`, 'herdr-focus-line': `${look.pane.focus.width}px`,
-  'herdr-work-padding': workBody.padding.map(n => `${n}px`).join(' '), 'workspace-gradient': `linear-gradient(${gradient.angle}deg, ${gradient.gradient.join(', ')})`,
+  'herdr-work-padding': workBody.padding.map(n => `${n}px`).join(' '),
 };
 const styles = `<style>@font-face{font-family:"README Mono";src:${mono}}
 @font-face{font-family:"README Display";src:${display}}
@@ -899,7 +897,8 @@ try {
     if (scenes.some(([scene]) => scene === title)) {
       assert.equal(await page.locator('.tabs').count(), 0);
       assert.deepEqual(await page.locator('[data-mod-id="spaces-list"] i').allTextContents(), spaceList.map(space => space.name));
-      assert.match(await page.locator(`[data-mod-id="spaces-list"] > [data-mod-id="space-${space.id}"]`).innerText(), /↓3$/);
+      // The git tail shows commits behind upstream; the space's machine pill follows it.
+      assert.match(await page.locator(`[data-mod-id="spaces-list"] > [data-mod-id="space-${space.id}"]`).innerText(), new RegExp(`↓3\\n${values['demo-local']}$`));
       assert.equal(await page.locator('.pane.focused .pane-controls .icon').count(), 4);
       for (const [id, count] of Object.entries(notices.counts)) {
         assert.equal(await page.locator(`[data-mod-id="rail-${id}-count"]`).innerText(), String(count));

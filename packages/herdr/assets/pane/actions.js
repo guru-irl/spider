@@ -118,6 +118,16 @@ export function capturePaneAction(host, paneId, snapshot) {
     unknownProxy: candidates.length > 0 && !verified };
 }
 
+// The pane header's closePane (look/patches.json) asks before it ends a pi session; the menu asks the same way.
+function closeFromMenu(host, ctx) {
+  const pane = host.panes().find(row => row.pane === ctx.pane.pane), args = { pane: ctx.pane.pane };
+  const session = Boolean(pane?.terminal && (pane.app === 'pi' || pane.program?.key === 'pi' || ctx.header.labels['spider.kind'] === 'session'));
+  if (!session) { host.run('pane.close', args); return; }
+  host.openOverlay({ mod: 'confirm', kind: 'dialog', width: 420, height: 190, props: {
+    title: 'Close this session?', detail: 'This ends the pi session. Its subagents keep running. Resume the same session to reconnect.',
+    command: { name: 'pane.close', args } } });
+}
+
 export async function routeMenuPaneCommand(command, target, host) {
   const first = capturePaneAction(host, target.pane, null);
   const warn = title => host.notify({ title, level: 'warning' });
@@ -135,6 +145,6 @@ export async function routeMenuPaneCommand(command, target, host) {
       ['spider.kind', 'spider.pane-id', 'spider.target-core', 'spider.target-terminal'].some(key => current.header.labels[key] !== first.header.labels[key])) {
     warn('Pane target changed'); return;
   }
-  const ports = paneActionPorts(host, ctx => host.run('pane.close', { pane: ctx.pane.pane }), ctx => host.run('terminal.park', { terminal: ctx.header.address }));
+  const ports = paneActionPorts(host, ctx => closeFromMenu(host, ctx), ctx => host.run('terminal.park', { terminal: ctx.header.address }));
   await handlePaneCommand(command, current, ports);
 }

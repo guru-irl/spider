@@ -191,6 +191,12 @@
       "file": "main.js",
       "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
       "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
+    },
+    {
+      "id": "b-new-menu-row-square",
+      "file": "main.js",
+      "anchor": ".rounded(7)",
+      "replacement": ".rounded(0)"
     }
   ],
   "agentOverrides": {

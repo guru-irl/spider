@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 import { localSpaceCreateArgs, localSpaceRows, localSpaces } from '../../assets/spaces/local.js';
-import { assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
+import { assignSpaceIdentities, spaceIconPath, threadKeylines } from '../../assets/shared/look.js';
 import { loadSpacesAFiles, loadPublishedSpacesARecipe, replaySpacesARecipe, type SpacesAPatch, type SpacesAVersion } from './spaces-a-fixture.js';
 import * as sidebarApi from '../../assets/spaces/sidebar.js';
 import { modApi } from './strict-mod-api.mjs';
@@ -97,7 +97,7 @@ const palette = { chrome: '#161618', foreground: '#ededed', muted: '#b8b8ba', di
   hover: '#262628', selected: '#29292a', raised: '#303031', accent: '#ededed', ansi1: '#ff5555',
   ansi2: '#50fa7b', blocked: '#ffcb6b', working: '#ededed', idle: '#88888b', done: '#88888b', unknown: '#88888b' };
 
-function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean; zoom?: number; localMachineName?: string; machines?: { name: string | null; layout: string }[] } = {}) {
+function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; icons?: unknown; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean; zoom?: number; localMachineName?: string; machines?: { name: string | null; layout: string }[] } = {}) {
   const spaces = options.spaces ?? [
     { ...remoteA, folder: '/fixture/remote', status: null },
     { ...localB, folder: '/fixture/branch-b', status: null },
@@ -114,7 +114,7 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     brand, { id: 'sidebar-lists', children: [fit, agents] }, footer,
   ] };
   const stored = new Map<string, string>([['machines.folded', JSON.stringify([null, 'box-1.invalid'])]]);
-  const shared = new Map<string, unknown>([['sidebar.width', 268]]);
+  const shared = new Map<string, unknown>([['sidebar.width', 268], ['space.icons', options.icons]]);
   const commands: [string, any][] = [], hcCalls: unknown[][] = [], execCalls: unknown[][] = [], overlays: unknown[] = [], reads: string[] = [], scrolls: number[] = [];
   const italicNames: [string, string, string][] = [];
   const timers: { delay: number; callback: (cx: any) => void }[] = [], pending: ((cx: any) => Promise<void>)[] = [];
@@ -148,7 +148,7 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     localStorage: { getItem: (key: string) => { reads.push(key); return stored.get(key) ?? null; }, setItem: (key: string, value: string) => stored.set(key, value) },
     checking: () => options.checking ?? false, herdr: { ...(version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false }), machines: listMachines },
     settings: () => ({ zoom: options.zoom ?? 1 }),
-    ...sidebarApi, localSpaces, localSpaceRows, localSpaceCreateArgs, assignSpaceIdentities, threadKeylines,
+    ...sidebarApi, localSpaces, localSpaceRows, localSpaceCreateArgs, assignSpaceIdentities, spaceIconPath, threadKeylines,
     SpiderItalicTextView: {}, italicName: (_view: unknown, id: string, name: string, color: string) => { italicNames.push([id, name, color]); return element().child(name); },
   };
   const recipe = options.published ? loadPublishedSpacesARecipe(version) : null;
@@ -495,6 +495,45 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spac
     expect(row.calls.find(([name]) => name === 'tooltip')?.[1]).toEqual(['Remote A on box-1.invalid']);
     expect(rendered.some(node => node.items.includes('Remote A'))).toBe(width === 268);
   }
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker without selecting or dragging an expanded space', version => {
+  const fixture = renderFixture(version, { published: true, spaces: [localA, remoteA, localB], icons: { s1: 'rocket', r1: 'database', s2: '../unknown' } });
+  const rendered = all(fixture.view.render());
+  const paths = (row: RecordedNode) => within(row).flatMap(node => node.svg ?? []);
+  for (const [space, expectedIcon] of [[localA, 'rocket'], [remoteA, 'database']] as const) {
+    const row = rendered.find(node => node.id === `space-${space.id}`)!;
+    const slot = within(row).find(node => node.id === `space-icon-${space.id}`);
+    expect(slot).toBeDefined();
+    expect(style(slot!, 'tooltip')).toEqual(['Change icon']);
+    expect(paths(slot!)).toEqual([`mods/spider-space-icons/icons/${expectedIcon}.svg`]);
+    for (const event of ['on_mouse_down:left', 'on_mouse_up:left', 'on_click']) {
+      let stopped = false;
+      const cx = { ...fixture.cx, stop_propagation: () => { stopped = true; } };
+      slot!.events[event]?.({}, cx);
+      if (!stopped) row.events[event]?.({}, cx);
+      if (event !== 'on_mouse_up:left' || space === localA) expect(stopped, `${space.id} ${event}`).toBe(true);
+      expect(fixture.view.pressed).toBeNull();
+    }
+  }
+  const identities = assignSpaceIdentities(fixture.spaces);
+  expect(paths(rendered.find(node => node.id === 'space-s2')!)).toContain(`mods/spider-agents/space-${identities.get('s2')!.shape}.svg`);
+  expect(fixture.overlays).toEqual([localA, remoteA].map(space => ({ mod: 'spider-space-icons', kind: 'popup', width: 344, height: 396,
+    props: { spaceId: space.id, spaceName: space.name, fallbackShape: identities.get(space.id)!.shape } })));
+  expect(fixture.commands.filter(([command]) => command === 'space.move' || command === 'space.select')).toEqual([]);
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s draws custom icons in the collapsed rail and selects with one click', version => {
+  const fixture = renderFixture(version, { width: 44, published: true, spaces: [localA, remoteA], icons: { s1: 'rocket', r1: 'database' } });
+  const rendered = all(fixture.view.render());
+  for (const [space, icon] of [[localA, 'rocket'], [remoteA, 'database']] as const) {
+    const row = rendered.find(node => node.id === `space-${space.id}`)!;
+    expect(within(row).some(node => node.id === `space-icon-${space.id}`)).toBe(false);
+    expect(within(row).some(node => node.svg === `mods/spider-space-icons/icons/${icon}.svg`)).toBe(true);
+    row.events.on_click({}, fixture.cx);
+  }
+  expect(fixture.commands.filter(([command]) => command === 'space.select')).toEqual([['space.select', { id: 's1' }], ['space.select', { id: 'r1' }]]);
+  expect(fixture.overlays).toEqual([]);
 });
 
 it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s names this computer in a pill on each local row when its name is known', version => {

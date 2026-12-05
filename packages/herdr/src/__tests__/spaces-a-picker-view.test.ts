@@ -9,7 +9,7 @@ import { applyModPatches } from '../look/patches.js';
 import { pickerRows, selectPickerRow } from '../../assets/picker/model.js';
 import { indexPaneNavigation, projectNavigation } from '../../assets/shared/navigation.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
-import { assignSpaceIdentities } from '../../assets/shared/look.js';
+import { assignSpaceIdentities, spaceIconPath } from '../../assets/shared/look.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { agentDisplayName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
@@ -73,6 +73,7 @@ function host(options: { checking?: boolean; configured?: boolean; config?: 'pro
     spaces: () => state.spaces, agents: () => state.agents, terminals: () => state.terms, panes: () => state.panes,
     machines: () => [{ name: null, layout: 'ready' }, { name: 'box-1.invalid', layout: 'ready' }], focused: () => state.focus,
     theme: () => ({ foreground: '#ececed', muted: '#b4b4b5', dim: '#969697', hover: '#262628', working: '#d0d0d2', blocked: '#ffcb6b', done: '#969697', ansi1: '#ff5555' }),
+    shared: (key: string) => key === 'space.icons' ? state.spaceIcons : null,
     settings: () => ({ zoom: 1 }), closeOverlay: (overlay: string) => { calls.push(['closeOverlay', overlay]); closed(); }, run: (name: string, args: unknown) => calls.push(['run', name, args]),
     hc: async (args: string[]) => { calls.push(['hc', args]); return { code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [] }) }; },
     exec: async (command: string, args: string[], options?: unknown) => {
@@ -100,7 +101,7 @@ function host(options: { checking?: boolean; configured?: boolean; config?: 'pro
     const entries = state.feeds.map((item: any) => ({ source: item.sessionId, stamp: item.generation, updatedAt: Date.now() }));
     return { ok: true, json: async () => ({ version: 1, entries, changes: state.feeds.map((item: any) => ({ source: item.sessionId, stamp: item.generation, feed: item })), errors: [] }) };
   };
-  const api = { ...kit, ...base, ...paneServiceState, svg: (path: string) => Object.assign(kit.svg(), { svgPath: path }), InputState: inputState, Input: { new: () => Object.assign(kit.div(), { inputElement: true }) }, herdr, fetch, pickerRows, selectPickerRow, projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, assignSpaceIdentities, italicName, agentDisplayName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService };
+  const api = { ...kit, ...base, ...paneServiceState, svg: (path: string) => Object.assign(kit.svg(), { svgPath: path }), InputState: inputState, Input: { new: () => Object.assign(kit.div(), { inputElement: true }) }, herdr, fetch, pickerRows, selectPickerRow, projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, assignSpaceIdentities, spaceIconPath, italicName, agentDisplayName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService };
   const body = (options.pickerSource ?? readFileSync(source, 'utf8')).replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace(/export default class Picker/, 'class Picker').replace(/export class Picker/, 'class Picker').replace(/export default Picker;?/g, '');
   const Picker = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${body}; return Picker;`)(api);
   const view = new Picker(); view.init({}, cx);
@@ -347,6 +348,20 @@ it.each([['blocked', 'needs you', '#ffcb6b'], ['error', 'error', '#ff5555']])('s
   expect(nodes.find(node => text(node).includes(label) && node.styles?.text_color?.[0] === color)).toBeDefined();
   expect(nodes.find(node => text(node).includes('box-1.invalid') && node.styles?.bg?.[0] === '#ffffff0d' && node.styles?.text_color?.[0] === '#969697')).toBeDefined();
   await h.view.close();
+});
+
+it('updates Go to space icons from the shared store and falls back for invalid overrides', async ({ onTestFinished }) => {
+  const h = host({ config: 'missing' });
+  onTestFinished(() => h.view.close());
+  await h.view.ready;
+  h.inputs[0].valueText = 'Work'; h.inputs[0].handlers.change({}, h.cx);
+  const icon = () => flatten(id(h.view.render(), 'pk-space:s1')).find(node => node.svgPath)?.svgPath;
+  const fallback = `mods/spider-picker/space-${assignSpaceIdentities(h.state.spaces).get('s1')!.shape}.svg`;
+  expect(icon()).toBe(fallback);
+  h.state.spaceIcons = { s1: 'rocket' };
+  expect(icon()).toBe('mods/spider-space-icons/icons/rocket.svg');
+  h.state.spaceIcons = { s1: '../unknown' };
+  expect(icon()).toBe(fallback);
 });
 
 it('uses the shared space identity even when filtering changes row positions', async () => {

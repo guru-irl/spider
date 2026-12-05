@@ -223,6 +223,24 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
       });
     });
 
+    it(`${version} ${presented ? 'B' : 'A'}: renders custom icons for live and parked spaces and priority badges`, async ({ onTestFinished }) => {
+      const h = fixture(version, { presented });
+      onTestFinished(() => h.view.close());
+      const parkedSpace = { id: 's2', index: 2, name: 'Parked space', machine: null, active: false, tabs: [] };
+      h.spaces.push(parkedSpace);
+      h.targets.push({ id: 'session:parked', kind: 'agent', ownerId: null, sessionId: 'parked', terminal: null, pane: null, space: parkedSpace.id, tab: null, name: 'Parked', status: 'idle', machine: null, retained: false, action: null });
+      await h.ready();
+      const paths = (id: string) => byId(h.view.render(h.cx), id)?.children.flatMap(all).flatMap(node => node.svg ?? []);
+      h.state.set('agents.sort', 'grouped');
+      h.state.set('space.icons', { s1: 'rocket', s2: 'database' });
+      expect(paths('sp-s1')).toContain('mods/spider-space-icons/icons/rocket.svg');
+      expect(paths('sp-s2')).toContain('mods/spider-space-icons/icons/database.svg');
+      h.state.set('agents.sort', 'priority');
+      expect(paths('ag-local')).toContain('mods/spider-space-icons/icons/rocket.svg');
+      h.state.set('space.icons', { s1: '../unknown' });
+      expect(paths('ag-local')).toContain(`mods/spider-agents/space-${look.assignSpaceIdentities(h.spaces).get('s1')!.shape}.svg`);
+    });
+
     it(`${version} ${presented ? 'B' : 'A'}: interleaved spaces render once and preserve navigation order`, async () => {
       const orders: string[][] = [];
       const test = fixture(version, { presented, ports: {

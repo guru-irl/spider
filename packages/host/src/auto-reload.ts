@@ -1,8 +1,9 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { paths } from "@spider/db-core";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import type { LoadedBundle } from "./build-id.js";
@@ -119,6 +120,15 @@ function boxKey(file: string, identity: Readonly<BuildIdentity>): string {
   return JSON.stringify([file, buildKey(identity)]);
 }
 
+/** pi's agent folder, resolved as pi's getAgentDir does. The roaming bundle can't import pi packages. */
+function agentDir(): string {
+  const dir = process.env.PI_CODING_AGENT_DIR;
+  if (!dir) return join(homedir(), ".pi", "agent");
+  if (dir === "~") return homedir();
+  if (dir.startsWith("~/")) return join(homedir(), dir.slice(2));
+  return dir;
+}
+
 function readBoxTarget(loaded: BoxBundle): ReloadTarget | undefined {
   const pointer = readBoxText(join(paths.globalRoot, "roam", "active-release.json"), 4096);
   if (pointer === undefined) return;
@@ -126,7 +136,7 @@ function readBoxTarget(loaded: BoxBundle): ReloadTarget | undefined {
   if (typeof release !== "string" || releasePrefix(release) !== loaded.prefix) return;
   const file = join(release, "dist", "extension.js");
   if (file === loaded.file || !boxDirectory(dirname(file))) return;
-  const shim = readBoxText(join(getAgentDir(), "extensions", "spider.ts"), 64 * 1024);
+  const shim = readBoxText(join(agentDir(), "extensions", "spider.ts"), 64 * 1024);
   if (!shim?.startsWith("// spider STABLE shim, generated from scripts/extension-shim.mjs.\n")) return;
   // Check the generated declaration without requiring the rest of the shim to match this release's template.
   const declarations = shim.split("\n").filter(line => line.startsWith("  const bundle = "));

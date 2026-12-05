@@ -227,10 +227,15 @@ export const SPACE_ICON_IDS = new Set([
 ]);
 // END generated space icon IDs
 
-export function spaceIconPath(spaceId, identities, customIcons, { fallbackMod = 'spider-agents' } = {}) {
+export function customSpaceIcon(spaceId, customIcons) {
   const custom = customIcons && typeof customIcons === 'object' && !Array.isArray(customIcons)
     && Object.hasOwn(customIcons, spaceId) ? customIcons[spaceId] : null;
-  if (SPACE_ICON_IDS.has(custom)) return `mods/spider-space-icons/icons/${custom}.svg`;
+  return SPACE_ICON_IDS.has(custom) ? custom : null;
+}
+
+export function spaceIconPath(spaceId, identities, customIcons, { fallbackMod = 'spider-agents' } = {}) {
+  const custom = customSpaceIcon(spaceId, customIcons);
+  if (custom) return `mods/spider-space-icons/icons/${custom}.svg`;
   const shape = identities.get(spaceId)?.shape ?? 'triangle';
   return `mods/${fallbackMod}/space-${shape}.svg`;
 }

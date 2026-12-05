@@ -1,0 +1,5 @@
+{
+  "place": "none",
+  "title": "Space icon",
+  "overlay": { "kind": "popup", "width": 344, "height": 396, "frame": "none" }
+}

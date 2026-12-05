@@ -1,9 +1,9 @@
 import { constants as osConstants } from "node:os";
 import { HELPER_EXCHANGE_ERRORS } from "@spider/intercom/helper-errors";
 
-export const BULK_REJECTED_CAUSE = "ROAM_BULK_REJECTED";
-
+// The standalone enrollment probe copies this section starting at nativeHcCodes.
 const nativeHcCodes = new Set<string>(["unreachable", "not_found", "machine_not_found", "invalid_params", "server_stopped"]);
+export const BULK_REJECTED_CAUSE = "ROAM_BULK_REJECTED";
 const causeCodes = new Set<string>([
   ...Object.keys(osConstants.errno), ...nativeHcCodes,
   "ERR_INVALID_ARG_TYPE", "ERR_INVALID_ARG_VALUE", "ERR_OUT_OF_RANGE", "ERR_INVALID_STATE",

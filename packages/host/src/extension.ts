@@ -307,7 +307,7 @@ export const SPIDER_PARAMETERS = {
     },
     chain: {
       type: "array",
-      description: "CHAIN-mode: sequential steps ({previous} passed forward). Returns the first run's ID and later steps as pending. Address a later step by name after it starts.",
+      description: "CHAIN-mode: sequential steps ({previous} passed forward). Returns the first run's ID and later steps as pending. Set `name` on a step to message or kill it by name after it starts; otherwise use the ID in its notice.",
       items: {
         type: "object",
         properties: {

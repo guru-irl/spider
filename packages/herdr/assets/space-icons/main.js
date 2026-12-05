@@ -12,10 +12,10 @@ const ICONS_KEY = 'space.icons';
 const KEY_CONTEXT = 'SpiderSpaceIconPicker';
 const ARROWS = ['left', 'right', 'up', 'down'];
 const actionFor = key => `spider-space-icon-${key}`;
-let keysBound = false;
 const FONT = 'CaskaydiaCove Nerd Font';
 const BG = '#161618', BORDER = '#58585b', HIGHLIGHT = '#ffffff14', SAVED = '#ffffff18';
 const CELL_WIDTH = 36, CELL_HEIGHT = 34, GAP = 4, ROW_STRIDE = CELL_HEIGHT + GAP, VIEWPORT = 224;
+const rowTop = index => Math.floor(index / GRID_COLUMNS) * ROW_STRIDE;
 const iconPath = id => `mods/spider-space-icons/icons/${id}.svg`;
 const glyph = (path, size, color) => svg(path).size(size).flex_none().rounded(0).text_color(color);
 
@@ -33,6 +33,7 @@ export default class SpaceIconPicker extends View {
     this.saved = customSpaceIcon(this.spaceId, herdr.shared(ICONS_KEY));
     this.matches = SPACE_ICON_CATALOG;
     this.index = this.matches.findIndex(icon => icon.id === this.saved);
+    this.hoverActive = false;
     this.scroll = 0;
     this.followHighlight();
     this.input = InputState.new({ placeholder: `Search ${SPACE_ICON_CATALOG.length} icons…` });
@@ -40,17 +41,15 @@ export default class SpaceIconPicker extends View {
       this.matches = filterSpaceIcons(SPACE_ICON_CATALOG, this.input.value());
       this.scroll = 0;
       this.index = this.matches.length ? 0 : -1;
+      this.hoverActive = false;
       current.notify();
     });
     this.input.on('submit', () => this.chooseHighlighted());
     // Older Herdr releases can omit checking(); only a live popup has an overlay ID.
     if (this.checking || !this.overlay) return;
-    if (!keysBound) {
-      // GPUI dispatches Input's caret actions before raw key events. Bind the
-      // arrows at Input's depth, but only while this popup is its ancestor.
-      cx.bind_keys(ARROWS.map(key => ({ keystroke: key, action: actionFor(key), context: `${KEY_CONTEXT} > Input` })));
-      keysBound = true;
-    }
+    // Input's caret actions run before raw keys. Bind at Input's depth on
+    // every open because Herdr can reset app bindings without reloading the mod.
+    cx.bind_keys(ARROWS.map(key => ({ keystroke: key, action: actionFor(key), context: `${KEY_CONTEXT} > Input` })));
     this.input.focus();
   }
 
@@ -81,11 +80,12 @@ export default class SpaceIconPicker extends View {
 
   followHighlight() {
     if (this.index < 0) return;
-    const top = Math.floor(this.index / GRID_COLUMNS) * ROW_STRIDE;
+    const top = rowTop(this.index);
     this.scroll = this.clampScroll(Math.min(top, Math.max(this.scroll, top + CELL_HEIGHT - VIEWPORT)));
   }
 
   move(key, cx) {
+    this.hoverActive = false;
     this.index = moveGridIndex(this.index, key, this.matches.length);
     this.followHighlight();
     cx.stop_propagation();
@@ -96,6 +96,13 @@ export default class SpaceIconPicker extends View {
     const grid = div().id('space-icon-grid').relative().w_full().h(VIEWPORT).flex_none().rounded(0).overflow_hidden()
       .on_scroll_wheel((event, cx) => {
         this.scroll = this.clampScroll(this.scroll - event.delta.y);
+        if (this.hoverActive) {
+          const top = rowTop(this.index);
+          if (top + CELL_HEIGHT <= this.scroll || top >= this.scroll + VIEWPORT) {
+            this.index = -1;
+            this.hoverActive = false;
+          }
+        }
         cx.stop_propagation();
         cx.notify();
       });
@@ -113,7 +120,12 @@ export default class SpaceIconPicker extends View {
           .when(saved, cell => cell.border_1().border_color(t.accent).bg(SAVED))
           .when(!saved && highlighted, cell => cell.bg(HIGHLIGHT))
           .hover(style => style.bg(saved ? SAVED : HIGHLIGHT))
-          .on_mouse_move((_event, cx) => { if (this.index !== index) { this.index = index; cx.notify(); } })
+          .on_mouse_move((_event, cx) => {
+            this.hoverActive = true;
+            if (this.index === index) return;
+            this.index = index;
+            cx.notify();
+          })
           .on_click(() => this.choose(icon.id))
           .child(glyph(iconPath(icon.id), 16, saved || highlighted ? t.foreground : t.muted));
       });
@@ -130,6 +142,7 @@ export default class SpaceIconPicker extends View {
       .on_click(click).child(label);
     const root = v_flex().id('space-icon-picker').size_full().px(12).pt(14).pb(14).gap(12).rounded(0)
       .bg(BG).border_1().border_color(BORDER).font_family(body).text_size(13)
+      .on_mouse_down('left', (_event, cx) => cx.stop_propagation())
       .key_context(KEY_CONTEXT).on_key_down((event, cx) => {
         if (ARROWS.includes(event.key)) return this.move(event.key, cx);
         if (event.key === 'escape') this.close();

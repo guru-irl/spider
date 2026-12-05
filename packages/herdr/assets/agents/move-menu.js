@@ -187,7 +187,7 @@ function renderKillConfirmation(view, cx) {
       }
     });
   };
-  const button = (id, label, action) => div().id(id).px(10).py(7).rounded(6).text_color(t.foreground)
+  const button = (id, label, action) => div().id(id).px(10).py(7).rounded(0).text_color(t.foreground)
     .when(prompt.pending, el => el.disabled(true)).when(!prompt.pending, el => el.hover(s => s.bg(t.hover)).cursor_pointer().on_click(action)).child(label);
   return v_flex().id('move-kill-prompt').track_focus(view.moveHandle).w_full().p(14).gap(12).bg(t.popover).text_color(t.foreground)
     .on_key_down(event => { if (event.key === 'escape') cancel(); else if (event.key === 'enter') confirm(); })
@@ -229,7 +229,7 @@ export function renderMoveMenu(view, cx) {
       if (item.kind === 'separator') return div().mx(7).my(SEPARATOR_MARGIN).h(SEPARATOR_HEIGHT - 2 * SEPARATOR_MARGIN).flex_none().bg('#58585b');
       if (item.kind === 'heading') return div().h(HEADING_HEIGHT).flex_none().px(8).pb(3).flex().items_end().text_size(11).font_medium().text_color(t.muted).child(item.label);
       const index = selectable.indexOf(item);
-      return h_flex().id(`move-${item.id}`).h(ROW_HEIGHT).flex_none().px(8).rounded(7).items_center().text_color(item.disabled ? t.dim : t.foreground)
+      return h_flex().id(`move-${item.id}`).h(ROW_HEIGHT).flex_none().px(8).rounded(0).items_center().text_color(item.disabled ? t.dim : t.foreground)
         .when(Boolean(item.disabled), el => el.disabled(true))
         .when(index >= 0 && index === view.moveAt, el => el.bg(t.selected))
         .when(!item.disabled, el => el.hover(s => s.bg(t.hover)).cursor_pointer().on_click((_event, cx) => choose(view, target, item, cx)))

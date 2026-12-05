@@ -137,7 +137,7 @@ export function machinePickerView(defaultPlace) {
       }
       this.followKey = followKey;
       const labels = this.config?.fonts?.body ?? 'CaskaydiaCove Nerd Font', mono = this.config?.fonts?.paths ?? 'CaskaydiaCove Nerd Font';
-      return v_flex().id('machine-picker').track_focus(this.handle).w_full().p(18).gap(10).rounded(12).bg(BG).font_family(labels).text_size(13)
+      return v_flex().id('machine-picker').track_focus(this.handle).w_full().p(18).gap(10).rounded(0).bg(BG).font_family(labels).text_size(13)
         .on_key_down((event, current) => {
           if (event.key === 'escape') { void this.close(); current.stop_propagation(); return; }
           if ((event.key === 'down' || event.key === 'up') && available.length) {
@@ -147,8 +147,8 @@ export function machinePickerView(defaultPlace) {
           }
         })
         .child(h_flex().items_center().child(div().flex_1().text_size(11.5).font_medium().text_color(MUTED).child('Choose machine'))
-          .child(div().id('machine-esc').px(6).py(2).rounded(5).text_size(11).text_color(MUTED).cursor_pointer().hover(style => style.bg(HOVER)).on_click(() => { void this.close(); }).child('Esc')))
-        .child(h_flex().h(36).flex_none().px(10).gap(8).rounded(9).bg(FAINT).items_center()
+          .child(div().id('machine-esc').px(6).py(2).rounded(0).text_size(11).text_color(MUTED).cursor_pointer().hover(style => style.bg(HOVER)).on_click(() => { void this.close(); }).child('Esc')))
+        .child(h_flex().h(36).flex_none().px(10).gap(8).rounded(0).bg(FAINT).items_center()
           .child(svg('mods/spider-chrome/search.svg').size(15).text_color(MUTED))
           .child(Input.new(this.input).flex_1().h_full().font_family(labels).font_normal().text_size(13).text_color(INK)))
         .when(Boolean(this.problem), element => element.child(div().text_size(11).text_color(RED).child(this.problem)))
@@ -159,7 +159,7 @@ export function machinePickerView(defaultPlace) {
           .when(total > height, element => element.on_scroll_wheel((event, current) => { this.scroll = Math.max(0, Math.min(this.scroll - event.delta.y, maxScroll)); current.notify(); }))
           .children(rows.map((row, index) => {
             if (total > height && (index * 32 + 32 <= this.scroll || index * 32 >= this.scroll + height)) return null;
-            const item = h_flex().id(`machine-${row.key}`).mx(4).px(10).h(32).rounded(7).gap(8).items_center()
+            const item = h_flex().id(`machine-${row.key}`).mx(4).px(10).h(32).rounded(0).gap(8).items_center()
               .when(row.key === this.selectedKey && row.enabled, element => element.bg(SELECTED))
               .when(row.enabled, element => element.cursor_pointer().hover(style => style.bg(HOVER))
                 .on_mouse_move((_event, current) => { this.selectedKey = row.key; current.notify(); })

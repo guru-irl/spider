@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { installFixtureWarningFooter } from '../../__tests__/fixtures/warning-log.js';
 import assert from 'node:assert/strict';
-import { beforeEach, vi } from 'vitest';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { beforeEach, onTestFinished, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type * as Pi from '@earendil-works/pi-coding-agent';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
@@ -19,14 +19,12 @@ vi.mock('@earendil-works/pi-coding-agent', async importOriginal => {
 });
 
 export const ROOT: string = resolve('.spider/scratch/compaction-move/tests', String(process.pid));
-const agentDir = `${ROOT}/agent`;
-mkdirSync(agentDir, { recursive: true });
-mkdirSync(`${ROOT}/test/cwd`, { recursive: true });
-const modelsPath = `${ROOT}/models.fixture.json`;
-writeFileSync(modelsPath, JSON.stringify({ providers: { 'fixture-provider': {
-  modelOverrides: { 'session-model': { compactAtPercent: 50 } },
-} } }));
-writeFileSync(`${agentDir}/settings.json`, JSON.stringify({ compaction: { enabled: false, keepRecentTokens: 20, reserveTokens: 1000 }, retry: { enabled: false } }));
+function prepareCase(root: string): void {
+  mkdirSync(`${root}/agent`, { recursive: true });
+  mkdirSync(`${root}/test/cwd`, { recursive: true });
+  writeFileSync(`${root}/agent/settings.json`, JSON.stringify({ compaction: { enabled: false, keepRecentTokens: 20, reserveTokens: 1000 }, retry: { enabled: false } }));
+}
+prepareCase(ROOT);
 
 // Missing implementation is an assertion failure, not an unresolved-import RED.
 const implementationPath = '../index.js';
@@ -37,7 +35,15 @@ export const sessionModel: any = { provider: 'fixture-provider', id: 'session-mo
 const summaryModel = { ...sessionModel, id: 'summary-model', name: 'Summary', contextWindow: 1050000 };
 export const user = (text: string): { role: 'user'; content: string; timestamp: number } => ({ role: 'user' as const, content: text, timestamp: 1 });
 export const assistant = (text: string): any => ({ role: 'assistant', api: sessionModel.api, provider: sessionModel.provider, model: sessionModel.id, content: [{ type: 'text', text }], usage: USAGE, stopReason: 'stop', timestamp: 2 });
-export function setup(child = false): any {
+export function setupIsolated(child = false): any {
+  const root = mkdtempSync(`${ROOT}/case-`);
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
+  prepareCase(root);
+  return setup(child, root);
+}
+export function setup(child = false, root: string = ROOT): any {
+  const agentDir = `${root}/agent`;
+  const modelsPath = `${root}/models.fixture.json`;
   writeFileSync(modelsPath, JSON.stringify({ providers: { 'fixture-provider': {
     modelOverrides: { 'session-model': { compactAtPercent: 50 } },
   } } }));
@@ -62,7 +68,7 @@ export function setup(child = false): any {
     },
   };
   const id = randomUUID();
-  const ctx: any = { cwd: `${ROOT}/test/cwd`, mode: child ? 'rpc' : 'tui', hasUI: true, ui: { notify: (text: string, kind: string) => notices.push({ text, kind }) },
+  const ctx: any = { cwd: `${root}/test/cwd`, mode: child ? 'rpc' : 'tui', hasUI: true, ui: { notify: (text: string, kind: string) => notices.push({ text, kind }) },
     sessionManager: { getSessionId: () => id }, model: sessionModel, signal: undefined, modelRegistry: registry, isProjectTrusted: () => true,
     getContextUsage: () => ({ tokens: 600000, percent: 60 }) };
   if (!child) installFixtureWarningFooter(ctx);

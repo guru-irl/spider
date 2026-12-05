@@ -1,5 +1,6 @@
-import { test, expect, vi } from 'vitest';
-import { setup, pi, user, assistant, summaryCalls } from './harness.js';
+import { test, expect, onTestFinished, vi } from 'vitest';
+import { windowedHistory } from '../../__tests__/fixtures/windowed-session.js';
+import { setup, setupIsolated, pi, user, assistant, summaryCalls } from './harness.js';
 function history(f: any) {
   const sm = pi.SessionManager.inMemory(f.ctx.cwd);
   sm.appendMessage(user('HISTORY ' + 'h'.repeat(2000)));
@@ -25,6 +26,42 @@ for (const kind of ['error', 'no-tools', 'draft', 'aborted', 'below', 'no-usage'
     expect(await f.handlers.get('turn_end')(event, f.ctx)).toBeUndefined(); expect(summaryCalls).toHaveLength(0);
   });
 }
+test.each(['stock', 'windowed'] as const)('uses the canonical child projection without decoding the archive (%s)', async mode => {
+  const f = setupIsolated(true);
+  const sm = history(f);
+  const raw = sm.getBranch();
+  const edited = 'EDITED ' + 'e'.repeat(120);
+  sm.appendCompaction('## Goal\nEARLIER CHECKPOINT', raw[0].id, 8000);
+  sm.appendContextEdit(raw[0].id, { content: edited });
+  const getBranch = vi.fn(() => sm.getBranch());
+  const buildSessionProjection = vi.fn(() => sm.buildSessionProjection());
+  f.ctx.sessionManager = {
+    ...(mode === 'windowed' ? windowedHistory(() => sm.getEntries(), () => sm.getLeafId()) : {}),
+    getBranch, buildSessionProjection,
+  };
+  const result = await f.handlers.get('turn_end')(turn, f.ctx);
+  expect(result?.entries.at(-1)).toMatchObject({ type: 'compaction', firstKeptEntryId: raw[2].id });
+  expect(summaryCalls[0]).toMatchObject({
+    previousSummary: '## Goal\nEARLIER CHECKPOINT', currentMessages: [user(edited), assistant('history')],
+  });
+  expect(getBranch).toHaveBeenCalledTimes(mode === 'stock' ? 1 : 0);
+  expect(buildSessionProjection).toHaveBeenCalledTimes(mode === 'stock' ? 0 : 1);
+});
+
+test('skips drafting when the canonical child projection is unavailable', async () => {
+  const f = setupIsolated(true);
+  const sm = history(f);
+  const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  onTestFinished(() => { write.mockRestore(); });
+  const getBranch = vi.fn(() => sm.getBranch());
+  f.ctx.sessionManager = { ...windowedHistory(() => sm.getEntries(), () => sm.getLeafId()), getBranch,
+    buildSessionProjection() { throw Error('Unreadable projected context'); },
+  };
+  expect(await f.handlers.get('turn_end')(turn, f.ctx)).toBeUndefined();
+  expect(summaryCalls).toHaveLength(0);
+  expect(getBranch).not.toHaveBeenCalled();
+});
+
 // Break: pending edits are summarized, or repeat skips spam stderr.
 test('pending context edits skip with one diagnostic per reason', async () => {
   const f = setup(true); history(f); const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);

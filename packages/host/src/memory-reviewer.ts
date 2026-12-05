@@ -2,6 +2,18 @@ import type { ThinkingLevel, ThinkingResolution } from "@spider/db-core";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { complete, type ModelEntry, type UsageSinkFactory } from "@spider/models";
 import type { ReviewCandidate, ReviewEntry } from "@spider/memory";
+import { controlConfig, type ConfigProject } from "./control";
+
+export function memoryReviewerSettings(project: ConfigProject): { enabled: boolean; modelRef: string; thinking: ThinkingLevel; timeoutMs: unknown } {
+  const config = controlConfig("get", project) as Record<string, unknown>;
+  const model = config["memory.reviewer.model"];
+  return {
+    enabled: config["memory.reviewer.enabled"] !== false,
+    modelRef: typeof model === "string" ? model : "github-copilot/gpt-6-luna",
+    thinking: config["memory.reviewer.thinking"] as ThinkingLevel,
+    timeoutMs: config["memory.reviewer.timeoutMs"],
+  };
+}
 
 export const REVIEWER_INSTRUCTIONS = `You review a proposed durable spider memory. Reply with one JSON object and nothing else: no Markdown code fence, no text before or after it.
 Include only the keys your verdict needs; omit every other key (never send null or empty values).

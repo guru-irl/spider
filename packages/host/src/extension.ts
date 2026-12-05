@@ -123,7 +123,8 @@ import { mountAgentsUI, registerDockItems } from "./agents/mount";
 import { registerAgentsUI, type RunViewHost } from "./agents/agents-ui";
 import { STALE_SHIM_NOTICE } from "./shim-version";
 import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
-import { modelReviewer } from "./memory-reviewer";
+import { memoryReviewerSettings, modelReviewer } from "./memory-reviewer";
+import { todoReviewOptions } from "./todo-reviewer";
 import { createAdmissionPorts, protectAdmissionApi, registerAdmission } from "./roam/admission.js";
 import { registerSelfMove } from "./roam/self-move.js";
 import { createStopIntent } from "./shutdown-intent.js";
@@ -1285,11 +1286,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     if (typeof args.justification !== "string" || !args.justification.trim()) {
       return { error: "justification required: say why the fact is durable after this task, how it helps other agents, and why the chosen scope is right (global in every repo, otherwise repo)" };
     }
-    const enabled = controlConfig("get", ctx.project, "memory.reviewer.enabled") !== false;
-    const model = controlConfig("get", ctx.project, "memory.reviewer.model");
-    const timeoutMs = controlConfig("get", ctx.project, "memory.reviewer.timeoutMs");
+    const { enabled, modelRef, thinking, timeoutMs } = memoryReviewerSettings(ctx.project);
     const thinkingDiagnostics: import("@spider/db-core").ThinkingResolution[] = [];
-    const recordThinking = reviewerThinkingDiagnostic(ctx.project.realPath, "memory", String(model));
+    // Keep the configured label in memory diagnostics even when the model uses its default.
+    const recordThinking = reviewerThinkingDiagnostic(ctx.project.realPath, "memory", String(controlConfig("get", ctx.project, "memory.reviewer.model")));
     const r = await reviewedWrite({ repo: ctx.repoDb, global: ctx.globalDb }, scope, {
       category: args.category as any,
       content: args.content as string,
@@ -1297,7 +1297,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       source: args.auto ? "auto" : "user",
     }, args.justification, {
       supersedes: args.supersedes as string[] | undefined,
-      reviewer: enabled ? modelReviewer(typeof model === "string" ? model : "github-copilot/gpt-6-luna", ctx.modelRegistry, controlConfig("get", ctx.project, "memory.reviewer.thinking") as import("@spider/db-core").ThinkingLevel, info => { thinkingDiagnostics.push(info); recordThinking(info); }, ctx.usage) : undefined,
+      reviewer: enabled ? modelReviewer(modelRef, ctx.modelRegistry, thinking, info => { thinkingDiagnostics.push(info); recordThinking(info); }, ctx.usage) : undefined,
       skipReason: "reviewer disabled",
       timeoutMs: timeoutMs as number,
       signal: ctx.signal,
@@ -1324,7 +1324,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
 
   // todos (ctx-native): dispatch always supplies ctx.db + ctx.sessionId, so the
   // action needs no closure deps; the /todos command resolves db+session per call.
-  registerAction("todo", makeTodo());
+  const todo = makeTodo();
+  registerAction("todo", (args, ctx) => todo(args, {
+    ...ctx,
+    todoReview: () => ({
+      ...todoReviewOptions(ctx.project, ctx.modelRegistry, ctx.usage),
+      assertCanWrite: () => {
+        if (!ordinaryWorkAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
+      },
+    }),
+  }));
   const decisionApi = pi as unknown as ExtensionAPI;
   const queueDecisionNotice = (sessionId: string) => {
     try { herdr?.queueNotification(sessionId as Parameters<HerdrMount["queueNotification"]>[0]); }

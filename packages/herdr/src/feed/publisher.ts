@@ -126,12 +126,9 @@ export async function publishUnchangedSessionFeed(root: string, owner: Pick<Owne
   const key = cacheKey(root, owner.sessionId), known = published.get(key);
   if (!receipt || known?.receipt !== receipt || known.generation !== owner.generation || known.lifecycle !== 'live' || sessionFeedWritePending(root, owner)) return false;
   const file = join(root, 'sessions', owner.sessionId, 'session.json');
-  return withFeedWriterLock(root, owner.sessionId, async () => {
-    if (published.get(key) !== known || sessionFeedWritePending(root, owner) || !await unchanged(file, known.stamp, MAX_FEED_BYTES)) return false;
-    await ensureFeedWriter(root, owner);
-    await writeHeartbeat(root, owner, updatedAt, known);
-    return true;
-  });
+  if (!await unchanged(file, known.stamp, MAX_FEED_BYTES) || published.get(key) !== known || sessionFeedWritePending(root, owner)) return false;
+  await publishHeartbeat(root, owner, updatedAt);
+  return published.get(key) === known && !sessionFeedWritePending(root, owner);
 }
 function publishHeartbeat(root: string, owner: Pick<Owner, 'sessionId' | 'generation'>, updatedAt: number): Promise<void> {
   const key = cacheKey(root, owner.sessionId), taskKey = `${key}\0${owner.generation}`;

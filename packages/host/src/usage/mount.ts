@@ -13,6 +13,7 @@ import { readUsageServerCrashDiagnostics } from "./server-runtime.js";
 import { homedir } from "node:os";
 import { isAbsolute, relative, sep, join } from "node:path";
 import type { UsageConfig } from "./config.js";
+import { sessionHistory, type HistoryCursor } from "../session-history.js";
 import { FooterAccumulator } from "./footer-state.js";
 import { createUsageFooter, inHerdrPane, type FooterInput } from "./footer.js";
 import { UsageRuntime } from "./runtime.js";
@@ -62,8 +63,9 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
   let workingSince: number | undefined;
   let file: string | undefined, sessionId: string | undefined;
   let count = 0, cursor: string | undefined;
-  // Pi counts unique IDs, but getEntries retains duplicate records in loaded sessions.
+  // Stock Pi counts unique IDs, but getEntries retains duplicate records in loaded sessions.
   let trackedCount: number | undefined;
+  let physicalCursor: HistoryCursor | undefined;
   let previousManager: ExtensionContext["sessionManager"] | undefined;
   let sessionName: string | null = null;
   let contextDirty = true;
@@ -103,23 +105,36 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       footerOwnership = "unclaimed";
     }
     if (footerOwnership === "replaced") return;
-    // Pi sums ALL entries, including abandoned branches and summaries. On newer
-    // hosts the count is constant-time; older hosts retain the full-scan path.
-    const entryCount = getEntryCount(manager);
+    // Billing is physical history, including abandoned branches and summaries.
+    const history = sessionHistory(manager);
+    if (history.kind === "unknown") return;
+    const managerChanged = previousManager !== manager || (history.kind === "stock" && physicalCursor !== undefined);
+    const read = history.kind === "windowed" ? history.usageDelta(replaced || managerChanged ? undefined : physicalCursor) : undefined;
+    if (read?.kind === "unknown") return;
+    const delta = read?.value;
+    const entryCount = delta ? delta.cursor.nextOrdinal : getEntryCount(manager);
     const tracked = entryCount !== undefined && typeof manager.getLeafId === "function";
     const leaf = tracked ? manager.getLeafId() : undefined;
-    const managerChanged = previousManager !== manager;
-    if (!tracked || reset || replaced || managerChanged || entryCount !== trackedCount) {
+    if (delta) {
+      if (delta.restart || physicalCursor?.nextOrdinal !== entryCount || reset) {
+        const nextName = pi.getSessionName() ?? null;
+        if (delta.restart) totals.reset([]);
+        totals.appendUsageFacts(delta.facts);
+        sessionName = nextName;
+      }
+      physicalCursor = delta.cursor;
+    } else if (!tracked || reset || replaced || managerChanged || entryCount !== trackedCount) {
       const entries = manager.getEntries();
       const nextName = pi.getSessionName() ?? null;
       if (reset || replaced || managerChanged || entries.length < count || (count > 0 && entries[count - 1]?.id !== cursor)) totals.reset(entries);
       else totals.append(entries.slice(count));
       count = entries.length; cursor = entries[count - 1]?.id; trackedCount = entryCount; sessionName = nextName;
+      physicalCursor = undefined;
     }
     file = nextFile; sessionId = nextId; previousManager = manager;
     const model = current.model;
     const modelKey = model ? JSON.stringify([model.provider, model.id, model.api, model.contextWindow]) : "";
-    if (!tracked || reset || replaced || managerChanged || contextDirty || !contextCache ||
+    if (!tracked || reset || replaced || managerChanged || delta?.restart || contextDirty || !contextCache ||
         contextCache.count !== entryCount || contextCache.leaf !== leaf || contextCache.model !== modelKey) {
       contextDirty = true;
       const value = current.getContextUsage() ?? { percent: 0, contextWindow: model?.contextWindow ?? 0 };
@@ -214,7 +229,7 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       pi.on("session_tree", (_event, next) => { current = next; refresh(true); }),
       pi.on("session_start", (_event, next) => {
         // Same-instance hosts can replace contexts without a shutdown. Release the old UI first.
-        workingSince = undefined; appearance = undefined;
+        workingSince = undefined; appearance = undefined; physicalCursor = undefined;
         releaseFooter(); footerOwnership = "unclaimed"; current = next; saveModelNames(); refresh(true);
       }), pi.on("session_shutdown", dispose));
     configure(config);

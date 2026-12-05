@@ -48,6 +48,7 @@ describe("projects registry", () => {
   it("recreates a deleted registry without closing an existing holder or adding an exit listener", () => {
     const { file, exitHandlers } = isolatedRegistry();
     const old = openGlobal();
+    const [oldExit] = exitHandlers();
     insertBinding(old, "old");
     removeDatabase(file);
     const current = openGlobal();
@@ -58,7 +59,8 @@ describe("projects registry", () => {
       expect(bindingCount(old, "old")).toBe(1);
     } finally { snapshot.close(); }
     expect(exitHandlers()).toHaveLength(1);
-    old.raw.close();
+    oldExit!(0);
+    expect(bindingCount(old, "old")).toBe(1);
     expect(openGlobal().raw).toBe(current.raw);
   });
 

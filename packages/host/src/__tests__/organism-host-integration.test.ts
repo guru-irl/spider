@@ -1,16 +1,19 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { finalSkillBody } from "../../../organism/src/__tests__/helpers/skill.js";
-import { SkillStore } from "@spider/organism";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { SkillStore, OrganismWorker, ORGANISM_DEFAULTS, CURATOR_DEFAULTS, type DrainReport } from "@spider/organism";
+import * as organismModule from "@spider/organism";
+import * as processIdentity from "../../../subagents/src/process-identity.js";
+import { billedAssistant, billingTime, windowedHistory } from "./fixtures/windowed-session.js";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   DefaultResourceLoader, ExtensionRunner, ModelRegistry, ModelRuntime, keyText, keyHint,
-  SessionManager, SettingsManager, type SessionBeforeCompactEvent,
+  SessionManager, SettingsManager, type SessionBeforeCompactEvent, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { openGlobal, openProject, openRepo, resolveProject, setGlobalDbPathForTests, paths, type Db } from "@spider/db-core";
+import { openDbAt, openGlobal, openProject, openRepo, resolveProject, setGlobalDbPathForTests, paths, type Db } from "@spider/db-core";
 import { addMemory, getEmbedderState, listActive, listPending } from "@spider/memory";
 import spiderExtension, { SPIDER_PARAMETERS, buildActionCtx } from "../extension";
 import { dispatch } from "../dispatch";
@@ -19,6 +22,7 @@ import { controlBind } from "../control-bind";
 import { renderSpiderResult } from "../render-result";
 import { HostOrganismRuntime } from "../organism-runtime";
 import * as reloadModule from "../auto-reload.js";
+import * as historyModule from "../session-history.js";
 
 // Embeddings and completion are external IO boundaries. DBs, routing, models,
 // pi's loader and event dispatch all stay REAL in this integration test.
@@ -158,6 +162,101 @@ function compactEvent(session: SessionManager): SessionBeforeCompactEvent {
     },
   };
 }
+
+function hostTranscriptFixture() {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "host-prose-"));
+  let db: Db | undefined, repoDb: Db | undefined, globalDb: Db | undefined, worker: OrganismWorker | undefined;
+  onTestFinished(async () => {
+    let failure: unknown;
+    try { await worker?.pause(); } catch (error) { failure = error; }
+    for (const handle of [globalDb, db, repoDb]) {
+      try { handle?.close(); } catch (error) { failure ??= error; }
+    }
+    try { rmSync(root, { recursive: true, force: true }); } catch (error) { failure ??= error; }
+    if (failure) throw failure;
+  });
+  const dbPath = join(root, "worktree.db"), repoDbPath = join(root, "repo.db");
+  db = openDbAt(dbPath, "worktree"); repoDb = openDbAt(repoDbPath, "repo"); globalDb = openDbAt(join(root, "global.db"), "global");
+  let finish!: (report: DrainReport) => void;
+  const receipt = new Promise<DrainReport>(resolve => { finish = resolve; });
+  const delivered: Array<readonly unknown[]> = [];
+  worker = new OrganismWorker({
+    db: repoDb, globalDb, worktreeDb: db,
+    project: { projectKey: root, realPath: root, cwd: root, worktreeRoot: root, dbPath, repoDbPath, stateRoot: root, storage: "native" },
+    getEmbedder: async () => null,
+    makeModel: () => ({ async complete(_system, messages) { delivered.push([...messages]); return '{"memory":[],"skills":[],"todos":[]}'; } }),
+    org: { ...ORGANISM_DEFAULTS, passes: { learning: true, runMemoryTodo: false, todoMemory: false,
+      consolidation: false, reflection: false, insights: false } },
+    curator: CURATOR_DEFAULTS, onDrainReport: finish,
+  });
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>(), setupErrors: unknown[] = [];
+  const pi = { on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => { handlers.set(name, handler); } };
+  const original = organismModule.registerOrganism;
+  const bind = vi.spyOn(organismModule, "registerOrganism").mockImplementation((host, _pi, _deps, _onError, admitted, reload, read) =>
+    original(host, pi, () => worker!, (_phase, error) => setupErrors.push(error), admitted, reload, read));
+  const startTime = vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-process-start");
+  try { spiderExtension(withPiEvents({ on: () => () => {}, registerEntryRenderer() {}, sendMessage() {}, appendEntry() {} }) as never, hostUnitPorts); }
+  finally { startTime.mockRestore(); bind.mockRestore(); }
+  const emit = (event: unknown, manager: object) => handlers.get("session_before_compact")!(event,
+    { sessionManager: { getSessionId: () => "prose", ...manager } });
+  return { worker, receipt, delivered, setupErrors, emit };
+}
+
+it("passes the frozen Pi history reader from Host to the organism", async () => {
+  const f = hostTranscriptFixture();
+  const user: SessionEntry = { type: "message", id: "old", parentId: null, timestamp: billingTime,
+    message: { role: "user", timestamp: 1, content: "Keep the old user message." } };
+  const answer = billedAssistant("answer", "old", 8);
+  answer.message.content = [{ type: "text", text: "Keep the assistant answer too." }];
+  const sibling: SessionEntry = { type: "message", id: "sibling", parentId: "old", timestamp: billingTime,
+    message: { role: "user", timestamp: 2, content: "Different branch." } };
+  const rows = [user, answer, sibling], bodies: string[] = [];
+  let leaf = "answer";
+  const getBranch = vi.fn(() => rows), getSessionFile = vi.fn(() => null), branchEntries = vi.fn(() => rows);
+  const manager = { ...windowedHistory(() => rows, () => leaf, { readBody: row => bodies.push(row.id) }), getBranch, getSessionFile };
+  const pending = f.emit({ branchLeafId: "answer", get branchEntries() { return branchEntries(); } }, manager);
+  leaf = "sibling";
+  await pending;
+  const report = await f.receipt;
+  expect(report.inputs.messages).toBe(2);
+  expect(f.delivered).toEqual([[{ role: "user", content: "Keep the old user message." }, { role: "assistant", content: "Keep the assistant answer too." }]]);
+  expect(f.setupErrors).toEqual([]);
+  expect(branchEntries).not.toHaveBeenCalled();
+  expect(getBranch).not.toHaveBeenCalled(); expect(getSessionFile).not.toHaveBeenCalled();
+  expect(bodies).toEqual(["old", "answer"]);
+});
+
+it.each([undefined, "absent-id"])("does not drain prose when the frozen leaf is missing: %s", async leaf => {
+  const f = hostTranscriptFixture();
+  const row: SessionEntry = { type: "message", id: "known", parentId: null, timestamp: billingTime,
+    message: { role: "user", timestamp: 1, content: "Do not drain this." } };
+  const getBranch = vi.fn(() => [row]), getSessionFile = vi.fn(() => null), branchEntries = vi.fn(() => [row]);
+  const manager = { ...windowedHistory(() => [row], () => "known"), getBranch, getSessionFile };
+  await f.emit({ branchLeafId: leaf, get branchEntries() { return branchEntries(); } }, manager);
+  expect(f.setupErrors).toEqual([new Error("Session history is unavailable")]);
+  expect(f.worker.getLastDrain()).toBeUndefined();
+  expect(f.delivered).toEqual([]);
+  expect(branchEntries).not.toHaveBeenCalled(); expect(getBranch).not.toHaveBeenCalled(); expect(getSessionFile).not.toHaveBeenCalled();
+});
+
+it("rejects organism capture on an incomplete Pi history API", async () => {
+  const f = hostTranscriptFixture();
+  const getBranch = vi.fn(() => []), getSessionFile = vi.fn(() => null);
+  await f.emit({ branchLeafId: "known" }, { getEntryOrdinal: () => undefined, getBranch, getSessionFile });
+  expect(f.setupErrors).toEqual([new Error("Session history is unavailable")]);
+  expect(f.worker.getLastDrain()).toBeUndefined();
+  expect(f.delivered).toEqual([]);
+  expect(getBranch).not.toHaveBeenCalled(); expect(getSessionFile).not.toHaveBeenCalled();
+});
+
+it("installs the history diagnostic in the Host extension", () => {
+  const register = vi.spyOn(historyModule, "registerHistoryDiagnostics");
+  onTestFinished(() => { register.mockRestore(); });
+  hostTranscriptFixture();
+  expect(register).toHaveBeenCalledOnce();
+});
 
 describe("the installed pi contract through the full spider extension", () => {
   it.each([true, false])("wires automatic=%s to the organism shutdown drain", async automatic => {

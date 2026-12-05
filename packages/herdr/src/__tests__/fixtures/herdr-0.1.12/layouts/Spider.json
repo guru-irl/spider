@@ -3,8 +3,8 @@
   "type": "row",
   "titlebar": "none",
   "traffic_lights": [
-    -60,
-    -60
+    -120,
+    7
   ],
   "background": {
     "gradient": [

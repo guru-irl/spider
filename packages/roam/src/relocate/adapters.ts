@@ -20,12 +20,13 @@ import { safeAgentOperationKind, safeCauseCode } from "../cause-codes";
 import { MovePeerRefusal } from "../peer-errors";
 import { DEFAULT_LIMITS, type CallOptions, type Limits, type Outcome, type Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
-import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePlacement, parsePlacementV1, text, object } from "./journal";
+import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
 import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, bindNativeMoveSource, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
-import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement } from "./context-placement";
+import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
+import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
 import { MoveRefusal } from "./logical-path";
 import type { MoveTargetRequest } from "./folder-registry";
 import type { MoveSyncFence } from "../move-store-cuts";
@@ -204,8 +205,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       return native.ok ? { ok: true, value: options.config.machineId } : native;
     } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }
   }
-  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<void>> {
-    if(machineId===options.config.machineId)return resolveParticipantPi()?{ok:true,value:undefined}:refusal("destination-not-provisioned","The local pi executable is unavailable.","Install pi and spider before retrying.");
+  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"] }>> {
+    if(machineId===options.config.machineId)return resolveParticipantPi()?{ok:true,value:{}}:refusal("destination-not-provisioned","The local pi executable is unavailable.","Install pi and spider before retrying.");
     try {
       const reply=await rpc(machineId,{version:1,kind:"hello"});if(!reply.ok)return reply;
       if(reply.value.machineId!==machineId || reply.value.pi!==true || reply.value.spider!==true)return refusal("destination-not-provisioned",`The ${source?"source":"destination"} needs executable pi and spider with v0 support.`,"Install pi and spider on that machine before retrying.");
@@ -218,7 +219,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       }
       if (requireStopControl && reply.value.sessionStopVersion !== 1)
         return refusal("destination-not-provisioned", "The box does not support Start and Stop controls.", "Update roaming on the box, then retry Start.");
-      return {ok:true,value:undefined};
+      return { ok: true, value: reply.value.startupRows === 1 ? { startupRows: reply.value.startupRowPages === 1 ? 2 : 1 } : {} };
     }catch{return refusal(source?"source-unreachable":"destination-unreachable",`The ${source?"source":"destination"} v0 agent is unreachable.`);}
   }
   const cannotMoveLegacy = () => refusal("legacy-record-unconverted", "The saved relocation must be settled or converted before moving context.",
@@ -278,7 +279,10 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (destination.machineId !== request.destinationMachine || destination.nativeOrigin !== null)
           return refusal("home-conflict", "The destination returned a different placement.");
       }
-      const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination, startedAt: options.clock.now() });
+      const startupRows = source.machineId === hubMachineId ? destinationAvailable.value.startupRows : undefined;
+      if (startupRows) prepareStartupIndex(placement, options);
+      const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination,
+        startedAt: options.clock.now(), ...(startupRows && { startupRows }) });
       return { ok: true, value: plan };
     } catch (error) {
       return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : moveFailure(error,
@@ -297,12 +301,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     } catch { return refusal("sync-failed", "The peer's global rows could not be synchronized."); }
   }
   const fence = (plan: ContextRelocatePlan): MoveSyncFence => ({ hubMachineId: options.config.hubMachineId, moveId: plan.moveId, movingEpoch: plan.source.epoch + 1 });
-  // The target selector never sees hub paths. The original return proof also
-  // stays on the hub; later RPCs carry the placements but not that proof.
-  const wirePlan = (plan: ContextRelocatePlan): ContextRelocatePlan => ({ ...plan,
-    sourcePlacement: { ...plan.sourcePlacement, nativeOrigin: null }, destinationPlacement: { ...plan.destinationPlacement, nativeOrigin: null } });
   const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}) =>
-    rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wirePlan(plan), ...fields },
+    rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wireContextPlan(plan), ...fields },
       kind === "stop" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs);
   const stopUnreachable = () => refusal("source-unreachable", "The box v0 agent is unreachable.", "Restore contact with the box, then retry Stop.");
   const invalidStopReply = () => refusal("home-unavailable", "The v0 Stop reply could not be verified.", "Check roaming on the box, then retry Stop.");
@@ -491,13 +491,14 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         assertContextMoving(plan, options);
         const published = await machines.publishHome(contextMovingHome(plan), machine, true, true);
         if (!published.ok) return published;
-        const authorized = await contextRpc(machine, "authorize", plan);
+        const authorized = await contextRpc(machine, "authorize", plan, plan.startupRows ? { cuts } : {});
         if (!authorized.ok) return authorized;
         const links = parseMoveStoreLinks(authorized.value.links, plan.destinationPlacement);
         const prior = options.journal.read(plan.moveId).find(row => row.action === "relocate-receiver-links");
         if (prior && !isDeepStrictEqual(prior.result.links, links))
           return refusal("store-link-conflict", "The receiving store links changed since authorization.");
         if (!prior) options.journal.record(plan.moveId, "relocate-receiver-links", json({ links }));
+        const startup = plan.startupRows && prepareStartupRows(plan, captured, cuts, links, authorized.value.startupPins, options);
         const p = await peer(machine), move = fence(plan);
         const transport = { ...artifactTransport, exec: (peer: Peer, argv: readonly string[], call: CallOptions) =>
           artifactTransport.exec(peer, argv, { ...call, move }) };
@@ -510,6 +511,32 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (pushed.code !== 0) return transcriptTransferRefusal("The exact destination transcript could not be staged.", pushed.reason);
         const staged = await contextRpc(machine, "stage-transcript", plan, { captured });
         if (!staged.ok) return staged;
+        if (startup) {
+          assertContextMoving(plan, options);
+          assertPinnedMoveLinks(plan, "source", options);
+          const { capture } = startup.proof;
+          let sent: Awaited<ReturnType<typeof contextRpc>>;
+          if (plan.startupRows === 2) {
+            const { manifest, offer, pages } = packStartupPages(plan, cuts, capture, startup.frames);
+            const admitted = await contextRpc(machine, "startup-rows-begin", plan, { cuts, capture, manifest });
+            if (!admitted.ok) return admitted;
+            if (admitted.value.offer !== offer) throw new Error("Startup reply names a different offer");
+            for (const [index, bytes] of pages.entries()) {
+              assertContextMoving(plan, options);
+              const page = await contextRpc(machine, "startup-rows-page", plan, { offer, index, bytes: bytes.toString("base64") });
+              if (!page.ok) return page;
+              if (page.value.offer !== offer || page.value.index !== index) throw new Error("Startup reply names a different page");
+            }
+            assertContextMoving(plan, options);
+            assertPinnedMoveLinks(plan, "source", options);
+            sent = await contextRpc(machine, "startup-rows-finish", plan, { offer });
+          } else {
+            sent = await contextRpc(machine, "startup-rows", plan, { cuts, capture, frames: startup.frames });
+          }
+          if (!sent.ok) return sent;
+          if (!isDeepStrictEqual(parseStartupRowsProof(sent.value.startupRows), startup.proof)) throw new Error("Startup reply names different frames");
+          return { ok: true, value: undefined };
+        }
         if (!options.sync.syncMoveCuts) throw new Error("Context cut synchronization is unavailable");
         // Repo first: the project batch may be the last thing arrival needs.
         await options.sync.syncMoveCuts(p, "push", [...cuts].reverse(), { fence: move });
@@ -522,12 +549,17 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (plan.version !== 1 || !("sourceCuts" in captured) || !cuts) return cannotMoveLegacy();
       if (home.machineId === sourceMachine) return installContextArrival(plan, captured, cuts, home, options);
       try {
-        const result = await contextRpc(home.machineId, "install", plan, { captured, home, cuts });
+        const links = parseMoveStoreLinks(options.journal.read(plan.moveId).find(row => row.action === "relocate-receiver-links")?.result.links,
+          plan.destinationPlacement);
+        const startupRows = expectedStartupProof(plan, cuts, captured, links, options);
+        const result = await contextRpc(home.machineId, "install", plan, { captured, home, cuts, ...(startupRows && { startupRows }) });
         if (!result.ok) return result;
         const installed = parseContextInstall(result.value.installed, plan, captured, cuts);
-        const links = options.journal.read(plan.moveId).find(row => row.action === "relocate-receiver-links")?.result.links;
-        if (!isDeepStrictEqual(links, installed.proof.stores.map(({ cursor: _cursor, ...link }) => link)))
-          return refusal("install-failed", "The install proof names different receiving stores than authorized.");
+        const { proof } = installed;
+        const observed = proof.startupRows ? { capture: proof.startupRows.capture, digests: proof.startupRows.digests } : undefined;
+        const installedLinks = proof.startupRows ? proof.stores : proof.stores.map(({ cursor: _cursor, ...link }) => link);
+        if (!isDeepStrictEqual(observed, startupRows) || !isDeepStrictEqual(installedLinks, links))
+          return refusal("install-failed", "The install proof names different receiving stores or startup rows than authorized.");
         return { ok: true, value: installed };
       } catch { return refusal("install-failed", "The exact receiving-store proof could not be read back."); }
     },

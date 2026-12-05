@@ -156,8 +156,20 @@ export async function prepareScopedTransfer(request: ScopedTransferRequest, port
   } catch (error) { return fullSync(error); }
 }
 
+export function verifyScopedStoreReceipt(db: Db, exchange: ValidatedScopedExchange, admission: ScopedAdmission & { hubMachine: MachineId }): ScopedReceipt {
+  const { intent, cut } = exchange.header;
+  const verify = () => {
+    const stored = readScopedReceipt(db, intent.operationId);
+    if (!stored || !isDeepStrictEqual(stored, { intent, cut, receiver: admission.receiver, sha256: exchange.sha256 }))
+      throw new Error("Scoped receipt is not durable");
+    assertScopedReadBack(db, exchange, admission);
+    return stored;
+  };
+  return db.raw.inTransaction ? verify() : db.raw.transaction(verify).deferred();
+}
+
 type OpenedReceiver = ReturnType<ScopedStoreAccess["openReceiver"]>;
-type Applied = { receiver: OpenedReceiver; access: ScopedStoreAccess; admission: ScopedAdmission; exchange: ValidatedScopedExchange; receipt: ScopedReceipt };
+type Applied = { receiver: OpenedReceiver; access: ScopedStoreAccess; admission: ScopedAdmission; exchange: ValidatedScopedExchange };
 
 export async function receiveScopedTransfer(request: ScopedTransferRequest, frames: readonly ScopedFrame[],
   ports: ScopedRelocatePorts): Promise<ScopedTransferResult<readonly ScopedReceipt[]>> {
@@ -204,9 +216,9 @@ export async function receiveScopedTransfer(request: ScopedTransferRequest, fram
             checkMemory(request, ports);
             handle.assertCurrent();
           } };
-          const receipt = applyScopedExchange(handle.db, exchange, { ...admission, hubMachine: ports.hubMachine,
+          applyScopedExchange(handle.db, exchange, { ...admission, hubMachine: ports.hubMachine,
             now: ports.now(), effects: handle.effects, sessionHome: id => handle.sessionHome(id) });
-          applied.push({ receiver: handle, access, admission, exchange, receipt });
+          applied.push({ receiver: handle, access, admission, exchange });
           receiver = undefined;
           break;
         } catch (error) {
@@ -216,13 +228,10 @@ export async function receiveScopedTransfer(request: ScopedTransferRequest, fram
       }
     }
     stage = "read-back";
-    const receipts = applied.map(({ receiver, access, admission, exchange, receipt }) => {
+    const receipts = applied.map(({ receiver, access, admission, exchange }) => {
       checkMemory(request, ports);
       access.assertReady("read-back");
-      const stored = readScopedReceipt(receiver.db, receipt.intent.operationId);
-      if (!stored || !isDeepStrictEqual(stored, receipt)) throw new Error("Scoped receipt is not durable");
-      assertScopedReadBack(receiver.db, exchange, { ...admission, hubMachine: ports.hubMachine });
-      return stored;
+      return verifyScopedStoreReceipt(receiver.db, exchange, { ...admission, hubMachine: ports.hubMachine });
     });
     return { kind: "verified", value: receipts };
   } catch (error) {

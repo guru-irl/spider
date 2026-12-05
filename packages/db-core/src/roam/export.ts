@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
 import { peerRowSkip } from "./row-authority";
-import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit } from "./scoped-codec";
+import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit, scopedRowLimit } from "./scoped-codec";
 import {
   portableEnvelope, readScopedStoreIdentity, scopedChangeDigest, scopedHomeDigest, scopedParentRun, scopedRunRoots, type ScopedLedgerRow,
 } from "./scoped-prefix";
@@ -150,14 +150,38 @@ function parentProofs(db: Db, intent: ScopedIntent, records: readonly RecordChan
   return parents;
 }
 
+const startupEntities = "entity IN ('sessions', 'runs', 'todos')";
+const startupIndex = "idx_roam_changes_startup_session";
+
+/** Prepare existing worktree stores before stopping the owner. */
+export function ensureScopedStartupIndex(db: Db): void {
+  db.exec(`CREATE INDEX IF NOT EXISTS ${startupIndex} ON roam_changes(writer_session, seq) WHERE ${startupEntities}`);
+}
+
+function startupChangeRows(db: Db, worktree: boolean) {
+  // The repo ledger contains only memory. Scan its sequence instead of
+  // sorting every memory change before the bounded iterator gets a row.
+  const access = worktree ? `INDEXED BY ${startupIndex}` : "NOT INDEXED";
+  const filter = worktree ? `${startupEntities} AND writer_session = ?` : "entity = 'memory'";
+  return db.prepare(`SELECT seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
+    writer_session, writer_epoch, schema_version, wire_json, coalesce(wire_json, body_json) AS portable_json,
+    NULL AS run_origin FROM roam_changes ${access} WHERE seq > ? AND seq <= ? AND ${filter} ORDER BY seq`);
+}
+
 /** Export a single sparse, bounded snapshot or fail without publishing anything. */
 export function exportScopedExchange(db: Db, intent: ScopedIntent, policy: ExportPolicy, maxBytes: number): ScopedFrame {
-  const limit = scopedByteLimit(maxBytes);
-  const { role, cursor: { sender, after }, sessionId, hubMachine } = intent;
+  const { role, cursor: { sender, after }, sessionId, hubMachine, startup } = intent;
+  const limit = scopedByteLimit(maxBytes, startup?.version);
+  const rowLimit = startup ? scopedRowLimit(startup.version) : Infinity;
   if (db.raw.inTransaction || !Number.isSafeInteger(after) || after < 0) throw new Error("Invalid scoped export cursor or transaction");
   return db.raw.transaction(() => {
-    if (!isDeepStrictEqual(readScopedStoreIdentity(db).store, sender)) throw new Error("Scoped sender identity changed");
-    const cut = headAtCursor(db, after);
+    const identity = readScopedStoreIdentity(db);
+    if (!isDeepStrictEqual(identity.store, sender) || (startup && identity.instance !== startup.sourceInstance))
+      throw new Error("Scoped sender identity changed");
+    const head = headAtCursor(db, after), cut = startup?.through ?? head;
+    if (startup && (!Number.isSafeInteger(cut) || cut < after || cut > head ||
+        (cut !== 0 && !db.prepare("SELECT 1 FROM roam_changes WHERE seq = ?").get(cut))))
+      throw new Error("Scoped cut is not in the ledger");
     const home = "entity = 'session_homes' AND row_key = ? AND origin_machine = ?";
     const filter = role === "worktree" ? "entity IN ('sessions', 'runs', 'todos', 'run_events') AND writer_session = ?"
       : role === "outward-repo" ? "entity = 'memory'"
@@ -169,13 +193,16 @@ export function exportScopedExchange(db: Db, intent: ScopedIntent, policy: Expor
       if (cache !== null) caches.set(row.seq, cache);
       return record;
     };
-    let bytes = 0;
+    let bytes = 0, rows = 0;
     const reserveBytes = (value: unknown) => {
+      if (startup && ++rows > rowLimit) throw new ScopedBoundsError("Scoped startup exceeds row limit");
       bytes += Buffer.byteLength(JSON.stringify(value)) + 1;
       if (bytes > limit) throw new ScopedBoundsError("Scoped export exceeds byte limit");
     };
     const records: RecordChange[] = [];
-    const delta = changeRows(db, sender.storeKey, `seq > ? AND seq <= ? AND (${filter})`).iterate(after, cut, ...params) as IterableIterator<ChangeRow>;
+    const statement = startup ? startupChangeRows(db, role === "worktree")
+      : changeRows(db, sender.storeKey, `seq > ? AND seq <= ? AND (${filter})`);
+    const delta = statement.iterate(after, cut, ...params) as IterableIterator<ChangeRow>;
     for (const row of delta) {
       const record = projectRow(row);
       reserveBytes(record);

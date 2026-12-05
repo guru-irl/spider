@@ -32,10 +32,11 @@ import { createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
 import { parseCaptured, pendingRelocateCheckpoints } from "./journal";
+import { resumeRelocation, settleOperation } from "./operation-settlement";
 import { resolveVerifiedArtifact } from "./transfer";
 import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
-import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SyncOutcome } from "./service";
+import { serveV0Control, summarizeSync, type V0HubControlServices, type V0PlacementControlServices, type V0PresentationControl, type V0ProgressControl, type V0SessionControlServices, type V0SettlementControl, type V0SyncOutcome } from "./service";
 import type { RelocateAdapterOptions, HomeStore, RelocateHome, RunningHome, SessionId, SetHomeRequest, V0Result } from "./types";
 
 export interface V0RuntimeOverrides {
@@ -54,7 +55,7 @@ export interface V0Runtime {
   homes: HubHomeStore;
   operations: SessionOperations;
   sync: ReturnType<typeof createSync>;
-  services: V0HubControlServices & V0SessionControlServices & V0ProgressControl & V0PresentationControl;
+  services: V0HubControlServices & V0SessionControlServices & V0ProgressControl & V0PresentationControl & V0SettlementControl;
   stopSession(request: StopRequest): Promise<SessionOutcome>;
   startSession(request: StartRequest): Promise<SessionOutcome>;
   sessionStatus(id: SessionId): Promise<SessionStatus>;
@@ -253,6 +254,13 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     }
     return {options,adapters,homes,operations,sync,services:{
       moveProgress: operations.moveProgress,
+      settle({ operationId }) {
+        if (!liveHub || !revocationDb) return { operationId, state: "unavailable" };
+        const result = settleOperation(operationId, { db: revocationDb, journal, hub: config.machineId, stagingRoot,
+          peerConcurrency: config.limits.peerConcurrency, activeMove: operations.hasActiveMove });
+        if (result.state === "abandoned" && result.kind === "relocate-v0") operations.discardInterrupted(operationId);
+        return result;
+      },
       movePresentation(request) {
         if (!liveHub || !revocationDb || !config.enabled) return [];
         const peers = config.peers;
@@ -315,7 +323,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
               return result;
             },
           };
-          return relocate(request, { ...relocatePorts, homes: moveHomes, initializeMoveHome: moveHomes.initialize, stoppedPlacements, stoppedStatus: home => cachedStatus(home, home.sessionId) },
+          return relocate(request, { ...relocatePorts, homes: moveHomes, initializeMoveHome: moveHomes.initialize, stoppedPlacements,
+            stoppedStatus: home => cachedStatus(home, home.sessionId), resumeMove: id => resumeRelocation(journalFile, config.machineId, id) },
             { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
         }, () => homes.read(request.sessionId));
         // Reconciliation may queue writes for this session. Wait only after

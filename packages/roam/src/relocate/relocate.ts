@@ -129,6 +129,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   contextOnlyMove: true;
   initializeMoveHome: RelocatePorts["homes"]["initialize"];
   queueSourceSync(machineId: string): void;
+  resumeMove(moveId: RelocateId): void;
 }>, readiness?: Readiness, observer?: RelocateProgressObserver): Promise<SettledRelocateOutcome> {
   const progress: RelocateProgressObserver | undefined = observer && (event => {
     try { observer(event); }
@@ -136,8 +137,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   });
   let home: RelocateHome | null = null;
   let moveId: RelocateId | null = null;
-  let unstartedMove: RelocateId | null = null;
-  let firstHomeFencePending = false;
+  let ownedCheckpoint: RelocateId | null = null;
   let step: RelocateStep = "check";
   let entered = false;
   const refusalForError = (error: unknown): V0Refusal => {
@@ -172,16 +172,13 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     return { ok: true, value: { home, moveId: home.moveId, disposition, stop } };
   }
   const cas = async (expected: RelocateHome, next: RelocateHome, review?: { hold: WorkspaceConfigHold; placement: SessionPlacement }) => {
-    const firstMark = next.state === "moving" && next.moveId === unstartedMove;
     const result = await (next.state === "stopped" ? requireStoppedPlacements().commitStopped(expected, next, review)
       : ports.homes.compareAndSwap(expected, next)).catch(async error => {
       // A lost reply may hide an applied CAS. Never report the cached prior home.
       try { home = await ports.homes.read(request.sessionId); } catch { home = null; }
-      if (firstMark && (!home || !sameHome(home, expected))) unstartedMove = null;
       throw error;
     });
     home = result.home;
-    if (firstMark && (result.kind !== "conflict" || home?.moveId === next.moveId)) unstartedMove = null;
     if (result.kind === "conflict") refuse("home-conflict", "The session home changed during relocation.");
   };
   const wallNow = () => readiness?.clock.now() ?? Date.now();
@@ -201,8 +198,14 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     const timing = started && { step: started.step, startedAt: started.startedAt, endedAt: wallNow(), elapsedMs: monotonicNow() - started.monotonicStart };
     try { await ports.journal.save(checkpoint, timing); }
     catch { refuse("journal-unavailable", "The relocation checkpoint could not be saved."); }
+    ownedCheckpoint = checkpoint.plan.moveId;
     reportCheckpoint(checkpoint);
   };
+  function resume(checkpoint: RelocateCheckpoint) {
+    try { ports.resumeMove?.(checkpoint.plan.moveId); }
+    catch { refuse("journal-unavailable", "This move cannot be resumed from its journal.", "Check spider roam status before changing the session location."); }
+    ownedCheckpoint = checkpoint.plan.moveId;
+  }
   const confirm = async (home: RunningHome, placement: SessionPlacement, startPending?: V0Refusal) => {
     const exact = ports.confirmPending?.bind(ports);
     if (startPending && !exact) throw new PortRefusal(startPending);
@@ -229,7 +232,6 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     const allocated = ports.newMoveId();
     if (!ports.contextOnlyMove || !verifyStopped) reportMoveId(allocated);
     const plan = value(await ports.check(request, source, allocated, verifyStopped));
-    unstartedMove = plan.moveId;
     if (ports.contextOnlyMove && verifyStopped) reportMoveId(allocated);
     return { ...(plan.version === 1 && { version: 1 as const, destinationCuts: [] }), plan,
       completed: ["check"], captured: null, installed: null, terminal: null, result: null };
@@ -261,18 +263,14 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         // Replacing a prior attempt's token never reopens resident admission.
         const fenceId = randomUUID();
         try {
-          firstHomeFencePending = true;
           value(await ports.fenceResident(machineId, id, fenceId));
           const initialize = ports.initializeMoveHome ?? ports.homes.initialize;
           home = await initialize(id, machineId);
-          // The session is homed now, and its home governs admission.
-          firstHomeFencePending = false;
         } catch (error) {
           // Either acknowledgement could be lost after the write committed.
           // An unreadable or legacy row is not evidence of raw absence.
           try {
-            if ((await ports.readExactHome(id)).kind === "absent" && (await ports.unfenceResident(machineId, id, fenceId)).ok)
-              firstHomeFencePending = false;
+            if ((await ports.readExactHome(id)).kind === "absent") await ports.unfenceResident(machineId, id, fenceId);
           } catch { /* Leave the token in place for a fenced retry. */ }
           throw error;
         }
@@ -308,6 +306,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           if (disposition === "relocated" && ports.requireWorkspaceConfigCheck && installConfigChanges(pending.installed!)?.length !== 0)
             refuse("install-failed", "This move did not verify unchanged project config.",
               `Run spider roam stop ${request.sessionId}, review the destination's project config, then run spider roam start ${request.sessionId}.`);
+          resume(pending);
           if (disposition === "relocated") ports.queueSourceSync?.(pending.plan.source.machineId);
           value(await ports.publishHome(home, home.machineId));
           if (disposition === "relocated") await finalizeArrival(home, placement);
@@ -336,6 +335,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
             reportCheckpoint(pending);
             step = "commit-home";
             const timing = beginTiming(step);
+            resume(pending);
             ports.queueSourceSync?.(pending.plan.source.machineId);
             value(await ports.publishHome(home, home.machineId));
             await finalizeArrival(home, pending.installed.placement);
@@ -344,6 +344,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
             return stoppedReply(home, "relocated");
           }
           if (matchesRestored(pending, home)) {
+            resume(pending);
             await save({ ...pending, result: { moveId: pending.plan.moveId, home, disposition: "undone" } });
           }
           return stoppedReply(home, "already-home");
@@ -382,6 +383,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         if (ports.contextOnlyMove && pending.plan.version !== 1)
           refuse("legacy-record-unconverted", "The pending move uses the old workspace protocol.",
             "Finish or undo this move with the old release before upgrading.");
+        resume(pending);
         checkpoint = pending;
         reportCheckpoint(pending);
       } else if (checkedFirst) {
@@ -545,8 +547,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       try { return await run(); }
       catch (error) {
         const refusal = refusalForError(error);
-        if (unstartedMove && !firstHomeFencePending) {
-          try { await ports.journal.finishRefusal(unstartedMove, refusal); }
+        if (ownedCheckpoint) {
+          try { await ports.journal.finishRefusal(ownedCheckpoint, refusal); }
           catch { /* Preserve the original refusal if the journal write fails. */ }
         }
         return { ok: false, step, home, moveId, refusal };

@@ -7,6 +7,7 @@ import { resolveControlMachine, resolveControlSession } from "../commands";
 import { forgottenDestinationRefusal } from "../revocation";
 import { forceWarning, setHomeReplicationRefusal } from "./set-home";
 import type { StoppedRelocateSuccess } from "./relocate";
+import { isOperationId, type SettleOutcome } from "./operation-settlement";
 import { V0SessionCallError, type V0PlacementControlServices, type V0SessionControlServices } from "./service";
 import { readManagedHome } from "./home";
 import { oldHoldsGuide } from "./context-cutover";
@@ -192,6 +193,31 @@ export function parseV0Control(argv: readonly string[]): V0PublicControl | null 
   if (kind === "relocate" && args.length === 4) return { kind, session, machine };
   if (kind === "set-home" && args.length === 5 && force === "--force") return { kind, session, machine, force: true, confirmation: null };
   return null;
+}
+
+const settleText: Record<SettleOutcome["state"], string> = {
+  abandoned: "Operation recorded as abandoned. Its session location did not change.",
+  "already-complete": "The operation is already complete.",
+  active: "A move or transfer worker is still active. Wait for it to finish before settling.",
+  "not-found": "No operation with that ID was found.",
+  unsupported: "Only hub relocations and artifact transfers can be settled.",
+  unavailable: "Settlement requires the live roaming hub. Check spider roam doctor.",
+};
+export async function runSettle(args: readonly string[], settle: (request: { operationId: string }) => Promise<SettleOutcome>,
+  io: Pick<V0CommandIO, "out" | "err">): Promise<number> {
+  const json = args.at(-1) === "--json", operationId = args[0];
+  if (args.length !== (json ? 2 : 1) || !isOperationId(operationId)) {
+    if (json) io.out(`${JSON.stringify({ state: "invalid-arguments" })}\n`);
+    else io.err("Use spider roam settle <operation-id> [--json].\n");
+    return 2;
+  }
+  let result: SettleOutcome;
+  try { result = await settle({ operationId }); }
+  catch { result = { operationId, state: "unavailable" }; }
+  const code = result.state === "abandoned" || result.state === "already-complete" ? 0 : 1;
+  if (json) io.out(`${JSON.stringify(result)}\n`);
+  else (code === 0 ? io.out : io.err)(`${settleText[result.state]}\n`);
+  return code;
 }
 
 export async function runV0Control(control: V0PublicControl, config: RoamConfig,

@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -192,10 +192,7 @@ it("cancelling a superseded operation releases pending evidence but never replac
   journal.begin(committed); journal.record(committed.id, "done", { through: 4 }); journal.cancel(committed.id);
   expect(journal.begin(committed)).toMatchObject({ kind: "done", result: { through: 4 } });
 }, 5000);
-it("journal pruning is bounded and respects retained sync references", () => {
-  const { file } = fixture(), journal = openJournal(file);
-  journal.begin({ ...operation, id: "read-0", kind: "cursor", args: {} });
-  journal.record("read-0", "done", { value: { lastSeq: 0 } });
+function copyCompletedOperations(file: string, template: string, ids: readonly string[]): void {
   // Copy a real completed operation in one transaction; this test targets pruning,
   // not the cost of hundreds of individually durable journal writes.
   const db = openDb(file);
@@ -203,13 +200,20 @@ it("journal pruning is bounded and respects retained sync references", () => {
     const copyOperation = db.prepare(`INSERT INTO roam_operations
       (operation_id, machine_id, expected_epoch, kind, digest, result_json, references_json, released, completed_at)
       SELECT ?, machine_id, expected_epoch, kind, digest, result_json, references_json, released, completed_at
-      FROM roam_operations WHERE operation_id = 'read-0'`);
+      FROM roam_operations WHERE operation_id = ?`);
     const copyAction = db.prepare(`INSERT INTO roam_operation_actions (operation_id, action, result_json)
-      SELECT ?, action, result_json FROM roam_operation_actions WHERE operation_id = 'read-0'`);
+      SELECT ?, action, result_json FROM roam_operation_actions WHERE operation_id = ?`);
     db.raw.transaction(() => {
-      for (let i = 1; i < 260; i++) { copyOperation.run(`read-${i}`); copyAction.run(`read-${i}`); }
+      for (const id of ids) { copyOperation.run(id, template); copyAction.run(id, template); }
     }).immediate();
   } finally { db.close(); }
+}
+
+it("journal pruning is bounded and respects retained sync references", () => {
+  const { file } = fixture(), journal = openJournal(file);
+  journal.begin({ ...operation, id: "read-0", kind: "cursor", args: {} });
+  journal.record("read-0", "done", { value: { lastSeq: 0 } });
+  copyCompletedOperations(file, "read-0", Array.from({ length: 259 }, (_, i) => `read-${i + 1}`));
   const old = Date.now() + 2000;
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(255);
   expect(journal.prune(old, 1000, id => id === "read-0")).toHaveLength(4);
@@ -217,15 +221,16 @@ it("journal pruning is bounded and respects retained sync references", () => {
 }, 5000);
 it("bounded journal sweeps advance past retained artifacts after reopening", () => {
   const { file } = fixture(), journal = openJournal(file);
-  for (let i = 0; i < 256; i++) {
-    const id = `held-${String(i).padStart(3, "0")}`;
-    journal.begin({ ...operation, id }); journal.record(id, "done", { artifactId: "retained-artifact" });
-  }
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+  onTestFinished(() => { clock.mockRestore(); });
+  const template = "held-000";
+  journal.begin({ ...operation, id: template }); journal.record(template, "done", { artifactId: "retained-artifact" });
+  copyCompletedOperations(file, template, Array.from({ length: 255 }, (_, i) => `held-${String(i + 1).padStart(3, "0")}`));
+  clock.mockReturnValue(2_000); // The control is after the retained page even if setup runs in one tick.
   journal.begin({ ...operation, id: "completed-control", kind: "enable-capture", args: { storeKey: "global" } });
   journal.record("completed-control", "done", { value: { enabled: true } });
-  const old = Date.now() + 2000;
-  expect(journal.prune(old, 1000)).toEqual([]);
-  expect(openJournal(file).prune(old, 1000)).toEqual(["completed-control"]);
+  expect(journal.prune(4_000, 1_000)).toEqual([]);
+  expect(openJournal(file).prune(4_000, 1_000)).toEqual(["completed-control"]);
   expect(journal.read("held-000")).toHaveLength(1);
 }, 5000);
 it("changed arguments under one ID refuse before effect", () => {

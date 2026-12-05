@@ -2685,6 +2685,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
           };
         }
         const supervisorInterview = interviewValidation?.ok === true ? interviewValidation.interview : undefined;
+        if (reason !== "progress_update" && historyMode === "unknown") {
+          return { content: [{ type: "text", text: HISTORY_UNAVAILABLE_NOTICE }], details: { error: true } };
+        }
 
         let connectedClient: IntercomClient;
         try {

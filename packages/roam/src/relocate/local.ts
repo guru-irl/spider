@@ -136,14 +136,15 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
     inspect:id=>inspectIdLock(lockRoot,id),probe:probeLocalProcess,
     tree:localProcessTree,groupBlockers:localGroupBlockers,
     async writerBlockers(id, placement, requireCheckout) {
+      const scope = { lockRoot, sessionId: id };
       const saved = placement ? undefined : readManagedPlacementValue(options.globalDb, id);
       const known = placement ?? (saved === undefined ? undefined : parsePlacement(saved));
-      if (known?.version === 1) return [...await locklessPiInCheckout(known.cwd), ...await contextWriterBlockers(known, options)];
+      if (known?.version === 1) return [...await locklessPiInCheckout(known.cwd, scope), ...await contextWriterBlockers(known, options)];
       const row = known ? undefined : options.globalDb.prepare("SELECT file,cwd,stores_json FROM roam_locations WHERE session_id=?").get(id) as {file:string|null;cwd:string|null;stores_json:string} | undefined;
       const cwd = known?.cwd ?? row?.cwd;
       if (!cwd && options.config.role === "hub") {
         const source = await discoverOrdinarySource(id,options);
-        if (source.ok) return [...await locklessPiInCheckout(source.value.root), ...await localWriterBlockers(id,source.value.root,source.value.placement.stores,options)];
+        if (source.ok) return [...await locklessPiInCheckout(source.value.root, scope), ...await localWriterBlockers(id,source.value.root,source.value.placement.stores,options)];
         if (requireCheckout) throw new Error("The ordinary checkout could not be verified");
       }
       if (!cwd) {
@@ -157,7 +158,7 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
       const checkout = await realpath(root);
       if (!insideDirectory(checkout,await realpath(cwd))) throw new Error("The working directory is outside the checkout");
       const stores = known?.stores ?? (row ? parseLocationStores(JSON.parse(row.stores_json)) : []);
-      return [...await locklessPiInCheckout(checkout), ...await localWriterBlockers(id,checkout,stores,options)];
+      return [...await locklessPiInCheckout(checkout, scope), ...await localWriterBlockers(id,checkout,stores,options)];
     },
     async claimFree(id) {
       const startIdentity = processStartIdentity(process.pid);

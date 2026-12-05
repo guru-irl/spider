@@ -438,7 +438,7 @@ describe("v0 local runtime",()=>{
    expect(await local.stop(id,moving)).toMatchObject({ok:false,refusal:{code:"session-busy"}});
    expect(f.signalled).toEqual([]);
   });
- it.each(["open transcript", "idle transcript", "other session's lock"])("names the checkout-wide stop and start rule for a pi: %s", async mode => {
+ it.each(["open transcript", "idle transcript", "other session's lock"])("checks a checkout Pi before stopping or starting: %s", async mode => {
   const f = runtimeFixture();
   const {file, placement, moving} = localCheckout(f);
   const child = spawn(process.execPath, ["-e", `
@@ -464,6 +464,11 @@ describe("v0 local runtime",()=>{
    const local = createLocalRuntime(f.options);
    const stopped = await local.stop(id, moving);
    expect(child.exitCode).toBeNull();
+   if (otherLock) {
+    expect(stopped).toEqual({ok: true, value: undefined});
+    expect(await local.owner(id)).toEqual({kind: "free"});
+    return;
+   }
    expect(stopped).toMatchObject({ok: false, refusal: {code: "session-busy",
     message: expect.stringContaining(`PID ${child.pid} (pi)`), nextStep: "Close these, then rerun relocate."}});
    expect(await local.owner(id)).toEqual({kind: "unknown"});

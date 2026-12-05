@@ -99,7 +99,7 @@ function replayDir(): string {
 const marker = (id: string, customType: string, data?: unknown): SessionEntry => ({
   type: "custom", id, parentId: null, timestamp: billingTime, customType, data,
 });
-const oldReceipt = (id: string, parentId: string): SessionEntry => ({
+const oldReceipt = (id: string, parentId: string): Extract<SessionEntry, { type: "custom_message" }> => ({
   type: "custom_message", customType: "intercom_message", id, parentId, timestamp: billingTime, content: "Old work", display: true,
   details: { from: peer, message: oldWork("cold-0"), intercom: { sessionId: "own", activationEpoch: "old" } },
 });

@@ -42,6 +42,12 @@ import { sameCwd } from "./cwd.js";
 import { formatContextUsage } from "./format-context.js";
 import { openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.js";
 
+// Pi exposes this method at runtime but omits it from ReadonlySessionManager.
+function getEntryCount(manager: ExtensionContext["sessionManager"]): number | undefined {
+  const counted = manager as typeof manager & { getEntryCount?: () => number };
+  return typeof counted.getEntryCount === "function" ? counted.getEntryCount() : undefined;
+}
+
 export const V0_MAC_REPLY_ONLY_MESSAGE: string = "Sessions on the Mac accept messages from other machines only as replies to their own asks. To answer an ask, use reply.";
 const V0_TRANSCRIPT_SAVE_FAILURE = "\nThe transcript entry could not be saved.";
 const V0_TEXT_TOO_LARGE = `Remote intercom text is too large. Use at most ${V0_TEXT_BYTES / 1024} KiB after JSON encoding.`;
@@ -1130,12 +1136,20 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const initialIdentity = currentSessionId ? buildPresenceIdentity(pi, currentIntercomSessionId ?? currentSessionId) : null;
     lastPresenceName = initialIdentity?.name ?? null;
     lastPresenceRuntimeFallbackAlias = initialIdentity?.runtimeFallbackAlias ?? null;
+    let scannedManager = getLiveContext()?.sessionManager;
+    let scannedCount = scannedManager ? getEntryCount(scannedManager) : undefined;
+    let scannedIdentity = initialIdentity;
     namePollTimer = setInterval(() => {
-      if (!currentSessionId || !getLiveContext()) {
+      const live = getLiveContext();
+      if (!currentSessionId || !live) {
         return;
       }
       refreshInitialHome();
-      const identity = buildPresenceIdentity(pi, currentIntercomSessionId ?? currentSessionId);
+      const manager = live.sessionManager;
+      const count = getEntryCount(manager);
+      const identity = count !== undefined && scannedIdentity && manager === scannedManager && count === scannedCount
+        ? scannedIdentity : buildPresenceIdentity(pi, currentIntercomSessionId ?? currentSessionId);
+      scannedManager = manager; scannedCount = count; scannedIdentity = identity;
       if (identity.name !== lastPresenceName || identity.runtimeFallbackAlias !== lastPresenceRuntimeFallbackAlias) {
         syncPresenceIdentity(currentSessionId);
       }

@@ -1,4 +1,5 @@
-import { CustomEditor, Theme, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, SessionManager, Theme, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import { Container, CURSOR_MARKER, KeybindingsManager, ScrollView, Text, TUI_KEYBINDINGS, TuiAltScreen, VStack, renderFakeCursor, stripTerminalSequences, visibleWidth, type EditorTheme, type Terminal, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULTS } from "../control.js";
@@ -21,18 +22,19 @@ const BLUE = "\x1b[38;2;130;170;255m";
 const GREEN = "\x1b[38;2;80;250;123m";
 const STRIP = "\x1b[48;2;16;16;18m";
 
-function session(existing?: typeof stock, register = registerInputBand) {
+function session(existing?: typeof stock, register = registerInputBand, history?: ReturnType<typeof windowedHistory>) {
   type Factory = Parameters<ExtensionUIContext["setEditorComponent"]>[0];
   let factory: Factory = existing;
   let config: Record<string, unknown> = {};
   const handlers = new Map<string, (evt: unknown, ctx: unknown) => void>();
   const pi = { on: (evt: string, handler: (evt: unknown, ctx: unknown) => void) => handlers.set(evt, handler) } as unknown as ExtensionAPI;
   const buildContextEntries = vi.fn<() => unknown[]>(() => []);
-  const ctx = { cwd: "/project", mode: "tui", hasUI: true, sessionManager: { buildContextEntries }, ui: { theme, setEditorComponent: (next: Factory) => { factory = next; }, getEditorComponent: () => factory } };
+  const notify = vi.fn();
+  const ctx = { cwd: "/project", mode: "tui", hasUI: true, sessionManager: { ...history, buildContextEntries }, ui: { theme, notify, setEditorComponent: (next: Factory) => { factory = next; }, getEditorComponent: () => factory } };
   register(pi, { CustomEditor }, () => config);
   return {
     start: (reason = "startup") => handlers.get("session_start")?.({ reason }, ctx),
-    buildContextEntries,
+    buildContextEntries, notify,
     stop: () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx),
     configure: (next: Record<string, unknown>) => { config = next; },
     factory: () => factory,
@@ -90,6 +92,34 @@ describe("input band", () => {
       expect(editor.getText()).toBe(text);
     }
   });
+  it("reads windowed editor history only when binding and replays the kept prompts", () => {
+    const sm = SessionManager.inMemory("/project");
+    sm.appendMessage({ role: "user", content: "old summarized prompt", timestamp: 1 });
+    const kept = sm.appendMessage({ role: "user", content: "kept prompt", timestamp: 2 });
+    sm.appendCompaction("Summary", kept, 100);
+    sm.appendMessage({ role: "user", content: "latest prompt", timestamp: 3 });
+    const s = session(undefined, registerInputBand, windowedHistory(() => sm.getEntries(), () => sm.getLeafId()));
+    s.buildContextEntries.mockImplementation(() => sm.buildContextEntries());
+    s.start("resume");
+    expect(s.buildContextEntries).toHaveBeenCalledOnce();
+    for (const editor of [s.editor(), s.editor()]) {
+      for (const prompt of ["latest prompt", "kept prompt", "kept prompt"]) {
+        editor.handleInput("\x1b[A");
+        expect(editor.getText()).toBe(prompt);
+      }
+    }
+    expect(s.buildContextEntries).toHaveBeenCalledOnce();
+  });
+
+  it("keeps Pi's editor after unreadable editor history", () => {
+    const s = session(undefined, registerInputBand, windowedHistory(() => [], () => null));
+    s.buildContextEntries.mockImplementation(() => { throw Error("Unreadable context"); });
+    s.start("resume");
+    expect(s.factory()).toBeUndefined();
+    expect(s.notify).toHaveBeenCalledWith("Editor history is unavailable.", "warning");
+    expect(s.buildContextEntries).toHaveBeenCalledOnce();
+  });
+
   it("draws two half edges and one opaque text row for empty or single-line input", () => {
     const e = editor("hello");
     const rows = e.render(16);

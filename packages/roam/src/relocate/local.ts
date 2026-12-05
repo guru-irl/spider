@@ -6,7 +6,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { getBinding, openDbReadOnly, projectRoot } from "@spider/db-core";
 import { realpathSync, watch } from "node:fs";
 import { openLinkedStore } from "@spider/db-core/roam/store-links";
-import { contextStoreLinks, localContextPlacement } from "./context-placement";
+import { assertPinnedMoveLinks, contextStoreLinks, localContextPlacement } from "./context-placement";
 import { discoverOrdinarySource } from "./ordinary-source";
 import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalog";
 import { convertedLegacyArrival } from "./context-cutover";
@@ -15,7 +15,7 @@ import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roa
 import { inspectSession, SessionNoteError } from "../session-file";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { createStorePort } from "../stores";
-import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, errorDiagnostic, type Diagnostic } from "./journal";
+import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
 import { homedir } from "node:os";
 import { setImmediate as yieldTurn, setTimeout as delay } from "node:timers/promises";
 import { inspectIdLock, claimIdLock, bootIdChanged, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
@@ -32,7 +32,7 @@ import { createLocalExactHc, resolveParticipantPi } from "../launcher";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
 import { createLocalStop, queueStopMode, readinessDeadline, type ReadinessDeadline } from "./local-stop";
 import { MoveRefusal } from "./logical-path";
-import { finalizeContextArrival, isBusyArrivalRead } from "./transfer";
+import { finalizeContextArrival, isBusyArrivalRead, verifyInstalledArrivalStores } from "./transfer";
 import type { StopMode, StopObservation } from "./session-stop-types";
 import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
@@ -753,7 +753,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     if (known && !isDeepStrictEqual(known, placement)) throw new MoveRefusal("home-conflict", "The local launch differs from the saved context placement.");
     return readLocalArrival(options.journal, home, placement, convertedLegacyArrival(options.globalDb, home, placement));
   }
-  function proveContextStoreOrigin(placement: PlacementV1, pendingRow?: (file: string) => void): void {
+  function proveContextStoreOrigin(placement: PlacementV1, pendingRow?: (file: string) => void, activeEpoch?: number): boolean {
     const { sessionId, historyMachine } = placement;
     const { links } = contextStoreLinks(placement, options, 0);
     const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
@@ -765,14 +765,29 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       }
       if (origin !== historyMachine) throw new MoveRefusal("home-conflict",
         `Session ${sessionId} has a different origin in the linked project: expected ${historyMachine}, found ${origin}.`);
+      return activeEpoch !== undefined && Boolean(db.prepare("SELECT 1 FROM roam_sessions WHERE session_id=? AND epoch=? AND state='active'")
+        .get(sessionId, activeEpoch));
     } finally { db.close(); }
   }
-  function proveContextLaunch(home: RunningHome, placement: PlacementV1, cwd = placement.cwd, pendingRow?: (file: string) => void): void {
-    arrivalRead(() => {
+  function proveContextLaunch(home: RunningHome, placement: PlacementV1, cwd = placement.cwd, pendingRow?: (file: string) => void,
+    stage?: "activate" | "spawn") {
+    return arrivalRead(() => {
       if (realpathSync(cwd) !== placement.cwd) throw new MoveRefusal("home-conflict", `Pi must open the installed working folder. Open it from ${placement.cwd} and try again.`);
-      if (contextArrival(home, placement)?.finalized === false)
+      const arrival = contextArrival(home, placement);
+      if (arrival?.finalized === false)
         throw new MoveRefusal("start-pending", "The committed arrival note is pending. Finish it with spider roam start or relocate.");
-      proveContextStoreOrigin(placement, pendingRow);
+      const firstRunningEpoch = arrival && arrival.installed.arrival.epoch + (arrival.plan.source.state === "stopped" ? 1 : 0);
+      if (!stage || !arrival?.installed.proof.startupRows || home.epoch !== firstRunningEpoch) {
+        proveContextStoreOrigin(placement, pendingRow);
+        return;
+      }
+      assertPinnedMoveLinks(arrival.plan, "destination", options);
+      const active = proveContextStoreOrigin(placement, pendingRow, stage === "activate" ? home.epoch : undefined);
+      // Pi can repeat activation after the active epoch was granted. A later
+      // spawn can also follow legitimate edits once the first guard ran.
+      if (active || arrival.startupSpawnProved) return;
+      verifyInstalledArrivalStores(arrival.plan, arrival.installed, options);
+      return stage === "spawn" ? arrival : undefined;
     });
   }
   async function finalizeArrival(home: SettledHome, placement: SessionPlacement): Promise<V0Result<void>> {
@@ -894,8 +909,9 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
             throw new Error("The session owner changed before the native spawn.");
           if (!sameManagedHome(await options.homes.read(home.sessionId), home))
             throw new MoveRefusal("home-conflict", "The local home changed before the native spawn.");
-          if (placement.version === 1) proveContextLaunch(home, placement);
+          const startup = placement.version === 1 ? proveContextLaunch(home, placement, placement.cwd, undefined, "spawn") : undefined;
           if (timeExpired(time)) throw new MoveRefusal("start-pending", "The exact session launch ran out of readiness time.");
+          if (startup) recordStartupSpawn(options.journal, startup.plan, startup.installed);
         });
         return {ok:true,value:launched};
       }, time?.signal, time?.remaining());
@@ -976,7 +992,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         };
         if (!await authorized() || home.state !== "running" || home.destination !== null || home.machineId !== options.config.machineId || placement.machineId !== home.machineId || home.sessionId !== placement.sessionId) return refusal("home-conflict","The home does not authorize this local activation.");
         if (timeExpired(time)) return launchTimedOut();
-        if (placement.version === 1) proveContextLaunch(home, placement);
+        if (placement.version === 1) proveContextLaunch(home, placement, placement.cwd, undefined, "activate");
         const stores=createStorePort(options.config,options.globalDb);
         try { for(const key of placement.stores) if(key.startsWith("worktree:")) {
           await checkHome();

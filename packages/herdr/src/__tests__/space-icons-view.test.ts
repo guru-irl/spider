@@ -16,7 +16,7 @@ function nodes(node: any): any[] { return node && typeof node === 'object' ? [no
 function texts(node: any): string[] { return typeof node === 'string' ? [node] : node.items.flatMap(texts); }
 function nodeId(root: any, id: string) { return nodes(root).find(node => node.styles.id?.[0] === id); }
 
-function popup(options: { icons?: unknown; checking?: boolean; fallbackShape?: string; fonts?: { body: string; paths: string } } = {}) {
+function popup(options: { icons?: unknown; checking?: boolean; noProps?: boolean; fallbackShape?: string; fonts?: { body: string; paths: string } } = {}) {
   const modules = createUiModules();
   const kit = modules['gpui-kit']!;
   const base = modules['gpui-base']!;
@@ -39,7 +39,7 @@ function popup(options: { icons?: unknown; checking?: boolean; fallbackShape?: s
   } };
   const herdr = {
     ...createHostModule({
-      props: () => options.checking ? null : { overlay: 'popup-1', spaceId: 's1', spaceName: spaces[0]!.name, fallbackShape: options.fallbackShape, fonts: options.fonts },
+      props: () => options.noProps ? null : { overlay: 'popup-1', spaceId: 's1', spaceName: spaces[0]!.name, fallbackShape: options.fallbackShape, fonts: options.fonts },
       shared: (key: string) => key === 'space.icons' ? options.icons : null,
       spaces: () => spaces,
       machines: () => [],
@@ -75,6 +75,7 @@ it('opens an 8-column, square-cornered popup with a focused search field and aut
   const h = popup({ fallbackShape: 'star', fonts: { body: 'Body', paths: 'Paths' } });
   const root = h.render(), grid = h.grid(), firstRow = grid.items[0];
   expect(root.styles).toMatchObject({ rounded: [0], bg: ['#161618'], border_1: [], border_color: ['#58585b'], font_family: ['Body'] });
+  expect(h.find('search-input').styles.font_family).toEqual(['Body']);
   expect(nodes(root).filter(node => node.styles.rounded?.[0] !== 0)).toEqual([]);
   expect(grid.styles).toMatchObject({ h: [224], overflow_hidden: [] });
   expect(grid.items).toHaveLength(6);
@@ -158,8 +159,8 @@ it('does not save or close for an empty search result, but still closes on Escap
   expect(h.calls).toEqual([['closeOverlay', 'popup-1']]);
 });
 
-it('does not focus, write state, or close in the checker', () => {
-  const h = popup({ checking: true });
+it.each([{ checking: true }, { noProps: true }])('does not take focus or write without a live popup (%j)', options => {
+  const h = popup(options);
   expect(h.render()).toBeDefined();
   expect(h.focus).not.toHaveBeenCalled();
   expect(h.bindings).toEqual([]);

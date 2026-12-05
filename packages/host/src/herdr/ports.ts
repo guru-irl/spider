@@ -352,6 +352,7 @@ import { relativeImports, rewriteImportPrefix } from './imports.js';
 export { rewriteImportPrefix } from './imports.js';
 
 type StagedFile = Pick<InstallFile, 'path' | 'bytes' | 'mode' | 'terminalKeys' | 'keys' | 'observedTargetHash'>;
+const SPACE_ICONS_MOD = 'spider-space-icons';
 
 const nativeKeyCandidates: Readonly<Record<string, KeySections>> = {
   '0.1.13': { terminal: { 'cmd-f': 'terminal.search' }, global: { 'cmd-m': 'window.minimize' } },
@@ -395,7 +396,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     ...(selected?.crossMachine || additionalFor(selected?.upstreamVersion)['new-menu'] ? ['spider-new-menu'] : []),
   ];
   const modNames = (selected: (LookPatchSet & { crossMachine?: CrossMachineLookRecipe }) | undefined, hasToast: boolean) => [
-    'agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'picker',
+    'agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'picker', 'space-icons',
     ...auxiliaryModIds(selected).map(name => name.slice('spider-'.length)),
     ...(hasToast ? ['toast'] : []),
   ];
@@ -425,6 +426,13 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const files = await assetFiles(join(assets, 'mods/spider-rail'));
     files.push({ relative: 'data.js', bytes: await readFile(join(assets, 'mods/spider/data.js')) },
       { relative: 'shared/feed.js', bytes: await readFile(join(assets, 'shared/feed.js')) });
+    return files.map(file => ({ path: join(directory, file.relative), bytes: file.bytes }));
+  };
+  const spaceIconsFiles = async (appHome: string): Promise<StagedFile[]> => {
+    const assets = join(packageRoot, 'packages/herdr/assets');
+    const directory = join(appHome, 'mods', SPACE_ICONS_MOD);
+    const files = await assetFiles(join(assets, 'space-icons'));
+    for (const name of ['shared/italic.js', 'shared/look.js']) files.push({ relative: name, bytes: await readFile(join(assets, name)) });
     return files.map(file => ({ path: join(directory, file.relative), bytes: file.bytes }));
   };
   const pickerFiles = async (request: SetupRequest, context: SetupContext, fonts: Awaited<ReturnType<typeof prepareFonts>>['families'], modIds: readonly string[], inspection = false, release?: string): Promise<{ path: string; bytes: Buffer; mode?: number }[]> => {
@@ -767,11 +775,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const railEntries = inspection ? [] : (await readRailEntries(request.config.app.home, modNames(patches, toast.length > 0).map(name => `spider-${name}`))).entries;
     const layout = buildGlassLayout(current, { release: appVersion, menu: patched.menu?.name, windowBlur: request.config.look?.windowBlur, agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', rail, railEntries, chrome: 'spider-chrome', toast: toast.length ? 'spider-toast' : undefined, bodyFont: fonts.families.body, autoHideTabs: request.config.look?.autoHideTabs, props: { ...props, spider: props.panel } }, previous);
     files.push({ path: layoutPath, bytes: Buffer.from(JSON.stringify(layout, null, 2)), observedTargetHash: installedLayout.hash });
-    files.push(...await railFiles(request.config.app.home));
+    files.push(...await railFiles(request.config.app.home), ...await spaceIconsFiles(request.config.app.home));
     for (const font of fonts.files) files.push({ path: join(request.config.app.home, 'fonts', font.fileName), bytes: font.bytes });
     // Self-contained mods can already have a copy of a shared module.
     const stagedByPath = new Map(files.map(file => [resolve(file.path), file.bytes]));
-    for (const copy of context.modProps.filter(copy => !['spider-toast', rail].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(patches.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(copy.props.modId) ? ['pane-service-state.js'] : [])]) {
+    for (const copy of context.modProps.filter(copy => !['spider-toast', rail, SPACE_ICONS_MOD].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(patches.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(copy.props.modId) ? ['pane-service-state.js'] : [])]) {
       const path = resolve(copy.directory, 'shared', name);
       const bytes = await readFile(join(assets, 'shared', name));
       const staged = stagedByPath.get(path);
@@ -1015,8 +1023,9 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         if (config.bytes !== null && config.mode !== 0o600) return failure('picker-config-insecure', 'Picker config must have mode 0600', `Set mode 0600 on ${configPath}, then rerun doctor.`);
         for (const file of await panelFiles(release, Boolean(selected?.crossMachine))) files.push({ path: join(request.config.app.home, 'mods/spider-panel', file.relative), bytes: file.bytes, expected: null });
         files.push(...(await railFiles(request.config.app.home)).map(file => ({ ...file, expected: null })));
+        files.push(...(await spaceIconsFiles(request.config.app.home)).map(file => ({ ...file, expected: null })));
         files.push(...(await moveSidebarFiles(request.config.app.home, release)).map(file => ({ ...file, expected: null })));
-        for (const mod of context.modProps.filter(copy => !['spider-toast', 'spider-rail'].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(selected?.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(mod.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(mod.directory, 'shared', name), bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shared', name)), expected: null });
+        for (const mod of context.modProps.filter(copy => !['spider-toast', 'spider-rail', SPACE_ICONS_MOD].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(selected?.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(mod.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(mod.directory, 'shared', name), bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shared', name)), expected: null });
         const toast = await planToastFiles(release!, request.config.app.home, join(packageRoot, 'packages/herdr/assets/toast'));
         files.push(...toast.map(file => ({ ...file, expected: null })));
         const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile });
@@ -1026,11 +1035,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const effectiveFiles = files.filter(file => !fallback?.skipped.has(file.path)).map(file => staged.get(file.path) ?? file);
         const result = await compareFiles(effectiveFiles);
         if (result.failures.length) return result;
-        const managedRoots = ['spider-picker', 'spider-rail', ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])].map(name => resolve(request.config.app.home, 'mods', name) + sep);
+        const managedRoots = ['spider-picker', 'spider-rail', SPACE_ICONS_MOD, ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])].map(name => resolve(request.config.app.home, 'mods', name) + sep);
         for (const file of files) if (!fallback?.skipped.has(file.path) && managedRoots.some(root => resolve(file.path).startsWith(root)) && (await snapshot(file.path)).hash !== context.installed[file.path]) {
           const notice = installedModMismatchNotice(file.path); return failure('installed-artifact-changed', notice.message, notice.repair);
         }
-        return loadingUnavailable(['spider-panel', 'spider-rail', 'spider-picker', ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])]);
+        return loadingUnavailable(['spider-panel', 'spider-rail', 'spider-picker', SPACE_ICONS_MOD, ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])]);
       }
       if (item === 'clones') {
         const files = (fallback?.files ?? await stagedLook(request, context, undefined, true)).filter(file => /\/mods\/spider-(?:agents|spaces|pane|tabs|chrome|menu|new-menu|picker)\//.test(file.path));

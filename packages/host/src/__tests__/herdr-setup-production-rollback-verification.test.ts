@@ -24,7 +24,7 @@ test('doctor reports mod loading not verified with fenced headless commands', as
     const report = await parts.inspect(item, f.request);
     expect(report.failures).toEqual([]);
     const names = item === 'mods'
-      ? ['spider-panel', 'spider-picker', 'spider-pane-waiting', 'spider-rail']
+      ? ['spider-panel', 'spider-picker', 'spider-space-icons', 'spider-pane-waiting', 'spider-rail']
       : ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-picker'];
     expect(report.warnings?.map(warning => warning.message).sort()).toEqual(names.map(name => `${name} source content matches; mod loading is not verified`).sort());
     for (const warning of report.warnings ?? []) {
@@ -57,7 +57,7 @@ choices = [
 test('production setup stages every relative import target in every installed mod', async () => {
   const f = await fastFixture(); await setupHerdr(f.request, f.parts);
   const missing: string[] = [];
-  for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome']) {
+  for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'space-icons']) {
     const files = await installedModFiles(join(f.h.directories.app, 'mods', `spider-${mod}`));
     for (const file of files.filter(file => file.endsWith('.js'))) {
       const source = await readFile(file, 'utf8');

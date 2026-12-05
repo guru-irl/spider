@@ -107,6 +107,8 @@ describe.sequential('published Herdr artifact', () => {
       'packages/herdr/assets/shared/navigation.js', 'packages/herdr/assets/shared/presentations.js', 'packages/herdr/assets/picker/model.js', 'packages/herdr/assets/pane/park.js', 'packages/herdr/assets/pane/machine.js', 'packages/herdr/assets/pane/actions.js',
       'packages/herdr/assets/machines/picker.js', 'packages/herdr/assets/machines/actions.js',
       'packages/herdr/assets/picker/main.js', 'packages/herdr/assets/picker/mod.json', 'packages/herdr/assets/picker/NOTICE', 'packages/herdr/assets/mods/spider/sound.js', 'packages/herdr/assets/toast/main.js', 'packages/herdr/assets/toast/mod.json', 'packages/herdr/assets/toast/filter.js', 'packages/herdr/assets/toast/NOTICE',
+      ...['main.js', 'model.js', 'catalog.js', 'mod.json', 'LICENSE-LUCIDE.txt', 'icons/rocket.svg']
+        .map(file => `packages/herdr/assets/space-icons/${file}`),
       'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.13.json', 'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.16.json',
       'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.13.json', 'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.16.json',
       'packages/herdr/assets/look/spaces-a-goto/menu-0.1.13.json', 'packages/herdr/assets/look/spaces-a-goto/menu-0.1.16.json',

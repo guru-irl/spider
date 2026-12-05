@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdtempSync, mkdirSync, readFileSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { stageSpacesAFiles } from '../../fixtures/spaces-a-inputs.js';
 import { scratchRoot } from '../environment.js';
 
 for (const version of ['0.1.13', '0.1.16'] as const) {
-  it(`${version}: stages exact composed files with resolved imports and digest manifest`, async () => {
+  it(`${version}: stages exact composed files with resolved imports and digest manifest`, async ({ onTestFinished }) => {
     const parent = join(scratchRoot(), 'e2-tests'); mkdirSync(parent, { recursive: true });
-    const root = process.env.SPIDER_SPACES_A_STAGE_ROOT ? join(process.env.SPIDER_SPACES_A_STAGE_ROOT, version) : mkdtempSync(join(parent, 'a-files-'));
+    const exportRoot = process.env.SPIDER_SPACES_A_STAGE_ROOT;
+    const root = exportRoot ? join(exportRoot, version) : mkdtempSync(join(parent, 'a-files-'));
+    if (!exportRoot) onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const staged = await stageSpacesAFiles(root, version);
     expect(staged.unresolved).toEqual([]);
-    expect(staged.files.map(file => file.path)).toContain('mods/spider-picker/shared/navigation.js');
+    const paths = staged.files.map(file => file.path);
+    expect(paths).toContain('mods/spider-picker/shared/navigation.js');
+    const spaceIcons = 'mods/spider-space-icons/';
+    expect(paths).toEqual(expect.arrayContaining(['main.js', 'model.js', 'catalog.js', 'mod.json', 'LICENSE-LUCIDE.txt', 'shared/look.js', 'shared/italic.js', 'icons/rocket.svg'].map(file => spaceIcons + file)));
+    expect(paths.filter(path => path.startsWith(`${spaceIcons}icons/`))).toHaveLength(200);
     expect(staged.files.map(file => file.path)).toContain('mods/spider-panel/sound.js');
     expect(staged.files.map(file => file.path)).toContain('mods/spider-agents/sound.js');
     expect(readFileSync(join(root, 'mods/spider-agents/main.js'), 'utf8')).toContain('spider-look:a-notification-arrival');

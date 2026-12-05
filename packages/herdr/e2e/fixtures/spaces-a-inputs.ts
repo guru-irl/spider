@@ -33,7 +33,8 @@ export async function stageSpacesAFiles(destination: string, version: SpacesAVer
   }
   const assets = async (directory: string, target: string, children = false) => {
     for (const entry of await readdir(join(assetRoot, directory), { withFileTypes: true })) {
-      if (entry.isSymbolicLink() || entry.isDirectory()) throw new Error(`unexpected asset entry ${directory}/${entry.name}`);
+      if (entry.isSymbolicLink()) throw new Error(`unexpected asset entry ${directory}/${entry.name}`);
+      if (entry.isDirectory()) { await assets(`${directory}/${entry.name}`, `${target}/${entry.name}`, children); continue; }
       if (entry.name.endsWith('.d.ts')) continue;
       if (directory === 'shared' && entry.name === 'navigation.js' && !['mods/spider-agents/shared', 'mods/spider-panel/shared', 'mods/spider-picker/shared'].includes(target)) continue;
       put(`${target}/${children && entry.name === 'children.js' ? 'spider-children.js' : entry.name}`, await readFile(join(assetRoot, directory, entry.name)), `asset:${directory}/${entry.name}`);
@@ -46,6 +47,8 @@ export async function stageSpacesAFiles(destination: string, version: SpacesAVer
   await assets('mods/spider', 'mods/spider-panel');
   put('mods/spider-agents/sound.js', await readFile(join(assetRoot, 'mods/spider/sound.js')), 'asset:mods/spider/sound.js');
   await assets('picker', 'mods/spider-picker');
+  await assets('space-icons', 'mods/spider-space-icons');
+  for (const file of ['shared/italic.js', 'shared/look.js']) put(`mods/spider-space-icons/${file}`, await readFile(join(assetRoot, file)), `asset:${file}`);
   if (composed['spider-toast']) for (const file of ['NOTICE', 'filter.js', 'main.js', 'mod.json']) {
     const asset = `toast/${version === '0.1.18' && file === 'main.js' ? 'main-0.1.18.js' : file}`;
     const bytes = await readFile(join(assetRoot, asset));

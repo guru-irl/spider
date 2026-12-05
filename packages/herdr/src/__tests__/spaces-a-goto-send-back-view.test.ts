@@ -15,9 +15,9 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the space icon popup 
   const b: SpacesAFragments = crossMachine.versions[version];
   for (const files of [replaySpacesARecipe(version, stock, a.aFragments, a), replaySpacesBRecipe(version, stock, b)]) {
     const modules = createUiModules(), kit = modules['gpui-kit']!, base = modules['gpui-base']!;
-    const calls: unknown[][] = [];
+    const calls: unknown[][] = [], fonts = { body: 'Fixture Body', paths: 'Fixture Paths' };
     const ports = { ...kit, ...base, svg: (svgPath: string) => Object.assign(kit.svg(), { svgPath }),
-      props: () => ({ tab: 'space', target: { id: 's1' }, overlay: 'menu-1' }), spaces: () => [{ id: 's1', name: 'Work', tabs: [] }], panes: () => [], keys: () => [],
+      props: () => ({ tab: 'space', target: { id: 's1' }, overlay: 'menu-1', fonts }), spaces: () => [{ id: 's1', name: 'Work', tabs: [] }], panes: () => [], keys: () => [],
       theme: () => ({ foreground: '#ececed', muted: '#b4b4b5', dim: '#969697', hover: '#262628', selected: '#29292a', border: '#58585b', popover: '#161618' }),
       closeOverlay: (id: string) => calls.push(['close', id]), openOverlay: (details: unknown) => calls.push(['open', details]),
       run: (...args: unknown[]) => calls.push(['run', ...args]),
@@ -31,7 +31,8 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the space icon popup 
     expect(rendered.map((row: any) => row.styles.rounded[0])).toEqual([0, 0, 0]);
     expect(rendered[1].items[0].svgPath).toBe('mods/workspace-chrome/layers.svg');
     rendered[1].events.on_click({}, cx);
-    expect(calls).toEqual([['close', 'menu-1'], ['open', { mod: 'spider-space-icons', kind: 'popup', width: 344, height: 396, props: { spaceId: 's1', spaceName: 'Work' } }]]);
+    expect(calls).toEqual([['close', 'menu-1'], ['open', { mod: 'spider-space-icons', kind: 'popup', width: 344, height: 396, frame: 'none',
+      props: { spaceId: 's1', spaceName: 'Work', fonts } }]]);
   }
 });
 

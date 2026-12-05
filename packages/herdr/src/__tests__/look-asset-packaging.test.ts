@@ -19,9 +19,10 @@ it.each([
   expect(mark).toContain(`fill="${tile}"`);
 });
 
-it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
+it('packs the native, pane-enabled, and 0.1.18 look assets and the space icons', () => {
   const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }));
-  const files = pack.files.map((file: { path: string }) => file.path);
+  const files: string[] = pack.files.map((file: { path: string }) => file.path);
+  const spaceIcons = 'packages/herdr/assets/space-icons/';
   const required = [
     'packages/herdr/assets/sharp/search.svg',
     'packages/herdr/assets/sharp/sidebar.svg',
@@ -29,6 +30,8 @@ it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
     'packages/herdr/assets/sharp/layers.svg',
     'packages/herdr/assets/sharp/settings.svg',
     'packages/herdr/assets/shared/italic.js',
+    ...['main.js', 'model.js', 'catalog.js', 'mod.json', 'LICENSE-LUCIDE.txt', 'icons/rocket.svg']
+      .map(file => spaceIcons + file),
     'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.18.json',
     'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.18.json',
     'packages/herdr/assets/look/spaces-a-goto/menu-0.1.18.json',
@@ -51,4 +54,6 @@ it('packs the native, pane-enabled, and 0.1.18 look assets', () => {
       .map(icon => `packages/herdr/assets/mods/spider-rail/icons/${icon}.svg`),
   ];
   expect(required.filter(path => !files.includes(path))).toEqual([]);
+  expect(files.filter(path => path.startsWith(`${spaceIcons}icons/`) && path.endsWith('.svg'))).toHaveLength(200);
+  expect(files.filter(path => path.startsWith(spaceIcons) && path.endsWith('.d.ts'))).toEqual([]);
 });

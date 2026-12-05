@@ -34,7 +34,11 @@ export interface HostDataSourceOptions {
   /** Validated core labels and read-only layout facts, never configured space guesses. */
   readOwnerFacts?(owner: Owner): Promise<Pick<SessionFeed, 'placement' | 'status' | 'ipc'>>;
   clock(): number;
+  /** Wall clock for filesystem timestamps, separate from the feed clock. */
+  fileClock?: () => number;
 }
+const realNow = Date.now;
+const RACY_NS = 1_000_000_000n;
 const preview = (text: string, limit = 180): string => scrubSecrets(text).text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').slice(0, limit);
 type PreviewEntry = { text: string; value: string };
 type PreviewCache = Map<string, PreviewEntry>;
@@ -51,7 +55,7 @@ interface DbSample { file: string; stamp?: { identity: string; writes: string } 
 interface CachedStore<T> { store: DbSample; data: T }
 interface ApprovalCache {
   global: CachedStore<ApprovalData>; repo: (CachedStore<ApprovalData> & { key: string }) | null;
-  repoPath?: string | null; aliasStamp: string; rows: SessionFeed['approvals'];
+  repoPath?: string | null; repoPathStamp?: string; aliasStamp: string; rows: SessionFeed['approvals'];
 }
 interface UsageCache { at: number; period?: ReturnType<typeof computePace>['period']; valueAt?: number; pending: boolean; publishedPending?: boolean; pace?: PaceSummary; monthCost?: SessionMonthCost }
 interface OwnerCache {
@@ -66,7 +70,7 @@ interface OwnerCache {
 // An idle tick must not pin a SQLite file (legacy cutover needs it closed).
 // Include WAL writes even when the main DB has not been checkpointed. The SHM
 // file supplies identity and permission checks, not a content change signal.
-function sampleDb(file: string): DbSample {
+function sampleDb(file: string, fileClock: () => number): DbSample {
   const sample: DbSample = { file };
   if (!file || file === ':memory:') return sample;
   const identity = (s: BigIntStats | undefined) => s ? `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}:${s.nlink}` : '';
@@ -77,6 +81,15 @@ function sampleDb(file: string): DbSample {
     const parent = directoryIdentity(dirname(file));
     const wal = sidecar('-wal'), shm = sidecar('-shm'), journal = sidecar('-journal');
     if (!parent || !db.isFile() || [wal, shm, journal].some(s => s && !s.isFile())) return sample;
+    // Committed writes within one filesystem tick can have identical stamps.
+    // Recent or future times are not safe to reuse.
+    let newest = db.mtimeNs;
+    for (const s of [db, wal, journal]) {
+      if (!s) continue;
+      if (s.mtimeNs > newest) newest = s.mtimeNs;
+      if (s.ctimeNs > newest) newest = s.ctimeNs;
+    }
+    if (BigInt(fileClock()) * 1_000_000n - newest < RACY_NS) return sample;
     sample.stamp = { identity: [parent, ...[db, wal, shm, journal].map(identity)].join('|'),
       writes: [db, wal, journal].map(writes).join('|') };
   } catch { /* A missing or unstatable store is not eligible for reuse. */ }
@@ -88,11 +101,11 @@ function sameStore(a: DbSample | undefined, b: DbSample | undefined): boolean {
 function sameDb(a: DbSample | undefined, b: DbSample | undefined): boolean {
   return sameStore(a, b) && a?.stamp?.writes === b?.stamp?.writes;
 }
-function openedDbSample(db: Db, before: DbSample | undefined): DbSample {
-  const sample = sampleDb(db.raw.name);
-  // Record the stamp before reading rows, never after. If the known path
-  // changed during the open, make the next snapshot validate it again.
-  return before?.file === sample.file && !sameDb(before, sample) ? { file: sample.file } : sample;
+function openedDbSample(db: Db, before: DbSample | undefined, fileClock: () => number): DbSample {
+  const sample = sampleDb(db.raw.name, fileClock);
+  // Trust a stamp only if the same path was sampled before the open and
+  // still matches. The handle may otherwise read a replaced file.
+  return sameDb(before, sample) ? sample : { file: sample.file };
 }
 function closeDb(db: Db): void { if (db.raw.open) db.close(); }
 function metadataStamp(file: string): string {
@@ -134,6 +147,7 @@ export function paceLabels(pace: Omit<PaceSummary, 'labels'>): PaceLabels {
 }
 const UNAVAILABLE_COST: SessionMonthCost = { credits: null, label: 'unavailable' };
 export function createHerdrDataSource(options: HostDataSourceOptions): HostSessionDataSource {
+  const fileClock = options.fileClock ?? realNow;
   let disposed = false;
   const listeners = new Set<() => void>();
   const caches = new Map<string, OwnerCache>();
@@ -259,28 +273,28 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     return { rows, entries };
   })();
   const refreshApprovalStore = (db: Db, scope: MemoryScope, before: DbSample | undefined, old: CachedStore<ApprovalData> | undefined): CachedStore<ApprovalData> => {
-    const store = openedDbSample(db, before);
+    const store = openedDbSample(db, before, fileClock);
     if (old && sameDb(old.store, store)) return old;
     return { store, data: readApprovals(db, scope, sameStore(old?.store, store) ? old?.data : undefined) };
   };
   const refreshFacts = (owner: Owner, cache: OwnerCache, limits: Limits): void => {
     const run = cache.runs, approvals = cache.approvals;
-    const runSample = run && sampleDb(run.store.file);
-    const globalSample = approvals && sampleDb(approvals.global.store.file);
-    const repoSample = approvals?.repo ? sampleDb(approvals.repo.store.file) : undefined;
+    const runSample = run && sampleDb(run.store.file, fileClock);
+    const globalSample = approvals && sampleDb(approvals.global.store.file, fileClock);
+    const repoSample = approvals?.repo ? sampleDb(approvals.repo.store.file, fileClock) : undefined;
     const globalChanged = !sameDb(approvals?.global.store, globalSample);
     const repoChanged = !!approvals?.repo && !sameDb(approvals.repo.store, repoSample);
     const location = locationStamp(owner.cwd);
     const moved = cache.cwd !== owner.cwd || cache.locationStamp !== location;
     const aliasChanged = !!approvals && approvals.aliasStamp !== originLabelStamp(approvals.global.store.file);
-    const missingRepoAppeared = !approvals?.repo && typeof approvals?.repoPath === 'string' && metadataStamp(approvals.repoPath) !== '';
+    const missingRepoAppeared = !approvals?.repo && typeof approvals?.repoPath === 'string' && metadataStamp(approvals.repoPath) !== approvals.repoPathStamp;
     const runNow = options.clock(), data = run?.data;
     const runExpired = !data || runNow < data.readAt || runNow >= data.nextChange ||
       data.completedHours !== limits.completedHours || data.completedRows !== limits.completedRows;
     if (runExpired || !sameDb(run?.store, runSample) || globalChanged || moved || aliasChanged) {
       const { db } = options.resolveRunDb(owner);
       try {
-        const store = openedDbSample(db, runSample);
+        const store = openedDbSample(db, runSample, fileClock);
         if (runExpired || !sameDb(run?.store, store)) cache.runs = { store, data: readRunData(db, owner, cache, limits) };
       } finally { closeDb(db); }
     }
@@ -309,7 +323,8 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
         }
         // Commit the stamps and rows together. A failed repo read must not
         // acknowledge a global change while keeping the old global rows.
-        cache.approvals = { global, repo, repoPath: opened.repoPath, aliasStamp, rows };
+        const repoPathStamp = !repo && typeof opened.repoPath === 'string' ? metadataStamp(opened.repoPath) : undefined;
+        cache.approvals = { global, repo, repoPath: opened.repoPath, repoPathStamp, aliasStamp, rows };
       } finally {
         try { closeDb(opened.global); } finally { if (opened.repo) closeDb(opened.repo.db); }
       }

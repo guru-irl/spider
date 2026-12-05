@@ -171,6 +171,37 @@ it("waits for the first row but not for its completion", async () => {
   expect(result?.details.runs[0]).toMatchObject({ id: f.store.listForSession(f.sessionId)[0].id, status: "running" });
 });
 
+// Break: a completed first snapshot incorrectly marks later steps as not started.
+it("keeps later steps pending when the first launch snapshot is done", async () => {
+  const f = fixture();
+  const release = deferred<void>();
+  const finished = deferred<void>();
+  let firstInvoked = false;
+  f.cleanups.push(async () => {
+    release.resolve();
+    if (firstInvoked) await finished.promise;
+    await nextTurn();
+  });
+  const handler = makeRunHandler({ makeStore: () => f.store, makeRunner: () => ({
+    runForeground: async (opts: any, onStarted?: (row: RunRow) => void) => {
+      if (onStarted) firstInvoked = true;
+      try {
+        const { id } = f.store.create({ sessionId: f.sessionId, agent: opts.agent, name: opts.name, task: opts.task });
+        f.store.start(id);
+        f.store.finish(id, { status: opts.phase === "step-1" ? "done" : "failed", result: "fixture result" });
+        const row = f.store.get(id)!;
+        if (onStarted) { onStarted(row); await release.promise; }
+        return row;
+      } finally { if (onStarted) finished.resolve(); }
+    },
+  }) as any });
+  const result = await handler({ chain: [{ name: "build", task: "Build" }, { name: "check", task: "Check" }] }, f.ctx);
+  expect(result.details.runs[0]).toMatchObject({ name: "build", status: "done" });
+  expect(result.details.runs.slice(1), "later step remains pending after a done snapshot").toMatchObject([{ name: "check", status: "pending" }]);
+  expect(result.content).toContain("check (pending)");
+  expect(result.content).not.toContain("later steps not started");
+});
+
 // Break: the returned ID cannot address the first child for messaging or cancellation.
 it("messages and kills the first step by its returned ID", async () => {
   const f = fixture();
@@ -240,6 +271,15 @@ it("returns the failed first row when the child cannot launch", async () => {
   expect(card).not.toContain("check");
   expect(card).not.toContain("pending");
   expect(f.store.listForSession(f.sessionId)).toHaveLength(1);
+});
+
+// Break: a failed single-step chain reports an empty list of later steps.
+it("omits the later-steps line when a single-step launch fails", async () => {
+  const f = fixture();
+  const handler = makeRunHandler({ spawner: () => { throw new Error("fixture launch refused"); } });
+  const result = await handler({ chain: [{ name: "build", task: "Build" }] }, f.ctx);
+  expect(result.details.runs).toMatchObject([{ name: "build", status: "failed" }]);
+  expect(result.content, "no later steps exist").not.toContain("later steps not started");
 });
 
 // Break: a row-creation error is swallowed and dispatch waits forever for a nonexistent row.

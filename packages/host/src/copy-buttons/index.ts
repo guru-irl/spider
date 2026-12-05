@@ -31,7 +31,7 @@ export type CopyButtonsOptions = {
   iconStyle?: IconStyle;
   border?: (text: string) => string;
 };
-type State = { activation: object; options: CopyButtonsOptions; enabled: boolean; preparing?: boolean; hovered?: object; trackingMove?: boolean; hoverSeen?: boolean; detach?: () => void };
+type State = { activation: object; options: CopyButtonsOptions; enabled: boolean; preparing?: boolean; hovered?: object; trackingMove?: boolean; hoverSeen?: boolean; detach?: () => void; copyTimers?: Set<ReturnType<typeof setTimeout>> };
 type MarkdownInternals = {
   // Pi's Markdown stores horizontal padding as a private runtime field.
   paddingX?: unknown;
@@ -191,14 +191,17 @@ function handleMarkdownMouse(slot: MarkdownBinding, state: State, event: TuiMous
     void state.options.copy(terminalOutput(format === "md" ? target.md : target.text(), false)).then(() => {
       if (!state.enabled || slot.content !== content) return;
       slot.copied = done;
-      state.options.requestRender();
-      setTimeout(() => {
+      const timers = state.copyTimers ??= new Set();
+      const timer = setTimeout(() => {
+        timers.delete(timer);
         if (slot.copied === done) {
           slot.copied = undefined;
           state.options.requestRender();
         }
       }, 1500);
-    }, error => state.options.onError(error));
+      timers.add(timer);
+      state.options.requestRender();
+    }, error => { if (state.enabled) state.options.onError(error); });
   } catch (error) { state.options.onError(error); }
   return { handled: true };
 }
@@ -424,7 +427,10 @@ function reconcileTranscriptSeams(tui: TUI, host: CopyButtonsHost, state: State,
 
 // Pi consumes fullscreen mouse input before extension listeners. Observe its
 // viewport dispatch without consuming or changing the event.
-function observeViewport(tui: TUI, host: CopyButtonsHost, state: State): () => void {
+function observeViewport(reference: TUI, host: CopyButtonsHost, state: State): () => void {
+  // Pi's renderer reference returns a new forwarding function on each read.
+  // Patch the concrete renderer so disposal can compare and restore its methods.
+  const tui = reference.valueOf() as TUI;
   const viewport = tui as unknown as {
     handleViewportInput?: (data: string) => unknown;
     doRender?: () => void;
@@ -602,6 +608,8 @@ export function disableCopyButtons(host: CopyButtonsHost): void {
     state.enabled = false;
     state.preparing = false;
     state.hovered = undefined;
+    for (const timer of state.copyTimers ?? []) clearTimeout(timer);
+    state.copyTimers?.clear();
     state.detach?.();
     state.detach = undefined;
   }

@@ -6,7 +6,7 @@ import * as herdr from 'herdr';
 import { pickerRows, selectPickerRow } from './model.js';
 import { projectNavigation } from '../shared/navigation.js';
 import { describeOpenFailure } from '../shared/open-failure.js';
-import { assignSpaceIdentities } from '../shared/look.js';
+import { assignSpaceIdentities, spaceIconPath } from '../shared/look.js';
 import { italicName } from '../shared/italic.js';
 import { agentDisplayName, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../shared/feed.js';
 
@@ -230,9 +230,10 @@ export class Picker extends View {
     }
     this.followKey = followKey;
     const mono = this.config?.fonts?.paths ?? 'CaskaydiaCove Nerd Font', body = this.config?.fonts?.body ?? 'CaskaydiaCove Nerd Font', t = herdr.theme();
+    const customIcons = herdr.shared?.('space.icons');
     const rowView = (row, index) => {
       const status = row.kind === 'target' ? row.target.status : null;
-      const shape = row.kind === 'space' ? svg(`mods/spider-picker/space-${this.spaceIdentities.get(row.space)?.shape ?? 'triangle'}.svg`).size(14).text_color(t.muted)
+      const shape = row.kind === 'space' ? svg(spaceIconPath(row.space, this.spaceIdentities, customIcons, { fallbackMod: 'spider-picker' })).size(14).text_color(t.muted)
         : row.kind === 'target' ? svg(row.target.kind === 'subagent' ? 'mods/spider-agents/bot.svg' : row.target.kind === 'agent' ? 'mods/spider-tabs/spider.svg' : 'mods/spider-chrome/terminal.svg').size(14).text_color(t.muted)
         : div().w(14).text_color(t.muted).child(row.kind === 'new-tab' || row.kind === 'new-space' ? '+' : '');
       const item = h_flex().id(`pk-${row.id}`).mx(4).px(10).pl(10 + (row.kind === 'target' ? row.depth * 16 : 0)).h(32).rounded(0).gap(8).items_center()

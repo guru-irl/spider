@@ -200,6 +200,12 @@
           "file": "main.js",
           "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
           "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
+        },
+        {
+          "id": "b-new-menu-row-square",
+          "file": "main.js",
+          "anchor": ".rounded(7)",
+          "replacement": ".rounded(0)"
         }
       ],
       "agents": [
@@ -524,6 +530,12 @@
           "file": "main.js",
           "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
           "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
+        },
+        {
+          "id": "b-new-menu-row-square",
+          "file": "main.js",
+          "anchor": ".rounded(7)",
+          "replacement": ".rounded(0)"
         }
       ],
       "agents": [
@@ -848,6 +860,12 @@
           "file": "main.js",
           "anchor": "() => run(\"tab.new\", { name: a.name, space: space?.id, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
           "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
+        },
+        {
+          "id": "b-new-menu-row-square",
+          "file": "main.js",
+          "anchor": ".rounded(7)",
+          "replacement": ".rounded(0)"
         }
       ],
       "agents": [
@@ -1078,11 +1096,11 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "c1adb90ce4e5286e5c55c1bb8c913e42f87d7087dcfe7b68197c0ca1c051563a",
+      "recordsHash": "e93489b3f4ebfd896d934d83b2d3185a4283b5c6e26ba9caca48b5d549d6c46a",
       "inputHashes": {
-        "agents/main.js": "964949b7030ec58b449ee4adb7dede8facbbf7ed556aaef13140a40dafea59fb",
+        "agents/main.js": "031e46125f4f6dbb3112920a32e28aa0df1a0e016eef97b7dbcec30ea9eefe0c",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "dad704dcca9d9fac435ab2fca19a74ca0cd66e6ed441ef5442f3c0be062fe483",
+        "menu/main.js": "307a50977962442dd910cf798b113b8343024932cbafaf23ab4557331936c84d",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "394ec4218f24263735083b90dc7a7c5f607ab58f9a7a74b823707509e806cb1a",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1101,11 +1119,11 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "1cd64820e4dba14b177b11ad1528d6b8a4ba5fbc793559e75f465fa9715bb193",
+        "agents/main.js": "547a9815041cc657a898868fc1058ae8539c9e3330b462542a633fa1203611ac",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "d6c98beec90bb8bb324bd6288ababecc1437b97d448a54ac32faf87acc41cd7f",
+        "menu/main.js": "ff562349821a0ee9598eb8cfb621dc07b9b3d47dbc015d2bb19a95a14d41c125",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
-        "new-menu/main.js": "d791282e0c629d5d18349e590f63ccee1b34356dcb1c696cfcde853b673fd422",
+        "new-menu/main.js": "85fe0d7f42b6353ab9c2efbc0cdd2f1ef1315619c72739737fc70a9ed458adab",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
         "pane/main.js": "0f3a13614026ae3cd808131c2a48a3149ae221eb507890cade205ba3c909e44c",
@@ -1129,11 +1147,11 @@
       }
     },
     "0.1.16": {
-      "recordsHash": "7e3cb9838f8181aff62dbaca38537f0d8bba1d03d6d1b297c24310298f8b059e",
+      "recordsHash": "b4fa30cc452504ad2687884fe9b53b6eb0b166c0dc2b59f3b8461d799f9021ff",
       "inputHashes": {
-        "agents/main.js": "9cff100b1d490737d73bcd539af12e2214ac312e170897a6c831172950147fcf",
+        "agents/main.js": "7315591f7fe852230daae20f2b2e3f2e75cfaaa4415dd96b68648e514880f8f8",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "d0e5597c516e0f23bcb15f2b21a7a2d8e1a915ddb66b58ceb19a0dd16563a86c",
+        "menu/main.js": "ba7953c40f2a0c0dc37c6ce6614d4984fb3876f799e19d83ccbe3cad26cf11e0",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1152,11 +1170,11 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "9d09b550db25c2e969a3c10d2c5bc29e6ef218f8c509ca23429ce2128d0cb4aa",
+        "agents/main.js": "ac90e4309a122203d364035a64d268d4e2bcd4e22984702331ef503edb8645d3",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "a51cbefc9ade5d8575078d36399cbd9f02b1f957d1be97d8dda3b1c11b7e30a9",
+        "menu/main.js": "81453a4c0db1c5c43e3546f3b8ee4fc22b3d2de961ef3fee7ef41c01660baba2",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
-        "new-menu/main.js": "7945aa416d069b473828471b66ef29034764a710ddf2cefcbb5c32a6d98acc0b",
+        "new-menu/main.js": "dee3ecf01798ee3a7c78eb6bad1d637aa62839199d89c58274905ef0c7d519d1",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
         "pane/main.js": "cfbad3b39be9ef8c225d0bdbe3af84f7c22d8fb836f0aa9ee8c1ae6f70d0239b",
@@ -1180,11 +1198,11 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "bb878ff4bf715c9b1825b2973b928bd3f2b738e70efa718b08b9135f4ddcf811",
+      "recordsHash": "d617aefc483983553a5e52b90694e675128aa2b5196333ac51e14c70e5fe97f5",
       "inputHashes": {
-        "agents/main.js": "c0f9cd54fe81156375c8e3b83b3e3426defb45b6234aaea55651609ed73a3744",
+        "agents/main.js": "ebee468b49725048d05df6de27ed03fbb4e471da048ade2818c78179c374908b",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "f3597afb204d91e5822ce9f4d7844bec0dc5e5d3738a5601b5f1b3f599f53427",
+        "menu/main.js": "8c20fd3f31aef54e1e96836adf54e45e7f660f17b27c45fa3fa0bd54c809e819",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "new-menu/main.js": "2fcc80ed1486c35816f662db2a619cdee1ec1d82997991ca4feb64c1212d2688",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1203,11 +1221,11 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "82be9c6a1e1042140bc1a1295766c6581222e2283e909673f5b66ac843d7ac5c",
+        "agents/main.js": "fe32933e574730c59b74e78a47d5436495d2f82d60f0bad7516037ccd742001d",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
-        "menu/main.js": "4f034fb7375a7f920758b31893799b4c52dcafd81ff147f4860d7022d50c3400",
+        "menu/main.js": "cf7ba9449aab0fb02108c4c90bc4a858f2416e5d3c046d2b0349f79c635cdd91",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
-        "new-menu/main.js": "7945aa416d069b473828471b66ef29034764a710ddf2cefcbb5c32a6d98acc0b",
+        "new-menu/main.js": "dee3ecf01798ee3a7c78eb6bad1d637aa62839199d89c58274905ef0c7d519d1",
         "new-menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
         "pane/close.svg": "532eb25ce41976594b69b3735e1e2f892f18f39288da7e420832b9ee66dc4ff6",
         "pane/main.js": "379cdeac85f1ce277f46c4312689b0d5f1d140a0d02d079847ef52a969388963",

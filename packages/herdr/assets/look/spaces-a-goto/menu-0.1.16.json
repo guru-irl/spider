@@ -40,5 +40,29 @@
     "file": "main.js",
     "anchor": ".child(shortcut(it[1], it[2]))",
     "replacement": ".child(it[3]?.note ?? shortcut(it[1], it[2]))"
+  },
+  {
+    "id": "a-menu-space-icon-item",
+    "file": "main.js",
+    "anchor": "[\"Rename\", \"space.rename\", { id: tg.id }],",
+    "replacement": "[\"Rename\", \"space.rename\", { id: tg.id }],\n        [\"Change icon\", \"space-icon\", { spaceId: tg.id, spaceName: spaces().find(s => s.id === tg.id)?.name ?? \"\" }],"
+  },
+  {
+    "id": "a-menu-space-icon-glyph",
+    "file": "main.js",
+    "anchor": "const name = command.endsWith(\".close\")",
+    "replacement": "const name = command === \"space-icon\" ? \"layers\" : command.endsWith(\".close\")"
+  },
+  {
+    "id": "a-menu-space-icon-action",
+    "file": "main.js",
+    "anchor": "if (it[1] === \"worktree\")",
+    "replacement": "if (it[1] === \"space-icon\") openOverlay({ mod: \"spider-space-icons\", kind: \"popup\", width: 344, height: 396, props: it[2] });\n    else if (it[1] === \"worktree\")"
+  },
+  {
+    "id": "a-menu-row-square",
+    "file": "main.js",
+    "anchor": ".rounded(7)",
+    "replacement": ".rounded(0)"
   }
 ]

@@ -1,7 +1,7 @@
 // packages/db-core/src/__tests__/registry.test.ts
-import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, onTestFinished, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync, realpathSync, readdirSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync, rmSync, existsSync, statSync, renameSync, realpathSync, readdirSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { resolveProject, resolveProjectReadOnlyIn, registerProject, openGlobal, openGlobalReadOnly, openRoamingCatalogReadOnly, openProject, openProjectReadOnly, openDbAt, openProjectByPath, openRepo, openRepoReadOnly, setGlobalDbPathForTests } from "../registry";
@@ -31,12 +31,24 @@ describe("projects registry", () => {
     for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true });
   };
 
-  it("recreates a deleted registry without closing an existing holder", () => {
+  function isolatedRegistry() {
+    const parent = dirname(scratchDbPath("registry-fixture"));
+    const dir = mkdtempSync(join(parent, "registry-"));
+    const file = join(dir, "spider.db");
     const before = new Set(process.listeners("exit"));
+    const exitHandlers = () => process.listeners("exit").filter(listener => !before.has(listener));
+    onTestFinished(() => {
+      for (const listener of exitHandlers()) listener(0);
+      rmSync(dir, { recursive: true, force: true });
+    });
+    setGlobalDbPathForTests(file);
+    return { file, exitHandlers };
+  }
+
+  it("recreates a deleted registry without closing an existing holder or adding an exit listener", () => {
+    const { file, exitHandlers } = isolatedRegistry();
     const old = openGlobal();
-    const file = old.raw.name;
     insertBinding(old, "old");
-    const oldExit = process.listeners("exit").find(listener => !before.has(listener))!;
     removeDatabase(file);
     const current = openGlobal();
     insertBinding(current, "new");
@@ -45,7 +57,8 @@ describe("projects registry", () => {
       expect(bindingCount(snapshot, "new")).toBe(1);
       expect(bindingCount(old, "old")).toBe(1);
     } finally { snapshot.close(); }
-    oldExit(0);
+    expect(exitHandlers()).toHaveLength(1);
+    old.raw.close();
     expect(openGlobal().raw).toBe(current.raw);
   });
 
@@ -109,11 +122,10 @@ describe("projects registry", () => {
     } finally { next.close(); }
   });
 
-  it("reuses the writer until the database code reloads and closes both at exit", async () => {
-    const before = new Set(process.listeners("exit"));
+  it("refreshes the writer on reload and closes both live connections with one exit listener", async () => {
+    const { file, exitHandlers } = isolatedRegistry();
     const first = openGlobal();
     const raw = first.raw;
-    const file = raw.name;
     const firstProject = join(dirname(file), "project-a");
     const secondProject = join(dirname(file), "project-b");
     const readBinding = (db: typeof first, id: string) =>
@@ -130,7 +142,7 @@ describe("projects registry", () => {
         expect(readBinding(next, "second")).toBe(secondProject);
       } finally { next.close(); }
 
-      // A rebuilt extension imports a new copy of this module in the same process.
+      // The dynamic import is part of the test: a rebuild evaluates a fresh DB module.
       vi.resetModules();
       loaded = await import("../registry");
       loaded.setGlobalDbPathForTests(file);
@@ -147,13 +159,11 @@ describe("projects registry", () => {
         } finally { snapshot.close(); }
       } finally { reloaded.close(); }
 
-      // Invoke only these connections' exit listeners, not Vitest's own listeners.
-      const listeners = process.listeners("exit").filter(listener => !before.has(listener));
-      expect(listeners).toHaveLength(2);
+      // Invoke the registry's exit listener, not Vitest's own listeners.
+      const listeners = exitHandlers();
+      expect(listeners).toHaveLength(1);
       listeners[0]!(0);
       expect(raw.open).toBe(false);
-      expect(loaded.openGlobal().raw).toBe(reloaded.raw);
-      listeners[1]!(0);
       expect(reloaded.raw.open).toBe(false);
     } finally {
       first.close();

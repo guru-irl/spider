@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { ToolExecutionComponent, AssistantMessageComponent, initTheme } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { parse } from "node:path";
+import { ToolExecutionComponent, AssistantMessageComponent, InteractiveMode, SessionManager, SettingsManager, initTheme } from "@earendil-works/pi-coding-agent";
 import { Spacer, Markdown, Text, TuiAltScreen, getCapabilities, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type MarkdownTheme, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { installCopyButtons, registerCopyButtons } from "./index.js";
+import { disableCopyButtons, installCopyButtons, registerCopyButtons } from "./index.js";
 
 const identity = (text: string) => text;
 const theme: MarkdownTheme = {
@@ -45,7 +46,7 @@ function mouse(md: Markdown, type: TuiMouseEvent["type"], x = 1, y = 0) {
 }
 
 const running: TuiAltScreen[] = [];
-function fullscreenFixture(long = false) {
+function fullscreenFixture(long = false, useRendererReference = false) {
   let input: (data: string) => void = () => {};
   let resize: () => void = () => {};
   const terminal = {
@@ -57,7 +58,19 @@ function fullscreenFixture(long = false) {
   } satisfies Terminal;
   const selected: string[] = [];
   const opened: string[] = [];
-  const tui = new TuiAltScreen(terminal, false, undefined, {
+  let reference: TuiAltScreen | undefined;
+  if (useRendererReference) {
+    initTheme("dark", false);
+    // Use Pi's persistent UI reference without starting the app or a terminal.
+    const mode = new InteractiveMode({ session: {
+      settingsManager: SettingsManager.inMemory(), sessionManager: SessionManager.inMemory(parse(process.cwd()).root),
+      resourceLoader: { getThemes: () => ({ themes: [] }) },
+    }, setBeforeSessionInvalidate() {}, setRebindSession() {} } as never, { terminal, tuiMode: "fullscreen" });
+    const testHost = mode as unknown as { ui: TuiAltScreen; footerDataProvider: { dispose(): void } };
+    onTestFinished(() => testHost.footerDataProvider.dispose());
+    reference = testHost.ui;
+  }
+  const tui = reference?.valueOf() as TuiAltScreen | undefined ?? new TuiAltScreen(terminal, false, undefined, {
     copySelection: async text => { selected.push(text); return true; },
     openUrl: url => { opened.push(url); },
   });
@@ -71,7 +84,7 @@ function fullscreenFixture(long = false) {
   const context = { mode: "tui", hasUI: true, cwd: "/project", ui: {
     theme: uiTheme, setWidget: (_key: string, make: (tui: TuiAltScreen, theme: unknown) => Component & { dispose?: () => void }) => {
       widget?.dispose?.();
-      widget = make(tui, uiTheme);
+      widget = make(reference ?? tui, uiTheme);
     }, notify: () => {},
   } };
   events.get("session_start")?.({}, context);
@@ -135,6 +148,44 @@ describe("assistant copy hover", () => {
     expect(app.screen().join("\n")).toContain("□ text");
     app.move("Outside message");
     expect(app.screen().join("\n")).not.toContain("□ text");
+  });
+
+  it("stops viewport work through Pi's renderer reference on every reload", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const app = fullscreenFixture(false, true);
+    const viewportTop = vi.spyOn(Object.getPrototypeOf(app.tui) as TuiAltScreen, "viewportTop", "get");
+    onTestFinished(() => { app.shutdown(); viewportTop.mockRestore(); });
+    const readsOnRender = () => { viewportTop.mockClear(); app.screen(); return viewportTop.mock.calls.length; };
+    for (let reload = 0; reload < 3; reload++) {
+      app.move("Hello there");
+      expect(app.screen().join("\n")).toContain("□ text");
+      expect(readsOnRender()).toBeGreaterThan(0);
+      app.shutdown();
+      expect(app.screen().join("\n")).not.toContain("□ text");
+      expect(readsOnRender()).toBe(0);
+      if (reload < 2) app.restart();
+    }
+  });
+
+  it("does not ask Pi to redraw a copy badge after shutdown", async () => {
+    vi.useFakeTimers();
+    const host = { AssistantMessageComponent, ToolExecutionComponent, Markdown, Spacer };
+    onTestFinished(() => disableCopyButtons(host));
+    const { md, copied, requestRender } = fixture("Hello there");
+    mouse(md, "move");
+    const lines = render(md);
+    const y = lines.findIndex(line => line.includes("□ text"));
+    const x = column(lines[y], "□ text");
+    const event: TuiMouseEvent = { type: "click", button: "left", x, y, screenX: x, screenY: y,
+      width: 60, height: lines.length, shift: false, alt: false, ctrl: false };
+    expect((md as Component).handleMouse?.(event)).toEqual({ handled: true });
+    await Promise.resolve();
+    expect(copied).toEqual(["Hello there"]);
+    expect(render(md).join("\n")).toContain("✓ text");
+    disableCopyButtons(host);
+    requestRender.mockClear();
+    await vi.runAllTimersAsync();
+    expect(requestRender).not.toHaveBeenCalled();
   });
 
   it("preserves OSC 8 link activation while a message is hovered", () => {

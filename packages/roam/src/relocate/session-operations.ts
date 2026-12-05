@@ -29,11 +29,12 @@ export interface MoveTurn {
 export interface SessionOperations {
   enqueue<T>(id: SessionId, run: () => Promise<T>): Promise<T>;
   relocate(request: RelocateRequest, run: (mark: (home: RelocateHome) => void, publish: RelocateProgressObserver) => Promise<SettledRelocateOutcome>,
-    read: () => Promise<RelocateHome | null>): Promise<SettledRelocateOutcome>;
+    read: () => Promise<RelocateHome | null>, requestId?: string): Promise<SettledRelocateOutcome>;
   activeMove(id: SessionId): MoveTurn | null;
   hasActiveMove(id?: SessionId): boolean;
   discardInterrupted(moveId: string): void;
   moveProgress(): readonly MoveProgress[];
+  requestProgress(requestId: string): MoveProgress | undefined;
   observeStopped(home: StoppedHome, status: SessionStatus): void;
 }
 
@@ -70,8 +71,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
 
   return {
     enqueue,
-    relocate({ sessionId: id, destinationMachine }, run, read) {
-      const requestId = randomUUID();
+    relocate({ sessionId: id, destinationMachine }, run, read, requestId: string = randomUUID()) {
       let progress: MoveProgress = {
         sessionId: id, requestId, moveId: null, state: "queued", revision: 1, updatedAt: clock.now(),
         sourceLabel: unknownMachine, destinationLabel: moveMachineLabel(labels()?.get(destinationMachine)), startedAt: null, phase: null,
@@ -185,6 +185,9 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
       });
     },
     activeMove: id => moves.get(id) ?? null,
+    requestProgress(id) {
+      return pending.get(id) ?? [...recent.values()].find(entry => entry.progress.requestId === id)?.progress;
+    },
     hasActiveMove: id => id === undefined ? moves.size > 0 : moves.has(id),
     discardInterrupted(moveId) {
       for (const [id, row] of recovered) if (row.moveId === moveId) recovered.delete(id);

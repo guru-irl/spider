@@ -1,6 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@spider/db-core";
+import { isRoamUuid } from "@spider/db-core/roam/codec";
 import type { Readable, Writable } from "node:stream";
 import type { RoamConfig } from "../contracts";
 import { resolveControlMachine, resolveControlSession } from "../commands";
@@ -8,7 +9,7 @@ import { forgottenDestinationRefusal } from "../revocation";
 import { forceWarning, setHomeReplicationRefusal } from "./set-home";
 import type { StoppedRelocateSuccess } from "./relocate";
 import { isOperationId, type SettleOutcome } from "./operation-settlement";
-import { V0SessionCallError, type V0PlacementControlServices, type V0SessionControlServices } from "./service";
+import { V0RelocateRunning, V0SessionCallError, type V0PlacementControlServices, type V0SessionControlServices, type V0TrackedRelocateClient } from "./service";
 import { readManagedHome } from "./home";
 import { oldHoldsGuide } from "./context-cutover";
 import { createSessionStopStore, readCachedSessionStatus } from "./session-stop-store";
@@ -220,8 +221,33 @@ export async function runSettle(args: readonly string[], settle: (request: { ope
   return code;
 }
 
+export async function runMoveStatus(args: readonly string[], moveStatus: V0TrackedRelocateClient["moveStatus"],
+  io: Pick<V0CommandIO, "out" | "err">): Promise<number> {
+  const json = args.at(-1) === "--json", requestId = args[0];
+  const refuse = (state: string, message: string, code: 1 | 2) => {
+    if (json) io.out(`${JSON.stringify({ state })}\n`);
+    else io.err(`${message}\n`);
+    return code;
+  };
+  if (args.length !== (json ? 2 : 1) || !isRoamUuid(requestId))
+    return refuse("invalid-arguments", "Use spider roam move-status <request-id> [--json].", 2);
+  try {
+    const result = await moveStatus({ requestId });
+    if (!result) return refuse("not-found", "The running hub has no record of that move request.", 1);
+    if (json) io.out(`${JSON.stringify(result)}\n`);
+    else {
+      const target = result.moveId ? `Move ${result.moveId}` : `Move request ${result.requestId}`;
+      const step = result.step ? ` Step: ${result.step}.` : "";
+      const reason = result.reasonCode ? ` Status: ${result.reasonCode}.` : "";
+      const state = result.outcome === null ? "is still running" : `finished: ${result.outcome}`;
+      io.out(`${target} ${state}.${step}${reason}\n`);
+    }
+    return 0;
+  } catch { return refuse("unavailable", "Move status is unavailable. Check the roaming hub.", 1); }
+}
+
 export async function runV0Control(control: V0PublicControl, config: RoamConfig,
-  catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices,
+  catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices & Partial<V0TrackedRelocateClient>,
   io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
     const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
@@ -271,7 +297,10 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const sessionId = resolved.sessionId as SessionId;
   try {
     if (destinationMachine !== config.machineId && options.isForgotten?.(destinationMachine)) return refuse(forgottenDestinationRefusal);
-    if (control.kind === "relocate") return emit(await services.relocate({ sessionId, destinationMachine }));
+    if (control.kind === "relocate") {
+      const target = { sessionId, destinationMachine };
+      return emit(await (services.relocateTracked ? services.relocateTracked(target) : services.relocate(target)));
+    }
     const cannotReplicate = setHomeReplicationRefusal(destinationMachine, config);
     if (cannotReplicate) return refuse(cannotReplicate);
     const phrase = `reassign ${sessionId} to ${destinationMachine}; source will not run`;
@@ -279,6 +308,13 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     if (confirmation !== phrase) return refuse({ code: "confirmation-required", message: "Home reassignment requires the exact typed confirmation.", nextStep: "Retry set-home --force interactively and type the requested phrase exactly." });
     return emit(await services.setHome({ sessionId, destinationMachine, force: true, confirmation }));
   } catch (error) {
+    if (control.kind === "relocate" && error instanceof V0RelocateRunning) {
+      const { status } = error;
+      const followCommand = `spider roam move-status ${status.requestId}`;
+      if (options.json) io.out(`${JSON.stringify({ ...status, followCommand })}\n`);
+      else io.err(`${status.moveId ? `Move ${status.moveId}` : `Move request ${status.requestId}`} is still running.\nCheck it with:\n  ${followCommand}\n`);
+      return 4;
+    }
     if (control.kind === "relocate" && error instanceof V0SessionCallError && error.submission === "unknown") {
       const refusal = { code: "outcome-unknown", message: "The relocation outcome is unknown.", nextStep: "Run spider roam doctor before retrying." };
       if (options.json) io.out(`${JSON.stringify({ ok: false, refusal })}\n`);

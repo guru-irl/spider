@@ -220,7 +220,7 @@ it("shows unavailable history in the intro without repeated errors or prices", a
   syncBuiltinESMExports();
   onTestFinished(() => { exec.mockRestore(); syncBuiltinESMExports(); });
   const cwd = temporaryCwd(), session = SessionManager.inMemory(cwd);
-  const projectRoot = vi.spyOn(paths, "projectRoot").mockReturnValue(join(cwd, ".spider"));
+  const projectRoot = vi.spyOn(paths, "projectRoot").mockReturnValue(join(cwd, "project-state"));
   onTestFinished(() => { projectRoot.mockRestore(); });
   const getBranch = vi.spyOn(session, "getBranch");
   const readStats = vi.spyOn(introStats, "readIntroStats");

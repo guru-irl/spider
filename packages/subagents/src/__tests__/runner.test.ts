@@ -1,10 +1,13 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { Runner, type Spawner, type ChildHandle } from "../runner";
 import { RunStore } from "../run-store";
 import { RunEventTailer } from "../event-tailer";
-import { getChild } from "../coordinators";
+import { getChild, teardownSessionAsync } from "../coordinators";
 import { freshDb, testScratchPath } from "./helpers/testutil";
-import { appendRunEvent } from "@spider/db-core";
+import { appendRunEvent, openDbAt, paths } from "@spider/db-core";
 import { makeAsyncNotifier } from "../actions/run";
 import { latestRunOutput } from "../completion-output";
 
@@ -40,6 +43,41 @@ describe("Runner", () => {
     expect(run.result).toBe("ok");
     expect(run.started_at).toBeTruthy();
     expect(run.ended_at).toBeTruthy();
+  });
+
+  // Break: a throwing start observer prevents waiting and leaves the child registered.
+  it("finishes and unregisters a child when its start observer throws", async () => {
+    const scratch = paths.scratch("global");
+    mkdirSync(scratch, { recursive: true });
+    const root = mkdtempSync(join(scratch, "runner-observer-"));
+    const sessionId = `observer-${randomUUID()}`;
+    const previousPi = process.env.PI_SUBAGENT_PI_BINARY;
+    process.env.PI_SUBAGENT_PI_BINARY = join(root, "pi-not-installed");
+    let db: ReturnType<typeof openDbAt> | undefined;
+    onTestFinished(async () => {
+      try {
+        await teardownSessionAsync(sessionId, { graceMs: 0 });
+        db?.close();
+      } finally {
+        if (previousPi === undefined) delete process.env.PI_SUBAGENT_PI_BINARY;
+        else process.env.PI_SUBAGENT_PI_BINARY = previousPi;
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+    db = openDbAt(join(root, "project.db"), "project");
+    const store = new RunStore(db);
+    const tailer = new RunEventTailer(db);
+    const runner = new Runner(db, sessionId, "/repo", { store, tailer, scratchRoot: root, dbPath: join(root, "project.db"), spawn: fakeSpawn({ exitCode: 0, result: "finished" }) });
+    let startedId = "";
+    const run = await runner.runForeground({ agent: "worker", task: "do it", context: "fresh" }, row => {
+      startedId = row.id;
+      throw new Error("observer failed");
+    });
+    expect(run.id).toBe(startedId);
+    expect(run.status).toBe("done");
+    expect(run.result).toBe("finished");
+    expect(store.get(run.id)?.status).toBe("done");
+    expect(getChild(sessionId, run.id)).toBeUndefined();
   });
 
   it("runForeground: non-zero exit code becomes a failed run", async () => {

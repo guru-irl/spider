@@ -535,3 +535,16 @@ it("holds settings.json.lock while overlaying settings.json and releases it afte
   expect(JSON.parse(readFileSync(dest, "utf8"))).toEqual({ defaultModel: "new" });
   expect(existsSync(lock)).toBe(false);
 }, 5000);
+
+it("recovers a leftover settings.json temporary hard link and still completes a settings update", () => {
+  const f = fixture();
+  const dest = f.write(f.destinationRoot, "settings.json", '{"defaultModel":"old"}\n');
+  const leftover = join(f.destinationRoot, ".spider-roam-22222222-2222-4222-8222-222222222222.tmp");
+  linkSync(dest, leftover);
+  expect(lstatSync(dest).nlink).toBe(2);
+  const files: File[] = [{ path: "settings.json", bytes: Buffer.from('{"defaultModel":"new"}\n'), mode: 0o600 }];
+  install!({ destinationRoot: f.destinationRoot, files });
+  expect(existsSync(leftover)).toBe(false);
+  expect(lstatSync(dest).nlink).toBe(1);
+  expect(JSON.parse(readFileSync(dest, "utf8"))).toEqual({ defaultModel: "new" });
+}, 5000);

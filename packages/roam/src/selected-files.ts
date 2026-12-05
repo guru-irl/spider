@@ -217,7 +217,7 @@ function fileStat(stat: Stats, privateMode: boolean, recoverableLink = false, re
   if (!stat.isFile() || !own(stat) || stat.nlink !== 1 && !(recoverableLink && stat.nlink === 2) ||
       (privateMode ? mode !== 0o600 && mode !== 0o700 : (mode & 0o022) !== 0)) throw new Error("Unsafe file");
 }
-function readFile(path: string, maximum: number, privateMode = true, recoverTemporary = true, recognizeTemporary = false, repairablePrivateModes = false): { bytes: Buffer; mode: 0o600 | 0o700; privateMode: boolean } {
+function readFile(path: string, maximum: number, privateMode = true, recoverTemporary = true, recognizeTemporary = false, repairablePrivateModes = false): { bytes: Buffer; mode: 0o600 | 0o700; privateMode: boolean; stat: Stats } {
   const link = lstatSync(path);
   if (link.isSymbolicLink()) throw new Error("Unsafe file");
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -242,7 +242,7 @@ function readFile(path: string, maximum: number, privateMode = true, recoverTemp
     while (count < bytes.length) { const size = readSync(fd, bytes, count, bytes.length - count, count); if (!size) break; count += size; }
     const after = fstatSync(fd);
     if (count !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) throw new Error("Changed file");
-    return { bytes: bytes.subarray(0, count), mode: (stat.mode & 0o111) !== 0 ? 0o700 : 0o600, privateMode: (stat.mode & 0o077) === 0 };
+    return { bytes: bytes.subarray(0, count), mode: (stat.mode & 0o111) !== 0 ? 0o700 : 0o600, privateMode: (stat.mode & 0o077) === 0, stat: after };
   } finally { closeSync(fd); }
 }
 function syncDirectory(path: string): void {
@@ -623,8 +623,7 @@ function installFile(root: string, file: SelectedFile, expectedSettingsFingerpri
   const backup = `${target}.spider-roam.bak`;
   const settingsLock = file.path === "settings.json" ? acquireSettingsLock(target, "unsafe-destination") : undefined;
   try {
-    const currentStat = lstatSync(target, { throwIfNoEntry: false });
-    if (currentStat) {
+    if (exists(target)) {
       const current = readFile(target, 256 * 1024 * 1024);
       let next: Buffer | null = null;
       try {
@@ -644,7 +643,7 @@ function installFile(root: string, file: SelectedFile, expectedSettingsFingerpri
         else atomicWrite(backup, current.bytes, 0o600, true);
         atomicWrite(target, next, file.mode, false, ".spider-roam-", file.path === "settings.json" ? () => {
           const latest = lstatSync(target, { throwIfNoEntry: false });
-          if (latest?.ino !== currentStat.ino || latest?.dev !== currentStat.dev || latest?.ctimeMs !== currentStat.ctimeMs ||
+          if (latest?.ino !== current.stat.ino || latest?.dev !== current.stat.dev || latest?.ctimeMs !== current.stat.ctimeMs ||
               latest?.isSymbolicLink() || realpathSync(parent) !== parent) fail("unsafe-destination", ["settings.json"]);
         } : undefined);
       } finally { current.bytes.fill(0); next?.fill(0); }

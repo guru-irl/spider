@@ -2,7 +2,7 @@
 
 Run enrollment, upgrades, and removal on the Mac hub. Run each box's enable and disable commands from a terminal on that box's Herdr core.
 
-At every install and upgrade, Roam replaces the box's Pi `theme` and the Spider `ui.*` values carried from the hub. With `--no-settings`, the box keeps its own theme choice but still receives the theme files and `ui.*` settings.
+At every install and upgrade, Roam replaces the box's Pi `theme` and the Spider `ui.*` values carried from the hub. On upgrade, `--no-settings` keeps the box's own theme choice while still carrying the theme files and `ui.*` settings.
 
 Roam copies only the hub's active theme file or the two files for its light/dark pair, if present. It replaces a same-named file after keeping a one-time `.spider-roam.bak` backup. Other theme files on the box stay in place. A theme from a pi package needs the same package on the box. If Roam cannot copy a theme file required by the theme setting, it leaves the box's theme choice unchanged.
 

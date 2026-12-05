@@ -113,11 +113,27 @@ export interface LegacyRelocatePlan {
 export interface ContextRelocatePlan {
   version: 1;
   startupRows?: 1 | 2;
+  preparedBase?: PreparedRefV1;
   moveId: RelocateId;
   source: SettledHome;
   sourcePlacement: PlacementV1;
   destinationPlacement: PlacementV1;
   startedAt: number;
+}
+export interface PreparedRefV1 {
+  kind: "parked";
+  scope: {
+    moveId: RelocateId; departure: RelocateId; sessionId: SessionId; historyMachine: MachineId;
+    sourceMachine: MachineId; sourceEpoch: number; destinationMachine: MachineId; route: string;
+  };
+  generation: string;
+  bodyBytes: number;
+  bodySha256: string;
+}
+export interface PreparedCaptureV1 {
+  base: PreparedRefV1;
+  sourceHeaderBytes: number;
+  delta: ArtifactManifest & { kind: "session" };
 }
 export type RelocatePlan = LegacyRelocatePlan | ContextRelocatePlan;
 /** Legacy capture evidence; live moves have no workspace artifact. */
@@ -223,7 +239,7 @@ export interface RelocatePorts extends SessionMachinePorts, Partial<ArrivalFinal
   // lane 3: move-10
   unlabelledLocalRunner?(home: RunningHome): Promise<number | null>;
   check(request: RelocateRequest, source: SettledHome, moveId: RelocateId, verifyStopped?: (home: StoppedHome) => Promise<V0Result<void>>): Promise<V0Result<RelocatePlan>>;
-  stopSource(plan: RelocatePlan, moving: MovingHome): Promise<V0Result<void>>;
+  stopSource(plan: RelocatePlan, moving: MovingHome, undo?: true): Promise<V0Result<void>>;
   pullSource(plan: RelocatePlan): Promise<V0Result<MoveCapture>>;
   pushDestination(plan: RelocatePlan, captured: MoveCapture, cuts?: readonly StoreCut[]): Promise<V0Result<void>>;
   installDestination(plan: RelocatePlan, captured: MoveCapture, home: RunningHome, cuts?: readonly StoreCut[]): Promise<V0Result<InstalledSession>>;

@@ -19,12 +19,13 @@ import { safeAgentOperationKind, safeCauseCode } from "../cause-codes";
 import { MovePeerRefusal } from "../peer-errors";
 import type { CallOptions, Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
-import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
+import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePreparedCapture, preparedDeltaLimit, preparedHeaderLimit, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
-import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
+import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, bindNativeMoveSource, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
+import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
 import { MoveRefusal } from "./logical-path";
 import type { MoveTargetRequest } from "./folder-registry";
@@ -165,11 +166,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     return refusal("source-unreachable", "The source broker did not acknowledge the resident fence.",
       "Check the source machine and its broker, then retry relocation.");
   }
-  async function rpc(machineId:string,input:unknown,timeoutMs = options.limits.controlMs):Promise<V0Result<Record<string,unknown>>> {
+  async function rpc(machineId:string,input:unknown,timeoutMs = options.limits.controlMs, pinned?: Peer):Promise<V0Result<Record<string,unknown>>> {
     if(machineId===options.config.machineId) {
       const result=await handleRelocateAgent(input,options);return result as V0Result<Record<string,unknown>>;
     }
-    return callV0(options.transport,await peer(machineId),input,{ controlMs: timeoutMs, replyBytes: options.limits.replyBytes });
+    return callV0(options.transport,pinned ?? await peer(machineId),input,{ controlMs: timeoutMs, replyBytes: options.limits.replyBytes });
   }
   async function initialSource(id: SessionId): Promise<V0Result<string>> {
     if (!hub) return refusal("mac-required", "Only the hub can select the initial home.", "Run spider roam relocate on the Mac.");
@@ -184,10 +185,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       return native.ok ? { ok: true, value: options.config.machineId } : native;
     } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }
   }
-  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"] }>> {
+  async function available(machineId:string,source:boolean,requireStopControl = false, move = false):Promise<V0Result<{ startupRows?: ContextRelocatePlan["startupRows"]; preparedTail?: 1; peer?: Peer }>> {
     if(machineId===options.config.machineId)return resolveParticipantPi()?{ok:true,value:{}}:refusal("destination-not-provisioned","The local pi executable is unavailable.","Install pi and spider before retrying.");
     try {
-      const reply=await rpc(machineId,{version:1,kind:"hello"});if(!reply.ok)return reply;
+      const handle = await peer(machineId);
+      const reply=await rpc(machineId,{version:1,kind:"hello"},options.limits.controlMs,handle);if(!reply.ok)return reply;
       if(reply.value.machineId!==machineId || reply.value.pi!==true || reply.value.spider!==true)return refusal("destination-not-provisioned",`The ${source?"source":"destination"} needs executable pi and spider with v0 support.`,"Install pi and spider on that machine before retrying.");
       if (move && reply.value.contextOnlyMove !== 1) {
         const name = options.config.peers.find(p => p.machineId === machineId)?.alias ?? machineId;
@@ -198,7 +200,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       }
       if (requireStopControl && reply.value.sessionStopVersion !== 1)
         return refusal("destination-not-provisioned", "The box does not support Start and Stop controls.", "Update roaming on the box, then retry Start.");
-      return { ok: true, value: reply.value.startupRows === 1 ? { startupRows: reply.value.startupRowPages === 1 ? 2 : 1 } : {} };
+      return { ok: true, value: { peer: handle,
+        ...(reply.value.startupRows === 1 && { startupRows: reply.value.startupRowPages === 1 ? 2 as const : 1 as const }),
+        ...(reply.value.preparedTail === 1 && { preparedTail: 1 as const }) } };
     }catch{return refusal(source?"source-unreachable":"destination-unreachable",`The ${source?"source":"destination"} v0 agent is unreachable.`);}
   }
   const cannotMoveLegacy = () => refusal("legacy-record-unconverted", "The saved relocation must be settled or converted before moving context.",
@@ -226,7 +230,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     }
     const hubMachineId = options.config.hubMachineId;
     try {
-      let placement: PlacementV1, verifiedHubProject: MoveTargetRequest["verifiedHubProject"];
+      let placement: PlacementV1, verifiedHubProject: MoveTargetRequest["verifiedHubProject"], preparedSource: unknown;
       if (source.machineId === hubMachineId) {
         const saved = localContextPlacement(request.sessionId, options);
         if (saved) {
@@ -241,7 +245,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (request.destinationMachine !== hubMachineId)
           return refusal("home-conflict", "Return the session to its original hub folder before moving it to another box.", "Relocate the session to mac first.");
         const logicalPath = nativeReturnLogicalPath(source.sessionId, options);
-        const reply = await rpc(source.machineId, { version: 1, kind: "source", hubMachineId, moveId, source, ...(logicalPath && { logicalPath }) }); if (!reply.ok) return reply;
+        const handle = sourceAvailable.value.peer;
+        const reply = await rpc(source.machineId, { version: 1, kind: "source", hubMachineId, moveId, source, ...(logicalPath && { logicalPath }),
+          ...(sourceAvailable.value.preparedTail === 1 && hasParkedDeparture(source, options) && { preparedTail: 1 }) }, options.limits.controlMs, handle);
+        if (!reply.ok) return reply;
+        preparedSource = reply.value.preparedSource;
         placement = parsePlacementV1(reply.value.placement);
         if (placement.nativeOrigin !== null || placement.machineId !== source.machineId || placement.sessionId !== source.sessionId)
           return refusal("home-conflict", "The box source placement has a different identity.");
@@ -262,6 +270,16 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       if (startupRows) prepareStartupIndex(placement, options);
       const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination,
         startedAt: options.clock.now(), ...(startupRows && { startupRows }) });
+      const handle = sourceAvailable.value.peer;
+      if (sourceAvailable.value.preparedTail === 1 && handle && preparedSource && options.config.peers.some(p => sameIntercomRoute(p, handle))) {
+        const hint = object(preparedSource), { size, headerBytes } = hint;
+        if (typeof size !== "number" || !Number.isSafeInteger(size) || size > options.limits.sessionBytes ||
+            typeof headerBytes !== "number" || !Number.isSafeInteger(headerBytes) || headerBytes < 1 || headerBytes > preparedHeaderLimit || size <= headerBytes)
+          throw new Error("Invalid prepared source observation");
+        const base = selectParkedBase(plan, preparedRoute(handle), options);
+        if (base && size - headerBytes >= base.bodyBytes && size - base.bodyBytes <= preparedDeltaLimit)
+          return { ok: true, value: parseContextPlan({ ...plan, preparedBase: base }) };
+      }
       return { ok: true, value: plan };
     } catch (error) {
       return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : moveFailure(error,
@@ -280,9 +298,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     } catch { return refusal("sync-failed", "The peer's global rows could not be synchronized."); }
   }
   const fence = (plan: ContextRelocatePlan): MoveSyncFence => ({ hubMachineId: options.config.hubMachineId, moveId: plan.moveId, movingEpoch: plan.source.epoch + 1 });
-  const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}) =>
+  const contextRpc = (machine: string, kind: string, plan: ContextRelocatePlan, fields: Record<string, unknown> = {}, pinned?: Peer) =>
     rpc(machine, { version: 1, kind, hubMachineId: options.config.hubMachineId, plan: wireContextPlan(plan), ...fields },
-      kind === "stop" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs);
+      kind === "stop" ? options.limits.readyMs + options.limits.controlMs : options.limits.controlMs, pinned);
   const stopUnreachable = () => refusal("source-unreachable", "The box v0 agent is unreachable.", "Restore contact with the box, then retry Stop.");
   const invalidStopReply = () => refusal("home-unavailable", "The v0 Stop reply could not be verified.", "Check roaming on the box, then retry Stop.");
   const sourceMachine = options.config.machineId;
@@ -425,38 +443,71 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         ? alias : machineId;
     },
     confirmPending:(home,placement)=>machines.confirm(home,placement,true),
-    async stopSource(plan, moving) {
+    async stopSource(plan, moving, undo) {
       if (plan.version !== 1) return cannotMoveLegacy();
       if (plan.source.machineId === sourceMachine) return stopContextSource(plan, options, local);
       try {
         if (!sameManagedHome(await options.homes.read(plan.source.sessionId), moving))
           return refusal("home-conflict", "The moving home changed before Stop.");
-        const stopped = await contextRpc(plan.source.machineId, "stop", plan);
+        const handle = plan.preparedBase ? await peer(plan.source.machineId) : undefined;
+        if (handle) assertParkedRoute(plan, options.config.peers, handle);
+        if (plan.preparedBase && !undo) {
+          try { assertParkedGeneration(plan.destinationPlacement.file, plan.preparedBase); }
+          catch { return refusal("transfer-failed", "The parked transcript changed before Stop. Undo this return and try again."); }
+        }
+        if (plan.preparedBase) assertContextMoving(plan, options);
+        const stopped = await contextRpc(plan.source.machineId, "stop", plan, {}, handle);
         return stopped.ok ? { ok: true, value: undefined } : stopped;
-      } catch { return refusal("source-unreachable", "The source Stop acknowledgment is unavailable."); }
+      } catch (error) { return moveFailure(error, refusal("source-unreachable", "The source Stop acknowledgment is unavailable.")); }
     },
     async pullSource(plan) {
       if (plan.version !== 1) return cannotMoveLegacy();
       if (plan.source.machineId === sourceMachine) return captureContextSession(plan, options, local);
       try {
+        const handle = plan.preparedBase ? await peer(plan.source.machineId) : undefined;
+        if (handle) {
+          assertContextMoving(plan, options);
+          assertParkedRoute(plan, options.config.peers, handle);
+        }
         const guard = () => {
           assertContextMoving(plan, options);
           assertPinnedMoveLinks(plan, "destination", options);
+          if (handle) assertParkedRoute(plan, options.config.peers, handle);
         };
-        const reply = await contextRpc(plan.source.machineId, "capture", plan);
+        const reply = await contextRpc(plan.source.machineId, "capture", plan, {}, handle);
         if (!reply.ok) return reply;
-        const captured = parseContextCapture(reply.value.captured, plan), p = await peer(plan.source.machineId);
+        const captured = parseContextCapture(reply.value.captured, plan), p = handle ?? await peer(plan.source.machineId);
+        const prepared = plan.preparedBase ? parsePreparedCapture(reply.value.prepared, plan, captured) : undefined;
         await authorizeContextDestination(plan, options);
         if (!options.sync.syncMoveCuts) throw new Error("Context cut synchronization is unavailable");
         await options.sync.syncMoveCuts(p, "pull", captured.sourceCuts, { fence: fence(plan), beforeAccept: guard });
-        const manifest = captured.transcriptArtifact;
+        const manifest = prepared?.delta ?? captured.transcriptArtifact;
+        const transport = prepared ? { ...artifactTransport,
+          async resolve(candidate: Peer) {
+            guard();
+            // Reuse the handle that returned the frozen capture. Do not silently reconnect a changed core mid-attempt.
+            if (candidate !== p) throw new Error("The prepared source handle changed during pull");
+            return p;
+          },
+          async read(candidate: Peer, path: string, call: CallOptions) {
+            guard();
+            assertParkedRoute(plan, options.config.peers, candidate);
+            return artifactTransport.read(candidate, path, call);
+          },
+        } : artifactTransport;
         const pulled = await retryMoveArtifact(limits => {
           guard();
-          return pullArtifact(p, manifest, { transport: artifactTransport, journal: options.journal, root: stagingRoot(options),
+          return pullArtifact(p, manifest, { transport, journal: options.journal, root: stagingRoot(options),
             limits, operationId: `${plan.moveId}-pull-session`, movePriority: true });
         }, options.limits, options.clock);
         if (pulled.code !== 0 || !pulled.value) return transcriptTransferRefusal("The exact source transcript could not be pulled.", pulled.reason);
-        await stageArtifact(pulled.value.file, "session", storedManifestLimits(manifest, options.limits), { root: stagingRoot(options), artifactId: manifest.id });
+        if (prepared) {
+          guard();
+          await rebuildContextReturn(plan, captured, prepared, pulled.value.file, options);
+          guard();
+        } else {
+          await stageArtifact(pulled.value.file, "session", storedManifestLimits(manifest, options.limits), { root: stagingRoot(options), artifactId: manifest.id });
+        }
         return { ok: true, value: captured };
       } catch (error) {
         return transferFailure(plan.moveId, "pull", error, "The stopped source transcript and required rows could not be pulled.");

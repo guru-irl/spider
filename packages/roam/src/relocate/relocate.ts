@@ -411,7 +411,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         }
         step = "stop-source";
         entering(step);
-        value(await ports.stopSource(plan, moving));
+        value(await ports.stopSource(plan, moving, true));
         const restored: SettledHome = { ...home, state: plan.source.state, destination: null,
           epoch: home.epoch + 1, updatedAt: plan.startedAt };
         step = "commit-home";

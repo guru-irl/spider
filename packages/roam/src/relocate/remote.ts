@@ -9,7 +9,7 @@ import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./l
 import { readinessDeadline } from "./local-stop";
 import { decodeManagedHome, sameManagedHome } from "./home";
 import { decodeStopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
-import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
+import { captureContextSession, installContextArrival, readPreparedCapture, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStartupRowsProof, parseStoreCuts, isStartupDigest, sessionArtifactForMove } from "./journal";
 import type { Operation, Outcome, Peer, Transport } from "../contracts";
 import { artifactId, kindLimit } from "../staging";
@@ -22,6 +22,7 @@ import { clearCheckoutConfigReview, isConfigReviewGeneration } from "./project-c
 import type { MoveTransportScope, StoreCut } from "../move-store-cuts";
 import { MoveRefusal, parseLogicalPath, type LogicalPath } from "./logical-path";
 import { admittedBoxPlan, assertBoxHub, authorizeContextDestination, checkMoveSpace, selectBoxDestination, selectBoxSource, withLocalMovePlacement } from "./context-placement";
+import { observePreparedSource } from "./prepared-transcript";
 import type { MoveTargetRequest } from "./folder-registry";
 import { noteBoxDeparture } from "./box-departure";
 import { finishStartupPages, readStartupPins, receiveStartupOffer, receiveStartupPage, receiveStartupRows } from "./startup-rows";
@@ -105,7 +106,7 @@ export type RelocateAgentRequest =
   | {version:1;kind:"data";operation:Operation;move?:MoveTransportScope}
   | {version:1;kind:"hello"}
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
-  | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath}
+  | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath;preparedTail?:1}
   | {version:1;kind:"destination";hubMachineId:MachineId;target:MoveTargetRequest}
   | (ContextPlanRequest & {kind:"stop"|"capture"})
   | (ContextPlanRequest & {kind:"authorize";cuts?:readonly StoreCut[]})
@@ -138,9 +139,10 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "hello":break;
     case "locate":case "home":case "owner":text(r.sessionId);break;
     case "source":
-      fields(r, "version", "kind", "hubMachineId", "moveId", "source", ...(Object.hasOwn(r, "logicalPath") ? ["logicalPath"] : []));
+      fields(r, "version", "kind", "hubMachineId", "moveId", "source", ...(Object.hasOwn(r, "logicalPath") ? ["logicalPath"] : []), ...(Object.hasOwn(r, "preparedTail") ? ["preparedTail"] : []));
       if (!isMachineId(r.hubMachineId) || parseMoveHome(r.source).state === "moving") throw new Error("Invalid source request");
       if (Object.hasOwn(r, "logicalPath")) parseLogicalPath(r.logicalPath);
+      if (Object.hasOwn(r, "preparedTail") && r.preparedTail !== 1) throw new Error("Invalid prepared tail capability");
       parseMoveId(r.moveId);break;
     case "destination":
       fields(r, "version", "kind", "hubMachineId", "target");
@@ -150,6 +152,8 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
     case "startup-rows-begin":case "startup-rows-page":case "startup-rows-finish": {
       if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
       const plan = parseContextPlan(r.plan);
+      if (plan.preparedBase && (plan.destinationPlacement.machineId !== r.hubMachineId ||
+          r.kind !== "stop" && r.kind !== "capture")) throw new Error("Prepared tails are for hub returns only");
       const startupProof = r.kind === "install" && Object.hasOwn(r, "startupRows");
       const begin = r.kind === "startup-rows-begin", page = r.kind === "startup-rows-page", finish = r.kind === "startup-rows-finish";
       const cuts = r.kind === "install" || r.kind === "startup-rows" || begin || r.kind === "authorize" && plan.startupRows;
@@ -254,8 +258,8 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."), stopTime?.signal);
   try {
     switch(r.kind) {
-      // The hello cap is diagnostic. Sync negotiates from the store inventory and cursor.
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes}};
+      // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1}};
       case "review-config": {
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
           return refusal("invalid-arguments", "Only the enrolled hub can send config review requests to this box.", "Run spider roam start on the Mac.");
@@ -277,7 +281,9 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       case "source":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);
         noteBoxDeparture(options.root, r.source.sessionId, r.moveId, priorityIssue);
-        return wrap({ ok: true, value: await selectBoxSource(r.hubMachineId,r.moveId,r.source,options,r.logicalPath) }, "placement");
+        const placement = await selectBoxSource(r.hubMachineId,r.moveId,r.source,options,r.logicalPath);
+        return wrap({ ok: true, value: { placement,
+          ...(r.preparedTail === 1 && { preparedSource: observePreparedSource(placement.file, options.limits) }) } });
       });
       case "destination":return await receive(async () => wrap({ ok: true, value: await selectBoxDestination(r.hubMachineId,r.target,options) }, "placement"));
       case "finalize-arrival":return await receive(async () => {
@@ -295,7 +301,12 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
             return wrap({ ok: true, value: { links, ...(r.cuts && { startupPins: readStartupPins(r.plan, r.cuts, options) }) } });
           }
           case "stop":return wrap(await stopContextSource(r.plan, options, undefined, stopTime));
-          case "capture":return wrap(await captureContextSession(r.plan,options), "captured");
+          case "capture": {
+            const captured = await captureContextSession(r.plan,options);
+            if (!captured.ok) return captured;
+            return wrap({ ok: true, value: { captured: captured.value,
+              ...(r.plan.preparedBase && { prepared: readPreparedCapture(r.plan, captured.value, options) }) } });
+          }
           case "stage-transcript":return wrap(await stageContextArrival(r.plan,r.captured,options));
           case "startup-rows":return wrap({ ok: true, value: await receiveStartupRows(r.plan, r.cuts, r.capture, r.frames, options) }, "startupRows");
           case "startup-rows-begin":return wrap({ ok: true, value: await receiveStartupOffer(r.plan, r.cuts, r.capture, r.manifest, options) });

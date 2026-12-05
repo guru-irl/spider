@@ -14,7 +14,7 @@ import { parseMoveStores, type MoveTargetRequest, type NativeOrigin } from "./fo
 import { parseLogicalPath, type FolderIdentity } from "./logical-path";
 import { decodeManagedHome, readManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
-import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome, StartupRowsProof } from "./types";
+import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, PreparedCaptureV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome, StartupRowsProof } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
   const credentialLabel = /(?:^|[^a-z0-9])(?:passwords?|passwd|auth(?:entication|orization)?|bearer|basic|cookies?|credentials?|tokens?|secrets?|(?:api|access|private)[ _-]?key)(?=$|[^a-z0-9])/iu;
@@ -126,8 +126,9 @@ export function parseMoveHome(value: unknown): RelocateHome {
 }
 export function parseContextPlan(value: unknown): ContextRelocatePlan {
   const capability = Object.hasOwn(object(value), "startupRows");
+  const prepared = Object.hasOwn(object(value), "preparedBase");
   const p = fields(value, "version", "moveId", "source", "sourcePlacement", "destinationPlacement", "startedAt",
-    ...(capability ? ["startupRows"] : []));
+    ...(capability ? ["startupRows"] : []), ...(prepared ? ["preparedBase"] : []));
   if (p.version !== 1 || (capability && p.startupRows !== 1 && p.startupRows !== 2)) throw new Error("Invalid context move version");
   parseMoveId(p.moveId); integer(p.startedAt);
   const h = parseMoveHome(p.source), s = parsePlacementV1(p.sourcePlacement), d = parsePlacementV1(p.destinationPlacement);
@@ -135,6 +136,15 @@ export function parseContextPlan(value: unknown): ContextRelocatePlan {
       h.machineId !== s.machineId || s.machineId === d.machineId || s.historyMachine !== d.historyMachine ||
       !s.logicalPath || !isDeepStrictEqual(s.logicalPath, d.logicalPath) || !isDeepStrictEqual(s.stores, d.stores))
     throw new Error("Invalid context move plan");
+  if (prepared) {
+    const base = fields(p.preparedBase, "kind", "scope", "generation", "bodyBytes", "bodySha256");
+    const scope = fields(base.scope, "moveId", "departure", "sessionId", "historyMachine", "sourceMachine", "sourceEpoch", "destinationMachine", "route");
+    parseMoveId(scope.departure); integer(base.bodyBytes, 1);
+    if (capability || base.kind !== "parked" || scope.departure !== h.moveId || scope.departure === p.moveId ||
+        scope.moveId !== p.moveId || scope.sessionId !== h.sessionId || scope.historyMachine !== s.historyMachine ||
+        scope.sourceMachine !== s.machineId || scope.sourceEpoch !== h.epoch || scope.destinationMachine !== d.machineId ||
+        ![base.generation, base.bodySha256, scope.route].every(isStartupDigest)) throw new Error("Invalid prepared return scope");
+  }
   return value as ContextRelocatePlan;
 }
 export function parseLegacyPlan(value: unknown): LegacyRelocatePlan {
@@ -192,6 +202,21 @@ export function parseContextCapture(value: unknown, plan: ContextRelocatePlan): 
     throw new Error("Capture does not match the move's source transcript");
   parseStoreCuts(c.sourceCuts, source, source.machineId);
   return value as ContextCapturedSession;
+}
+export const preparedHeaderLimit: number = 64 * 1024;
+export const preparedDeltaLimit: number = 16 * 1024 * 1024; // Includes the header, independently of the full transcript limit.
+export const preparedDeltaId = (id: RelocateId): string => `tail-${sessionArtifactForMove(id)}`;
+export function parsePreparedCapture(value: unknown, plan: ContextRelocatePlan, captured: ContextCapturedSession): PreparedCaptureV1 {
+  const prepared = fields(value, "base", "sourceHeaderBytes", "delta");
+  const delta = fields(prepared.delta, "kind", "id", "byteLength", "sha256", "chunks");
+  artifact(delta);
+  for (const chunk of delta.chunks as unknown[]) fields(chunk, "index", "rawLength", "sha256");
+  integer(prepared.sourceHeaderBytes, 1); integer(delta.byteLength, prepared.sourceHeaderBytes);
+  const base = plan.preparedBase;
+  if (!base || !isDeepStrictEqual(prepared.base, base) || prepared.sourceHeaderBytes > preparedHeaderLimit ||
+      delta.kind !== "session" || delta.id !== preparedDeltaId(plan.moveId) || delta.byteLength > preparedDeltaLimit ||
+      delta.byteLength !== captured.session.size - base.bodyBytes) throw new Error("Invalid prepared transcript capture");
+  return value as PreparedCaptureV1;
 }
 export function parseMoveStoreLinks(value: unknown, placement: PlacementV1): readonly [StoreLink, StoreLink] {
   if (!Array.isArray(value) || value.length !== placement.stores.length) throw new Error("Missing move store locators");

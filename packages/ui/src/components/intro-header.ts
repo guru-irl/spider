@@ -13,6 +13,7 @@ export interface IntroTheme extends ColorCells {
 }
 
 export interface StartupSessionStats {
+  historyUnavailable?: boolean;
   compactions: number;
   turns: number;
   ageMs: number | undefined;
@@ -95,12 +96,12 @@ function renderBody(width: number, theme: IntroTheme, facts: StartupFacts, art: 
     COMMANDS.forEach(([command, help], i) => put(commandsTop + i + 1, textLeft,
       fg("accent", command.padEnd(10)) + fg("dim", help), identityEnd));
   }
-  const { ageMs, compactions, turns, runs, todos } = facts.session;
+  const { ageMs, compactions, turns, runs, todos, historyUnavailable } = facts.session;
   const statsWidth = Math.max(0, textEnd - statsLeft);
   put(statsTop, statsLeft, fg("borderMuted", REPLY_FRAME.top.repeat(statsWidth)));
   const stats = [
-    ["Compactions", fg("accent", theme.bold(String(compactions)))],
-    ["Turns", theme.bold(String(turns))],
+    ["Compactions", historyUnavailable ? "—" : fg("accent", theme.bold(String(compactions)))],
+    ["Turns", theme.bold(historyUnavailable ? "history unavailable" : String(turns))],
     ["Age", theme.bold(ageMs === undefined ? "—" : introDuration(ageMs, true))],
     ["Subagent runs", runs ? theme.bold(String(runs.total)) + fg("dim", ` · ${runs.active} active`) : "—"],
     ["Open todos", theme.bold(knownCount(todos))],

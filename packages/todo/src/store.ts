@@ -1,7 +1,16 @@
 import { openGlobalReadOnly, type Db } from "@spider/db-core";
 import { assertTodoHome, readSessionState } from "@spider/db-core/roam/state";
 import type { Home } from "@spider/db-core/roam/types";
+import { readTodoReviewContext, type OpenTodoSnapshot } from "./review-context";
 import type { SessionGroup, SessionSummary, Todo } from "./types";
+
+export type TodoCommitDecision =
+  | { kind: "insert"; expected?: readonly OpenTodoSnapshot[] }
+  | { kind: "duplicate"; target: OpenTodoSnapshot }
+  | { kind: "merge"; target: OpenTodoSnapshot; detail: string };
+export type TodoCommitResult =
+  | { status: "stale" }
+  | { status: "added" | "duplicate" | "updated"; todo: Todo; sessionId: string };
 
 interface TodoRow {
   id: number;
@@ -62,25 +71,72 @@ export function listTodos(db: Db, sessionId: string): Todo[] {
   return rows.map(toTodo);
 }
 
+function insertTodo(db: Db, sessionId: string, text: string): Todo {
+  const row = db
+    .prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM todos WHERE session_id = ?")
+    .get(sessionId) as { maxSeq: number };
+  const seq = Number(row.maxSeq) + 1;
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("Todo sequence out of range");
+  const now = Date.now();
+  const info = db
+    .prepare(
+      "INSERT INTO todos (session_id, seq, text, done, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)"
+    )
+    .run(sessionId, seq, text, now, now);
+  const id = Number(info.lastInsertRowid);
+  db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, ?)").run(id, text);
+  return { seq, text, done: false };
+}
+
 export function addTodo(db: Db, sessionId: string, text: string): Todo {
-  const run = db.raw.transaction(() => {
+  return db.raw.transaction(() => {
     admitWrite(db, sessionId);
-    const row = db
-      .prepare("SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM todos WHERE session_id = ?")
-      .get(sessionId) as { maxSeq: number };
-    const seq = Number(row.maxSeq) + 1;
-    if (!Number.isSafeInteger(seq) || seq < 1) throw new Error("Todo sequence out of range");
-    const now = Date.now();
-    const info = db
-      .prepare(
-        "INSERT INTO todos (session_id, seq, text, done, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)"
-      )
-      .run(sessionId, seq, text, now, now);
-    const id = Number(info.lastInsertRowid);
-    db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, ?)").run(id, text);
-    return { seq, text, done: false } satisfies Todo;
-  });
-  return run.immediate();
+    return insertTodo(db, sessionId, text);
+  }).immediate();
+}
+
+function sameOpenTodo(a: OpenTodoSnapshot, b: OpenTodoSnapshot): boolean {
+  return a.id === b.id && a.uuid === b.uuid && a.sessionId === b.sessionId && a.seq === b.seq &&
+    a.text === b.text && a.updatedAt === b.updatedAt;
+}
+
+function duplicateResult(row: OpenTodoSnapshot): TodoCommitResult {
+  return { status: "duplicate", sessionId: row.sessionId, todo: { seq: row.seq, done: false, text: row.text } };
+}
+
+export function commitTodoReview(
+  db: Db, sessionId: string, text: string, decision: TodoCommitDecision, assertCanWrite?: () => void,
+): TodoCommitResult {
+  return db.raw.transaction((): TodoCommitResult => {
+    const expected = decision.kind === "insert" ? decision.expected : undefined;
+    const context = readTodoReviewContext(db, sessionId, text, expected !== undefined);
+    if (context.kind === "exact") return duplicateResult(context.target);
+
+    if (decision.kind === "insert") {
+      if (expected && (expected.length !== context.entries.length ||
+        !context.entries.every((row, i) => sameOpenTodo(row, expected[i])))) return { status: "stale" };
+      admitWrite(db, sessionId);
+      assertCanWrite?.();
+      return { status: "added", sessionId, todo: insertTodo(db, sessionId, text) };
+    }
+
+    const { target } = decision;
+    const live = db.prepare(`SELECT id, uuid, session_id AS sessionId, seq, text, updated_at AS updatedAt
+      FROM todos WHERE session_id = ? AND seq = ? AND done = 0 LIMIT 2`)
+      .all(target.sessionId, target.seq) as OpenTodoSnapshot[];
+    const [row] = live;
+    if (live.length !== 1 || !sameOpenTodo(row, target)) return { status: "stale" };
+    if (decision.kind === "duplicate") return duplicateResult(row);
+
+    admitWrite(db, sessionId);
+    if (row.sessionId !== sessionId) admitWrite(db, row.sessionId);
+    assertCanWrite?.();
+    const merged = `${row.text}\n\n${decision.detail}`;
+    db.prepare("INSERT INTO todos_fts(todos_fts, rowid, text) VALUES ('delete', ?, ?)").run(row.id, row.text);
+    db.prepare("UPDATE todos SET text = ?, updated_at = ? WHERE uuid = ?").run(merged, Date.now(), row.uuid);
+    db.prepare("INSERT INTO todos_fts(rowid, text) VALUES (?, ?)").run(row.id, merged);
+    return { status: "updated", sessionId: row.sessionId, todo: { seq: row.seq, done: false, text: merged } };
+  }).immediate();
 }
 
 export function toggleTodo(db: Db, sessionId: string, seq: number): Todo | null {

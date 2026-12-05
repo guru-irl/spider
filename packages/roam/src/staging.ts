@@ -5,6 +5,7 @@ import {
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { openDb, paths, withRetry } from "@spider/db-core";
 import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { isMachineId } from "./machine-id";
@@ -286,7 +287,7 @@ export function acquireSweepLease(root: string, maximum: number): (() => void) |
   const directory = transferLockRoot(root); privateDirectory(root); privateDirectory(directory);
   // Lock the reserved slot by name even if no move has created its file yet.
   const names = new Set(["slot-move", ...Array.from({ length: maximum }, (_, index) => `slot-${index}`)]);
-  for (const file of readdirSync(directory)) if (/^slot-[0-9]+\.db$/.test(file)) names.add(file.slice(0, -3));
+  for (const file of readdirSync(directory)) if (/^(?:slot-[0-9]+|bulk-[a-f0-9]{2})\.db$/.test(file)) names.add(file.slice(0, -3));
   const held: ReturnType<typeof openDb>[] = [];
   const release = () => { for (const db of held.splice(0).reverse()) releaseTransferDatabase(db); };
   try {
@@ -298,6 +299,16 @@ export function acquireSweepLease(root: string, maximum: number): (() => void) |
     return release;
   } catch (error) { release(); throw error; }
 }
+/** Serialize attempts on the same bulk artifact without claiming its peer. */
+export function acquireBulkArtifactLease(root: string, id: string): (() => void) | null {
+  const directory = transferLockRoot(root);
+  privateDirectory(root); privateDirectory(directory);
+  // Fixed stripes bound the number of lock files; a busy stripe is retryable.
+  const stripe = hash(Buffer.from(artifactId(id))).slice(0, 2);
+  const db = lockTransferDatabase(directory, `bulk-${stripe}`);
+  return db && (() => releaseTransferDatabase(db));
+}
+
 /** Hold a peer and one global slot until the transfer is no longer in flight. */
 export function acquireTransferLease(root: string, peer: string, maximum: number, movePriority = false): (() => void) | null {
   if (!isMachineId(peer) || !Number.isSafeInteger(maximum) || maximum <= 0) throw new Error("Invalid transfer lease");
@@ -315,6 +326,9 @@ export function acquireTransferLease(root: string, peer: string, maximum: number
   if (!slot) { release(peerLock); return null; }
   return () => { try { release(slot!); } finally { release(peerLock); } };
 }
+
+export class MissingStagedArtifactError extends Error {}
+export class CorruptStagedArtifactError extends Error {}
 
 export class StagingFullError extends Error {
   readonly code = "STAGING_FULL";
@@ -337,11 +351,12 @@ export interface OutgoingStore {
 
 type OutgoingArtifactRow = { kind: string; current: string | null; pending: string | null };
 type OutgoingVersionRow = { manifest: string; committed: number };
-function sweepCandidates(db: ReturnType<typeof openDb>, table: "outgoing_artifacts" | "staging_artifacts", cutoff: number): { id: string }[] {
+type SweepCandidate = { id: string; kind: string };
+function sweepCandidates(db: ReturnType<typeof openDb>, table: "outgoing_artifacts" | "staging_artifacts", cutoff: number): SweepCandidate[] {
   db.exec("CREATE TABLE IF NOT EXISTS sweep_progress(id INTEGER PRIMARY KEY CHECK(id=1),after_id TEXT NOT NULL)");
   const after = (db.prepare("SELECT after_id FROM sweep_progress WHERE id=1").get() as { after_id: string } | undefined)?.after_id ?? "";
-  let rows = db.prepare(`SELECT id FROM ${table} WHERE updated <= ? AND id > ? ORDER BY id LIMIT 256`).all(cutoff, after) as { id: string }[];
-  if (!rows.length && after) rows = db.prepare(`SELECT id FROM ${table} WHERE updated <= ? ORDER BY id LIMIT 256`).all(cutoff) as { id: string }[];
+  let rows = db.prepare(`SELECT id, kind FROM ${table} WHERE updated <= ? AND id > ? ORDER BY id LIMIT 256`).all(cutoff, after) as SweepCandidate[];
+  if (!rows.length && after) rows = db.prepare(`SELECT id, kind FROM ${table} WHERE updated <= ? ORDER BY id LIMIT 256`).all(cutoff) as SweepCandidate[];
   db.prepare("INSERT INTO sweep_progress VALUES(1,?) ON CONFLICT(id) DO UPDATE SET after_id=excluded.after_id").run(rows.at(-1)?.id ?? "");
   return rows;
 }
@@ -534,9 +549,11 @@ export interface StagingStore {
   missing(manifest: ArtifactManifest, from?: number, count?: number): number[];
   receive(manifest: ArtifactManifest, index: number, bytes: Buffer): void;
   assemble(manifest: ArtifactManifest): string;
-  /** Reserve output bytes and return a hard link to the verified input. */
+  /** Assemble under the caller's artifact lease, without holding the shared quota writer. */
+  assembleBulk(manifest: ArtifactManifest): Promise<string>;
+  /** Reserve output bytes and link the input; the bulk decoder verifies its streamed digest. */
   reserveValidationCopy(manifest: ArtifactManifest, attemptId: string, decodedBytes?: number): string;
-  /** If output exists, prove the writer is inactive while holding the peer lease. */
+  /** If output exists, prove the writer is inactive while holding the transfer or artifact lease. */
   cancelValidationCopy(manifest: ArtifactManifest, attemptId: string, verifyInactive?: () => boolean, reservedBytes?: number): void;
   /** Replace the reconstructed file with the verified validation copy and release its reservation. */
   promoteValidationCopy(manifest: ArtifactManifest, attemptId: string, file: string): string;
@@ -572,17 +589,17 @@ function verifyTree(path: string): void {
   if (stat.isDirectory()) for (const entry of readdirSync(path)) verifyTree(join(path, entry));
 }
 
-export function verifyStagedFile(file: string, manifest: Pick<ArtifactManifest, "byteLength" | "sha256">, prefixes: readonly ArtifactManifest[] = []): void {
+function* verifyFileSlices(file: string, manifest: Pick<ArtifactManifest, "byteLength" | "sha256">, prefixes: readonly ArtifactManifest[]): Generator<void> {
   const fd = openPrivate(file, constants.O_RDONLY);
   try {
-    if (fstatSync(fd).size !== manifest.byteLength) throw new Error("Conflicting reconstructed artifact length");
+    if (fstatSync(fd).size !== manifest.byteLength) throw new CorruptStagedArtifactError("Conflicting reconstructed artifact length");
     const digest = createHash("sha256");
     const ancestors = prefixes.map(old => ({ remaining: old.byteLength, digest: createHash("sha256"), expected: old.sha256 }));
     const buffer = Buffer.allocUnsafe(Math.min(128 * 1024, Math.max(1, manifest.byteLength)));
     let position = 0;
     while (position < manifest.byteLength) {
       const count = readSync(fd, buffer, 0, Math.min(buffer.length, manifest.byteLength - position), position);
-      if (!count) throw new Error("Truncated reconstructed artifact");
+      if (!count) throw new CorruptStagedArtifactError("Truncated reconstructed artifact");
       digest.update(buffer.subarray(0, count));
       for (const ancestor of ancestors) {
         const prefix = Math.min(ancestor.remaining, count);
@@ -590,12 +607,17 @@ export function verifyStagedFile(file: string, manifest: Pick<ArtifactManifest, 
         ancestor.remaining -= prefix;
       }
       position += count;
+      yield;
     }
-    if (digest.digest("hex") !== manifest.sha256) throw new Error("Conflicting reconstructed artifact digest");
+    if (digest.digest("hex") !== manifest.sha256) throw new CorruptStagedArtifactError("Conflicting reconstructed artifact digest");
     for (const ancestor of ancestors) {
       if (ancestor.remaining || ancestor.digest.digest("hex") !== ancestor.expected) throw new Error("Session artifact prefix changed");
     }
   } finally { closeSync(fd); }
+}
+
+export function verifyStagedFile(file: string, manifest: Pick<ArtifactManifest, "byteLength" | "sha256">, prefixes: readonly ArtifactManifest[] = []): void {
+  for (const _ of verifyFileSlices(file, manifest, prefixes)) { /* Verify the entire file. */ }
 }
 
 /** Store immutable incoming artifacts under a separately accounted peer directory. */
@@ -721,6 +743,85 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
     db.prepare("DELETE FROM staging_pages WHERE artifact = ?").run(id);
     db.prepare("UPDATE staging_versions SET cleaned = 1, complete = 0 WHERE artifact = ?").run(id);
   };
+  const reserveAssembly = (manifest: ArtifactManifest): string => {
+    secure();
+    const { version } = requireVersion(manifest);
+    const chunks = manifest.chunks.map(chunk => chunkPath(manifest, chunk.index));
+    if (chunks.some(file => !present(file))) throw new Error("Missing artifact chunks");
+    const target = filePath(manifest.id, version);
+    for (const [index, path] of chunks.entries()) reserve(manifest.id, path, manifest.chunks[index].rawLength);
+    reserve(manifest.id, target, manifest.byteLength);
+    return target;
+  };
+  function* reconstruct(manifest: ArtifactManifest, row: VersionRow, target: string): Generator<void> {
+    const prefixes: ArtifactManifest[] = [];
+    let parent = row.parent;
+    while (parent) {
+      const previous = versionRow(manifest.id, parent);
+      if (!previous) throw new Error("Corrupt staging manifest history");
+      prefixes.push(JSON.parse(previous.manifest) as ArtifactManifest);
+      parent = previous.parent;
+    }
+    if (present(target)) {
+      yield* verifyFileSlices(target, manifest, prefixes);
+    } else {
+      const part = `${target}.part`;
+      let output: number;
+      try { output = openPrivate(part, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        output = openPrivate(part, constants.O_RDWR);
+      }
+      try {
+        const written = fstatSync(output).size;
+        if (written > manifest.byteLength) throw new Error("Conflicting partial reconstruction");
+        const ancestors = prefixes.map(old => ({ remaining: old.byteLength, digest: createHash("sha256"), expected: old.sha256 }));
+        const whole = createHash("sha256");
+        let position = 0;
+        for (const chunk of manifest.chunks) {
+          const bytes = readPrivate(chunkPath(manifest, chunk.index), chunk.rawLength);
+          if (bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) throw new Error("Corrupt staged chunk");
+          whole.update(bytes);
+          for (const ancestor of ancestors) {
+            const count = Math.min(ancestor.remaining, bytes.length);
+            if (count) ancestor.digest.update(bytes.subarray(0, count));
+            ancestor.remaining -= count;
+          }
+          const already = Math.min(bytes.length, Math.max(0, written - position));
+          if (already) {
+            const prefix = Buffer.alloc(already);
+            let at = 0;
+            while (at < already) {
+              const count = readSync(output, prefix, at, already - at, position + at);
+              if (!count) throw new Error("Truncated partial reconstruction");
+              at += count;
+            }
+            if (!prefix.equals(bytes.subarray(0, already))) throw new Error("Conflicting partial reconstruction");
+          }
+          let at = already;
+          while (at < bytes.length) at += writeSync(output, bytes, at, bytes.length - at, position + at);
+          position += bytes.length;
+          yield;
+        }
+        if (whole.digest("hex") !== manifest.sha256) throw new Error("Invalid reconstructed artifact digest");
+        for (const ancestor of ancestors) {
+          if (ancestor.remaining || ancestor.digest.digest("hex") !== ancestor.expected) throw new Error("Session artifact prefix changed");
+        }
+        fsyncSync(output);
+      } finally { closeSync(output); }
+      if (present(target)) {
+        yield* verifyFileSlices(target, manifest, prefixes);
+        if (present(part)) unlinkSync(part);
+      } else renameSync(part, target);
+    }
+  }
+  const sealAssembly = (id: string, version: string, target: string): string => {
+    // Completion is recorded only after the rename and ancestor sync.
+    syncStagingAncestors(dirname(target));
+    db.prepare("UPDATE staging_versions SET complete = 1 WHERE artifact = ? AND version = ?").run(id, version);
+    touch(id);
+    return target;
+  };
   return {
     layoutLimits,
     beginPages(header, operationId) {
@@ -767,9 +868,9 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
     manifestFor(operationId) {
       secure(); artifactId(operationId);
       const claim = db.prepare("SELECT artifact, version FROM staging_claims WHERE operation_id = ?").get(operationId) as ClaimRow | undefined;
-      if (!claim) throw new Error("Artifact operation has not begun");
+      if (!claim) throw new MissingStagedArtifactError("Artifact operation has not begun");
       const row = versionRow(claim.artifact, claim.version);
-      if (!row || row.cleaned) throw new Error("Artifact manifest has not been declared");
+      if (!row || row.cleaned) throw new MissingStagedArtifactError("Artifact manifest has not been declared");
       const manifest = JSON.parse(row.manifest) as ArtifactManifest;
       validateManifest(manifest, storedManifestLimits(manifest, limits));
       return manifest;
@@ -837,84 +938,23 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
       writeReserved(manifest.id, file, bytes);
     },
     assemble(manifest) {
-      secure();
-      const { version } = requireVersion(manifest);
       if (this.missing(manifest).length) throw new Error("Missing artifact chunks");
-      const target = filePath(manifest.id, version);
-      for (const chunk of manifest.chunks) reserve(manifest.id, chunkPath(manifest, chunk.index), chunk.rawLength);
-      reserve(manifest.id, target, manifest.byteLength);
+      const target = reserveAssembly(manifest);
       return db.raw.transaction(() => {
-        const { row } = requireVersion(manifest);
+        const { version, row } = requireVersion(manifest);
         if (this.missing(manifest).length) throw new Error("Missing artifact chunks");
-        const prefixes: ArtifactManifest[] = [];
-        let parent = row.parent;
-        while (parent) {
-          const previous = versionRow(manifest.id, parent);
-          if (!previous) throw new Error("Corrupt staging manifest history");
-          prefixes.push(JSON.parse(previous.manifest) as ArtifactManifest);
-          parent = previous.parent;
-        }
-        if (present(target)) {
-          verifyStagedFile(target, manifest, prefixes);
-          // Completion is recorded only after the rename and ancestor sync.
-          if (row.complete) {
-            touch(manifest.id);
-            return target;
-          }
-        } else {
-          const part = `${target}.part`;
-          let output: number;
-          try { output = openPrivate(part, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL); }
-          catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-            output = openPrivate(part, constants.O_RDWR);
-          }
-          try {
-            const written = fstatSync(output).size;
-            if (written > manifest.byteLength) throw new Error("Conflicting partial reconstruction");
-            const ancestors = prefixes.map(old => ({ remaining: old.byteLength, digest: createHash("sha256"), expected: old.sha256 }));
-            const whole = createHash("sha256");
-            let position = 0;
-            for (const chunk of manifest.chunks) {
-              const bytes = readPrivate(chunkPath(manifest, chunk.index), chunk.rawLength);
-              if (bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) throw new Error("Corrupt staged chunk");
-              whole.update(bytes);
-              for (const ancestor of ancestors) {
-                const count = Math.min(ancestor.remaining, bytes.length);
-                if (count) ancestor.digest.update(bytes.subarray(0, count));
-                ancestor.remaining -= count;
-              }
-              const already = Math.min(bytes.length, Math.max(0, written - position));
-              if (already) {
-                const prefix = Buffer.alloc(already);
-                let at = 0;
-                while (at < already) {
-                  const count = readSync(output, prefix, at, already - at, position + at);
-                  if (!count) throw new Error("Truncated partial reconstruction");
-                  at += count;
-                }
-                if (!prefix.equals(bytes.subarray(0, already))) throw new Error("Conflicting partial reconstruction");
-              }
-              let at = already;
-              while (at < bytes.length) at += writeSync(output, bytes, at, bytes.length - at, position + at);
-              position += bytes.length;
-            }
-            if (whole.digest("hex") !== manifest.sha256) throw new Error("Invalid reconstructed artifact digest");
-            for (const ancestor of ancestors) {
-              if (ancestor.remaining || ancestor.digest.digest("hex") !== ancestor.expected) throw new Error("Session artifact prefix changed");
-            }
-            fsyncSync(output);
-          } finally { closeSync(output); }
-          if (present(target)) {
-            verifyStagedFile(target, manifest, prefixes);
-            if (present(part)) unlinkSync(part);
-          } else renameSync(part, target);
-        }
-        syncStagingAncestors(dirname(target));
-        db.prepare("UPDATE staging_versions SET complete = 1 WHERE artifact = ? AND version = ?").run(manifest.id, version);
-        touch(manifest.id);
-        return target;
+        const complete = row.complete && present(target);
+        for (const _ of reconstruct(manifest, row, target)) { /* Ordinary artifacts keep their existing transfer lease. */ }
+        if (complete) { touch(manifest.id); return target; }
+        return sealAssembly(manifest.id, version, target);
       }).immediate();
+    },
+    async assembleBulk(manifest) {
+      if (manifest.kind !== "bulk-batch") throw new Error("Bulk assembly requires a bulk batch");
+      const target = reserveAssembly(manifest);
+      const { version, row } = requireVersion(manifest);
+      for (const _ of reconstruct(manifest, row, target)) await setImmediate();
+      return db.raw.transaction(sealAssembly).immediate(manifest.id, version, target);
     },
     reserveValidationCopy(manifest, attemptId, decodedBytes) {
       secure();
@@ -932,7 +972,13 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
           requireValidationReservation(manifest.id, paths.reservation, reservedBytes);
           privateDirectory(paths.parent); privateDirectory(paths.attempt);
           const target = filePath(manifest.id, paths.version);
-          verifyStagedFile(target, manifest);
+          if (manifest.kind === "bulk-batch") {
+            // Enforce private file and length now; receiveBulk verifies the digest without the quota writer.
+            const fd = openPrivate(target, constants.O_RDONLY);
+            try {
+              if (fstatSync(fd).size !== manifest.byteLength) throw new CorruptStagedArtifactError("Conflicting reconstructed artifact length");
+            } finally { closeSync(fd); }
+          } else verifyStagedFile(target, manifest);
           linkSync(target, paths.input);
           syncStagingDirectory(paths.attempt);
           return paths.input;
@@ -953,7 +999,7 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
           verifyTree(paths.attempt);
           const hasOutput = readdirSync(paths.attempt).some(name => name !== "input.ndjson");
           if (hasOutput && (typeof verifyInactive !== "function" || !verifyInactive())) throw new Error("Validation output still exists");
-          if (hasOutput) verifyStagedFile(filePath(manifest.id, paths.version), manifest);
+          if (hasOutput && manifest.kind !== "bulk-batch") verifyStagedFile(filePath(manifest.id, paths.version), manifest);
           rmSync(paths.attempt, { recursive: true });
           syncStagingDirectory(paths.parent);
         }
@@ -1006,24 +1052,34 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
     sweep(now, hasJournalReference) {
       secure();
       if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid staging cleanup time");
-      return db.raw.transaction(() => {
-        const rows = sweepCandidates(db, "staging_artifacts", now - limits.retentionMs);
-        const orphans = rows.filter(row => {
-          if (hasJournalReference) {
-            const referenced = hasJournalReference(row.id);
-            if (typeof referenced !== "boolean") throw new Error("Incoming journal references are unavailable");
-            return !referenced;
+      const held: Array<() => void> = [];
+      try {
+        return db.raw.transaction(() => {
+          const rows = sweepCandidates(db, "staging_artifacts", now - limits.retentionMs);
+          const orphans = rows.filter(row => {
+            if (hasJournalReference) {
+              const referenced = hasJournalReference(row.id);
+              if (typeof referenced !== "boolean") throw new Error("Incoming journal references are unavailable");
+              return !referenced;
+            }
+            return !db.prepare("SELECT 1 FROM staging_claims WHERE artifact=? AND referenced=1 LIMIT 1").get(row.id) &&
+              !db.prepare("SELECT 1 FROM staging_versions WHERE artifact=? AND complete=1 AND receipted=0 LIMIT 1").get(row.id);
+          });
+          const removed: string[] = [];
+          for (const row of orphans) {
+            if (row.kind === "bulk-batch") {
+              const release = acquireBulkArtifactLease(root, row.id);
+              if (!release) continue;
+              held.push(release);
+            }
+            discardFiles(row.id);
+            db.prepare("DELETE FROM staging_versions WHERE artifact=?").run(row.id);
+            db.prepare("DELETE FROM staging_artifacts WHERE id=?").run(row.id);
+            removed.push(row.id);
           }
-          return !db.prepare("SELECT 1 FROM staging_claims WHERE artifact=? AND referenced=1 LIMIT 1").get(row.id) &&
-            !db.prepare("SELECT 1 FROM staging_versions WHERE artifact=? AND complete=1 AND receipted=0 LIMIT 1").get(row.id);
-        });
-        for (const row of orphans) {
-          discardFiles(row.id);
-          db.prepare("DELETE FROM staging_versions WHERE artifact=?").run(row.id);
-          db.prepare("DELETE FROM staging_artifacts WHERE id=?").run(row.id);
-        }
-        return orphans.map(row => row.id);
-      }).immediate();
+          return removed;
+        }).immediate();
+      } finally { for (const release of held) release(); }
     },
     removeAfterReceipt(manifest, receipt, verifyReceipt) {
       secure();

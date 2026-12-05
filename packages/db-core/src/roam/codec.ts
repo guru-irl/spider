@@ -6,12 +6,11 @@ import type { Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { DESCRIPTORS } from "./descriptors";
-import { assertHlc, validUnicode } from "./hlc";
+import { assertClockWithinSkew, assertHlc, validUnicode } from "./hlc";
 import { peerRowSkip } from "./row-authority";
 import type { BatchArtifact, BatchHeader, BatchRecord, Entity, JsonObject, RecordChange, Scope, StoreKey, ValidatedBatch } from "./types";
 
 export const HARD_BATCH_BYTES: number = 16 * 1024 * 1024;
-const MAX_SKEW_MS = 5 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const HEADER_KEYS = ["protocol", "schema", "batchId", "senderMachine", "senderStream", "storeKey", "after", "through", "count"];
 const RECORD_KEYS = ["seq", "changeId", "entity", "rowKey", "op", "clock", "writerSession", "writerEpoch", "schema", "body"];
@@ -306,8 +305,7 @@ export function batchRecordValidator(header: BatchHeader, expected: BatchExpecta
         if (expected.peerToHub !== true) throw new Error("Unexpected relayed roaming record");
       } else {
         const skip = expected.peerToHub && peerRowSkip(expected.senderMachine, record.clock.machine, record.entity);
-        if (!skip && record.clock.ms > expected.now && record.clock.ms - expected.now > MAX_SKEW_MS)
-          throw new Error("Remote roaming clock exceeds future skew limit");
+        if (!skip) assertClockWithinSkew(record.clock.ms, expected.now);
       }
       changes.add(id);
       return record;

@@ -8,6 +8,7 @@ export interface PendingBatch {
   batch: StoreBatchArtifact | null; exported: JsonObject | null;
   relayRefs?: "requested" | "missing-proof";
   bulkBytes?: number;
+  abandonBulk?: true;
 }
 export interface PeerState {
   ungathered?: import("./store-inventory").UngatheredStore[]; readablePulled?: boolean;

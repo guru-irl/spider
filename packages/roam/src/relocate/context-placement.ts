@@ -189,8 +189,8 @@ function boxSourceFile(placement: PlacementV1, options: RelocateAdapterOptions):
     throw conflict("The box's Pi agent directory or exact source transcript changed.");
   }
 }
-function proveBoxDeparture(decision: BoxDecision, options: RelocateAdapterOptions): void {
-  assertBoxDepartureSpace(options.root);
+function proveBoxDeparture(decision: BoxDecision, options: RelocateAdapterOptions, bytes = 0n): void {
+  assertBoxDepartureSpace(options.root, bytes);
   const folder = boxSourceFolder(decision.placement, options), file = boxSourceFile(decision.placement, options);
   // Older in-flight returns saved the exact path but did not pin the inode.
   if (!isDeepStrictEqual(decision.folder, folder) || decision.sourceFile && !isDeepStrictEqual(decision.sourceFile, file))
@@ -300,7 +300,7 @@ async function withAuthorizedMovePlacement<T>(plan: ContextRelocatePlan, side: "
   }
   const decision = boxPlanDecision(plan, placement, options);
   if (side === "source") {
-    proveBoxDeparture(decision, options);
+    proveBoxDeparture(decision, options, bytes);
     return run();
   }
   return withBoxDecision(decision, options, bytes, () => {

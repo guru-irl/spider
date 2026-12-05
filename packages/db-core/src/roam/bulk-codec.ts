@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { batchRecord, batchRecordValidator, HARD_BATCH_BYTES, validateBatchHeaderLine, type BatchExpectation } from "./codec";
+import { FutureRoamingClockError } from "./hlc";
 import type { BatchArtifact, BatchHeader, BatchRecord } from "./types";
 
 export const HARD_BULK_BYTES: number = 512 * 1024 * 1024;
@@ -66,6 +67,7 @@ export async function scanBulkFile(fd: number, raw: RawBulkFile, header: BatchHe
       if (offset === 0) validateBatchHeaderLine(text, header, expected);
       else record = validator.read(text);
     } catch (error) {
+      if (error instanceof FutureRoamingClockError) throw error;
       throw new InvalidBulkPayload(error instanceof Error ? error.message : "Invalid roaming bulk record", { cause: error });
     }
     whole.update(bytes);

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, createReadStream, createWriteStream, openSync, unlinkSync } from "node:fs";
+import { closeSync, constants, createReadStream, createWriteStream, openSync, statfsSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -9,9 +9,17 @@ import { InvalidBulkPayload, type RawBulkFile } from "@spider/db-core/roam/bulk-
 import { openPrivateBatch } from "@spider/db-core/roam/codec";
 import { exportBatch, exportBulkRows } from "@spider/db-core/roam/export";
 import type { ExportPolicy } from "@spider/db-core/roam/types";
-import { BULK_MAX_RATIO, bulkOffer, bulkWireLimit, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
+import { BULK_MAX_RATIO, bulkExportSpace, bulkOffer, bulkStagingCap, bulkWireLimit, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
 import type { ArtifactManifest, Limits } from "./contracts";
-import { syncStagingDirectory, type StagingStore } from "./staging";
+import { acquireTransferLease, CorruptStagedArtifactError, syncStagingDirectory, type StagingStore } from "./staging";
+
+export function bulkApplyLease(root: string, sender: string, limits: Limits, movePriority = false): <T>(merge: () => T) => T {
+  return <T>(merge: () => T): T => {
+    const release = acquireTransferLease(root, sender, limits.peerConcurrency, movePriority);
+    if (!release) throw Object.assign(new Error("Peer import is busy"), { retryable: true });
+    try { return merge(); } finally { release(); }
+  };
+}
 
 function byteProof(limit: number) {
   const hash = createHash("sha256");
@@ -36,14 +44,24 @@ async function transformFile(input: Pick<RawBulkFile, "file" | "byteLength">, fi
   try {
     await pipeline([createReadStream(input.file, { fd: source, start: 0, end: input.byteLength - 1 }),
       ...transforms, createWriteStream(file, { fd: destination, flush: durable })]);
-  } catch (error) { unlinkSync(file); throw error; }
+  } catch (error) {
+    try { unlinkSync(file); } catch { /* Preserve the original stream error. */ }
+    throw error;
+  }
+}
+
+function hasSpoolSpace(db: Db, maxBytes: number): boolean {
+  try {
+    const fs = statfsSync(dirname(db.raw.name), { bigint: true });
+    return fs.bavail * fs.bsize >= bulkExportSpace(maxBytes);
+  } catch { return false; }
 }
 
 type ExportRequest = { after: number; targetBytes: number; batchId: string; relayRefs?: true; bulkBytes?: number };
 export async function exportStoreBatch(db: Db, request: ExportRequest, policy: ExportPolicy, limits: Limits): Promise<StoreBatchArtifact> {
-  const maxBytes = Math.min(request.bulkBytes ?? 0, limits.bulkMaxBytes);
-  const raw = maxBytes > limits.bulkCutoffBytes
-    ? exportBulkRows(db, { ...request, cutoffBytes: limits.bulkCutoffBytes, maxBytes }, policy) : null;
+  const maxBytes = Math.min(request.bulkBytes ?? 0, bulkStagingCap(limits));
+  const raw = maxBytes > limits.bulkCutoffBytes && hasSpoolSpace(db, maxBytes)
+    ? await exportBulkRows(db, { ...request, cutoffBytes: limits.bulkCutoffBytes, maxBytes }, policy) : null;
   if (!raw) return exportBatch(db, request, policy);
   const file = `${raw.file}.gz`;
   let owned = false, keep = false;
@@ -73,7 +91,7 @@ export async function exportStoreBatch(db: Db, request: ExportRequest, policy: E
 
 type BulkSource = { staging: StagingStore; manifest: ArtifactManifest; attempt: string } | { file: string };
 
-/** Hold the peer's existing transfer lease around this reservation and apply. */
+/** The caller serializes attempts on this artifact, not transfers to its peer. */
 export async function receiveBulk<T>(artifact: Omit<StoreBatchArtifact, "file"> & { bulk: BulkEncoding }, limits: Limits,
   apply: (raw: RawBulkFile) => Promise<T>, source: BulkSource): Promise<T> {
   const stage = "staging" in source ? source : undefined;
@@ -84,8 +102,15 @@ export async function receiveBulk<T>(artifact: Omit<StoreBatchArtifact, "file"> 
     // Use the verified compressed file size, not a byte count from the gzip header.
     if (!Number.isSafeInteger(artifact.byteLength) || artifact.byteLength < 1 || artifact.byteLength > bulkWireLimit(limits.bulkMaxBytes) ||
         rawBytes > artifact.byteLength * BULK_MAX_RATIO) throw new InvalidBulkPayload("Roaming bulk compression ratio or wire size exceeds its limit");
-    const inputFile = "file" in source ? source.file : source.staging.reserveValidationCopy(source.manifest, source.attempt, rawBytes);
-    reserved = !!stage;
+    let inputFile: string;
+    try {
+      inputFile = "file" in source ? source.file : source.staging.reserveValidationCopy(source.manifest, source.attempt, rawBytes);
+      reserved = !!stage;
+    } catch (error) {
+      if (stage && (error instanceof CorruptStagedArtifactError || (error as NodeJS.ErrnoException)?.code === "ENOENT"))
+        throw new InvalidBulkPayload("The staged bulk artifact is missing or corrupt", { cause: error });
+      throw error;
+    }
     const file = join(dirname(inputFile), `${randomUUID()}.ndjson`);
     const input = byteProof(artifact.byteLength), output = byteProof(rawBytes);
     try { await transformFile({ ...artifact, file: inputFile }, file, [input.stream, createGunzip(), output.stream], false); }
@@ -105,12 +130,19 @@ export async function receiveBulk<T>(artifact: Omit<StoreBatchArtifact, "file"> 
   } catch (error) {
     if (stage && error instanceof InvalidBulkPayload) {
       // This immutable payload cannot succeed on retry. Do not retain it in the peer's quota.
-      stage.staging.discard(stage.manifest.id, () => true);
-      reserved = false;
+      try {
+        stage.staging.discard(stage.manifest.id, () => true);
+        reserved = false;
+      } catch { /* Preserve the refusal; the sender must not resume this payload. */ }
     }
     throw error;
   } finally {
-    if (stage && reserved) stage.staging.cancelValidationCopy(stage.manifest, stage.attempt, () => true, rawBytes);
-    else if (!stage && decoded) unlinkSync(decoded);
+    if (decoded && (reserved || !stage)) {
+      try { unlinkSync(decoded); } catch { /* Staging cancellation can still clean the attempt. */ }
+    }
+    if (stage && reserved) {
+      try { stage.staging.cancelValidationCopy(stage.manifest, stage.attempt, () => true, rawBytes); }
+      catch { /* Receipt cleanup or the next validation attempt can retry. */ }
+    }
   }
 }

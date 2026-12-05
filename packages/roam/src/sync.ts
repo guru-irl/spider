@@ -1,24 +1,25 @@
 import { listStoreKeys, parseUngathered, type UngatheredStore } from "./store-inventory";
-import { causeCode, safeCauseCode, type AgentOperationKind } from "./cause-codes";
+import { BULK_REJECTED_CAUSE, causeCode, safeCauseCode, type AgentOperationKind } from "./cause-codes";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import type { Db } from "@spider/db-core";
 import { CursorMismatchError, MissingRelayProofError } from "@spider/db-core/roam/apply";
+import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
 import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { assertBatchHeader, isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import type { ApplyReceipt, Home, JsonObject, StoreKey } from "@spider/db-core/roam/types";
-import { pullArtifact, readManifestPages, stageArtifact, transferArtifact } from "./artifacts";
-import { bulkOffer, parseBulkEncoding, storeArtifactKind, type BulkEncoding } from "./bulk-format";
+import { BULK_SLICE_PENDING, pullArtifact, readManifestPages, retryMoveArtifact, stageArtifact, transferArtifact } from "./artifacts";
+import { BULK_MANIFEST_BYTES, bulkOffer, bulkStagingCap, bulkWireLimit, parseBulkEncoding, storeArtifactKind, type BulkEncoding } from "./bulk-format";
 import { barrierWatermarks } from "./barriers";
-import type { Clock, Journal, Operation, Outcome, Peer, RoamConfig, StorePort, SyncService, Transport } from "./contracts";
+import type { ArtifactManifest, Clock, Journal, Limits, Operation, Outcome, Peer, RoamConfig, StorePort, SyncService, Transport } from "./contracts";
 import { appendMirror, type MirrorSource } from "./mirrors";
 import { isRevoked, syncHandshake, type SyncHandshake } from "./revocation";
 import { assignInitialHomeIfAbsent, markInitialConflict } from "./homes";
 import { readOnlyOperation, releaseJournalArtifact, type ArtifactJournal } from "./journal";
 import { agentFailureCode, isPeerConnectivityError, isPeerFailureReason, isSyncConnectivityFailure, MovePeerRefusal, peerFailureReason, RecoveryArtifactError, RecoveryResponseError, syncArtifactFailureReason } from "./peer-errors";
 import { loadPeerState, receiptMatches, sizedBytes, type PeerState, type PendingBatch } from "./peer-state";
-import { acquireTransferLease, defaultStagingRoot, kindLimit, openOutgoingStaging, openStaging } from "./staging";
+import { acquireBulkArtifactLease, acquireTransferLease, defaultStagingRoot, kindLimit, MissingStagedArtifactError, openOutgoingStaging, openStaging } from "./staging";
 import { removeOutgoing, type StoreAdapter } from "./stores";
 import { parseFirstHomeWithheld, type FirstHomeWithheld } from "./first-home-diagnostics";
 import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "./move-store-cuts";
@@ -65,6 +66,15 @@ function outcome(code: 0 | 1 | 2 | 3, reason: string, operationId: string, value
   return { code, reason, operationId, home: null, epoch: null, repairCommand: null, value };
 }
 function discard(file: string): void { if (existsSync(file)) unlinkSync(file); }
+function lostBulkOffer(pending: PendingBatch, offer: number | undefined): boolean {
+  return pending.bulkBytes !== undefined && (offer === undefined || offer < pending.bulkBytes);
+}
+function bulkRejected(error: unknown): boolean {
+  return error instanceof SyncFailure && error.code === 1 && error.causeCode === BULK_REJECTED_CAUSE;
+}
+function transferFailure(reason: string, fallback: string): string {
+  return reason === BULK_SLICE_PENDING ? reason : syncArtifactFailureReason(reason, fallback);
+}
 
 type SyncSlots = { active: number; capacity: number };
 type QueuedSync = { machineId?: string; slots: SyncSlots; run(): Promise<void> };
@@ -158,7 +168,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const handle = await transport.resolve(peer, remaining ? { timeoutMs: Math.min(config.limits.fileMs, remaining()) } : undefined);
       if (handle.machineId !== peer.machineId) throw new SyncFailure(1, "Enrolled machine identity does not match");
       assertNotRevoked(peer);
-      const timeoutMs = kind === "export" ? config.limits.exportMs : kind === "import" ? config.limits.importMs : config.limits.controlMs;
+      const { controlMs, exportMs, importMs, transferMs } = config.limits;
+      // Bulk export also compresses and stages the snapshot before replying.
+      const timeoutMs = kind === "export" ? (bulkOffer(args.bulkStoreV1) !== undefined ? Math.max(exportMs, Math.min(importMs, transferMs)) : exportMs)
+        : kind === "import" ? importMs : controlMs;
       const bytes = await transport.exec(handle, ["roam", "agent", JSON.stringify(operation)], {
         timeoutMs: remaining ? Math.min(timeoutMs, remaining()) : timeoutMs,
         maxBytes: config.limits.replyBytes, ...(move && { move }),
@@ -200,7 +213,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   }
   function bulkBytes(capability: unknown): number | undefined {
     const cap = bulkOffer(capability);
-    return cap !== undefined ? Math.min(cap, config.limits.bulkMaxBytes) : undefined;
+    return cap === undefined ? undefined : bulkOffer(Math.min(cap, bulkStagingCap(config.limits)));
   }
   async function remoteCursor(peer: Peer, key: StoreKey, stream: string, remaining?: Remaining, move?: MoveTransportScope) {
     const value = await remote(peer, "cursor", { storeKey: key, sourceMachine: config.machineId, stream }, undefined, remaining, move);
@@ -215,6 +228,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         typeof descriptor.manifestDigest !== "string" || typeof descriptor.pageBytes !== "number" || !Number.isSafeInteger(descriptor.pageBytes) ||
         descriptor.pageBytes < 1 || descriptor.pageBytes > config.limits.manifestBytes || typeof descriptor.pageCount !== "number" ||
         !Number.isSafeInteger(descriptor.pageCount) || descriptor.pageCount < 1 || descriptor.pageCount > config.limits.hardBatchBytes) throw new SyncFailure(1, "Invalid export manifest descriptor");
+    if (bulk && descriptor.byteLength > bulkWireLimit(bulk.rawBytes)) throw new InvalidBulkPayload("Bulk artifact exceeds its advertised wire limit");
     const pages: Buffer[] = [];
     let manifestBytes = 0;
     for (let index = 0; index < descriptor.pageCount; index++) {
@@ -223,7 +237,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (!object(page.page)) throw new SyncFailure(1, "Invalid manifest page");
       const bytes = Buffer.from(JSON.stringify(page.page));
       manifestBytes += bytes.length;
-      if (bulk && manifestBytes > 16 * 1024 * 1024) throw new SyncFailure(1, "Bulk artifact manifest exceeds size limit");
+      if (bulk && manifestBytes > BULK_MANIFEST_BYTES) throw new InvalidBulkPayload("Bulk artifact manifest exceeds size limit");
       pages.push(bytes);
     }
     const result = readManifestPages(descriptor.head, pages, config.limits);
@@ -264,11 +278,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       delete state.pending[name];
     });
   }
+  function abandonBulk(peer: Peer, direction: "pull" | "push", pending: PendingBatch): void {
+    // Record the decision before removing a file the old attempt still names.
+    checkpoint(peer, direction, pending, current => { current.abandonBulk = true; });
+  }
   function discardPending(peer: Peer, pending: PendingBatch, movePriority: boolean): void {
     const root = syncRoot();
-    const release = acquireTransferLease(root, peer.machineId, config.limits.peerConcurrency, movePriority);
-    if (!release) throw new SyncFailure(3, "Superseded artifact cleanup is waiting for a peer slot", pending.id);
+    const releaseArtifact = pending.bulkBytes === undefined ? null : acquireBulkArtifactLease(root, pending.id);
+    if (pending.bulkBytes !== undefined && !releaseArtifact) throw new SyncFailure(3, "Superseded bulk artifact is still active", pending.id);
+    let release: (() => void) | null = null;
     try {
+      release = acquireTransferLease(root, peer.machineId, config.limits.peerConcurrency, movePriority);
+      if (!release) throw new SyncFailure(3, "Superseded artifact cleanup is waiting for a peer slot", pending.id);
       if (existsSync(`${root}/incoming/${peer.machineId}/quota.db`)) {
         const staging = openStaging(root, peer.machineId, config.limits);
         try { staging.discard(pending.id, () => true); } finally { staging.close(); }
@@ -281,12 +302,17 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const artifactJournal = journal as Partial<ArtifactJournal>;
       for (const id of [pending.id, `accept-${pending.id}`, `pull-${pending.id}`, `send-${pending.id}`, `import-${pending.id}`]) artifactJournal.cancel?.(id);
       releaseJournalArtifact(journal, pending.id);
-    } finally { release(); }
+    } finally { try { release?.(); } finally { releaseArtifact?.(); } }
   }
-  async function supersededPull(peer: Peer, pending: PendingBatch, value: JsonObject, movePriority: boolean, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
-    const descriptor = value.artifact;
-    if (object(descriptor) && typeof descriptor.sha256 === "string")
-      await remote(peer, "release-export", { exportId: pending.id, sha256: descriptor.sha256 }, `release-${pending.id}`, remaining, move);
+  async function supersededPull(peer: Peer, pending: PendingBatch, value: JsonObject | null, movePriority: boolean, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
+    const descriptor = value?.artifact;
+    if (object(descriptor) && typeof descriptor.sha256 === "string") {
+      try { await remote(peer, "release-export", { exportId: pending.id, sha256: descriptor.sha256 }, `release-${pending.id}`, remaining, move); }
+      catch (error) {
+        // A rolled back or repaired peer may no longer have this export.
+        if (!pending.abandonBulk || !(error instanceof SyncFailure) || error.code === 3) throw error;
+      }
+    }
     discardPending(peer, pending, movePriority); complete(peer, "pull", pending);
   }
   async function pull(peer: Peer, key: StoreKey, results: Outcome<ApplyReceipt>[], moveExchange?: MoveExchange) {
@@ -307,21 +333,37 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       throw new QuarantinedStore(info.sessions as string[]);
     if (info.roamable !== true) throw new SyncFailure(1, "Peer store is quarantined or invalid");
     let acceptRelayRefs = config.role === "hub" && !movePriority && info.relayRefsV1 === true;
-    let offer = bulkBytes(info.bulkStoreV1);
+    const availableBulk = bulkBytes(info.bulkStoreV1);
+    let offer = availableBulk;
     for (;;) {
       remaining?.();
       const cursor = stores.cursor(key, peer.machineId, info.stream);
       const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through,
         { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(offer !== undefined && { bulkBytes: offer }) });
       if (!pending) break;
+      if (pending.abandonBulk) {
+        await supersededPull(peer, pending, pending.exported, movePriority, remaining, move);
+        offer = undefined;
+        continue;
+      }
+      if (lostBulkOffer(pending, availableBulk) && (cursor === pending.after || !pending.exported)) {
+        abandonBulk(peer, "pull", pending); continue;
+      }
       const value = pending.exported ?? await remote(peer, "export", { storeKey: key, after: pending.after,
         targetBytes: pending.targetBytes, batchId: pending.id, ...(pending.relayRefs && { relayRefsV1: true }),
         ...(pending.bulkBytes !== undefined && { bulkStoreV1: pending.bulkBytes }) }, pending.id, remaining, move);
       const header: unknown = value.header;
       assertBatchHeader(header);
       if (header.storeKey !== key || header.senderMachine !== peer.machineId || header.senderStream !== info.stream || header.after !== pending.after || header.batchId !== pending.id) throw new SyncFailure(1, "Conflicting export header");
-      const bulk = "bulk" in value ? parseBulkEncoding(value.bulk, Math.min(config.limits.bulkMaxBytes, pending.bulkBytes ?? 0)) : undefined;
       checkpoint(peer, "pull", pending, current => { current.exported ??= value; });
+      let bulk: BulkEncoding | undefined;
+      if ("bulk" in value) {
+        try { bulk = parseBulkEncoding(value.bulk, pending.bulkBytes ?? 0); }
+        catch (error) {
+          if (pending.bulkBytes === undefined) throw error;
+          abandonBulk(peer, "pull", pending); continue;
+        }
+      }
       if (pending.relayRefs === "missing-proof") {
         acceptRelayRefs = false;
         await supersededPull(peer, pending, value, movePriority, remaining, move);
@@ -339,7 +381,12 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           throw new SyncFailure(3, "Move source has not reached the saved cut");
         break;
       }
-      const artifact = await manifest(peer, value, pending, bulk, remaining, move);
+      let artifact: Awaited<ReturnType<typeof manifest>>;
+      try { artifact = await manifest(peer, value, pending, bulk, remaining, move); }
+      catch (error) {
+        if (!(error instanceof InvalidBulkPayload) && !(bulk && bulkRejected(error))) throw error;
+        abandonBulk(peer, "pull", pending); continue;
+      }
       const receiptId = `accept-${pending.id}`;
       const operation: Operation = { id: receiptId, machineId: config.machineId, expectedEpoch: null, kind: "sync-accept",
         args: { header: { ...header }, sha256: artifact.sha256, ...(bulk && { bulk: { ...bulk } }) } };
@@ -350,9 +397,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         let file = journal.read(receiptId).find(row => row.action === "staged")?.result.file;
         if (typeof file !== "string") {
           const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
-          const pulled = await pullArtifact(peer, artifact, { transport, journal, limits, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority });
+          const transfer = (budget: Limits) => pullArtifact(peer, artifact,
+            { transport, journal, limits: budget, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority });
+          const pulled = await (movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
+          if (bulk && pulled.reason === "Committed artifact is unavailable; reconcile its receipt" && !currentReceipt()) {
+            abandonBulk(peer, "pull", pending); continue;
+          }
           if (pulled.code !== 0 || !pulled.value) throw new SyncFailure(pulled.code || 3,
-            syncArtifactFailureReason(pulled.reason, "Artifact pull is pending"), pulled.operationId);
+            transferFailure(pulled.reason, "Artifact pull is pending"), pulled.operationId);
           file = pulled.value.file;
           record(receiptId, "staged", { file });
         }
@@ -363,6 +415,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
             beforeAccept, movePriority);
         }
         catch (error) {
+          if (bulk && (error instanceof InvalidBulkPayload || error instanceof MissingStagedArtifactError)) {
+            abandonBulk(peer, "pull", pending); continue;
+          }
           if (error instanceof MissingRelayProofError && pending.relayRefs === "requested") {
             // Commit the cleanup decision before releasing the remote snapshot. Recovery must not pull it again.
             checkpoint(peer, "pull", pending, current => { current.relayRefs = "missing-proof"; });
@@ -406,6 +461,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       observe(key, stream, cursor);
       const pending = attempt(peer, "push", key, cursor, exchange?.cut.through, checkBulk && offer !== undefined ? { bulkBytes: offer } : undefined);
       if (!pending) break;
+      if (pending.abandonBulk) {
+        discardPending(peer, pending, movePriority); complete(peer, "push", pending);
+        checkBulk = false;
+        continue;
+      }
+      if (cursor === pending.after && lostBulkOffer(pending, offer)) {
+        abandonBulk(peer, "push", pending); continue;
+      }
       const batch = pending.batch ?? await (pending.bulkBytes === undefined
         ? stores.export(key, pending.after, pending.targetBytes, pending.id)
         : stores.export(key, pending.after, pending.targetBytes, pending.id, pending.bulkBytes));
@@ -414,13 +477,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           exchange && (batch.header.senderStream !== stream || batch.header.after !== pending.after || batch.header.batchId !== pending.id)) throw new SyncFailure(1, "Local store identity does not match");
       const chosen = checkpoint(peer, "push", pending, current => current.batch ??= batch);
       if (chosen.file !== batch.file) { discard(batch.file); continue; }
-      const prior = journal.read(`import-${pending.id}`).find(row => row.action === "done")?.result.value;
+      let prior = journal.read(`import-${pending.id}`).find(row => row.action === "done")?.result.value;
       if (cursor !== pending.after && !(object(prior) && receiptMatches(prior, batch.header, batch.sha256))) {
         const committed = await remote(peer, "receipt", { storeKey: key, sourceMachine: config.machineId, batchId: pending.id }, undefined, remaining, move);
         if (committed.pending === true) {
           discardPending(peer, { ...pending, batch }, movePriority); complete(peer, "push", pending); continue;
         }
         if (!receiptMatches(committed, batch.header, batch.sha256)) throw new SyncFailure(1, "Conflicting peer apply receipt");
+        if (batch.bulk) {
+          // A downgraded peer can provide the receipt even when it cannot replay bulk.
+          prior = committed;
+          results.push(outcome(0, "pushed", `import-${pending.id}`, committed as unknown as ApplyReceipt));
+        }
       }
       if (batch.header.count === 0) {
         discard(batch.file); complete(peer, "push", pending);
@@ -435,17 +503,37 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         complete(peer, "push", pending, batch.bulk ? undefined : prior as unknown as ApplyReceipt);
         continue;
       }
-      const manifest = await stageArtifact(batch.file, storeArtifactKind(batch.bulk), config.limits, { root: syncRoot(), artifactId: pending.id });
-      if (manifest.sha256 !== batch.sha256 || manifest.byteLength !== batch.byteLength) throw new SyncFailure(1, "Local export changed during staging");
+      const root = syncRoot(), kind = storeArtifactKind(batch.bulk);
+      let staged: ArtifactManifest | null = null;
+      if (batch.bulk && existsSync(`${root}/outgoing/quota.db`)) {
+        const outgoing = openOutgoingStaging(root, config.limits, false);
+        try { staged = outgoing.inspect(pending.id).current; } finally { outgoing.close(); }
+      }
+      let manifest: ArtifactManifest;
+      try { manifest = staged ?? await stageArtifact(batch.file, kind, config.limits, { root, artifactId: pending.id }); }
+      catch (error) {
+        if (!batch.bulk || (error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+        abandonBulk(peer, "push", pending); continue;
+      }
+      if (manifest.kind !== kind || manifest.sha256 !== batch.sha256 || manifest.byteLength !== batch.byteLength)
+        throw new SyncFailure(1, "Local export changed during staging");
       const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
       const wire = move ? { ...transport, exec: (peer: Peer, argv: readonly string[], options: import("./contracts").CallOptions) =>
         transport.exec(peer, argv, { ...options, move }) } : transport;
-      const transfer = await transferArtifact(peer, manifest, { transport: wire, journal, limits, root: syncRoot(), operationId: `send-${pending.id}`, movePriority });
-      if (transfer.code !== 0) throw new SyncFailure(transfer.code,
-        syncArtifactFailureReason(transfer.reason, "Artifact push is pending"), transfer.operationId);
-      const value = await remote(peer, "import", { storeKey: key, sourceMachine: config.machineId, transferId: `send-${pending.id}`,
-        artifactId: manifest.id, sha256: manifest.sha256, header: { ...batch.header },
-        ...(batch.bulk && { bulk: { ...batch.bulk } }) }, `import-${pending.id}`, remaining, move);
+      const transfer = (budget: Limits) => transferArtifact(peer, manifest,
+        { transport: wire, journal, limits: budget, root, operationId: `send-${pending.id}`, movePriority });
+      const sent = await (movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
+      if (sent.code !== 0) throw new SyncFailure(sent.code,
+        transferFailure(sent.reason, "Artifact push is pending"), sent.operationId);
+      let value: JsonObject;
+      try {
+        value = await remote(peer, "import", { storeKey: key, sourceMachine: config.machineId, transferId: `send-${pending.id}`,
+          artifactId: manifest.id, sha256: manifest.sha256, header: { ...batch.header },
+          ...(batch.bulk && { bulk: { ...batch.bulk } }) }, `import-${pending.id}`, remaining, move);
+      } catch (error) {
+        if (!batch.bulk || !bulkRejected(error)) throw error;
+        abandonBulk(peer, "push", pending); continue;
+      }
       if (!receiptMatches(value, batch.header, manifest.sha256)) throw new SyncFailure(1, "Invalid peer apply receipt");
       const receipt = value as unknown as ApplyReceipt;
       if (exchange && (await remoteCursor(peer, key, stream, remaining, move)).lastSeq < batch.header.through)
@@ -630,7 +718,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   function run(peer: Peer): Promise<readonly Outcome<ApplyReceipt>[]> {
     const existing = inFlight.get(peer.machineId); if (existing) return existing;
     const inventories = gatherInventories();
+    let moreBulk = false;
     const task = inventories.then(() => queueSync(globalDb, () => peerSync(peer, inventories), { background: backgroundSlots, machineId: peer.machineId })).then(async results => {
+      moreBulk = results.some(result => result.code === 3 && result.reason === BULK_SLICE_PENDING);
       await ports.onPeerSync?.(peer, results);
       return results;
     }).finally(() => {
@@ -639,7 +729,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const refresh = requested.delete(peer.machineId);
       if (running && config.enabled && config.peers.some(candidate => candidate.machineId === peer.machineId)) {
         const state = loadPeerState(globalDb, peer.machineId, config.limits.targetBatchBytes);
-        schedule(peer, refresh ? 0 : state.failures ? [30_000, 60_000, 120_000][Math.min(2, state.failures - 1)] : config.syncMs);
+        schedule(peer, refresh || moreBulk ? 0 : state.failures ? [30_000, 60_000, 120_000][Math.min(2, state.failures - 1)] : config.syncMs);
       }
     });
     inFlight.set(peer.machineId, task); return task;

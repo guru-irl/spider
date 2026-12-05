@@ -1,5 +1,6 @@
 import { openDbReadOnly } from "@spider/db-core";
-import { causeCode } from "./cause-codes";
+import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
+import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
 import { moveFailureCause, moveFailureDetail } from "./move-failure";
 import { moveOperationStep } from "./cause-codes";
 import { syncHandshake } from "./revocation";
@@ -13,8 +14,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { applyBatch, applyBulkBatch, MappingFenceError } from "@spider/db-core/roam/apply";
 import { assertBatchHeader, batchRecord, HARD_BATCH_BYTES, parseRoamJson, storeScope, validateBatch } from "@spider/db-core/roam/codec";
 import { validUnicode } from "@spider/db-core/roam/hlc";
-import { bulkOffer, isStoreArtifactKind, parseBulkEncoding, storeArtifactKind, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
-import { exportStoreBatch, receiveBulk } from "./bulk-transfer";
+import { bulkOffer, bulkStagingCap, isStoreArtifactKind, parseBulkEncoding, storeArtifactKind, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
+import { bulkApplyLease, exportStoreBatch, receiveBulk } from "./bulk-transfer";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import type { ApplyReceipt, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
@@ -24,7 +25,7 @@ import { readOnlyOperation, releaseJournalArtifact } from "./journal";
 import { listStoreKeys } from "./store-inventory";
 import { recheckWorktree } from "./recheck";
 import { removeOutgoing, replicationHome } from "./stores";
-import { acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError, verifyStagedFile } from "./staging";
+import { acquireBulkArtifactLease, acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, MissingStagedArtifactError, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError, verifyStagedFile } from "./staging";
 import type { StagingStore } from "./staging";
 
 type ImportRequest = { kind: "import"; key: StoreKey; sourceMachine: string; transferId: string;
@@ -150,8 +151,9 @@ function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
     .get() as { machine_id: string; stream_id: string; capture_enabled: number; roamable: number };
   const through = (db.prepare("SELECT coalesce(max(seq), 0) AS seq FROM roam_changes").get() as { seq: number }).seq;
   if (!isMachineId(meta.stream_id) || !Number.isSafeInteger(through) || through < 0) throw new Error("Invalid store inventory");
+  const cap = bulkStagingCap(ports.config.limits);
   return { protocol: 1, schema: 14, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
-    through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1, bulkStoreV1: ports.config.limits.bulkMaxBytes,
+    through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1, ...(cap > 0 && { bulkStoreV1: cap }),
     ...(ports.config.role === "box" && { relayRefsV1: true }),
     ...(key.startsWith("worktree:") ? { sessions: (db.prepare("SELECT id FROM sessions ORDER BY id").all() as { id: string }[]).map(row => row.id) } : {}) };
 }
@@ -321,23 +323,35 @@ function splitValue(ports: AgentPorts, request: Extract<Request, { kind: "split"
   const staging = openOutgoingStaging(ports.root, ports.config.limits, false);
   let manifest: ArtifactManifest | null;
   try { manifest = staging.get(request.artifact, request.digest); } finally { staging.close(); }
-  if (!manifest) throw new Error("Outgoing artifact is not committed");
+  if (!manifest) {
+    const saved = ports.journal.read(request.artifact).find(row => row.action === "done")?.result.value;
+    const descriptor = plainObject(saved) ? saved.artifact : undefined;
+    if (plainObject(descriptor) && descriptor.kind === "bulk-batch" && descriptor.manifestDigest === request.digest)
+      throw new MissingStagedArtifactError("The committed bulk export is unavailable");
+    throw new Error("Outgoing artifact is not committed");
+  }
   const pages = createManifestPages(manifest, { ...pageLimits(ports.config.limits), manifestBytes: request.pageBytes });
   if (pages.head !== request.head || request.index >= pages.pages.length) throw new Error("Invalid manifest page digest or index");
   return { page: JSON.parse(pages.pages[request.index].toString("utf8")) as JsonObject };
 }
-function assembleValue(ports: AgentPorts, request: AssembleRequest): JsonObject | null {
-  const release = acquireTransferLease(ports.root, request.sourceMachine, ports.config.limits.peerConcurrency);
+async function assembleValue(ports: AgentPorts, request: AssembleRequest): Promise<JsonObject | null> {
+  let release = acquireTransferLease(ports.root, request.sourceMachine, ports.config.limits.peerConcurrency);
   if (!release) return null;
+  let releaseArtifact: (() => void) | null = null;
   try {
     const staging = openStaging(ports.root, request.sourceMachine, ports.config.limits);
     try {
       const manifest = staging.manifestFor(request.transferId);
       if (manifest.id !== request.artifact || manifest.sha256 !== request.sha256) throw new Error("Conflicting staged artifact");
-      staging.assemble(manifest);
+      if (manifest.kind === "bulk-batch") {
+        releaseArtifact = acquireBulkArtifactLease(ports.root, manifest.id);
+        if (!releaseArtifact) return null;
+        release(); release = null;
+        await staging.assembleBulk(manifest);
+      } else staging.assemble(manifest);
       return { artifactId: manifest.id, sha256: manifest.sha256, byteLength: manifest.byteLength };
     } finally { staging.close(); }
-  } finally { release(); }
+  } finally { try { release?.(); } finally { releaseArtifact?.(); } }
 }
 function cleanReceipt(staging: StagingStore, request: ImportRequest, store: Store, ports: AgentPorts): void {
   const manifest = staging.manifestFor(request.transferId);
@@ -353,7 +367,8 @@ function retryCleanup(ports: AgentPorts, request: ImportRequest): void {
   let release: (() => void) | null = null;
   try {
     if (!existsSync(join(ports.root, "incoming", request.sourceMachine, "quota.db"))) return;
-    release = acquireTransferLease(ports.root, request.sourceMachine, ports.config.limits.peerConcurrency);
+    release = request.bulk ? acquireBulkArtifactLease(ports.root, request.artifact)
+      : acquireTransferLease(ports.root, request.sourceMachine, ports.config.limits.peerConcurrency);
     if (!release) return;
     const staging = openStaging(ports.root, request.sourceMachine, ports.config.limits);
     try { cleanReceipt(staging, request, openStore(ports, request.key), ports); } finally { staging.close(); }
@@ -374,8 +389,9 @@ async function importBatch(operation: Operation, request: ImportRequest, ports: 
     retryCleanup(ports, request);
     return result;
   }
-  const release = acquireTransferLease(ports.root, request.sourceMachine, ports.config.limits.peerConcurrency);
-  if (!release) return outcome(3, "Artifact transfer is waiting for a peer slot", operation.id);
+  const release = request.bulk ? acquireBulkArtifactLease(ports.root, request.artifact)
+    : acquireTransferLease(ports.root, request.sourceMachine, ports.config.limits.peerConcurrency);
+  if (!release) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, operation.id);
   try {
     let committed = receipt(store.db, request);
     if (committed) {
@@ -406,7 +422,8 @@ async function importBatch(operation: Operation, request: ImportRequest, ports: 
       const evidence = { header: request.header, sha256: manifest.sha256, byteLength: manifest.byteLength };
       if (request.bulk) {
         committed = await receiveBulk({ ...evidence, bulk: request.bulk }, limit,
-          raw => applyBulkBatch(store.db, evidence, raw, { ...options, maxRows: limit.bulkApplyRows, beforeApply: () => ports.beforeApply?.() }),
+          raw => applyBulkBatch(store.db, evidence, raw, { ...options, maxRows: limit.bulkApplyRows, beforeApply: ports.beforeApply,
+            withWindow: bulkApplyLease(ports.root, request.sourceMachine, limit, ports.beforeApply !== undefined) }),
           { staging, manifest, attempt: attemptId });
       } else {
         let reserved = false;
@@ -476,10 +493,17 @@ export async function handleAgentArtifactRequest(
   if (!operation || operation.machineId !== ports.config.machineId || operation.expectedEpoch !== null || operation.kind !== "artifact-transfer") {
     return reply(2, "Invalid artifact operation");
   }
-  let release: (() => void) | null = null;
+  let release: (() => void) | null = null, releaseArtifact: (() => void) | null = null;
   try {
-    release = acquireTransferLease(ports.root, sourceMachine, ports.config.limits.peerConcurrency);
-    if (!release) return reply(3, ARTIFACT_PEER_SLOT_BUSY);
+    const bulk = operation.args?.kind === "bulk-batch";
+    if (bulk) {
+      releaseArtifact = acquireBulkArtifactLease(ports.root, operation.args.artifactId as string);
+      if (!releaseArtifact) return reply(3, ARTIFACT_PEER_SLOT_BUSY);
+    }
+    if (!bulk || (input as { action?: unknown }).action !== "assemble") {
+      release = acquireTransferLease(ports.root, sourceMachine, ports.config.limits.peerConcurrency);
+      if (!release) return reply(3, ARTIFACT_PEER_SLOT_BUSY);
+    }
     const store = openStaging(ports.root, sourceMachine, ports.config.limits);
     try {
       const response = await handleArtifactRequest(input, stdin, { store, journal: ports.journal, machineId: ports.config.machineId, limits: ports.config.limits });
@@ -492,7 +516,7 @@ export async function handleAgentArtifactRequest(
   } catch (error) {
     if (error instanceof StagingFullError) return reply(3, error.message);
     return reply(1, "Artifact request failed");
-  } finally { release?.(); }
+  } finally { try { release?.(); } finally { releaseArtifact?.(); } }
 }
 
 /** Dispatch a local operation after reserving its immutable arguments. */
@@ -583,8 +607,10 @@ async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): 
   }
   if (!["export", "release-export", "split"].includes(request.kind)) return dispatchParsedOperation(operation, request, ports, id);
   let release: (() => void) | null;
-  try { release = acquireTransferLease(ports.root, ports.config.hubMachineId, ports.config.limits.peerConcurrency); }
-  catch { return outcome(3, "Artifact lease is unavailable", id); }
+  try {
+    release = request.kind === "export" && request.bulkBytes !== undefined ? acquireBulkArtifactLease(ports.root, id)
+      : acquireTransferLease(ports.root, ports.config.hubMachineId, ports.config.limits.peerConcurrency);
+  } catch { return outcome(3, "Artifact lease is unavailable", id); }
   if (!release) return outcome(3, "Artifact operation is waiting for a peer slot", id);
   try { return await dispatchParsedOperation(operation, request, ports, id); }
   finally { release(); }
@@ -609,7 +635,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
     if (request.kind === "import") retryCleanup(ports, request);
     if (request.kind === "assemble") {
       try {
-        const available = assembleValue(ports, request);
+        const available = await assembleValue(ports, request);
         if (!available || available.artifactId !== value.artifactId || available.sha256 !== value.sha256 ||
             available.byteLength !== value.byteLength) return outcome(3, "Committed assembly is unavailable", id);
       } catch { return outcome(3, "Committed assembly is unavailable", id); }
@@ -634,8 +660,13 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       const descriptor = value && typeof value === "object" && !Array.isArray(value) ? value.artifact : null;
       if (!descriptor || typeof descriptor !== "object" || Array.isArray(descriptor) || descriptor.id !== request.exportId || descriptor.sha256 !== request.sha256)
         throw new Error("Export acknowledgment does not match");
-      removeOutgoing(ports.root, request.exportId, ports.config, () => true);
-      releaseJournalArtifact(ports.journal, request.exportId);
+      const bulk = descriptor.kind === "bulk-batch";
+      const releaseArtifact = bulk ? acquireBulkArtifactLease(ports.root, request.exportId) : null;
+      if (bulk && !releaseArtifact) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
+      try {
+        removeOutgoing(ports.root, request.exportId, ports.config, () => true);
+        releaseJournalArtifact(ports.journal, request.exportId);
+      } finally { releaseArtifact?.(); }
       ports.journal.record(id, "done", { value: { released: request.exportId, sha256: request.sha256 } });
       return outcome(0, "complete", id, { released: request.exportId, sha256: request.sha256 });
     }
@@ -654,7 +685,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
     } else if (request.kind === "export") value = await exportValue(operation, request, ports);
     else if (request.kind === "split") value = splitValue(ports, request);
     else if (request.kind === "assemble") {
-      const assembled = assembleValue(ports, request);
+      const assembled = await assembleValue(ports, request);
       if (!assembled) return outcome(3, "Artifact transfer is waiting for a peer slot", id);
       value = assembled;
     } else if (request.kind === "cursor") {
@@ -662,7 +693,8 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       const row = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
         .get(request.sourceMachine, request.stream) as { last_seq: number } | undefined;
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid stored cursor");
-      value = { lastSeq: row?.last_seq ?? 0, bulkStoreV1: ports.config.limits.bulkMaxBytes };
+      const cap = bulkStagingCap(ports.config.limits);
+      value = { lastSeq: row?.last_seq ?? 0, ...(cap > 0 && { bulkStoreV1: cap }) };
     } else {
       const row = receiptRow(openStore(ports, request.key).db, request.sourceMachine, request.batchId);
       if (!row) return outcome(3, "Receipt is pending", id);
@@ -681,6 +713,10 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
   } catch (error) {
     if (error instanceof PendingOperation) return outcome(3, error.message, id);
     if (error instanceof StagingFullError) return outcome(3, error.message, id);
+    if (request.kind === "import" && request.bulk && (error instanceof InvalidBulkPayload || error instanceof MissingStagedArtifactError) ||
+        request.kind === "split" && error instanceof MissingStagedArtifactError) {
+      return { ...outcome(1, "Agent operation failed", id), operationKind: request.kind, causeCode: BULK_REJECTED_CAUSE };
+    }
     if (request.kind === "enable-capture" && error instanceof Error && error.message.startsWith("Roaming capture is unsafe:")) {
       return outcome(1, "Roaming capture is unsafe for this store", id);
     }

@@ -1,6 +1,8 @@
 import { constants as osConstants } from "node:os";
 import { HELPER_EXCHANGE_ERRORS } from "@spider/intercom/helper-errors";
 
+export const BULK_REJECTED_CAUSE = "ROAM_BULK_REJECTED";
+
 const nativeHcCodes = new Set<string>(["unreachable", "not_found", "machine_not_found", "invalid_params", "server_stopped"]);
 const causeCodes = new Set<string>([
   ...Object.keys(osConstants.errno), ...nativeHcCodes,
@@ -14,7 +16,7 @@ const causeCodes = new Set<string>([
   "SQLITE_READONLY_RECOVERY", "SQLITE_READONLY_CANTLOCK", "SQLITE_READONLY_DBMOVED",
   "SQLITE_CONSTRAINT_CHECK", "SQLITE_CONSTRAINT_FOREIGNKEY", "SQLITE_CONSTRAINT_NOTNULL",
   "SQLITE_CONSTRAINT_PRIMARYKEY", "SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_TRIGGER",
-  "ROAM_MAPPING_FENCED", "diagnostic-snapshot-changing", "diagnostic-snapshot-wal-invalid", "diagnostic-snapshot-wal-unpublished",
+  "ROAM_MAPPING_FENCED", BULK_REJECTED_CAUSE, "diagnostic-snapshot-changing", "diagnostic-snapshot-wal-invalid", "diagnostic-snapshot-wal-unpublished",
   "diagnostic-snapshot-wal-index-missing", "diagnostic-snapshot-unsafe",
   "missing-hc", "spawn-error", "spawn_failed", "stdin-error", "cli-error", "cli-aborted", "cli-exit", "cli-timeout",
   "active-release-unavailable", "active-release-layout-invalid", "invalid-intercom-readiness",

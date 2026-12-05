@@ -13,7 +13,7 @@ import { captureContextSession, installContextArrival, stageContextArrival, stag
 import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStartupRowsProof, parseStoreCuts, isStartupDigest, sessionArtifactForMove } from "./journal";
 import type { Operation, Outcome, Peer, Transport } from "../contracts";
 import { artifactId, kindLimit } from "../staging";
-import { isStoreArtifactKind, parseBulkEncoding } from "../bulk-format";
+import { bulkExportSpace, bulkOffer, bulkStagingCap, isStoreArtifactKind, parseBulkEncoding } from "../bulk-format";
 import { errorDiagnostic, object, text } from "./journal";
 import { MovePeerRefusal } from "../peer-errors";
 import { isMachineId } from "../machine-id";
@@ -254,6 +254,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."), stopTime?.signal);
   try {
     switch(r.kind) {
+      // The hello cap is diagnostic. Sync negotiates from the store inventory and cursor.
       case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes}};
       case "review-config": {
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
@@ -361,7 +362,10 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
             return { ok: true, value: { version: 1, outcome } } as const;
           } finally { stores.close(); }
         };
-        const bytes = op.kind === "import" || op.kind === "export" ? 3n * BigInt(importBytes) : 0n;
+        const exportCap = op.kind === "export" ? Math.min(bulkOffer(op.args.bulkStoreV1) ?? 0, bulkStagingCap(options.limits)) : 0;
+        const bytes = side === "source"
+          ? (exportCap > options.limits.bulkCutoffBytes ? bulkExportSpace(exportCap) : 0n)
+          : 3n * BigInt(importBytes);
         return plan && side ? await withLocalMovePlacement(plan, side, options, bytes, dispatch) : await dispatch();
       }
       case "artifact":{

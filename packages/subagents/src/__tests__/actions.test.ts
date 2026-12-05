@@ -1,16 +1,33 @@
-import { describe, it, expect, afterEach, vi } from "vitest";
-import { join } from "node:path";
+import { describe, it, expect, afterEach, onTestFinished, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { openDbAt, bus } from "@spider/db-core";
+import { openDbAt, bus, paths } from "@spider/db-core";
 import { makeRunHandler } from "../actions/run";
 import { makeMessageHandler } from "../actions/message";
 import { makeKillHandler } from "../actions/kill";
 import { SUBAGENT_RESULT_INTERCOM_EVENT, SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT } from "../intercom";
 import { RunStore } from "../run-store";
 import { Runner } from "../runner";
-import { teardownAll, registerChild, getChild } from "../coordinators";
+import { teardownAll, teardownAllAsync, registerChild, getChild } from "../coordinators";
 import { freshDb, testScratchPath } from "./helpers/testutil";
 import { registerSubagentActions } from "../index";
+
+function isolatedRunDb() {
+  const scratch = paths.scratch("global");
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "run-action-"));
+  let db: ReturnType<typeof openDbAt> | undefined;
+  onTestFinished(async () => {
+    try {
+      await teardownAllAsync();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      db?.close();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  db = openDbAt(join(root, "project.db"), "project");
+  return db;
+}
 
 function fakeEvents() {
   const listeners = new Map<string, Array<(p: any) => void>>();
@@ -161,20 +178,26 @@ describe("run action routing", () => {
   });
 
   it("forwards resolved thinking to the runner for single, parallel and chain modes", async () => {
-    const db = freshDb();
+    const db = isolatedRunDb();
     const store = new RunStore(db);
     const seen: any[] = [];
     const makeRow = (o: any) => {
       seen.push(o);
       const { id } = store.create({ sessionId: "other-modes", agent: o.agent, model: o.model, thinking: o.thinking });
-      return store.get(id);
+      store.start(id);
+      return store.get(id)!;
     };
-    const handler = makeRunHandler({ makeStore: () => store, makeRunner: () => ({ runAsync: makeRow, runForeground: async (o: any) => makeRow(o) }) as any });
-    const ctx: any = { db, globalDb: db, sessionId: "other-modes", cwd: process.cwd(), project: { dbPath: testScratchPath("other-modes.db") }, pi: { events: { on() {}, emit() {} } }, model: { id: "prov/parent:low" }, modelDefaults: { reviewer: "prov/review:high" } };
+    const handler = makeRunHandler({ makeStore: () => store, makeRunner: () => ({ runAsync: makeRow, runForeground: async (o: any, onStarted: (row: any) => void) => {
+      const row = makeRow(o);
+      onStarted(row);
+      store.finish(row.id, { status: "done", result: "ok" });
+      return store.get(row.id)!;
+    } }) as any });
+    const ctx: any = { db, globalDb: db, sessionId: "other-modes", cwd: process.cwd(), runScratchProject: { stateRoot: dirname(db.raw.name), storage: "worktree" }, project: { dbPath: db.raw.name }, pi: { events: { on() {}, emit() {} } }, model: { id: "prov/parent:low" }, modelDefaults: { reviewer: "prov/review:high" } };
     await handler({ agent: "worker", task: "single", model: "prov/explicit:xhigh" }, ctx);
     await handler({ tasks: [{ agent: "reviewer", task: "parallel" }] }, ctx);
     await handler({ chain: [{ agent: "worker", task: "chain", model: "prov/chain:medium" }] }, ctx);
-    await vi.waitFor(() => expect(seen).toHaveLength(3));
+    expect(seen).toHaveLength(3);
     expect(seen.map(s => [s.model, s.thinking])).toEqual([["prov/explicit", "xhigh"], ["prov/review", "high"], ["prov/chain", "medium"]]);
   });
 
@@ -411,20 +434,23 @@ describe("session_shutdown wiring", () => {
 
 
 it("accepts max in single, tasks, chain, and pipeline without dropping it", async () => {
-  const db = freshDb();
+  const db = isolatedRunDb();
   const store = new RunStore(db);
   const seen: any[] = [];
-  const save = (o: any) => { seen.push(o); const { id } = store.create({ sessionId: "max-surfaces", agent: o.agent, task: o.task, thinking: o.thinking, model: o.model }); store.finish(id, { status: "done", result: "ok" }); return store.get(id); };
-  const handler = makeRunHandler({ makeRunner: () => ({ runAsync: save, runForeground: async (o: any) => save(o) }), makeStore: () => store, makePipeline: () => ({ start: (o: any) => { seen.push(...o.pipeline); return { pipelineId: "p", firstRunId: "r" }; } }) });
-  const ctx: any = { db, sessionId: "max-surfaces", cwd: process.cwd(), project: { dbPath: testScratchPath("max.db") }, pi: {} };
-  try {
-    await handler({ agent: "worker", task: "single", model: "acme/model:max" }, ctx);
-    await handler({ tasks: [{ agent: "worker", task: "parallel", model: "acme/model", thinking: "max" }] }, ctx);
-    await handler({ chain: [{ agent: "worker", task: "chain", model: "acme/model", thinking: "max" }] }, ctx);
-    await handler({ pipeline: [{ agent: "worker", task: "pipeline", model: "acme/model", thinking: "max" }] }, ctx);
-    expect(seen.map(o => o.thinking)).toEqual(["max", "max", "max", "max"]);
-    expect(seen.map(o => o.model)).toEqual(["acme/model", "acme/model", "acme/model", "acme/model"]);
-  } finally { teardownAll(); db.close(); }
+  const save = (o: any) => { seen.push(o); const { id } = store.create({ sessionId: "max-surfaces", agent: o.agent, task: o.task, thinking: o.thinking, model: o.model }); store.start(id); return store.get(id)!; };
+  const handler = makeRunHandler({ makeRunner: () => ({ runAsync: save, runForeground: async (o: any, onStarted: (row: any) => void) => {
+    const row = save(o);
+    onStarted(row);
+    store.finish(row.id, { status: "done", result: "ok" });
+    return store.get(row.id)!;
+  } }), makeStore: () => store, makePipeline: () => ({ start: (o: any) => { seen.push(...o.pipeline); return { pipelineId: "p", firstRunId: "r" }; } }) });
+  const ctx: any = { db, sessionId: "max-surfaces", cwd: process.cwd(), runScratchProject: { stateRoot: dirname(db.raw.name), storage: "worktree" }, project: { dbPath: db.raw.name }, pi: {} };
+  await handler({ agent: "worker", task: "single", model: "acme/model:max" }, ctx);
+  await handler({ tasks: [{ agent: "worker", task: "parallel", model: "acme/model", thinking: "max" }] }, ctx);
+  await handler({ chain: [{ agent: "worker", task: "chain", model: "acme/model", thinking: "max" }] }, ctx);
+  await handler({ pipeline: [{ agent: "worker", task: "pipeline", model: "acme/model", thinking: "max" }] }, ctx);
+  expect(seen.map(o => o.thinking)).toEqual(["max", "max", "max", "max"]);
+  expect(seen.map(o => o.model)).toEqual(["acme/model", "acme/model", "acme/model", "acme/model"]);
 });
 
 

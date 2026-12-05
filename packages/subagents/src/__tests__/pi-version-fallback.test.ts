@@ -1,10 +1,13 @@
-import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, writeFileSync, chmodSync, symlinkSync, rmSync, utimesSync } from "node:fs";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { mkdirSync, mkdtempSync, writeFileSync, chmodSync, symlinkSync, rmSync, utimesSync } from "node:fs";
+import { openDbAt, paths } from "@spider/db-core";
 import { join, delimiter } from "node:path";
 import { randomUUID } from "node:crypto";
 import { freshDb, testScratchPath } from "./helpers/testutil";
 import { RunStore } from "../run-store";
 import { RunEventTailer } from "../event-tailer";
+import { makeRunHandler } from "../actions/run";
+import { teardownAllAsync } from "../coordinators";
 
 const state = vi.hoisted(() => ({ reads: 0, unreadable: "" }));
 vi.mock("node:fs", async original => {
@@ -151,21 +154,49 @@ it("an own kill stays silent when its launch has an unknown-version diagnostic",
 });
 
 it.each(["chain", "pipeline"])("%s hands off only the deliverable, never launch diagnostics", async mode => {
-  vi.stubEnv("PI_SUBAGENT_PI_BINARY", binary("0.85.0").entry);
-  const { makeRunHandler } = await import("../actions/run");
-  const { teardownAllAsync } = await import("../coordinators");
-  const db = freshDb(); const tasks: string[] = []; const sent: any[] = [];
-  try {
-    const handler = makeRunHandler({ spawner: spec => {
-      tasks.push(spec.argv.find(a => a.startsWith("Task: "))!);
-      return { wait: async () => ({ exitCode: 0, result: tasks.length === 1 ? "first deliverable" : "second deliverable" }), kill() {}, detach() {} };
-    } });
-    await handler({ [mode]: [{agent: "worker", task: "first"}, {agent: "worker", task: "Use {previous}"}] }, { db, sessionId: mode, cwd: process.cwd(), runDbPath: "fixture.db", pi: { sendMessage(m: any) { sent.push(m); } } });
-    await vi.waitFor(() => expect(new RunStore(db).listActive(mode)).toHaveLength(0));
-    expect(tasks).toEqual(["Task: first", "Task: Use first deliverable"]);
-    expect((db.prepare("SELECT result FROM runs WHERE session_id=?").all(mode) as Array<{result: string}>).map(row => row.result)).toEqual(expect.arrayContaining(["first deliverable", "second deliverable"]));
-    expect(sent.some(m => /Using print mode/.test(m.content))).toBe(true);
-  } finally { await teardownAllAsync(); db.close(); }
+  const scratch = paths.scratch("global");
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "pi-version-handoff-"));
+  let db: ReturnType<typeof openDbAt> | undefined;
+  let finishSecond!: (exit: { exitCode: number; result: string }) => void;
+  onTestFinished(async () => {
+    try {
+      finishSecond?.({ exitCode: 1, result: "fixture stopped" });
+      await teardownAllAsync();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    } finally { db?.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+  const binDir = join(root, "dist");
+  mkdirSync(binDir);
+  const entry = join(binDir, "cli.js");
+  writeFileSync(entry, "#!/usr/bin/env node\nthrow new Error('Version lookup must never spawn pi');\n", { mode: 0o755, flag: "wx" });
+  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "0.85.0" }), { flag: "wx" });
+  vi.stubEnv("PI_SUBAGENT_PI_BINARY", entry);
+  // The unique binary path isolates this case from cached version results.
+  db = openDbAt(join(root, "project.db"), "project");
+  const tasks: string[] = []; const sent: any[] = [];
+  let resolveSecondStarted!: () => void, resolveCompleted!: () => void;
+  const secondStarted = new Promise<void>(resolve => { resolveSecondStarted = resolve; });
+  const completed = new Promise<void>(resolve => { resolveCompleted = resolve; });
+  const secondExit = new Promise<{ exitCode: number; result: string }>(resolve => { finishSecond = resolve; });
+  const handler = makeRunHandler({ spawner: spec => {
+    const index = tasks.push(spec.argv.find(a => a.startsWith("Task: "))!);
+    if (index === 2) resolveSecondStarted();
+    return { wait: () => index === 1 ? Promise.resolve({ exitCode: 0, result: "first deliverable" }) : secondExit, kill() {}, detach() {} };
+  } });
+  const ctx = { db, sessionId: mode, cwd: process.cwd(), runDbPath: db.raw.name,
+    runScratchProject: { stateRoot: root, storage: "worktree" },
+    pi: { sendMessage(m: any) {
+      sent.push(m);
+      if (sent.filter(item => item.customType === "spider.subagent_done").length === 2) resolveCompleted();
+    } } };
+  await handler({ [mode]: [{agent: "worker", task: "first"}, {agent: "worker", task: "Use {previous}"}] }, ctx);
+  await secondStarted;
+  expect(tasks).toEqual(["Task: first", "Task: Use first deliverable"]);
+  finishSecond({ exitCode: 0, result: "second deliverable" });
+  await completed;
+  expect((db.prepare("SELECT result FROM runs WHERE session_id=?").all(mode) as Array<{result: string}>).map(row => row.result)).toEqual(expect.arrayContaining(["first deliverable", "second deliverable"]));
+  expect(sent.some(m => /Using print mode/.test(m.content))).toBe(true);
 });
 
 it.each(["fallback", "steer", "both"])("shutdown with %s diagnostics queues the completion without triggering a turn", async diagnostic => {

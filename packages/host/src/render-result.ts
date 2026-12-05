@@ -922,10 +922,9 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
       const mode = Array.isArray(args?.pipeline) ? "pipeline"
         : Array.isArray(args?.chain) ? "chain"
         : Array.isArray(args?.tasks) ? "parallel" : "single";
-      const n = Array.isArray(args?.tasks) ? args.tasks.length
-        : Array.isArray(args?.chain) ? args.chain.length
-        : Array.isArray(args?.pipeline) ? args.pipeline.length : 1;
-      if (mode !== "single") suffix += subjectLine(`${mode} · ${n} started`);
+      const n = mode === "pipeline" ? args.pipeline.length : mode === "chain" ? args.chain.length
+        : mode === "parallel" ? args.tasks.length : 1;
+      if (mode !== "single") suffix += subjectLine(mode === "chain" ? `chain · ${n} step${n === 1 ? "" : "s"}` : `${mode} · ${n} started`);
     } else if (isExecAction(action) && typeof args?.on === "string") {
       // The command goes below the title; remote calls also name their destination.
       suffix += subjectLine(`on ${args.on}`);

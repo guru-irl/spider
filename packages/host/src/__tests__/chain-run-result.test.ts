@@ -1,0 +1,255 @@
+import { expect, it, onTestFinished } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { openDbAt, paths } from "@spider/db-core";
+import { makeKillHandler, makeMessageHandler, makeRunHandler, reloadWouldInterrupt, RunStore, teardownSessionAsync, type RunRow } from "@spider/subagents";
+import { renderSpiderCall, renderSpiderResult } from "../render-result";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+// A turn boundary flushes promise continuations without measuring elapsed time.
+const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
+
+type Exit = { exitCode: number; result?: string };
+interface Child {
+  id: string;
+  finish(exit: Exit): void;
+  steers: string[];
+}
+
+function fixture() {
+  const scratch = paths.scratch("global");
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "chain-result-"));
+  const priorPi = process.env.PI_SUBAGENT_PI_BINARY;
+  // The fake spawner never executes pi. An absent, fixture-local path pins the
+  // compatibility check to its deterministic unknown-version RPC fallback.
+  process.env.PI_SUBAGENT_PI_BINARY = join(root, "pi-not-installed");
+  const cleanups: Array<() => Promise<void>> = [];
+  let db: ReturnType<typeof openDbAt> | undefined;
+  const sessionId = `chain-${randomUUID()}`;
+  onTestFinished(async () => {
+    try {
+      for (const cleanup of cleanups) await cleanup();
+      await teardownSessionAsync(sessionId, { graceMs: 0 });
+      await nextTurn();
+      db?.close();
+    } finally {
+      if (priorPi === undefined) delete process.env.PI_SUBAGENT_PI_BINARY;
+      else process.env.PI_SUBAGENT_PI_BINARY = priorPi;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  db = openDbAt(join(root, "project.db"), "project");
+  const store = new RunStore(db);
+  const children: Child[] = [];
+  const secondStarted = deferred<Child>();
+  const chainStopped = deferred<void>();
+  const notices: any[] = [];
+  const ctx = { db, sessionId, cwd: process.cwd(), runDbPath: db.raw.name, childMode: "rpc" as const,
+    runScratchProject: { stateRoot: root, storage: "worktree" },
+    pi: { sendMessage: (message: any) => {
+      notices.push(message);
+      if (message.details?.chain?.outcome === "stopped") chainStopped.resolve();
+    } },
+  };
+  const handler = makeRunHandler({ spawner: spec => {
+    const exited = deferred<Exit>();
+    const child: Child = { id: spec.env.PI_SUBAGENT_RUN_ID, finish: exited.resolve, steers: [] };
+    children.push(child);
+    if (children.length === 2) secondStarted.resolve(child);
+    return {
+      wait: () => exited.promise,
+      kill: () => exited.resolve({ exitCode: 143 }),
+      detach() {},
+      steer: async (text: string) => {
+        child.steers.push(text);
+        return { accepted: true, delivered: true, delivery: "delivered" as const };
+      },
+    };
+  } });
+  return { db, store, sessionId, ctx, handler, children, secondStarted, chainStopped, notices, cleanups };
+}
+
+// Break: the chain result drops the first run's ID or waits for the child to exit.
+it("returns the first running row and pending steps before the child finishes", async () => {
+  const f = fixture();
+  const call = f.handler({ chain: [
+    { name: "build", agent: "worker", task: "Build it" },
+    { name: "check", agent: "reviewer", task: "Check {previous}" },
+    { agent: "scout", task: "Summarize" },
+    { task: "Finish" },
+  ] }, f.ctx);
+  const result = await Promise.race([call, nextTurn().then(() => undefined)]);
+  expect(result, "dispatch returns while the real child is still running").toBeDefined();
+  if (!result) return;
+  const row = f.store.listForSession(f.sessionId)[0];
+  expect(result.details.runs?.[0]?.id, "step 1 ID matches its durable run row").toBe(row.id);
+  expect(result.details.runs[0]).toMatchObject({ name: "build", agent: "worker", status: "running" });
+  expect(result.details.runs.slice(1)).toMatchObject([
+    { name: "check", agent: "reviewer", status: "pending" },
+    { agent: "scout", status: "pending" },
+    { agent: "worker", status: "pending" },
+  ]);
+  for (const pending of result.details.runs.slice(1)) expect(pending).not.toHaveProperty("id");
+  expect(result.content).toContain(`build — ${row.id} (running)`);
+  expect(result.content).toContain("check (pending)");
+  expect(result.content).toContain("scout (pending)");
+  expect(result.content).toContain("worker (pending)");
+  expect(f.children).toHaveLength(1);
+  expect(reloadWouldInterrupt(f.sessionId)).toBe(true);
+});
+
+// Break: the result guesses a name instead of returning the name stored for the first run.
+it("returns the first step's generated name and interpolated task", async () => {
+  const f = fixture();
+  const result = await f.handler({ task: "Check environment", chain: [{ agent: "worker" }] }, f.ctx);
+  expect(result.details.runs?.[0], "first step reports its generated name and task").toMatchObject({ name: "worker:check-environment", task: "Check environment", status: "running" });
+  expect(result.content).toContain(`worker:check-environment — ${f.children[0].id} (running)`);
+});
+
+// Break: a started chain reaches the card without the runs the card renders.
+it("renders the actual started chain rather than an empty card", async () => {
+  const f = fixture();
+  const chain = [{ name: "build", agent: "worker", task: "Build" }, { name: "check", agent: "reviewer", task: "Check" }];
+  const result = await f.handler({ chain }, f.ctx);
+  const card = renderSpiderResult({ details: result.details, content: [{ type: "text", text: result.content }] }, {}, {},
+    { args: { action: "run", chain } }).render(120).join("\n");
+  expect(card, "a started chain has run rows").not.toContain("(no runs)");
+  expect(card).toMatch(/●\s+build/u);
+  expect(card).toMatch(/○\s+check/u);
+});
+
+// Break: the title claims pending steps have already started or counts a lower-priority mode.
+it("labels chain counts as steps, not started children", () => {
+  const title = (args: object) => renderSpiderCall({ action: "run", ...args }, {}, {}).render(120).join("\n");
+  expect(title({ chain: [{}, {}], tasks: [{}] }), "chain title counts steps, not started runs").toContain("chain · 2 steps");
+  expect(title({ chain: [{}] })).toContain("chain · 1 step");
+  expect(title({ chain: [] })).toContain("chain · 0 steps");
+  expect(title({ tasks: [{}, {}] })).toContain("parallel · 2 started");
+  expect(title({ pipeline: [{}, {}, {}], chain: [{}], tasks: [{}] })).toContain("pipeline · 3 started");
+});
+
+// Break: dispatch returns while creation of the first durable row is still blocked.
+it("waits for the first row but not for its completion", async () => {
+  const f = fixture();
+  const create = deferred<void>();
+  const finish = deferred<void>();
+  const finished = deferred<void>();
+  let invoked = false;
+  f.cleanups.push(async () => {
+    create.resolve();
+    finish.resolve();
+    if (invoked) await finished.promise;
+  });
+  const handler = makeRunHandler({ makeStore: () => f.store, makeRunner: () => ({
+    runForeground: async (opts: any, onStarted?: (row: RunRow) => void) => {
+      invoked = true;
+      try {
+        await create.promise;
+        const { id } = f.store.create({ sessionId: f.sessionId, agent: opts.agent, name: opts.name, task: opts.task });
+        f.store.start(id);
+        onStarted?.(f.store.get(id)!);
+        await finish.promise;
+        f.store.finish(id, { status: "failed", result: "fixture stopped" });
+        return f.store.get(id)!;
+      } finally { finished.resolve(); }
+    },
+  }) as any });
+  const call = handler({ chain: [{ name: "held", task: "work" }] }, f.ctx);
+  const returnedBeforeCreate = await Promise.race([call.then(() => true, () => true), nextTurn().then(() => false)]);
+  expect(returnedBeforeCreate, "dispatch stays pending until the first row exists").toBe(false);
+  expect(f.store.listForSession(f.sessionId)).toEqual([]);
+  create.resolve();
+  const result = await Promise.race([call, nextTurn().then(() => undefined)]);
+  expect(result, "dispatch returns without waiting for the child to finish").toBeDefined();
+  expect(result?.details.runs[0]).toMatchObject({ id: f.store.listForSession(f.sessionId)[0].id, status: "running" });
+});
+
+// Break: the returned ID cannot address the first child for messaging or cancellation.
+it("messages and kills the first step by its returned ID", async () => {
+  const f = fixture();
+  const result = await f.handler({ chain: [{ name: "build", task: "Build" }, { name: "check", task: "Must not start" }] }, f.ctx);
+  const firstId = result.details.runs?.[0]?.id;
+  expect(firstId, "the first step has an addressable ID").toBe(f.children[0].id);
+  const message = await makeMessageHandler()({ to: firstId, message: "Continue carefully" }, f.ctx);
+  expect(message.details).toMatchObject({ runId: firstId, delivery: "delivered" });
+  expect(f.children[0].steers).toEqual(["Continue carefully"]);
+  const killed = await makeKillHandler()({ id: firstId }, f.ctx);
+  expect(killed.details.killed).toMatchObject([{ runId: firstId, outcome: "killed" }]);
+  await nextTurn();
+  expect(f.store.get(firstId)?.status).toBe("cancelled");
+  expect(f.children).toHaveLength(1);
+  expect(reloadWouldInterrupt(f.sessionId)).toBe(false);
+});
+
+// Break: a later step's name stops resolving or the previous result is not handed forward.
+it("messages and kills a later step by name after the previous result is handed forward", async () => {
+  const f = fixture();
+  await f.handler({ chain: [
+    { name: "build", task: "Build" },
+    { name: "check", task: "Review: {previous}" },
+    { name: "later", task: "Must not start" },
+  ] }, f.ctx);
+  f.children[0].finish({ exitCode: 0, result: "built artifact" });
+  const second = await f.secondStarted.promise;
+  expect(f.store.get(second.id)?.task).toBe("Review: built artifact");
+  const secondMessage = await makeMessageHandler()({ to: "check", message: "Inspect the output" }, f.ctx);
+  expect(secondMessage.details).toMatchObject({ runId: second.id, delivery: "delivered" });
+  expect(second.steers).toEqual(["Inspect the output"]);
+  const killed = await makeKillHandler()({ id: "check" }, f.ctx);
+  expect(killed.details.killed).toMatchObject([{ runId: second.id, outcome: "killed" }]);
+  await nextTurn();
+  expect(f.store.get(second.id)?.status).toBe("cancelled");
+  expect(f.children).toHaveLength(2);
+  expect(reloadWouldInterrupt(f.sessionId)).toBe(false);
+});
+
+// Break: a failed step starts the next step or loses its stopped-chain notice.
+it("stops the sequential chain after a child fails", async () => {
+  const f = fixture();
+  await f.handler({ chain: [{ name: "build", task: "Build" }, { name: "check", task: "Must not start" }] }, f.ctx);
+  f.children[0].finish({ exitCode: 1, result: "build failed" });
+  await f.chainStopped.promise;
+  await nextTurn();
+  expect(f.children).toHaveLength(1);
+  expect(f.store.get(f.children[0].id)?.status).toBe("failed");
+  expect(f.notices[0].details.chain).toMatchObject({ outcome: "stopped", step: 1, total: 2, notStarted: ["check"] });
+  expect(reloadWouldInterrupt(f.sessionId)).toBe(false);
+});
+
+// Break: a launch failure leaves the initial-row promise unresolved or invents a running child.
+it("returns the failed first row when the child cannot launch", async () => {
+  const f = fixture();
+  const handler = makeRunHandler({ spawner: () => { throw new Error("fixture launch refused"); } });
+  const result = await handler({ chain: [{ name: "build", task: "Build" }, { name: "check", task: "Must not start" }] }, f.ctx);
+  const row = f.store.listForSession(f.sessionId)[0];
+  expect(result.details.runs?.[0]).toMatchObject({ id: row.id, name: "build", status: "failed" });
+  expect(result.content).toContain(`build — ${row.id} (failed)`);
+  expect(f.store.listForSession(f.sessionId)).toHaveLength(1);
+});
+
+// Break: a row-creation error is swallowed and dispatch waits forever for a nonexistent row.
+it("reports a first-row creation error and releases chain tracking", async () => {
+  const f = fixture();
+  const handler = makeRunHandler({ makeRunner: () => ({ runForeground: async () => { throw new Error("fixture row creation failed"); } }) as any });
+  await expect(handler({ chain: [{ name: "build", task: "Build" }] }, f.ctx)).rejects.toThrow("fixture row creation failed");
+  await nextTurn();
+  expect(reloadWouldInterrupt(f.sessionId)).toBe(false);
+  expect(f.store.listForSession(f.sessionId)).toEqual([]);
+});
+
+// Break: an empty chain waits forever for a first row that cannot exist.
+it("reports an empty chain without starting a run", async () => {
+  const f = fixture();
+  const result = await f.handler({ chain: [] }, f.ctx);
+  expect(result.content).toContain("no steps");
+  expect(result.details.runs).toEqual([]);
+  expect(f.store.listForSession(f.sessionId)).toEqual([]);
+  expect(reloadWouldInterrupt(f.sessionId)).toBe(false);
+});

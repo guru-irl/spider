@@ -107,15 +107,16 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
     if (footerOwnership === "replaced") return;
     // Billing is physical history, including abandoned branches and summaries.
     const history = sessionHistory(manager);
-    if (history.kind === "unknown") return;
     const managerChanged = previousManager !== manager || (history.kind === "stock" && physicalCursor !== undefined);
     const read = history.kind === "windowed" ? history.usageDelta(replaced || managerChanged ? undefined : physicalCursor) : undefined;
     if (read?.kind === "unknown") return;
     const delta = read?.value;
-    const entryCount = delta ? delta.cursor.nextOrdinal : getEntryCount(manager);
+    const entryCount = history.kind === "unknown" ? undefined : delta ? delta.cursor.nextOrdinal : getEntryCount(manager);
     const tracked = entryCount !== undefined && typeof manager.getLeafId === "function";
     const leaf = tracked ? manager.getLeafId() : undefined;
-    if (delta) {
+    if (history.kind === "unknown") {
+      physicalCursor = undefined;
+    } else if (delta) {
       if (delta.restart || physicalCursor?.nextOrdinal !== entryCount || reset) {
         const nextName = pi.getSessionName() ?? null;
         if (delta.restart) totals.reset([]);
@@ -131,7 +132,7 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       count = entries.length; cursor = entries[count - 1]?.id; trackedCount = entryCount; sessionName = nextName;
       physicalCursor = undefined;
     }
-    file = nextFile; sessionId = nextId; previousManager = manager;
+    file = nextFile; sessionId = nextId; previousManager = history.kind === "unknown" ? undefined : manager;
     const model = current.model;
     const modelKey = model ? JSON.stringify([model.provider, model.id, model.api, model.contextWindow]) : "";
     if (!tracked || reset || replaced || managerChanged || delta?.restart || contextDirty || !contextCache ||
@@ -158,7 +159,7 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       iconStyle: appearance.iconStyle,
       cwd: displayCwd(current.cwd), branch: null, statuses: new Map(), sessionName, inPane: appearance.inPane,
       modelId: model?.id ?? null, modelName: model?.name?.trim() || null, thinking: model?.reasoning ? (pi.getThinkingLevel?.() ?? current.thinkingLevel ?? "off") : "off",
-      context: contextCache.value,
+      context: contextCache.value, historyUnavailable: history.kind === "unknown",
       subscription, totals: totals.snapshot(), monthlyBudget: settings.monthlyBudget, monthUsed: pace.used, monthPeriodStart: pace.period.start,
       calibration: settings.calibration === "off" ? calibrationFallback("off") : runtimeSnapshot.calibration ?? calibrationFallback(),
       counter: { availability: snapshot?.availability === "available" ? "available" : snapshot?.availability === "disabled" ? "disabled" : "unavailable", snapshot: snapshot?.latest ?? null },

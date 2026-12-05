@@ -21,6 +21,7 @@ export type FooterInput = {
   /** Caller supplies off for non-reasoning models; the footer always shows it. */
   thinking: string;
   context: { percent: number | null; contextWindow: number } | null;
+  historyUnavailable?: boolean;
   autoCompaction?: boolean;
   subscription: boolean;
   totals: FooterTotals;
@@ -146,6 +147,7 @@ function heading(input: FooterInput, width: number, theme?: Theme): FooterHeadin
 }
 
 function stats(input: FooterInput, width: number, theme?: Theme): string {
+  if (input.historyUnavailable) return truncateToWidth(theme ? theme.fg("warning", "history unavailable") : "history unavailable", Math.max(0, width), "...");
   const { totals, context } = input;
   const percent = context ? context.percent : 0;
   const percentText = typeof percent === "number" && Number.isFinite(percent) ? `${percent.toFixed(1)}%` : "?";

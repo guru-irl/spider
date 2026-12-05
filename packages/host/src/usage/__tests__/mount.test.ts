@@ -131,6 +131,20 @@ it.each(["stock", "windowed"] as const)("keeps all physical billing across navig
   expect(f.getBranch).not.toHaveBeenCalled();
 });
 
+it.each(["stock", "windowed"] as const)("counts legacy assistant and tool tokens without costs (%s)", mode => {
+  const assistant = billedAssistant("legacy", null, 125);
+  Reflect.deleteProperty(assistant.message.usage, "cost");
+  const tool: SessionEntry = { type: "message", id: "legacy-tool", parentId: "legacy", timestamp: billingTime,
+    message: { role: "toolResult", content: [], toolCallId: "call", toolName: "fixture", isError: false,
+      timestamp: Date.parse(billingTime), usage: billedTokens(20, 7) } };
+  if (tool.type !== "message" || tool.message.role !== "toolResult") throw Error("Expected tool result");
+  Reflect.deleteProperty(tool.message.usage!, "cost");
+  const f = historyFooter(mode, [assistant, tool], "legacy-tool");
+  mount(f);
+  expect(f.render()[1]).toContain("↑145 ↓7");
+  expect(f.getEntries).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+});
+
 it("rebuilds windowed totals on an equal-count cursor mismatch and on manager replacement", () => {
   const f = historyFooter("windowed", [billedAssistant("first", null, 100)], "first");
   mount(f);
@@ -208,6 +222,20 @@ describe("public usage footer mount", () => {
     if (success) expect(f.ctx.ui.notify).not.toHaveBeenCalled();
     else expect(f.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(file), "info");
   });
+  it("mounts an unpriced footer when Pi's history API is incomplete", () => {
+    const f = fixture();
+    Object.assign(f.ctx.sessionManager, { getEntryOrdinal: () => undefined });
+    mount(f);
+    expect(f.setFooter).toHaveBeenCalledOnce();
+    expect(f.render(200).join("\n")).toContain("history unavailable");
+    expect(f.render(200).join("\n")).not.toContain(" AIC");
+    expect(f.getEntries).not.toHaveBeenCalled();
+    f.emit("turn_end");
+    vi.advanceTimersByTime(2_000);
+    expect(f.render(200).join("\n")).toContain("history unavailable");
+    expect(f.getEntries).not.toHaveBeenCalled();
+  });
+
   it("sets AIC footer on parent TUI startup and keeps model/thinking at 40 columns", () => {
     const f = fixture(); mount(f);
     expect(f.render().join("\n")).toMatch(/AIC/g); expect(f.render().join("\n")).not.toMatch(/\$/);

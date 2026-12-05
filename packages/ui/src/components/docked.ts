@@ -20,6 +20,7 @@ export interface DockedFacts {
   changes: { added: number; removed: number; partial: boolean };
   timeMs: number;
   compactions: number;
+  historyUnavailable?: boolean;
   usage?: DockedUsage;
 }
 
@@ -46,7 +47,8 @@ export function renderDocked(width: number, theme: IntroTheme, facts: DockedFact
     rows.push(["Tokens out", bold(compactCount(usage.output)),
       usage.reasoning !== null ? `(${compactCount(usage.reasoning)} reasoning)` : undefined]);
   }
-  if (compactions) rows.push(["Compactions", fg("accent", bold(String(compactions)))]);
+  if (facts.historyUnavailable) rows.push(["History", bold("history unavailable")]);
+  else if (compactions) rows.push(["Compactions", fg("accent", bold(String(compactions)))]);
   const lines = [...wrapTextWithAnsi(bold(facts.sessionName || "Session ended"), textWidth), dim(introDuration(timeMs)), ""];
   for (const [label, value, details] of rows) {
     const pair = fg("muted", label.padEnd(13)) + value;

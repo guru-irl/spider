@@ -11,6 +11,7 @@ import { openSessionHistoryDb } from "../session-run-db.js";
 import { formatVisitCredits, readVisitUsage } from "./visit-usage.js";
 import { beginChange, finishChange, newVisitChanges, summarizeChanges } from "./changes.js";
 import { countVisitCompactions, readIntroStats, readSpiderStats } from "./stats.js";
+import { sessionHistory } from "../session-history.js";
 import { createResourceCountReader, observeResources, resourcesDocument } from "./resources.js";
 import { installUpdateNotices } from "./update-notices.js";
 export { readIntroStats } from "./stats.js";
@@ -59,6 +60,16 @@ interface Mount {
 
 const oneLine = (text: string) => stripTerminalSequences(text).replace(/[\x00-\x1f\x7f-\x9f]/gu, " ");
 const shortCwd = (cwd: string) => cwd === homedir() || cwd.startsWith(homedir() + sep) ? "~" + cwd.slice(homedir().length) : cwd;
+
+function visibleSessionStats(session: ExtensionContext["sessionManager"], now: number): ReturnType<typeof readIntroStats> {
+  const unavailable = () => ({ historyUnavailable: true, compactions: 0, turns: 0, ageMs: undefined, runs: undefined, todos: undefined });
+  if (sessionHistory(session).kind === "unknown") return unavailable();
+  try { return readIntroStats(session, now); }
+  catch (error) {
+    if (!(error instanceof Error) || error.message !== "Session history is unavailable") throw error;
+    return unavailable();
+  }
+}
 
 function identity(ctx: ExtensionContext) {
   const model = ctx.model;
@@ -136,7 +147,7 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     const facts: StartupFacts = {
       version: options.piVersion ?? VERSION,
       iconStyle: options.iconStyle?.(ctx.cwd), cwd: oneLine(shortCwd(ctx.cwd)), ...identity(ctx),
-      session: readIntroStats(ctx.sessionManager, now), resources: readResources(),
+      session: visibleSessionStats(ctx.sessionManager, now), resources: readResources(),
     };
     const current: Mount = { visit, context: ctx, facts };
     mount = current;
@@ -166,7 +177,7 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     const current = mount;
     if (!current || ctx.sessionManager?.getSessionId() !== current.visit.sessionId || !options.admitted()) return;
     current.context = ctx;
-    const session = readIntroStats(ctx.sessionManager, Date.now());
+    const session = visibleSessionStats(ctx.sessionManager, Date.now());
     // Keep previously observed DB counters until the deferred read completes.
     update(current, { ...identity(ctx), session: { ...session, runs: current.facts.session.runs, todos: current.facts.session.todos } });
     readDbLater(current);
@@ -196,9 +207,16 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
     const creditLabel = usage?.credits !== null && usage?.credits !== undefined
       ? formatVisitCredits(usage.credits) : undefined;
     const sessionName = oneLine(ctx.sessionManager.getSessionName() ?? "").trim() || undefined;
+    let compactions = 0, historyUnavailable = sessionHistory(ctx.sessionManager).kind === "unknown";
+    if (!historyUnavailable) {
+      try { compactions = countVisitCompactions(ctx.sessionManager, visit.from); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== "Session history is unavailable") throw error;
+        historyUnavailable = true;
+      }
+    }
     const lines = renderDocked(terminal.width(), theme, {
-      sessionName, creditLabel, timeMs, usage, changes: summarizeChanges(visit.changes),
-      compactions: countVisitCompactions(ctx.sessionManager, visit.from),
+      sessionName, creditLabel, timeMs, usage, changes: summarizeChanges(visit.changes), compactions, historyUnavailable,
     });
     // Pi emits its own persisted-session resume command immediately after this hook.
     if (lines.length > 0) terminal.write(`\n${lines.join("\n")}\n`);

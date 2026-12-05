@@ -1,10 +1,11 @@
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SessionManager, Theme, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { parseColor, stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { openDb, paths, WORKTREE_SCHEMA } from "@spider/db-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { coerce, getField, TabbedReader, type IntroTheme } from "@spider/ui";
 import { configValues } from "../control.js";
 import { testScratchPath } from "./testutil.js";
@@ -13,6 +14,7 @@ import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { 
 import { readIntroStats, registerIntro } from "../intro/index.js";
 import { resourcesDocument } from "../intro/resources.js";
 import { countVisitCompactions } from "../intro/stats.js";
+import * as introStats from "../intro/stats.js";
 import { readVisitUsage } from "../intro/visit-usage.js";
 import { billedAssistant, billingTime, windowedHistory } from "./fixtures/windowed-session.js";
 const theme: IntroTheme = {
@@ -119,6 +121,19 @@ it("does not infer an empty branch when the windowed metadata snapshot is unread
   expect(getEntries).not.toHaveBeenCalled();
 });
 
+it.each(["stock", "windowed"] as const)("counts a visit with an assistant usage row missing cost (%s)", mode => {
+  const session = visitHistory();
+  const rawRows = session.getEntries.bind(session);
+  const last = rawRows().at(-1);
+  if (last?.type !== "message" || last.message.role !== "assistant") throw Error("Expected an assistant row");
+  Reflect.deleteProperty(last.message.usage, "cost");
+  const history = windowedHistory(rawRows, session.getLeafId.bind(session));
+  if (mode === "windowed") Object.assign(session, history);
+  expect(readVisitUsage(session, Date.parse(billingTime))).toMatchObject({
+    calls: 2, credits: 4, unpricedCalls: 1, input: 30_000, output: 0,
+  });
+});
+
 it.each(["stock", "windowed"] as const)("does not report a partial visit with an assistant missing billing facts (%s)", mode => {
   const session = visitHistory();
   const rawRows = session.getEntries.bind(session);
@@ -187,7 +202,7 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     if (!isError) writeFileSync(join(cwd, path), content);
     await emit("tool_result", { toolName, toolCallId, input, isError });
   }
-  return { cwd, session, terminal, printed, commands, shortcuts,
+  return { cwd, session, terminal, printed, commands, shortcuts, emit,
     get header() { return component; }, get overlay() { return overlay; }, start, shutdown, change,
     setPrompt(value: string) { prompt = value; },
     discoverSkill() { contributedSkills = true; prompt += "\nPlugin skill details."; },
@@ -196,6 +211,38 @@ function fixture(options: { cwd?: string; session?: SessionManager; mode?: Exten
     pressResources: () => shortcuts.get("alt+o")?.(ctx),
   };
 }
+
+it("shows unavailable history in the intro without repeated errors or prices", async () => {
+  const exec = vi.spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
+    args.at(-1)(null, "", "");
+    return {} as never;
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { exec.mockRestore(); syncBuiltinESMExports(); });
+  const cwd = temporaryCwd(), session = SessionManager.inMemory(cwd);
+  const projectRoot = vi.spyOn(paths, "projectRoot").mockReturnValue(join(cwd, ".spider"));
+  onTestFinished(() => { projectRoot.mockRestore(); });
+  const getBranch = vi.spyOn(session, "getBranch");
+  const readStats = vi.spyOn(introStats, "readIntroStats");
+  onTestFinished(() => { readStats.mockRestore(); });
+  Object.assign(session, { getEntryOrdinal: () => undefined });
+  const f = fixture({ cwd, session });
+  let stopped = false;
+  onTestFinished(async () => { try { if (!stopped) await f.shutdown("reload"); } finally { f.header?.dispose(); } });
+  expect(() => f.start()).not.toThrow();
+  expect(f.header).toBeDefined();
+  for (const event of ["turn_end", "session_compact", "session_tree", "model_select", "thinking_level_select"]) {
+    expect(() => f.emit(event, {})).not.toThrow();
+  }
+  expect(stripTerminalSequences(f.header!.render(140).join("\n")).toLowerCase()).toContain("history unavailable");
+  expect(readStats).not.toHaveBeenCalled();
+  f.terminal.restored = true;
+  await expect(f.shutdown()).resolves.toBeUndefined();
+  stopped = true;
+  expect(stripTerminalSequences(f.printed.join("\n")).toLowerCase()).toContain("history unavailable");
+  expect(f.printed.join("\n")).not.toContain("AIC");
+  expect(getBranch).not.toHaveBeenCalled();
+});
 
 function addAssistant(session: SessionManager, model: string, input: number, output: number) {
   session.appendMessage({ role: "assistant", content: [{ type: "text", text: "Fixture" }], api: "openai-responses",

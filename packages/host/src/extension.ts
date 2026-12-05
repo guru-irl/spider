@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
 import { registerIntercomSessionNames } from "./intercom-session-names.js";
-import { readOrganismTranscript, sessionHistory } from "./session-history.js";
+import { readOrganismTranscript, registerHistoryDiagnostics, sessionHistory } from "./session-history.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import { ROAM_ARRIVAL_MESSAGE_TYPE, roamArrivalRenderer } from "./roam-arrival-card.js";
 import { stripVTControlCharacters } from "node:util";
@@ -1651,6 +1651,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   if (pi.registerCommand) registerWarningsCommand(pi as unknown as ExtensionAPI);
   const usageCommand = registerUsageDashboardCommand(pi as unknown as ExtensionAPI, loadedBundle.url);
   const usageService = registerUsage(pi as unknown as ExtensionAPI, loadedBundle.url, ordinaryWorkAllowed);
+  registerHistoryDiagnostics(pi as unknown as ExtensionAPI, (ctx, text) => {
+    if (ctx.hasUI) backgroundWarning(ctx, text, "history");
+    else process.stderr.write(`${text}\n`);
+  });
   conversations = registerConversations(pi as unknown as ExtensionAPI, {
     bundleUrl: loadedBundle.url, admitted: ordinaryWorkAllowed,
     machineRole() {

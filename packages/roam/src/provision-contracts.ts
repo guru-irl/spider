@@ -77,7 +77,7 @@ export type ProvisionInstallOutcome = Outcome<ProvisionResult> & { readonly [pro
 export type ProvisionRequest = {
   operation: Operation; peer: Peer; selected: readonly string[]; includeAuth: boolean; requireDestinationAuth?: boolean; confirmedProviders: readonly string[];
   expectedAuthBytes?: number; expectedFiles?: readonly SelectedFileMetadata[]; expectedSelectionDigest?: string; replaceCorePin?: boolean; allowRunningPi?: true;
-  look?: ProvisionLook;
+  look: ProvisionLook;
 };
 export interface ProvisionVerification extends IntercomReadiness {
   corePin: import("./enrollment").CorePinStatus;

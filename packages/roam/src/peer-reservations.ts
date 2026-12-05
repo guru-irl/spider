@@ -284,7 +284,7 @@ function abandonEvidence(db: Db, root: string, hub: RoamConfig, saved: Enrollmen
   if (outer && !sameOperation(outer, "provision-cli", saved.machineId) || child && !sameOperation(child, "provision", saved.machineId)) throw refusal();
   // Only these actions precede a failed release. An unknown action, including
   // publication intent, is not proof that the reservation can be removed.
-  if (outer?.actions.some(row => !["human-consent", "provision-terminal-request", "done"].includes(row.action)) ||
+  if (outer?.actions.some(row => !["provision-look-pinned", "human-consent", "provision-terminal-request", "done"].includes(row.action)) ||
       child?.actions.some(row => !["provision-consent", "provision-identity-claimed", "done"].includes(row.action))) throw refusal();
   const outerResult = outer?.result, childResult = child?.result;
   if (outerResult && (outerResult.code !== 1 || outerResult.operationId !== binding.operationId ||

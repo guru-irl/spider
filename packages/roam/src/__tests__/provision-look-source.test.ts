@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { readProvisionLook } from "../provision-look";
@@ -23,10 +23,10 @@ it("selects the theme and short scalar ui entries without taking other configura
   f.config(`{"ui":"not-a-prefix","ui.icons":"nerd","ui.spiderGlyphs":true,"ui.scale":1.25,"ui.wide":"${"x".repeat(65)}",`
     + `"ui.label":"${"✦".repeat(64)}","ui.nested":{"ui.icons":"ignored"},"ui.null":null,"ui.array":[true],"ui.unbounded":1e309,"defaultModel":"local"}`);
   f.theme(name, file);
-  expect(f.read()).toEqual({ look: { theme: { name, file }, ui: { "ui.icons": "nerd", "ui.spiderGlyphs": true, "ui.scale": 1.25, "ui.label": "✦".repeat(64) } }, warnings: [] });
+  expect(f.read()).toEqual({ look: { theme: { name, files: { [name]: file } }, ui: { "ui.icons": "nerd", "ui.spiderGlyphs": true, "ui.scale": 1.25, "ui.label": "✦".repeat(64) } }, warnings: [] });
 });
 
-it.each(["system", "with space", "n".repeat(65), "line\n", 1, null])("warns and omits the invalid theme name %j", theme => {
+it.each(["system", "with space", "light/system", "light//dark", "light/dark/third", "/dark", "light/", "n".repeat(65), "line\n", 1, null])("warns and omits the invalid theme name %j", theme => {
   const f = fixture();
   f.settings(JSON.stringify({ theme }));
   f.config('{"ui.icons":"nerd"}');
@@ -38,7 +38,7 @@ it.each([
   ["oversized", /256 KiB/i],
   ["different name", /matching name/i],
   ["invalid object", /matching name/i],
-] as const)("keeps only the theme setting when the theme file is %s", (condition, warning) => {
+] as const)("omits the theme when the theme file is %s", (condition, warning) => {
   const f = fixture();
   f.settings('{"theme":"custom"}');
   if (condition === "symlink") {
@@ -49,7 +49,7 @@ it.each([
     f.theme("custom", condition === "oversized" ? JSON.stringify({ name: "custom", extra: "a".repeat(256 * 1024) })
       : condition === "different name" ? '{"name":"other"}' : '[]');
   }
-  expect(f.read()).toEqual({ look: { theme: { name: "custom" } }, warnings: [expect.stringMatching(warning)] });
+  expect(f.read()).toEqual({ look: {}, warnings: [expect.stringMatching(warning)] });
 });
 
 it.each(["dark", "light", "file-not-installed"])("carries the theme setting alone for %s", name => {
@@ -57,7 +57,8 @@ it.each(["dark", "light", "file-not-installed"])("carries the theme setting alon
   f.settings(JSON.stringify({ theme: name }));
   if (name !== "file-not-installed") f.theme(name, JSON.stringify({ name }));
   expect(f.read()).toMatchObject({ look: { theme: { name } } });
-  expect(f.read().look.theme?.file).toBeUndefined();
+  expect(f.read().look.theme?.files).toBeUndefined();
+  expect(f.read().warnings).toEqual(name === "file-not-installed" ? [expect.stringMatching(/same pi package/i)] : []);
 });
 
 it("sends no theme patch if the setting is absent", () => {
@@ -79,4 +80,26 @@ it("projects selected keys across read boundaries and keeps the last duplicate p
   f.settings(`{"unrelated":"${"🌑".repeat(9000)}","theme":"light","theme":"dark"}`);
   f.config('{"ui.icons":"nerd","ui.icons":{"nested":true},"ui.spiderGlyphs":true}');
   expect(f.read()).toEqual({ look: { theme: { name: "dark" }, ui: { "ui.spiderGlyphs": true } }, warnings: [] });
+});
+
+
+it("carries both files in a light/dark theme pair", () => {
+  const f = fixture(), light = '{"name":"day"}', dark = '{"name":"night"}';
+  f.settings('{"theme":"day/night"}');
+  f.theme("day", light); f.theme("night", dark);
+  expect(f.read()).toEqual({ look: { theme: { name: "day/night", files: { day: light, night: dark } } }, warnings: [] });
+});
+
+it.each(["file", "folder"])("does not carry a group-writable hub theme %s", kind => {
+  const f = fixture();
+  f.settings('{"theme":"custom"}'); f.theme("custom", '{"name":"custom"}');
+  chmodSync(kind === "file" ? join(f.themes, "custom.json") : f.themes, 0o770);
+  expect(f.read()).toEqual({ look: {}, warnings: [expect.stringMatching(/could not be read safely/)] });
+});
+
+it("calls an invalid themes folder unsafe", () => {
+  const f = fixture();
+  f.settings('{"theme":"custom"}');
+  rmdirSync(f.themes); writeFileSync(f.themes, "not a folder", { mode: 0o600 });
+  expect(f.read()).toEqual({ look: {}, warnings: [expect.stringMatching(/The themes folder is unsafe/)] });
 });

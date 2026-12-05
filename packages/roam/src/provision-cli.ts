@@ -2,7 +2,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { readEmbeddedBoxPiPin } from "../../../scripts/build-id.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync, readFileSync } from "node:fs";
-import { link, mkdtemp, open, rm, unlink } from "node:fs/promises";
+import { link, mkdtemp, open, rename, rm, unlink } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,13 +23,14 @@ import { assertProvisionPeerActive, enrollmentPeer, persistProvisionPeer, prepar
   provisionReleasePaths, publishProvisionPeer, readProvisionRevocations, verifyProvisionPublication, withProvisionConfiguration, type OrdinaryPeerOverrides } from "./provision-config";
 import { createProvisionAliasLock } from "./provision-lock";
 import { createProductionProvisionPorts, installFreshPeer, setProvisionParticipation } from "./production-provision";
-import { legacyPairRefusal, provision, provisionSelectionDigest } from "./provision";
-import { provisionLookDigest, readProvisionLook } from "./provision-look";
+import { legacyPairRefusal, prepareProvisionSelection, provision, provisionSelectionDigest } from "./provision";
+import { carriesThemeSetting, provisionLookDigest, readProvisionLook } from "./provision-look";
+import { LOOK_THEME_MAX_BYTES, type ProvisionLook } from "./look-values";
 import { inventory } from "./inventory";
 import manifest from "../../../package.json";
 import { isExactPiVersion, RELEASE_ENTRIES } from "./release-request";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
-import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
+import { describeSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
 import { AuthError, previewPiAuthBytes } from "./auth";
 import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, provisionReservationAbandoned, type ProvisionPreview,
   type ProvisionFailureReason, type ProvisionResult, type ProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
@@ -52,7 +53,7 @@ function consentOperation(request: ConsentRequest) {
   return { id: request.operationId, kind: "provision-cli", machineId: request.machineId, expectedEpoch: null,
     args: { target: request.target, hubMachineId: request.hubMachineId, files: request.files.map(row => ({ ...row })), releaseHash: request.releaseHash, providers, ...(request.useDestinationAuth ? { useDestinationAuth: true } : {}), ...(request.replaceCorePin ? { replaceCorePin: true } : {}), ...(request.allowRunningPi ? { allowRunningPi: true } : {}),
       ...(request.selectionDigest ? { selectionDigest: request.selectionDigest } : {}),
-      ...(request.lookDigest ? { lookDigest: request.lookDigest } : {}),
+      ...(request.lookDigest && !request.firstBoxContext ? { lookDigest: request.lookDigest } : {}),
       ...(request.firstBoxContext ? { firstBoxContext: request.firstBoxContext } : {}),
       ...(request.peerOverrides ? { peerOverrides: { ...request.peerOverrides } } : {}) } };
 }
@@ -82,7 +83,7 @@ export async function confirmProvision(journal: Journal, request: ConsentRequest
   if (!approved) return false;
   const record = () => journal.record(request.operationId, "human-consent", { actor: ports.actor, at: ports.now(), operationId: request.operationId,
     target: request.target, machineId: request.machineId, consent: request.useDestinationAuth ? "destination-auth" : "copilot-auth", providers, files: request.files.map(row => ({ ...row })), releaseHash: request.releaseHash,
-    settingsFingerprint, settingsKeys });
+    settingsFingerprint, settingsKeys, ...(request.lookDigest ? { lookDigest: request.lookDigest } : {}) });
   if (ports.recordConsent) await ports.recordConsent(record);
   else record();
   return true;
@@ -158,6 +159,34 @@ export async function stageProvisionRelease(input: { root: string; operationId: 
     return result;
   } finally { await rm(work, { recursive: true, force: true }); }
 }
+const LOOK_FILE = "look.json";
+function readPinnedLook(directory: string, maximum: number, digest: string): ProvisionLook {
+  let bytes: Buffer | null;
+  try { bytes = readPrivateBytes(directory, LOOK_FILE, maximum); }
+  catch (error) {
+    throw new Error((error as NodeJS.ErrnoException).code === "ENOENT" ? "provision-pinned-look-missing" : "provision-pinned-look-changed");
+  }
+  if (!bytes) throw new Error("provision-pinned-look-missing");
+  try {
+    if (createHash("sha256").update(bytes).digest("hex") !== digest) throw new Error("provision-pinned-look-changed");
+    // These are the exact bytes serialized by this hub at staging time.
+    return JSON.parse(bytes.toString("utf8")) as ProvisionLook;
+  } finally { bytes.fill(0); }
+}
+
+async function stageProvisionLook(directory: string, look: ProvisionLook, maximum: number): Promise<void> {
+  const bytes = Buffer.from(JSON.stringify(look));
+  if (bytes.length > maximum) throw new Error("provision-look-too-large");
+  const work = await mkdtemp(join(directory, "look-"));
+  try {
+    const temporary = join(work, LOOK_FILE), fd = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    try { await fd.writeFile(bytes); await fd.sync(); } finally { await fd.close(); }
+    await rename(temporary, join(directory, LOOK_FILE));
+    const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY);
+    try { await parent.sync(); } finally { await parent.close(); }
+  } finally { bytes.fill(0); await rm(work, { recursive: true, force: true }); }
+}
+
 async function removeProvisionSource(root: string, operationId: string): Promise<void> {
   const base = join(root, "roam", "provision-source"), directory = join(base, operationId);
   assertTestConfigPath(directory);
@@ -204,6 +233,18 @@ function presentInventory(preview: ProvisionPreview, out: (text: string) => void
   out(`Agent directory: ${safe(preview.destinations.agentDir)}\nRoaming root: ${safe(preview.destinations.globalRoot)}\nPi: ${safe(preview.destinations.pi)}\n`);
   out(`Settings keys changing: ${preview.settingsKeys.map(safe).join(", ") || "none"}\n`);
   for (const warning of preview.warnings) out(`${safe(warning)}\n`);
+}
+function presentLook(look: ProvisionLook, agentDir: string, globalRoot: string, out: (text: string) => void): void {
+  if (look.theme) {
+    const files = Object.entries(look.theme.files ?? {}).map(([name, file]) =>
+      `theme file ${Buffer.byteLength(file)} bytes -> ${posix.join(agentDir, "themes", name + ".json")}`);
+    const key = carriesThemeSetting(look) ? `theme key -> ${posix.join(agentDir, "settings.json")}` : "theme key left unchanged";
+    out(`${safe([`Pi theme: ${look.theme.name}`, ...files, key].join("; "))}\n`);
+  }
+  if (look.ui) out(`${safe(`Spider ui keys: ${Object.keys(look.ui).join(", ")} -> ${posix.join(globalRoot, "config.json")}`)}\n`);
+  const folders = [...(look.theme?.files ? [agentDir, posix.join(agentDir, "themes")] : carriesThemeSetting(look) ? [agentDir] : []),
+    ...(look.ui ? [globalRoot] : [])];
+  if (folders.length) out(`${safe(`Look folders set to mode 700: ${folders.join(", ")}`)}\n`);
 }
 function reportEnrollmentRecovery(root: string, saved: EnrollmentReservation, reason: string, err: (text: string) => void): void {
   const { alias, paths } = saved;
@@ -431,6 +472,9 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       : reason === "provision-revocations-unverified" ? "Cannot verify peer revocations. Inspect roam/journal.db."
       : reason === "provision-enrollment-replay-unverified" ? "Cannot verify the saved enrollment result. Inspect roam/journal.db."
       : reason === "provision-enroll-requires-enabled-hub" ? "Enable roaming on the Mac hub before enrolling a box."
+      : reason === "provision-pinned-look-missing" || reason === "provision-pinned-look-changed"
+        ? `The saved look is ${reason.endsWith("missing") ? "missing" : "changed or unsafe"}. Restore the original private look.json from a backup and retry with the same operation ID.${enrollAction ? " If it cannot be restored, follow the enrollment recovery guidance before starting over." : " If it cannot be restored, start a new upgrade with a new operation ID."}`
+      : reason === "provision-look-too-large" ? "The staged look exceeds the agent byte limit. Reduce the size of the hub look and retry."
       : reason === "release-archive-pi-pin-missing" ? "The selected archive has no exact pi pin in its roam bundle. Choose a matching release."
       : reason === "release-archive-pi-pin-mismatch" ? "The selected archive's pi pin differs from the running build. Use the matching Spider build or choose a matching release."
       : reason === "provision-requires-hub" ? "Run this command on the Mac hub."
@@ -442,7 +486,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       catch { /* Do not print an unverified reservation. */ }
       if (saved && saved.alias === input.target) {
         operationId = saved.operationId;
-        if (["provision-enrollment-conflict", "provision-core-changed", "provision-abandon-refused"].includes(reason)) {
+        if (["provision-enrollment-conflict", "provision-core-changed", "provision-abandon-refused", "provision-pinned-look-missing", "provision-pinned-look-changed"].includes(reason)) {
           reportEnrollmentRecovery(input.root, saved, reason, io.err);
         }
       }
@@ -546,38 +590,6 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       operationId = enrollment.operationId;
     }
     const agentRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
-    const { look, warnings } = readProvisionLook({ agentRoot, globalRoot: input.root, maximum: config.limits.agentBytes });
-    const lookDigest = provisionLookDigest(look);
-    for (const warning of warnings) io.out(`${warning}\n`);
-    let size: number | undefined;
-    if (!input.useDestinationAuth) {
-      let auth: Buffer | null;
-      try { auth = readPrivateBytes(agentRoot, "auth.json", config.limits.agentBytes); } catch { throw new Error("copilot-auth-unavailable"); }
-      if (!auth) throw new Error("copilot-auth-unavailable");
-      try { size = previewPiAuthBytes(auth, ["github-copilot"]); }
-      catch (error) {
-        if (error instanceof AuthError && error.code === "unsupported-credential-command") throw new SelectedFilesError(error.code, ["auth.json"]);
-        throw new Error("copilot-auth-unavailable");
-      }
-      finally { auth.fill(0); }
-    }
-    // Other selected files can contain credentials. The look is independent of
-    // that selection and uses the same checks in both authentication modes.
-    const selected = input.useDestinationAuth ? [] : ["settings.json", "models.json", "keybindings.json", "AGENTS.md"].filter(name => {
-      if (name === "settings.json" && input.noSettings) return false;
-      try { lstatSync(join(agentRoot, name)); return true; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
-    });
-    if (!input.useDestinationAuth) selected.push(...(input.skills ?? []).map(name => `skills/${name}`));
-    const prepared = prepareSelectedFiles({ sourceRoot: agentRoot, selected, maxBytes: config.limits.agentBytes, omitTheme: true });
-    const selectedFiles = describeSelectedFiles(prepared), selectionDigest = provisionSelectionDigest(prepared);
-    const providers = [...new Set([...(input.useDestinationAuth ? [] : ["github-copilot"]), ...prepared.providers])].sort();
-    for (const file of prepared.credentialFiles) file.bytes.fill(0);
-    const extra = providers.filter(name => name !== "github-copilot");
-    if (!input.useDestinationAuth && !tty && JSON.stringify([...(input.consentedProviders ?? [])].sort()) !== JSON.stringify(extra)) {
-      io.err(`Provider consent required: ${extra.map(safe).join(", ") || "none"}.\n`);
-      throw new Error("provision-provider-consent-required");
-    }
     operationId = enrollment?.operationId ?? input.operationId ?? randomUUID();
     if (!validProvisionOperationId(operationId)) throw new Error("invalid-provision-operation");
     const installOperationId = `${operationId}-install`;
@@ -606,8 +618,58 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
         replay && (done?.code !== 0 || done.operationId !== installOperationId || !isProvisionSuccessReason(done.reason) ||
         !done.value || typeof done.value !== "object" || Array.isArray(done.value) || typeof done.value.hostingReady !== "boolean" ||
         done.value.permissionTightenings != null && !isPermissionTighteningCount(done.value.permissionTightenings))) throw new Error("invalid-journal-result");
+    const pinnedAction = outerActions.find(row => row.action === "provision-look-pinned")?.result;
+    if (pinnedAction && (typeof pinnedAction.digest !== "string" || !/^[a-f0-9]{64}$/.test(pinnedAction.digest) ||
+        typeof pinnedAction.noSettings !== "boolean")) throw new Error("invalid-journal-result");
+    if (pinnedAction && pinnedAction.noSettings !== !!input.noSettings) throw new Error("provision-operation-arguments-changed");
+    const sourceDirectory = join(input.root, "roam", "provision-source", operationId);
+    // JSON serialization may escape the projected keys and each of two theme files.
+    const snapshotMaximum = Math.min(256 * 1024 * 1024, 6 * (config.limits.agentBytes + 2 * LOOK_THEME_MAX_BYTES) + 1024);
+    let look: ProvisionLook = {}, lookDigest = pinnedAction?.digest as string | undefined;
+    // Completed outer operations keep only their digest and explicit flag.
+    // A child completion without an outer receipt still has its source files.
+    if (!savedRequest) {
+      if (lookDigest) look = readPinnedLook(sourceDirectory, snapshotMaximum, lookDigest);
+      else {
+        if (journal.lookupOperation(operationId)) throw new Error("provision-pinned-look-missing");
+        const projected = readProvisionLook({ agentRoot, globalRoot: input.root, maximum: config.limits.agentBytes, noSettings: input.noSettings });
+        look = projected.look;
+        lookDigest = provisionLookDigest(look);
+        for (const warning of projected.warnings) io.out(`${safe(warning)}\n`);
+      }
+    }
+    let size: number | undefined;
+    if (!input.useDestinationAuth) {
+      let auth: Buffer | null;
+      try { auth = readPrivateBytes(agentRoot, "auth.json", config.limits.agentBytes); } catch { throw new Error("copilot-auth-unavailable"); }
+      if (!auth) throw new Error("copilot-auth-unavailable");
+      try { size = previewPiAuthBytes(auth, ["github-copilot"]); }
+      catch (error) {
+        if (error instanceof AuthError && error.code === "unsupported-credential-command") throw new SelectedFilesError(error.code, ["auth.json"]);
+        throw new Error("copilot-auth-unavailable");
+      }
+      finally { auth.fill(0); }
+    }
+    // Other selected files can contain credentials. The look is independent of
+    // that selection and uses the same checks in both authentication modes.
+    const selected = input.useDestinationAuth ? [] : ["settings.json", "models.json", "keybindings.json", "AGENTS.md"].filter(name => {
+      if (name === "settings.json" && input.noSettings) return false;
+      try { lstatSync(join(agentRoot, name)); return true; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+    });
+    if (!input.useDestinationAuth) selected.push(...(input.skills ?? []).map(name => `skills/${name}`));
+    const prepared = prepareProvisionSelection(agentRoot, selected, config.limits.agentBytes);
+    const selectedFiles = describeSelectedFiles(prepared), selectionDigest = provisionSelectionDigest(prepared);
+    const providers = [...new Set([...(input.useDestinationAuth ? [] : ["github-copilot"]), ...prepared.providers])].sort();
+    for (const file of prepared.credentialFiles) file.bytes.fill(0);
+    const extra = providers.filter(name => name !== "github-copilot");
+    if (!input.useDestinationAuth && !tty && JSON.stringify([...(input.consentedProviders ?? [])].sort()) !== JSON.stringify(extra)) {
+      io.err(`Provider consent required: ${extra.map(safe).join(", ") || "none"}.\n`);
+      throw new Error("provision-provider-consent-required");
+    }
     const pinned: StagedProvisionRelease = savedRequest ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: savedRequest.releaseHash as string }
       : await stageProvisionRelease({ root: input.root, operationId, release: input.release, maximum: config.limits.agentBytes, bundleUrl: options.bundleUrl, expectedPiPin: runningPi });
+    if (!savedRequest && !pinnedAction) await stageProvisionLook(sourceDirectory, look, snapshotMaximum);
     const pi = pinned.pi ?? runningPi;
     if (savedRequest) await checkSuppliedRelease(pinned.sha256, config.limits.agentBytes);
     const npmPrefix = enrollment?.paths.npmPrefix ?? posix.dirname(posix.dirname(configured!.pi));
@@ -635,20 +697,22 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const files = [...(size === undefined ? [] : [{ path: "auth.json", size, mode: 0o600 }]), ...selectedFiles];
     io.out(`Operation: ${operationId}\nRelease SHA-256: ${pinned.sha256}\n`);
     for (const file of files) io.out(`Selected ${safe(file.path)}: ${file.size} bytes, mode ${file.mode.toString(8)}. Destination: ${safe(posix.join(agentDir, file.path))}\n`);
+    if (!savedRequest && !replay) presentLook(look, agentDir, peer.globalRoot, io.out);
     const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin, allowRunningPi: input.allowRunningPi,
-      ...(enrollment ? { firstBoxContext: contextDigest } : { lookDigest }), ...(hasOverrides ? { peerOverrides: overrides } : {}) };
+      lookDigest, ...(enrollment ? { firstBoxContext: contextDigest } : {}), ...(hasOverrides ? { peerOverrides: overrides } : {}) };
     // An abandon can win before consent, including before either row begins.
     // Check the reservation and begin under the same short lock as abandon.
     const savedEnrollment = enrollment;
-    const beginEnrollment = savedEnrollment && ((operation: Operation) => withCheckedConfiguration(input.root, () => {
+    const beginEnrollment = savedEnrollment && ((operation: Operation, pinnedLook?: { digest: string; noSettings: boolean }) => withCheckedConfiguration(input.root, () => {
       const live = readLocalIdentity(input.root);
       if (live.role !== "hub" || live.machineId !== hubMachineId || !live.enabled ||
           !equal(openPeerReservations(input.root).get(alias), savedEnrollment)) throw new Error("provision-enrollment-conflict");
       assertProvisionPeerActive(input.root, savedEnrollment.machineId);
-      return journal.begin(operation);
+      return journal.begin(operation, pinnedLook);
     }));
     const operation = consentOperation(request);
-    const attempt = beginEnrollment ? await beginEnrollment(operation) : journal.begin(operation);
+    const lookEvidence = lookDigest ? { digest: lookDigest, noSettings: !!input.noSettings } : undefined;
+    const attempt = beginEnrollment ? await beginEnrollment(operation, lookEvidence) : journal.begin(operation, lookEvidence);
     if (savedRequest && savedRequest.contextDigest !== contextDigest) throw new Error("Operation ID already has different arguments");
     if (completed && attempt.kind !== "done" || replay && journal.lookupOperation(installOperationId)?.machineId !== peer.machineId)
       throw new Error("invalid-journal-result");

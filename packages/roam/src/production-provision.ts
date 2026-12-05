@@ -102,7 +102,7 @@ export interface FreshInstallRequest {
   releaseHash: string;
   expectedFiles?: ProvisionRequest["expectedFiles"];
   expectedSelectionDigest?: string;
-  look?: ProvisionRequest["look"];
+  look: ProvisionRequest["look"];
 }
 export type FreshInstallPorts = ProvisionPorts;
 

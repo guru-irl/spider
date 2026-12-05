@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished } from "vitest";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
@@ -15,14 +15,14 @@ function fixture() {
   writeFileSync(join(globalRoot, "roam", "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
   const settings = join(agentDir, "settings.json"), config = join(globalRoot, "config.json"), themes = join(agentDir, "themes");
   const theme = join(themes, "sample.json");
-  function install(look: unknown, operationId = "look-1") {
+  function install(look: unknown, operationId = "look-1", action = "install-look") {
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", getProvisionRemoteScript()], {
-      input: JSON.stringify({ action: "install-look", operationId, machineId, home, agentDir, globalRoot, npmPrefix,
+      input: JSON.stringify({ action, operationId, machineId, home, agentDir, globalRoot, npmPrefix,
         maximum: 1024 * 1024, chunkBytes: 64 * 1024, look }),
       cwd: home, env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 5000,
     });
     expect(child.status, child.stderr || String(child.error ?? "")).toBe(0);
-    return JSON.parse(child.stdout) as { value?: boolean; error?: string };
+    return JSON.parse(child.stdout) as { value?: boolean | { changed: number }; error?: string };
   }
   return { root, home, agentDir, globalRoot, settings, config, themes, theme, install };
 }
@@ -47,6 +47,7 @@ it("merges only the look and writes private files and folders", () => {
   expect(lstatSync(f.settings).ino).not.toBe(oldSettingsInode);
   for (const path of [f.settings, f.theme, f.config]) expect(mode(path)).toBe(0o600);
   for (const path of [f.agentDir, f.themes, f.globalRoot]) expect(mode(path)).toBe(0o700);
+  expect(f.install(undefined, "look-1", "permission-summary")).toMatchObject({ value: { changed: 3 } });
   if (process.getuid) for (const path of [f.agentDir, f.themes, f.globalRoot, f.settings, f.theme, f.config]) {
     expect(lstatSync(path).uid).toBe(process.getuid());
   }
@@ -129,4 +130,52 @@ it("retries the same look, but refuses a changed look under that operation ID", 
   expect(lstatSync(f.settings).ino).toBe(inode);
   expect(f.install({ ...patch, name: "dark" })).toMatchObject({ error: "operation-arguments-changed" });
   expect(json(f.settings)).toEqual({ theme: "sample" });
+});
+
+
+it("accepts a theme setting pair but not a pair as a file name", () => {
+  const f = fixture();
+  expect(f.install({ kind: "theme-file", name: "day", file: '{"name":"day"}' })).toMatchObject({ value: true });
+  expect(f.install({ kind: "theme-file", name: "sample", file })).toMatchObject({ value: true });
+  expect(f.install({ kind: "theme-setting", name: "day/sample" })).toMatchObject({ value: true });
+  expect(json(f.settings)).toEqual({ theme: "day/sample" });
+  expect(readdirSync(f.themes).sort()).toEqual(["day.json", "sample.json"]);
+  expect(f.install({ kind: "theme-file", name: "day/sample", file: '{"name":"day/sample"}' })).toMatchObject({ error: "invalid-look-name" });
+});
+
+it("keeps the first private backup when replacing a theme file", () => {
+  const f = fixture(), old = '{"name":"sample","colors":{"accent":"red"}}', backup = f.theme + ".spider-roam.bak";
+  mkdirSync(f.themes, { recursive: true, mode: 0o700 });
+  writeFileSync(f.theme, old, { mode: 0o644 });
+  expect(f.install({ kind: "theme-file", name: "sample", file })).toMatchObject({ value: true });
+  expect(readFileSync(f.theme, "utf8")).toBe(file);
+  expect(readFileSync(backup, "utf8")).toBe(old);
+  expect(mode(backup)).toBe(0o600);
+  const next = '{"name":"sample","colors":{"accent":"blue"}}';
+  expect(f.install({ kind: "theme-file", name: "sample", file: next }, "look-2")).toMatchObject({ value: true });
+  expect(readFileSync(f.theme, "utf8")).toBe(next);
+  expect(readFileSync(backup, "utf8")).toBe(old);
+});
+
+it("refuses a group-writable themes folder", () => {
+  const f = fixture();
+  mkdirSync(f.themes, { recursive: true, mode: 0o700 }); chmodSync(f.themes, 0o770);
+  expect(f.install({ kind: "theme-file", name: "sample", file })).toMatchObject({ error: "unsafe-look-target" });
+  expect(readdirSync(f.themes)).toEqual([]);
+  expect(mode(f.themes)).toBe(0o770);
+});
+
+it("refuses a hard-linked theme target", () => {
+  const f = fixture(), other = join(f.home, "original.json");
+  mkdirSync(f.themes, { recursive: true, mode: 0o700 });
+  writeFileSync(other, "unchanged", { mode: 0o600 }); linkSync(other, f.theme);
+  expect(f.install({ kind: "theme-file", name: "sample", file })).toMatchObject({ error: "unsafe-look-target" });
+  expect(readFileSync(f.theme, "utf8")).toBe("unchanged");
+  expect(lstatSync(f.theme).ino).toBe(lstatSync(other).ino);
+});
+
+it("refuses an unknown look write kind", () => {
+  const f = fixture();
+  expect(f.install({ kind: "unknown", name: "sample" })).toMatchObject({ error: "invalid-request" });
+  expect(existsSync(f.settings)).toBe(false);
 });

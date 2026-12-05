@@ -103,7 +103,7 @@ function provisionFixture() {
     async persistPeer() { actions.push("peer"); },
     async permissionTightening() { return 0; },
   };
-  const request = (id: string, includeAuth = false) => ({ operation: { id, kind: "provision", machineId: BOX, expectedEpoch: null, args: {} }, peer,
+  const request = (id: string, includeAuth = false) => ({ look: {}, operation: { id, kind: "provision", machineId: BOX, expectedEpoch: null, args: {} }, peer,
     selected: [], includeAuth, confirmedProviders: includeAuth ? ["fixture"] : [] });
   const digest = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");
   return { root, core, terminals, destination, stageFile, units, journal, actions, diagnostics, state, ports, request, digest };

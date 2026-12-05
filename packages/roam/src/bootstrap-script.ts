@@ -1,6 +1,8 @@
 import machineIdentitySource from "../../db-core/src/roam/machine.ts?raw";
 import pairUpgradeSource from "./legacy-pair-upgrade.ts?raw";
 import diagnosticSnapshotSource from "./diagnostic-snapshot.ts?raw";
+import snapshotFileSource from "./diagnostic-snapshot-files.ts?raw";
+import snapshotProcessSource from "./diagnostic-snapshot-process.ts?raw";
 import publicationSource from "./intercom-publication.ts?raw";
 import causeCodeSource from "./cause-codes.ts?raw";
 import helperErrorSource from "../../intercom/src/helper-errors.ts?raw";
@@ -18,7 +20,7 @@ export const BOOTSTRAP_HOME_SCRIPT = `process.stdout.write(JSON.stringify(requir
 // A fresh box may not have Spider installed. Send the same read-only pair inventory
 // used by doctor rather than depending on the destination's previous release.
 const pairStart = pairUpgradeSource.indexOf("const LEGACY_JOURNAL_MAX_BYTES");
-const snapshotStart = diagnosticSnapshotSource.indexOf("// SQLite's ordinary");
+const snapshotBody = (source: string) => source.replace(/^import .*\n/gm, "").replace(/^export /gm, "");
 const publicationStart = publicationSource.indexOf("export function parsePublicationFailure");
 const publicationEnd = publicationSource.indexOf("\nexport function publicationText", publicationStart);
 const causeStart = causeCodeSource.indexOf("const nativeHcCodes");
@@ -40,7 +42,7 @@ const remoteIdentity = localIdentitySource
   .replace('import { parseConfig, withoutWorkspaceLimit } from "./config";', "")
   .replace('import type { RoamConfig } from "./contracts";', "")
   .replace(/^export /gm, "");
-if ([pairStart, snapshotStart, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd, localStart, localEnd]
+if ([pairStart, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd, localStart, localEnd]
   .some(offset => offset < 0) || remoteConfig.includes("import ") || remoteIdentity.includes("import "))
   throw new Error("Cannot assemble legacy pair inventory");
 
@@ -71,7 +73,10 @@ function openDbReadOnly(file) {
   return { prepare: sql => raw.prepare(sql), pragma: sql => Object.values(raw.prepare("PRAGMA " + sql).get())[0], close: () => raw.close() };
 }
 const openDiagnosticSnapshot = (() => {
-${diagnosticSnapshotSource.slice(snapshotStart).replace(/^export /gm, "")}
+const snapshotFileSource = ${JSON.stringify(snapshotFileSource)};
+${snapshotBody(snapshotFileSource)}
+${snapshotBody(snapshotProcessSource)}
+${snapshotBody(diagnosticSnapshotSource)}
   return openDiagnosticSnapshot;
 })();
 const localEntries = (() => {

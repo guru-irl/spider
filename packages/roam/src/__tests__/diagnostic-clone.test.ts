@@ -5,6 +5,9 @@ import { dirname, join } from "node:path";
 import { openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
+import { performSnapshotFileRequest, type SnapshotFileRequest } from "../diagnostic-snapshot-files";
+
+vi.mock("../diagnostic-snapshot-process", () => ({ snapshotFileRequest: (request: SnapshotFileRequest) => performSnapshotFileRequest(request) }));
 
 // Stand in for the Mac system interfaces, not the database or snapshot checks.
 const mac = vi.hoisted(() => ({ files: new Map<string, () => string>(), otherVolumeRoot: "",

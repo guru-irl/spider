@@ -7,6 +7,7 @@ import path from "node:path";
 import { EventEmitter, once } from "node:events";
 import { type ChildProcess } from "node:child_process";
 import { ReplyTracker } from "./reply-tracker.js";
+import piIntercomExtension from "./local.js";
 import type { BrokerMessage, Message, SessionInfo } from "./types.js";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
@@ -2551,6 +2552,56 @@ test("busy non-interactive sessions auto-reply to top-level asks without abortin
     await harness.emitLifecycle("session_shutdown");
     await cleanup();
   }
+});
+
+async function unavailableSupervisorFixture() {
+  vi.useFakeTimers();
+  vi.stubEnv("PI_SUBAGENT_ORCHESTRATOR_TARGET", "orchestrator");
+  vi.stubEnv("PI_SUBAGENT_RUN_ID", "run-1");
+  vi.stubEnv("PI_SUBAGENT_CHILD_AGENT", "worker");
+  vi.stubEnv("PI_SUBAGENT_CHILD_INDEX", "0");
+  vi.stubEnv("PI_SUBAGENT_SUPERVISOR_CHANNEL_DIR", "");
+  vi.stubEnv("PI_SUBAGENT_ORCHESTRATOR_SESSION_ID", "");
+  vi.stubEnv("PI_INTERCOM_SESSION_ID", "");
+  const harness = createExtensionHarness();
+  onTestFinished(async () => {
+    await harness.emitLifecycle("session_shutdown");
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+  vi.spyOn(IntercomClient.prototype, "connect").mockResolvedValue(undefined);
+  vi.spyOn(IntercomClient.prototype, "isConnected").mockReturnValue(true);
+  vi.spyOn(IntercomClient.prototype, "disconnect").mockResolvedValue(undefined);
+  vi.spyOn(IntercomClient.prototype, "listSessions").mockResolvedValue([{ id: "supervisor", name: "orchestrator", cwd: repoDir, model: "fixture", pid: 1, startedAt: 0, lastActivity: 0 }]);
+  const send = vi.spyOn(IntercomClient.prototype, "send").mockResolvedValue({ id: "message-1", delivered: true, delivery: "socket_delivered", retryable: false, outcomeKnown: true });
+  piIntercomExtension(harness.pi as never, undefined, undefined, undefined, undefined, () => ({ kind: "unknown" }));
+  await harness.emitLifecycle("session_start");
+  await vi.advanceTimersByTimeAsync(0);
+  return { harness, send, tool: harness.tools.find(tool => tool.name === "contact_supervisor")! };
+}
+
+it.each([
+  { reason: "need_decision", message: "Which path?" },
+  { reason: "interview_request", interview: { questions: [{ id: "choice", type: "text", question: "Which path?" }] } },
+])("refuses unavailable-history supervisor $reason without sending or waiting", async params => {
+  const { harness, send, tool } = await unavailableSupervisorFixture();
+  // The old send rejects immediately so this test never waits for a real reply or timeout.
+  send.mockRejectedValue(Error("Blocking request was sent"));
+  const timers = vi.getTimerCount();
+  const result = await tool.execute("request", params, new AbortController().signal, undefined, harness.ctx);
+  expect(result.content[0]?.text).toBe("Intercom could not restore saved delivery evidence. Reopen the session before receiving messages.");
+  expect(result.details).toEqual({ error: true });
+  expect(send).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(timers);
+});
+
+it("sends a supervisor progress update when history is unavailable", async () => {
+  const { harness, send, tool } = await unavailableSupervisorFixture();
+  const result = await tool.execute("update", { reason: "progress_update", message: "Progress" }, new AbortController().signal, undefined, harness.ctx);
+  expect(result.details).toMatchObject({ delivered: true });
+  expect(send).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledWith("supervisor", expect.objectContaining({ text: expect.stringContaining("Progress") }));
 });
 
 test("supervisor tool registers only when child metadata is present", async () => {

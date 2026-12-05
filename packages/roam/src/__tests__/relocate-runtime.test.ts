@@ -229,14 +229,15 @@ describe("v0 local runtime",()=>{
   } finally { expire?.(); await started; }
  });
  it("starts after the checkout import even when no file notice arrives", async () => {
-  const {f,local,placement,sessionRow,importSession} = await launchGateFixture();
+  const {f,local,placement,project,sessionRow,importSession} = await launchGateFixture();
   expect(await local.activate(f.home,placement)).toEqual({ok:true,value:undefined});
   const waiting = deferred();
   let expire: (() => void) | undefined;
   f.options.limits = {...f.options.limits, readyMs:5_000};
   f.options.clock = { ...readyClock, later(ms, fn) { expire = fn; waiting.resolve(); return readyClock.later(ms, fn); } };
   // File notices are best effort. On macOS a watch starts only when the event loop next polls.
-  const silent = vi.spyOn(nodeFs, "watch").mockImplementation((() => Object.assign(new EventEmitter(), { close() {} })) as unknown as typeof nodeFs.watch);
+  const close = vi.fn();
+  const silent = vi.spyOn(nodeFs, "watch").mockImplementation((() => Object.assign(new EventEmitter(), { close })) as unknown as typeof nodeFs.watch);
   syncBuiltinESMExports();
   onTestFinished(() => { silent.mockRestore(); syncBuiltinESMExports(); });
   const started = local.start(f.home,placement,{ waitForSessionRow:true });
@@ -247,6 +248,8 @@ describe("v0 local runtime",()=>{
    expect(await started).toEqual({ok:true,value:{terminal:"core:t"}});
    expect(f.launches).toHaveLength(1);
    expect(sessionRow()).toEqual({origin_machine:hub,started_at:1});
+   expect(silent.mock.calls.map(([path]) => path)).toEqual([dirname(project.raw.name)]);
+   expect(close).toHaveBeenCalledOnce();
   } finally { expire?.(); await started; }
  });
  it("starts a session returned to the origin on the first attempt when its row is already there", async () => {

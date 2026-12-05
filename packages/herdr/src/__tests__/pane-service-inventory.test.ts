@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
+import { mkdtempSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import { chmod, mkdtemp, rm, stat } from 'node:fs/promises';
+import { rm, stat } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -14,7 +15,7 @@ const row: PaneAgentRow = { sessionId: 'session-1' as never, generation: null, n
 const page: PaneInventoryPage = { version: 1, rows: [row], next: null, complete: true };
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
-async function root() { const path = await mkdtemp(join(tmpdir(), 'pane-service-inventory-')); roots.push(path); return path; }
+function root() { const path = mkdtempSync(join(tmpdir(), 'pane-service-inventory-')); roots.push(path); return path; }
 test('service inventory survives restart and marks a disconnected machine unreachable without a read', async () => {
   const path = await root(), readPage = vi.fn(async () => page), signal = new AbortController().signal;
   const read = createPaneServiceInventory({ root: path, readPage, clock: () => 100 });
@@ -47,9 +48,25 @@ test('an unchanged complete inventory refreshes its live time without replacing 
   const restarted = createPaneServiceInventory({ root: path, clock: () => 400, readPage: async () => { throw new Error('disconnected'); } });
   expect(await restarted({ ...machine, state: 'disconnected' }, signal)).toMatchObject({ complete: false, updatedAt: 300, rows: [{ name: 'Renamed', status: 'unreachable' }] });
 });
+test.each(['cache', 'service inventory'] as const)('%s rechecks an unsafe cache after monotonic time despite a backward wall-clock step', async kind => {
+  const path = await root(), file = join(path, 'remote-agents.json');
+  await fs.mkdir(file);
+  vi.useFakeTimers(); vi.setSystemTime(10_000);
+  onTestFinished(() => { vi.useRealTimers(); });
+  const cache = createPaneInventoryCache(path);
+  const inventory = createPaneServiceInventory({ root: path, clock: Date.now, readPage: async () => page });
+  const read = kind === 'cache' ? async () => (await cache.readCache(machine.key)) === null
+    : async () => (await inventory({ ...machine, state: 'disconnected' }, new AbortController().signal)).rows.length === 0;
+  await expect(read()).rejects.toMatchObject({ code: 'unsafe-pane-cache' });
+  await rm(file, { recursive: true });
+  vi.setSystemTime(1000);
+  await vi.advanceTimersByTimeAsync(4999);
+  await expect(read()).rejects.toMatchObject({ code: 'unsafe-pane-cache' });
+  await vi.advanceTimersByTimeAsync(1);
+  await expect(read()).resolves.toBe(true);
+});
 test('an unsafe fallback path is rechecked on the next sweep, not on every request', async ({ onTestFinished }) => {
   const path = await root();
-  if (process.platform !== 'win32') await chmod(path, 0o755);
   // A directory in place of the cache file is unsafe on every supported OS.
   const file = join(path, 'remote-agents.json');
   await fs.mkdir(file);
@@ -60,8 +77,9 @@ test('an unsafe fallback path is rechecked on the next sweep, not on every reque
   await expect(cache.readCache(machine.key)).rejects.toMatchObject({ code: 'unsafe-pane-cache' });
   await expect(cache.retainSources(new Set(), () => false)).rejects.toMatchObject({ code: 'unsafe-pane-cache' });
   expect(lstat.mock.calls.filter(([name]) => name === path)).toHaveLength(1);
+  expect(lstat.mock.calls.filter(([name]) => name === file)).toHaveLength(1);
 
-  await rm(file, { recursive: true }); await chmod(path, 0o700);
+  await rm(file, { recursive: true });
   now += 5000;
   expect(await cache.readCache(machine.key)).toBeNull();
 });

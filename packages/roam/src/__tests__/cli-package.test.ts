@@ -123,6 +123,7 @@ it("uses fixed transfer defaults and permits explicit raises", () => {
   expect(defaults.limits).toEqual({
     chunkBytes: 393_216, replyBytes: 1_048_576, manifestBytes: 524_288,
     targetBatchBytes: 4_194_304, hardBatchBytes: 16_777_216, applyTargetMs: 250,
+    bulkCutoffBytes: 8_388_608, bulkMaxBytes: 536_870_912, bulkApplyRows: 20_000,
     workspaceBytes: 268_435_456, sessionBytes: 1_073_741_824, agentBytes: 268_435_456, stagingBytes: 4_294_967_296,
     fileMs: 30_000, controlMs: 60_000, exportMs: 120_000, importMs: 600_000,
     directMs: 600_000, launchMs: 60_000, readyMs: 60_000, transferMs: 1_800_000,

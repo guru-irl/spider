@@ -157,7 +157,7 @@ describe("ordinary Mac source", () => {
     const result = await runtime.services.setHome({sessionId:sid,destinationMachine:box,force:true,confirmation:`reassign ${sid} to ${box}; source will not run`});
     // Context Stop checks this session's writers. Forced set-home still checks the entire checkout.
     expect(result).toMatchObject({ ok: false, refusal: { code: "session-busy",
-      message: `${message} Close every pi in this checkout, including pi for other sessions.`,
+      message: `${message} Close or /reload each listed pi.`,
       nextStep: "Close these, then rerun set-home --force.",
     } });
     expect(scanLocks).toEqual([process.pid]);

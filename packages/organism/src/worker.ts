@@ -2,6 +2,7 @@ import type { Db, ProjectInfo } from "@spider/db-core";
 import { randomUUID } from "node:crypto";
 import { listActive, waitForEmbedder, type Embedder } from "@spider/memory";
 import { emitLog } from "@spider/subagents";
+import type { TodoReviewOptions } from "@spider/todo";
 import { drainSession, type DrainOpts } from "./drain.js";
 import { applyDigest } from "./apply.js";
 import { loadSkillReviewContext, type SkillReviewOptions } from "./skill-review.js";
@@ -42,6 +43,7 @@ export interface WorkerDeps {
   makeModel: (signal?: AbortSignal, purpose?: "learner" | "skill-curate") => DigestModel | null;
   org: OrganismConfig;
   skillReview?: SkillReviewOptions;
+  todoReview?: TodoReviewOptions;
   curator: CuratorConfig;
   /** Total drain deadline, not a fresh budget for each pass. */
   drainTimeoutMs?: number;
@@ -229,6 +231,7 @@ export class OrganismWorker {
     let calledProvider = false;
     let held = false;
     let suppressReceipt = false;
+    let lostDeferredInput = false;
     let bundle: DigestBundle | undefined;
     let retryStore: DrainRetryStore | undefined;
     const providerPasses: PassName[] = ["runMemoryTodo", "todoMemory", "learning", "consolidation", "reflection"];
@@ -245,6 +248,10 @@ export class OrganismWorker {
     let successfulPasses = 0;
     try {
       retryStore = new DrainRetryStore(worktreeDb);
+      const store = retryStore;
+      const ownsDeferredInput = () => !retryOwner || (
+        store.owns(retryOwner) && (!deferred || store.contains(deferred.bundle))
+      );
       const input = deferred?.bundle ?? drainSession(worktreeDb, sessionId, reason, opts);
       bundle = input;
       report.inputs = {
@@ -361,16 +368,34 @@ export class OrganismWorker {
       merged.summary = consolidated?.summary;
       merged.selfName = consolidated?.selfName;
       const capDropped = Object.values(report.capDroppedByPass ?? {}).reduce((sum, n) => sum + n, 0);
+      const todoReview = this.#deps.todoReview;
+      const reviewTodo = todoReview?.reviewer;
       try {
         Object.assign(summary, await applyDigest(
           { db, globalDb, worktreeDb, scope: "repo", sessionId, skills: new SkillStore(db), project,
             maxSkillProposals: org.maxSkillProposals,
             skillReview: { ...this.#deps.skillReview, signal: controller.signal },
+            todoReview: {
+              ...todoReview,
+              signal: controller.signal,
+              reviewer: reviewTodo && ((...args) => {
+                report.modelCalls++;
+                return reviewTodo(...args);
+              }),
+              assertCanWrite: () => {
+                todoReview?.assertCanWrite?.();
+                if (!ownsDeferredInput()) throw new Error("Deferred drain ownership expired");
+              },
+            },
           },
           merged, { max: org.autoWriteBudget, used: 0 },
         ));
         summary.dropped += capDropped;
       } catch (e) { completed.clear(); summary.dropped += capDropped; fail("apply", e); }
+      if (!ownsDeferredInput()) {
+        lostDeferredInput = held = suppressReceipt = true;
+        return summary;
+      }
       this.#persistConsolidation(sessionId, merged, fail);
       if (org.passes.insights) {
         try { buildLearningGraph(db, globalDb, { persist: true }); }
@@ -404,7 +429,7 @@ export class OrganismWorker {
       }
       Object.assign(report, summary, { finishedAt: Date.now() });
       if (report.errors.length) {
-        report.status = successfulPasses > 0 || summary.memoryStaged + summary.skillsStaged + (summary.skillsQueued ?? 0) + summary.todosAdded > 0
+        report.status = successfulPasses > 0 || summary.memoryStaged + summary.skillsStaged + (summary.skillsQueued ?? 0) + summary.todosAdded + (summary.todosUpdated ?? 0) > 0
           ? "partial" : "failed";
       }
       if (!suppressReceipt) try {
@@ -419,8 +444,10 @@ export class OrganismWorker {
         fail("receipt", e);
         report.status = "failed";
       }
-      this.#lastDrain = structuredClone(report);
-      try { this.#deps.onDrainReport?.(structuredClone(report)); } catch { /* UI is secondary to the durable receipt. */ }
+      if (!lostDeferredInput) {
+        this.#lastDrain = structuredClone(report);
+        try { this.#deps.onDrainReport?.(structuredClone(report)); } catch { /* UI is secondary to the durable receipt. */ }
+      }
     }
   }
 

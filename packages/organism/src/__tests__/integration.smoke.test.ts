@@ -1,8 +1,7 @@
 import { finalSkillBody, newSkillReview } from "./helpers/skill.js";
-import { describe, it, expect, afterEach } from "vitest";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { makeOrgDb } from "./helpers/tmpdb.js";
 import { OrganismWorker } from "../worker.js";
 import { ORGANISM_DEFAULTS } from "../config.js";
 import { CURATOR_DEFAULTS } from "../curator.js";
@@ -13,14 +12,6 @@ import { openDbAt, paths } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
 import type { WorkerDeps } from "../worker.js";
 import type { DigestModel } from "../types.js";
-
-// ---------------------------------------------------------------------------
-// End-to-end Phase-6 smoke: drain → passes → apply → persist, budget cap,
-// curator decay, and learning-graph persistence — all on ONE project DB under
-// `.spider/scratch/` (NEVER /tmp). Multiple passes hit the fake model, so the
-// TOTAL candidate count is non-deterministic; every assertion uses
-// presence/inequality, not exact counts.
-// ---------------------------------------------------------------------------
 
 const DAY = 86_400_000;
 
@@ -35,22 +26,27 @@ const fakeModel: DigestModel = {
             { category: "insight", content: "prefers small PRs", scope: "repo", justification: "Durable repo-specific practice useful to future agents.", evidence: "packages/organism/src/passes/learning.ts:1" },
             { category: "convention", content: "uses PKCE for auth", scope: "repo", justification: "Durable repo-specific practice useful to future agents.", evidence: "packages/organism/src/passes/learning.ts:1" },
           ],
-          todos: [{ text: "ship it" }],
+          todos: [{ text: "Add a regression case for the callback to catch missing state." },
+            { text: "Add a regression case for the callback to catch missing state." }],
           skills: [{ name: "auth-flow", category: "security", body: finalSkillBody("auth-flow", "Use PKCE.") }],
         }),
 };
 
-let ctx: ReturnType<typeof makeOrgDb>;
-const transcripts: string[] = [];
-const globals: { db: Db; path: string }[] = [];
-afterEach(() => {
-  ctx?.cleanup();
-  for (const p of transcripts.splice(0)) rmSync(p, { force: true });
-  for (const { db, path } of globals.splice(0)) {
+function fixture() {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "organism-smoke-"));
+  const db = openDbAt(join(root, "worktree.db"), "worktree");
+  const repoDb = openDbAt(join(root, "repo.db"), "repo");
+  const globalDb = openDbAt(join(root, "global.db"), "global");
+  onTestFinished(() => {
+    globalDb.close();
+    repoDb.close();
     db.close();
-    for (const suffix of ["", "-wal", "-shm"]) rmSync(path + suffix, { force: true });
-  }
-});
+    rmSync(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
+  return { root, db, repoDb, globalDb };
+}
 
 /** Seed one session's activity: run, run_event, tracked event, completed todo. */
 function seedSession(db: Db, sessionId: string): void {
@@ -70,38 +66,28 @@ function seedSession(db: Db, sessionId: string): void {
   ).run(sessionId);
 }
 
-/**
- * Write a stub transcript `.jsonl` UNDER THE SCRATCH DIR (never /tmp) and
- * return its path. A non-empty transcript is REQUIRED to exercise the learning
- * pass (it short-circuits on an empty transcript, and skills are emitted ONLY
- * by the learning pass).
- */
-function writeTranscript(sessionId: string): string {
-  const dir = paths.scratch("worktree", process.cwd());
-  mkdirSync(dir, { recursive: true });
-  const path = join(dir, `transcript-${sessionId}-${crypto.randomUUID()}.jsonl`);
+function writeTranscript(root: string, sessionId: string): string {
+  const path = join(root, `transcript-${sessionId}.jsonl`);
   const lines = [
     { role: "user", content: "the auth flow should use PKCE, please keep PRs small" },
     { role: "assistant", content: "understood — refactoring auth to PKCE now" },
     { role: "user", content: "great, ship it" },
   ];
-  writeFileSync(path, lines.map((l) => JSON.stringify(l)).join("\n"), "utf8");
-  transcripts.push(path);
+  writeFileSync(`${path}.new`, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
+  renameSync(`${path}.new`, path);
   return path;
 }
 
-function makeWorker(repoDb: Db, worktreeDb: Db, overrides?: Partial<WorkerDeps>): OrganismWorker {
-  const path = join(paths.scratch("worktree", process.cwd()), `smoke-global-${crypto.randomUUID()}.db`);
-  const globalDb = openDbAt(path, "global");
-  globals.push({ db: globalDb, path });
+function makeWorker(ctx: ReturnType<typeof fixture>, overrides?: Partial<WorkerDeps>): OrganismWorker {
   return new OrganismWorker({
-    db: repoDb,
-    worktreeDb,
-    globalDb,
+    db: ctx.repoDb,
+    worktreeDb: ctx.db,
+    globalDb: ctx.globalDb,
     project: { projectKey: "k", realPath: process.cwd(), dbPath: "x" } as never,
     getEmbedder: async () => null,
     makeModel: () => fakeModel,
     skillReview: newSkillReview,
+    todoReview: { reviewer: async () => ({ verdict: "add", reason: "New follow-up" }) },
     org: ORGANISM_DEFAULTS,
     curator: CURATOR_DEFAULTS,
     ...overrides,
@@ -110,11 +96,11 @@ function makeWorker(repoDb: Db, worktreeDb: Db, overrides?: Partial<WorkerDeps>)
 
 describe("Phase-6 integration smoke", () => {
   it("(A) drains a session into staged memory + skills and self-names the session", async () => {
-    ctx = makeOrgDb();
+    const ctx = fixture();
     seedSession(ctx.db, "s1");
-    const transcriptPath = writeTranscript("s1");
+    const transcriptPath = writeTranscript(ctx.root, "s1");
 
-    const w = makeWorker(ctx.repoDb, ctx.db);
+    const w = makeWorker(ctx);
     const summary = await w.runDrain("s1", "shutdown", { transcriptPath });
 
     // Staged memory is visible AND fully accounted for by the summary.
@@ -124,25 +110,32 @@ describe("Phase-6 integration smoke", () => {
     // The learning pass staged at least one skill candidate.
     expect(ctx.repoDb.prepare("SELECT count(*) n FROM skill_review_queue").get()).toEqual({ n: 1 });
 
+    expect(summary.todosAdded).toBe(1);
+    expect(ctx.db.prepare("SELECT text FROM todos WHERE session_id='s1' AND done=0").all()).toEqual([
+      { text: "Add a regression case for the callback to catch missing state." },
+    ]);
+
     // Consolidation self-named the session.
     const row = ctx.db.prepare("SELECT name FROM sessions WHERE id = 's1'").get() as { name: string };
     expect(row.name).toBe("auth-refactor");
   });
 
   it("(B) enforces the per-drain auto-write budget (caps writes, counts drops)", async () => {
-    ctx = makeOrgDb();
+    const ctx = fixture();
     seedSession(ctx.db, "s2");
-    const transcriptPath = writeTranscript("s2");
+    const transcriptPath = writeTranscript(ctx.root, "s2");
 
-    const w = makeWorker(ctx.repoDb, ctx.db, { org: { ...ORGANISM_DEFAULTS, autoWriteBudget: 2 } });
+    const w = makeWorker(ctx, { org: { ...ORGANISM_DEFAULTS, autoWriteBudget: 2 } });
     const capped = await w.runDrain("s2", "shutdown", { transcriptPath });
 
     expect(capped.memoryStaged + capped.skillsStaged).toBeLessThanOrEqual(2);
     expect(capped.dropped).toBeGreaterThan(0);
+    expect(capped.todoReviewDropped).toBeUndefined();
+    expect(capped.todosAdded).toBe(1);
   });
 
   it("(C) curator decays idle skills, never touching pinned/protected", async () => {
-    ctx = makeOrgDb();
+    const ctx = fixture();
     const now = Date.now();
     ctx.repoDb
       .prepare(`INSERT INTO skills (name, source, use_count, last_used_at, created_at) VALUES ('fresh40','auto',1,?,?)`)
@@ -161,7 +154,7 @@ describe("Phase-6 integration smoke", () => {
       )
       .run(now - 200 * DAY, now - 200 * DAY);
 
-    const w = makeWorker(ctx.repoDb, ctx.db);
+    const w = makeWorker(ctx);
     const decay = await w.runCurate(now, { force: true });
 
     expect(decay.toStale).toContain("fresh40");
@@ -174,7 +167,7 @@ describe("Phase-6 integration smoke", () => {
   });
 
   it("(D) builds and persists the learning graph as insights rows", () => {
-    ctx = makeOrgDb();
+    const ctx = fixture();
     const store = new SkillStore(ctx.repoDb);
     if (store.get("auth-flow") === undefined) store.upsert({ name: "auth-flow", category: "security" });
     addMemory(ctx.repoDb, "repo", { category: "convention", content: "the auth flow uses PKCE" });
@@ -189,13 +182,13 @@ describe("Phase-6 integration smoke", () => {
   });
 
   it("(E) uses a scratch path under spider dir — never /tmp", () => {
-    ctx = makeOrgDb();
+    const ctx = fixture();
     const scratch = paths.scratch("worktree", process.cwd());
     expect(scratch).not.toContain("/tmp");
     // Test-owned worktree scratch stays under .spider/scratch, not .git/spider.
     expect(scratch).toContain("spider");
 
-    const transcriptPath = writeTranscript("s-scratch");
+    const transcriptPath = writeTranscript(ctx.root, "s-scratch");
     expect(transcriptPath).not.toContain("/tmp");
     expect(transcriptPath.startsWith(scratch)).toBe(true);
   });

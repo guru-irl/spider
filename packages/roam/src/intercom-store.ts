@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { assertTestConfigPath, openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
 import type { Home } from "@spider/db-core/roam/types";
 import {
   addressKey, isMessageReceipt, isRemoteSessionInfo, isSessionAddress, isSessionEndpoint, receiptReleasesPayload, sameAddress,
@@ -106,16 +107,8 @@ function prepareFile(file: string, machineId: string): void {
     const stat = fstatSync(dirFd);
     if (!stat.isDirectory() || !owned(stat)) throw unsafe();
   } finally { closeSync(dirFd); }
-  let fd: number;
-  try { fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600); }
-  catch (error) {
-    if (["ELOOP", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw unsafe();
-    throw error;
-  }
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || !owned(stat) || stat.nlink !== 1) throw unsafe();
-  } finally { closeSync(fd); }
+  const policy = { singleLink: true, unsafe };
+  const target = reserveSqliteFile(file, policy);
   for (const sidecar of [`${file}-wal`, `${file}-shm`]) {
     let stat: ReturnType<typeof lstatSync>;
     try { stat = lstatSync(sidecar); } catch (error) {
@@ -145,12 +138,7 @@ function prepareFile(file: string, machineId: string): void {
       if (!stat.isDirectory() || !owned(stat)) throw unsafe();
       if ((stat.mode & 0o7777) !== 0o700) fchmodSync(directoryFd, 0o700);
     } finally { closeSync(directoryFd); }
-    const fileFd = openSync(file, constants.O_RDWR | constants.O_NOFOLLOW);
-    try {
-      const stat = fstatSync(fileFd);
-      if (!stat.isFile() || !owned(stat) || stat.nlink !== 1) throw unsafe();
-      if ((stat.mode & 0o7777) !== 0o600) fchmodSync(fileFd, 0o600);
-    } finally { closeSync(fileFd); }
+    enforcePrivateSqliteMode(file, target, policy);
   }
 }
 

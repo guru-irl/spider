@@ -21,7 +21,8 @@ it("opening a link to a retained handle leaves its SQLite main lock in place", (
   const file = db.raw.name, { dev, ino } = statSync(file, { bigint: true });
   const streamId = db.prepare("SELECT stream_id FROM roam_meta WHERE id=1").pluck().get() as string;
   expect(mainSharedLockOwner(file)).toBe(process.pid);
-  const linked = openLinkedStore({ globalPath: join(root, "catalog.db"), machine: machineId, redirects: [] },
+  const catalog = { globalPath: join(root, "catalog.db"), machine: machineId, projects: [], repos: [], worktrees: [], redirects: [] };
+  const linked = openLinkedStore(catalog,
     { file, dev: String(dev), ino: String(ino), key: storeKey, streamId, machineId, storage: "native" }, () => db);
   expect(linked.prepare("SELECT store_key FROM roam_meta WHERE id=1").pluck().get()).toBe(storeKey);
   expect(mainSharedLockOwner(file)).toBe(process.pid);

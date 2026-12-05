@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
+import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, type Dirent } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assertTestDbPath, openDb, openDbReadOnly, type Db } from "../db";
@@ -21,6 +21,7 @@ import { exportBatch } from "./export";
 import { canonicalOrigin, repoIdentity } from "./identity";
 import { readRoamMachineRole } from "./machine-role";
 import { associateFolder, isPrivateStorePath, linkVerifiedStore, openLinkedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
+import { enforcePrivateSqliteMode, reserveSqliteFile } from "./sqlite-file";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
 
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }
@@ -47,12 +48,8 @@ function openTarget(globalDb: Db, file: string, scope: Scope, key: StoreKey, ass
   if (!parent.isDirectory() || parent.isSymbolicLink() || realpathSync(directory) !== directory ||
     typeof process.getuid === "function" && parent.uid !== process.getuid()) throw new Error("Unsafe mapping destination");
   chmodSync(directory, 0o700);
-  const fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  try {
-    const target = fstatSync(fd);
-    if (!target.isFile() || typeof process.getuid === "function" && target.uid !== process.getuid()) throw new Error("Unsafe mapping destination");
-    fchmodSync(fd, 0o600);
-  } finally { closeSync(fd); }
+  const policy = { unsafe: () => new Error("Unsafe mapping destination") };
+  enforcePrivateSqliteMode(file, reserveSqliteFile(file, policy), policy);
   const machine = (globalDb.prepare("SELECT machine_id FROM roam_meta WHERE id = 1").get() as { machine_id: string }).machine_id;
   const db = openDb(file);
   try {

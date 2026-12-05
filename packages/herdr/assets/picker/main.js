@@ -233,9 +233,9 @@ export class Picker extends View {
     const rowView = (row, index) => {
       const status = row.kind === 'target' ? row.target.status : null;
       const shape = row.kind === 'space' ? svg(`mods/spider-picker/space-${this.spaceIdentities.get(row.space)?.shape ?? 'triangle'}.svg`).size(14).text_color(t.muted)
-        : row.kind === 'target' ? svg(row.target.kind === 'subagent' ? 'mods/spider-agents/bot.svg' : 'mods/spider-chrome/terminal.svg').size(14).text_color(t.muted)
+        : row.kind === 'target' ? svg(row.target.kind === 'subagent' ? 'mods/spider-agents/bot.svg' : row.target.kind === 'agent' ? 'mods/spider-tabs/spider.svg' : 'mods/spider-chrome/terminal.svg').size(14).text_color(t.muted)
         : div().w(14).text_color(t.muted).child(row.kind === 'new-tab' || row.kind === 'new-space' ? '+' : '');
-      const item = h_flex().id(`pk-${row.id}`).mx(4).px(10).pl(10 + (row.kind === 'target' ? row.depth * 16 : 0)).h(32).rounded(7).gap(8).items_center()
+      const item = h_flex().id(`pk-${row.id}`).mx(4).px(10).pl(10 + (row.kind === 'target' ? row.depth * 16 : 0)).h(32).rounded(0).gap(8).items_center()
         .when(row.id === this.selectedId, element => element.bg(SELECTED))
         .when(row.enabled, element => element.cursor_pointer().hover(style => style.bg(HOVER))
           .on_mouse_move((_event, current) => { this.selectedId = row.id; current.notify(); })
@@ -250,10 +250,10 @@ export class Picker extends View {
       if (row.kind === 'target' && row.target.path) item.child(div().max_w(140).truncate().font_family(mono).font_normal().text_size(10).text_color(t.dim).child(row.target.path));
       if (status === 'blocked') item.child(div().font_family(body).text_size(10.5).font_semibold().text_color(t.blocked).child('needs you'));
       if (status === 'error') item.child(div().font_family(mono).font_normal().text_size(10.5).text_color(t.ansi1).child('error'));
-      if (row.kind === 'target' && row.target.machine) item.child(div().px(5).rounded(999).bg(FAINT).font_family(body).font_normal().text_color(t.dim).text_size(10).child(row.target.machine));
+      if (row.kind === 'target' && row.target.machine) item.child(div().px(5).rounded(0).bg(FAINT).font_family(body).font_normal().text_color(t.dim).text_size(10).child(row.target.machine));
       return fixed ? item.absolute().left(0).right(0).top(tops[index] - this.scroll).bottom(height - tops[index] - heights[index] + this.scroll) : item;
     };
-    return v_flex().id('picker').track_focus(this.handle).w_full().min_h(0).p(18).gap(10).rounded(12).bg(BG).font_family(body).font_normal().text_size(13)
+    return v_flex().id('picker').track_focus(this.handle).w_full().min_h(0).p(18).gap(10).rounded(0).bg(BG).font_family(body).font_normal().text_size(13)
       .on_key_down((event, current) => {
         const key = event.key;
         if (key === 'escape') { void this.close(); current.stop_propagation(); return; }
@@ -263,8 +263,8 @@ export class Picker extends View {
         current.stop_propagation(); current.notify();
       })
       .child(h_flex().items_center().child(div().flex_1().text_size(11.5).font_medium().text_color(t.dim).child('Go to…'))
-        .child(div().id('picker-esc').px(6).py(2).rounded(5).text_size(11).text_color(t.dim).cursor_pointer().hover(style => style.bg(HOVER)).on_click(() => { void this.close(); }).child('Esc')))
-      .child(h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(9).bg(FAINT)
+        .child(div().id('picker-esc').px(6).py(2).rounded(0).text_size(11).text_color(t.dim).cursor_pointer().hover(style => style.bg(HOVER)).on_click(() => { void this.close(); }).child('Esc')))
+      .child(h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(0).bg(FAINT)
         .child(svg('mods/spider-chrome/search.svg').size(15).text_color(t.dim))
         .child(Input.new(this.input).flex_1().h_full().font_family(body).font_normal().text_size(13).text_color(t.foreground)))
       .when(Boolean(this.problem), element => element.child(div().text_size(11).text_color(t.ansi1).child(this.problem)))

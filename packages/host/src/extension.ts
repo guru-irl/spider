@@ -1210,7 +1210,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   const organism = new HostOrganismRuntime(getEmbedder, report => {
     const meaningful = report.status === "failed" || report.status === "partial" ||
-      report.memoryStaged + report.skillsStaged + (report.skillsQueued ?? 0) + report.todosAdded > 0;
+      report.memoryStaged + report.skillsStaged + (report.skillsQueued ?? 0) + report.todosAdded > 0 ||
+      (report.todosUpdated ?? 0) > 0 || (report.todoReviewDropped ?? 0) > 0;
     if (meaningful && ordinaryWorkAllowed()) pi.appendEntry?.("spider.organism", report);
   }, () => piLoadedSkills(pi), sessionId => accounting.factory(sessionId), ordinaryWorkAllowed);
   setForHost(organismRuntimes, organism);

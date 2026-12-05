@@ -6,6 +6,13 @@ import { reviewedAddTodo, type TodoAddOutcome, type TodoReviewOptions } from "..
 import type { TodoProposal } from "../review-verdict";
 import { addTodo, listTodos, toggleTodo } from "../store";
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+
 const local = "11111111-1111-4111-8111-111111111111";
 const text = "Check the manifest";
 const add = { verdict: "add", reason: "new task" };
@@ -30,8 +37,8 @@ function fixture() {
     global.close();
   });
   function gate() {
-    const started = Promise.withResolvers<AbortSignal>();
-    const reply = Promise.withResolvers<unknown>();
+    const started = deferred<AbortSignal>();
+    const reply = deferred<unknown>();
     release.push(() => reply.resolve(add));
     return {
       reviewer: vi.fn((_request, _entries, signal: AbortSignal) => {

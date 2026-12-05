@@ -1,4 +1,5 @@
 import { skillReviewOptions } from "./skill-reviewer";
+import { todoReviewOptions } from "./todo-reviewer";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { openGlobal, openProject, openRepo, type Db, type ProjectInfo } from "@spider/db-core";
 import { openSessionRunDb, resolveSessionRunProject } from "./session-run-db";
@@ -199,6 +200,7 @@ export class HostOrganismRuntime {
       get org() { return readOrganismConfig(config()); },
       get curator() { return readCuratorConfig(config()); },
       get skillReview() { return skillReviewOptions(project, entry.context.modelRegistry, undefined, thisRuntimeLoadedSkills(), thisRuntimeUsage?.(entry.context.sessionId)); },
+      get todoReview() { return todoReviewOptions(project, entry.context.modelRegistry, thisRuntimeUsage?.(entry.context.sessionId)); },
       makeModel: (signal, purpose = "learner") => {
         const current = entry.context;
         const registry = completionRegistry(current.modelRegistry);

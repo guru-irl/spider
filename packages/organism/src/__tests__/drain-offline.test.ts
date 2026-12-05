@@ -12,6 +12,12 @@ import { tmpdir } from "node:os";
 import { readLastDrainReport } from "../diagnostics.js";
 import type { DigestModel, DrainReport } from "../types.js";
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 let databases: { db: Db; repoDb: Db };
 let globalDb: Db;
 let root: string;
@@ -159,9 +165,9 @@ it("lease_lost_while_review_pending", async () => {
   const db = databases.db;
   db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('run','session','worker','done')").run();
   let online = false;
-  const started = Promise.withResolvers<string>();
-  const reply = Promise.withResolvers<typeof addVerdict>();
-  const retried = Promise.withResolvers<DrainReport>();
+  const started = deferred<string>();
+  const reply = deferred<typeof addVerdict>();
+  const retried = deferred<DrainReport>();
   const worker = fixture(async () => {
     if (!online) throw offline();
     return '{"memory":[],"skills":[],"todos":[{"text":"Check the manifest to catch missing files."}]}';

@@ -3,13 +3,22 @@ import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync
 import { syncBuiltinESMExports } from "node:module";
 import { join, relative } from "node:path";
 import { openProject, paths, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
+import { OrganismWorker, readLastDrainReport, type DrainReport } from "@spider/organism";
 import { addTodo, listTodos, toggleTodo } from "@spider/todo";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { HostOrganismRuntime } from "../organism-runtime";
+import { renderOrganismEntry } from "../render-result";
 import { controlConfig } from "../control";
 import spiderExtension from "../extension";
 import type { ToolResult } from "../result";
 import * as activation from "../roam/activation.js";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 const candidateText = "Inspect the manifest\nbefore packaging";
 const existingText = "Check the manifest before packaging";
@@ -19,11 +28,14 @@ const message = (reply: unknown) => ({ stopReason: "stop", content: [{ type: "te
 
 type RequestContext = { systemPrompt?: string; messages: { role: string; content: string }[] };
 type RequestOptions = { signal: AbortSignal; reasoning?: string };
-function registry(reply: () => Promise<ReturnType<typeof message>>) {
-  const model = { provider: "fixture", id: "reviewer", reasoning: true };
+const modelIds = ["reviewer", "digest", "active"] as const;
+type FixtureModel = { provider: string; id: typeof modelIds[number]; reasoning: boolean };
+function registry(reply: (model: FixtureModel, context: RequestContext) => Promise<ReturnType<typeof message>>) {
+  const models = modelIds.map(id => ({ provider: "fixture", id, reasoning: true }));
   return {
-    find: vi.fn((provider: string, id: string) => provider === model.provider && id === model.id ? model : undefined),
-    streamSimple: vi.fn((_model: unknown, _context: RequestContext, _options: RequestOptions) => ({ result: reply })),
+    getAvailable: () => models,
+    find: vi.fn((provider: string, id: string) => models.find(model => provider === model.provider && id === model.id)),
+    streamSimple: vi.fn((model: FixtureModel, _context: RequestContext, _options: RequestOptions) => ({ result: () => reply(model, _context) })),
   };
 }
 
@@ -39,14 +51,17 @@ function fixture() {
   const pending: Promise<unknown>[] = [];
   const release: Array<() => void> = [];
   const close: Array<() => void> = [];
+  const pause: Array<() => Promise<void>> = [];
   onTestFinished(async () => {
     stop.abort();
     for (const resolve of release) resolve();
     await Promise.allSettled(pending);
+    for (const done of pause) await done();
     for (const done of close) done();
     vi.restoreAllMocks();
     syncBuiltinESMExports();
     vi.unstubAllEnvs();
+    vi.useRealTimers();
     setGlobalDbPathForTests(null);
     paths.globalRoot = oldGlobalRoot;
     rmSync(root, { recursive: true, force: true });
@@ -82,21 +97,35 @@ function fixture() {
   function mount(modelRegistry?: ReturnType<typeof registry>) {
     const tools: Record<string, RegisteredTool> = {};
     const context = { cwd, modelRegistry, model: { provider: "fixture", id: "active" }, sessionManager: { getSessionId: () => "current" } };
-    const pi = withPiEvents({ registerTool(tool: RegisteredTool) { tools[tool.name] = tool; }, on() {} });
+    const compactHooks: Array<(event: { branchEntries: [] }, ctx: typeof context) => unknown> = [];
+    const entries: DrainReport[] = [];
+    const published = deferred<DrainReport>();
+    const pi = withPiEvents({
+      registerTool(tool: RegisteredTool) { tools[tool.name] = tool; },
+      on(name: string, hook: typeof compactHooks[number]) {
+        if (name === "session_before_compact") compactHooks.push(hook);
+      },
+      appendEntry(type: string, data: DrainReport) {
+        if (type !== "spider.organism") return;
+        entries.push(data);
+        published.resolve(data);
+      },
+    });
     // Some registration-time settings use process.cwd(), not the tool context.
     const mountCwd = vi.spyOn(process, "cwd").mockReturnValue(cwd);
     try {
       spiderExtension(pi as unknown as Parameters<typeof spiderExtension>[0], { ...hostUnitPorts, bootId: async () => "fixture-boot" });
     } finally { mountCwd.mockRestore(); }
-    return (text: string, signal = stop.signal) => {
+    const runTool = (text: string, signal = stop.signal) => {
       const operation = tools.spider.execute("todo-fixture", { action: "todo", op: "add", text, cwd }, signal, undefined, context) as Promise<ToolResult>;
       pending.push(operation);
       return operation;
     };
+    return Object.assign(runTool, { entries, published: published.promise, compact: () => compactHooks.map(hook => hook({ branchEntries: [] }, context)) });
   }
   function hold() {
-    const started = Promise.withResolvers<void>();
-    const reply = Promise.withResolvers<ReturnType<typeof message>>();
+    const started = deferred<void>();
+    const reply = deferred<ReturnType<typeof message>>();
     release.push(() => reply.resolve(message(add)));
     const modelRegistry = registry(() => { started.resolve(); return reply.promise; });
     return {
@@ -107,7 +136,7 @@ function fixture() {
       ]),
     };
   }
-  return { db, project, mount, hold, stop };
+  return { db, project, mount, hold, stop, release, pause };
 }
 
 it("real_tool_uses_the_authenticated_reviewer", async () => {
@@ -180,4 +209,101 @@ it("ownership_is_rechecked_at_commit", async () => {
   call.reply.resolve(message(add));
   await expect(operation).rejects.toThrow("Session ownership is not available; run /spider roam doctor.");
   expect(listTodos(db, "current")).toEqual([]);
+});
+
+const detail = "Run after the schema update.";
+const learnerCandidate = `${candidateText}. ${detail}`;
+const digest = { memory: [], skills: [], todos: [{ text: learnerCandidate }] };
+const merge = { ...duplicate, verdict: "update", detail, reason: "Adds a prerequisite" };
+
+function learnerFixture() {
+  const f = fixture();
+  for (const pass of ["todoMemory", "learning", "consolidation", "reflection", "insights"]) {
+    controlConfig("set", f.project, `organism.passes.${pass}`, false);
+  }
+  controlConfig("set", f.project, "auxiliary.background_review.model", "fixture/digest");
+  f.db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('r1','current','worker','done')").run();
+  const resolve = vi.spyOn(HostOrganismRuntime.prototype, "fromContext");
+  const drain = vi.spyOn(OrganismWorker.prototype, "runDrain");
+  f.pause.push(async () => {
+    for (const runtime of new Set(resolve.mock.contexts as HostOrganismRuntime[])) {
+      await runtime.pause();
+      runtime.dispose();
+    }
+  });
+  return { ...f, drain };
+}
+
+it("uses separate digest and todo models and does not await the review in compaction", async () => {
+  vi.useFakeTimers();
+  const f = learnerFixture();
+  addTodo(f.db, "other", existingText);
+  const started = deferred<void>();
+  const reply = deferred<ReturnType<typeof message>>();
+  f.release.push(() => reply.resolve(message(merge)));
+  const modelRegistry = registry(async (_model, request) => {
+    if (request.systemPrompt?.includes("memory/todo digest")) return message(digest);
+    started.resolve();
+    return reply.promise;
+  });
+  const host = f.mount(modelRegistry);
+  let compacted = false;
+  const compact = Promise.all(host.compact()).then(() => { compacted = true; });
+  const work = f.drain.mock.results[0]?.value;
+  expect(work).toBeInstanceOf(Promise);
+  await Promise.race([started.promise, work.then(() => { throw new Error("Drain settled before starting the todo reviewer"); })]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(compacted).toBe(true);
+  expect(host.entries).toEqual([]);
+  expect(modelRegistry.streamSimple.mock.calls.map(([model]) => `${model.provider}/${model.id}`)).toEqual(["fixture/digest", "fixture/reviewer"]);
+  const [, request, options] = modelRegistry.streamSimple.mock.calls[1];
+  expect(JSON.parse(request.messages[0].content.split("\nThe data above")[0])).toEqual({
+    candidate: { source: "learner", session_id: "current", text: learnerCandidate },
+    open_entries: [{ session_id: "other", seq: 1, text: existingText }], running_tasks: [],
+  });
+  expect(options.reasoning).toBe("high");
+  reply.resolve(message(merge));
+  await compact;
+  await work;
+  expect(host.entries).toHaveLength(1);
+  const published = await host.published;
+  expect(readLastDrainReport(f.db, "current")).toEqual(published);
+  expect(published).toMatchObject({ status: "completed", modelCalls: 2, todosAdded: 0, todosUpdated: 1 });
+  expect(listTodos(f.db, "other")).toEqual([{ seq: 1, text: `${existingText}\n\n${detail}`, done: false }]);
+  expect(renderOrganismEntry({ data: published }, { expanded: false }, undefined).render(96).join("\n")).toContain("1 todo merged");
+});
+
+it("publishes and renders a drain that only dropped an unreviewed todo", async () => {
+  const f = learnerFixture();
+  controlConfig("set", f.project, "memory.reviewer.enabled", false, "global");
+  const modelRegistry = registry(async () => message(digest));
+  const host = f.mount(modelRegistry);
+  host.compact();
+  const work = f.drain.mock.results[0]?.value;
+  expect(work).toBeInstanceOf(Promise);
+  await work;
+  expect(host.entries).toHaveLength(1);
+  const published = await host.published;
+  expect(published).toMatchObject({ status: "completed", todosAdded: 0, todoReviewDropped: 1 });
+  expect(readLastDrainReport(f.db, "current")).toEqual(published);
+  expect(modelRegistry.streamSimple.mock.calls.map(([model]) => model.id)).toEqual(["digest"]);
+  expect(listTodos(f.db, "current")).toEqual([]);
+  expect(renderOrganismEntry({ data: published }, { expanded: false }, undefined).render(96).join("\n")).toContain("1 todo dropped (no review)");
+  const plural = renderOrganismEntry({ data: { ...published, todosUpdated: 2, todoReviewDropped: 3 } }, { expanded: true }, undefined).render(96).join("\n");
+  expect(plural).toContain("2 todos merged");
+  expect(plural).toContain("3 todos dropped (no review)");
+});
+
+it("skips compaction learning in a child but reviews explicit tool adds", async () => {
+  const f = learnerFixture();
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  const modelRegistry = registry(async () => message(add));
+  const host = f.mount(modelRegistry);
+  await Promise.all(host.compact());
+  expect(f.drain).not.toHaveBeenCalled();
+  expect(modelRegistry.streamSimple).not.toHaveBeenCalled();
+  expect(readLastDrainReport(f.db, "current")).toBeUndefined();
+  const tool = await host(candidateText);
+  expect(tool.details).toMatchObject({ status: "added", text: candidateText });
+  expect(modelRegistry.streamSimple.mock.calls.map(([model]) => model.id)).toEqual(["reviewer"]);
 });

@@ -1054,6 +1054,10 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
       const detail = (text: string) => `${cardDetailIndent()}${t.fg("toolOutput", text)}`;
       if (report) {
         lines[0] += t.fg("toolOutput", ` · ${report.memoryStaged} memories · ${report.skillsQueued === undefined && report.skillsStaged > 0 ? `${report.skillsStaged} skills staged` : `${report.skillsQueued ?? 0} skills queued`} · ${report.todosAdded} todos`);
+        const merged = report.todosUpdated ?? 0;
+        const dropped = report.todoReviewDropped ?? 0;
+        if (merged > 0) lines.push(detail(`${merged} todo${merged === 1 ? "" : "s"} merged`));
+        if (dropped > 0) lines.push(detail(`${dropped} todo${dropped === 1 ? "" : "s"} dropped (no review)`));
         if (report.skipReason) lines.push(detail(report.skipReason));
         const errors = options?.expanded ? report.errors : report.errors.slice(0, 1);
         for (const error of errors) lines.push(detail(`${error.phase}: ${error.message}`));

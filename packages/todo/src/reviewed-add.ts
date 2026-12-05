@@ -38,9 +38,10 @@ async function callReviewer(
   const ms = typeof timeoutMs === "number" && Number.isInteger(timeoutMs) && timeoutMs >= 1_000 && timeoutMs <= 120_000
     ? timeoutMs : 45_000;
   const controller = new AbortController();
-  const cancelled = Promise.withResolvers<ReviewerReply>();
+  let resolveCancellation!: (reply: ReviewerReply) => void;
+  const cancelled = new Promise<ReviewerReply>(resolve => { resolveCancellation = resolve; });
   const cancel = (reason: ReviewSkipped) => {
-    cancelled.resolve({ ok: false, reason });
+    resolveCancellation({ ok: false, reason });
     controller.abort();
   };
   const onAbort = () => cancel("aborted");
@@ -55,7 +56,7 @@ async function callReviewer(
     }
   };
   try {
-    return await Promise.race([cancelled.promise, invoke()]);
+    return await Promise.race([cancelled, invoke()]);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", onAbort);

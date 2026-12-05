@@ -9,6 +9,12 @@ import { CURATOR_DEFAULTS } from "../curator.js";
 import { readLastDrainReport } from "../diagnostics.js";
 import { OrganismWorker } from "../worker.js";
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 const verdict = { verdict: "add", reason: "New follow-up" };
 
 function fixture(reviewer: TodoReviewer, child = false, output = Promise.resolve(JSON.stringify({
@@ -42,9 +48,9 @@ function fixture(reviewer: TodoReviewer, child = false, output = Promise.resolve
 }
 
 it("review_uses_remaining_drain_budget", async () => {
-  const digest = Promise.withResolvers<string>();
-  const started = Promise.withResolvers<AbortSignal>();
-  const reply = Promise.withResolvers<typeof verdict>();
+  const digest = deferred<string>();
+  const started = deferred<AbortSignal>();
+  const reply = deferred<typeof verdict>();
   const reviewer = vi.fn<TodoReviewer>(async (_request, _entries, signal) => {
     started.resolve(signal);
     return reply.promise;

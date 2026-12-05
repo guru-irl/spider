@@ -194,13 +194,19 @@ export class HostOrganismRuntime {
     entry.context = { ...context, project };
     const thisRuntimeLoadedSkills = () => this.getLoadedSkills?.() ?? [];
     const thisRuntimeUsage = this.usage;
+    const thisRuntimeAdmitted = this.admitted;
     const deps: WorkerDeps = {
       db, worktreeDb, globalDb, project, getEmbedder: this.getEmbedder,
       onDrainReport: this.onDrainReport,
       get org() { return readOrganismConfig(config()); },
       get curator() { return readCuratorConfig(config()); },
       get skillReview() { return skillReviewOptions(project, entry.context.modelRegistry, undefined, thisRuntimeLoadedSkills(), thisRuntimeUsage?.(entry.context.sessionId)); },
-      get todoReview() { return todoReviewOptions(project, entry.context.modelRegistry, thisRuntimeUsage?.(entry.context.sessionId)); },
+      get todoReview() { return {
+        ...todoReviewOptions(project, entry.context.modelRegistry, thisRuntimeUsage?.(entry.context.sessionId)),
+        assertCanWrite: () => {
+          if (!thisRuntimeAdmitted()) throw new Error("Session ownership is not available; run /spider roam doctor.");
+        },
+      }; },
       makeModel: (signal, purpose = "learner") => {
         const current = entry.context;
         const registry = completionRegistry(current.modelRegistry);

@@ -14,16 +14,19 @@ let ctx: ReturnType<typeof makeOrgDb>;
 afterEach(() => ctx?.cleanup());
 
 function todoFixture() {
-  const root = mkdtempSync(join(tmpdir(), "learner-todos-"));
-  const db = openDbAt(join(root, "worktree.db"), "worktree");
-  const repoDb = openDbAt(join(root, "repo.db"), "repo");
-  const unrelated = openDbAt(join(root, "unrelated.db"), "worktree");
+  let root: string | undefined;
+  const close: Array<() => void> = [];
   onTestFinished(() => {
-    db.close();
-    repoDb.close();
-    unrelated.close();
-    rmSync(root, { recursive: true, force: true });
+    for (const done of close.reverse()) done();
+    if (root) rmSync(root, { recursive: true, force: true });
   });
+  root = mkdtempSync(join(tmpdir(), "learner-todos-"));
+  const db = openDbAt(join(root, "worktree.db"), "worktree");
+  close.push(() => db.close());
+  const repoDb = openDbAt(join(root, "repo.db"), "repo");
+  close.push(() => repoDb.close());
+  const unrelated = openDbAt(join(root, "unrelated.db"), "worktree");
+  close.push(() => unrelated.close());
   return { db, repoDb, unrelated };
 }
 
@@ -99,6 +102,21 @@ describe("applyDigest (fail-closed + budget)", () => {
     ]);
     expect(listTodos(db, "s2")).toEqual([expect.objectContaining({ seq: 1, text: `${other}\n\n${detail}`, done: false })]);
     expect(listTodos(unrelated, "s1")).toEqual([expect.objectContaining({ seq: 1, text: followup, done: false })]);
+  });
+
+  it("counts an oversized merge as a duplicate without changing the row", async () => {
+    const { db, repoDb } = todoFixture();
+    const detail = "Validate trailers";
+    const prefix = "Check manifest ";
+    const original = prefix + "x".repeat(2000 - detail.length - 1 - prefix.length);
+    addTodo(db, "s2", original);
+    const summary = await applyDigest({ ...deps(repoDb, db), todoReview: {
+      reviewer: async () => ({ verdict: "update", session_id: "s2", seq: 1, detail, reason: "Adds a detail" }),
+    } }, digest(`Inspect manifest. ${detail}`), { max: 0, used: 0 });
+    expect(summary).toMatchObject({ todosAdded: 0, rejected: 1, dropped: 0 });
+    expect(summary.todosUpdated ?? 0).toBe(0);
+    expect(listTodos(db, "s1")).toEqual([]);
+    expect(listTodos(db, "s2")).toEqual([{ seq: 1, text: original, done: false }]);
   });
 
   it("drops an unreviewed proposal without a write", async () => {

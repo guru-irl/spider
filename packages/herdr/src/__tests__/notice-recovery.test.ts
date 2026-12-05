@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { SessionManager, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { it, expect, vi, afterEach, onTestFinished } from 'vitest';
 import { spawn } from 'node:child_process';
 import { appendFile, open, writeFile } from 'node:fs/promises';
@@ -153,6 +153,45 @@ it.each(['stock', 'windowed', 'unreadable'])('drains notices against the old act
   expect(branch).toHaveBeenCalledTimes(mode === 'stock' ? 3 : 0);
   expect(full).not.toHaveBeenCalled();
   if (mode !== 'stock') expect(bodies).toEqual(mode === 'windowed' ? [saved, sibling, saved] : [saved]);
+});
+
+it('observes a path notice whose physical ordinal precedes its parent', async () => {
+  const identity = vi.spyOn(handoff, 'prepareJobRecovery').mockImplementation(async journal => {
+    const previous = journal.writer;
+    journal.writer = { pid: process.pid, startIdentity: 'fixture-writer', shutdown: null };
+    return previous !== undefined;
+  });
+  onTestFinished(() => { identity.mockRestore(); });
+  const h = await monitorFixture(), submitted = deferred<JobNotice>();
+  const first = h.monitor({ notifier: notice => submitted.resolve(notice) });
+  const job = await first.start(program, h.owner, on, { background: true });
+  await first.detach(job.id); h.complete(job.address);
+  const notice = await submitted.promise;
+  await first.shutdown('reload');
+  const store = createJobStore(h.f.root, h.owner.sessionId), journal = await store.read();
+  journal.jobs[0].notice = 'pending'; journal.jobs[0].noticeDelivered = false;
+  await store.write(journal);
+  const rows: SessionEntry[] = [
+    { type: 'custom_message', id: 'forward-notice', parentId: 'old-leaf', timestamp: '2026-10-04T12:00:00Z',
+      customType: notice.customType, content: notice.content, display: notice.display, details: notice.details },
+    { type: 'custom', id: 'old-leaf', parentId: null, timestamp: '2026-10-04T12:00:00Z', customType: 'root' },
+  ];
+  let leaf = 'old-leaf';
+  const bodies: string[] = [], hooks = new Map<string, Function>();
+  const manager = { ...windowedHistory(() => rows, () => leaf, { readBody: row => bodies.push(row.id) }),
+    getSessionId: () => h.owner.sessionId };
+  let bound: JobMonitor | null = null;
+  const registration = registerHerdrJobs({
+    on(name: string, handler: Function) { hooks.set(name, handler); return () => {}; }, sendMessage() {},
+  } as never, { currentOwner: () => h.owner, monitorOptions: () => h.options, jobIdsForToolResult: () => [],
+    bind: value => { bound = value; }, noticeHistory: sessionHistory });
+  cleanup(() => registration.dispose());
+  await hooks.get('session_start')!({}, { sessionManager: manager });
+  expect(bodies).toEqual([]);
+  leaf = 'forward-notice';
+  await bound!.reconcile();
+  expect(bodies).toEqual(['forward-notice']);
+  expect((await store.read()).jobs[0]).toMatchObject({ notice: 'observed', noticeObservedGeneration: h.owner.generation });
 });
 
 it('activates and launches new work while a saved-notice read is blocked', async () => {

@@ -11,7 +11,7 @@ type JobNoticeHistory = { kind: 'stock' } | { kind: 'unknown' } | {
   kind: 'windowed';
   entries<T>(query: NoticePath & { select: readonly [{ type: 'custom_message'; customType: 'spider.job_done' }] },
     consume: (entries: Iterable<SessionEntry>) => T): NoticeRead<T>;
-  metadata<T>(query: NoticePath, consume: (entries: Iterable<{ id: string }>) => T): NoticeRead<T>;
+  metadata<T>(query: NoticePath, consume: (entries: Iterable<{ id: string; ordinal: number }>) => T): NoticeRead<T>;
   ordinal(id: string): NoticeRead<number | undefined>;
 };
 function requireNoticeHistory<T>(read: NoticeRead<T>): T {
@@ -57,13 +57,19 @@ function observeJobMessages(ctx: ExtensionContext, generation: Owner['generation
       if (previous && previousLeaf != null && leaf !== null) {
         const ordinal = requireNoticeHistory(history.ordinal(previousLeaf));
         if (ordinal !== undefined) {
-          // The leaf can change on a plain append or on navigation. Reuse the
-          // known prefix only when metadata proves the old leaf is an ancestor.
-          const extendsPrevious = requireNoticeHistory(history.metadata({ ...path, fromOrdinal: ordinal }, entries => {
-            for (const entry of entries) if (entry.id === previousLeaf) return true;
-            return false;
+          // A path may include forward parent references, so its descendants
+          // can have earlier physical ordinals than the cached leaf.
+          const canExtend = requireNoticeHistory(history.metadata(path, entries => {
+            let seen = false, ascending = true;
+            for (const entry of entries) {
+              if (entry.id === previousLeaf) {
+                seen = true;
+                if (ordinal === 0) return true; // No descendant can have an earlier physical ordinal.
+              } else if (seen && entry.ordinal <= ordinal) ascending = false;
+            }
+            return seen && ascending;
           }));
-          if (extendsPrevious) suffix = { fromOrdinal: ordinal + 1, prefix: previous.ids };
+          if (canExtend) suffix = { fromOrdinal: ordinal + 1, prefix: previous.ids };
         }
       }
       const added = requireNoticeHistory(history.entries({ ...path, fromOrdinal: suffix?.fromOrdinal,

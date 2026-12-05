@@ -2,7 +2,7 @@
 
 Spider includes code, assets, and skills from the following projects.
 Context-mode uses Elastic License 2.0, and the modified Herdr excerpts use Apache-2.0. Marked includes a BSD-3-Clause notice.
-The remaining upstreams use MIT.
+Lucide Icons uses ISC and includes icons from Feather under MIT. The remaining upstreams use MIT.
 
 ## README image fonts
 
@@ -26,6 +26,10 @@ The remaining upstreams use MIT.
 ### Material Symbols Sharp
 
 The SVGs in `packages/herdr/assets/sharp` are Material Symbols Sharp by Google, licensed under Apache License 2.0. The source is <https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/web>. The license is in [licenses/herdr-apache-2.0.txt](licenses/herdr-apache-2.0.txt).
+
+### Lucide Icons
+
+The Herdr space icon picker includes 200 outline icons from [Lucide Icons 1.81.0](https://www.npmjs.com/package/lucide-static/v/1.81.0). The [upstream license](packages/herdr/assets/space-icons/LICENSE-LUCIDE.txt) ships with the SVGs and includes the ISC license and Feather MIT notice. Spider removes the SVG comments and CSS classes. To regenerate the assets, run `node scripts/vendor-space-icons.mjs --source <extracted-package-dir>` with the extracted `lucide-static@1.81.0` package.
 
 ### Herdr built-in mod excerpts
 

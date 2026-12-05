@@ -24,6 +24,7 @@ export interface PresentedAuxiliaryOptions extends AuxiliaryPaneOptions {
 export interface PresentedAuxiliaryPanes extends AuxiliaryPaneActor {
   openPresented(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, request: PaneAcquireOptions): Promise<PaneReservation | null>;
   tick(): Promise<void>;
+  hasDisplays(): boolean;
   forgetSources(excluded: (owner: Owner, target: PaneTarget | null) => boolean): void;
 }
 interface Display {
@@ -114,7 +115,7 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
     return ticking;
   };
   const timer = setInterval(() => { void tick(); }, DISPLAY_RENEWAL_MS); timer.unref();
-  return { ...actor, openPresented, tick, forgetSources,
+  return { ...actor, openPresented, tick, hasDisplays: () => !disposed && displays.size > 0, forgetSources,
     async release(reservation) {
       const display = [...displays.values()].find(display => display.reservation === reservation);
       if (display) await retire(display); else await actor.release(reservation);

@@ -62,7 +62,7 @@ export function filterInventoryConsoles(rows: readonly PaneAgentRow[], includes:
   return changed ? filtered : rows;
 }
 /** The root is the private herdr/panes directory, not the placement authority. */
-export function createPaneInventoryCache(root: string): Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> & {
+export function createPaneInventoryCache(root: string, clock: () => number = Date.now): Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> & {
   retainSources(keys: ReadonlySet<string>, includesConsole: (console: PaneConsoleRow) => boolean): Promise<void>;
 } {
   const file = join(root, 'remote-agents.json');
@@ -77,10 +77,22 @@ export function createPaneInventoryCache(root: string): Pick<PaneInventoryPorts,
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     return true;
   };
+  let blocked: { error: unknown; until: number } | undefined;
+  async function checked<T>(work: () => Promise<T>): Promise<T> {
+    if (blocked && clock() < blocked.until) throw blocked.error;
+    blocked = undefined;
+    try { return await work(); }
+    catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (['EACCES', 'EPERM', 'EROFS', 'ELOOP', 'ENOTDIR', 'unsafe-pane-cache', 'unsafe-state-path'].includes(code ?? ''))
+        blocked = { error, until: clock() + 5000 };
+      throw error;
+    }
+  }
+  const load = async (): Promise<Cache | null> => await inspect() ? parseCache(await readPrivateJson(file)) : null;
   return {
-    async readCache(key) { if (!await inspect()) return null; return parseCache(await readPrivateJson(file))[key] ?? null; },
-    async retainSources(keys, includesConsole) {
-      if (!await inspect()) return;
+    readCache: key => checked(async () => (await load())?.[key] ?? null),
+    retainSources: (keys, includesConsole) => checked(async () => {
       const filter = (machines: Cache) => {
         let changed = false;
         for (const [key, entry] of Object.entries(machines)) {
@@ -90,23 +102,30 @@ export function createPaneInventoryCache(root: string): Pick<PaneInventoryPorts,
         }
         return changed;
       };
-      if (!filter(parseCache(await readPrivateJson(file)))) return;
+      const current = await load();
+      if (!current || !filter(current)) return;
       await withProcessLock(root, 'remote-agents', async () => {
-        await inspect();
-        const machines = parseCache(await readPrivateJson(file));
-        if (filter(machines)) await writePrivateJson(file, { version: 1, machines });
+        const machines = await load();
+        if (machines && filter(machines)) await writePrivateJson(file, { version: 1, machines });
       });
-    },
-    async writeCache(key, page, updatedAt) {
-      const checked = parseCachedSnapshot(page);
-      if (key !== checked.machineKey || updatedAt !== checked.updatedAt) throw new HerdrError('invalid-pane-cache', 'Inventory cache identity differs');
-      await privateDirectory(root); await inspect();
+    }),
+    writeCache: (key, page, updatedAt) => checked(async () => {
+      const next = parseCachedSnapshot(page);
+      if (key !== next.machineKey || updatedAt !== next.updatedAt) throw new HerdrError('invalid-pane-cache', 'Inventory cache identity differs');
+      const rows = JSON.stringify(next.rows);
+      const matches = (current: RemoteInventorySnapshot | undefined) => current && current.coreId === next.coreId && JSON.stringify(current.rows) === rows;
+      const current = await load();
+      // A new observation time is useful in memory for move readiness. The stale
+      // fallback on disk needs a new revision only when the observed facts change.
+      if (matches(current?.[key]?.page)) return;
+      if (!current) await privateDirectory(root);
       await withProcessLock(root, 'remote-agents', async () => {
-        await inspect();
-        const machines = parseCache(await readPrivateJson(file)); machines[key] = { updatedAt, page: checked };
+        const machines = (await load()) ?? parseCache(null);
+        if (matches(machines[key]?.page)) return;
+        machines[key] = { updatedAt, page: next };
         await writePrivateJson(file, { version: 1, machines });
       });
-    },
+    }),
   };
 }
 /** Service pages have already been projected to the configured machine key. */
@@ -114,8 +133,8 @@ export function createPaneServiceInventory(options: {
   root: string;
   readPage(machine: MachineChoice, signal: AbortSignal, cursor?: string | null): Promise<PaneInventoryPage>;
   clock(): number;
-}): (machine: MachineChoice, signal: AbortSignal) => Promise<RemoteInventorySnapshot> {
-  const ports: PaneInventoryPorts = { ...createPaneInventoryCache(options.root), clock: options.clock,
+}, cache = createPaneInventoryCache(options.root, options.clock)): (machine: MachineChoice, signal: AbortSignal) => Promise<RemoteInventorySnapshot> {
+  const ports: PaneInventoryPorts = { ...cache, clock: options.clock,
     async readPage(machine, cursor, signal) {
       const page = parsePaneInventoryPage(await options.readPage(machine, signal!, cursor));
       if (page.rows.some(row => row.machineKey !== machine.key && row.machineKey !== machine.coreId)) throw new HerdrError('invalid-pane-inventory', 'Inventory source identity changed');

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, test, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createPanePlacementStore } from '../../../herdr/src/panes/store.js';
 import { parsePaneTarget, parsePlacementState } from '../../../herdr/src/panes/codec.js';
 import { confirmPresentationClose } from '../../../herdr/src/panes/lifecycle.js';
 import { projectPanePresentations } from '../../../herdr/assets/shared/presentations.js';
@@ -61,6 +65,20 @@ const replacement = { ...row, sessionId: 'session-2' as never, generation: 'gen-
 const presentation = (): PanePresentation => ({ id: 'existing', revision: 4, mode: 'native', role: 'agent', target, proxy: null,
   slot: { space: 's1', tab: 'tb1', pane: 'p1' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null } as PanePresentation);
 
+test('two unchanged native registrations need only one placement read and keep their revisions', async ({ onTestFinished }) => {
+  const root = await mkdtemp(join(tmpdir(), 'pane-registrations-'));
+  onTestFinished(() => rm(root, { force: true, recursive: true }));
+  const store = createPanePlacementStore(join(root, 'roam', 'placement'));
+  const nextTarget = parsePaneTarget({ ...replacement.target, terminalId: 't2', address: 'core-mac/t2' });
+  const second = { ...replacement, target: nextTarget, owner: { ...replacement.owner, terminal: { ...replacement.owner.terminal, terminalId: nextTarget.terminalId, address: nextTarget.address } } };
+  const existing = [presentation(), { ...presentation(), id: 'existing-2', target: nextTarget }];
+  await store.update(state => ({ ...state, presentations: existing }));
+  const read = vi.spyOn(store, 'read'), nativePlacement = fixture().nativePlacement;
+  await reconcilePaneRegistrations({ store, nativePlacement, localCoreId: 'core-mac', rows: [row, second] });
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(nativePlacement).not.toHaveBeenCalled();
+  expect((await store.read()).presentations).toEqual(existing);
+});
 test('a replacement session takes over the same pane and bumps its revision', async () => {
   const p = presentation(), f = fixture({ ...empty(), presentations: [p] });
   await reconcilePaneRegistrations({ ...f, localCoreId: 'core-mac', rows: [replacement] });

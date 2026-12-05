@@ -536,8 +536,8 @@ export function createPaneRuntime(input: {
         return facts;
       } finally { clearTimeout(timer); }
     },
-    renewLeases: async () => { await auxiliary?.tick(); }, appCapabilities: capabilities,
-    subscribe: changed => { const stream = hc.events(); return stream.subscribe(() => changed()); },
+    renewLeases: async () => { await auxiliary?.tick(); }, hasLeaseWork: () => auxiliary?.hasDisplays() ?? false, appCapabilities: capabilities,
+    subscribe: changed => hc.events().subscribe(changed),
     schedule: (tick, ms) => { const timer = setInterval(tick, ms); timer.unref(); return () => clearInterval(timer); },
     async dispatch(value, beforeLaunch, privateInventory) {
       if (!app) return refused('view-on-mac');

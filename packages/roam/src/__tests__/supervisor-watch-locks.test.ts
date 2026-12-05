@@ -31,7 +31,7 @@ it("disposing a supervisor subscription leaves the catalog's SQLite main lock in
   expect(mainSharedLockOwner(file)).toBe(process.pid);
 });
 
-it("uses named SQLite changes and replacements as hints without opening a file watcher", () => {
+it("re-reads after watch registration and for SQLite notices without watching the file", async () => {
   const fixture = createReplica("global", "00000000-0000-4000-8000-000000000001");
   type Notice = (event: string, name: string | null) => void;
   const watchers: { path: string; notice: Notice; close: () => void }[] = [];
@@ -45,21 +45,28 @@ it("uses named SQLite changes and replacements as hints without opening a file w
   onTestFinished(() => {
     try { stop?.(); } finally { watch.mockRestore(); syncBuiltinESMExports(); fixture.close(); }
   });
-  const file = fixture.db.raw.name, name = basename(file), wake = vi.fn();
+  const file = fixture.db.raw.name, name = basename(file);
+  const read = vi.fn(() => fixture.db.prepare("SELECT value FROM watch_state").get());
+  fixture.db.raw.exec("CREATE TABLE watch_state(value INTEGER); INSERT INTO watch_state VALUES (0)");
   const unsubscribe = vi.fn(), dispose = vi.fn();
-  stop = createSupervisorEvents(file, idleCore(unsubscribe, dispose)).subscribe(wake);
+  stop = createSupervisorEvents(file, idleCore(unsubscribe, dispose)).subscribe(read);
+  fixture.db.raw.exec("UPDATE watch_state SET value = 1");
+  await setImmediate();
+  expect(read).toHaveBeenCalledOnce();
+  expect(read).toHaveReturnedWith({ value: 1 });
+  read.mockClear();
   expect(watchers.map(watcher => watcher.path)).toEqual([dirname(file)]);
   const [folder] = watchers;
   folder.notice("change", "not-the-database");
-  expect(wake).not.toHaveBeenCalled();
+  expect(read).not.toHaveBeenCalled();
   folder.notice("change", `${name}-wal`);
   folder.notice("rename", name);
   folder.notice("change", null);
-  expect(wake).toHaveBeenCalledTimes(3);
+  expect(read).toHaveBeenCalledTimes(3);
   expect(watchers).toHaveLength(1);
   stop(); stop = undefined;
   folder.notice("change", name);
-  expect(wake).toHaveBeenCalledTimes(3);
+  expect(read).toHaveBeenCalledTimes(3);
   expect(folder.close).toHaveBeenCalledOnce();
   expect(unsubscribe).toHaveBeenCalledOnce();
   expect(dispose).toHaveBeenCalledOnce();

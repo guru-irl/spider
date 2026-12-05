@@ -628,6 +628,8 @@ export interface SessionInstallPorts {
   preserveBody?: boolean;
   limits?: Readonly<Limits>;
   ownership(): Promise<Probe>;
+  /** Optional generation proof before replacing an original, not on exact install replay. */
+  verifyPrior?(file: string): void;
   withBothLocks<T>(sessionId: string, fn: () => Promise<T>): Promise<T>;
 }
 
@@ -650,6 +652,7 @@ export async function installSession(manifest: SessionManifest, target: string, 
         ports.journal.record(moveId, "session-install-complete", { file: target, sha256: manifest.sha256 });
         return;
       }
+      ports.verifyPrior?.(target);
       const length = prior.manifest.size - prior.headerBytes;
       if (length > (ports.preserveBody ? scan.manifest.size : scan.lastLineStart) - scan.headerBytes ||
           digestRange(manifest.file, scan.headerBytes, scan.headerBytes + length) !== prior.manifest.historySha256) {
@@ -660,6 +663,7 @@ export async function installSession(manifest: SessionManifest, target: string, 
       ensureBackup(target, backup, prior.manifest);
       ports.journal.record(moveId, "session-backup-complete", { file: backup, sha256: prior.manifest.sha256 });
     }
+    if (!targetStat && ports.verifyPrior) invalid("parked destination disappeared");
     const temporary = join(directory, `.${randomUUID()}.session-part`);
     try {
       copyVerified(manifest.file, temporary, manifest.size, manifest.sha256);
@@ -669,6 +673,7 @@ export async function installSession(manifest: SessionManifest, target: string, 
       const current = existingRegular(target);
       if (prior) {
         if (!current) invalid("prior destination disappeared");
+        ports.verifyPrior?.(target);
         const checked = scanSession(target, manifest.sessionId, undefined, ports.limits);
         if (checked.manifest.size !== prior.manifest.size || checked.manifest.sha256 !== prior.manifest.sha256) {
           invalid("prior destination changed");

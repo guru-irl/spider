@@ -5,10 +5,9 @@ import { drainSession } from "../drain.js";
 import { registerOrganism } from "../index.js";
 import { ORGANISM_DEFAULTS } from "../config.js";
 import { CURATOR_DEFAULTS } from "../curator.js";
-import { openDbAt, type Db } from "@spider/db-core";
+import { openDbAt, paths, type Db } from "@spider/db-core";
 import { join } from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { readLastDrainReport } from "../diagnostics.js";
 import type { DigestModel, DrainReport } from "../types.js";
 
@@ -25,7 +24,9 @@ const workers: OrganismWorker[] = [];
 beforeEach(() => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-  root = mkdtempSync(join(tmpdir(), "drain-offline-"));
+  const scratch = paths.scratch("worktree", process.cwd());
+  mkdirSync(scratch, { recursive: true });
+  root = mkdtempSync(join(scratch, "drain-offline-"));
   databases = { db: openDbAt(join(root, "worktree.db"), "worktree"), repoDb: openDbAt(join(root, "repo.db"), "repo") };
   globalDb = openDbAt(join(root, "global.db"), "global");
   databases.db.prepare("INSERT INTO sessions(id,started_at) VALUES ('session',1)").run();

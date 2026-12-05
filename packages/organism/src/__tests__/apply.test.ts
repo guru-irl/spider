@@ -1,6 +1,5 @@
-import { openDbAt } from "@spider/db-core";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { openDbAt, paths } from "@spider/db-core";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { finalSkillBody } from "./helpers/skill.js";
 import { describe, it, expect, afterEach, onTestFinished } from "vitest";
@@ -20,7 +19,9 @@ function todoFixture() {
     for (const done of close.reverse()) done();
     if (root) rmSync(root, { recursive: true, force: true });
   });
-  root = mkdtempSync(join(tmpdir(), "learner-todos-"));
+  const scratch = paths.scratch("worktree", process.cwd());
+  mkdirSync(scratch, { recursive: true });
+  root = mkdtempSync(join(scratch, "learner-todos-"));
   const db = openDbAt(join(root, "worktree.db"), "worktree");
   close.push(() => db.close());
   const repoDb = openDbAt(join(root, "repo.db"), "repo");

@@ -1,8 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { openDbAt } from "@spider/db-core";
+import { openDbAt, paths } from "@spider/db-core";
 import { listTodos, type TodoReviewer } from "@spider/todo";
 import { ORGANISM_DEFAULTS } from "../config.js";
 import { CURATOR_DEFAULTS } from "../curator.js";
@@ -34,7 +33,9 @@ function fixture(reviewer: TodoReviewer, child = false, output = Promise.resolve
   });
   vi.stubEnv("PI_SUBAGENT_CHILD", child ? "1" : "0");
   vi.useFakeTimers();
-  root = mkdtempSync(join(tmpdir(), "todo-review-drain-"));
+  const scratch = paths.scratch("worktree", process.cwd());
+  mkdirSync(scratch, { recursive: true });
+  root = mkdtempSync(join(scratch, "todo-review-drain-"));
   const worktreeDb = openDbAt(join(root, "worktree.db"), "worktree");
   close.push(() => worktreeDb.close());
   const db = openDbAt(join(root, "repo.db"), "repo");

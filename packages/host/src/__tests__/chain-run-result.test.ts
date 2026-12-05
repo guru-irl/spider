@@ -227,10 +227,18 @@ it("stops the sequential chain after a child fails", async () => {
 it("returns the failed first row when the child cannot launch", async () => {
   const f = fixture();
   const handler = makeRunHandler({ spawner: () => { throw new Error("fixture launch refused"); } });
-  const result = await handler({ chain: [{ name: "build", task: "Build" }, { name: "check", task: "Must not start" }] }, f.ctx);
+  const chain = [{ name: "build", task: "Build" }, { name: "check", task: "Must not start" }, { agent: "scout" }, {}];
+  const result = await handler({ chain }, f.ctx);
   const row = f.store.listForSession(f.sessionId)[0];
   expect(result.details.runs?.[0]).toMatchObject({ id: row.id, name: "build", status: "failed" });
+  expect(result.details.runs).toHaveLength(1);
+  expect(result.content).toContain("not started");
+  expect(result.content).toContain("later steps not started: check, scout, worker");
   expect(result.content).toContain(`build — ${row.id} (failed)`);
+  const card = renderSpiderResult({ details: result.details, content: [{ type: "text", text: result.content }] }, {}, {},
+    { args: { action: "run", chain } }).render(120).join("\n");
+  expect(card).not.toContain("check");
+  expect(card).not.toContain("pending");
   expect(f.store.listForSession(f.sessionId)).toHaveLength(1);
 });
 

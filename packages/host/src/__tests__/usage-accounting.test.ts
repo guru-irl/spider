@@ -104,7 +104,11 @@ it.each(["readable", "cold read fails", "incomplete API"] as const)("dedupes a w
     expect(marker()).toEqual({ n: 0 });
     expect(usageModels()).toEqual(["one"]);
     unreadable = false;
-    Object.assign(session, history, { iterateHistory });
+    if (state === "incomplete API") {
+      // A Pi upgrade opens a new manager; a manager's API does not change in place.
+      accounting.activate({ sessionManager: { ...history, iterateHistory,
+        getSessionId: session.getSessionId.bind(session), appendUsage: session.appendUsage.bind(session) } });
+    }
     accounting.reportRun(db, runs.get(id)!);
   }
   expect(marker()).toEqual({ n: 1 });

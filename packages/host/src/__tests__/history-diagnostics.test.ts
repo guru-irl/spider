@@ -1,0 +1,30 @@
+import { SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { expect, it, onTestFinished, vi } from "vitest";
+import * as history from "../session-history.js";
+import { backgroundWarning } from "../warnings/index.js";
+
+it("reports the missing Pi history methods once for each session", () => {
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => void>();
+  const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => void) => handlers.set(name, handler) };
+  history.registerHistoryDiagnostics(pi as never, (ctx, text) => backgroundWarning(ctx, text, "history"));
+  const start = handlers.get("session_start");
+  expect(start).toBeDefined();
+  expect(() => handlers.get("session_shutdown")?.({ reason: "quit" }, undefined as never)).not.toThrow();
+  const manager = SessionManager.inMemory(process.cwd());
+  Object.assign(manager, { getEntryOrdinal: () => undefined });
+  const notify = vi.fn();
+  const ctx = { mode: "rpc", hasUI: true, sessionManager: manager, ui: { notify } } as unknown as ExtensionContext;
+  const contexts = [ctx];
+  onTestFinished(() => { for (const context of contexts) handlers.get("session_shutdown")?.({ reason: "quit" }, context); });
+  start!({ reason: "startup" }, ctx);
+  start!({ reason: "reload" }, ctx);
+  expect(notify).toHaveBeenCalledOnce();
+  expect(notify).toHaveBeenCalledWith(expect.stringContaining("iterateHistory"), "warning");
+  expect(notify).toHaveBeenCalledWith(expect.stringContaining("getUsageRecords"), "warning");
+  expect(notify.mock.calls[0][0]).not.toContain("getEntryOrdinal");
+  const next = SessionManager.inMemory(process.cwd());
+  Object.assign(next, { getEntryOrdinal: () => undefined });
+  contexts.push({ ...ctx, sessionManager: next });
+  start!({ reason: "startup" }, contexts[1]);
+  expect(notify).toHaveBeenCalledTimes(2);
+});

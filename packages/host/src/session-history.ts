@@ -1,4 +1,4 @@
-import type { CompactionEntry, ExtensionContext, SessionEntry, SessionMessageEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
+import type { CompactionEntry, ExtensionAPI, ExtensionContext, SessionEntry, SessionMessageEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
 
 type HistoryManager = ExtensionContext["sessionManager"];
 // An explicit event, even an invalid one, must never select the live leaf.
@@ -75,6 +75,39 @@ interface WindowedHistory {
 // cursor, not a signal that the manager has the new history API.
 const narrowMethods = ["getContextBranch", "getBranchSelections", "getSessionAccounting", "getUsageRecords",
   "getEntryOrdinal", "getEntryIdAt", "iterateHistory", "iterateHistoryMetadata"] as const;
+const classifications = new WeakMap<object, "stock" | "windowed" | "unknown">();
+
+/** Name incomplete Pi capabilities for the session's background warning. */
+export function missingHistoryMethods(manager: object): readonly string[] {
+  try {
+    const candidate = manager as Partial<Record<typeof narrowMethods[number] | "getEntryCount", unknown>>;
+    return ["getEntryCount", ...narrowMethods].filter(method => typeof candidate[method as keyof typeof candidate] !== "function");
+  } catch { return ["capability check failed"]; }
+}
+
+const diagnosticKey = Symbol.for("spider.history-diagnostics.v1");
+const diagnosticHost = globalThis as typeof globalThis & { [diagnosticKey]?: Set<string> };
+const warnedSessions = diagnosticHost[diagnosticKey] ??= new Set<string>();
+
+export function registerHistoryDiagnostics(pi: Pick<ExtensionAPI, "on">, report: (ctx: ExtensionContext, text: string) => void): void {
+  let activeId: string | undefined;
+  pi.on("session_start", (_event, ctx) => {
+    const manager = ctx?.sessionManager;
+    if (!manager || sessionHistory(manager).kind !== "unknown") return;
+    const id = manager.getSessionId();
+    activeId = id;
+    if (!id || warnedSessions.has(id)) return;
+    warnedSessions.add(id);
+    const missing = missingHistoryMethods(manager);
+    report(ctx, `Session history is unavailable. Missing Pi methods: ${missing.join(", ") || "capability check failed"}. Reopen the session after updating Pi.`);
+  });
+  pi.on("session_shutdown", (event, ctx) => {
+    if (event?.reason === "reload") return;
+    const id = ctx?.sessionManager?.getSessionId?.() ?? activeId;
+    if (id) warnedSessions.delete(id);
+    activeId = undefined;
+  });
+}
 
 // The installed Pi declarations are intentionally stock. Keep the structural
 // compatibility check and the patched method signatures at this boundary.
@@ -136,14 +169,20 @@ function latestCompaction(manager: NarrowManager, snapshot?: CompactionSnapshot)
 
 /** Only stock callers may take their original full-history fallback. */
 export function sessionHistory(manager: object): { kind: "stock" } | UnknownHistory | WindowedHistory {
-  const support = attempt(() => {
-    if (!narrowMethods.some(method => method in manager)) return "stock";
-    const candidate = manager as Partial<Record<typeof narrowMethods[number] | "getEntryCount", unknown>>;
-    return (typeof candidate.getEntryCount === "function" && narrowMethods.every(method => typeof candidate[method] === "function"))
-      ? "windowed" : "unknown";
-  });
-  if (support.kind === "unknown" || support.value === "unknown") return { kind: "unknown" };
-  if (support.value === "stock") return { kind: "stock" };
+  if ((typeof manager !== "object" && typeof manager !== "function") || manager === null) return { kind: "unknown" };
+  let kind = classifications.get(manager);
+  if (!kind) {
+    const support = attempt(() => {
+      if (!narrowMethods.some(method => method in manager)) return "stock";
+      const candidate = manager as Partial<Record<typeof narrowMethods[number] | "getEntryCount", unknown>>;
+      return (typeof candidate.getEntryCount === "function" && narrowMethods.every(method => typeof candidate[method] === "function"))
+        ? "windowed" : "unknown";
+    });
+    kind = support.kind === "known" ? support.value : "unknown";
+    classifications.set(manager, kind);
+  }
+  if (kind === "unknown") return { kind: "unknown" };
+  if (kind === "stock") return { kind: "stock" };
   const narrow = manager as NarrowManager;
   return {
     kind: "windowed",
@@ -188,10 +227,15 @@ export function latestCustomEntry(
     return { on: { leafId } };
   });
   if (scope.kind === "unknown") return scope;
-  return history.entries({ ...scope.value, select: [{ type: "custom", customType }],
-  }, rows => {
-    let latest: CustomEntry | undefined;
-    for (const entry of rows) if (match(entry)) latest = entry;
-    return latest;
+  const ids = history.metadata({ ...scope.value, select: [{ type: "custom", customType }] }, rows => Array.from(rows, row => row.id));
+  if (ids.kind === "unknown") return ids;
+  return attempt(() => {
+    for (let i = ids.value.length - 1; i >= 0; i--) {
+      const id = ids.value[i]!;
+      const entry = (manager as NarrowManager).getEntry(id);
+      if (!entry || entry.id !== id || entry.type !== "custom" || entry.customType !== customType) throw Error("Indexed custom entry is unavailable");
+      if (matches(entry)) return entry;
+    }
+    return undefined;
   });
 }

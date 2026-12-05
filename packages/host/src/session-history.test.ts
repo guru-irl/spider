@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { latestCustomEntry, sessionHistory } from "./session-history.js";
 import { billedAssistant, billingTime, windowedHistory } from "./__tests__/fixtures/windowed-session.js";
 
@@ -8,6 +8,20 @@ const customRow = (id: string, parentId: string, customType: string): SessionEnt
   ({ type: "custom", id, parentId, customType, timestamp: billingTime });
 
 describe("session history adapter", () => {
+  it("classifies the installed Pi session manager as stock", () => {
+    expect(sessionHistory(SessionManager.inMemory(process.cwd()))).toEqual({ kind: "stock" });
+  });
+
+  it("classifies each manager once without retaining entry objects", () => {
+    let probes = 0;
+    const manager = new Proxy({}, { has(target, key) { probes++; return Reflect.has(target, key); } });
+    expect(sessionHistory(manager)).toEqual({ kind: "stock" });
+    const initialProbes = probes;
+    expect(initialProbes).toBeGreaterThan(0);
+    expect(sessionHistory(manager)).toEqual({ kind: "stock" });
+    expect(probes).toBe(initialProbes);
+  });
+
   it("distinguishes stock from an incomplete history API without reading either", () => {
     const getEntries = vi.fn(() => []);
     const getEntryCount = vi.fn(() => 0); // Also present at runtime on stock Pi.
@@ -36,6 +50,31 @@ describe("session history adapter", () => {
     expect(history.ordinal("missing")).toEqual({ kind: "known", value: undefined });
   });
 
+  it("normalizes token-only usage into immutable zero-cost facts", () => {
+    const row = billedAssistant("legacy", null, 125);
+    Reflect.deleteProperty(row.message.usage, "cost");
+    Object.assign(row.message.usage, { irrelevant: "discard me" });
+    const manager = windowedHistory(() => [row], () => row.id);
+    const facts = Array.from(manager.getUsageRecords());
+    expect(facts).toHaveLength(1);
+    expect(facts[0]?.usage).toEqual({ input: 125, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 125,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+    expect(Object.isFrozen(facts[0])).toBe(true);
+    expect(Object.isFrozen(facts[0]?.usage)).toBe(true);
+    expect(Object.isFrozen(facts[0]?.usage.cost)).toBe(true);
+  });
+
+  it.each([
+    { type: "not-a-type" },
+    { type: "usage", role: "assistant" },
+    { type: "message", customType: "notice" },
+  ])("rejects invalid selectors like Pi: %j", selector => {
+    const manager = windowedHistory(() => [], () => null);
+    const query = { select: [selector] } as never;
+    expect(() => manager.iterateHistory(query)).toThrow("Invalid history selector");
+    expect(() => manager.iterateHistoryMetadata(query)).toThrow("Invalid history selector");
+  });
+
   it("reports unknown after a cold iterator fails mid-scan rather than returning partial evidence", () => {
     const row = customRow("old", "root", "notice");
     const manager = windowedHistory(() => [row], () => row.id);
@@ -51,7 +90,7 @@ describe("session history adapter", () => {
     expect(getEntries).not.toHaveBeenCalled();
   });
 
-  it("selects the latest custom snapshot only after completing its scoped read", () => {
+  it("reads only the newest matching custom snapshot body, falling back when needed", () => {
     const old = customRow("old", "root", "setting");
     const latest = customRow("latest", "root", "setting");
     const rows = [billedAssistant("root", null, 10), old, latest, customRow("unrelated", "latest", "different")];
@@ -67,7 +106,11 @@ describe("session history adapter", () => {
     fail = true;
     expect(read()).toEqual({ kind: "unknown" });
     expect(latestCustomEntry(manager, "setting", loadStock, undefined, () => manager.getLeafId())).toEqual({ kind: "known", value: old });
-    expect(bodies).toEqual(["old", "latest", "old", "latest", "old"]);
+    expect(bodies).toEqual(["latest", "latest", "old"]);
+    fail = false;
+    bodies.length = 0;
+    expect(latestCustomEntry(manager, "setting", loadStock, entry => entry.id === "old")).toEqual({ kind: "known", value: old });
+    expect(bodies).toEqual(["latest", "old"]);
     expect(loadStock).not.toHaveBeenCalled();
   });
 

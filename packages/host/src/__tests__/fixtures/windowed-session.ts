@@ -17,18 +17,29 @@ export function billedAssistant(id: string, parentId: string | null, input: numb
     stopReason: "stop", usage: billedTokens(input) } };
 }
 
+function copyUsage(raw: Usage): SessionUsageFact["usage"] {
+  const { input, output, cacheRead, cacheWrite, totalTokens, reasoning, cacheWrite1h } = raw;
+  const cost = (raw as Omit<Usage, "cost"> & { cost?: Partial<Usage["cost"]> }).cost;
+  return Object.freeze({ input, output, cacheRead, cacheWrite, totalTokens,
+    ...(reasoning === undefined ? {} : { reasoning }), ...(cacheWrite1h === undefined ? {} : { cacheWrite1h }),
+    cost: Object.freeze({ input: cost?.input ?? 0, output: cost?.output ?? 0, cacheRead: cost?.cacheRead ?? 0,
+      cacheWrite: cost?.cacheWrite ?? 0, total: cost?.total ?? 0,
+      ...(cost?.totalFromProvider === undefined ? {} : { totalFromProvider: cost.totalFromProvider }) }),
+  });
+}
+
 function usageFact(row: SessionEntry, ordinal: number): SessionUsageFact | undefined {
   const base = { ordinal, entryId: row.id, timestamp: row.timestamp };
   if (row.type === "message") {
     const message = row.message;
-    if (message.role === "assistant" && message.usage?.cost) return { ...base, source: "assistant",
-      provider: message.provider, model: message.model, responseModel: message.responseModel,
-      messageTimestamp: message.timestamp, usage: structuredClone(message.usage) };
-    if (message.role === "toolResult" && message.usage?.cost) return { ...base, source: "toolResult", usage: structuredClone(message.usage) };
-  } else if (row.type === "usage" && row.usage?.cost) {
-    return { ...base, source: "usage", provider: row.provider, model: row.model, kind: row.kind, usage: structuredClone(row.usage) };
-  } else if ((row.type === "compaction" || row.type === "branch_summary") && row.usage?.cost) {
-    return { ...base, source: row.type, usage: structuredClone(row.usage) };
+    if (message.role === "assistant" && message.usage) return Object.freeze({ ...base, source: "assistant",
+      provider: message.provider, model: message.model, ...(message.responseModel === undefined ? {} : { responseModel: message.responseModel }),
+      messageTimestamp: message.timestamp, usage: copyUsage(message.usage) });
+    if (message.role === "toolResult" && message.usage) return Object.freeze({ ...base, source: "toolResult", usage: copyUsage(message.usage) });
+  } else if (row.type === "usage" && row.usage) {
+    return Object.freeze({ ...base, source: "usage", provider: row.provider, model: row.model, kind: row.kind, usage: copyUsage(row.usage) });
+  } else if ((row.type === "compaction" || row.type === "branch_summary") && row.usage) {
+    return Object.freeze({ ...base, source: row.type, usage: copyUsage(row.usage) });
   }
   return undefined;
 }
@@ -59,6 +70,12 @@ export function windowedHistory(readRows: () => readonly SessionEntry[], getLeaf
   function select(query: SessionHistoryQuery = {}) {
     const { on, fromOrdinal = 0, select } = query;
     if (!Number.isSafeInteger(fromOrdinal) || fromOrdinal < 0) throw Error("Invalid history fromOrdinal");
+    const entryTypes = new Set(["message", "thinking_level_change", "model_change", "usage", "compaction", "branch_summary",
+      "custom", "custom_message", "context_edit", "label", "session_info"]);
+    for (const { type, role, customType } of select ?? []) {
+      if (!entryTypes.has(type) || (role !== undefined && type !== "message") ||
+          (customType !== undefined && type !== "custom" && type !== "custom_message")) throw Error(`Invalid history selector for ${type}`);
+    }
     const physical = readRows().map((row, ordinal) => {
       const { id, type, parentId, timestamp } = row;
       const metadata: SessionHistoryMetadata = { ordinal, id, type, parentId, timestamp };

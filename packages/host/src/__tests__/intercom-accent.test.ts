@@ -55,7 +55,7 @@ it.each(["stock", "windowed", "reset", "unreadable"])("restores the last active-
   if (mode !== "stock") Object.assign(manager, windowedHistory(readRows, getLeaf, { readBody: body }));
   expect(sessionAccent(manager)?.hex).toBe(mode === "reset" ? "#82aaff" : mode === "unreadable" ? undefined : "#8be9fd");
   expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
-  if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual([root, last]);
+  if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual([last]);
 });
 
 it("draws an own-session card after Pi ends the session and retires its context", async () => {

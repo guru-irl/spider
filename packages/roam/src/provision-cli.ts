@@ -24,6 +24,7 @@ import { assertProvisionPeerActive, enrollmentPeer, persistProvisionPeer, prepar
 import { createProvisionAliasLock } from "./provision-lock";
 import { createProductionProvisionPorts, installFreshPeer, setProvisionParticipation } from "./production-provision";
 import { legacyPairRefusal, provision, provisionSelectionDigest } from "./provision";
+import { provisionLookDigest, readProvisionLook } from "./provision-look";
 import { inventory } from "./inventory";
 import manifest from "../../../package.json";
 import { isExactPiVersion, RELEASE_ENTRIES } from "./release-request";
@@ -41,7 +42,7 @@ declare global {
 interface ConsentRequest { operationId: string; target: string; machineId: string; hubMachineId: string;
   files: readonly { path: string; size: number; mode: number }[]; releaseHash: string; providers?: readonly string[]; selectionDigest?: string;
   settingsFingerprint?: string | null; settingsKeys?: readonly string[]; useDestinationAuth?: boolean; replaceCorePin?: boolean; allowRunningPi?: true; firstBoxContext?: string;
-  peerOverrides?: OrdinaryPeerOverrides }
+  peerOverrides?: OrdinaryPeerOverrides; lookDigest?: string }
 interface ConsentPorts { tty: boolean; yes: boolean; consent: string | null; consentedProviders?: readonly string[];
   actor: string; now(): number; ask(text: string): Promise<string>; recordConsent?(record: () => void): Promise<void> }
 function consentOperation(request: ConsentRequest) {
@@ -51,6 +52,7 @@ function consentOperation(request: ConsentRequest) {
   return { id: request.operationId, kind: "provision-cli", machineId: request.machineId, expectedEpoch: null,
     args: { target: request.target, hubMachineId: request.hubMachineId, files: request.files.map(row => ({ ...row })), releaseHash: request.releaseHash, providers, ...(request.useDestinationAuth ? { useDestinationAuth: true } : {}), ...(request.replaceCorePin ? { replaceCorePin: true } : {}), ...(request.allowRunningPi ? { allowRunningPi: true } : {}),
       ...(request.selectionDigest ? { selectionDigest: request.selectionDigest } : {}),
+      ...(request.lookDigest ? { lookDigest: request.lookDigest } : {}),
       ...(request.firstBoxContext ? { firstBoxContext: request.firstBoxContext } : {}),
       ...(request.peerOverrides ? { peerOverrides: { ...request.peerOverrides } } : {}) } };
 }
@@ -544,6 +546,9 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       operationId = enrollment.operationId;
     }
     const agentRoot = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+    const { look, warnings } = readProvisionLook({ agentRoot, globalRoot: input.root, maximum: config.limits.agentBytes });
+    const lookDigest = provisionLookDigest(look);
+    for (const warning of warnings) io.out(`${warning}\n`);
     let size: number | undefined;
     if (!input.useDestinationAuth) {
       let auth: Buffer | null;
@@ -556,15 +561,15 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       }
       finally { auth.fill(0); }
     }
-    // Destination-managed authentication also leaves all agent files on the destination.
-    // Any selected file can contain credentials, so do not inspect hub selections in this mode.
-    const selected = input.useDestinationAuth ? [] : ["settings.json", "models.json", "keybindings.json", "themes", "AGENTS.md"].filter(name => {
+    // Other selected files can contain credentials. The look is independent of
+    // that selection and uses the same checks in both authentication modes.
+    const selected = input.useDestinationAuth ? [] : ["settings.json", "models.json", "keybindings.json", "AGENTS.md"].filter(name => {
       if (name === "settings.json" && input.noSettings) return false;
       try { lstatSync(join(agentRoot, name)); return true; }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
     });
     if (!input.useDestinationAuth) selected.push(...(input.skills ?? []).map(name => `skills/${name}`));
-    const prepared = prepareSelectedFiles({ sourceRoot: agentRoot, selected, maxBytes: config.limits.agentBytes });
+    const prepared = prepareSelectedFiles({ sourceRoot: agentRoot, selected, maxBytes: config.limits.agentBytes, omitTheme: true });
     const selectedFiles = describeSelectedFiles(prepared), selectionDigest = provisionSelectionDigest(prepared);
     const providers = [...new Set([...(input.useDestinationAuth ? [] : ["github-copilot"]), ...prepared.providers])].sort();
     for (const file of prepared.credentialFiles) file.bytes.fill(0);
@@ -626,12 +631,12 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     const agentDir = peer.agentDir ?? posix.join(home, ".pi", "agent");
     const destination = { home, agentDir, npmPrefix, supervisor };
     const contextDigest = createHash("sha256").update(JSON.stringify({ peer, destination, hubMachineId: config.machineId,
-      agentRoot, limits: config.limits, coreUnit: peer.coreUnit, ...(enrollment ? { core: enrollment.core } : {}), ...(input.replaceCorePin ? { replaceCorePin: true } : {}) })).digest("hex");
+      agentRoot, limits: config.limits, coreUnit: peer.coreUnit, ...(enrollment ? { core: enrollment.core } : {}), ...(input.replaceCorePin ? { replaceCorePin: true } : {}), lookDigest })).digest("hex");
     const files = [...(size === undefined ? [] : [{ path: "auth.json", size, mode: 0o600 }]), ...selectedFiles];
     io.out(`Operation: ${operationId}\nRelease SHA-256: ${pinned.sha256}\n`);
     for (const file of files) io.out(`Selected ${safe(file.path)}: ${file.size} bytes, mode ${file.mode.toString(8)}. Destination: ${safe(posix.join(agentDir, file.path))}\n`);
     const request: ConsentRequest = { operationId, target: peer.alias, machineId: peer.machineId, hubMachineId: config.machineId, files, releaseHash: pinned.sha256, providers, selectionDigest, useDestinationAuth: input.useDestinationAuth, replaceCorePin: input.replaceCorePin, allowRunningPi: input.allowRunningPi,
-      ...(enrollment ? { firstBoxContext: contextDigest } : {}), ...(hasOverrides ? { peerOverrides: overrides } : {}) };
+      ...(enrollment ? { firstBoxContext: contextDigest } : { lookDigest }), ...(hasOverrides ? { peerOverrides: overrides } : {}) };
     // An abandon can win before consent, including before either row begins.
     // Check the reservation and begin under the same short lock as abandon.
     const savedEnrollment = enrollment;
@@ -725,9 +730,9 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       async resources() { throw new Error("Local resource probes are not used for provisioning"); }, async bootId() { throw new Error("Local boot probes are not used for provisioning"); },
     });
     const result = enrollment ? await installFreshPeer({ reservation: enrollment, releaseHash: pinned.sha256,
-      expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports)
+      expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest, look }, ports)
       : await provision({ operation: { id: installOperationId, kind: "provision", machineId: peer.machineId, expectedEpoch: null, args: {} },
-      peer, selected, replaceCorePin: input.replaceCorePin, allowRunningPi: input.allowRunningPi, includeAuth: !input.useDestinationAuth, requireDestinationAuth: input.useDestinationAuth, confirmedProviders: providers, expectedAuthBytes: size, expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest }, ports);
+      peer, selected, replaceCorePin: input.replaceCorePin, allowRunningPi: input.allowRunningPi, includeAuth: !input.useDestinationAuth, requireDestinationAuth: input.useDestinationAuth, confirmedProviders: providers, expectedAuthBytes: size, expectedFiles: selectedFiles, expectedSelectionDigest: selectionDigest, look }, ports);
     const lostReservation = savedEnrollment && result.code !== 0 && configurationEvidence(() =>
       !equal(openPeerReservations(input.root).get(alias), savedEnrollment));
     if (lostReservation) throw new Error("provision-enrollment-conflict");
@@ -748,6 +753,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       reportDestinationEnable(peer.alias, io.err);
     }
     if (result.reason === "pi-in-use") reportPiInUse(peer.alias, io.err);
+    if (result.reason === "invalid-destination-settings") io.err("Destination Pi settings.json is not a JSON object. Left it unchanged.\n");
     if (result.reason === "core-pin-check-unavailable") io.err("Cannot inspect the hub configuration or global store. Run spider roam doctor on the hub before retrying.\n");
     if (result.reason === "legacy-pair-present" || result.reason === "legacy-pair-unverified" || result.reason.startsWith("legacy-pair-unverified-")) reportLegacyPairRefusal(result.reason, io.err);
     if (result.reason === "destination-permissions-unsafe" && result.repairCommand) {

@@ -10,6 +10,7 @@ import { isMachineId } from "./machine-id";
 import { isProvisionAction, isProvisionCause } from "./provision-remote-script";
 import { doctorPeer } from "./resource-doctor";
 import { isExactPiVersion } from "./release-request";
+import { provisionLookDigest } from "./provision-look";
 import { describeSelectedFiles, prepareSelectedFiles, readPrivateBytes, selectedSettingsDigests, SelectedFilesError } from "./selected-files";
 import type { PreparedFiles, SelectedFileMetadata } from "./selected-files";
 import { destinationPermissionPath, isPermissionTighteningCount, permissionRepairCommand, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, agentModeRefusal } from "./provision-permissions";
@@ -143,7 +144,9 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     }
     if (agentDirectory.status === "custom") return result(operationId, 1, peer.agentDir ? "agent-directory-mismatch" : "custom-agent-directory-unsupported", null);
     if (agentDirectory.status !== "default") return result(operationId, 3, "agent-directory-unverified", null);
-    const selected = prepareSelectedFiles({ sourceRoot: ports.source.agentRoot, selected: input.selected, maxBytes: ports.limits.agentBytes });
+    const look = input.look, lookDigest = provisionLookDigest(look), installLook = ports.transfer.installLook;
+    if (lookDigest && !installLook) throw new Error("invalid-provision-request");
+    const selected = prepareSelectedFiles({ sourceRoot: ports.source.agentRoot, selected: input.selected, maxBytes: ports.limits.agentBytes, omitTheme: look !== undefined });
     credentialFiles = selected.credentialFiles;
     if (input.expectedFiles !== undefined && JSON.stringify(describeSelectedFiles(selected)) !== JSON.stringify(input.expectedFiles) ||
         input.expectedSelectionDigest !== undefined && provisionSelectionDigest(selected) !== input.expectedSelectionDigest) throw new Error("selected-files-changed");
@@ -189,7 +192,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     const files = selectedFileDigests(selected);
     const digest = createHash("sha256").update(JSON.stringify({ peer, core: agentDirectory.core, selected: [...input.selected].sort(), files,
       includeAuth: input.includeAuth, ...(input.replaceCorePin ? { replaceCorePin: true } : {}), ...(input.allowRunningPi ? { allowRunningPi: true } : {}), requireDestinationAuth: input.requireDestinationAuth, selectedAuthSize, expectedAuthBytes: input.expectedAuthBytes, expectedFiles: input.expectedFiles, expectedSelectionDigest: input.expectedSelectionDigest, providers: [...input.confirmedProviders].sort(), piProviders: [...ports.source.piProviders].sort(), source: ports.source,
-      destination: ports.destination, release: ports.release, limits: ports.limits, coreUnit })).digest("hex");
+      destination: ports.destination, release: ports.release, limits: ports.limits, coreUnit, lookDigest })).digest("hex");
     const operation = { ...input.operation, args: { requestDigest: digest } };
     const prior = ports.beginInstall ? await ports.beginInstall(operation) : ports.journal.begin(operation);
     if (prior.kind === "done") {
@@ -285,6 +288,12 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     switchState = "unconfirmed";
     await ports.transfer.switchover(peer, operationId);
     switchState = "confirmed";
+    // The intercom switchover may reconcile its own settings.json writes on
+    // retry. Apply the theme after that step, before publishing the box.
+    if (look && lookDigest && installLook) {
+      const warnings = await installLook(peer, look);
+      if (warnings.length) await ports.report(warnings.map(reason => ({ severity: "warning", repairCommand: null, reason })));
+    }
     await ports.persistPeer(peer);
     const diagnostics = await doctorPeer(peer, ports);
     await ports.report(diagnostics);

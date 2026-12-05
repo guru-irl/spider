@@ -30,6 +30,8 @@ check pass. Archive work requires separate approval.
 
 `spider roam enroll` and `spider roam upgrade` report `legacy-pair-present` when they find old pair state and `legacy-pair-unverified` when they cannot verify the destination. They do not restart pair units. Follow the retirement steps above and recheck both endpoints before retrying.
 
+Enrollment and upgrades carry the hub's Pi theme and Spider `ui.*` settings in every authentication mode.
+
 ## Inspect every affected machine
 
 1. Keep the Mac and affected peers reachable. Keep a copy of the pre-cut

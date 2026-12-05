@@ -324,12 +324,12 @@ it("previews and records the fixed selection and exact selected Copilot auth byt
   const f = fixture(), agent = join(f.root, "agent"); mkdirSync(agent, { mode: 0o700 });
   const copilot = { type: "oauth", access: "selected-fixture", refresh: "refresh-fixture" };
   writeFileSync(join(agent, "auth.json"), JSON.stringify({ "github-copilot": copilot, other: { key: "other-fixture".repeat(20) } }), { mode: 0o600 });
-  writeFileSync(join(agent, "settings.json"), JSON.stringify({ theme: "fixture" }), { mode: 0o600 });
+  writeFileSync(join(agent, "settings.json"), JSON.stringify({ theme: "fixture", defaultModel: "model" }), { mode: 0o600 });
   writeFileSync(join(agent, "models.json"), '{"providers":{}}', { mode: 0o600 });
   writeFileSync(join(agent, "keybindings.json"), "{}", { mode: 0o600 });
   writeFileSync(join(agent, "AGENTS.md"), "fixture instructions\n", { mode: 0o600 });
   for (const dir of ["themes", "skills/fixture", "skills/unselected", "extensions"]) mkdirSync(join(agent, dir), { recursive: true, mode: 0o700 });
-  writeFileSync(join(agent, "themes/fixture.css"), "fixture theme\n", { mode: 0o600 });
+  writeFileSync(join(agent, "themes/fixture.json"), '{"name":"ignore-this-theme"}', { mode: 0o600 });
   writeFileSync(join(agent, "skills/fixture/SKILL.md"), "fixture skill\n", { mode: 0o600 });
   writeFileSync(join(agent, "extensions/fixture.ts"), "fixture extension\n", { mode: 0o600 });
   writeFileSync(join(agent, "extensions/unselected.ts"), "not selected\n", { mode: 0o600 });
@@ -340,13 +340,12 @@ it("previews and records the fixed selection and exact selected Copilot auth byt
   vi.stubEnv("PI_CODING_AGENT_DIR", agent); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
   vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
   vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue({ transport: {} } as never);
-  let expectedByTransfer: number | undefined, selectedByTransfer: readonly string[] = [], expectedFiles: unknown;
+  let expectedByTransfer: number | undefined, selectedByTransfer: readonly string[] = [], expectedFiles: unknown, look: unknown;
   vi.spyOn(provisionModule, "provision").mockImplementation(async (request, ports) => {
-    const details = request as typeof request & { expectedAuthBytes?: number; expectedFiles?: unknown };
-    expectedByTransfer = details.expectedAuthBytes; selectedByTransfer = request.selected; expectedFiles = details.expectedFiles;
+    expectedByTransfer = request.expectedAuthBytes; selectedByTransfer = request.selected; expectedFiles = request.expectedFiles; look = request.look;
     await ports.present({ target: request.peer.alias, machineId: request.peer.machineId, inventory: healthyInventory(),
       destinations: { ...ports.destination, globalRoot: request.peer.globalRoot, pi: request.peer.pi },
-      selectedFiles: [], settingsKeys: ["theme"], settingsFingerprint: "a".repeat(64), providers: request.confirmedProviders, warnings: [] });
+      selectedFiles: [], settingsKeys: ["defaultModel"], settingsFingerprint: "a".repeat(64), providers: request.confirmedProviders, warnings: [] });
     await ports.confirm(request.peer.alias, request.confirmedProviders);
     return { code: 0, reason: "installed", operationId: request.operation.id, home: null, epoch: null, repairCommand: null, value: { hostingReady: true, permissionTightenings: 0 } };
   });
@@ -357,24 +356,25 @@ it("previews and records the fixed selection and exact selected Copilot auth byt
   expect(output).toContain("without changing the box's roaming service");
   expect(output).toContain(`Selected auth.json: ${size} bytes, mode 600.`);
   expect(output).not.toContain("selected-fixture"); expect(output).not.toContain("other-fixture");
-  expect(output).not.toContain("fixture instructions"); expect(output).not.toContain("fixture theme"); expect(errors).toBe("");
+  expect(output).not.toContain("fixture instructions"); expect(output).not.toContain("ignore-this-theme");
+  expect(output).toMatch(/matching name/); expect(errors).toBe("");
   const metadata = [
     { path: "AGENTS.md", size: Buffer.byteLength("fixture instructions\n"), mode: 0o600 },
     { path: "keybindings.json", size: 2, mode: 0o600 },
     { path: "models.json", size: Buffer.byteLength('{"providers":{}}'), mode: 0o600 },
-    { path: "settings.json", size: Buffer.byteLength('{\n  "theme": "fixture"\n}\n'), mode: 0o600 },
-    { path: "themes/fixture.css", size: Buffer.byteLength("fixture theme\n"), mode: 0o600 },
+    { path: "settings.json", size: Buffer.byteLength('{\n  "defaultModel": "model"\n}\n'), mode: 0o600 },
   ];
   for (const file of metadata) {
     expect(output).toContain(`Selected ${file.path}: ${file.size} bytes, mode 600.`);
     expect(output).toContain(`/home/fixture/.pi/agent/${file.path}`);
   }
-  expect(output).toContain("Settings keys changing: theme"); expect(output).not.toContain("defaultProvider");
+  expect(output).toContain("Settings keys changing: defaultModel"); expect(output).not.toContain("defaultProvider");
   expect(output).not.toContain("compaction.modelOverrides.*.reserveTokens"); expect(output).not.toContain("retry.provider.maxRetryDelayMs");
   expect(output).not.toContain("skills/fixture"); expect(output).not.toContain("extensions/fixture");
   expect(expectedByTransfer).toBe(size);
-  expect(selectedByTransfer).toEqual(["settings.json", "models.json", "keybindings.json", "themes", "AGENTS.md"]);
+  expect(selectedByTransfer).toEqual(["settings.json", "models.json", "keybindings.json", "AGENTS.md"]);
   expect(expectedFiles).toEqual(metadata);
+  expect(look).toEqual({ theme: { name: "fixture" } });
   const consentFiles = f.journal.read("preview-1").find(row => row.action === "human-consent")?.result.files;
   expect(consentFiles).toEqual([{ path: "auth.json", size, mode: 0o600 }, ...metadata]);
   output = ""; errors = "";

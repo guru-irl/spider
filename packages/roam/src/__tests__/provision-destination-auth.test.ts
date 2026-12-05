@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import fs, { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -15,7 +15,6 @@ import { getProvisionRemoteScript } from "../provision-remote-script";
 import manifest from "../../../../package.json";
 import { writeReleaseArchive } from "./fixtures/release-archive";
 
-const originalRead = selectedModule.readPrivateBytes;
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); for (const f of fixtures.splice(0)) f.close(); vi.unstubAllEnvs(); });
 function fixture(explicit = true) {
@@ -170,36 +169,99 @@ it("requires an explicit agent directory for a nonstandard prefix", async () => 
   expect(f.errors()).toContain("provision-agent-directory-required"); expect(install).not.toHaveBeenCalled();
   expect(f.reads.mock.calls.filter(([, name]) => name === "auth.json")).toEqual([]);
 }, 5000);
-it("leaves every hub credential-bearing selection to the destination without reading it", async () => {
-  const f = fixture();
-  for (const name of ["models.json", "settings.json", "keybindings.json", "AGENTS.md"]) {
-    writeFileSync(join(f.agent, name), JSON.stringify({ apiKey: ["fixture", "credential"].join("-") }), { mode: 0o600 });
-  }
+it("upgrades with only the look and refuses a replay with changed look data", async () => {
+  const f = fixture(), home = join(f.root, "box-home"), agent = join(home, "install", "agent"), globalRoot = join(home, "state");
+  const config = join(f.root, "config.json"), theme = join(f.agent, "themes", "glass.json"), themeFile = '{"name":"glass","colors":{}}';
+  mkdirSync(join(f.agent, "themes"), { mode: 0o700 });
   mkdirSync(join(f.agent, "skills", "fixture"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(f.agent, "skills", "fixture", "SKILL.md"), "destination manages this", { mode: 0o600 });
-  const accesses: string[] = [];
+  for (const name of ["models.json", "keybindings.json", "AGENTS.md", "themes/other.json", "skills/fixture/SKILL.md"]) {
+    writeFileSync(join(f.agent, name), "fixture-only", { mode: 0o600 });
+  }
+  writeFileSync(join(f.agent, "settings.json"), '{"theme":"glass","authSetting":"fixture-only"}', { mode: 0o600 });
+  writeFileSync(theme, themeFile, { mode: 0o600 });
+  writeFileSync(config, '{"ui.icons":"nerd","ui.spiderGlyphs":true,"unrelated":"fixture-only"}', { mode: 0o600 });
+  mkdirSync(agent, { recursive: true, mode: 0o700 });
+  mkdirSync(join(globalRoot, "roam"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(globalRoot, "roam", "machine.json"), '{"machineId":"00000000-0000-4000-8000-000000000002"}', { mode: 0o600 });
+  const destSettings = join(agent, "settings.json"), destConfig = join(globalRoot, "config.json"), destAuth = join(agent, "auth.json");
+  writeFileSync(destSettings, '{"theme":"dark","defaultModel":"local"}', { mode: 0o600 });
+  writeFileSync(destConfig, '{"ui.icons":"fallback","keep":true}', { mode: 0o600 });
+  writeFileSync(destAuth, "unchanged sign-in", { mode: 0o600 });
+
+  const forbidden: string[] = [];
+  const allowed = new Set(["settings.json", "themes", "themes/glass.json"]);
   for (const key of ["lstatSync", "openSync", "readFileSync", "readdirSync"] as const) {
     const original = fs[key];
-    vi.spyOn(fs, key).mockImplementation(((file: unknown, ...args: unknown[]) => {
-      if (typeof file === "string" && file.startsWith(`${f.agent}/`)) { accesses.push(file.slice(f.agent.length + 1)); throw new Error("hub-inspection-forbidden"); }
-      return Reflect.apply(original, fs, [file, ...args]);
+    vi.spyOn(fs, key).mockImplementation(((path: unknown, ...args: unknown[]) => {
+      if (typeof path === "string" && (path === config || path.startsWith(`${f.agent}/`))) {
+        const name = path === config ? "config.json" : path.slice(f.agent.length + 1);
+        if (key === "readdirSync" || key === "readFileSync" && name !== "themes/glass.json" || name !== "config.json" && !allowed.has(name)) {
+          forbidden.push(`${key}:${name}`);
+          throw new Error("unexpected hub file read");
+        }
+      }
+      return Reflect.apply(original, fs, [path, ...args]);
     }) as never);
   }
   syncBuiltinESMExports();
-  f.reads.mockImplementation((root, name, maximum) => {
-    if (root === f.agent) throw new Error(`hub-read-forbidden:${name}`);
-    return originalRead(root, name, maximum);
+  let lookWrites = 0;
+  vi.mocked(transportModule.createProvisionTransport).mockImplementation(({ enrolled }) => {
+    const peer = enrolled[0];
+    const inventory = { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" as const };
+    inventory.core.unit = "fixture.service"; inventory.pi = peer.pi;
+    return { transport: { resolve: async () => peer, bootstrapProbe: async () => structuredClone(inventory) },
+      probeHome: async () => "/home/fixture", probeAgentDirectory: async () => ({ status: "default", core: { local: "local-core", remote: "remote-core" } }),
+      previewSettings: async () => ({ fingerprint: "a".repeat(64), changedKeys: [] }),
+      claimIdentity: async () => ({ machineId: peer.machineId, coreId: "remote-core" }),
+      async executeProvision(_peer: unknown, request: Record<string, unknown>) {
+        if (request.action === "release-observe") return { state: "finished", value: { pi: request.pi, cli: request.cli, supervisor: request.supervisor } };
+        if (request.action === "roaming-enabled") return { enabled: request.enabled };
+        if (request.action === "permission-summary") return { changed: 0 };
+        if (request.action === "switchover") return { status: "applied" };
+        if (request.action === "verify") return { corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true,
+          privateModes: true, bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
+          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };
+        if (["enrollment", "clear-secrets"].includes(String(request.action))) return true;
+        if (request.action !== "install-look") throw new Error(`unexpected effect: ${request.action}`);
+        lookWrites++;
+        const mapped = Object.fromEntries(Object.entries(request).map(([key, value]) => [key, typeof value === "string" && value.startsWith("/home/fixture") ? home + value.slice("/home/fixture".length) : value]));
+        const child = spawnSync(process.execPath, ["--input-type=module", "-e", getProvisionRemoteScript()], {
+          input: JSON.stringify(mapped), cwd: home, env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 3000,
+        });
+        expect(child.status, child.stderr).toBe(0);
+        const reply = JSON.parse(child.stdout);
+        if (reply.error) throw Object.assign(new Error("provisioning refused"), { code: reply.error });
+        return reply.value;
+      },
+    } as never;
   });
-  const install = vi.spyOn(provisionModule, "provision").mockImplementation(async (request) => {
-    expect(request.selected).toEqual([]);
-    expect(request.expectedFiles).toEqual([]);
-    return { code: 0, reason: "installed", operationId: request.operation.id, home: null, epoch: null, repairCommand: null, value: { hostingReady: true, permissionTightenings: 0 } };
-  });
-  const code = await main(["roam", "provision", "box-1.invalid", "--use-destination-auth", "--yes", "--skill", "fixture", "--release", f.release], f.io);
-  expect(accesses).toEqual([]);
-  expect(code, f.errors()).toBe(0);
-  expect(install).toHaveBeenCalledOnce();
-  expect(f.reads.mock.calls.filter(([root]) => root === f.agent)).toEqual([]);
-  expect(f.output()).not.toContain("Selected ");
-  expect(f.errors()).not.toContain("consent");
+  const args = ["roam", "upgrade", "box-1.invalid", "--use-destination-auth", "--yes", "--no-settings",
+    "--skill", "fixture", "--release", f.release, "--operation-id", "look-upgrade"];
+  expect(await main(args, f.io), f.errors()).toBe(0);
+  expect(JSON.parse(readFileSync(destSettings, "utf8"))).toEqual({ theme: "glass", defaultModel: "local" });
+  expect(JSON.parse(readFileSync(destConfig, "utf8"))).toEqual({ "ui.icons": "nerd", "ui.spiderGlyphs": true, keep: true });
+  expect(readFileSync(join(agent, "themes", "glass.json"), "utf8")).toBe(themeFile);
+  expect(readFileSync(destAuth, "utf8")).toBe("unchanged sign-in");
+  expect(lookWrites).toBeGreaterThan(0);
+
+  const applied = lookWrites;
+  expect(await main(args, f.io), f.errors()).toBe(0);
+  const replace = (path: string, text: string) => {
+    const temporary = join(f.root, "look-edit.json");
+    writeFileSync(temporary, text, { mode: 0o600 });
+    renameSync(temporary, path);
+  };
+  const refuseChangedLook = async () => {
+    const before = f.errors().length;
+    expect(await main(args, f.io)).toBe(1);
+    expect(f.errors().slice(before)).toContain("provision-operation-arguments-changed");
+  };
+  replace(theme, '{"name":"glass","colors":{"text":"new"}}');
+  await refuseChangedLook();
+  replace(theme, themeFile);
+  replace(config, '{"ui.icons":"fallback","ui.spiderGlyphs":true}');
+  await refuseChangedLook();
+  expect(lookWrites).toBe(applied);
+  expect(forbidden).toEqual([]);
+  expect(f.output() + f.errors()).not.toContain("fixture-only");
 }, 5000);

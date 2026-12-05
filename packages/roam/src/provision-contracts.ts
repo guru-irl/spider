@@ -4,6 +4,7 @@ import type { AuthPorts } from "./auth";
 import type { SelectedFile, SelectedFileMetadata, SettingsDestinationPreview, SettingsKeyDigest, AgentPrivateModeRepair } from "./selected-files";
 import type { IntercomReadiness } from "./intercom-readiness";
 import type { RevocationGate } from "./cause-codes";
+import type { ProvisionLook } from "./look-values";
 
 export const MISSING_NODE_TYPE_STRIPPING_MESSAGE = "Node's stripTypeScriptTypes feature is unavailable; provisioning needs a Node version that provides it.";
 
@@ -76,6 +77,7 @@ export type ProvisionInstallOutcome = Outcome<ProvisionResult> & { readonly [pro
 export type ProvisionRequest = {
   operation: Operation; peer: Peer; selected: readonly string[]; includeAuth: boolean; requireDestinationAuth?: boolean; confirmedProviders: readonly string[];
   expectedAuthBytes?: number; expectedFiles?: readonly SelectedFileMetadata[]; expectedSelectionDigest?: string; replaceCorePin?: boolean; allowRunningPi?: true;
+  look?: ProvisionLook;
 };
 export interface ProvisionVerification extends IntercomReadiness {
   corePin: import("./enrollment").CorePinStatus;
@@ -217,6 +219,8 @@ export interface ProvisionPorts extends DoctorPorts {
     installRelease(peer: Peer, input: { bytes: Buffer; sha256: string; npmPrefix: string; globalRoot: string; pi: string; intercom: "spider-owned";
       allowRunningPi?: true; reportPiUsage?: (usage: PiUsage) => Promise<void> | void }): Promise<InstalledRelease>;
     installFiles(peer: Peer, files: readonly SelectedFile[], expectedSettingsFingerprint?: string): Promise<void>;
+    /** Required for a nonempty look. Returns path-free notices for skipped writes. */
+    installLook?(peer: Peer, look: ProvisionLook): Promise<readonly string[]>;
     /** Credential file staging is removed on success and failure. */
     installCredentialFiles(peer: Peer, files: readonly SelectedFile[], providers: readonly string[], expectedSettingsFingerprint?: string): Promise<void>;
     auth(peer: Peer, operationId: string): AuthPorts;

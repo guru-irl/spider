@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionCommandContext, MessageRenderer, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI, type ExtensionCommandContext, type MessageRenderer, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { INTERCOM_EXTENSION_REGISTER_EVENT, INTERCOM_EXTENSION_REGISTRY_READY_EVENT, type IntercomExtensionChannel, type IntercomExtensionRegistration } from "@spider/intercom/extension-api";
 import type { ClientMessage, LocalSessionInfo, RemoteSessionInfo } from "@spider/intercom/types";
 import { parseColor } from "@earendil-works/pi-tui";
@@ -10,12 +10,14 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing.js";
 import { getBrokerSocketPath, INTERCOM_PROTOCOL_NAME, INTERCOM_PROTOCOL_VERSION } from "../../../intercom/src/broker/paths.js";
 import { testTmpDir } from "../../../intercom/src/test-support.js";
+import { sessionAccent } from "../accent/index.js";
 import spiderExtension from "../extension.js";
 import { withIntercomCards } from "../intercom-cards.js";
 import { renderIntercomPill } from "../intercom-pill.js";
 import { registerIntercomSessionNames } from "../intercom-session-names.js";
 import { accentFixtureTheme } from "./fixtures/accent-theme.js";
 import { createHostSessionFixture, createPiEvents, hostUnitPorts } from "./fixtures/pi-events.js";
+import { windowedHistory } from "./fixtures/windowed-session.js";
 
 const local: LocalSessionInfo = { id: "local-session", name: "planner", cwd: "/project", model: "fixture", pid: 1, startedAt: 0, lastActivity: 0 };
 const remote: RemoteSessionInfo = { remote: true, id: "remote-session", name: "planner", address: { sessionId: "remote-session", scopeId: null }, machineId: "remote", machineAlias: "box", homeEpoch: 1, activationEpoch: "a", endpointEpoch: "a", cwd: "/project", model: "fixture", startedAt: 0, lastActivity: 0 };
@@ -33,6 +35,27 @@ it("uses a local sender's accent but hashes remote and invalid accents", () => {
   expect(draw({ ...local, accent: "#FF79C6" })).toContain(pill(accent));
   expect(draw({ ...local, accent: "#ff79c6\n" })).toContain(pill());
   expect(draw({ ...remote, accent } as RemoteSessionInfo)).toContain(pill());
+});
+
+it.each(["stock", "windowed", "reset", "unreadable"])("restores the last active-path accent (%s)", mode => {
+  const manager = SessionManager.inMemory("/fixture");
+  const root = manager.appendCustomEntry("spider.accent", { accent: "pink" });
+  const last = manager.appendCustomEntry("spider.accent", { accent: mode === "reset" ? null : "cyan" });
+  const kept = manager.appendCustomEntry("kept", {});
+  manager.appendCompaction("First summary", kept, 1);
+  const tail = manager.appendCustomEntry("later", {});
+  const active = manager.appendCompaction("Second summary", tail, 1);
+  manager.branch(root);
+  manager.appendCustomEntry("spider.accent", { accent: "green" });
+  manager.branch(active);
+  const readRows = manager.getEntries.bind(manager), getLeaf = manager.getLeafId.bind(manager);
+  const full = vi.spyOn(manager, "getBranch"), body = vi.fn((row: { id: string }) => {
+    if (mode === "unreadable" && row.id === last) throw Error("Cold accent unreadable");
+  });
+  if (mode !== "stock") Object.assign(manager, windowedHistory(readRows, getLeaf, { readBody: body }));
+  expect(sessionAccent(manager)?.hex).toBe(mode === "reset" ? "#82aaff" : mode === "unreadable" ? undefined : "#8be9fd");
+  expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+  if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual([root, last]);
 });
 
 it("draws an own-session card after Pi ends the session and retires its context", async () => {

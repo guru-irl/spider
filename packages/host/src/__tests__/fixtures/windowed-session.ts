@@ -46,8 +46,15 @@ interface WindowedFixture {
   iterateHistoryMetadata(query?: SessionHistoryQuery): Iterable<SessionHistoryMetadata>;
 }
 
+interface HistoryFixtureReads {
+  /** Pi checks the snapshot even when the selection is empty. */
+  assertSnapshot?(): void;
+  /** Opt in to counting or failing selected body reads, not metadata reads. */
+  readBody?(row: SessionEntry): void;
+}
+
 /** A tiny in-memory model of Pi's narrow reads. Query creation captures the scope and end. */
-export function windowedHistory(readRows: () => readonly SessionEntry[], getLeafId: () => string | null): WindowedFixture {
+export function windowedHistory(readRows: () => readonly SessionEntry[], getLeafId: () => string | null, reads: HistoryFixtureReads = {}): WindowedFixture {
   function select(query: SessionHistoryQuery = {}) {
     const { on, fromOrdinal = 0, select } = query;
     if (!Number.isSafeInteger(fromOrdinal) || fromOrdinal < 0) throw Error("Invalid history fromOrdinal");
@@ -90,11 +97,21 @@ export function windowedHistory(readRows: () => readonly SessionEntry[], getLeaf
     },
     iterateHistory(query?: SessionHistoryQuery): Iterable<SessionEntry> {
       const pairs = select(query);
-      return { *[Symbol.iterator]() { for (const { row } of pairs) yield structuredClone(row); } };
+      return { *[Symbol.iterator]() {
+        reads.assertSnapshot?.();
+        for (const { row } of pairs) {
+          reads.readBody?.(row);
+          yield structuredClone(row);
+        }
+      } };
     },
     iterateHistoryMetadata(query?: SessionHistoryQuery): Iterable<SessionHistoryMetadata> {
       const pairs = select(query);
-      return { *[Symbol.iterator]() { for (const { metadata } of pairs) yield { ...metadata }; } };
+      return { *[Symbol.iterator]() {
+        reads.assertSnapshot?.();
+        for (const { metadata } of pairs) yield { ...metadata };
+        reads.assertSnapshot?.();
+      } };
     },
   };
 }

@@ -66,6 +66,7 @@ import { controlConfig, configValues, modelDefaultLayers } from '../control.js';
 import { modelContextWindow, modelName } from '../model-name.js';
 import { ACCENTS, storedAccent } from '../accent/palette.js';
 import { sessionAccent } from '../accent/index.js';
+import { sessionHistory } from '../session-history.js';
 import { mountChildHerdr } from './child.js';
 import { coreStartedAt, disabledHerdrEnvironment, verifiedHerdrFile, readAppLayout, createHostHerdrPorts, createProcessInventory, explicitExtensionArguments, readJobJournal, openRunView, type HostHerdrOptions, type HostHerdrPorts } from './ports.js';
 
@@ -602,7 +603,10 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       inactiveNotice(ctx, false, 'activation-problem');
       stopped = false; activationEnv = env;
       const activeOwner = owner;
-      if (ctx.mode === 'tui' && ctx.hasUI) await publishSessionAccent(activeOwner.sessionId, sessionAccent(ctx.sessionManager).hex);
+      if (ctx.mode === 'tui' && ctx.hasUI) {
+        const accent = sessionAccent(ctx.sessionManager);
+        if (accent) await publishSessionAccent(activeOwner.sessionId, accent.hex);
+      }
       coreWatch = setInterval(() => { void probeCore(activeOwner).catch(report); }, testTiming.activeCoreWatchIntervalMs ?? testTiming.coreWatchIntervalMs ?? 2000); coreWatch.unref?.();
       if (ctx.modelRegistry) await regenerateGlobalHerdrTemplates(templatePorts, () => disposed || stopped).catch(report);
       routing ??= registerHerdrRouting(registrationPi, routingPorts);
@@ -700,7 +704,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     listPending: o => withStore(o, store => { const counts = { queued: 0, running: 0, paused: 0 }; for (const row of store.listActive(o.sessionId)) if (row.status in counts) counts[row.status as keyof typeof counts]++; return counts; }),
     subscribeRuns: (o, listener) => bus.on(event => { if (event.sessionId === o.sessionId) listener(); }), reportDisabled: report,
   });
-  const jobPorts: JobRegistrationPorts = { currentOwner: () => owner,
+  const jobPorts: JobRegistrationPorts = { currentOwner: () => owner, noticeHistory: sessionHistory,
     activationFailed: error => { remoteUnavailableReason = remoteUnavailableNotice(error, 'session', 'monitor'); }, bind: m => {
     monitor = m;
     if (m) remoteUnavailableReason = undefined;

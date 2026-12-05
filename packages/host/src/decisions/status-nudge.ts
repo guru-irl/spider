@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { latestCustomEntry, type HistoryRead } from "../session-history.js";
 import type { DecisionSession } from "./session";
 
 export const STATUS_NUDGE = "Update the Spider status report now with spider status set.";
@@ -13,18 +14,19 @@ type Clock = {
   unsubscribe: () => void;
 };
 
-function restoreCheckpoint(session: DecisionSession, reportVersion: number): Checkpoint | undefined {
-  // A host without session-entry APIs can still count time for this activation.
-  const entry = session.ctx.sessionManager.getEntries?.().findLast(entry =>
-    entry.type === "custom" && entry.customType === CLOCK_ENTRY &&
-    (entry.data as Partial<Checkpoint> | undefined)?.sessionId === session.sessionId);
-  if (entry?.type !== "custom") return;
-  const data = entry.data as Partial<Checkpoint>;
-  if (data.reportVersion === reportVersion && typeof data.activeMs === "number" && Number.isFinite(data.activeMs) &&
+function restoreCheckpoint(session: DecisionSession, reportVersion: number): HistoryRead<Checkpoint | undefined> {
+  const manager = session.ctx.sessionManager;
+  // A stock host without session-entry APIs can still count time for this activation.
+  const read = latestCustomEntry(manager, CLOCK_ENTRY, () => manager.getEntries?.(),
+    entry => (entry.data as Partial<Checkpoint> | undefined)?.sessionId === session.sessionId);
+  if (read.kind === "unknown") return read;
+  const data = read.value?.data as Partial<Checkpoint> | undefined;
+  if (data?.reportVersion === reportVersion && typeof data.activeMs === "number" && Number.isFinite(data.activeMs) &&
       typeof data.lastNudgeAtActiveMs === "number" && Number.isFinite(data.lastNudgeAtActiveMs) &&
       data.lastNudgeAtActiveMs >= 0 && data.lastNudgeAtActiveMs <= data.activeMs) {
-    return { sessionId: session.sessionId, reportVersion, activeMs: data.activeMs, lastNudgeAtActiveMs: data.lastNudgeAtActiveMs };
+    return { kind: "known", value: { sessionId: session.sessionId, reportVersion, activeMs: data.activeMs, lastNudgeAtActiveMs: data.lastNudgeAtActiveMs } };
   }
+  return { kind: "known", value: undefined };
 }
 
 export function installStatusNudge(
@@ -59,9 +61,13 @@ export function installStatusNudge(
       if (!session) return;
       const reportVersion = session.store.viewStatus()?.version ?? 0;
       const restored = event.reason !== "new" && event.reason !== "fork" ? restoreCheckpoint(session, reportVersion) : undefined;
+      if (restored?.kind === "unknown") {
+        session.ctx.ui.notify("Could not restore the saved status clock. Session history is unavailable.", "warning");
+        return;
+      }
       const state: Clock = {
         session, dirty: false,
-        checkpoint: restored ?? { sessionId: session.sessionId, reportVersion, activeMs: 0, lastNudgeAtActiveMs: 0 },
+        checkpoint: restored?.value ?? { sessionId: session.sessionId, reportVersion, activeMs: 0, lastNudgeAtActiveMs: 0 },
         unsubscribe: session.subscribe(change => {
           if (change.kind !== "status") return;
           state.checkpoint = { sessionId: session.sessionId, reportVersion: change.status.version, activeMs: 0, lastNudgeAtActiveMs: 0 };

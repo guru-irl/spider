@@ -1,5 +1,6 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { windowedHistory } from "../../__tests__/fixtures/windowed-session.js";
 import type { Trigger, TriggerSnapshot } from "../index";
 import { fakeTime, setup, type Harness } from "./harness";
 
@@ -71,6 +72,40 @@ describe("trigger persistence", () => {
     ] });
     await h.emit("session_start", { reason: "reload" });
     expect(await rows(h)).toEqual([]); expect(h.snapshots()).toHaveLength(3);
+  });
+
+  it.each(["stock", "windowed", "cancelled", "unreadable"])("restores the latest cold timer snapshot in physical order (%s)", async mode => {
+    const data = saved([{ ...once, prompt: "obsolete" }]);
+    data.entries.push(
+      { ...entry({ version: 1, sessionId: data.sessionId, triggers: mode === "cancelled" ? [] : [once] }, "latest"), timestamp: "2000-01-01T00:00:00Z" },
+      entry({ version: 1, sessionId: "another-session", triggers: [{ ...once, prompt: "foreign" }] }, "foreign"),
+      { type: "custom", customType: "unrelated", id: "active", parentId: null, timestamp: "2026-10-20T12:00:00Z" },
+    );
+    const h = setup(fakeTime(), { ...data, leafId: "active" });
+    let unreadable = mode === "unreadable";
+    const full = vi.spyOn(h.ctx.sessionManager, "getEntries"), body = vi.fn((row: SessionEntry) => {
+      if (unreadable && row.id === "latest") throw Error("Cold timer unreadable");
+    });
+    if (mode !== "stock") Object.assign(h.ctx.sessionManager, windowedHistory(() => h.entries, () => "active", { readBody: body }));
+    await h.emit("session_start", { reason: "reload" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.prompts()).toEqual(mode === "cancelled" || mode === "unreadable" ? [] : ["once"]);
+    expect(h.notifications).toEqual(mode === "unreadable" ? [expect.objectContaining({ text: expect.stringMatching(/Cannot restore.*snapshot/), level: "error" })] : []);
+    expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+    if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual(unreadable ? ["saved", "latest"] : ["saved", "latest", "foreign"]);
+    if (unreadable) {
+      await expect(h.runtime.schedule({ delaySeconds: 60, prompt: "replace" }, h.ctx)).rejects.toThrow("Saved triggers could not be read");
+      await expect(rows(h)).rejects.toThrow("Saved triggers could not be read");
+      await expect(h.slash("stop all")).rejects.toThrow("Saved triggers could not be read");
+      expect(h.appendEntry).not.toHaveBeenCalled();
+      unreadable = false;
+      await h.emit("session_start", { reason: "reload" });
+      expect(await rows(h)).toEqual([expect.objectContaining({ name: "once" })]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.prompts()).toEqual(["once"]);
+      expect(full).not.toHaveBeenCalled();
+    }
+    await h.emit("session_shutdown", { reason: "quit" });
   });
 
   it("restores the newest snapshot after tree navigation", async () => {

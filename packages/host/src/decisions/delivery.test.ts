@@ -8,6 +8,7 @@ import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore, InMemoryMo
 import { openDbAt, paths } from "@spider/db-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHostSessionFixture } from "../__tests__/fixtures/pi-events";
+import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import { DECISION_MESSAGE_TYPE, installDecisionDelivery, makeDecisionMessage, type DecisionMessageDetails } from "./delivery";
 import { registerDecisionSessions, type DecisionSession } from "./session";
 import { openDecisionStore } from "./store";
@@ -108,7 +109,7 @@ describe("decision delivery", () => {
       for (const handler of fixture.hooks.get(type) ?? []) handler({ type, reason }, ctx);
     }
     cleanup.push(() => emit("session_shutdown", "quit"));
-    return { active, emit, sent: fixture.sent as Array<{ details: DecisionMessageDetails }>, notices };
+    return { active, emit, sent: fixture.sent as Array<{ details: DecisionMessageDetails }>, notices, manager: ctx.sessionManager };
   }
   beforeEach(() => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "");
@@ -398,6 +399,35 @@ describe("decision delivery", () => {
       expect(reloaded.sent).toEqual([]);
       expect(receipts(fromDisk(manager))).toHaveLength(1);
     }
+  });
+
+  it.each(["stock", "windowed", "unreadable"])("does not redeliver an off-branch answer (%s)", async mode => {
+    const manager = persisted();
+    const fork = manager.getLeafId()!;
+    const db = openDb();
+    let saved: ReturnType<ReturnType<typeof openDecisionStore>["answer"]>;
+    try {
+      const store = openDecisionStore(db, manager.getSessionId());
+      store.post(fields);
+      saved = store.answer(draft("D1"));
+    } finally { db.close(); }
+    const { customType, content, display, details } = makeDecisionMessage(saved);
+    const receipt = manager.appendCustomMessageEntry(customType, content, display, details);
+    manager.branch(fork);
+    manager.appendCustomEntry("other-branch", {});
+
+    const live = controlled(manager), body = vi.fn((row: { id: string }) => {
+      if (mode === "unreadable" && row.id === receipt) throw Error("Cold answer unreadable");
+    });
+    const full = vi.spyOn(live.manager, "getEntries");
+    if (mode !== "stock") Object.assign(live.manager, windowedHistory(() => manager.getEntries(), () => manager.getLeafId(), { readBody: body }));
+    live.emit("session_start", "reload");
+    await nextTick();
+    expect(live.sent).toEqual([]);
+    expect(live.active().store.pendingAnswers().map(row => row.id)).toEqual(mode === "unreadable" ? ["D1"] : []);
+    expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+    if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual([receipt]);
+    if (mode === "unreadable") expect(loggedWarnings(manager.getSessionId(), "decisions")).toEqual([expect.stringMatching(/Could not read saved decision answers/)]);
   });
 
   it("does not send a pending answer in an RPC activation with dialog UI", async () => {

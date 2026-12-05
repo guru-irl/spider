@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import nodeFs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
+import { dirname, join, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { expect, it, vi } from 'vitest';
-import { bus, openDbAt, openDbReadOnly, setGlobalDbPathForTests, type Db } from '@spider/db-core';
+import { bus, openDbAt, openDbReadOnly, paths, setGlobalDbPathForTests, type Db } from '@spider/db-core';
 import { openLinkedStore, type StoreLink } from '@spider/db-core/roam/store-links';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import * as publisher from '../../../herdr/src/feed/publisher.js';
-import { coalesceFeedWrites, publishSessionFeed } from '../../../herdr/src/feed/publisher.js';
+import { coalesceFeedWrites, publishSessionFeed, publishUnchangedSessionFeed } from '../../../herdr/src/feed/publisher.js';
 import type { Owner, SessionFeed } from '../../../herdr/src/contracts.js';
 import * as coordinators from '../../../subagents/src/coordinators.js';
 import { registerChild, unregisterChild } from '../../../subagents/src/coordinators.js';
 import { openDecisionStore } from '../decisions/store.js';
 import { DecisionSession } from '../decisions/session.js';
-import * as hostExtension from '../extension.js';
+import { herdrDecisionNeeds } from '../extension.js';
 import { openApprovalSnapshot } from '../herdr/memory-review.js';
 import { createHerdrDataSource, type HostDataSourceOptions } from '../herdr/data-source.js';
 import * as hostMount from '../herdr/mount.js';
@@ -42,6 +42,7 @@ vi.mock('@spider/memory', async original => {
   };
 });
 
+const realNow = Date.now;
 const start = Date.UTC(2026, 11, 4, 12);
 const secret = ['ghp', '_', 'fixture12345678901234567890'].join('');
 type Cleanup = (fn: () => void | Promise<void>) => void;
@@ -52,7 +53,7 @@ async function trackedPublication(root: string, feed: SessionFeed): Promise<symb
 }
 
 function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false, makeScheduler?: () => HostDataSourceOptions['scheduler']) {
-  const parent = resolve('.spider/scratch/herdr-idle-feed'); mkdirSync(parent, { recursive: true });
+  const parent = join(paths.scratch('worktree', process.cwd()), 'herdr-idle-feed'); mkdirSync(parent, { recursive: true });
   const root = mkdtempSync(join(parent, 'case-'));
   onTestFinished(() => { vi.useRealTimers(); rmSync(root, { recursive: true, force: true }); });
   vi.useFakeTimers(); vi.setSystemTime(start); work.previews = 0; work.origins = 0;
@@ -80,11 +81,7 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   const decisionSession = needsStore ? new DecisionSession('owner', { mode: 'tui', sessionManager: { getSessionId: () => 'owner' } } as never,
     { store: needsStore, close() {} }, () => true, () => {}) : undefined;
   if (decisionSession) onTestFinished(() => decisionSession.close());
-  const makeNeeds = Reflect.get(hostExtension, 'herdrDecisionNeeds') as undefined | ((sessions: { active(): DecisionSession | undefined }) => NonNullable<HostDataSourceOptions['needs']>);
-  const needs = decisionSession ? makeNeeds?.({ active: () => decisionSession }) ?? {
-    read: (id: string) => id === decisionSession.sessionId ? decisionSession.store.readNeeds() : undefined,
-    subscribe: (listener: () => void) => decisionSession.subscribe(listener),
-  } : undefined;
+  const needs = decisionSession ? herdrDecisionNeeds({ active: () => decisionSession }) : undefined;
   let source: ReturnType<typeof createHerdrDataSource> | undefined;
   let pending: Promise<void> = Promise.resolve();
   onTestFinished(async () => { source?.dispose(); await pending.catch(() => {}); });
@@ -124,13 +121,14 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
     return db;
   };
   let selectedRunFile = runFile, validateRun = () => {}, afterRunOpen = () => {}, clock = () => Date.now();
+  let fileClock = () => realNow() + 10_000, repoRegistered = true;
   let afterApprovalOpen: (repo: Db | undefined) => void = () => {};
   let live: Pick<SessionFeed, 'placement' | 'status' | 'ipc'> = { placement: null, status: { native: null, effective: null, message: null }, ipc: null };
   source = createHerdrDataSource({
     resolveRunDb: () => { counts.runOpens++; validateRun(); const db = countedOpen(selectedRunFile); afterRunOpen(); return { db, dbPath: selectedRunFile }; },
     openApprovalDbs: () => {
       counts.approvalOpens++;
-      const global = countedOpen(globalFile), repo = existsSync(repoFile) ? { db: countedOpen(repoFile), repoKey: 'fixture-repo' } : null;
+      const global = countedOpen(globalFile), repo = repoRegistered && existsSync(repoFile) ? { db: countedOpen(repoFile), repoKey: 'fixture-repo' } : null;
       afterApprovalOpen(repo?.db);
       return { global, repo, repoPath: repoFile };
     },
@@ -138,12 +136,16 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
     ...(needs ? { needs } : {}),
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),
     readConfig: () => ({ globalRoot: root, limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 } }),
-    readOwnerFacts: async () => live, clock: () => clock(),
+    readOwnerFacts: async () => live, clock: () => clock(), fileClock: () => fileClock(),
   });
   const feedRoot = join(root, 'herdr'), feedPath = join(feedRoot, 'sessions', owner.sessionId, 'session.json');
   const heartbeatPath = join(feedRoot, 'sessions', owner.sessionId, 'heartbeat.json');
   const queue = coalesceFeedWrites(async () => { await publishSessionFeed(feedRoot, await source!.snapshot(owner)); });
-  const startFeed = async () => { pending = queue(); await pending; source!.subscribe(() => { pending = queue(); }); };
+  const startFeed = async ({ cold = false } = {}) => {
+    // A cold open has no pre-open stamp. Verify it before counting idle work.
+    if (!cold) await source!.snapshot(owner);
+    pending = queue(); await pending; source!.subscribe(() => { pending = queue(); });
+  };
   const advance = async (ms = 2000) => { await vi.advanceTimersByTimeAsync(ms); await pending; };
   const feed = (): SessionFeed => {
     const value = parseFeed(readFileSync(feedPath, 'utf8'));
@@ -153,7 +155,8 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   return { root, runDb, runFile, globalDb, globalFile, repoDb, repoFile, needsDb, needsFile, needsReads: () => needsReads, owner, source, counts, handles, startFeed, advance, feed, feedRoot, feedPath, heartbeatPath,
     selectRunFile: (file: string) => { selectedRunFile = file; }, setRunProof: (proof: () => void) => { validateRun = proof; },
     setAfterRunOpen: (action: () => void) => { afterRunOpen = action; }, setAfterApprovalOpen: (action: typeof afterApprovalOpen) => { afterApprovalOpen = action; },
-    setClock: (read: () => number) => { clock = read; },
+    setClock: (read: () => number) => { clock = read; }, setFileClock: (read: () => number) => { fileClock = read; },
+    setRepoRegistered: (registered: boolean) => { repoRegistered = registered; },
     setLive: (value: typeof live) => { live = value; } };
 }
 
@@ -170,6 +173,72 @@ it('keeps an unchanged feed alive without reopening or reading its rows', async 
   expect(JSON.parse(readFileSync(f.heartbeatPath, 'utf8'))).toMatchObject({ sessionId: 'owner', generation: 'generation', updatedAt: start + 4000 });
   expect(f.counts).toEqual({ runOpens: before.runOpens, approvalOpens: before.approvalOpens, runRows: before.runRows, approvalRows: before.approvalRows });
   expect(work).toEqual({ previews: before.previews, origins: before.origins });
+});
+
+it.for(['recent', 'future'] as const)('publishes both same-stamp commits when file times are %s', async (timing, { onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  const fileTick = realNow() + 10_000, fileTime = fileTick + (timing === 'future' ? 1000 : 0);
+  let now = fileTick;
+  f.setFileClock(() => now);
+  await f.startFeed();
+
+  const update = f.runDb.prepare("UPDATE todos SET text=? WHERE session_id='owner' AND seq=1");
+  f.runDb.raw.pragma('wal_checkpoint(RESTART)'); update.run('Commit A');
+  const wal = `${f.runFile}-wal`, size = lstatSync(wal, { bigint: true }).size;
+  const realLstat = nodeFs.lstatSync;
+  const stats = vi.spyOn(nodeFs, 'lstatSync').mockImplementation((...args) => {
+    const stat: Stats | BigIntStats | undefined = Reflect.apply(realLstat, nodeFs, args);
+    // Simulate a coarse timestamp tick. Delegate identity, size, missing files,
+    // and errors to lstat, and keep all representations of each time in sync.
+    if (stat && 'mtimeNs' in stat && (args[0] === wal || args[0] === f.runFile)) {
+      stat.mtimeMs = stat.ctimeMs = BigInt(fileTime);
+      stat.mtimeNs = stat.ctimeNs = BigInt(fileTime) * 1_000_000n;
+      stat.mtime = new Date(fileTime); stat.ctime = new Date(fileTime);
+    }
+    return stat;
+  });
+  onTestFinished(() => { stats.mockRestore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  await f.advance();
+  expect(f.feed().todos.rows[0].text).toBe('Commit A');
+
+  f.runDb.raw.pragma('wal_checkpoint(RESTART)'); update.run('Commit B');
+  expect(lstatSync(wal, { bigint: true }).size).toBe(size);
+  await f.advance();
+  expect(f.feed().todos.rows[0].text).toBe('Commit B');
+
+  now = fileTime + 1000;
+  await f.advance();
+  const before = { ...f.counts };
+  await f.advance();
+  expect(f.counts).toEqual(before);
+  expect(f.feed().todos.rows[0].text).toBe('Commit B');
+});
+
+it('reads the replacement on the tick after an atomic rename during the first open', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.runDb.raw.pragma('wal_checkpoint(TRUNCATE)'); f.runDb.raw.pragma('journal_mode = DELETE');
+  const replacement = join(f.root, 'first-replacement.db'), next = openDbAt(replacement, 'worktree');
+  try {
+    next.raw.pragma('synchronous = OFF');
+    next.prepare("INSERT INTO todos (uuid, session_id, seq, text, done, created_at) VALUES ('new', 'owner', 1, 'Replacement todo', 0, ?)").run(start);
+    next.raw.pragma('wal_checkpoint(TRUNCATE)'); next.raw.pragma('journal_mode = DELETE');
+  } finally { next.close(); }
+  f.setAfterRunOpen(() => { f.setAfterRunOpen(() => {}); renameSync(replacement, f.runFile); });
+  await f.startFeed({ cold: true });
+  expect(f.feed().todos.rows[0].text).toBe('First todo');
+  await f.advance();
+  expect(f.feed().todos.rows.map(row => row.text)).toEqual(['Replacement todo']);
+});
+
+it('leaves the approval catalog closed on idle ticks when the repo file is unregistered', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  f.setRepoRegistered(false);
+  await f.startFeed();
+  expect(f.feed().approvals.map(row => row.uuid)).toEqual(['global-1', 'global-2']);
+  const before = f.counts.approvalOpens;
+  await f.advance();
+  expect(f.counts.approvalOpens).toBe(before);
 });
 
 it('updates one todo without rescanning unchanged approvals or previews', async ({ onTestFinished }) => {
@@ -269,6 +338,7 @@ it('refreshes time-dependent rows at the existing tick without rereading them ea
 it('rechecks time boundaries crossed while a snapshot is being prepared', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
   f.runDb.prepare("UPDATE runs SET ended_at=? WHERE id='run-1'").run(start - 24 * 3600000 + 2005);
+  await f.source.snapshot(f.owner);
   expect((await f.source.snapshot(f.owner)).runs.rows.map(row => row.id)).toContain('run-1');
   const before = f.counts.runRows;
   vi.setSystemTime(start + 2000); await f.source.snapshot(f.owner); expect(f.counts.runRows).toBe(before);
@@ -350,6 +420,7 @@ it('refreshes global approvals after a later repository watch fails', async ({ o
 it('retries when a database disappears between opening it and setting the watch', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished);
   f.runDb.raw.pragma('wal_checkpoint(TRUNCATE)'); f.runDb.raw.pragma('journal_mode = DELETE');
+  await f.source.snapshot(f.owner);
   await f.source.snapshot(f.owner);
   const opens = f.counts.runOpens;
   vi.setSystemTime(start + 2000); await f.source.snapshot(f.owner); expect(f.counts.runOpens).toBe(opens);
@@ -452,6 +523,7 @@ it('updates real scheduler triggers at the due boundary and on replacement', asy
   onTestFinished(() => scheduler.shutdown());
   const context = { mode: 'tui', hasUI: false, isIdle: () => false, ui: { notify() {} }, sessionManager: { getSessionId: () => 'owner' } } as never;
   await scheduler.schedule({ name: 'check', prompt: 'Check the result', delaySeconds: 60 }, context);
+  await f.source.snapshot(f.owner);
   const first = await f.source.snapshot(f.owner);
   expect(first.triggers).toMatchObject([{ name: 'check', state: 'scheduled', nextAt: start + 60000, prompt: 'Check the result' }]);
   const before = { ...work, rows: f.counts.runRows };
@@ -490,7 +562,9 @@ it('watches the production opener\'s missing repository path without reopening t
     runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),
     readConfig: () => ({ globalRoot: f.root, limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 } }), clock: () => Date.now(),
+    fileClock: () => realNow() + 10_000,
   });
+  await source.snapshot(f.owner);
   const initial = await source.snapshot(f.owner); expect(initial.approvals.map(row => row.uuid)).toEqual(['global-1', 'global-2']);
   const before = opens; vi.setSystemTime(start + 2000); await source.snapshot(f.owner); expect(opens).toBe(before);
   const opened = openApprovalSnapshot(f.owner);
@@ -579,6 +653,7 @@ it('shares one writer lock per idle tick with the heartbeat timer', async ({ onT
     const feed = await f.source.snapshot(f.owner);
     previous = await hostMount.publishFeedSnapshot(f.feedRoot, f.source, f.owner, feed, previous, () => true);
   });
+  await f.source.snapshot(f.owner);
   await publish();
   unsubscribe = f.source.subscribe(() => { pending = publish(); });
   timer = setInterval(() => {
@@ -608,7 +683,7 @@ it('does not acknowledge an unchanged feed replaced during its file check', asyn
   });
   syncBuiltinESMExports();
   onTestFinished(async () => { release(); await pending?.catch(() => {}); stats.mockRestore(); syncBuiltinESMExports(); });
-  pending = publisher.publishUnchangedSessionFeed(f.feedRoot, f.owner, start + 2000, receipt);
+  pending = publishUnchangedSessionFeed(f.feedRoot, f.owner, start + 2000, receipt);
   void pending.catch(() => {});
   await reached;
   const replacement = { ...f.feed(), status: { native: 'idle', effective: 'idle', message: 'A different publication' } } as SessionFeed;
@@ -621,12 +696,10 @@ it('does not acknowledge an unchanged feed replaced during its file check', asyn
 it('does not treat a different same-generation publication as the previous feed', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished); await f.startFeed();
   const receipt = await trackedPublication(f.feedRoot, await f.source.snapshot(f.owner));
-  const renew = (Reflect.get(publisher, 'publishUnchangedSessionFeed') as undefined | ((root: string, owner: Owner, now: number, token?: symbol) => Promise<boolean>))
-    ?? (async (_root: string, _owner: Owner, _now: number, _token?: symbol) => false);
-  expect(await renew(f.feedRoot, f.owner, start + 1000, receipt)).toBe(true);
+  expect(await publishUnchangedSessionFeed(f.feedRoot, f.owner, start + 1000, receipt)).toBe(true);
   const replacement = { ...f.feed(), status: { native: 'idle', effective: 'idle', message: 'A different publication' } } as SessionFeed;
   await publisher.publishSessionFeed(f.feedRoot, replacement);
-  expect(await renew(f.feedRoot, f.owner, start + 2000, receipt)).toBe(false);
+  expect(await publishUnchangedSessionFeed(f.feedRoot, f.owner, start + 2000, receipt)).toBe(false);
   await publisher.publishSessionFeed(f.feedRoot, await f.source.snapshot(f.owner));
   expect(f.feed().status.message).toBeNull();
 });
@@ -643,17 +716,15 @@ it('returns a receipt only for the snapshot that wins a coalesced publication', 
 
 it('renews a known unchanged feed without parsing rows and refuses a replaced file', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished); await f.startFeed();
-  const renew = (Reflect.get(publisher, 'publishUnchangedSessionFeed') as undefined | ((root: string, owner: Owner, now: number, receipt?: symbol) => Promise<boolean>))
-    ?? (async (_root: string, _owner: Owner, _now: number, _receipt?: symbol) => false);
   const receipt = await trackedPublication(f.feedRoot, await f.source.snapshot(f.owner));
   const bytes = readFileSync(f.feedPath, 'utf8'), parsed = parsing.feeds;
-  expect(await renew(f.feedRoot, f.owner, start + 2000, receipt)).toBe(true);
+  expect(await publishUnchangedSessionFeed(f.feedRoot, f.owner, start + 2000, receipt)).toBe(true);
   expect(parsing.feeds).toBe(parsed);
   expect(readFileSync(f.feedPath, 'utf8')).toBe(bytes);
   expect(JSON.parse(readFileSync(f.heartbeatPath, 'utf8')).updatedAt).toBe(start + 2000);
   const tampered = JSON.parse(bytes); tampered.owner.name = 'Changed outside the writer';
   await publisher.atomicPrivateWrite(f.feedPath, JSON.stringify(tampered));
-  expect(await renew(f.feedRoot, f.owner, start + 4000, receipt)).toBe(false);
+  expect(await publishUnchangedSessionFeed(f.feedRoot, f.owner, start + 4000, receipt)).toBe(false);
   await publishSessionFeed(f.feedRoot, await f.source.snapshot(f.owner));
   expect(f.feed().owner.name).toBe('Owner');
 });

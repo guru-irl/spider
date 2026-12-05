@@ -691,10 +691,13 @@ const INTERCOM_RESTORE_SELECTORS = [
   { type: "custom", customType: "intercom_expired" },
   { type: "custom", customType: "intercom_ask_settled" },
 ] as const;
+const HISTORY_UNAVAILABLE_NOTICE = "Intercom could not restore saved delivery evidence. Reopen the session before receiving messages.";
 type IntercomHistory = { kind: "stock" } | { kind: "unknown" } | {
   kind: "windowed";
-  entries<T>(query: { select: readonly { type: "custom" | "custom_message"; customType: string }[] },
+  entries<T>(query: { select: readonly { type: "custom" | "custom_message"; customType: string }[]; fromOrdinal?: number },
     consume: (entries: Iterable<SessionEntry>) => T): { kind: "known"; value: T } | { kind: "unknown" };
+  position(): { kind: "known"; value: { nextOrdinal: number; lastEntryId: string | undefined } } | { kind: "unknown" };
+  ordinal(id: string): { kind: "known"; value: number | undefined } | { kind: "unknown" };
 };
 export type IntercomHistoryReader = (manager: ExtensionContext["sessionManager"]) => IntercomHistory;
 export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: RoamIntercomToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions, historyReader?: IntercomHistoryReader): IntercomRegistration {
@@ -743,12 +746,17 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   const seenInboundMessages = new Map<string, number>();
   const settledInboundAsks = new Set<string>();
   let historyMode: IntercomHistory["kind"] = "stock";
-  function ownSessionEntries(ctx: ExtensionContext, sessionId: string, cached?: readonly unknown[]): readonly unknown[] {
+  let evidenceCursor: { manager: ExtensionContext["sessionManager"]; nextOrdinal: number; lastEntryId: string | undefined } | undefined;
+  function checkOwnSession(ctx: ExtensionContext, sessionId: string): void {
     const manager = ctx.sessionManager;
     if (manager.getSessionId() !== sessionId || (historyMode === "stock" && !manager.getEntries)) throw new Error("own-session-entries-unavailable");
     const file = manager.getSessionFile?.();
     // Pi keeps fresh sessions in memory until the first conversation message.
     if (file && !existsSync(file)) throw new Error("own-session-entries-unpersisted");
+  }
+  function ownSessionEntries(ctx: ExtensionContext, sessionId: string, cached?: readonly unknown[]): readonly unknown[] {
+    checkOwnSession(ctx, sessionId);
+    const manager = ctx.sessionManager;
     if (historyMode === "stock") return cached ?? manager.getEntries();
     if (historyMode === "windowed") {
       if (cached) return cached;
@@ -759,6 +767,32 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       }
     }
     throw new Error("own-session-entries-unavailable");
+  }
+  function incrementalEvidence(ctx: ExtensionContext, sessionId: string): readonly SessionEntry[] {
+    try {
+      checkOwnSession(ctx, sessionId);
+      const manager = ctx.sessionManager;
+      const history = historyReader?.(manager);
+      if (history?.kind !== "windowed") throw new Error("own-session-entries-unavailable");
+      const position = history.position();
+      const previous = evidenceCursor?.manager === manager ? evidenceCursor : undefined;
+      let fromOrdinal = 0;
+      if (previous && position.kind === "known" && previous.nextOrdinal <= position.value.nextOrdinal) {
+        const tail = previous.lastEntryId === undefined ? undefined : history.ordinal(previous.lastEntryId);
+        if (previous.nextOrdinal === 0 || (tail?.kind === "known" && tail.value === previous.nextOrdinal - 1)) {
+          fromOrdinal = previous.nextOrdinal;
+        }
+      }
+      const read = (from: number) => history.entries({ select: INTERCOM_EVIDENCE_SELECTORS, fromOrdinal: from }, rows => Array.from(rows));
+      let evidence = read(fromOrdinal);
+      if (evidence.kind === "unknown" && fromOrdinal > 0) evidence = read(0);
+      if (evidence.kind === "unknown") throw new Error("own-session-entries-unavailable");
+      evidenceCursor = position.kind === "known" ? { manager, ...position.value } : undefined;
+      return evidence.value;
+    } catch (error) {
+      evidenceCursor = undefined;
+      throw error;
+    }
   }
   function indexPhysicalEntries(entries: readonly unknown[]): Map<string, unknown[]> {
     const index = new Map<string, unknown[]>();
@@ -2255,18 +2289,23 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     deliveryObserver = createIntercomDeliveryObserver({ sessionId: ownSessionId, generation: activationEpoch,
       entries: () => ownSessionEntries(ctx, ownSessionId),
       receipt: recordReceipt, now: () => Date.now() });
+    evidenceCursor = undefined;
     restoredDeliveries.clear(); durableReceipts.clear(); historicalReceipts.clear(); acknowledgedReceipts.clear(); orphanReplies.clear(); notifiedOrphanReplies.clear(); seenInboundMessages.clear(); settledInboundAsks.clear(); pendingInbound.clear();
     for (const timer of incomingDeadlines.values()) clearTimeout(timer); incomingDeadlines.clear();
     const history = historyReader?.(ctx.sessionManager) ?? { kind: "stock" as const };
+    // Capture the physical end before the synchronous restore so any later
+    // appended evidence remains in the first incremental drain.
+    const restorePosition = history.kind === "windowed" ? history.position() : undefined;
     const restored = history.kind === "windowed"
       ? history.entries({ select: INTERCOM_RESTORE_SELECTORS }, rows => Array.from(rows)) : history;
     historyMode = restored.kind === "unknown" ? "unknown" : history.kind;
     if (restored.kind === "unknown") {
       // Incoming work may already have been delivered. Do not reoffer it to Pi on an incomplete restore.
-      notifyIfLive(ctx, "Intercom could not restore saved delivery evidence. Reopen the session before receiving messages.", "warning");
+      notifyIfLive(ctx, HISTORY_UNAVAILABLE_NOTICE, "warning");
     } else {
       const entries = restored.kind === "stock" ? ctx.sessionManager.getEntries?.() ?? [] : restored.value;
       restoreSavedDeliveries(ctx, ownSessionId, entries, restored.kind === "stock");
+      if (restorePosition?.kind === "known") evidenceCursor = { manager: ctx.sessionManager, ...restorePosition.value };
     }
     currentIntercomSessionId = resolveConfiguredIntercomSessionId(currentSessionId, config);
     publishIntercomSessionId(currentIntercomSessionId);
@@ -2410,20 +2449,30 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     startSessionRuntime(ctx);
   });
 
+  function observeRestored(entries: readonly unknown[]): void {
+    const physicalEntries = indexPhysicalEntries(entries);
+    for (const [id, observer] of restoredDeliveries) {
+      observer.observeEntries(physicalEntries.get(id) ?? []);
+      if (observer.snapshot(id)?.observed) restoredDeliveries.delete(id);
+    }
+  }
   pi.on("message_end", () => {
     if (historyMode === "unknown" || (historyMode === "windowed" && !deliveryObserver?.needsEvidence() && !restoredDeliveries.size)) return;
     try {
-      const evidence = historyMode === "windowed" ? ownSessionEntries(runtimeContext!, currentSessionId!) : undefined;
+      const evidence = historyMode === "windowed" ? incrementalEvidence(runtimeContext!, currentSessionId!) : undefined;
       deliveryObserver?.observeEntries(evidence);
-      const physicalEntries = indexPhysicalEntries(evidence ?? ownSessionEntries(runtimeContext!, currentSessionId!));
-      for (const [id, observer] of restoredDeliveries) {
-        observer.observeEntries(physicalEntries.get(id) ?? []);
-        if (observer.snapshot(id)?.observed) restoredDeliveries.delete(id);
-      }
+      observeRestored(evidence ?? ownSessionEntries(runtimeContext!, currentSessionId!));
     } catch { /* Missing physical metadata never proves injection. */ }
   });
   function settleDelivery(): void {
-    if (historyMode === "stock" || deliveryObserver?.needsEvidence()) deliveryObserver?.settle();
+    if (historyMode === "stock") deliveryObserver?.settle();
+    else if (historyMode === "windowed" && deliveryObserver?.needsEvidence()) {
+      deliveryObserver.settle(undefined, () => {
+        const evidence = incrementalEvidence(runtimeContext!, currentSessionId!);
+        observeRestored(evidence);
+        return evidence;
+      });
+    }
   }
   pi.on("agent_settled", () => {
     try { settleDelivery(); } catch { /* Settlement alone does not exclude old queued messages. */ }
@@ -2962,6 +3011,9 @@ Usage:
         }
       }
       refreshRuntimeContext(ctx);
+      if (params.action === "ask" && historyMode === "unknown") {
+        return { content: [{ type: "text", text: HISTORY_UNAVAILABLE_NOTICE }], details: { error: true } };
+      }
       let connectedClient: IntercomClient;
       try {
         connectedClient = await ensureConnected("tool");

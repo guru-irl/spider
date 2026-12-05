@@ -164,7 +164,7 @@ it("blocks until every concurrent chain completes", async () => {
   expect(wouldInterrupt(sessionId)).toBe(false);
 });
 
-it("unblocks reload when a chain step rejects", async () => {
+it("unblocks reload when a chain step's child wait fails", async () => {
   const sessionId = "chain-failure";
   const f = chainFixture(sessionId);
   await f.handler({ chain: [{ agent: "worker" }, { agent: "worker" }] }, f.ctx);

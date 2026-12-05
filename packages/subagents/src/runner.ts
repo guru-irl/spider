@@ -348,7 +348,7 @@ export class Runner {
   async runForeground(opts: RunOpts, onStarted?: (row: RunRow) => void): Promise<RunRow> {
     const run = this.makeRun(opts);
     const handle = this.launch(run, opts, false);
-    onStarted?.(this.deps.store.get(run.id)!);
+    try { onStarted?.(this.deps.store.get(run.id)!); } catch { /* The observer cannot stop the step. */ }
     if (!handle) return this.deps.store.get(run.id)!;
     try {
       const { exitCode, result } = await handle.wait();

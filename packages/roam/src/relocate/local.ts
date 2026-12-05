@@ -256,7 +256,7 @@ type StopRetryCommand = "relocate" | "set-home --force";
 function busy<T>(blockers: readonly string[], retry: StopRetryCommand = "relocate", scope: "session" | "checkout" = "session"): V0Result<T> {
   const list = [...new Set(blockers)], shown = list.slice(0,12);
   const more = list.length > shown.length ? `, and ${list.length-shown.length} more` : "";
-  const note = scope === "checkout" ? " Close every pi in this checkout, including pi for other sessions." : "";
+  const note = scope === "checkout" ? " Close or /reload each listed pi." : "";
   return refusal("session-busy",`Local processes or jobs are still present: ${shown.join(", ")}${more}.${note}`,`Close these, then rerun ${retry}.`);
 }
 function unverifiedStop(retry: StopRetryCommand = "relocate"): V0Result<void> {

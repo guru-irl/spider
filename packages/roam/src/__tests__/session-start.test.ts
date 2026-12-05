@@ -1,8 +1,6 @@
 import { arrivalNotes, contextRelocateFixture, destination as arrivalBox, id as arrivalSession } from "./fixtures/stopped-relocate";
 import * as processApi from "node:child_process";
 import * as fs from "node:fs";
-import fsPromises from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -259,52 +257,68 @@ async function fixture({ at = box, adopted = false }: { at?: string; adopted?: b
 const neighbor = { pid: 83009, startIdentity: "checkout-neighbor" };
 const neighborSession = "neighbor-session";
 
-function showNeighborPi(f: Awaited<ReturnType<typeof fixture>>, onTestFinished: (fn: () => void) => void) {
+function showNeighborPi(f: Awaited<ReturnType<typeof fixture>>, platform: "linux" | "darwin", onTestFinished: (fn: () => void) => void) {
   vi.mocked(processes.locklessPiInCheckout).mockRestore();
+  const lockless = processes.locklessPiInCheckout;
+  vi.spyOn(processes, "locklessPiInCheckout").mockImplementation((checkout, scope) => lockless(checkout, scope, {
+    platform,
+    readCwd: async pid => {
+      if (platform !== "linux" || pid !== neighbor.pid) throw new Error("Unexpected process cwd lookup");
+      return f.placement.cwd;
+    },
+  }));
   const birth = vi.mocked(handoff.processStartIdentity).getMockImplementation()!;
   vi.mocked(handoff.processStartIdentity).mockImplementation(pid => pid === neighbor.pid ? neighbor.startIdentity : birth(pid));
   const list = inventory.getMockImplementation()!;
   inventory.mockImplementation(async (binary, argv, options) => {
     if (binary === "/bin/ps") return { stdout: ` ${neighbor.pid} 1 ${neighbor.pid} ${process.getuid!()} S pi\n`, stderr: "" };
-    if (binary === "/usr/sbin/lsof" && argv.includes(String(neighbor.pid)))
+    if (binary === "/usr/sbin/lsof" && argv.includes(String(neighbor.pid))) {
+      if (platform !== "darwin") throw new Error("Linux must not use lsof for cwd");
       return { stdout: `p${neighbor.pid}\0fcwd\0n${f.placement.cwd}\0\n`, stderr: "" };
+    }
     return list(binary, argv, options);
   });
   onTestFinished(() => { inventory.mockImplementation(list); });
-  if (process.platform === "linux") {
-    const readlink = vi.spyOn(fsPromises, "readlink").mockImplementation(async path => {
-      if (path !== `/proc/${neighbor.pid}/cwd`) throw new Error("Unexpected process cwd lookup");
-      return f.placement.cwd;
-    });
-    syncBuiltinESMExports();
-    onTestFinished(() => { readlink.mockRestore(); syncBuiltinESMExports(); });
-  }
   return join(f.targetRuntime.options.root, "herdr");
 }
 
-it("starts while another session's live pi holds its own ID lock in the checkout", async ({ onTestFinished }) => {
+for (const platform of ["linux", "darwin"] as const) {
+it(`starts on ${platform} while another session's live pi holds its own ID lock in the checkout`, async ({ onTestFinished }) => {
   const f = await fixture();
-  const root = showNeighborPi(f, onTestFinished);
+  const root = showNeighborPi(f, platform, onTestFinished);
   await idLock.claimIdLock(root, neighborSession, neighbor, async () => ({ kind: "live", startIdentity: neighbor.startIdentity }), { bootId: async () => bootId });
   f.admit();
   expect(await f.runtime.startSession(f.request)).toMatchObject({ outcome: "complete", status: "running" });
   expect(f.launches).toHaveLength(1);
 });
 
-it.for(["no lock", "this session's lock", "a different PID", "a different process start", "a different boot", "an unreadable lock"] as const)(
-  "keeps a pi with %s as a checkout blocker", async (kind, { onTestFinished }) => {
+it.for(["no lock", "this session's lock", "this session's lock and another session's lock", "a different PID", "a different process start", "a different boot", "an unreadable lock"] as const)(
+  `keeps a pi with %s as a checkout blocker on ${platform}`, async (kind, { onTestFinished }) => {
     const f = await fixture();
-    const root = showNeighborPi(f, onTestFinished);
+    const root = showNeighborPi(f, platform, onTestFinished);
     if (kind !== "no lock") {
       const owner = { pid: kind === "a different PID" ? neighbor.pid + 1 : neighbor.pid,
         startIdentity: kind === "a different process start" ? "previous-process" : neighbor.startIdentity };
       await idLock.claimIdLock(root, kind === "this session's lock" ? id : neighborSession, owner,
         async () => ({ kind: "absent" }), { bootId: async () => kind === "a different boot" ? "previous-boot" : bootId });
+      if (kind === "this session's lock and another session's lock") {
+        await idLock.claimIdLock(root, id, owner, async () => ({ kind: "absent" }), { bootId: async () => bootId });
+      }
       if (kind === "an unreadable lock") fs.chmodSync(join(root, "id-locks"), 0o755);
     }
     await expect(local.createLocalIO(f.targetRuntime.options).writerBlockers(id, f.placement)).resolves.toEqual([`PID ${neighbor.pid} (pi)`]);
+    if (kind === "this session's lock") {
+      expect(await f.runtime.startSession(f.request)).toMatchObject({ outcome: "pending", status: "starting" });
+      const home = await f.targetRuntime.homes.read(id);
+      if (!home || home.state !== "running") throw new Error("Expected a running home for Start");
+      expect(await f.targetRuntime.adapters.ports.start(home, f.placement)).toMatchObject({ ok: false, refusal: {
+        code: "session-busy", message: expect.stringContaining(`PID ${neighbor.pid} (pi)`),
+      } });
+      expect(f.launches).toHaveLength(0);
+    }
   },
 );
+}
 
 it.each([false, true])("public Start finishes a pending arrival without changing its note epoch (stopped=%s)", async stopped => {
   const f = await contextRelocateFixture({ stopped });

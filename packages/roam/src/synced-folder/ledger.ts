@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSy
 import { isAbsolute, join } from "node:path";
 import { FILE_IDENTITY, OBJECT_NAME, openCheckedPublishDir, type CheckedDirectory, type PublishBinding } from "./checked-writer.js";
 
-export const SHA256_HEX = /^[a-f0-9]{64}(?![\s\S])/;
+export const SHA256_HEX: RegExp = /^[a-f0-9]{64}(?![\s\S])/;
 const SCOPE_ID = /^[a-zA-Z0-9._:-]{1,128}(?![\s\S])/;
 const MAX_RECORD_BYTES = 4096;
 
@@ -18,7 +18,7 @@ export interface ObjectScope {
   readonly generation: number;
 }
 
-export function canonicalScope(scope: ObjectScope) {
+export function canonicalScope(scope: ObjectScope): ObjectScope {
   const { kind, operation, source, destination, enrollment, artifactDigest, generation } = scope;
   if ((kind !== "move" && kind !== "prepared") ||
       ![operation, source, destination, enrollment].every(value => typeof value === "string" && SCOPE_ID.test(value)) ||

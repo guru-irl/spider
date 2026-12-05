@@ -79,14 +79,15 @@ test("declared size with holes is not ready; timer reopens through missing, shor
   expect(f.reserved()).toBe(0);
 });
 
-test.each(["wrong scope", "invalid tag"])("tag and bound scope precede staging: %s", async failure => {
+test.for(["wrong scope", "invalid tag"])("tag and bound scope precede staging: %s", async (failure, { onTestFinished }) => {
   const f = await sealed();
   const { offer, ciphertext } = f;
   if (failure === "invalid tag") ciphertext[ciphertext.length - 1] ^= 1;
   await writeFile(join(f.replica, offer.relativePath), ciphertext, { flag: "wx" });
-  await expect(verifyObject(failure === "wrong scope" ? { ...scope, enrollment: "different" } : scope,
-    { ...offer, sha256: digest(ciphertext) }, f.reader, f.quarantine, new OfferDeadline(f.clock)))
-    .rejects.toMatchObject({ code: "authentication" });
+  const result = verifyObject(failure === "wrong scope" ? { ...scope, enrollment: "different" } : scope,
+    { ...offer, sha256: digest(ciphertext) }, f.reader, f.quarantine, new OfferDeadline(f.clock));
+  onTestFinished(async () => { f.clock.expire(); await result.then(file => file.close(), () => {}); });
+  await expect(result).rejects.toMatchObject({ code: "authentication" });
   expect(await readdir(f.quarantine.directory)).toEqual([]);
   expect(f.reserved()).toBe(0);
 });

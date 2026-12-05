@@ -6,7 +6,7 @@ import { OBJECT_NAME, openCheckedPublishDir, type CheckedDirectory, type Ciphert
 import { canonicalScope, requirePrivateDirectory, retireObject, SHA256_HEX, type ObjectEntry, type ObjectLedger, type ObjectScope } from "./ledger.js";
 
 export const MAX_ATTEMPT_MS = 180_000;
-export const MAX_RAW_BYTES = DEFAULT_LIMITS.sessionBytes;
+export const MAX_RAW_BYTES: number = DEFAULT_LIMITS.sessionBytes;
 const KEY_BYTES = 32;
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
@@ -23,10 +23,12 @@ export interface SyncedOfferV1 {
   readonly remainingMs: number;
 }
 
+type SyncedOfferBody = Omit<SyncedOfferV1, "key" | "nonce"> & { readonly key: string; readonly nonce: string };
+
 const OFFER_FIELDS = ["relativePath", "byteLength", "sha256", "key", "nonce", "remainingMs"] as const;
 
 /** Parse the bounded JSON body at the authenticated control boundary. Bytes are canonical padded base64. */
-export function parseSyncedOffer(input: unknown, rawLimit = MAX_RAW_BYTES): SyncedOfferV1 {
+export function parseSyncedOffer(input: unknown, rawLimit: number = MAX_RAW_BYTES): SyncedOfferV1 {
   const invalid = () => new Error("Invalid synced-folder offer");
   if (typeof input !== "object" || input === null || Array.isArray(input) ||
       Object.keys(input).length !== OFFER_FIELDS.length || !OFFER_FIELDS.every(field => Object.hasOwn(input, field))) throw invalid();
@@ -207,7 +209,7 @@ export async function sealObject(scope: ObjectScope, source: SealSource, root: O
 }
 
 /** Call immediately before bounded authenticated stdin, using the original seal budget. Never log the body. */
-export function prepareSyncedOffer(offer: SyncedOfferV1, root: ObjectPublisher, budget: ObjectBudget) {
+export function prepareSyncedOffer(offer: SyncedOfferV1, root: ObjectPublisher, budget: ObjectBudget): SyncedOfferBody {
   const { relativePath, byteLength, sha256, key, nonce } = offer;
   budget.check();
   try {

@@ -6,7 +6,7 @@ import { afterAll, beforeAll, onTestFinished } from "vitest";
 import { buildSyncedFolderWriter } from "../../../../../scripts/build-synced-folder-writer.mjs";
 import { inspectPublishDirectory, loadPublishAdapter } from "../../synced-folder/checked-writer.js";
 import { ObjectLedger, type ObjectScope } from "../../synced-folder/ledger.js";
-import type { CheckedObjectReader, ObjectClock, Quarantine, SealSource } from "../../synced-folder/object.js";
+import type { CheckedObjectReader, ObjectClock, ObjectPublisher, Quarantine, SealSource } from "../../synced-folder/object.js";
 
 export const scope: ObjectScope = {
   kind: "move", operation: "move-1", source: "source.invalid", destination: "peer.invalid",
@@ -21,13 +21,20 @@ beforeAll(() => {
 });
 afterAll(() => { if (install) rmSync(install, { recursive: true, force: true }); });
 
-export function deferred<T>() {
+export function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>(done => { resolve = done; });
   return { promise, resolve };
 }
 
-export function manualClock() {
+interface ManualClock extends ObjectClock {
+  advance(by: number): void;
+  timer(): Promise<void>;
+  advanceNext(): void;
+  expire(): void;
+}
+
+export function manualClock(): ManualClock {
   let now = 0;
   const timers = new Map<number, { at: number; wake: () => void }>();
   let id = 0;
@@ -72,7 +79,19 @@ export function bytes(data: Buffer): SealSource {
   } };
 }
 
-export async function fixture() {
+interface SyncedFolderFixture {
+  root: string;
+  destination: string;
+  replica: string;
+  ledger: ObjectLedger;
+  publisher: ObjectPublisher;
+  quarantine: Quarantine;
+  reader: CheckedObjectReader;
+  reserved(): number;
+  clock: ManualClock;
+}
+
+export async function fixture(): Promise<SyncedFolderFixture> {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "synced-folder-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const makeDir = (parent: string, name: string) => {

@@ -2,9 +2,9 @@ import { closeSync, fsync, fsyncSync, write } from "node:fs";
 import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 
-export const OBJECT_NAME = /^[a-f0-9]{32}\.enc(?![\s\S])/;
-export const TEMP_NAME = /^\.[a-f0-9]{32}\.enc\.tmp(?![\s\S])/;
-export const FILE_IDENTITY = /^(?:[0-9]{1,20}:){5}[0-9]{1,20}(?![\s\S])/;
+export const OBJECT_NAME: RegExp = /^[a-f0-9]{32}\.enc(?![\s\S])/;
+export const TEMP_NAME: RegExp = /^\.[a-f0-9]{32}\.enc\.tmp(?![\s\S])/;
+export const FILE_IDENTITY: RegExp = /^(?:[0-9]{1,20}:){5}[0-9]{1,20}(?![\s\S])/;
 
 interface PublishAdapter {
   openRoot(): number;

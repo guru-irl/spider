@@ -45,10 +45,10 @@ test.for(["symlink", "directory"])("replaced destination directory cannot redire
   const release = deferred<void>();
   const source = bytes(Buffer.from("opaque"));
   const abort = new AbortController();
-  const result = sealObject(scope, { ...source, async read(buffer) {
+  const result = sealObject(scope, { ...source, async read(buffer, signal) {
     entered.resolve();
     await release.promise;
-    return source.read(buffer);
+    return source.read(buffer, signal);
   } }, f.publisher, new ObjectBudget(1000, f.clock, abort.signal));
   void result.catch(() => {});
   onTestFinished(async () => { abort.abort(); release.resolve(); await result.catch(() => {}); });

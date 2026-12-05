@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { icon, type IconRole } from "../icons.js";
+import { cardTitleIcon, icon, type IconRole } from "../icons.js";
 import { Panel, SectionRule, StatusLine } from "../index.js";
 import { formatAgentLine } from "../agents/footer.js";
 import { card, fitResultLines, statusIcon } from "../renderers/types.js";
@@ -24,6 +24,13 @@ const agent: AgentSnapshot = {
 };
 
 describe("icon styles in rendered rows", () => {
+  it.each([["text", "◆ "], ["nerd", "\uF090 "]] as const)("uses a two-cell %s arrival card glyph", (style, expected) => {
+    const glyph = cardTitleIcon(style, "moved");
+    expect(glyph).toBe(expected);
+    expect(glyph).not.toMatch(/\p{Extended_Pictographic}/u);
+    expect(visibleWidth(glyph)).toBe(2);
+  });
+
   it("italicizes the agent role in the grid", () => {
     const styled: ThemeAdapter = { ...theme("text"), italic: text => `<i>${text}</i>` };
     const opts = { agent, width: 100, height: 2, focused: false, pinned: false, now: 0 };

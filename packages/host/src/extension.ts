@@ -8,6 +8,7 @@ import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from 
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
 import { registerIntercomSessionNames } from "./intercom-session-names.js";
 import { withClickExpansion } from "./message-click-expansion.js";
+import { ROAM_ARRIVAL_MESSAGE_TYPE, roamArrivalRenderer } from "./roam-arrival-card.js";
 import { stripVTControlCharacters } from "node:util";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
 import { bootUsageWorker } from "./usage/worker-entry.js";
@@ -1609,6 +1610,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   pi.registerMessageRenderer?.("spider.escalation", (message, options, theme) =>
     renderEscalationMessage(message, options, theme, iconStyle()),
   );
+  pi.registerMessageRenderer?.(ROAM_ARRIVAL_MESSAGE_TYPE, roamArrivalRenderer(iconStyle));
 
   const herdrPackageRoot = path.resolve(path.dirname(new URL(loadedBundle.url).pathname), loadedBundle.url.includes('/packages/host/src/') ? '../../..' : '..');
   pi.registerCommand?.("herdr-setup", {

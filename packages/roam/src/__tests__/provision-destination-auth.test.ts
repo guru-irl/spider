@@ -378,3 +378,19 @@ it("does not ask the adapter to set a pair when a theme file was refused", async
     { kind: "theme-file", name: "night", file: files.night },
   ]);
 });
+
+it("propagates look-settings-lock-held from the adapter so provisioning can retry", async () => {
+  const home = "/home/fixture", agentDir = home + "/agent", globalRoot = home + "/state", npmPrefix = home + "/npm";
+  const peer: Peer = { machineId: "00000000-0000-4000-8000-000000000002", alias: "box-1.invalid", globalRoot,
+    node: home + "/node", pi: npmPrefix + "/bin/pi", cli: home + "/cli", core: home + "/hc" };
+  const adapter = createHcProvisionAdapter({ peer, operationId: "look-lock", destination: { home, agentDir, npmPrefix, supervisor: home + "/supervisor" },
+    limits: DEFAULT_LIMITS, piProviders: [], transport: { transport: { async resolve() { return peer; } },
+      async executeProvision(_target: Peer, request: Record<string, unknown>) {
+        if ((request.look as { kind: string }).kind === "theme-setting") {
+          throw Object.assign(new Error("Provision request refused"), { code: "look-settings-lock-held" });
+        }
+        return true;
+      },
+    } as never });
+  await expect(adapter.installLook(peer, { theme: { name: "dark" } })).rejects.toMatchObject({ code: "look-settings-lock-held" });
+});

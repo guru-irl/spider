@@ -179,3 +179,20 @@ it("refuses an unknown look write kind", () => {
   expect(f.install({ kind: "unknown", name: "sample" })).toMatchObject({ error: "invalid-request" });
   expect(existsSync(f.settings)).toBe(false);
 });
+
+it("waits out contention on settings.json.lock by refusing without modifying settings, and releases the lock after writing", () => {
+  const f = fixture(), lock = f.settings + ".lock";
+  mkdirSync(f.agentDir, { recursive: true, mode: 0o700 });
+  writeFileSync(f.settings, '{"theme":"old"}', { mode: 0o600 });
+  mkdirSync(lock, { mode: 0o700 });
+  expect(f.install({ kind: "theme-setting", name: "sample" })).toMatchObject({ error: "look-settings-lock-held" });
+  expect(json(f.settings)).toEqual({ theme: "old" });
+  expect(existsSync(lock)).toBe(true);
+  rmSync(lock, { recursive: true });
+  expect(f.install({ kind: "theme-setting", name: "sample" })).toMatchObject({ value: true });
+  expect(json(f.settings)).toEqual({ theme: "sample" });
+  expect(existsSync(lock)).toBe(false);
+  writeFileSync(f.settings, "not json", { mode: 0o600 });
+  expect(f.install({ kind: "theme-setting", name: "sample" }, "look-2")).toMatchObject({ error: "invalid-look-target-json" });
+  expect(existsSync(lock)).toBe(false);
+});

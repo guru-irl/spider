@@ -2,18 +2,20 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
+import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import type { ValidatedScopedExchange } from "./scoped-codec";
 import { portableEnvelope, proveCommittedScopedClosure, proveScopedPrefix, readScopedCursor } from "./scoped-prefix";
 import { readScopedReceipt, writeScopedReceipt, type ScopedReceipt } from "./scoped-receipts";
 import type { ScopedPresentReceiver } from "./scoped-types";
-import { assertRecordChange, batchRecord, isRoamUuid, normalizeHomeProjection } from "./codec";
+import { assertBatchHeader, assertRecordChange, batchRecord, isRoamUuid, normalizeHomeProjection, openPrivateBatch } from "./codec";
+import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, readBulkWindow, scanBulkFile, type RawBulkFile } from "./bulk-codec";
 import { DESCRIPTORS } from "./descriptors";
 import { compareHlc, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "./row-authority";
-import type { ApplyReceipt, BatchRecord, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
+import type { ApplyReceipt, BatchArtifact, BatchHeader, BatchRecord, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
 
 const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 // Match the memory package's default without making replication enforce write limits.
@@ -475,37 +477,113 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
   assertApplyOptions(options);
   if (db.raw.inTransaction) throw new Error("Cannot apply a roaming batch inside an open transaction");
   const changes = readChanges(batch);
+  if (batch.header.count === 0) throw new Error("Empty roaming batches are not imported");
+  const outcome = applyRecords(db, batch, changes, options, unassignedTarget);
+  notifyApply(outcome, batch.header, options);
+  return applyReceipt(batch, outcome.kind === "replay" ? null : performance.now() - started);
+}
+
+type IncomingBatch = Pick<BatchArtifact, "header" | "sha256">;
+type ApplyBulkOptions = ApplyOptions & { maxRows: number; beforeApply?: () => void | Promise<void> };
+const bulkProgress = "bulk-apply";
+const bulkKey = ({ senderMachine, senderStream }: BatchHeader) => JSON.stringify([senderMachine, senderStream]);
+
+function bulkIdentity({ header, sha256 }: IncomingBatch, rawSha256: string) {
+  return { batchId: header.batchId, after: header.after, through: header.through, sha256, rawSha256 };
+}
+function resumeThrough(db: Db, batch: IncomingBatch, rawSha256?: string): number {
+  const progress = readLocal<ReturnType<typeof bulkIdentity> & { appliedThrough: number }>(db, bulkProgress, bulkKey(batch.header));
+  if (progress === undefined) return batch.header.after;
+  if (rawSha256 === undefined) throw new CursorMismatchError();
+  const { appliedThrough, ...identity } = progress;
+  if (!isDeepStrictEqual(identity, bulkIdentity(batch, rawSha256)) || !Number.isSafeInteger(appliedThrough) ||
+      appliedThrough <= batch.header.after || appliedThrough >= batch.header.through) throw new CursorMismatchError();
+  return appliedThrough;
+}
+function replayReceipt(db: Db, batch: IncomingBatch): boolean {
+  const { header, sha256 } = batch;
+  const receipt = db.prepare("SELECT peer_stream, after_seq, through_seq, sha256 FROM roam_receipts WHERE peer_machine = ? AND batch_id = ?")
+    .get(header.senderMachine, header.batchId) as { peer_stream: string; after_seq: number; through_seq: number; sha256: string } | undefined;
+  if (!receipt) return false;
+  if (receipt.peer_stream !== header.senderStream || receipt.after_seq !== header.after || receipt.through_seq !== header.through || receipt.sha256 !== sha256) {
+    throw new Error("Roaming batch receipt conflicts with this digest or range");
+  }
+  return true;
+}
+function relayLookup(db: Db) { return db.prepare("SELECT origin_machine, entity FROM roam_changes WHERE change_id = ?"); }
+function proveRelayedRecord(lookup: ReturnType<typeof relayLookup>, peer: MachineId, id: string): void {
+  const source = lookup.get(id) as { origin_machine: MachineId; entity: Entity } | undefined;
+  if (!source) throw new MissingRelayProofError();
+  if (peerRowSkip(peer, source.origin_machine, source.entity) !== "relayed") throw new Error("Unproved relayed roaming row: change belongs to the sender");
+}
+function applyReceipt({ header, sha256 }: IncomingBatch, applyMs: number | null): ApplyReceipt {
+  return { batchId: header.batchId, stream: header.senderStream, through: header.through, sha256, applyMs };
+}
+
+/** A retry validates the same file, then starts after the last committed merge transaction. */
+export async function applyBulkBatch(db: Db, batch: IncomingBatch, raw: RawBulkFile, options: ApplyBulkOptions): Promise<ApplyReceipt> {
+  const started = performance.now();
+  assertApplyOptions(options);
+  if (db.raw.inTransaction) throw new Error("Cannot apply a roaming batch inside an open transaction");
   const header = batch.header;
-  if (header.count === 0) throw new Error("Empty roaming batches are not imported");
-  const outcome = db.raw.transaction(() => {
+  assertBatchHeader(header);
+  if (header.count === 0 || header.count > HARD_BULK_ROWS || !Number.isSafeInteger(raw.byteLength) ||
+      raw.byteLength < 1 || raw.byteLength > HARD_BULK_BYTES || !/^[a-f0-9]{64}$/.test(raw.sha256) ||
+      !Number.isSafeInteger(options.maxRows) || options.maxRows < 1 || options.maxRows > HARD_BULK_APPLY_ROWS) {
+    throw new Error("Invalid roaming bulk import limits");
+  }
+  const identity = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as Pick<Meta, "machine_id" | "store_key"> | undefined;
+  if (!identity || identity.store_key !== header.storeKey) throw new Error("Roaming destination store does not match this batch");
+  const peerToHub = identity.machine_id === options.hubMachine && header.senderMachine !== options.hubMachine;
+  let relaySource: ReturnType<typeof relayLookup> | undefined;
+  const fd = openPrivateBatch(raw.file, raw.byteLength);
+  try {
+    const windows = await scanBulkFile(fd, raw, header, { storeKey: header.storeKey, senderMachine: header.senderMachine,
+      senderStream: header.senderStream, now: options.now, peerToHub }, options.maxRows,
+    id => proveRelayedRecord(relaySource ??= relayLookup(db), header.senderMachine, id));
+    if (replayReceipt(db, batch)) return applyReceipt(batch, null);
+    const through = resumeThrough(db, batch, raw.sha256);
+    for (const window of windows) {
+      if (window.through <= through) continue;
+      const changes = readBulkWindow(fd, window, header.storeKey);
+      await options.beforeApply?.();
+      const outcome = applyRecords(db, batch, changes, options, false, raw.sha256);
+      if (outcome.kind === "replay") return applyReceipt(batch, null);
+      notifyApply(outcome, header, options);
+      if (window.through !== header.through) await setImmediate();
+    }
+    if (!replayReceipt(db, batch)) throw new Error("Roaming bulk apply did not commit its receipt");
+    return applyReceipt(batch, performance.now() - started);
+  } finally { closeSync(fd); }
+}
+
+function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecord[], options: ApplyOptions,
+  unassignedTarget: boolean, rawSha256?: string) {
+  const header = batch.header;
+  return db.raw.transaction(() => {
     const meta = db.prepare("SELECT machine_id, stream_id, store_key, hlc_ms, hlc_count, importing, roamable, problem FROM roam_meta WHERE id = 1")
       .get() as Meta | undefined;
     if (!meta || (meta.store_key !== header.storeKey && !(unassignedTarget && meta.store_key === null)))
       throw new Error("Roaming destination store does not match this batch");
-    const receipt = db.prepare("SELECT peer_stream, after_seq, through_seq, sha256 FROM roam_receipts WHERE peer_machine = ? AND batch_id = ?")
-      .get(header.senderMachine, header.batchId) as { peer_stream: string; after_seq: number; through_seq: number; sha256: string } | undefined;
-    if (receipt) {
-      if (receipt.peer_stream !== header.senderStream || receipt.after_seq !== header.after || receipt.through_seq !== header.through || receipt.sha256 !== batch.sha256) {
-        throw new Error("Roaming batch receipt conflicts with this digest or range");
-      }
-      return { kind: "replay" as const };
-    }
+    if (replayReceipt(db, batch)) return { kind: "replay" as const };
     if (db.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?").get(FENCE_MACHINE, FENCE_STREAM)) {
       throw new MappingFenceError(header.storeKey);
     }
     if (meta.roamable !== 1 || meta.problem !== null || meta.importing !== 0) throw new Error("Roaming destination store is not ready for this batch");
     const receivingOnHub = !unassignedTarget && meta.machine_id === options.hubMachine;
     const peer = receivingOnHub && header.senderMachine !== options.hubMachine ? header.senderMachine : null;
+    const resume = resumeThrough(db, batch, rawSha256);
+    const through = changes.at(-1)!.seq;
+    if (through <= resume) return { kind: "checkpoint" as const };
+    if (changes[0].seq > resume + 1 || through > header.through) throw new CursorMismatchError();
     const skipped: RowSkipCounts = { relayed: 0, home: 0, unauthorized: 0 };
-    let relaySource: ReturnType<Db["prepare"]> | undefined;
+    let relaySource: ReturnType<typeof relayLookup> | undefined;
     const applicable: RecordChange[] = [];
     for (const change of changes) {
+      if (change.seq <= resume) continue;
       if ("relayedChangeId" in change) {
         if (peer === null) throw new Error("Unexpected relayed roaming record");
-        relaySource ??= db.prepare("SELECT origin_machine, entity FROM roam_changes WHERE change_id = ?");
-        const source = relaySource.get(change.relayedChangeId) as { origin_machine: MachineId; entity: Entity } | undefined;
-        if (!source) throw new MissingRelayProofError();
-        if (peerRowSkip(peer, source.origin_machine, source.entity) !== "relayed") throw new Error("Unproved relayed roaming row: change belongs to the sender");
+        proveRelayedRecord(relaySource ??= relayLookup(db), peer, change.relayedChangeId);
         skipped.relayed++;
         continue;
       }
@@ -519,11 +597,16 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
       .get(header.senderMachine, header.senderStream) as { last_seq: number } | undefined;
     if ((cursor?.last_seq ?? 0) !== header.after) throw new CursorMismatchError();
     const { changed, changedMemory } = mergeChanges(db, applicable, meta, options, header.senderMachine, peer, { kind: "normal", skipped });
-    db.prepare(`INSERT INTO roam_cursors(peer_machine, peer_stream, last_seq) VALUES (?, ?, ?)
-      ON CONFLICT(peer_machine, peer_stream) DO UPDATE SET last_seq = excluded.last_seq`)
-      .run(header.senderMachine, header.senderStream, header.through);
-    db.prepare("INSERT INTO roam_receipts(peer_machine, batch_id, peer_stream, after_seq, through_seq, sha256, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
-      .run(header.senderMachine, header.batchId, header.senderStream, header.after, header.through, batch.sha256, options.now);
+    if (rawSha256 !== undefined && through < header.through) {
+      writeLocal(db, bulkProgress, bulkKey(header), { ...bulkIdentity(batch, rawSha256), appliedThrough: through });
+    } else {
+      if (rawSha256 !== undefined) writeLocal(db, bulkProgress, bulkKey(header), undefined);
+      db.prepare(`INSERT INTO roam_cursors(peer_machine, peer_stream, last_seq) VALUES (?, ?, ?)
+        ON CONFLICT(peer_machine, peer_stream) DO UPDATE SET last_seq = excluded.last_seq`)
+        .run(header.senderMachine, header.senderStream, header.through);
+      db.prepare("INSERT INTO roam_receipts(peer_machine, batch_id, peer_stream, after_seq, through_seq, sha256, applied_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .run(header.senderMachine, header.batchId, header.senderStream, header.after, header.through, batch.sha256, options.now);
+    }
     if (peer !== null && (skipped.relayed || skipped.home || skipped.unauthorized)) {
       try {
         db.raw.transaction(() => {
@@ -537,7 +620,9 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
       ? (db.prepare(`SELECT coalesce(sum(length(content)), 0) AS total FROM ${table} WHERE status = 'active'`).get() as { total: number }).total : null;
     return { kind: "applied" as const, changed, memoryChars, skipped };
   }).immediate();
+}
 
+function notifyApply(outcome: ReturnType<typeof applyRecords>, header: BatchHeader, options: ApplyOptions): void {
   if (outcome.kind === "applied") {
     const { relayed, home, unauthorized } = outcome.skipped;
     if (relayed || home || unauthorized) {
@@ -553,6 +638,4 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
       catch { /* diagnostic is best effort */ }
     }
   }
-  return { batchId: header.batchId, stream: header.senderStream, through: header.through, sha256: batch.sha256,
-    applyMs: outcome.kind === "replay" ? null : performance.now() - started };
 }

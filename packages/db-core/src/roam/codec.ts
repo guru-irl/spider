@@ -253,7 +253,7 @@ export function writePrivateBatch(directory: string, bytes: Buffer): string {
   return file;
 }
 
-function readPrivateBatch(file: string, length: number): Buffer {
+export function openPrivateBatch(file: string, length: number): number {
   owned(lstatSync(dirname(file)), 0o700, "directory");
   owned(lstatSync(file), 0o600, "file");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -261,17 +261,63 @@ function readPrivateBatch(file: string, length: number): Buffer {
     const stat = fstatSync(fd);
     owned(stat, 0o600, "file");
     if (stat.size !== length) throw new Error("Roaming batch length does not match");
+    return fd;
+  } catch (error) { closeSync(fd); throw error; }
+}
+
+function readPrivateBatch(file: string, length: number): Buffer {
+  const fd = openPrivateBatch(file, length);
+  try {
     const bytes = readFileSync(fd);
     if (bytes.length !== length) throw new Error("Roaming batch length does not match");
     return bytes;
   } finally { closeSync(fd); }
 }
 
+export interface BatchExpectation {
+  storeKey: StoreKey; senderMachine: string; senderStream: string; now: number; peerToHub?: boolean;
+}
+
+export function validateBatchHeaderLine(line: string, advertised: BatchHeader, expected: BatchExpectation): BatchHeader {
+  let header: unknown;
+  try { header = parseRoamJson(line); } catch { throw new Error("Invalid roaming batch header JSON"); }
+  assertBatchHeader(header);
+  if (!isDeepStrictEqual(header, advertised) || header.storeKey !== expected.storeKey ||
+      header.senderMachine !== expected.senderMachine || header.senderStream !== expected.senderStream) {
+    throw new Error("Roaming batch header or identity does not match");
+  }
+  return header;
+}
+
+/** Keep one duplicate check across the entire artifact, including all bulk windows. */
+export function batchRecordValidator(header: BatchHeader, expected: BatchExpectation, keyForId = (id: string): string => id): {
+  read(line: string): BatchRecord; finish(): void;
+} {
+  const changes = new Set<string>();
+  let through = header.after;
+  return {
+    read(line: string): BatchRecord {
+      let value: unknown;
+      try { value = parseRoamJson(line); } catch { throw new Error("Invalid roaming record JSON"); }
+      const record = batchRecord(value, header.storeKey);
+      const id = keyForId("relayedChangeId" in record ? record.relayedChangeId : record.changeId);
+      if (record.seq !== ++through || through > header.through || changes.has(id)) throw new Error("Invalid roaming sequence or duplicate change");
+      if ("relayedChangeId" in record) {
+        if (expected.peerToHub !== true) throw new Error("Unexpected relayed roaming record");
+      } else {
+        const skip = expected.peerToHub && peerRowSkip(expected.senderMachine, record.clock.machine, record.entity);
+        if (!skip && record.clock.ms > expected.now && record.clock.ms - expected.now > MAX_SKEW_MS)
+          throw new Error("Remote roaming clock exceeds future skew limit");
+      }
+      changes.add(id);
+      return record;
+    },
+    finish(): void { if (through !== header.through) throw new Error("Roaming batch record count does not match"); },
+  };
+}
+
 /** Check the whole artifact without opening or mutating a destination database. */
-export async function validateBatch(
-  artifact: BatchArtifact,
-  expected: { storeKey: StoreKey; senderMachine: string; senderStream: string; now: number; peerToHub?: boolean },
-): Promise<ValidatedBatch> {
+export async function validateBatch(artifact: BatchArtifact, expected: BatchExpectation): Promise<ValidatedBatch> {
   if (!artifact || typeof artifact.file !== "string" || !artifact.file ||
       !nonnegative(artifact.byteLength) || artifact.byteLength === 0 || artifact.byteLength > HARD_BATCH_BYTES ||
       typeof artifact.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(artifact.sha256) ||
@@ -287,30 +333,11 @@ export async function validateBatch(
   catch { throw new Error("Invalid UTF-8 roaming batch"); }
   if (!text.endsWith("\n")) throw new Error("Incomplete roaming batch");
   const rows = text.slice(0, -1).split("\n");
-  let header: unknown;
-  try { header = parseRoamJson(rows[0]); } catch { throw new Error("Invalid roaming batch header JSON"); }
-  assertBatchHeader(header);
-  if (!isDeepStrictEqual(header, artifact.header) || header.storeKey !== expected.storeKey ||
-      header.senderMachine !== expected.senderMachine || header.senderStream !== expected.senderStream ||
-      rows.length - 1 !== header.count) {
-    throw new Error("Roaming batch header or identity does not match");
-  }
-  const changes = new Set<string>();
-  for (let index = 1; index < rows.length; index++) {
-    let value: unknown;
-    try { value = parseRoamJson(rows[index]); } catch { throw new Error("Invalid roaming record JSON"); }
-    const record = batchRecord(value, header.storeKey);
-    const id = "relayedChangeId" in record ? record.relayedChangeId : record.changeId;
-    if (record.seq !== header.after + index || changes.has(id)) throw new Error("Invalid roaming sequence or duplicate change");
-    if ("relayedChangeId" in record) {
-      if (expected.peerToHub !== true) throw new Error("Unexpected relayed roaming record");
-    } else {
-      const skip = expected.peerToHub && peerRowSkip(expected.senderMachine, record.clock.machine, record.entity);
-      if (!skip && record.clock.ms > expected.now && record.clock.ms - expected.now > MAX_SKEW_MS)
-        throw new Error("Remote roaming clock exceeds future skew limit");
-    }
-    changes.add(id);
-  }
+  const header = validateBatchHeaderLine(rows[0], artifact.header, expected);
+  if (rows.length - 1 !== header.count) throw new Error("Roaming batch header or identity does not match");
+  const validator = batchRecordValidator(header, expected);
+  for (let index = 1; index < rows.length; index++) validator.read(rows[index]);
+  validator.finish();
   const file = writePrivateBatch(dirname(artifact.file), bytes);
   return Object.freeze({ file, byteLength: bytes.length, sha256: artifact.sha256, header: Object.freeze({ ...header }) }) as ValidatedBatch;
 }

@@ -20,6 +20,7 @@ import { startUsageServerIngest } from "./usage/server-ingest.js";
 export { runUsageServerEntry } from "./usage/server-entry.js";
 export { UsageRuntime } from "./usage/runtime.js";
 import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type HerdrMount } from "./herdr/mount.js";
+import type { HostDataSourceOptions } from "./herdr/data-source.js";
 import { routeKillAction } from "./herdr/kill-job.js";
 import { publishDecisionNotification } from "./decisions/notifications";
 import { checkDecisionScope, DECISION_DB_UNAVAILABLE, DECISION_NO_UI, executeDecisionAction, isDecisionDatabaseError, presentDecisionArgs } from "./decisions/actions";
@@ -129,6 +130,19 @@ import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./roam/activation.
 import { createHostIntercomPorts, registerRoamIntercom } from "./roam/intercom.js";
 
 export { registerGlobalAction as registerAction };
+
+/** Needs belongs to Pi's native worktree even when run history is bound elsewhere. */
+export function herdrDecisionNeeds(sessions: Pick<ReturnType<typeof registerDecisionSessions>, 'active'>): NonNullable<HostDataSourceOptions['needs']> {
+  const active = (sessionId: string) => {
+    const session = sessions.active();
+    return session?.sessionId === sessionId ? session : undefined;
+  };
+  return {
+    read: (sessionId: string) => active(sessionId)?.store.readNeeds(),
+    stamp: (sessionId: string) => active(sessionId)?.store.needsStamp(),
+    subscribe: (listener: () => void) => sessions.active()?.subscribe(listener) ?? (() => {}),
+  };
+}
 
 // Hot paths use the shared ready adapter, or FTS while initialization runs.
 // The running module owns the comparison location, regardless of session cwd.
@@ -1796,14 +1810,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
       dataSource: {
         resolveRunDb: owner => openSessionHistoryDb(owner.cwd, owner.sessionId),
-        needs: {
-          read(sessionId) {
-            // Run history can use a bound project or a roaming replica. Needs is local to Pi's native worktree.
-            const session = decisions.active();
-            if (session?.sessionId === sessionId) return session.store.readNeeds();
-          },
-          subscribe: listener => decisions.active()?.subscribe(listener) ?? (() => {}),
-        },
+        needs: herdrDecisionNeeds(decisions),
         openApprovalDbs: openApprovalSnapshot,
         scheduler: sessionSchedulers.get(pi)!,
         readUsage: async (now, owner) => {

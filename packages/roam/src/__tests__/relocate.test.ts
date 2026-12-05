@@ -27,7 +27,7 @@ describe("relocate", () => {
   });
 
   it.each(["home present", "unfence refused"] as const)(
-    "keeps the first move pending when cleanup is unproved: %s", async failure => {
+    "records refusal without admitting the resident when cleanup is unproved: %s", async failure => {
       const f = await contextRelocateFixture();
       const s = state(); s.home = null;
       const p = ports(s), check = p.check;
@@ -55,7 +55,8 @@ describe("relocate", () => {
       expect({ fenced, initialized, unfenced }).toEqual({ fenced: true, initialized: true, unfenced: failure === "unfence refused" });
       if (result.ok || !result.moveId) throw new Error("Expected a refused move with a checkpoint");
       expect(f.runtime.options.journal.read(result.moveId)).toContainEqual(expect.objectContaining({ action: "relocate-checkpoint" }));
-      expect(f.runtime.options.journal.lookupOperation?.(result.moveId)?.state).toBe("pending");
+      expect(f.runtime.options.journal.lookupOperation?.(result.moveId)?.state).toBe("done");
+      expect(f.runtime.options.journal.read(result.moveId).at(-1)).toEqual({ action: "done", result: { refusal: result.refusal } });
     });
 
   it("closes a first move refused after its home was assigned", async () => {
@@ -110,7 +111,7 @@ describe("relocate", () => {
         ? { machineId: box, state: "running", epoch: original.epoch + 2 }
         : { machineId: mac, state: "moving", epoch: original.epoch + 1 } });
       if (result.ok || !result.moveId) throw new Error("Expected a refused move with a checkpoint");
-      expect(f.runtime.options.journal.read(result.moveId)).not.toContainEqual(expect.objectContaining({ action: "done" }));
+      expect(f.runtime.options.journal.read(result.moveId).at(-1)).toEqual({ action: "done", result: { refusal: result.refusal } });
       if (!fault.endsWith("CAS")) expect(hit).toBe(true);
       expect(f.launches).toEqual([]);
       const published = fault === "after note" ? fs.readFileSync(f.boxTranscript) : undefined;

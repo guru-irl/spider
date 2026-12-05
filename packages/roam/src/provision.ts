@@ -319,8 +319,14 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     const details = error && typeof error === "object" && "details" in error ? error.details : undefined;
     const reason = isAgentModeFailure(details, ports.destination.home, ports.destination.agentDir) ||
       isInstallModeFailure(details, ports.destination.home, ports.destination.npmPrefix) ? agentModeRefusal(details) : safeReason(error);
-    const outcome = result(operationId, ["core-changed", "provision-lock-unavailable", "provision-peer-publication-unconfirmed"].includes(reason) || mutated && reason !== "machine-mismatch" ? 3 : 1, reason, null);
-    if (["core-pin-changed", "core-pin-conflict"].includes(reason)) {
+    const outcome = result(operationId, ["core-changed", "provision-lock-unavailable", "provision-peer-publication-unconfirmed", "look-settings-lock-held"].includes(reason) || mutated && reason !== "machine-mismatch" ? 3 : 1, reason, null);
+    if (reason === "look-settings-lock-held") {
+      const retryId = operationId.endsWith("-install") && operationId.length > "-install".length ? operationId.slice(0, -"-install".length) : operationId;
+      const target = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,255}$/.test(input.peer.alias) ? input.peer.alias : input.peer.machineId;
+      outcome.repairCommand = `spider roam upgrade ${target} --operation-id ${retryId}`;
+      await ports.report([{ severity: "warning", repairCommand: outcome.repairCommand,
+        reason: `Destination settings.json.lock is held by another writer. Rerun with --operation-id ${retryId} and the original options once the lock clears.` }]);
+    } else if (["core-pin-changed", "core-pin-conflict"].includes(reason)) {
       const target = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,255}$/.test(input.peer.alias) ? input.peer.alias : input.peer.machineId;
       outcome.repairCommand = `spider roam upgrade ${target} --replace-core-pin`;
     } else if (reason === "destination-permissions-unsafe") {

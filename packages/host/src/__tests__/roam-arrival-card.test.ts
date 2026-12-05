@@ -125,4 +125,13 @@ describe("roam arrival card", () => {
     expect(body(rows)).toBe(expected);
     expect(rows.join("").replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\p{Cc}\u2028\u2029\u202e]/u);
   });
+
+  it("skips structured parsing above 4 KB and renders as an arrival note", () => {
+    const longFolder = "/" + "segment/".repeat(600) + "project";
+    const oversized = note("box-4", longFolder);
+    expect(oversized.length).toBeGreaterThan(4096);
+    const rows = render(oversized).render(120);
+    expect(plain(rows[1])).toContain("Arrival note");
+    expect(plain(rows[1])).not.toContain("moved");
+  });
 });

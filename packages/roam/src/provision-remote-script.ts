@@ -91,7 +91,7 @@ const provisionFailureDiagnostic = new RegExp(
 export const isProvisionFailureDiagnostic = (reason: string): boolean => provisionFailureDiagnostic.test(reason);
 
 const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + "\n" + lookSource + String.raw`
-import { readFileSync, rmdirSync, rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -192,28 +192,6 @@ function tightenLookDirectory(path: string): void {
     tightened = Math.min(${MAX_PERMISSION_TIGHTENINGS}, tightened + 1);
   } finally { closeSync(fd); }
 }
-function acquireSettingsLock(target: string): string {
-  // Pi's FileSettingsStorage uses proper-lockfile (realpath:false, default stale 10s),
-  // whose lock is the exclusive directory settings.json.lock. Reclaim only a stale
-  // empty owned directory (never recursive, never following links) so a crashed
-  // worker or reboot cannot wedge retries on a disabled box.
-  const lock = target + ".lock";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try { mkdirSync(lock, { mode: 0o700 }); return lock; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") bad("unsafe-look-target");
-      const info = lstatSync(lock, { throwIfNoEntry: false });
-      if (!info) { if (attempt === 0) continue; bad("look-settings-lock-held"); }
-      if (info.isSymbolicLink() || !info.isDirectory() || !own(info)) bad("unsafe-look-target");
-      if (attempt > 0 || Date.now() - info.mtimeMs <= 10_000) bad("look-settings-lock-held");
-      try { rmdirSync(lock); }
-      catch (removeError) {
-        if ((removeError as NodeJS.ErrnoException).code !== "ENOENT") bad("look-settings-lock-held");
-      }
-    }
-  }
-  bad("look-settings-lock-held");
-}
 function installLook(home: string, agentDir: string, globalRoot: string, maximum: number, write: LookWrite): true {
   if (write.kind === "ui" && !Object.keys(write.values).length) return true;
   const root = write.kind === "ui" ? globalRoot : agentDir;
@@ -225,7 +203,7 @@ function installLook(home: string, agentDir: string, globalRoot: string, maximum
     // this write's parent and target, including global config outside that tree.
     ensurePrivate(home, parent, false);
   } catch { bad("unsafe-look-target"); }
-  const settingsLock = write.kind === "theme-setting" ? acquireSettingsLock(target) : undefined;
+  const settingsLock = write.kind === "theme-setting" ? acquireSettingsLock(target, "unsafe-look-target") : undefined;
   let current: Stats | undefined, previous: ReturnType<typeof readFile> | undefined;
   let next: Buffer | undefined;
   try {
@@ -270,7 +248,7 @@ function installLook(home: string, agentDir: string, globalRoot: string, maximum
   } finally {
     previous?.bytes.fill(0);
     next?.fill(0);
-    if (settingsLock) try { rmdirSync(settingsLock); } catch { /* lock already released */ }
+    releaseSettingsLock(settingsLock);
   }
 }
 // A private creation receipt binds installer ownership to this exact inode.
@@ -1172,7 +1150,11 @@ catch (error) {
   const details = code === "unsafe-destination" && error && typeof error === "object" && "details" in error &&
     typeof request.home === "string" && typeof request.agentDir === "string" &&
     (isAgentModeFailure(error.details, request.home, request.agentDir) || typeof request.npmPrefix === "string" &&
-      ["release", "release-observe", "release-prepare"].includes(request.action) && isInstallModeFailure(error.details, request.home, request.npmPrefix)) ? error.details : undefined;
+      ["release", "release-observe", "release-prepare"].includes(request.action) && isInstallModeFailure(error.details, request.home, request.npmPrefix)) ? error.details
+    : code === "unsafe-look-target" && error && typeof error === "object" && "details" in error &&
+      error.details && typeof error.details === "object" && "path" in error.details &&
+      typeof request.home === "string" && typeof request.agentDir === "string" &&
+      destinationPermissionPath(error.details.path, request.home, [request.agentDir]) ? { path: error.details.path } : undefined;
   process.stdout.write(JSON.stringify({ kind: "provision", version: 1, error: code, ...(operationId ? { operationId } : {}), ...(path ? { path, ...("recursive" in error && error.recursive === true ? { recursive: true } : {}) } : {}), ...(details ? { details } : {}), ...(cause ? { cause } : {}) }));
 }
 `;

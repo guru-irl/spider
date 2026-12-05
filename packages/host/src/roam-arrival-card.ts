@@ -12,7 +12,10 @@ export const ROAM_ARRIVAL_MESSAGE_TYPE = "spider-roam-arrival";
 // periods, or " in "; take the first separator that starts an absolute path.
 const arrivalNote = /^Moved to ([^\p{Cc}\u2028\u2029]+?) in ((?:\/|[A-Za-z]:[\\/]|\\\\)[^\p{Cc}\u2028\u2029]*)\. (Only the session and Spider context moved\. Workspace files stayed on the previous machine\.(?: See the box agent instructions before setting up the workspace\.)?)(?![\s\S])/u;
 
+const MAX_STRUCTURED_ARRIVAL_LENGTH = 4096;
+
 function parseArrival(text: string) {
+  if (text.length > MAX_STRUCTURED_ARRIVAL_LENGTH) return undefined;
   const [, machine, folder, explanation] = arrivalNote.exec(text) ?? [];
   if (!machine || machine !== machine.trim() || !folder || !explanation) return undefined;
   return { machine, folder, explanation };

@@ -126,10 +126,13 @@ function partitionFor(file: string): number {
 it.each(Array.from({ length: partitionCount }, (_, index) => index))(
   'package test machine names and SSH destinations use reserved domains (part %i)', async (partition) => {
     const failures: string[] = [];
+    let scanned = 0;
     for (const file of await listTestFiles()) {
       if (partitionFor(file) !== partition) continue;
       failures.push(...scanTestSource(file, await readFile(file, 'utf8')));
+      scanned++;
     }
+    expect(scanned).toBeGreaterThan(0);
     expect(failures).toEqual([]);
   },
 );

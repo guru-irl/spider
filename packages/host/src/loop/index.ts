@@ -163,10 +163,10 @@ export class SessionScheduler {
     for (const listener of this.listeners) { try { listener(); } catch { /* readers cannot change scheduler delivery */ } }
   }
 
-  private useSession(action: "loop" | "schedule", ctx: ExtensionContext): void {
+  private useSession(action: "loop" | "schedule", ctx: ExtensionContext, readOnly = false): void {
     if (!this.admitted()) throw new Error("Session ownership is not available; run /spider roam doctor.");
     assertPersistentSession(action, ctx);
-    if (this.restoreUnavailable) throw new Error(TRIGGERS_UNAVAILABLE);
+    if (this.restoreUnavailable && !readOnly) throw new Error(TRIGGERS_UNAVAILABLE);
     if (!this.activated) this.ctx = ctx;
   }
   start(event: SessionStartEvent, ctx: ExtensionContext): void {
@@ -206,6 +206,7 @@ export class SessionScheduler {
   agentStart(): void { if (!this.admitted()) return; this.running = true; if (this.gate) this.gate.started = true; }
   private status(): Result {
     const triggers = this.listTriggers();
+    if (this.restoreUnavailable) return { text: TRIGGERS_UNAVAILABLE, details: { triggers } };
     const text = triggers.map(t => {
       const spec = t.kind === "cron" ? `cron ${JSON.stringify(t.cron)} ${t.tz}` : t.kind === "interval" ? intervalLabel(t) : t.kind;
       const state = t.state === "due" ? "due, waiting for idle" : t.state === "waiting-for-rearm" ? "waiting for re-arm" : `${t.nextAtUtc} UTC (${t.nextAtLocal})`;
@@ -294,7 +295,8 @@ export class SessionScheduler {
   }
 
   async loop(args: LoopArgs, ctx: ExtensionContext): Promise<Result> {
-    this.useSession("loop", ctx);
+    const listing = !args.stop && args.prompt === undefined && args.interval === undefined && args.cron === undefined && args.at === undefined && args.tz === undefined;
+    this.useSession("loop", ctx, listing);
     if (args.prompt !== undefined) assertModelPrompt(args.prompt);
     if (args.at !== undefined) throw new Error("spider loop does not accept at; use spider schedule");
     const name = validName(args.name ?? "loop");
@@ -356,7 +358,7 @@ export class SessionScheduler {
     return { text: `Wakeup scheduled${seconds === undefined ? "" : ` in ${seconds}s`}, at ${this.time.formatInZone(nextAt, trigger.tz)}.${replaced ? ` It replaced the trigger named ${name}.` : ""}${warning ? ` Warning: ${warning}` : ""}`, details: { ...(seconds === undefined ? {} : { delaySeconds: seconds }), fireAt: new Date(nextAt).toISOString(), noop: args.noop === true, ...(warning ? { warning } : {}) } };
   }
   async command(cmd: LoopCommand, ctx: ExtensionContext, origin: PromptOrigin = "user"): Promise<Result> {
-    this.useSession("loop", ctx);
+    this.useSession("loop", ctx, cmd.kind === "list");
     const usage = "Usage: /loop [interval like 5m or 1h] <prompt>, /loop stop [name|all], or /loop to list triggers";
     if (cmd.kind === "list") {
       const status = this.status(); return { text: `${status.text}\n${usage}`, details: status.details };

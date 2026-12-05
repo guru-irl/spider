@@ -192,6 +192,28 @@ function tightenLookDirectory(path: string): void {
     tightened = Math.min(${MAX_PERMISSION_TIGHTENINGS}, tightened + 1);
   } finally { closeSync(fd); }
 }
+function acquireSettingsLock(target: string): string {
+  // Pi's FileSettingsStorage uses proper-lockfile (realpath:false, default stale 10s),
+  // whose lock is the exclusive directory settings.json.lock. Reclaim only a stale
+  // empty owned directory (never recursive, never following links) so a crashed
+  // worker or reboot cannot wedge retries on a disabled box.
+  const lock = target + ".lock";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { mkdirSync(lock, { mode: 0o700 }); return lock; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") bad("unsafe-look-target");
+      const info = lstatSync(lock, { throwIfNoEntry: false });
+      if (!info) { if (attempt === 0) continue; bad("look-settings-lock-held"); }
+      if (info.isSymbolicLink() || !info.isDirectory() || !own(info)) bad("unsafe-look-target");
+      if (attempt > 0 || Date.now() - info.mtimeMs <= 10_000) bad("look-settings-lock-held");
+      try { rmdirSync(lock); }
+      catch (removeError) {
+        if ((removeError as NodeJS.ErrnoException).code !== "ENOENT") bad("look-settings-lock-held");
+      }
+    }
+  }
+  bad("look-settings-lock-held");
+}
 function installLook(home: string, agentDir: string, globalRoot: string, maximum: number, write: LookWrite): true {
   if (write.kind === "ui" && !Object.keys(write.values).length) return true;
   const root = write.kind === "ui" ? globalRoot : agentDir;
@@ -203,17 +225,7 @@ function installLook(home: string, agentDir: string, globalRoot: string, maximum
     // this write's parent and target, including global config outside that tree.
     ensurePrivate(home, parent, false);
   } catch { bad("unsafe-look-target"); }
-  // Pi's FileSettingsStorage serializes settings.json writes with proper-lockfile
-  // (realpath:false), whose lock is the exclusive directory settings.json.lock.
-  let settingsLock: string | undefined;
-  if (write.kind === "theme-setting") {
-    const lock = target + ".lock";
-    try { mkdirSync(lock, { mode: 0o700 }); settingsLock = lock; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") bad("look-settings-lock-held");
-      bad("unsafe-look-target");
-    }
-  }
+  const settingsLock = write.kind === "theme-setting" ? acquireSettingsLock(target) : undefined;
   let current: Stats | undefined, previous: ReturnType<typeof readFile> | undefined;
   let next: Buffer | undefined;
   try {

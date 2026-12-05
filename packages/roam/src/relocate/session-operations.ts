@@ -31,6 +31,8 @@ export interface SessionOperations {
   relocate(request: RelocateRequest, run: (mark: (home: RelocateHome) => void, publish: RelocateProgressObserver) => Promise<SettledRelocateOutcome>,
     read: () => Promise<RelocateHome | null>): Promise<SettledRelocateOutcome>;
   activeMove(id: SessionId): MoveTurn | null;
+  hasActiveMove(id?: SessionId): boolean;
+  discardInterrupted(moveId: string): void;
   moveProgress(): readonly MoveProgress[];
   observeStopped(home: StoppedHome, status: SessionStatus): void;
 }
@@ -174,6 +176,10 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
       });
     },
     activeMove: id => moves.get(id) ?? null,
+    hasActiveMove: id => id === undefined ? moves.size > 0 : moves.has(id),
+    discardInterrupted(moveId) {
+      for (const [id, row] of recovered) if (row.moveId === moveId) recovered.delete(id);
+    },
     observeStopped(home, status) {
       prune();
       const entry = recent.get(home.sessionId), row = entry?.progress;

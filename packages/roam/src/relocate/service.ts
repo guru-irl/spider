@@ -17,6 +17,7 @@ import { MOVE_PROGRESS_KIND, requestMoveProgress } from "./move-progress-client"
 import { MOVE_PRESENTATION_KIND, isPresentationMoveId, type ConfirmedMoveArrival, type MovePresentationRequest } from "./move-presentation-client";
 import { isConfigReviewGeneration, parseWorkspaceConfigHold } from "./project-config";
 import type { SettledRelocateOutcome } from "./relocate";
+import { isOperationId, isSettleOutcome, type SettleOutcome } from "./operation-settlement";
 import type { RelocateRequest, SessionId, SetHomeRequest, SettledHome, V0ControlServices, V0Result } from "./types";
 import type { SessionOutcome, SessionStatus, StartRequest, StopRequest } from "./session-stop-types";
 
@@ -46,6 +47,9 @@ export type V0HubControlServices = V0PlacementControlServices & { sync(request: 
 export interface V0IntercomControl {
   intercomDispatch(request: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult>;
   intercomGeneration(machineId: string): string | null;
+}
+export interface V0SettlementControl {
+  settle(request: { operationId: string }): SettleOutcome;
 }
 export interface V0ProgressControl {
   moveProgress(): readonly MoveProgress[];
@@ -94,6 +98,7 @@ export async function probeV0Control(root: string, timeoutMs: number): Promise<b
 }
 function decode(bytes: Buffer): unknown { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
 type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { version: 1; kind: "set-home"; request: SetHomeRequest }
+  | { version: 1; kind: "settle"; request: { operationId: string } }
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
   | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
   | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> }
@@ -126,6 +131,10 @@ function parse(bytes: Buffer): Request {
         moveId !== undefined && !isPresentationMoveId(moveId) || includeUndone !== undefined && includeUndone !== true)
       throw new Error("Invalid move presentation request");
     return { version: 1, kind: MOVE_PRESENTATION_KIND, request: { moveId, includeUndone } };
+  }
+  if (value.kind === "settle") {
+    if (!exactKeys(r, ["operationId"]) || !isOperationId(r.operationId)) throw new Error("Invalid operation ID");
+    return { version: 1, kind: "settle", request: { operationId: r.operationId } };
   }
   if (value.kind === "sync") {
     const keys = Object.keys(r);
@@ -235,7 +244,7 @@ async function reclaim(path: string): Promise<void> {
   if (!current.isSocket() || current.dev !== stat.dev || current.ino !== stat.ino) throw new Error("V0 socket changed");
   unlinkSync(path);
 }
-export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl & V0PresentationControl & V0IntercomControl>): Promise<{ close(): Promise<void> }> {
+export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl & V0PresentationControl & V0IntercomControl & V0SettlementControl>): Promise<{ close(): Promise<void> }> {
   const path = socketPath(root); privateDirectory(dirname(path)); await reclaim(path);
   const sockets = new Set<Socket>(), requests = new Set<Promise<void>>();
   const intercomLifetime = new AbortController();
@@ -283,6 +292,11 @@ export async function serveV0Control(root: string, services: V0HubControlService
           await send({ version: 1, kind: request.kind, result });
           return;
         }
+        if (request.kind === "settle") {
+          if (!services.settle) { await send({ version: 1, error: "unsupported-control" }); return; }
+          await send({ version: 1, kind: request.kind, result: services.settle(request.request) });
+          return;
+        }
         if (request.kind === MOVE_PROGRESS_KIND) {
           if (!services.moveProgress) { await send({ version: 1, error: "unsupported-control" }); return; }
           await send({ version: 1, kind: request.kind, result: services.moveProgress().filter(isMoveProgress) });
@@ -323,7 +337,7 @@ export async function serveV0Control(root: string, services: V0HubControlService
   })(); } };
 }
 type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND | typeof MOVE_PRESENTATION_KIND | "intercom-link" | "intercom-link-generation" }>;
-export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]> } {
+export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]>; settle(request: { operationId: string }): Promise<SettleOutcome> } {
   async function call(request: ExistingRequest): Promise<unknown> {
     const submission = { attempted: false };
     try { return await callInner(request, submission); }
@@ -358,6 +372,11 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
         try {
           const value = decode(bytes);
           if (!object(value) || value.version !== 1 || value.kind !== request.kind) throw new Error("Invalid v0 reply");
+          if (request.kind === "settle") {
+            if (Object.keys(value).length !== 3 || bytes.indexOf(10) !== bytes.length - 1 ||
+                !isSettleOutcome(value.result, request.request.operationId)) throw new Error("Invalid settle reply");
+            finish(); done(value.result); return;
+          }
           if (request.kind === "sync") {
             if (Object.keys(value).length !== 3 || bytes.length === 0 || bytes.indexOf(10) !== bytes.length - 1) throw new Error("Invalid v0 sync frame");
             const result = parseSyncReply(value.result);
@@ -378,6 +397,7 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
     });
   }
   return {
+    async settle(request) { return await call({ version: 1, kind: "settle", request }) as SettleOutcome; },
     async sync(request) { return await call({ version: 1, kind: "sync", request }) as V0SyncOutcome; },
     async relocate(request) { return await call({ version: 1, kind: "relocate", request }) as SettledRelocateOutcome; },
     async setHome(request) { return await call({ version: 1, kind: "set-home", request }) as V0Result<SettledHome>; },

@@ -1,5 +1,5 @@
 import { runIntercomLinkReceive } from "./relocate/intercom";
-import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
+import { emitSessionRefusal, parseV0Control, runV0Control, runSettle, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
 import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
 import { readV0Routes } from "./relocate/intercom-routes";
@@ -84,6 +84,7 @@ const HELP = `Usage: spider <command>
   spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
+  spider roam settle <operation-id> [--json]
   spider roam set-home <session> <machine> --force
 
 For machine-readable output, --json must come last except with stop and start.
@@ -297,6 +298,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
     try{await runV0Service(()=> (options?.v0?.hub ?? startV0Hub)(root));return 0;}
     catch(error){io.err(error instanceof V0HubLockRefusal ? `${error.message}\n` : "The v0 hub could not start. Check the local roaming configuration.\n");return 1;}
   }
+  if (argv[0] === "roam" && argv[1] === "settle") return runSettle(argv.slice(2), requestV0Services(root).settle, io);
   if (argv[0] === "roam" && ["relocate", "set-home"].includes(argv[1])) {
     const control = parseV0Control(argv), json = argv.at(-1) === "--json";
     const refusal = (code: "invalid-arguments" | "home-unavailable", message: string, nextStep: string, exit: number) => {

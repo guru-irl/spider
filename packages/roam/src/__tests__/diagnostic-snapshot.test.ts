@@ -7,6 +7,7 @@ import { migrate, openDb, openDbReadOnly } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { seedSession } from "@spider/db-core/roam/seed";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
+import { performSnapshotFileRequest, type SnapshotFileRequest } from "../diagnostic-snapshot-files";
 import { runLocalDoctor, runLocalStatus } from "../local-diagnostics";
 import { createIntercomRegistry } from "../intercom-registry";
 import { openIntercomStore } from "../intercom-store";
@@ -18,7 +19,20 @@ const hooks = vi.hoisted(() => ({
   mtimeNs: 0n,
   ctimeNs: 0n,
   beforePrivateOpen: null as null | ((file: string) => void),
+  afterChildCopy: null as null | (() => void),
 }));
+vi.mock("../diagnostic-snapshot-process", async importOriginal => {
+  const actual = await importOriginal<typeof import("../diagnostic-snapshot-process")>();
+  return { snapshotFileRequest: (request: SnapshotFileRequest) => {
+    // Fault injection controls the raw reader directly. Real lock behavior is
+    // exercised by snapshot-locks.test.ts, outside Vitest's module mocks.
+    if (hooks.afterRead || hooks.fixedStamp || hooks.beforePrivateOpen) return performSnapshotFileRequest(request);
+    if (request.kind === "index") return actual.snapshotFileRequest(request);
+    const result = actual.snapshotFileRequest(request);
+    hooks.afterChildCopy?.();
+    return result;
+  } };
+});
 vi.mock("@spider/db-core", async importOriginal => {
   const actual = await importOriginal<typeof import("@spider/db-core")>();
   return { ...actual, openDbReadOnly: (file: string) => {
@@ -60,6 +74,7 @@ afterEach(() => {
   hooks.mtimeNs = 0n; hooks.ctimeNs = 0n;
   vi.useRealTimers(); vi.restoreAllMocks();
   hooks.beforePrivateOpen = null;
+  hooks.afterChildCopy = null;
   vi.unstubAllEnvs();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
@@ -425,7 +440,8 @@ it("doctor keeps at most one store snapshot while inspecting every registered st
   const before = files.map(file => createHash("sha256").update(readFileSync(file)).digest("hex"));
   const maxStoreBytes = Math.max(...files.map(file => statSync(file).size));
   let peak = 0, peakBytes = 0;
-  hooks.afterRead = () => {
+  // For these closed stores the completed private file is the largest copy.
+  hooks.afterChildCopy = () => {
     const directories = readdirSync(temp).filter(name => name.startsWith("spider-roam-inspect-"));
     peak = Math.max(peak, directories.length);
     const bytes = directories.flatMap(name => readdirSync(join(temp, name)).map(file => statSync(join(temp, name, file)).size))
@@ -433,7 +449,7 @@ it("doctor keeps at most one store snapshot while inspecting every registered st
     peakBytes = Math.max(peakBytes, bytes);
   };
   const report = await runLocalDoctor({ root });
-  hooks.afterRead = null;
+  hooks.afterChildCopy = null;
   expect(report.diagnostics.filter(item => item.reason.includes("roam_sessions_capture_ai"))).toHaveLength(2);
   expect(peakBytes).toBeLessThanOrEqual(maxStoreBytes + 65_536);
   expect(peak).toBe(1);

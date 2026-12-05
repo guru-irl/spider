@@ -4,6 +4,10 @@ import { dirname, join } from "node:path";
 import { openDb } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { createDiagnosticSnapshotReader } from "../diagnostic-snapshot";
+import { performSnapshotFileRequest, type SnapshotFileRequest } from "../diagnostic-snapshot-files";
+
+// Keep the simulated mmap stamps in the same process as the raw reader.
+vi.mock("../diagnostic-snapshot-process", () => ({ snapshotFileRequest: (request: SnapshotFileRequest) => performSnapshotFileRequest(request) }));
 
 const times = vi.hoisted(() => new Map<string, { mtimeNs: bigint; ctimeNs: bigint }>());
 vi.mock("node:fs", async importOriginal => {

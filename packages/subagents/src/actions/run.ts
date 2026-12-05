@@ -257,13 +257,14 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
         if (!started) rejectFirst(new Error("Chain ended before the first run was created."));
       }, error => { if (!started) rejectFirst(error); }).finally(releaseChain);
       const first = await firstStarted;
-      const pending = first.status === "running" ? chain.slice(1).map(step => ({
+      const stopped = first.status === "failed" || first.status === "cancelled";
+      const pending = !stopped ? chain.slice(1).map(step => ({
         name: step.name, agent: step.agent ?? "worker", status: "pending" as const,
         model: step.model, thinking: step.thinking, task: step.task,
       })) : [];
       const runs = [first, ...pending];
       const list = runs.map(r => `  • ${r.name ?? r.agent}${"id" in r ? ` — ${r.id}` : ""} (${r.status})`).join("\n");
-      const notStarted = first.status !== "running" ? [`later steps not started: ${chain.slice(1).map(step => step.name ?? step.agent ?? "worker").join(", ")}`] : [];
+      const notStarted = stopped && chain.length > 1 ? [`later steps not started: ${chain.slice(1).map(step => step.name ?? step.agent ?? "worker").join(", ")}`] : [];
       return { content: [`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), details: withWarning({ chain: chain.length, first: first.name ?? first.agent, runs }) };
     }
     if (Array.isArray(args.tasks)) {

@@ -1195,6 +1195,39 @@ describe("box automatic reload", () => {
     expect(replacement.listeners.size).toBe(1);
   });
 
+  it("retries a target after the shim rolls back during reload", async () => {
+    const box = setup(), { old } = box;
+    const stillOld = box.activation("a");
+    old.reload.mockImplementationOnce(async () => {
+      box.writeShim("a");
+      await stillOld.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    box.activate("b");
+    await poll(2);
+    expect(stillOld.reload).toHaveBeenCalledOnce();
+  });
+
+  it.each(["missing", "malformed"] as const)("keeps a target blocked when the shim is %s during reload", async failure => {
+    const box = setup(), { old } = box;
+    const stillOld = box.activation("a");
+    old.reload.mockImplementationOnce(async () => {
+      if (failure === "missing") unlinkSync(box.shim);
+      else publishFile(box.shim, "invalid shim");
+      await stillOld.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    box.activate("b");
+    await poll(2);
+    expect(stillOld.reload).not.toHaveBeenCalled();
+  });
+
   it("suppresses a failed target across reloads without suppressing a different release with the same build", async () => {
     const box = setup(), { old } = box;
     old.reload.mockRejectedValueOnce(new Error("reload failed"));

@@ -8,7 +8,8 @@ function interpolate(tmpl: string, vars: { task: string; previous: string }): st
 export async function runChain(
   runner: Runner,
   steps: Array<{ agent?: string; task?: string; name?: string; model?: string; thinking?: string; context?: "fresh" | "fork" }>,
-  base: { task: string; context: "fresh" | "fork"; skill?: string }
+  base: { task: string; context: "fresh" | "fork"; skill?: string },
+  onFirstStarted?: (row: RunRow) => void,
 ): Promise<RunRow[]> {
   const out: RunRow[] = [];
   let previous = "";
@@ -26,8 +27,8 @@ export async function runChain(
       context: s.context ?? base.context,
       phase: `step-${i + 1}`,
       remainingSteps: steps.slice(i + 1).map(step => step.name ?? step.agent ?? "worker"),
-      async: true, // Foreground within the chain, but the dispatch tool already returned.
-    });
+      async: true, // Foreground within the chain, but the dispatch tool returns after launch.
+    }, i === 0 ? onFirstStarted : undefined);
     out.push(row);
     if (row.status !== "done") break;
     previous = row.result ?? "";

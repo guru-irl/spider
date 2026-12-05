@@ -96,7 +96,8 @@ it("deduplicates and sorts warnings for distinct enrolled cores", async () => {
 it.each([
   ["empty", ""], ["whitespace", "  "], ["padded", " core "], ["null", null], ["number", 42],
   ["object", {}], ["NUL", "core\u0000id"], ["newline", "core\nid"], ["C1 control", "core\u0085id"],
-  ["direction control", "core\u202eid"], ["oversized", "x".repeat(4097)],
+  ["direction control", "core\u202eid"], ["line separator", "core\u2028id"],
+  ["unpaired surrogate", "core\ud800id"], ["oversized", "x".repeat(4097)],
 ])("rejects an invalid %s row ID", async (_label, id) => {
   expect(await check({ machines: [machine(UNRELATED), machine(id)] })).toMatchObject({ ok: false, code: "topology-unavailable" });
 });

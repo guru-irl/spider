@@ -17,10 +17,25 @@ const hubId = "11111111-1111-4111-8111-111111111111";
 const boxId = "22222222-2222-4222-8222-222222222222";
 const clock = { now: Date.now, later: () => () => {} };
 const roots: string[] = [];
-afterEach(() => {
-  vi.restoreAllMocks(); vi.unstubAllEnvs();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+const stops: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  try {
+    const drained = await Promise.allSettled(stops.splice(0).map(stop => stop()));
+    const failure = drained.find(result => result.status === "rejected");
+    if (failure) throw failure.reason;
+  } finally {
+    vi.restoreAllMocks(); vi.unstubAllEnvs();
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  }
 });
+
+function startFixture(root: string) {
+  const service = startManagedIntercomLinks(root, hubId, clock);
+  let stopped: Promise<void> | undefined;
+  const stop = () => stopped ??= service.stop();
+  stops.push(stop);
+  return { ...service, stop };
+}
 
 function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubMachineId">> = {}, failResult = false) {
   const root = mkdtempSync(join(testTmpDir(), "managed-")); roots.push(root);
@@ -83,7 +98,7 @@ it.each([
   { name: "wrong hub", identity: { machineId: boxId, hubMachineId: boxId } },
 ] as const)("refuses to start for $name", ({ identity }) => {
   const f = fixture(identity);
-  expect(() => startManagedIntercomLinks(f.root, hubId, clock)).toThrow("Hub identity changed");
+  expect(() => startFixture(f.root)).toThrow("Hub identity changed");
 });
 
 it.each([
@@ -93,7 +108,7 @@ it.each([
 ] as const)("reports a $brokerCode broker as $failure", async ({ brokerCode, failure }) => {
   const f = fixture();
   vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "refused", code: brokerCode });
-  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  const service = startFixture(f.root);
   try {
     await service.refresh();
     expect(service.currentLink(boxId)).toBeNull();
@@ -104,7 +119,7 @@ it.each([
 it("keeps private generation history after a broker instance change and a manager restart", async () => {
   const f = fixture();
   const request = vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "ready", brokerInstanceId: "hub-broker" });
-  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  const service = startFixture(f.root);
   let generation: string | undefined;
   try {
     await service.refresh();
@@ -117,7 +132,7 @@ it("keeps private generation history after a broker instance change and a manage
   } finally { await service.stop(); }
 
   request.mockResolvedValue({ kind: "refused", code: "unsupported" });
-  const restarted = startManagedIntercomLinks(f.root, hubId, clock);
+  const restarted = startFixture(f.root);
   try { await restarted.refresh(); } finally { await restarted.stop(); }
   const file = join(f.root, "roam", "intercom-link-transitions.json");
   expect(existsSync(file)).toBe(true);
@@ -128,7 +143,7 @@ it("keeps private generation history after a broker instance change and a manage
     stage: "hub-broker", failure: "broker-instance-changed" }));
 });
 
-it("records a result-call failure without copying its diagnostics", async ({ onTestFinished }) => {
+it("records a result-call failure without copying its diagnostics", async () => {
   const f = fixture({}, true);
   vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "ready", brokerInstanceId: "hub-broker" });
   const publish = observations.writeManagedLinkObservation;
@@ -137,14 +152,11 @@ it("records a result-call failure without copying its diagnostics", async ({ onT
     publish(...args);
     if (args[2].state === "down" && args[2].failure === "poll-timeout") down.resolve();
   });
-  const service = startManagedIntercomLinks(f.root, hubId, clock);
-  let stopping: Promise<void> | undefined;
-  const stop = () => stopping ??= service.stop();
-  onTestFinished(stop);
+  const service = startFixture(f.root);
   await down.promise;
   expect(service.currentLink(boxId)).toBeNull();
   expect(readManagedLinkObservation(f.root, f.peer, Date.now())).toMatchObject({ state: "down", failure: "poll-timeout" });
-  await stop();
+  await service.stop();
   const file = join(f.root, "roam", "intercom-link-transitions.json");
   expect(existsSync(file)).toBe(true);
   const raw = readFileSync(file, "utf8");
@@ -161,7 +173,7 @@ it("retains only the last 128 generation transitions", async () => {
     generation: `past-${i}`, observedAtMs: i }));
   writeFileSync(file, JSON.stringify({ version: 1, records: prior }), { mode: 0o600, flag: "wx" });
   vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "refused", code: "unsupported" });
-  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  const service = startFixture(f.root);
   try { await service.refresh(); } finally { await service.stop(); }
   const { records } = JSON.parse(readFileSync(file, "utf8"));
   expect(records).toHaveLength(128);
@@ -176,7 +188,7 @@ it("returns a correlated unsupported reply when the hub has no dispatcher", asyn
     expect(request).toEqual({ kind: "ready" });
     return { kind: "ready", brokerInstanceId: "hub-broker" };
   });
-  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  const service = startFixture(f.root);
   try {
     await service.refresh();
     await f.resultSubmitted;

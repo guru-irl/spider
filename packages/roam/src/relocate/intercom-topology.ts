@@ -1,3 +1,5 @@
+import { identifier } from "@spider/intercom/roam-link-identifiers";
+
 export const TOPOLOGY_RECHECK_MS = 86_400_000;
 
 export interface TopologyWarning {
@@ -17,8 +19,7 @@ export interface BoxTopologyInventory {
 
 // Match the enrolled core identity rules without normalizing IDs for comparison.
 function validCoreId(value: unknown): value is string {
-  return typeof value === "string" && value.length > 0 && value.length <= 4096 && value.trim() === value
-    && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value);
+  return identifier(value, 4096) && value.trim() === value;
 }
 
 function record(value: unknown): value is Record<string, unknown> {

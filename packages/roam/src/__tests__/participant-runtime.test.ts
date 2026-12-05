@@ -1,7 +1,7 @@
 const unavailableMove = async (): Promise<never> => { throw new Error("intercom-move-unavailable"); };
 const movePort = { broker: unavailableMove, bridge: unavailableMove, settlement: unavailableMove, endpoint: unavailableMove, releaseRollbackFence: unavailableMove,
   intake: { close: unavailableMove, drain: unavailableMove, inspect: unavailableMove, checkGeneration: unavailableMove, abort: unavailableMove, ready: unavailableMove } };
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { handleAgentOperation } from "../agent";
 import { startProductionSupervisor } from "../production-supervisor";
 import * as productionSupervisor from "../production-supervisor";
@@ -26,8 +26,10 @@ import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { createParticipantSupervisor } from "../participant-supervisor";
 import { recordReadiness } from "../session-control";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { EventEmitter } from "node:events";
+import nodeFs, { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename, dirname, join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
@@ -298,26 +300,47 @@ it("hub readiness is advertised only for the matching live launch owner", async 
   finally { await adopted.release(); await launcher.release(); }
 }, 5000);
 
-it("durable intent writes wake supervision before the periodic sweep", async () => {
+it("a directory hint re-reads durable intent before the periodic sweep", async () => {
   const createEvents = productionSupervisor.createSupervisorEvents;
-  expect(createEvents).toBeTypeOf("function");
   const f = fixture(); await handleSessionOperation(f.operation, f.ports, { wake: async () => {} });
-  const listeners = new Set<(event: never) => void>();
-  const core = { events() { return { subscribe(listener: (event: never) => void) { listeners.add(listener); return () => listeners.delete(listener); }, dispose() {} }; } };
-  let finish!: () => void, owned = true; const stopped = new Promise<void>(resolve => { finish = resolve; });
+  const file = f.global.db.raw.name;
+  const core: Parameters<typeof createEvents>[1] = { events: () => ({
+    ready: Promise.resolve(), async lookup() { return null; }, subscribe: () => () => {}, dispose() {},
+  }) };
+  let hint: ((event: string, name: string) => void) | undefined;
+  const closed = vi.fn();
+  const watch = vi.spyOn(nodeFs, "watch").mockImplementation(((path: string, _options: unknown, listener: typeof hint) => {
+    expect(path).toBe(dirname(file));
+    hint = listener;
+    return Object.assign(new EventEmitter(), { close: closed });
+  }) as unknown as typeof nodeFs.watch);
+  syncBuiltinESMExports();
+  onTestFinished(() => { watch.mockRestore(); syncBuiltinESMExports(); });
+  let ready!: () => void, finish!: () => void, owned = true;
+  const registered = new Promise<void>(resolve => { ready = resolve; });
+  const stopped = new Promise<void>(resolve => { finish = resolve; });
+  const events = { subscribe(listener: () => void) {
+    return createEvents(file, core).subscribe(() => { listener(); ready(); });
+  } };
   const stops: string[] = [];
-  const supervisor = createParticipantSupervisor({ root: f.global.root, agent: f.ports, events: createEvents(f.global.db.raw.name, core as never),
+  const supervisor = createParticipantSupervisor({ root: f.global.root, agent: f.ports, events,
     clock: { now: () => 1, later: () => () => {} },
     owner: async () => owned ? { kind: "live", identity: { bootId: "boot-1", pid: 123, startTime: "start-1" } } : { kind: "absent" },
     diagnostics: async () => [], async stop(id) { stops.push(id); owned = false; finish(); return { kind: "absent" }; }, notify: async () => {},
     async launch() { throw new Error("must not launch"); } });
   try {
     supervisor.start(); await supervisor.reconcile();
+    await expect(waitForHint(registered)).resolves.toBeUndefined();
     await createRunningIntentAuthority(f.global.db).stop("s-1");
+    expect(stops).toEqual([]);
+    // A directory backend may not report a write to an existing WAL. Deliver
+    // the hint explicitly while keeping the SQLite write and re-read real.
+    expect(hint).toBeTypeOf("function");
+    hint?.("change", `${basename(file)}-wal`);
     await expect(waitForHint(stopped)).resolves.toBeUndefined();
     expect(stops).toEqual(["s-1"]);
   } finally { await supervisor.stop(); }
-  expect(listeners.size).toBe(0);
+  expect(closed).toHaveBeenCalledOnce();
 }, 5000);
 
 it("core events trigger crash reconciliation without waiting for the sweep", async () => {

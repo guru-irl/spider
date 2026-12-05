@@ -186,8 +186,19 @@ export function sessionHistory(manager: object): { kind: "stock" } | UnknownHist
   const narrow = manager as NarrowManager;
   return {
     kind: "windowed",
+    // Pi checks each body read against the snapshot; draining would read unused bodies.
     entries: (query, consume) => attempt(() => consume(narrow.iterateHistory(query))),
-    metadata: (query, consume) => attempt(() => consume(narrow.iterateHistoryMetadata(query))),
+    metadata: (query, consume) => attempt(() => {
+      const iterator = narrow.iterateHistoryMetadata(query)[Symbol.iterator]();
+      // A consumer's early exit must not close Pi's iterator before its trailing check.
+      const view: Iterable<SessionHistoryMetadata> = { [Symbol.iterator]: () => ({ next: () => iterator.next() }) };
+      try {
+        const value = consume(view);
+        let next = iterator.next();
+        while (!next.done) next = iterator.next();
+        return value;
+      } finally { iterator.return?.(); }
+    }),
     usage: (fromOrdinal, consume) => attempt(() => consume(narrow.getUsageRecords(fromOrdinal))),
     usageDelta: previous => attempt(() => usageDelta(narrow, previous)),
     ordinal: id => attempt(() => narrow.getEntryOrdinal(id)),

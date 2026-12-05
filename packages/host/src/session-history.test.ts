@@ -125,6 +125,24 @@ describe("session history adapter", () => {
     expect(history.latestCompaction({ event: { branchLeafId: "missing-leaf" } })).toEqual({ kind: "unknown" });
   });
 
+  it("withholds metadata when the trailing snapshot check fails after an early return", () => {
+    const rows = [customRow("first", "root", "notice"), customRow("second", "first", "notice")];
+    const bodies = vi.fn();
+    let checks = 0;
+    const manager = windowedHistory(() => rows, () => "second", {
+      assertSnapshot() { if (++checks === 2) throw Error("Stale history snapshot"); }, readBody: bodies,
+    });
+    const history = sessionHistory(manager);
+    if (history.kind !== "windowed") throw Error("Expected a complete windowed API");
+    const result = history.metadata({}, entries => {
+      for (const entry of entries) return entry.id;
+      return undefined;
+    });
+    expect(result).toEqual({ kind: "unknown" });
+    expect(checks).toBe(2);
+    expect(bodies).not.toHaveBeenCalled();
+  });
+
   it("does not publish counts when opening a narrow query fails", () => {
     const manager = windowedHistory(() => [], () => null);
     const history = sessionHistory({ ...manager, iterateHistoryMetadata() { throw Error("stale history snapshot"); } });

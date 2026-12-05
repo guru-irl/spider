@@ -98,6 +98,46 @@ function historyFooter(mode: "stock" | "windowed", initial: SessionEntry[], init
   };
 }
 
+it("mounts an unavailable footer when the initial windowed usage read fails", () => {
+  const f = historyFooter("windowed", accountingRows(), "tag");
+  f.getUsageRecords.mockImplementation(() => { throw Error("Snapshot unavailable"); });
+  mount(f);
+  expect(f.setFooter).toHaveBeenCalledOnce();
+  const text = f.render().join("\n");
+  expect(text).toContain("history unavailable");
+  expect(text).not.toContain(" AIC");
+  expect(text).not.toContain("↑");
+});
+
+it("hides prior totals when a windowed usage refresh fails", () => {
+  const f = historyFooter("windowed", accountingRows(), "tag");
+  mount(f);
+  expect(f.render()[1]).toContain("↑4.5k ↓10");
+  f.appendRow(asyncCharge);
+  f.getUsageRecords.mockImplementation(() => { throw Error("Snapshot unavailable"); });
+  mounted!.refresh();
+  const text = f.render().join("\n");
+  expect(text).toContain("history unavailable");
+  expect(text).not.toContain(" AIC");
+  expect(text).not.toContain("↑");
+});
+
+it("rebuilds complete totals after a windowed usage read recovers", () => {
+  const f = historyFooter("windowed", accountingRows(), "tag");
+  mount(f);
+  const read = f.getUsageRecords.getMockImplementation()!;
+  f.appendRow(asyncCharge);
+  f.getUsageRecords.mockImplementation(() => { throw Error("Snapshot unavailable"); });
+  mounted!.refresh();
+  expect(f.render().join("\n")).toContain("history unavailable");
+  f.getUsageRecords.mockImplementation(read);
+  mounted!.refresh();
+  expect(f.render()[1]).toContain("↑6.0k ↓10");
+  expect(f.render()[1]).toContain("1.1 AIC");
+  expect(f.render().join("\n")).not.toContain("history unavailable");
+  expect(f.getUsageRecords.mock.calls.at(-1)).toEqual([0]);
+});
+
 it("reads only the newly committed facts on an idle tick after an append", () => {
   const f = historyFooter("windowed", accountingRows(), "tag");
   mount(f);

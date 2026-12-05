@@ -352,18 +352,22 @@ function style(node: RecordedNode, name: string) {
 afterEach(() => vi.unstubAllGlobals());
 
 it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps 30 pt rows and 22 pt icon centers on collapse', (version) => {
-  const fixture = renderFixture(version, { published: true, spaces: [localA, localB] });
+  const fixture = renderFixture(version, { published: true, spaces: [localA, localB, remoteA] });
   for (const width of [268, 44]) {
     fixture.sidebar.size.px = width;
     const root = fixture.view.render();
-    const rows = all(root).filter(node => /^space-(?:s\d|new)$/.test(node.id ?? ''));
-    expect.soft(rows.map(row => row.id)).toEqual(['space-s1', 'space-s2', 'space-new']);
+    const rows = all(root).filter(node => /^space-(?:s\d|r\d|new)$/.test(node.id ?? ''));
+    expect.soft(rows.map(row => row.id)).toEqual(['space-s1', 'space-s2', 'space-r1', 'space-new']);
     for (const row of rows) {
       expect.soft(style(row, 'h')).toEqual([30]);
       expect.soft(row.calls.some(([name]) => name.startsWith('rounded'))).toBe(false);
-      const slot = row.id === 'space-new' || width === 268 ? row.items.flatMap(all).find(node => style(node, 'w')?.[0] === 44) : row;
+      const slot = row.id === 'space-new' || row.id === 'space-r1' || width === 268 ? row.items.flatMap(all).find(node => style(node, 'w')?.[0] === 44) : row;
       expect.soft(slot && style(slot, 'w')).toEqual([44]);
       expect.soft(slot && style(slot, 'justify_center')).toEqual([]);
+      if (width === 44) {
+        expect.soft(style(row, 'pr'), `${row.id} pr when collapsed`).toBeUndefined();
+        expect.soft(style(row, 'pl'), `${row.id} pl when collapsed`).toBeUndefined();
+      }
     }
     expect.soft(style(all(root)[0]!, 'border_b')).toEqual([1]);
     expect.soft(style(all(root)[0]!, 'border_color')).toEqual(['#58585b']);

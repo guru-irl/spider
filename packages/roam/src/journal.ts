@@ -5,6 +5,7 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { assertTestConfigPath, openDb, openDbReadOnly, withRetry } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
+import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
 import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { storeScope } from "@spider/db-core/roam/codec";
 import type { Journal, JournalOperationState, Operation } from "./contracts";
@@ -57,17 +58,9 @@ function prepareFile(file: string): void {
   // The shared fixture guard runs before this module creates any directories.
   assertTestConfigPath(file);
   makeDirectoryPrivate(dirname(file));
-  let fd: number;
-  try { fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600); }
-  catch (error) {
-    if (["ELOOP", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) throw unsafe();
-    throw error;
-  }
-  try {
-    const stat = fstatSync(fd);
-    checkOwned(stat, false);
-    if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o600) fchmodSync(fd, 0o600);
-  } finally { closeSync(fd); }
+  const policy = { unsafe };
+  const target = reserveSqliteFile(file, policy);
+  if (process.platform !== "win32") enforcePrivateSqliteMode(file, target, policy);
   checkSidecar(`${file}-wal`);
   checkSidecar(`${file}-shm`);
 }

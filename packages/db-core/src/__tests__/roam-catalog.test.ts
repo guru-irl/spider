@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import * as core from "../index";
 import { fenceReplicaForMapping } from "../roam/apply";
@@ -10,11 +10,6 @@ import { openDbAt, openDbReadOnlyAt } from "../registry";
 import { openLinkedStore, StoreProofError } from "../roam/store-links";
 import { catalogReplica, parseLocationStores, recordLocation, resolveSessionReplica } from "../roam/catalog";
 import type { StoreKey } from "../roam/types";
-
-vi.mock("node:fs", async importOriginal => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, openSync: vi.fn(actual.openSync) };
-});
 
 const local = "11111111-1111-4111-8111-111111111111";
 const remote = "22222222-2222-4222-8222-222222222222";
@@ -62,46 +57,20 @@ it("does not verify or publish a replica fenced by a mapping", () => {
   expect(() => core.linkVerifiedStore(global.db, link)).toThrowError(expect.objectContaining({ code: "ROAM_MAPPING_FENCED" }));
 });
 
-it("holds a no-follow inode pin across the SQLite open", () => {
+it("rejects a linked pathname replaced during its open and closes the opened handle", () => {
   const global = createReplica("global", local); fixtures.push(global);
-  const link = storeFixture(global.db, repoKey);
-  const opens = vi.mocked(openSync).mock;
-  const first = opens.calls.length;
-  const db = openLinkedStore(global.db, link, file => {
-    const index = opens.calls.findIndex(([path], index) => index >= first && path === file);
-    expect(index).toBeGreaterThanOrEqual(first);
-    const flags = opens.calls[index][1] as number;
-    if (constants.O_NOFOLLOW !== undefined) expect(flags & constants.O_NOFOLLOW).toBe(constants.O_NOFOLLOW);
-    const { dev, ino } = fstatSync(opens.results[index].value as number, { bigint: true });
-    expect({ dev: String(dev), ino: String(ino) }).toEqual({ dev: link.dev, ino: link.ino });
-    return openDbReadOnlyAt(file);
-  });
-  db.close();
-});
-
-it("refuses a different inode on the linked-store pin descriptor", () => {
-  const global = createReplica("global", local); fixtures.push(global);
-  const link = storeFixture(global.db, repoKey);
-  const other = join(global.root, "other-file");
-  writeFileSync(other, "fixture");
-  const fd = openSync(other, constants.O_RDONLY);
-  const pin = fstatSync(fd, { bigint: true });
-  vi.mocked(openSync).mockReturnValueOnce(fd);
-  const opened: ReturnType<typeof openDbReadOnlyAt>[] = [];
+  const link = storeFixture(global.db, repoKey), other = join(global.root, "other-file");
+  writeFileSync(other, "fixture", { mode: 0o600 });
+  const opened: NonNullable<ReturnType<typeof openDbReadOnlyAt>>[] = [];
   try {
     expect(() => openLinkedStore(global.db, link, file => {
-      const db = openDbReadOnlyAt(file);
+      const db = openDbReadOnlyAt(file)!;
       opened.push(db);
+      renameSync(other, file);
       return db;
     })).toThrow(StoreProofError);
-  } finally {
-    vi.mocked(openSync).mockReset();
-    for (const db of opened) if (db?.raw.open) db.close();
-    try {
-      const current = fstatSync(fd, { bigint: true });
-      if (current.dev === pin.dev && current.ino === pin.ino) closeSync(fd);
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EBADF") throw error; }
-  }
+    expect(opened[0]?.raw.open).toBe(false);
+  } finally { for (const db of opened) if (db.raw.open) db.close(); }
 });
 
 it("refuses an unsafe SQLite sidecar before opening a linked file", () => {

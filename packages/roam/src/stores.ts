@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { migrate, openDb, openDbReadOnly, readRoamMachineRole, type Db } from "@spider/db-core";
 import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch, applyBulkBatch } from "@spider/db-core/roam/apply";
@@ -11,6 +11,7 @@ import { bulkApplyLease, exportStoreBatch, receiveBulk } from "./bulk-transfer";
 import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
+import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
 import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -130,18 +131,9 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       privateDirectory(dirname(file));
     }
     privateDirectory(dirname(file));
-    if (existsSync(file)) {
-      const stat = lstatSync(file);
-      if (!stat.isFile() || stat.isSymbolicLink() || realpathSync(file) !== file || typeof process.getuid === "function" && stat.uid !== process.getuid())
-        throw new Error("Unsafe store destination");
-    }
     for (const suffix of ["-wal", "-shm"]) if (existsSync(file + suffix) && lstatSync(file + suffix).isSymbolicLink()) throw new Error("Unsafe store sidecar");
-    const fd = openSync(file, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new Error("Unsafe store destination");
-      fchmodSync(fd, 0o600);
-    } finally { closeSync(fd); }
+    const policy = { canonical: true, unsafe: () => new Error("Unsafe store destination") };
+    enforcePrivateSqliteMode(file, reserveSqliteFile(file, policy), policy);
     let db = handles.get(file);
     if (!db) {
       db = openDb(file);

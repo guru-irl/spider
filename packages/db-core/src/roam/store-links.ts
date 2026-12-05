@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { assertTestDbPath, openDbReadOnly, type Db } from "../db";
 import { FENCE_MACHINE, FENCE_STREAM, MappingFenceError } from "./apply";
@@ -136,31 +136,20 @@ function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
     if (sidecar && (!sidecar.isFile() || !owned(sidecar))) throw new Error(`Store link has an unsafe SQLite sidecar: ${key}`);
     if (sidecar) requireSafeMode(file + suffix, sidecar.mode);
   }
-  return stat;
 }
 
-/** Pin a separate file descriptor across the SQLite open and recheck the path.
- * SQLite opens by path; we check metadata, not inode identity, on its handle. */
+/** Check the recorded pathname before and after opening without a raw fd close.
+ * These checks do not identify the inode SQLite actually opened. */
 export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, open: (file: string) => Db | undefined): Db {
   assertStoreLink(link);
   requireStoreFile(catalog, link);
   const redirect = mappingRedirect(catalog, link.key);
   if (redirect && redirect !== link.file) throw new MappingFenceError(link.key);
-  let fd: number;
-  try { fd = openSync(link.file, constants.O_RDONLY | constants.O_NOFOLLOW); }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT" && code !== "ELOOP") throw error;
-    throw new StoreProofError(`Store link file changed before opening: ${link.key}`, { cause: error });
-  }
   let db: Db | undefined;
   try {
-    const pin = fstatSync(fd, { bigint: true });
     db = open(link.file);
     if (!db) throw new StoreProofError(`Store link file is missing: ${link.key}`);
-    const current = requireStoreFile(catalog, link);
-    if (pin.ino === 0n || pin.dev !== current.dev || pin.ino !== current.ino)
-      throw new StoreProofError(`Store link file changed while opening: ${link.key}`);
+    requireStoreFile(catalog, link);
     const meta = db.prepare(`SELECT store_key,machine_id,stream_id,
       EXISTS (SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?) AS fenced
       FROM roam_meta WHERE id=1`).get(FENCE_MACHINE, FENCE_STREAM) as
@@ -170,7 +159,6 @@ export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, ope
     if (meta.fenced) throw new MappingFenceError(link.key);
     return db;
   } catch (error) { db?.close(); throw error; }
-  finally { closeSync(fd); }
 }
 
 export function verifyStoreLink(catalog: RoamCatalogSource, key: StoreKey, options: { busyTimeoutMs?: number } = {}): StoreLink {

@@ -642,20 +642,32 @@ describe("v0 controls", () => {
       }
     } finally { setGlobalDbPathForTests(null); project.close(); global.close(); }
   });
-  it("reports an unknown outcome when the hub drops a submitted relocate", async () => {
+  it("reports an unknown outcome without resubmitting when the hub drops a tracked relocate", async () => {
     const root = mkdtempSync(join(resolve(".spider/scratch"), "lr-")); roots.push(root);
     mkdirSync(join(root, "roam"), { mode: 0o700 });
     writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
     writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
     vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
     const socketPath = join(root, "roam", "relocate.sock"), requests: unknown[] = [];
-    const server = createServer(socket => socket.once("data", bytes => { requests.push(JSON.parse(String(bytes))); socket.destroy(); }));
+    const server = createServer(socket => {
+      let frame = "";
+      socket.setEncoding("utf8").on("data", chunk => {
+        frame += chunk;
+        const end = frame.indexOf("\n");
+        if (end < 0) return;
+        requests.push(JSON.parse(frame.slice(0, end)));
+        socket.destroy();
+      });
+    });
     await new Promise<void>(done => server.listen(socketPath, done)); chmodSync(socketPath, 0o600);
     const f = fixture();
     try {
       expect(await main(["roam", "relocate", "session-abc", "box-a.invalid", "--json"], f.io, { v0: { catalog } })).toBe(3);
       expect(JSON.parse(f.out.join(""))).toMatchObject({ ok: false, refusal: { code: "outcome-unknown", nextStep: expect.stringContaining("spider roam doctor") } });
-      expect(requests).toEqual([{ version: 1, kind: "relocate", request: { sessionId: "session-abc", destinationMachine: box } }]);
+      expect(requests).toEqual([{ version: 1, kind: "relocate-tracked", request: {
+        sessionId: "session-abc", destinationMachine: box,
+        requestId: expect.stringMatching(/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/),
+      } }]);
     } finally { await new Promise<void>(done => server.close(() => done())); }
   });
   it("v0 controls bypass legacy hub and deferred gates", async () => {

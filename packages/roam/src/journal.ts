@@ -279,6 +279,7 @@ function resultReferences(value: unknown): string[] {
   visit(value); return [...refs];
 }
 export interface ArtifactJournal extends Journal {
+  begin(operation: Operation, pinnedLook?: { digest: string; noSettings: boolean }): ReturnType<Journal["begin"]>;
   lookupOperation(id: string): JournalOperationState | null;
   hasArtifactReference(value: string): boolean;
   referenceCheck(): (value: string) => boolean;
@@ -375,7 +376,7 @@ export function openJournal(file: string): ArtifactJournal {
     return value => referenceTerms(value).some(term => references.has(referenceHash(term)));
   });
   return {
-    begin(operation) {
+    begin(operation, pinnedLook) {
       const argumentsDigest = digest(operation);
       return withDatabase(file, db => db.raw.transaction(() => {
         const row = db.prepare("SELECT digest, result_json FROM roam_operations WHERE operation_id = ?").get(operation.id) as OperationRow | undefined;
@@ -389,6 +390,8 @@ export function openJournal(file: string): ArtifactJournal {
         if (operation.kind === "export") refs.push(operation.id);
         db.prepare("INSERT INTO roam_operations(operation_id, machine_id, expected_epoch, kind, digest, references_json) VALUES (?, ?, ?, ?, ?, ?)")
           .run(operation.id, operation.machineId, operation.expectedEpoch, operation.kind, argumentsDigest, JSON.stringify([...new Set(refs.map(referenceHash))]));
+        if (pinnedLook) db.prepare("INSERT INTO roam_operation_actions(operation_id, action, result_json) VALUES (?, ?, ?)")
+          .run(operation.id, "provision-look-pinned", objectJson(pinnedLook));
         return { kind: "new" as const, result: null };
       }).immediate());
     },

@@ -1,10 +1,13 @@
 import { afterEach, expect, it, vi } from "vitest";
-import fs, { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { main } from "../cli";
+import { runProvisionCli } from "../provision-cli";
+import { createHcProvisionAdapter } from "../provision-adapter";
+import { DEFAULT_LIMITS, type Peer } from "../contracts";
 import * as transportModule from "../transport";
 import * as hubModule from "../production-hub";
 import * as provisionModule from "../provision";
@@ -169,7 +172,7 @@ it("requires an explicit agent directory for a nonstandard prefix", async () => 
   expect(f.errors()).toContain("provision-agent-directory-required"); expect(install).not.toHaveBeenCalled();
   expect(f.reads.mock.calls.filter(([, name]) => name === "auth.json")).toEqual([]);
 }, 5000);
-it("upgrades with only the look and refuses a replay with changed look data", async () => {
+function lookUpgradeFixture({ applyLook }: { applyLook: boolean }) {
   const f = fixture(), home = join(f.root, "box-home"), agent = join(home, "install", "agent"), globalRoot = join(home, "state");
   const config = join(f.root, "config.json"), theme = join(f.agent, "themes", "glass.json"), themeFile = '{"name":"glass","colors":{}}';
   mkdirSync(join(f.agent, "themes"), { mode: 0o700 });
@@ -184,7 +187,8 @@ it("upgrades with only the look and refuses a replay with changed look data", as
   mkdirSync(join(globalRoot, "roam"), { recursive: true, mode: 0o700 });
   writeFileSync(join(globalRoot, "roam", "machine.json"), '{"machineId":"00000000-0000-4000-8000-000000000002"}', { mode: 0o600 });
   const destSettings = join(agent, "settings.json"), destConfig = join(globalRoot, "config.json"), destAuth = join(agent, "auth.json");
-  writeFileSync(destSettings, '{"theme":"dark","defaultModel":"local"}', { mode: 0o600 });
+  const originalSettings = Buffer.from('{ "theme": "dark", "defaultModel": "local" }\n');
+  writeFileSync(destSettings, originalSettings, { mode: 0o600 });
   writeFileSync(destConfig, '{"ui.icons":"fallback","keep":true}', { mode: 0o600 });
   writeFileSync(destAuth, "unchanged sign-in", { mode: 0o600 });
 
@@ -204,7 +208,8 @@ it("upgrades with only the look and refuses a replay with changed look data", as
     }) as never);
   }
   syncBuiltinESMExports();
-  let lookWrites = 0;
+  const lookRequests: unknown[] = [];
+  let interrupt = false;
   vi.mocked(transportModule.createProvisionTransport).mockImplementation(({ enrolled }) => {
     const peer = enrolled[0];
     const inventory = { ...healthyInventory(), legacyPairs: "legacy-upgrade-ready" as const };
@@ -223,7 +228,10 @@ it("upgrades with only the look and refuses a replay with changed look data", as
           intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };
         if (["enrollment", "clear-secrets"].includes(String(request.action))) return true;
         if (request.action !== "install-look") throw new Error(`unexpected effect: ${request.action}`);
-        lookWrites++;
+        lookRequests.push(request.look);
+        if (interrupt) throw Object.assign(new Error("unconfirmed look write"), { code: "provision-failed" });
+        // Replay tests exercise the real CLI and journal, not the remote file writer.
+        if (!applyLook) return true;
         const mapped = Object.fromEntries(Object.entries(request).map(([key, value]) => [key, typeof value === "string" && value.startsWith("/home/fixture") ? home + value.slice("/home/fixture".length) : value]));
         const child = spawnSync(process.execPath, ["--input-type=module", "-e", getProvisionRemoteScript()], {
           input: JSON.stringify(mapped), cwd: home, env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 3000,
@@ -235,33 +243,138 @@ it("upgrades with only the look and refuses a replay with changed look data", as
       },
     } as never;
   });
-  const args = ["roam", "upgrade", "box-1.invalid", "--use-destination-auth", "--yes", "--no-settings",
-    "--skill", "fixture", "--release", f.release, "--operation-id", "look-upgrade"];
-  expect(await main(args, f.io), f.errors()).toBe(0);
-  expect(JSON.parse(readFileSync(destSettings, "utf8"))).toEqual({ theme: "glass", defaultModel: "local" });
-  expect(JSON.parse(readFileSync(destConfig, "utf8"))).toEqual({ "ui.icons": "nerd", "ui.spiderGlyphs": true, keep: true });
-  expect(readFileSync(join(agent, "themes", "glass.json"), "utf8")).toBe(themeFile);
-  expect(readFileSync(destAuth, "utf8")).toBe("unchanged sign-in");
-  expect(lookWrites).toBeGreaterThan(0);
+  const args = ["roam", "upgrade", "box-1.invalid", "--use-destination-auth", "--yes", "--skill", "fixture", "--operation-id", "look-upgrade"];
+  return { ...f, agent, config, theme, themeFile, args, destSettings, destConfig, destAuth, originalSettings, forbidden, lookRequests, interrupt(value: boolean) { interrupt = value; },
+    pinnedLook: join(f.root, "roam", "provision-source", "look-upgrade", "look.json") };
+}
 
-  const applied = lookWrites;
+it.each([false, true])("upgrades with only the look (--no-settings: %s)", async noSettings => {
+  const f = lookUpgradeFixture({ applyLook: true });
+  const args = [...f.args, "--release", f.release, ...(noSettings ? ["--no-settings"] : [])];
   expect(await main(args, f.io), f.errors()).toBe(0);
+  if (noSettings) expect(readFileSync(f.destSettings)).toEqual(f.originalSettings);
+  else expect(JSON.parse(readFileSync(f.destSettings, "utf8"))).toEqual({ theme: "glass", defaultModel: "local" });
+  expect(JSON.parse(readFileSync(f.destConfig, "utf8"))).toEqual({ "ui.icons": "nerd", "ui.spiderGlyphs": true, keep: true });
+  expect(readFileSync(join(f.agent, "themes", "glass.json"), "utf8")).toBe(f.themeFile);
+  expect(readFileSync(f.destAuth, "utf8")).toBe("unchanged sign-in");
+  expect(f.lookRequests.length).toBeGreaterThan(0);
+  expect(f.forbidden).toEqual([]);
+  expect(f.output() + f.errors()).not.toContain("fixture-only");
+}, 5000);
+
+
+function editHubLook(f: ReturnType<typeof lookUpgradeFixture>) {
   const replace = (path: string, text: string) => {
     const temporary = join(f.root, "look-edit.json");
     writeFileSync(temporary, text, { mode: 0o600 });
     renameSync(temporary, path);
   };
-  const refuseChangedLook = async () => {
-    const before = f.errors().length;
-    expect(await main(args, f.io)).toBe(1);
-    expect(f.errors().slice(before)).toContain("provision-operation-arguments-changed");
-  };
-  replace(theme, '{"name":"glass","colors":{"text":"new"}}');
-  await refuseChangedLook();
-  replace(theme, themeFile);
-  replace(config, '{"ui.icons":"fallback","ui.spiderGlyphs":true}');
-  await refuseChangedLook();
-  expect(lookWrites).toBe(applied);
-  expect(forbidden).toEqual([]);
+  replace(f.theme, '{"name":"glass","colors":{"text":"new"}}');
+  replace(f.config, '{"ui.icons":"fallback","ui.spiderGlyphs":true}');
+}
+
+it("replays a completed upgrade after hub edits without writing the box", async () => {
+  const f = lookUpgradeFixture({ applyLook: false });
+  const args = [...f.args, "--no-settings"];
+  expect(await main([...args, "--release", f.release], f.io), f.errors()).toBe(0);
+  const applied = f.lookRequests.length;
+  expect(applied).toBeGreaterThan(0);
+  expect(existsSync(f.pinnedLook)).toBe(false);
+  editHubLook(f);
+  expect(await main(args, f.io), f.errors()).toBe(0);
+  expect(f.lookRequests).toHaveLength(applied);
+  expect(f.forbidden).toEqual([]);
   expect(f.output() + f.errors()).not.toContain("fixture-only");
 }, 5000);
+
+it.each([false, true])("refuses the opposite settings flag on replay (completed: %s)", async completed => {
+  const f = lookUpgradeFixture({ applyLook: false });
+  f.interrupt(!completed);
+  expect(await main([...f.args, "--no-settings", "--release", f.release], f.io), f.errors()).toBe(completed ? 0 : 3);
+  const applied = f.lookRequests.length;
+  expect(await main(f.args, f.io)).toBe(1);
+  expect(f.errors()).toContain("provision-operation-arguments-changed");
+  expect(f.lookRequests).toHaveLength(applied);
+}, 5000);
+
+it("retries an interrupted upgrade with the pinned theme file and UI values", async () => {
+  const f = lookUpgradeFixture({ applyLook: false }), args = [...f.args, "--no-settings"];
+  f.interrupt(true);
+  expect(await main([...args, "--release", f.release], f.io), f.errors()).toBe(3);
+  expect(lstatSync(f.pinnedLook).mode & 0o7777).toBe(0o600);
+  editHubLook(f);
+  f.lookRequests.length = 0;
+  f.interrupt(false);
+  expect(await main(args, f.io), f.errors()).toBe(0);
+  expect(f.lookRequests).toEqual([
+    { kind: "theme-file", name: "glass", file: f.themeFile },
+    { kind: "ui", values: { "ui.icons": "nerd", "ui.spiderGlyphs": true } },
+  ]);
+  expect(existsSync(f.pinnedLook)).toBe(false);
+}, 5000);
+
+it.each(["missing", "changed"])("refuses a pending retry when the pinned look is %s", async damage => {
+  const f = lookUpgradeFixture({ applyLook: false });
+  f.interrupt(true);
+  expect(await main([...f.args, "--release", f.release], f.io), f.errors()).toBe(3);
+  if (damage === "missing") {
+    if (existsSync(f.pinnedLook)) unlinkSync(f.pinnedLook);
+  } else {
+    const temporary = f.pinnedLook + ".new";
+    writeFileSync(temporary, '{}', { mode: 0o600 }); renameSync(temporary, f.pinnedLook);
+  }
+  const applied = f.lookRequests.length;
+  expect(await main(f.args, f.io)).toBe(1);
+  expect(f.errors()).toContain(`provision-pinned-look-${damage}`);
+  expect(f.errors()).toContain("Restore");
+  expect(f.lookRequests).toHaveLength(applied);
+}, 5000);
+
+it.each([false, true])("shows names and sizes, not values, before consent (destination auth: %s)", async useDestinationAuth => {
+  const f = fixture();
+  mkdirSync(join(f.agent, "themes"), { mode: 0o700 });
+  const file = '{"name":"glass","colors":{"accent":"fixture-color"}}';
+  writeFileSync(join(f.agent, "themes", "glass.json"), file, { mode: 0o600 });
+  writeFileSync(join(f.agent, "settings.json"), '{"theme":"glass"}', { mode: 0o600 });
+  writeFileSync(join(f.root, "config.json"), '{"ui.icons":"fixture-icons"}', { mode: 0o600 });
+  vi.spyOn(provisionModule, "provision").mockImplementation(async (request, ports) => {
+    await ports.confirm(request.peer.alias, request.confirmedProviders);
+    return { code: 0, reason: "installed", operationId: request.operation.id, home: null, epoch: null, repairCommand: null, value: { hostingReady: true, permissionTightenings: 0 } };
+  });
+  const atPrompt: string[] = [];
+  const ask = vi.fn(async () => { atPrompt.push(f.output()); return "yes"; });
+  const result = await runProvisionCli({ root: f.root, target: "box-1.invalid", release: f.release, yes: false,
+    consent: null, useDestinationAuth, noSettings: useDestinationAuth }, f.io, { tty: true, ask });
+  expect(ask).toHaveBeenCalledOnce();
+  expect(result.code, f.errors()).toBe(0);
+  const [preview] = atPrompt;
+  expect(preview).toContain(`theme file ${Buffer.byteLength(file)} bytes -> /home/fixture/install/agent/themes/glass.json`);
+  expect(preview).toContain(useDestinationAuth ? "theme key left unchanged" : "theme key -> /home/fixture/install/agent/settings.json");
+  expect(preview).toContain("Spider ui keys: ui.icons -> /home/fixture/state/config.json");
+  expect(preview).not.toMatch(/fixture-color|fixture-icons/);
+}, 5000);
+
+it("does not ask the adapter to set a pair when a theme file was refused", async () => {
+  const home = "/home/fixture", agentDir = home + "/agent", globalRoot = home + "/state", npmPrefix = home + "/npm";
+  const peer: Peer = { machineId: "00000000-0000-4000-8000-000000000002", alias: "box-1.invalid", globalRoot,
+    node: home + "/node", pi: npmPrefix + "/bin/pi", cli: home + "/cli", core: home + "/hc" };
+  const writes: unknown[] = [];
+  const adapter = createHcProvisionAdapter({ peer, operationId: "look-attempt", destination: { home, agentDir, npmPrefix, supervisor: home + "/supervisor" },
+    limits: DEFAULT_LIMITS, piProviders: [], transport: { transport: { async resolve() { return peer; } },
+      async executeProvision(_target: Peer, request: Record<string, unknown>) {
+        expect(request.action).toBe("install-look");
+        writes.push(request.look);
+        if ((request.look as { kind: string; name: string }).name === "night") {
+          throw Object.assign(new Error("nonretryable look refusal"), { code: "unsafe-look-target" });
+        }
+        return true;
+      },
+    } as never });
+  const files = { day: '{"name":"day"}', night: '{"name":"night"}' };
+  const warnings = await adapter.installLook(peer, { theme: { name: "day/night", files } });
+  expect(warnings).toContain("Destination pi theme left unchanged because its theme file could not be written.");
+  expect(writes).toEqual([
+    { kind: "theme-file", name: "day", file: files.day },
+    { kind: "theme-file", name: "night", file: files.night },
+  ]);
+});

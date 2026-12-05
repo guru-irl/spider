@@ -90,8 +90,10 @@ For machine-readable output, --json must come last except with stop and start.
 Stop and start accept their flags in any order. Use -- before a session name starting with a dash.
 For sync or doctor, use -- <machine> or --machine <machine> for names starting with a dash.
 Use enroll to add a box, or upgrade to install or repair an enrolled box.
-Enrollment and upgrades carry the hub's Pi theme and Spider ui.* settings in every mode, even with --no-settings.
-Use --use-destination-auth --yes to keep the destination's sign-in and other agent files.
+Enrollment and upgrades carry the hub's active Pi theme files and Spider ui.* settings in every mode.
+With --no-settings, the box keeps its own theme choice.
+Use --use-destination-auth --yes to keep the destination's sign-in; only the look is carried.
+With --use-destination-auth, --skill has no effect.
 Enrollment leaves box enable as a separate local step.
 Anyone with the user's shell access can invoke it. While disabled, an upgrade does not enable the box or start hosting.
 Before forget, confirm the machine is destroyed. If it can still run, stop its supervisor before reassigning any homes, or two copies can run.

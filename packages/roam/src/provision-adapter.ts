@@ -5,6 +5,7 @@ import type { AuthPorts, AuthStage } from "./auth";
 import type { Limits, Peer } from "./contracts";
 import type { ProvisionDestination, ProvisionPorts, ProvisionVerification } from "./provision-contracts";
 import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, VerifiedReleaseFailure } from "./provision-contracts";
+import { carriesThemeSetting } from "./provision-look";
 import { lookRefusals, type LookWrite } from "./look-values";
 import { isProvisionAction, isProvisionCause, UnsupportedProvisioningNodeError } from "./provision-remote-script";
 import type { SelectedFile } from "./selected-files";
@@ -251,18 +252,25 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
     },
     async installLook(target, look) {
       const warnings: string[] = [];
-      async function write(label: string, look: LookWrite): Promise<void> {
+      async function write(label: string, look: LookWrite): Promise<boolean> {
         try {
           if (await action(target, "install-look", { look }) !== true) throw new HerdrError("invalid-provision-reply", "Invalid look install reply");
+          return true;
         } catch (error) {
           if (!(error instanceof HerdrError) || !Object.hasOwn(lookRefusals, error.code)) throw error;
           warnings.push(`${label} left unchanged: ${lookRefusals[error.code as keyof typeof lookRefusals]}.`);
+          return false;
         }
       }
       if (look.theme) {
-        const { name, file } = look.theme;
-        if (file !== undefined) await write("Destination Pi theme file", { kind: "theme-file", name, file });
-        await write("Destination Pi settings.json", { kind: "theme-setting", name });
+        let allWritten = true;
+        for (const [name, file] of Object.entries(look.theme.files ?? {})) {
+          if (!await write("Destination Pi theme file", { kind: "theme-file", name, file })) allWritten = false;
+        }
+        if (carriesThemeSetting(look)) {
+          if (allWritten) await write("Destination Pi settings.json", { kind: "theme-setting", name: look.theme.name });
+          else warnings.push("Destination pi theme left unchanged because its theme file could not be written.");
+        }
       }
       if (look.ui) await write("Destination Spider config.json", { kind: "ui", values: look.ui });
       return warnings;

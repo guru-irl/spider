@@ -1,6 +1,7 @@
 type LookValue = string | boolean | number;
 export interface ProvisionLook {
-  readonly theme?: { readonly name: string; readonly file?: string };
+  readonly theme?: { readonly name: string; readonly files?: Readonly<Record<string, string>> };
+  readonly noSettings?: true;
   readonly ui?: Readonly<Record<string, LookValue>>;
 }
 export type LookWrite = { kind: "theme-setting"; name: string } | { kind: "theme-file"; name: string; file: string }
@@ -19,6 +20,11 @@ export function isLookObject(value: unknown): value is Record<string, unknown> {
 }
 export function validLookThemeName(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value) && value !== "system";
+}
+export function validLookThemeSetting(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const names = value.split("/");
+  return names.length <= 2 && names.every(validLookThemeName);
 }
 export function builtInLookTheme(name: string): boolean { return name === "dark" || name === "light"; }
 export function validLookThemeFile(name: string, value: unknown): value is string {

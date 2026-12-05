@@ -374,7 +374,7 @@ it("previews and records the fixed selection and exact selected Copilot auth byt
   expect(expectedByTransfer).toBe(size);
   expect(selectedByTransfer).toEqual(["settings.json", "models.json", "keybindings.json", "AGENTS.md"]);
   expect(expectedFiles).toEqual(metadata);
-  expect(look).toEqual({ theme: { name: "fixture" } });
+  expect(look).toEqual({});
   const consentFiles = f.journal.read("preview-1").find(row => row.action === "human-consent")?.result.files;
   expect(consentFiles).toEqual([{ path: "auth.json", size, mode: 0o600 }, ...metadata]);
   output = ""; errors = "";
@@ -470,10 +470,13 @@ it("prunes the completed source snapshot and safely replays without repacking", 
   expect(install).toHaveBeenCalledTimes(1); expect(transport).toHaveBeenCalledTimes(2);
   expect(resolvePeer).not.toHaveBeenCalled(); expect(remoteFlag).not.toHaveBeenCalled();
   expect(output).toContain("installed"); expect(errors).toBe("");
-  writeFileSync(join(agent, "settings.json"), '{"theme":"lite"}', { mode: 0o600 });
-  expect(await main(args, io)).toBe(1); expect(errors).toContain("provision-operation-arguments-changed");
+  const editedSettings = join(agent, "settings.new");
+  writeFileSync(editedSettings, '{"theme":"light"}', { mode: 0o600 });
+  renameSync(editedSettings, join(agent, "settings.json"));
+  expect(await main(args, io)).toBe(0); expect(errors).toBe("");
   expect(install).toHaveBeenCalledTimes(1);
-  writeFileSync(join(agent, "settings.json"), '{"theme":"dark"}', { mode: 0o600 });
+  expect(await main([...args, "--no-settings"], io)).toBe(1);
+  expect(errors).toContain("provision-operation-arguments-changed");
   writeFileSync(f.release, "another-release"); errors = "";
   expect(await main([...args, "--release", f.release], io)).toBe(1);
   expect(errors).toContain("release-arguments-changed"); expect(install).toHaveBeenCalledTimes(1);
@@ -1143,6 +1146,7 @@ it("closes both journal rows and clears staging when abandon wins at the consent
   const result = await f.run(f.request, { tty: true, async ask() {
     expect(ids.map(id => f.journal.lookupOperation(id)?.state)).toEqual(["pending", "pending"]);
     expect(existsSync(join(staged, "release.tgz"))).toBe(true);
+    expect(existsSync(join(staged, "look.json"))).toBe(true);
     expect(await f.abandon()).toBe(0);
     afterAbandon = { states: ids.map(id => f.journal.lookupOperation(id)?.state), staged: existsSync(staged) };
     return "yes";
@@ -1154,7 +1158,10 @@ it("closes both journal rows and clears staging when abandon wins at the consent
   expect(existsSync(f.reservationFile)).toBe(false);
   expect(existsSync(staged)).toBe(false);
   for (const id of ids) {
-    expect(f.journal.read(id)).toEqual([{ action: "done", result: expect.objectContaining({ code: 1, reason: "provision-reservation-abandoned", operationId: id }) }]);
+    expect(f.journal.read(id)).toEqual([
+      ...(id === ids[0] ? [{ action: "provision-look-pinned", result: { digest: expect.stringMatching(/^[a-f0-9]{64}$/), noSettings: false } }] : []),
+      { action: "done", result: expect.objectContaining({ code: 1, reason: "provision-reservation-abandoned", operationId: id }) },
+    ]);
   }
 });
 

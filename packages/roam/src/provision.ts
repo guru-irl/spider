@@ -109,6 +109,11 @@ function safeReason(error: unknown): string {
 }
 
 /** Install selected files only after a target-bound consent record exists. */
+// Provisioning always handles the theme separately, even when there is no look to carry.
+export function prepareProvisionSelection(sourceRoot: string, selected: readonly string[], maxBytes: number): PreparedFiles {
+  return prepareSelectedFiles({ sourceRoot, selected, maxBytes, omitTheme: true });
+}
+
 export async function provision(input: ProvisionRequest, ports: ProvisionPorts): Promise<ProvisionInstallOutcome> {
   const operationId = typeof input?.operation?.id === "string" ? input.operation.id : "";
   if (!input?.peer || !isMachineId(input.peer.machineId)) return result(operationId, 1, "invalid-provision-request", null);
@@ -145,8 +150,8 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     if (agentDirectory.status === "custom") return result(operationId, 1, peer.agentDir ? "agent-directory-mismatch" : "custom-agent-directory-unsupported", null);
     if (agentDirectory.status !== "default") return result(operationId, 3, "agent-directory-unverified", null);
     const look = input.look, lookDigest = provisionLookDigest(look), installLook = ports.transfer.installLook;
-    if (lookDigest && !installLook) throw new Error("invalid-provision-request");
-    const selected = prepareSelectedFiles({ sourceRoot: ports.source.agentRoot, selected: input.selected, maxBytes: ports.limits.agentBytes, omitTheme: look !== undefined });
+    if ((look.theme || look.ui) && !installLook) throw new Error("invalid-provision-request");
+    const selected = prepareProvisionSelection(ports.source.agentRoot, input.selected, ports.limits.agentBytes);
     credentialFiles = selected.credentialFiles;
     if (input.expectedFiles !== undefined && JSON.stringify(describeSelectedFiles(selected)) !== JSON.stringify(input.expectedFiles) ||
         input.expectedSelectionDigest !== undefined && provisionSelectionDigest(selected) !== input.expectedSelectionDigest) throw new Error("selected-files-changed");
@@ -290,7 +295,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
     switchState = "confirmed";
     // The intercom switchover may reconcile its own settings.json writes on
     // retry. Apply the theme after that step, before publishing the box.
-    if (look && lookDigest && installLook) {
+    if ((look.theme || look.ui) && installLook) {
       const warnings = await installLook(peer, look);
       if (warnings.length) await ports.report(warnings.map(reason => ({ severity: "warning", repairCommand: null, reason })));
     }

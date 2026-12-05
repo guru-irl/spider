@@ -8,6 +8,7 @@ import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { applyIntercomSwitchover, filesystemSwitchoverPorts } from "../../../../scripts/intercom-switchover.mjs";
 import { DEFAULT_LIMITS } from "../contracts";
 import type { Outcome, Peer, Transport } from "../contracts";
+import type { ProvisionRequest } from "../provision-contracts";
 import { openJournal } from "../journal";
 import { installPiAuth } from "../auth";
 import { inspectDestinationSettings, inspectAgentPrivateModes, installSelectedFiles } from "../selected-files";
@@ -29,9 +30,7 @@ import * as observations from "../remote-observations";
 import * as launchd from "../launchd";
 import { bootstrapPeer, healthyInventory } from "./bootstrap-fixture";
 
-type Provision = (input: { operation: { id: string; machineId: string; expectedEpoch: null; kind: string; args: Record<string, never> }; peer: Peer;
-  selected: readonly string[]; includeAuth: boolean; confirmedProviders: readonly string[]; expectedAuthBytes?: number;
-  expectedFiles?: readonly { path: string; size: number; mode: number }[]; expectedSelectionDigest?: string; replaceCorePin?: boolean; requireDestinationAuth?: boolean }, ports: unknown) => Promise<Outcome<{ hostingReady: boolean }>>;
+type Provision = (input: ProvisionRequest, ports: unknown) => Promise<Outcome<{ hostingReady: boolean }>>;
 const provision = (provisionModule as { provision?: Provision }).provision;
 const roots: string[] = [];
 
@@ -152,7 +151,7 @@ function fixture() {
     },
   };
   const request = (id: string, includeAuth = false, providers: readonly string[] = [], selected: readonly string[] = ["settings.json"]) => ({
-    operation: { id, machineId: bootstrapPeer.machineId, expectedEpoch: null, kind: "provision", args: {} }, peer: bootstrapPeer,
+    look: {}, operation: { id, machineId: bootstrapPeer.machineId, expectedEpoch: null, kind: "provision", args: {} }, peer: bootstrapPeer,
     selected, includeAuth, confirmedProviders: providers,
   });
   return { root, source, destination, staging, units, global, journal, write, releaseFile, coreFile, terminals, stageFile, state, events, confirmations, persisted, preview,
@@ -731,7 +730,7 @@ it("without auth install succeeds but hosting remains disabled", async () => {
   expect(f.persisted[0].pi).toBe(bootstrapPeer.pi);
   expect(posix.isAbsolute(f.persisted[0].pi)).toBe(true);
   const settings = JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"));
-  expect(settings).toEqual({ theme: "sample" });
+  expect(settings).toEqual({});
   expect(settings).not.toHaveProperty("packages");
   expect(f.preview).toHaveLength(1);
 }, 5000);
@@ -749,7 +748,7 @@ it("installs selected Pi files and previews their metadata without their content
   f.write(f.source, "skills/unselected/SKILL.md", "do not copy");
   const result = await provision!(f.request("portable", false, [], ["settings.json", "models.json", "keybindings.json", "themes", "AGENTS.md", "skills/check"]), f.ports);
   expect(result).toMatchObject({ code: 0 });
-  expect(JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"))).toEqual({ defaultModel: "demo", theme: "sample" });
+  expect(JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"))).toEqual({ defaultModel: "demo" });
   expect(readFileSync(join(f.destination, "models.json"), "utf8")).toBe(models);
   expect(readFileSync(join(f.destination, "keybindings.json"), "utf8")).toBe('{"app.exit":"ctrl+x"}');
   expect(readFileSync(join(f.destination, "themes/sample.json"), "utf8")).toBe("theme contents");
@@ -759,10 +758,10 @@ it("installs selected Pi files and previews their metadata without their content
   expect(f.preview[0]).toMatchObject({ selectedFiles: [
     { path: "AGENTS.md", size: 20, mode: 0o600 }, { path: "keybindings.json", size: 21, mode: 0o600 },
     { path: "models.json", size: Buffer.byteLength(models), mode: 0o600 },
-    { path: "settings.json", size: Buffer.byteLength('{\n  "defaultModel": "demo",\n  "theme": "sample"\n}\n'), mode: 0o600 },
+    { path: "settings.json", size: Buffer.byteLength('{\n  "defaultModel": "demo"\n}\n'), mode: 0o600 },
     { path: "skills/check/SKILL.md", size: 14, mode: 0o600 }, { path: "skills/check/references/guide.md", size: 16, mode: 0o600 },
     { path: "themes/sample.json", size: 14, mode: 0o600 },
-  ], settingsKeys: ["defaultModel", "theme"] });
+  ], settingsKeys: ["defaultModel"] });
   expect(JSON.stringify({ result, preview: f.preview, events: f.events })).not.toContain("instruction contents");
   expect(JSON.stringify({ result, preview: f.preview, events: f.events })).not.toContain("support contents");
 }, 5000);
@@ -773,7 +772,7 @@ it("preserves precise box-only numbers when switchover removes legacy intercom",
   expect(await provision!(f.request("settings-precise-switchover"), f.ports)).toMatchObject({ code: 0 });
   const result = readFileSync(target, "utf8");
   expect(result).toContain('"large": 9007199254740993'); expect(result).toContain('"huge": 1e400');
-  expect(JSON.parse(result).packages).toEqual(["npm:other"]); expect(JSON.parse(result).theme).toBe("source-theme");
+  expect(JSON.parse(result).packages).toEqual(["npm:other"]); expect(JSON.parse(result).theme).toBe("old-theme");
 }, 5000);
 
 it("previews only settings keys whose values will actually change on the box", async () => {
@@ -784,13 +783,13 @@ it("previews only settings keys whose values will actually change on the box", a
     compaction: { reserveTokens: 100, keepRecentTokens: 50, modelOverrides: { "demo/a": { reserveTokens: 800, local: "keep" } } } }));
   const result = await provision!(f.request("settings-preview"), f.ports);
   expect(result.code).toBe(0);
-  expect(f.preview[0]).toMatchObject({ settingsKeys: ["compaction.modelOverrides.demo/a.reserveTokens", "compaction.reserveTokens", "theme"] });
+  expect(f.preview[0]).toMatchObject({ settingsKeys: ["compaction.modelOverrides.demo/a.reserveTokens", "compaction.reserveTokens"] });
   expect(JSON.stringify(f.preview)).not.toContain("new-theme"); expect(JSON.stringify(f.preview)).not.toContain("old-theme");
-  expect(JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"))).toMatchObject({ defaultProjectTrust: "never", theme: "new-theme" });
+  expect(JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"))).toMatchObject({ defaultProjectTrust: "never", theme: "old-theme" });
 }, 5000);
 
 it("refuses invalid box settings before identity, release, or file changes", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"sample"}');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"sample"}');
   const target = f.write(f.destination, "settings.json", "[invalid");
   const outcome = await provision!(f.request("invalid-settings"), f.ports);
   expect(outcome).toMatchObject({ code: 1, reason: "invalid-destination-settings" });
@@ -819,45 +818,45 @@ it("rechecks box settings after consent even without a source settings file", as
 }, 5000);
 
 it("refuses a box settings change made during consent before target-side mutation", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"source-theme"}');
-  const target = f.write(f.destination, "settings.json", '{"theme":"old-theme","defaultProjectTrust":"never"}');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
+  const target = f.write(f.destination, "settings.json", '{"defaultModel":"old-model","defaultProjectTrust":"never"}');
   f.ports.confirm = async () => {
-    f.events.push("confirm"); f.write(f.destination, "settings.json", '{"theme":"other-theme","defaultProjectTrust":"never"}'); return true;
+    f.events.push("confirm"); f.write(f.destination, "settings.json", '{"defaultModel":"other-model","defaultProjectTrust":"never"}'); return true;
   };
   const outcome = await provision!(f.request("settings-race"), f.ports);
   expect(outcome).toMatchObject({ code: 1, reason: "settings-preview-changed" });
   for (const action of ["identity", "enrollment", "cleanup-secrets", "release", "files", "switchover"]) expect(f.events).not.toContain(action);
-  expect(readFileSync(target, "utf8")).toBe('{"theme":"other-theme","defaultProjectTrust":"never"}');
+  expect(readFileSync(target, "utf8")).toBe('{"defaultModel":"other-model","defaultProjectTrust":"never"}');
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false);
 }, 5000);
 
 it("does not overwrite a box edit made after the final preview and before the settings write", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"source-theme"}');
-  const target = f.write(f.destination, "settings.json", '{"theme":"old-theme","defaultProjectTrust":"never"}');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
+  const target = f.write(f.destination, "settings.json", '{"defaultModel":"old-model","defaultProjectTrust":"never"}');
   const install = f.ports.transfer.installFiles;
   f.ports.transfer.installFiles = async (peer, files, expectedSettingsFingerprint) => {
-    f.write(f.destination, "settings.json", '{"theme":"late-edit","defaultProjectTrust":"never"}');
+    f.write(f.destination, "settings.json", '{"defaultModel":"late-edit","defaultProjectTrust":"never"}');
     await install(peer, files, expectedSettingsFingerprint);
   };
   expect(await provision!(f.request("settings-late-race"), f.ports)).toMatchObject({ code: 3, reason: "settings-preview-changed" });
-  expect(readFileSync(target, "utf8")).toBe('{"theme":"late-edit","defaultProjectTrust":"never"}');
+  expect(readFileSync(target, "utf8")).toBe('{"defaultModel":"late-edit","defaultProjectTrust":"never"}');
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false); expect(f.events).not.toContain("switchover");
 }, 5000);
 
 it("reports done without changing bytes when the box settings file was initially missing", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"source-theme"}');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
   const target = join(f.destination, "settings.json"), request = f.request("settings-missing");
   expect(await provision!(request, f.ports)).toMatchObject({ code: 0 });
   const first = readFileSync(target), firstFileWrites = f.events.filter(value => value === "files").length;
-  expect(JSON.parse(first.toString("utf8"))).toEqual({ theme: "source-theme" });
+  expect(JSON.parse(first.toString("utf8"))).toEqual({ defaultModel: "source-model" });
   expect(await provision!(request, f.ports)).toMatchObject({ code: 0 });
   expect(readFileSync(target)).toEqual(first); expect(f.events.filter(value => value === "files")).toHaveLength(firstFileWrites);
   expect(existsSync(`${target}.spider-roam.bak`)).toBe(false); expect(f.confirmations).toHaveLength(1);
 }, 5000);
 
 it("retries a lost settings-write reply using the approved preview and first backup", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"source-theme"}');
-  const original = '{"theme":"old-theme","defaultProjectTrust":"never"}', target = f.write(f.destination, "settings.json", original);
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
+  const original = '{"defaultModel":"old-model","defaultProjectTrust":"never"}', target = f.write(f.destination, "settings.json", original);
   const install = f.ports.transfer.installFiles; let lost = false;
   f.ports.transfer.installFiles = async (peer, files, expectedSettingsFingerprint) => {
     await install(peer, files, expectedSettingsFingerprint);
@@ -872,17 +871,17 @@ it("retries a lost settings-write reply using the approved preview and first bac
 }, 5000);
 
 it("does not reuse consent after a box settings edit between interrupted retries", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"source-theme"}');
-  const target = f.write(f.destination, "settings.json", '{"theme":"old-theme"}');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"source-model"}');
+  const target = f.write(f.destination, "settings.json", '{"defaultModel":"old-model"}');
   const install = f.ports.transfer.installFiles; let lost = false;
   f.ports.transfer.installFiles = async (peer, files, expectedSettingsFingerprint) => {
     await install(peer, files, expectedSettingsFingerprint);
     if (!lost) { lost = true; throw Object.assign(new Error("reply lost"), { code: "cli-timeout" }); }
   };
   expect(await provision!(f.request("settings-retry-edited"), f.ports)).toMatchObject({ code: 3, reason: "cli-timeout" });
-  f.write(f.destination, "settings.json", '{"theme":"external-edit"}');
+  f.write(f.destination, "settings.json", '{"defaultModel":"external-edit"}');
   expect(await provision!(f.request("settings-retry-edited"), f.ports)).toMatchObject({ code: 1, reason: "settings-preview-changed" });
-  expect(readFileSync(target, "utf8")).toBe('{"theme":"external-edit"}');
+  expect(readFileSync(target, "utf8")).toBe('{"defaultModel":"external-edit"}');
   expect(f.confirmations).toHaveLength(1); expect(f.events.filter(value => value === "identity")).toHaveLength(1);
 }, 5000);
 
@@ -955,15 +954,15 @@ it("refused provider consent leaves identity and auth unmodified", async () => {
 }, 5000);
 
 it("changed selected files after preview are refused before consent and target-side effects", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"changed"}');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"changed"}');
   const result = await provision!({ ...f.request("files-changed"), expectedFiles: [{ path: "settings.json", size: 1, mode: 0o600 }] }, f.ports);
   expect(result).toMatchObject({ code: 1, reason: "selected-files-changed" });
   expect(f.events).not.toContain("confirm"); expect(f.events).not.toContain("identity"); expect(f.events).not.toContain("files");
 }, 5000);
 
 it("refuses selected bytes that differ from the preview even when their size matches", async () => {
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"later"}');
-  const previewBytes = Buffer.from('{\n  "theme": "first"\n}\n');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"later"}');
+  const previewBytes = Buffer.from('{\n  "defaultModel": "first"\n}\n');
   const digest = createHash("sha256").update(JSON.stringify([{ path: "settings.json", mode: 0o600,
     sha256: createHash("sha256").update(previewBytes).digest("hex") }])).digest("hex");
   const outcome = await provision!({ ...f.request("same-size-change"), expectedSelectionDigest: digest,
@@ -1017,15 +1016,15 @@ it("secret commands are never executed and consented auth staging is removed", a
 
 it("ready reprovision backs up once without changing supervisor units", async () => {
   expect(provision).toBeTypeOf("function");
-  const f = fixture(); f.write(f.destination, "settings.json", JSON.stringify({ theme: "original" }));
-  f.write(f.source, "settings.json", JSON.stringify({ theme: "first" }));
+  const f = fixture(); f.write(f.destination, "settings.json", JSON.stringify({ defaultModel: "original" }));
+  f.write(f.source, "settings.json", JSON.stringify({ defaultModel: "first" }));
   f.state.verified = true;
   const v0Unit = f.write(f.units, "spider-roam-supervisor-v0.service", "existing v0 unit");
   expect((await provision!(f.request("first"), f.ports)).code).toBe(0);
-  f.write(f.source, "settings.json", JSON.stringify({ theme: "second" }));
+  f.write(f.source, "settings.json", JSON.stringify({ defaultModel: "second" }));
   expect((await provision!(f.request("second"), f.ports)).code).toBe(0);
-  expect(JSON.parse(readFileSync(join(f.destination, "settings.json.spider-roam.bak"), "utf8"))).toEqual({ theme: "original" });
-  expect(JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"))).toEqual({ theme: "second" });
+  expect(JSON.parse(readFileSync(join(f.destination, "settings.json.spider-roam.bak"), "utf8"))).toEqual({ defaultModel: "original" });
+  expect(JSON.parse(readFileSync(join(f.destination, "settings.json"), "utf8"))).toEqual({ defaultModel: "second" });
   expect(readdirSync(f.units).sort()).toEqual(["herdr-core.service", "spider-roam-supervisor-v0.service"]);
   expect(readFileSync(v0Unit, "utf8")).toBe("existing v0 unit");
   expect(f.systemctl).toEqual([]);
@@ -1068,10 +1067,10 @@ it("reports a pending release and resumes the same operation without repeating c
 
 it("refuses changed selected-file contents on a retry of the same operation", async () => {
   expect(provision).toBeTypeOf("function");
-  const f = fixture(); f.write(f.source, "settings.json", '{"theme":"first"}');
+  const f = fixture(); f.write(f.source, "settings.json", '{"defaultModel":"first"}');
   f.ports.transfer.installRelease = async () => { throw Object.assign(new Error("pending"), { code: "release-pending" }); };
   expect(await provision!(f.request("retry-file"), f.ports)).toMatchObject({ code: 3, reason: "release-pending" });
-  f.write(f.source, "settings.json", '{"theme":"second"}');
+  f.write(f.source, "settings.json", '{"defaultModel":"second"}');
   expect(await provision!(f.request("retry-file"), f.ports)).toMatchObject({ code: 1, reason: "operation-arguments-changed" });
   expect(f.confirmations).toHaveLength(1);
   expect(f.events.filter(event => event === "identity")).toHaveLength(1);

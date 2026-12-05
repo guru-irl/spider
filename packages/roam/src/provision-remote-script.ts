@@ -172,8 +172,11 @@ function parseLookWrite(value: unknown): LookWrite {
   if (value.kind === "ui" && isLookObject(value.values)) return { kind: value.kind, values: filterLookUi(value.values) };
   if (value.kind !== "theme-setting" && value.kind !== "theme-file") bad("invalid-request");
   const { kind, name, file } = value;
+  if (kind === "theme-setting") {
+    if (!validLookThemeSetting(name)) bad("invalid-look-name");
+    return { kind, name };
+  }
   if (!validLookThemeName(name)) bad("invalid-look-name");
-  if (kind === "theme-setting") return { kind, name };
   if (!validLookThemeFile(name, file)) bad("invalid-look-theme-file");
   return { kind, name, file };
 }
@@ -186,6 +189,7 @@ function tightenLookDirectory(path: string): void {
     const stat = fstatSync(fd);
     if (!own(stat) || stat.ino !== link.ino || stat.dev !== link.dev || stat.mode !== link.mode) bad("unsafe-look-target");
     fchmodSync(fd, 0o700);
+    tightened = Math.min(${MAX_PERMISSION_TIGHTENINGS}, tightened + 1);
   } finally { closeSync(fd); }
 }
 function installLook(home: string, agentDir: string, globalRoot: string, maximum: number, write: LookWrite): true {
@@ -203,13 +207,23 @@ function installLook(home: string, agentDir: string, globalRoot: string, maximum
     if (current) {
       fileStat(current, false);
       if (realpathSync(target) !== target) bad("unsafe-look-target");
-      if (write.kind !== "theme-file") previous = readFile(target, maximum, false, false);
+      previous = readFile(target, maximum, false, false);
     }
   } catch { bad("unsafe-look-target"); }
   let next: Buffer | undefined;
   try {
-    if (write.kind === "theme-file") next = Buffer.from(write.file);
-    else {
+    if (write.kind === "theme-file") {
+      next = Buffer.from(write.file);
+      if (previous?.bytes.equals(next)) {
+        if ((current!.mode & 0o7777) === 0o600) { next.fill(0); next = undefined; }
+      } else if (previous) {
+        const backup = target + ".spider-roam.bak";
+        try {
+          if (exists(backup)) readFile(backup, maximum).bytes.fill(0);
+          else atomicWrite(backup, previous.bytes, 0o600, true);
+        } catch { bad("unsafe-look-target"); }
+      }
+    } else {
       let json: Record<string, unknown>;
       try { json = previous ? parseDestinationObject(previous.bytes) : {}; }
       catch { bad("invalid-look-target-json"); }
@@ -222,12 +236,11 @@ function installLook(home: string, agentDir: string, globalRoot: string, maximum
       tightenLookDirectory(root);
       if (parent !== root) tightenLookDirectory(parent);
     } catch { bad("unsafe-look-target"); }
-    if (next) {
+    if (next) atomicWrite(target, next, 0o600, false, ".spider-roam-", () => {
       const latest = lstatSync(target, { throwIfNoEntry: false });
       if (latest?.ino !== current?.ino || latest?.dev !== current?.dev || latest?.ctimeMs !== current?.ctimeMs || latest?.isSymbolicLink() ||
           realpathSync(parent) !== parent) bad("unsafe-look-target");
-      atomicWrite(target, next, 0o600, false);
-    }
+    });
     return true;
   } finally { previous?.bytes.fill(0); next?.fill(0); }
 }
@@ -610,7 +623,7 @@ async function run(): Promise<unknown> {
     else if (action === "secret-chunk") key = [action, request.name, request.offset];
     else if (action === "cleanup") key = [action, request.names];
     else if (action === "install-files") key = [action, request.file?.path];
-    else if (look) key = [action, look.kind];
+    else if (look) key = look.kind === "theme-file" ? [action, look.kind, look.name] : [action, look.kind];
     const step = createHash("sha256").update(JSON.stringify(key)).digest("hex");
     const intent = "intent-" + step, file = join(intentDir, intent);
     const hash = createHash("sha256").update(JSON.stringify(request)).digest("hex");

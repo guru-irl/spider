@@ -177,7 +177,7 @@ function syncDirectory(path: string): void {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
-function atomicWrite(path: string, bytes: Buffer, mode: 0o600 | 0o700, exclusive: boolean, prefix = ".spider-roam-"): void {
+function atomicWrite(path: string, bytes: Buffer, mode: 0o600 | 0o700, exclusive: boolean, prefix = ".spider-roam-", beforeRename?: () => void): void {
   const parent = dirname(path), temporary = join(parent, `${prefix}${randomUUID()}.tmp`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
   try {
@@ -187,7 +187,7 @@ function atomicWrite(path: string, bytes: Buffer, mode: 0o600 | 0o700, exclusive
       fsyncSync(fd);
     } finally { closeSync(fd); }
     if (exclusive) linkSync(temporary, path);
-    else renameSync(temporary, path);
+    else { beforeRename?.(); renameSync(temporary, path); }
     syncDirectory(parent);
   } finally { try { unlinkSync(temporary); } catch { /* rename or another cleanup removed it */ } }
 }

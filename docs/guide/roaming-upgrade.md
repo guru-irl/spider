@@ -30,7 +30,7 @@ check pass. Archive work requires separate approval.
 
 `spider roam enroll` and `spider roam upgrade` report `legacy-pair-present` when they find old pair state and `legacy-pair-unverified` when they cannot verify the destination. They do not restart pair units. Follow the retirement steps above and recheck both endpoints before retrying.
 
-Enrollment and upgrades carry the hub's Pi theme and Spider `ui.*` settings in every authentication mode.
+Enrollment and upgrades carry the hub's Pi theme and merge its Spider `ui.*` settings in every authentication mode. Roam copies only the hub's active theme files (one theme or a light/dark pair). It backs up and replaces same-named files and leaves other theme files in place. With `--no-settings`, the box keeps its own theme choice but still receives the active theme files and `ui.*` settings.
 
 ## Inspect every affected machine
 

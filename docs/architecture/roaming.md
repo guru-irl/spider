@@ -190,16 +190,15 @@ boundary would replace with `control-failed`. A move that fails before its
 check completes retains a typed cause in its refusal blockers. Unknown
 exceptions use `preflight-check-unavailable`; they never expose exception text.
 
-For an already-signed-in destination, use the no-copy path:
+For an already-signed-in destination, use destination auth:
 
 ```sh
 spider roam upgrade box-1.invalid --use-destination-auth --yes --release "$RELEASE_FILE"
 ```
 
-Set `RELEASE_FILE` to the release archive, or omit `--release` to use the bundled
-release. This mode never inspects or transfers hub agent files. The destination
-keeps its own auth, models, settings, keybindings, themes, instructions, and
-skills. Copy-selection flags do not opt files into this mode.
+Set `RELEASE_FILE` to the release archive, or omit `--release` to use the bundled release. With destination auth, the box keeps its own auth, models, other settings, keybindings, instructions, and skills. Copy-selection flags do not add hub files in this mode.
+
+For the look, the hub reads only the `theme` key from Pi's `settings.json`, the active theme files, and scalar `ui.*` keys from Spider's `config.json`. On the box, install and upgrade merge those keys and copy those theme files. With `--no-settings`, they still copy the files but leave the box's `theme` key unchanged. The agent folder, its `themes` folder, and the Spider root that receive the look are set to mode `700`.
 
 Provisioning checks the destination's own `auth.json` presence, readability,
 ownership, and exact mode `0600` through the transport without reading its contents.

@@ -2,7 +2,7 @@ import { isThinkingLevel } from "@spider/db-core";
 import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
-  readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeSync,
+  readSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -58,6 +58,78 @@ function allowed(value: unknown): value is string {
 }
 function fail(code: string, files: readonly string[] = []): never { throw new SelectedFilesError(code, files); }
 function own(stat: Stats): boolean { return typeof process.getuid !== "function" || stat.uid === process.getuid(); }
+
+type SettingsLockHandle = { path: string; dev: number; ino: number };
+const SETTINGS_LOCK_STALE_MS = 10_000;
+const SETTINGS_LOCK_FUTURE_MS = 60_000;
+const SETTINGS_LOCK_RETRY_MS = 500;
+const SETTINGS_LOCK_SLEEP_MS = 25;
+const settingsLockWait = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSettingsLock(ms: number): void {
+  if (ms > 0) Atomics.wait(settingsLockWait, 0, 0, ms);
+}
+
+function unsafeSettingsLock(code: string, lock: string): never {
+  throw Object.assign(new SelectedFilesError(code, [lock]), { details: { path: lock } });
+}
+
+// Pi's FileSettingsStorage serializes settings.json writes with proper-lockfile
+// (realpath:false, default stale 10s), whose lock is the exclusive directory
+// settings.json.lock. Reclaim only a stale (older than 10s, or >60s in the future
+// after a backward clock step) empty owned directory via non-recursive rmdirSync
+// (inheriting proper-lockfile's narrow check-then-remove window). Retry a fresh
+// lock for ~500ms so brief Pi saves complete without failing the upgrade.
+function acquireSettingsLock(target: string, unsafeCode: "unsafe-look-target" | "unsafe-destination"): SettingsLockHandle {
+  const lock = `${target}.lock`;
+  const deadline = Date.now() + SETTINGS_LOCK_RETRY_MS;
+  let reclaimed = false;
+  for (;;) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      const created = lstatSync(lock);
+      if (created.isSymbolicLink() || !created.isDirectory() || !own(created)) unsafeSettingsLock(unsafeCode, lock);
+      return { path: lock, dev: created.dev, ino: created.ino };
+    } catch (error) {
+      if (error instanceof SelectedFilesError) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") unsafeSettingsLock(unsafeCode, lock);
+      let info: Stats | undefined;
+      try { info = lstatSync(lock, { throwIfNoEntry: false }); }
+      catch { unsafeSettingsLock(unsafeCode, lock); }
+      if (!info) {
+        if (Date.now() < deadline) continue;
+        fail("look-settings-lock-held", [lock]);
+      }
+      if (info.isSymbolicLink() || !info.isDirectory() || !own(info)) unsafeSettingsLock(unsafeCode, lock);
+      const now = Date.now();
+      const stale = now - info.mtimeMs > SETTINGS_LOCK_STALE_MS || info.mtimeMs - now > SETTINGS_LOCK_FUTURE_MS;
+      if (stale && !reclaimed) {
+        reclaimed = true;
+        try { rmdirSync(lock); continue; }
+        catch (removeError) {
+          const removeCode = (removeError as NodeJS.ErrnoException).code;
+          if (removeCode === "ENOENT") continue;
+          if (removeCode === "ENOTEMPTY" || removeCode === "EEXIST" || removeCode === "EACCES" || removeCode === "EPERM") {
+            unsafeSettingsLock(unsafeCode, lock);
+          }
+          fail("look-settings-lock-held", [lock]);
+        }
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) fail("look-settings-lock-held", [lock]);
+      sleepSettingsLock(Math.min(SETTINGS_LOCK_SLEEP_MS, remaining));
+    }
+  }
+}
+
+function releaseSettingsLock(handle: SettingsLockHandle | undefined): void {
+  if (!handle) return;
+  try {
+    const info = lstatSync(handle.path, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink() || !info.isDirectory() || info.dev !== handle.dev || info.ino !== handle.ino) return;
+    rmdirSync(handle.path);
+  } catch { /* lock already released or replaced */ }
+}
 function directory(path: string, privateMode: boolean): void {
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.isSymbolicLink() || !own(stat) ||
@@ -549,30 +621,38 @@ function installFile(root: string, file: SelectedFile, expectedSettingsFingerpri
   const patch = file.path === "settings.json" ? selectedSettings(file) : null;
   const parent = parentPath(root, file.path, true), target = join(parent, file.path.split("/").at(-1)!);
   const backup = `${target}.spider-roam.bak`;
-  if (exists(target)) {
-    const current = readFile(target, 256 * 1024 * 1024);
-    let next: Buffer | null = null;
-    try {
-      if (patch) {
-        let destination: Record<string, unknown>;
-        try { destination = parseDestinationSettings({ ...file, bytes: current.bytes }); }
-        catch { return fail("invalid-destination-settings", ["settings.json"]); }
-        const changed: string[][] = [];
-        overlaySettings(destination, patch, [], changed);
-        if (expectedSettingsFingerprint && settingsFingerprint(current.bytes, current.mode) !== expectedSettingsFingerprint && (changed.length || current.mode !== file.mode)) {
-          fail("settings-preview-changed", ["settings.json"]);
-        }
-        next = changed.length ? Buffer.from(`${JSON.stringify(destination, null, 2)}\n`) : Buffer.from(current.bytes);
-      } else next = Buffer.from(file.bytes);
-      if (current.bytes.equals(next) && current.mode === file.mode) return;
-      if (exists(backup)) readFile(backup, 256 * 1024 * 1024);
-      else atomicWrite(backup, current.bytes, 0o600, true);
-      atomicWrite(target, next, file.mode, false);
-    } finally { current.bytes.fill(0); next?.fill(0); }
-  } else {
-    if (patch && expectedSettingsFingerprint && settingsFingerprint(null) !== expectedSettingsFingerprint) fail("settings-preview-changed", ["settings.json"]);
-    atomicWrite(target, file.bytes, file.mode, true);
-  }
+  const settingsLock = file.path === "settings.json" ? acquireSettingsLock(target, "unsafe-destination") : undefined;
+  try {
+    const currentStat = lstatSync(target, { throwIfNoEntry: false });
+    if (currentStat) {
+      const current = readFile(target, 256 * 1024 * 1024);
+      let next: Buffer | null = null;
+      try {
+        if (patch) {
+          let destination: Record<string, unknown>;
+          try { destination = parseDestinationSettings({ ...file, bytes: current.bytes }); }
+          catch { return fail("invalid-destination-settings", ["settings.json"]); }
+          const changed: string[][] = [];
+          overlaySettings(destination, patch, [], changed);
+          if (expectedSettingsFingerprint && settingsFingerprint(current.bytes, current.mode) !== expectedSettingsFingerprint && (changed.length || current.mode !== file.mode)) {
+            fail("settings-preview-changed", ["settings.json"]);
+          }
+          next = changed.length ? Buffer.from(`${JSON.stringify(destination, null, 2)}\n`) : Buffer.from(current.bytes);
+        } else next = Buffer.from(file.bytes);
+        if (current.bytes.equals(next) && current.mode === file.mode) return;
+        if (exists(backup)) readFile(backup, 256 * 1024 * 1024);
+        else atomicWrite(backup, current.bytes, 0o600, true);
+        atomicWrite(target, next, file.mode, false, ".spider-roam-", file.path === "settings.json" ? () => {
+          const latest = lstatSync(target, { throwIfNoEntry: false });
+          if (latest?.ino !== currentStat.ino || latest?.dev !== currentStat.dev || latest?.ctimeMs !== currentStat.ctimeMs ||
+              latest?.isSymbolicLink() || realpathSync(parent) !== parent) fail("unsafe-destination", ["settings.json"]);
+        } : undefined);
+      } finally { current.bytes.fill(0); next?.fill(0); }
+    } else {
+      if (patch && expectedSettingsFingerprint && settingsFingerprint(null) !== expectedSettingsFingerprint) fail("settings-preview-changed", ["settings.json"]);
+      atomicWrite(target, file.bytes, file.mode, true);
+    }
+  } finally { releaseSettingsLock(settingsLock); }
 }
 
 /** Read one direct child of a private agent or staging directory without following links. */

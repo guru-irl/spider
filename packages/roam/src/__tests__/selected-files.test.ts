@@ -520,3 +520,18 @@ it("does not copy native Mac binaries as supporting files", () => {
   f.write(f.sourceRoot, "skills/check/bin/helper", Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]), 0o700);
   expect(() => f.run(["skills/check"])).toThrow(expect.objectContaining({ code: "unsupported-binary" }));
 }, 5000);
+
+it("holds settings.json.lock while overlaying settings.json and releases it afterwards", () => {
+  const f = fixture();
+  const dest = f.write(f.destinationRoot, "settings.json", '{"defaultModel":"old"}\n');
+  const lock = `${dest}.lock`;
+  mkdirSync(lock, { mode: 0o700 });
+  const files: File[] = [{ path: "settings.json", bytes: Buffer.from('{"defaultModel":"new"}\n'), mode: 0o600 }];
+  expect(() => install!({ destinationRoot: f.destinationRoot, files })).toThrow(expect.objectContaining({ code: "look-settings-lock-held" }));
+  expect(JSON.parse(readFileSync(dest, "utf8"))).toEqual({ defaultModel: "old" });
+  expect(existsSync(lock)).toBe(true);
+  rmSync(lock, { recursive: true });
+  install!({ destinationRoot: f.destinationRoot, files });
+  expect(JSON.parse(readFileSync(dest, "utf8"))).toEqual({ defaultModel: "new" });
+  expect(existsSync(lock)).toBe(false);
+}, 5000);

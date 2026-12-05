@@ -1,9 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
-import fs, { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
+import { openJournal } from "../journal";
 import { main } from "../cli";
 import { runProvisionCli } from "../provision-cli";
 import { createHcProvisionAdapter } from "../provision-adapter";
@@ -394,3 +395,19 @@ it("propagates look-settings-lock-held from the adapter so provisioning can retr
     } as never });
   await expect(adapter.installLook(peer, { theme: { name: "dark" } })).rejects.toMatchObject({ code: "look-settings-lock-held" });
 });
+
+it("returns exit 3 with a retry hint naming the operation ID and no done journal row when settings.json.lock is held", async () => {
+  const f = lookUpgradeFixture({ applyLook: true });
+  const lock = f.destSettings + ".lock";
+  mkdirSync(lock, { mode: 0o700 });
+  expect(await main([...f.args, "--release", f.release], f.io)).toBe(3);
+  expect(f.errors()).toContain("look-settings-lock-held");
+  expect(f.output() + f.errors()).toContain("--operation-id look-upgrade");
+  expect(openJournal(join(f.root, "roam", "journal.db")).read("look-upgrade-install").some(row => row.action === "done")).toBe(false);
+  expect(JSON.parse(readFileSync(f.destSettings, "utf8"))).toEqual({ theme: "dark", defaultModel: "local" });
+  expect(existsSync(f.pinnedLook)).toBe(true);
+  // Once the lock clears, rerunning with the same operation ID finishes cleanly.
+  rmSync(lock, { recursive: true });
+  expect(await main(f.args, f.io), f.errors()).toBe(0);
+  expect(JSON.parse(readFileSync(f.destSettings, "utf8"))).toEqual({ theme: "glass", defaultModel: "local" });
+}, 5000);

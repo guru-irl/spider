@@ -49,6 +49,8 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
   const agentFailure = candidate === "unsafe-destination" &&
     (isAgentModeFailure(details, destination.home, destination.agentDir) || ["release-observe", "release-prepare"].includes(action) &&
       isInstallModeFailure(details, destination.home, destination.npmPrefix)) ? details : undefined;
+  const lookPath = candidate === "unsafe-look-target" && details && typeof details === "object" && "path" in details &&
+    destinationPermissionPath(details.path, destination.home, [destination.agentDir]) ? { path: details.path } : undefined;
   const code = candidate === "destination-permissions-unsafe" && !permission ? "invalid-provision-reply" : safe.has(candidate) ? candidate : "provision-failed";
   const blocking = code === "release-in-progress" && details && typeof details === "object" && "blockingOperationId" in details &&
     typeof details.blockingOperationId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(details.blockingOperationId)
@@ -56,7 +58,7 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
   const diagnostic = code === "provision-failed" && isProvisionAction(action) ? { action,
     ...(candidate === code && details && typeof details === "object" && "cause" in details && isProvisionCause(details.cause)
       ? { cause: details.cause } : {}) } : undefined;
-  return new HerdrError(code, agentFailure ? agentModeRefusal(agentFailure) : `Provisioning ${action} failed (${code})`, blocking ?? permission ?? agentFailure ?? diagnostic);
+  return new HerdrError(code, agentFailure ? agentModeRefusal(agentFailure) : `Provisioning ${action} failed (${code})`, blocking ?? permission ?? agentFailure ?? lookPath ?? diagnostic);
 }
 function samePeer(expected: Peer, actual: Peer): boolean {
   return expected.machineId === actual.machineId && expected.alias === actual.alias && expected.node === actual.node &&
@@ -258,7 +260,9 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
           return true;
         } catch (error) {
           if (!(error instanceof HerdrError) || !Object.hasOwn(lookRefusals, error.code)) throw error;
-          warnings.push(`${label} left unchanged: ${lookRefusals[error.code as keyof typeof lookRefusals]}.`);
+          const path = error.details && typeof error.details === "object" && "path" in error.details && typeof error.details.path === "string"
+            ? ` (${error.details.path})` : "";
+          warnings.push(`${label} left unchanged: ${lookRefusals[error.code as keyof typeof lookRefusals]}${path}.`);
           return false;
         }
       }

@@ -254,6 +254,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     }
     return {options,adapters,homes,operations,sync,services:{
       moveProgress: operations.moveProgress,
+      moveProgressForRequest: operations.requestProgress,
       settle({ operationId }) {
         if (!liveHub || !revocationDb) return { operationId, state: "unavailable" };
         const result = settleOperation(operationId, { db: revocationDb, journal, hub: config.machineId, stagingRoot,
@@ -293,7 +294,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         }
         return summarizeSync(await sync.sync(machineId));
       },
-      async relocate(request) {
+      async relocate(request, requestId) {
         const outcome = await operations.relocate(request, async (mark, progress) => {
           if (sessionBlocked(request.sessionId) || core.cutover?.globalBlockers.length)
             return { ...cutoverRefusal, step: "check", home: null, moveId: null };
@@ -326,7 +327,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           return relocate(request, { ...relocatePorts, homes: moveHomes, initializeMoveHome: moveHomes.initialize, stoppedPlacements,
             stoppedStatus: home => cachedStatus(home, home.sessionId), resumeMove: id => resumeRelocation(journalFile, config.machineId, id) },
             { clock: localClock, timeoutMs: config.limits.readyMs }, progress);
-        }, () => homes.read(request.sessionId));
+        }, () => homes.read(request.sessionId), requestId);
         // Reconciliation may queue writes for this session. Wait only after
         // releasing the turn and the operation's process lock.
         const home = outcome.ok ? outcome.value.home : outcome.home;

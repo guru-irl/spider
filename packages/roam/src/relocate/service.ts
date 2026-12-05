@@ -1,11 +1,13 @@
 import { decodeBoxToHubLinkOperation, type LinkResult } from "@spider/intercom/roam-link";
 import { V0_INTERCOM_BYTES, V0_INTERCOM_MS } from "@spider/intercom/roam-v0";
 import type { LinkDispatchOperation } from "./intercom";
+import { randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { isMoveProgress, type MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import { assertTestConfigPath } from "@spider/db-core";
+import { isRoamUuid } from "@spider/db-core/roam/codec";
 import type { ApplyReceipt, MachineId } from "@spider/db-core/roam/types";
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import type { Outcome } from "../contracts";
@@ -40,7 +42,7 @@ const CONTROL_TIMEOUT = 30 * 60_000;
 type SyncRequest = { machineId?: MachineId };
 export type V0SyncOutcome = Outcome<{ outcomes: readonly Outcome<ApplyReceipt>[] }>;
 export type V0PlacementControlServices = Omit<V0ControlServices, "relocate" | "setHome"> & {
-  relocate(request: RelocateRequest): Promise<SettledRelocateOutcome>;
+  relocate(request: RelocateRequest, requestId?: string): Promise<SettledRelocateOutcome>;
   setHome(request: SetHomeRequest): Promise<V0Result<SettledHome>>;
 };
 export type V0HubControlServices = V0PlacementControlServices & { sync(request: SyncRequest): Promise<V0SyncOutcome> };
@@ -53,6 +55,7 @@ export interface V0SettlementControl {
 }
 export interface V0ProgressControl {
   moveProgress(): readonly MoveProgress[];
+  moveProgressForRequest?(requestId: string): MoveProgress | undefined;
 }
 export interface V0PresentationControl {
   movePresentation(request: MovePresentationRequest): readonly ConfirmedMoveArrival[];
@@ -62,6 +65,19 @@ export interface V0SessionControlServices {
   start(request: StartRequest): Promise<SessionOutcome>;
   sessionStatus(request: { sessionId: SessionId }): Promise<SessionStatus>;
 }
+export type V0MoveStatus = { requestId: string; moveId: string | null; step?: string; reasonCode?: string } & (
+  { state: "running"; outcome: null } | { state: "settled"; outcome: "relocated" | "undone" | "already-home" | "failed" });
+export interface V0TrackedRelocateClient {
+  relocateTracked(request: RelocateRequest): Promise<SettledRelocateOutcome>;
+  moveStatus(request: { requestId: string }): Promise<V0MoveStatus | null>;
+}
+export class V0RelocateRunning extends Error {
+  constructor(readonly status: Extract<V0MoveStatus, { state: "running" }>) {
+    super("The move is still running");
+  }
+}
+class V0ControlTimeout extends Error {}
+class V0TrackingUnsupported extends Error {}
 export class V0SessionCallError extends Error {
   constructor(readonly submission: "not-sent" | "unknown", cause: unknown) {
     super(submission === "not-sent" ? "V0 session request was not sent" : "V0 session request outcome is unknown", { cause });
@@ -99,6 +115,8 @@ export async function probeV0Control(root: string, timeoutMs: number): Promise<b
 function decode(bytes: Buffer): unknown { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
 type Request = { version: 1; kind: "relocate"; request: RelocateRequest } | { version: 1; kind: "set-home"; request: SetHomeRequest }
   | { version: 1; kind: "settle"; request: { operationId: string } }
+  | { version: 1; kind: "relocate-tracked"; request: RelocateRequest & { requestId: string } }
+  | { version: 1; kind: "move-status"; request: { requestId: string } }
   | { version: 1; kind: "sync"; request: SyncRequest } | { version: 1; kind: "stop"; request: StopRequest }
   | { version: 1; kind: "start"; request: StartRequest } | { version: 1; kind: "session-status"; request: { sessionId: SessionId } }
   | { version: 1; kind: typeof MOVE_PROGRESS_KIND; request: Record<string, never> }
@@ -131,6 +149,15 @@ function parse(bytes: Buffer): Request {
         moveId !== undefined && !isPresentationMoveId(moveId) || includeUndone !== undefined && includeUndone !== true)
       throw new Error("Invalid move presentation request");
     return { version: 1, kind: MOVE_PRESENTATION_KIND, request: { moveId, includeUndone } };
+  }
+  if (value.kind === "relocate-tracked") {
+    if (!exactKeys(r, ["requestId", "sessionId", "destinationMachine"]) || !isRoamUuid(r.requestId) ||
+        !sessionId(r.sessionId) || !isMachineId(r.destinationMachine)) throw new Error("Invalid tracked relocation");
+    return { version: 1, kind: "relocate-tracked", request: { requestId: r.requestId, sessionId: r.sessionId, destinationMachine: r.destinationMachine } };
+  }
+  if (value.kind === "move-status") {
+    if (!exactKeys(r, ["requestId"]) || !isRoamUuid(r.requestId)) throw new Error("Invalid move status request");
+    return { version: 1, kind: "move-status", request: { requestId: r.requestId } };
   }
   if (value.kind === "settle") {
     if (!exactKeys(r, ["operationId"]) || !isOperationId(r.operationId)) throw new Error("Invalid operation ID");
@@ -231,6 +258,14 @@ function parseSessionReply(result: unknown, request: Extract<Request, { kind: "s
   return result as SessionStatus | SessionOutcome;
 }
 
+function isMoveStatus(value: unknown, requestId: string): value is V0MoveStatus {
+  return object(value) && Object.keys(value).every(key => ["requestId", "moveId", "state", "outcome", "step", "reasonCode"].includes(key)) &&
+    value.requestId === requestId && (value.moveId === null || isOperationId(value.moveId)) &&
+    (value.step === undefined || isOperationId(value.step)) && (value.reasonCode === undefined || isOperationId(value.reasonCode)) &&
+    (value.state === "running" ? value.outcome === null : value.state === "settled" &&
+      ["relocated", "undone", "already-home", "failed"].some(outcome => outcome === value.outcome));
+}
+
 async function reclaim(path: string): Promise<void> {
   let stat;
   try { stat = lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
@@ -247,6 +282,8 @@ async function reclaim(path: string): Promise<void> {
 export async function serveV0Control(root: string, services: V0HubControlServices & Partial<V0SessionControlServices & V0ProgressControl & V0PresentationControl & V0IntercomControl & V0SettlementControl>): Promise<{ close(): Promise<void> }> {
   const path = socketPath(root); privateDirectory(dirname(path)); await reclaim(path);
   const sockets = new Set<Socket>(), requests = new Set<Promise<void>>();
+  const activeRelocations = new Set<string>();
+  const completedRelocations = new Map<string, V0MoveStatus>();
   const intercomLifetime = new AbortController();
   let accepting = true;
   const server = createServer(socket => {
@@ -289,6 +326,38 @@ export async function serveV0Control(root: string, services: V0HubControlService
           socket.resume();
           const signal = AbortSignal.any([conn.signal, intercomLifetime.signal, AbortSignal.timeout(V0_INTERCOM_MS)]);
           const result = await services.intercomDispatch(request.request, signal);
+          await send({ version: 1, kind: request.kind, result });
+          return;
+        }
+        if (request.kind === "move-status") {
+          const { requestId } = request.request;
+          let result = completedRelocations.get(requestId) ?? null;
+          if (activeRelocations.has(requestId)) {
+            const progress = services.moveProgressForRequest?.(requestId);
+            result = { requestId, moveId: progress?.moveId ?? null, state: "running", outcome: null,
+              step: progress?.step, reasonCode: progress?.reasonCode };
+          }
+          await send({ version: 1, kind: request.kind, result });
+          return;
+        }
+        if (request.kind === "relocate-tracked") {
+          if (!services.moveProgressForRequest) { await send({ version: 1, error: "unsupported-control" }); return; }
+          const { requestId, ...target } = request.request;
+          if (activeRelocations.has(requestId) || completedRelocations.has(requestId) || services.moveProgressForRequest(requestId)) {
+            await send({ version: 1, error: "request-already-used" }); return;
+          }
+          // This socket may close at any point. Only the worker settles the request.
+          socket.setTimeout(0);
+          socket.resume();
+          activeRelocations.add(requestId);
+          let result: SettledRelocateOutcome | undefined;
+          try { result = await services.relocate(target, requestId); }
+          finally {
+            activeRelocations.delete(requestId);
+            completedRelocations.set(requestId, { requestId, state: "settled", moveId: (result?.ok ? result.value.moveId : result?.moveId) ?? null,
+              outcome: result?.ok ? result.value.disposition : "failed", ...(result && !result.ok && { step: result.step, reasonCode: result.refusal.code }) });
+            if (completedRelocations.size > 64) completedRelocations.delete(completedRelocations.keys().next().value!);
+          }
           await send({ version: 1, kind: request.kind, result });
           return;
         }
@@ -337,7 +406,9 @@ export async function serveV0Control(root: string, services: V0HubControlService
   })(); } };
 }
 type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND | typeof MOVE_PRESENTATION_KIND | "intercom-link" | "intercom-link-generation" }>;
-export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]>; settle(request: { operationId: string }): Promise<SettleOutcome> } {
+export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & V0TrackedRelocateClient & {
+  moveProgress(): Promise<readonly MoveProgress[]>; settle(request: { operationId: string }): Promise<SettleOutcome>;
+} {
   async function call(request: ExistingRequest): Promise<unknown> {
     const submission = { attempted: false };
     try { return await callInner(request, submission); }
@@ -355,9 +426,9 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
       const socket = createConnection(path); let bytes = Buffer.alloc(0), finished = false;
       const finish = () => { finished = true; clearTimeout(deadline); };
       const fail = (error: unknown) => { if (!finished) { finish(); socket.destroy(); reject(error); } };
-      const timeout = () => fail(new Error("V0 control timed out"));
+      const timeout = () => fail(new V0ControlTimeout("V0 control timed out"));
       const deadline = request.kind === "sync" ? setTimeout(timeout, CONTROL_TIMEOUT) : undefined;
-      if (request.kind !== "sync") socket.setTimeout(CONTROL_TIMEOUT, timeout);
+      if (request.kind !== "sync") socket.setTimeout(request.kind === "move-status" ? 2_000 : CONTROL_TIMEOUT, timeout);
       socket.once("error", fail); socket.once("connect", () => {
         submission.attempted = true;
         try { socket.write(encoded); } catch (error) { fail(error); }
@@ -371,7 +442,15 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
         if (finished) return;
         try {
           const value = decode(bytes);
+          if (request.kind === "relocate-tracked" && object(value) && value.version === 1 && exactKeys(value, ["version", "error"]) &&
+              (value.error === "invalid-arguments" || value.error === "unsupported-control") && bytes.indexOf(10) === bytes.length - 1)
+            throw new V0TrackingUnsupported();
           if (!object(value) || value.version !== 1 || value.kind !== request.kind) throw new Error("Invalid v0 reply");
+          if (request.kind === "move-status") {
+            if (Object.keys(value).length !== 3 || bytes.indexOf(10) !== bytes.length - 1 ||
+                value.result !== null && !isMoveStatus(value.result, request.request.requestId)) throw new Error("Invalid move status reply");
+            finish(); done(value.result); return;
+          }
           if (request.kind === "settle") {
             if (Object.keys(value).length !== 3 || bytes.indexOf(10) !== bytes.length - 1 ||
                 !isSettleOutcome(value.result, request.request.operationId)) throw new Error("Invalid settle reply");
@@ -389,14 +468,31 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
           }
           if (!object(value.result) || typeof value.result.ok !== "boolean" ||
               (value.result.ok ? !object(value.result.value) : !object(value.result.refusal) || !text(value.result.refusal.code) || !text(value.result.refusal.message) || !text(value.result.refusal.nextStep))) throw new Error("Invalid v0 reply");
-          if (request.kind === "relocate" && value.result.ok === true && object(value.result.value))
+          if ((request.kind === "relocate" || request.kind === "relocate-tracked") && value.result.ok === true && object(value.result.value))
             checkRelocateSuccess(value.result.value, request.request);
           finish(); done(value.result);
         } catch (error) { fail(error); }
       });
     });
   }
+  const moveStatus: V0TrackedRelocateClient["moveStatus"] = async request =>
+    await call({ version: 1, kind: "move-status", request }) as V0MoveStatus | null;
   return {
+    moveStatus,
+    async relocateTracked(request) {
+      const requestId = randomUUID(), submission = { attempted: false };
+      try {
+        return await callInner({ version: 1, kind: "relocate-tracked", request: { ...request, requestId } }, submission) as SettledRelocateOutcome;
+      } catch (error) {
+        // Retry only when an older hub explicitly rejected the frame before dispatch.
+        if (error instanceof V0TrackingUnsupported) return await call({ version: 1, kind: "relocate", request }) as SettledRelocateOutcome;
+        if (submission.attempted && error instanceof V0ControlTimeout) {
+          const status = await moveStatus({ requestId }).catch(() => null);
+          if (status?.state === "running") throw new V0RelocateRunning(status);
+        }
+        throw new V0SessionCallError(submission.attempted ? "unknown" : "not-sent", error);
+      }
+    },
     async settle(request) { return await call({ version: 1, kind: "settle", request }) as SettleOutcome; },
     async sync(request) { return await call({ version: 1, kind: "sync", request }) as V0SyncOutcome; },
     async relocate(request) { return await call({ version: 1, kind: "relocate", request }) as SettledRelocateOutcome; },

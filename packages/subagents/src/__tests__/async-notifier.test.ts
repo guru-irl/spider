@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, onTestFinished } from "vitest";
 import { makeAsyncNotifier, makeRunHandler } from "../actions/run";
 import { teardownAll, unregisterChild } from "../coordinators";
 import { releaseShared } from "../child-registry";
@@ -80,4 +80,16 @@ describe("makeAsyncNotifier", () => {
     expect(sendMessage.mock.calls[0][1]).toEqual({ triggerTurn: true });
     db.close();
   });
+});
+
+it("waiting is not a completion notice and does not claim supervised delivery", () => {
+  const db = freshDb(), store = new RunStore(db), sendMessage = vi.fn();
+  onTestFinished(() => db.close());
+  const { id } = store.create({ sessionId: "s", agent: "worker", name: "ask" });
+  store.start(id);
+  db.prepare("UPDATE runs SET status='waiting' WHERE id=?").run(id);
+  appendRunEvent(db, { runId: id, sessionId: "s", ts: 1, type: "child_supervisor", payload: { version: 1 } });
+  makeAsyncNotifier({ db, pi: { sendMessage } })(store.get(id), "waiting");
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(db.prepare("SELECT 1 FROM run_events WHERE run_id=? AND type='completion_delivered'").get(id)).toBeUndefined();
 });

@@ -246,10 +246,11 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           return refusal("home-conflict", "Return the session to its original hub folder before moving it to another box.", "Relocate the session to mac first.");
         const logicalPath = nativeReturnLogicalPath(source.sessionId, options);
         const handle = sourceAvailable.value.peer;
+        const probe = sourceAvailable.value.preparedTail === 1 && hasParkedDeparture(source, options);
         const reply = await rpc(source.machineId, { version: 1, kind: "source", hubMachineId, moveId, source, ...(logicalPath && { logicalPath }),
-          ...(sourceAvailable.value.preparedTail === 1 && hasParkedDeparture(source, options) && { preparedTail: 1 }) }, options.limits.controlMs, handle);
+          ...(probe && { preparedTail: 1 }) }, options.limits.controlMs, handle);
         if (!reply.ok) return reply;
-        preparedSource = reply.value.preparedSource;
+        if (probe) preparedSource = reply.value.preparedSource;
         placement = parsePlacementV1(reply.value.placement);
         if (placement.nativeOrigin !== null || placement.machineId !== source.machineId || placement.sessionId !== source.sessionId)
           return refusal("home-conflict", "The box source placement has a different identity.");
@@ -449,7 +450,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       try {
         if (!sameManagedHome(await options.homes.read(plan.source.sessionId), moving))
           return refusal("home-conflict", "The moving home changed before Stop.");
-        const handle = plan.preparedBase ? await peer(plan.source.machineId) : undefined;
+        const handle = plan.preparedBase && !undo ? await peer(plan.source.machineId) : undefined;
         if (handle) assertParkedRoute(plan, options.config.peers, handle);
         if (plan.preparedBase && !undo) {
           try { assertParkedGeneration(plan.destinationPlacement.file, plan.preparedBase); }

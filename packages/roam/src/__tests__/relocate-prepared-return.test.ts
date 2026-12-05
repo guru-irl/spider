@@ -76,6 +76,7 @@ it.each(["new UTF-8 turn", "no new turn", "header only"])("sends only the source
   expect(Buffer.byteLength(sourceHeader)).not.toBe(Buffer.byteLength(header(f.destination.cwd)));
   const { plan, captured } = await frozen(f, sourceHeader, body + tail);
   const prepared = await preparedReturn.capturePreparedDelta(plan, captured, f.sourceRoot, limits);
+  // openJournal closes its SQLite connection after each synchronous call.
   const journal = openJournal(join(f.root, "journal.db"));
   const peer: Peer = { machineId: box, alias: "box.invalid", node: "/fixture/node", pi: "/fixture/pi", cli: "/fixture/cli", core: "/fixture/core",
     globalRoot: join(f.root, "remote") };
@@ -155,7 +156,7 @@ it("selects a committed parked return, preserves the store cut, and reconciles l
     sourcePlacement: prior.plan.destinationPlacement, destinationPlacement: prior.plan.sourcePlacement });
   const options = f.runtime.options, route = preparedReturn.preparedRoute(options.config.peers[0]);
   expect(preparedReturn.selectParkedBase(plan, route, options)).toMatchObject({ bodyBytes: Buffer.byteLength(f.body) });
-  const forced = parseContextPlan({ ...plan, source: { ...source, epoch: source.epoch + 1, moveId: departure } });
+  const forced = parseContextPlan({ ...plan, source: { ...source, epoch: source.epoch + 1 } });
   expect(preparedReturn.selectParkedBase(forced, route, options)).toBeUndefined();
   const damagedJournal = { ...options.journal, read: (id: string) => options.journal.read(id).map(row =>
     row.action === "relocate-parked-departure" ? { ...row, result: { ...row.result, bodySha256: "e".repeat(64) } } : row) };
@@ -191,6 +192,26 @@ it("selects a committed parked return, preserves the store cut, and reconciles l
   expect(f.repo.prepare("SELECT uuid FROM memory WHERE uuid='box-memory'").get()).toBeDefined();
 });
 
+it.each([true, false])("selects a Stop transition only with a matching operation binding: %s", async bound => {
+  const f = await parkedFixture();
+  const source = await f.runtime.homes.read(fixtureId);
+  if (!source?.moveId || source.state !== "stopped") throw new Error("Missing stopped departure");
+  const prior = await f.moveJournal.load(source.moveId);
+  if (prior?.plan.version !== 1) throw new Error("Missing context departure receipt");
+  const stopped = { ...source, epoch: source.epoch + 1 };
+  const operationId = "subsequent-stop";
+  f.stopStore.write({ action: "stop", operationId, expected: source, committed: stopped, contactReason: null,
+    mode: "graceful", displaced: [], observations: [] },
+    { action: "stop", committed: stopped, request: { operationId, sessionId: fixtureId, machineId: source.machineId,
+      homeEpoch: bound ? source.epoch : source.epoch - 1, mode: "graceful" } });
+  const plan = parseContextPlan({ version: 1, moveId, source: stopped, startedAt: f.now(),
+    sourcePlacement: prior.plan.destinationPlacement, destinationPlacement: prior.plan.sourcePlacement });
+  const options = f.runtime.options, route = preparedReturn.preparedRoute(options.config.peers[0]);
+  const selected = preparedReturn.selectParkedBase(plan, route, options);
+  if (bound) expect(selected).toMatchObject({ bodyBytes: Buffer.byteLength(f.body) });
+  else expect(selected).toBeUndefined();
+});
+
 it("sends the legacy source request to a capable peer without a parked receipt", async () => {
   const f = await contextRelocateFixture({ stopped: true, siblingAgent: true });
   const journal = f.runtime.options.journal;
@@ -209,6 +230,56 @@ it("sends the legacy source request to a capable peer without a parked receipt",
   expect(f.calls.map(call => call.input).findLast(input => input.kind === "source")).toEqual({
     version: 1, kind: "source", hubMachineId: fixtureHub, moveId: probeMove, source, logicalPath: ["src", "arrival"],
   });
+});
+
+it.each(["session", "machine"])("does not probe a parked departure for a different %s", async mismatch => {
+  const f = await parkedFixture();
+  const original = await f.runtime.homes.read(fixtureId);
+  if (!original?.moveId || original.state !== "stopped") throw new Error("Missing stopped departure");
+  expect(preparedReturn.hasParkedDeparture(original, f.runtime.options)).toBe(true);
+  const otherMachine = "22222222-2222-4222-8222-222222222222";
+  const source = mismatch === "session" ? { ...original, sessionId: "another-session" as typeof fixtureId }
+    : { ...original, machineId: otherMachine };
+  if (mismatch === "machine") f.config.peers = [...f.config.peers, { ...f.config.peers[0], machineId: otherMachine, alias: "other.invalid" }];
+  let observed: unknown;
+  const spy = vi.spyOn(f.runtime.options.transport, "exec").mockImplementation(async (peer, _argv, call) => {
+    const input = JSON.parse(call.stdin!.toString());
+    if (input.kind === "hello") return Buffer.from(JSON.stringify({ ok: true, value: {
+      version: 1, machineId: peer.machineId, pi: true, spider: true, contextOnlyMove: 1, preparedTail: 1,
+    } }));
+    observed = input;
+    return Buffer.from(JSON.stringify({ ok: false, refusal: { code: "home-conflict", message: "fixture refusal", nextStep: "retry" } }));
+  });
+  onTestFinished(() => spy.mockRestore());
+  await f.runtime.adapters.ports.check({ sessionId: source.sessionId, destinationMachine: fixtureHub }, source, parseContextPlan(returnPlan).moveId);
+  expect(observed).toEqual({ version: 1, kind: "source", hubMachineId: fixtureHub, moveId, source,
+    ...(mismatch === "machine" && { logicalPath: ["src", "arrival"] }) });
+});
+
+it("ignores a malformed unrequested observation and pulls the full transcript", async () => {
+  const f = await contextRelocateFixture({ stopped: true, siblingAgent: true });
+  const journal = f.runtime.options.journal;
+  const record = journal.record.bind(journal);
+  const omitReceipt = vi.spyOn(journal, "record").mockImplementation((id, action, result) => {
+    if (action !== "relocate-parked-departure") record(id, action, result);
+  });
+  onTestFinished(() => omitReceipt.mockRestore());
+  expect(await f.relocate()).toMatchObject({ ok: true });
+  f.hooks(async (input, run) => {
+    const result = await run();
+    if (input.kind !== "source") return result;
+    expect(input).not.toHaveProperty("preparedTail");
+    const reply = result as { ok: true; value: Record<string, unknown> };
+    return { ...reply, value: { ...reply.value, preparedSource: { size: "invalid", headerBytes: 1 } } };
+  });
+  const result = await f.relocate(fixtureHub);
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: fixtureHub } } });
+  const request = f.calls.map(call => call.input).findLast(input => input.kind === "capture");
+  if (request?.kind !== "capture") throw new Error("Missing return capture");
+  expect(request.plan.preparedBase).toBeUndefined();
+  const pull = journal.read(`${request.plan.moveId}-pull-session`).find(row => row.action === "done");
+  expect(pull?.result.artifactId).toBe(sessionArtifactForMove(request.plan.moveId));
+  expect(arrivalNotes(f.file)).toHaveLength(2);
 });
 
 it("uses the legacy request and full artifact when the source has no prepared capability", async () => {
@@ -246,6 +317,28 @@ it("never sends Stop after a pinned parked generation changes and still permits 
   expect(result).toMatchObject({ ok: false, step: "stop-source", home: { state: "moving" } });
   expect(f.calls.filter(call => call.input.kind === "stop")).toHaveLength(0);
   expect(await f.relocate(fixtureBox)).toMatchObject({ ok: true, value: { disposition: "undone", home: { machineId: fixtureBox, state: "stopped" } } });
+  expect(readFileSync(f.file)).toEqual(parked);
+  expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
+});
+
+it("permits undo after the enrolled source route changes", async () => {
+  const f = await parkedFixture();
+  const parked = readFileSync(f.file);
+  let replaced = false;
+  f.hooks(async (input, run) => {
+    const result = await run();
+    if (input.kind === "home" && !replaced) {
+      replaced = true;
+      writeFileSync(`${f.file}.replacement`, parked, { flag: "wx", mode: 0o600 });
+      renameSync(`${f.file}.replacement`, f.file);
+    }
+    return result;
+  });
+  expect(await f.relocate(fixtureHub)).toMatchObject({ ok: false, step: "stop-source", home: { state: "moving" } });
+  expect(replaced).toBe(true);
+  f.config.peers = f.config.peers.map(peer => ({ ...peer, alias: "changed.invalid" }));
+  expect(await f.relocate(fixtureBox)).toMatchObject({ ok: true, value: { disposition: "undone", home: { machineId: fixtureBox, state: "stopped" } } });
+  expect(f.calls.filter(call => call.input.kind === "stop")).toHaveLength(1);
   expect(readFileSync(f.file)).toEqual(parked);
   expect(arrivalNotes(f.boxTranscript)).toHaveLength(1);
 });

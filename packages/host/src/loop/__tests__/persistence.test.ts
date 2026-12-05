@@ -92,10 +92,10 @@ describe("trigger persistence", () => {
     expect(h.prompts()).toEqual(mode === "cancelled" || mode === "unreadable" ? [] : ["once"]);
     expect(h.notifications).toEqual(mode === "unreadable" ? [expect.objectContaining({ text: expect.stringMatching(/Cannot restore.*snapshot/), level: "error" })] : []);
     expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
-    if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual(unreadable ? ["saved", "latest"] : ["saved", "latest", "foreign"]);
+    if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual(["foreign", "latest"]);
     if (unreadable) {
       await expect(h.runtime.schedule({ delaySeconds: 60, prompt: "replace" }, h.ctx)).rejects.toThrow("Saved triggers could not be read");
-      await expect(rows(h)).rejects.toThrow("Saved triggers could not be read");
+      expect(await rows(h)).toEqual([]);
       await expect(h.slash("stop all")).rejects.toThrow("Saved triggers could not be read");
       expect(h.appendEntry).not.toHaveBeenCalled();
       unreadable = false;
@@ -106,6 +106,18 @@ describe("trigger persistence", () => {
       expect(full).not.toHaveBeenCalled();
     }
     await h.emit("session_shutdown", { reason: "quit" });
+  });
+
+  it("lists unavailable saved triggers while still refusing changes", async () => {
+    const h = setup();
+    Object.assign(h.ctx.sessionManager, { iterateHistory() {} }); // Partial Pi history API.
+    await h.emit("session_start", { reason: "reload" });
+    await expect(h.runtime.loop({}, h.ctx)).resolves.toMatchObject({ text: expect.stringContaining("Saved triggers could not be read"), details: { triggers: [] } });
+    await h.slash("");
+    expect(h.notifications.at(-1)).toMatchObject({ text: expect.stringContaining("Saved triggers could not be read"), level: "info" });
+    await expect(h.runtime.schedule({ delaySeconds: 60, prompt: "replace" }, h.ctx)).rejects.toThrow("Saved triggers could not be read");
+    await expect(h.slash("stop all")).rejects.toThrow("Saved triggers could not be read");
+    expect(h.appendEntry).not.toHaveBeenCalled();
   });
 
   it("restores the newest snapshot after tree navigation", async () => {

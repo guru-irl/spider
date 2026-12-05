@@ -77,6 +77,15 @@ function all(root: unknown): RecordedNode[] {
 function within(node: RecordedNode | undefined): RecordedNode[] {
   return node ? node.items.flatMap(all) : [];
 }
+function bubbleMouse(event: string, cx: { notify: () => void }, ...path: RecordedNode[]) {
+  let stopped = false;
+  const context = { ...cx, stop_propagation: () => { stopped = true; } };
+  for (const node of path) {
+    node.events[event]?.({}, context);
+    if (stopped) break;
+  }
+  return stopped;
+}
 function text(root: unknown): string[] {
   return all(root).flatMap(node => node.items.filter((item): item is string => typeof item === 'string'));
 }
@@ -152,7 +161,8 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     SpiderItalicTextView: {}, italicName: (_view: unknown, id: string, name: string, color: string) => { italicNames.push([id, name, color]); return element().child(name); },
   };
   const recipe = options.published ? loadPublishedSpacesARecipe(version) : null;
-  const original = recipe ? replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).spaces!['main.js']! : spacesSource(version);
+  const published = recipe ? replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe) : null;
+  const original = published ? published.spaces!['main.js']! : spacesSource(version);
   const source = options.italics ? italicizeClone(original, 'spaces') : original;
   // Like the app, a Herdr name the module doesn't import by name is not defined; only the namespace import reaches it.
   const imported = new Set([...source.matchAll(/import \{([^}]*)\} from "herdr";/g)].flatMap(match => match[1].split(',')).map(name => name.trim()).filter(Boolean));
@@ -166,6 +176,7 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
   view.init({}, cx);
   return {
     view, spaces, blocks, sidebar, stored, commands, agents, hcCalls, execCalls, overlays, reads, scrolls, timers, cx, italicNames,
+    menuSource: published?.menu?.['main.js'],
     machineReads: () => machineReads, notifications: () => notifications,
     flush: async () => { while (pending.length) await pending.shift()!(cx); },
   };
@@ -282,7 +293,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     target.events['on_mouse_up:left']({}, fixture.cx);
     expect(fixture.commands.filter(([name]) => name === 'space.move')).toEqual([['space.move', { id: 's2', index: 4 }]]);
     target.events['on_mouse_down:right']({}, fixture.cx);
-    expect(fixture.overlays).toContainEqual({ mod: 'menu', kind: 'popup', width: 200, height: 260, props: { tab: 'space', target: { id: 's1' }, fonts } });
+    expect(fixture.overlays).toContainEqual({ mod: 'spider-menu', kind: 'popup', width: 200, height: 260, props: { tab: 'space', target: { id: 's1' }, fonts } });
   });
 
   it(`${version}: uses the target's native index instead of its array offset`, () => {
@@ -503,6 +514,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker witho
   const fixture = renderFixture(version, { published: true, spaces: [localA, remoteA, localB], bodyFont: fonts.body, pathFont: fonts.paths,
     icons: { s1: 'rocket', r1: 'database', s2: '../unknown' } });
   const rendered = all(fixture.view.render());
+  const list = rendered.find(node => node.id === 'spaces-list')!;
   const paths = (row: RecordedNode) => within(row).flatMap(node => node.svg ?? []);
   for (const [space, expectedIcon] of [[localA, 'rocket'], [remoteA, 'database']] as const) {
     const row = rendered.find(node => node.id === `space-${space.id}`)!;
@@ -511,11 +523,8 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker witho
     expect(style(slot!, 'tooltip')).toEqual(['Change icon']);
     expect(paths(slot!)).toEqual([`mods/spider-space-icons/icons/${expectedIcon}.svg`]);
     for (const event of ['on_mouse_down:left', 'on_mouse_up:left', 'on_click']) {
-      let stopped = false;
-      const cx = { ...fixture.cx, stop_propagation: () => { stopped = true; } };
-      slot!.events[event]?.({}, cx);
-      if (!stopped) row.events[event]?.({}, cx);
-      if (event !== 'on_mouse_up:left' || space === localA) expect(stopped, `${space.id} ${event}`).toBe(true);
+      const stopped = bubbleMouse(event, fixture.cx, slot!, row, list);
+      expect(stopped, `${space.id} ${event}`).toBe(event !== 'on_mouse_up:left');
       expect(fixture.view.pressed).toBeNull();
     }
   }
@@ -524,8 +533,56 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker witho
   expect(fixture.overlays).toEqual([localA, remoteA].map(space => ({ mod: 'spider-space-icons', kind: 'popup', width: 344, height: 396, frame: 'none',
     props: { spaceId: space.id, spaceName: space.name, fallbackShape: identities.get(space.id)!.shape, fonts } })));
   rendered.find(node => node.id === 'space-s1')!.events['on_mouse_down:right']({}, fixture.cx);
-  expect(fixture.overlays.at(-1)).toMatchObject({ props: { tab: 'space', target: { id: 's1' }, fonts } });
+  expect(fixture.overlays.at(-1)).toMatchObject({ mod: 'spider-menu', props: { tab: 'space', target: { id: 's1' }, fonts } });
   expect(fixture.commands.filter(([command]) => command === 'space.move' || command === 'space.select')).toEqual([]);
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s completes a space drag released over the target icon slot', version => {
+  const fixture = renderFixture(version, { published: true });
+  const rendered = all(fixture.view.render());
+  const source = rendered.find(node => node.id === 'space-s2')!;
+  const target = rendered.find(node => node.id === 'space-s1')!;
+  const slot = within(target).find(node => node.id === 'space-icon-s1')!;
+  const list = rendered.find(node => node.id === 'spaces-list')!;
+  source.events['on_mouse_down:left']({}, fixture.cx);
+  target.events.on_mouse_move({}, fixture.cx);
+  expect(fixture.view.pressed).toBe('s2');
+  expect.soft(slot.events['on_mouse_up:left']).toBeUndefined();
+  bubbleMouse('on_mouse_up:left', fixture.cx, slot, target, list);
+  expect.soft(fixture.commands.filter(([name]) => name === 'space.move' || name === 'space.select')).toEqual([['space.move', { id: 's2', index: 4 }]]);
+  expect(fixture.view.pressed).toBeNull();
+  expect(fixture.overlays).toEqual([]);
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens Change icon from the local space context menu', async version => {
+  const fonts = { body: 'Fixture Body', paths: 'Fixture Paths' };
+  const fixture = renderFixture(version, { published: true, bodyFont: fonts.body, pathFont: fonts.paths });
+  const row = all(fixture.view.render()).find(node => node.id === 'space-s1')!;
+  row.events['on_mouse_down:right']({}, fixture.cx);
+  const request = fixture.overlays[0] as { mod: string; props: Record<string, unknown> };
+  expect(request).toMatchObject({ mod: 'spider-menu', kind: 'popup', width: 200, height: 260 });
+
+  const closed: string[] = [];
+  const ports = {
+    View: class {}, div: () => element(), v_flex: () => element(), h_flex: () => element(), svg: element,
+    props: () => ({ ...request.props, overlay: 'menu-1' }), spaces: () => fixture.spaces, panes: () => [], keys: () => [],
+    theme: () => ({ ...palette, popover: palette.chrome, border: '#58585b' }),
+    exec: async (_command: string, args: string[]) => ({ code: 0, stdout: args.includes('--show-toplevel') ? '/fixture/branch-a' : '/fixture/repo/.git' }),
+    closeOverlay: (id: string) => closed.push(id), openOverlay: (details: unknown) => fixture.overlays.push(details),
+  };
+  const code = fixture.menuSource!.replace(/\/\* spider-look:[a-z0-9-]+ \*\//g, '').replace(/^import .*;\s*$/gm, '').replace('export default class ', 'class ');
+  const Menu = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return Menu;`)(ports);
+  const menu = new Menu();
+  menu.init({}, { ...fixture.cx, focus_handle: () => ({ focus() {} }) });
+  await fixture.flush();
+  const rows = all(menu.render(fixture.cx)).filter(node => node.id?.startsWith('mi-'));
+  const labels = rows.map(item => within(item).flatMap(node => node.items).find(value => typeof value === 'string'));
+  expect(labels).toEqual(['Rename', 'Change icon', 'New worktree', 'Open worktree', 'Remove worktree', 'Close']);
+  expect(rows.map(row => style(row, 'rounded'))).toEqual(Array(6).fill([0]));
+  rows[1]!.events.on_click({}, fixture.cx);
+  expect(closed).toEqual(['menu-1']);
+  expect(fixture.overlays.slice(1)).toEqual([{ mod: 'spider-space-icons', kind: 'popup', width: 344, height: 396, frame: 'none',
+    props: { spaceId: 's1', spaceName: 'Branch A', fonts } }]);
 });
 
 it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s draws custom icons in the collapsed rail and selects with one click', version => {

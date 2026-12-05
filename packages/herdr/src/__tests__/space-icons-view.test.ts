@@ -16,30 +16,31 @@ function nodes(node: any): any[] { return node && typeof node === 'object' ? [no
 function texts(node: any): string[] { return typeof node === 'string' ? [node] : node.items.flatMap(texts); }
 function nodeId(root: any, id: string) { return nodes(root).find(node => node.styles.id?.[0] === id); }
 
-function popup(options: { icons?: unknown; checking?: boolean; noProps?: boolean; fallbackShape?: string; fonts?: { body: string; paths: string } } = {}) {
+type PopupOptions = { icons?: unknown; checking?: boolean; noProps?: boolean; fallbackShape?: string; fonts?: { body: string; paths: string } };
+type Binding = { keystroke: string; context: string; action: string };
+const arrows = ['left', 'right', 'up', 'down'];
+
+function pickerModule(options: PopupOptions = {}) {
   const modules = createUiModules();
   const kit = modules['gpui-kit']!;
   const base = modules['gpui-base']!;
   const calls: unknown[][] = [];
   const spaces = [{ id: 's1', name: 'Dev <Tools>' }, { id: 's2', name: 'Notes' }];
-  const bindings: { keystroke: string; context: string; action: string }[] = [];
-  const actions = new Map<string, (...args: any[]) => void>();
-  const cx = { focus_handle: () => ({}), stop_propagation: vi.fn(), notify: vi.fn(), bind_keys: (next: typeof bindings) => bindings.push(...next) };
+  const bindings: Binding[] = [];
   const v_flex = () => {
     const element = base.v_flex(), onAction = element.on_action.bind(element);
+    const actions = new Map<string, (...args: any[]) => void>();
     element.on_action = (name: string, callback: (...args: any[]) => void) => { actions.set(name, callback); return onAction(name, callback); };
-    return element;
+    return Object.assign(element, { actions });
   };
-  const listeners: Record<string, (...args: any[]) => void> = {};
-  const focus = vi.fn();
-  let value = '', placeholder = '';
-  const InputState = { new: (config: { placeholder: string }) => {
-    placeholder = config.placeholder;
-    return { on: (event: string, fn: (...args: any[]) => void) => { listeners[event] = fn; }, value: () => value, focus };
+  const InputState = { new: ({ placeholder }: { placeholder: string }) => {
+    const listeners: Record<string, (...args: any[]) => void> = {};
+    return { placeholder, focus: vi.fn(), listeners, text: '', on: (event: string, fn: (...args: any[]) => void) => { listeners[event] = fn; }, value() { return this.text; } };
   } };
+  let overlayNumber = 0;
   const herdr = {
     ...createHostModule({
-      props: () => options.noProps ? null : { overlay: 'popup-1', spaceId: 's1', spaceName: spaces[0]!.name, fallbackShape: options.fallbackShape, fonts: options.fonts },
+      props: () => options.noProps ? null : { overlay: `popup-${overlayNumber}`, spaceId: 's1', spaceName: spaces[0]!.name, fallbackShape: options.fallbackShape, fonts: options.fonts },
       shared: (key: string) => key === 'space.icons' ? options.icons : null,
       spaces: () => spaces,
       machines: () => [],
@@ -50,25 +51,47 @@ function popup(options: { icons?: unknown; checking?: boolean; noProps?: boolean
     checking: options.checking ? () => true : undefined,
   };
   const api = { ...kit, ...base, ...catalog, ...model, ...look, italicName, herdr, InputState, v_flex,
-    Input: { new: () => kit.div().id('search-input') }, svg: (svgPath: string) => Object.assign(kit.svg(), { svgPath }) };
+    Input: { new: (state: unknown) => Object.assign(kit.div().id('search-input'), { state }) }, svg: (svgPath: string) => Object.assign(kit.svg(), { svgPath }) };
   const body = readFileSync(source, 'utf8').replace(/^import .*;\s*$/gm, '').replace('export default class', 'class');
   const Picker = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${body}; return SpaceIconPicker;`)(api);
-  const view = initView<any>(new Picker(), cx);
-  const render = () => view.render();
-  const press = (key: string) => {
-    const root = render();
-    const binding = bindings.find(candidate => candidate.keystroke === key);
-    if (binding) return actions.get(binding.action)!({ action: binding.action }, cx);
-    return root.events.on_key_down({ key }, cx);
-  };
-  const find = (id: string) => nodeId(render(), id);
-  const click = (id: string) => find(id).events.on_click({}, cx);
-  const previewPath = () => nodes(find('space-icon-preview')).find(node => node.svgPath)?.svgPath;
-  const grid = () => find('space-icon-grid');
-  return { render, calls, bindings, cx, focus, press, find, click, previewPath, grid, placeholder,
-    submit: () => listeners.submit?.({}, cx), search: (query: string) => { value = query; listeners.change?.({}, cx); },
-    scroll: (y: number) => grid().events.on_scroll_wheel({ delta: { y } }, cx) };
+
+  function open() {
+    overlayNumber++;
+    let phase: 'init' | 'render' | 'event' = 'init';
+    const cx = { stop_propagation: vi.fn(), notify: vi.fn(), bind_keys: vi.fn((next: Binding[]) => {
+      if (phase !== 'init') throw new Error(`The picker must bind keys in init, not during ${phase}`);
+      bindings.push(...next);
+    }) };
+    const view = initView<any>(new Picker(), cx);
+    phase = 'event';
+    const render = () => {
+      phase = 'render';
+      try { return view.render(cx); } finally { phase = 'event'; }
+    };
+    const find = (id: string) => nodeId(render(), id);
+    const input = find('search-input').state as ReturnType<typeof InputState.new>;
+    const press = (key: string) => {
+      const root = render();
+      if (input.focus.mock.calls.length && arrows.includes(key)) {
+        // Focused Input consumes its default arrow actions before the root sees raw keys.
+        const context = `${root.styles.key_context?.[0]} > Input`;
+        const binding = bindings.findLast(candidate => candidate.keystroke === key && candidate.context === context);
+        if (binding) root.actions.get(binding.action)({ action: binding.action }, cx);
+        return;
+      }
+      return root.events.on_key_down({ key }, cx);
+    };
+    const click = (id: string) => find(id).events.on_click({}, cx);
+    const previewPath = () => nodes(find('space-icon-preview')).find(node => node.svgPath)?.svgPath;
+    const grid = () => find('space-icon-grid');
+    return { render, calls, bindings, cx, focus: input.focus, press, find, click, previewPath, grid, placeholder: input.placeholder,
+      submit: () => input.listeners.submit?.({}, cx), search: (query: string) => { input.text = query; input.listeners.change?.({}, cx); },
+      scroll: (y: number) => grid().events.on_scroll_wheel({ delta: { y } }, cx) };
+  }
+  return { open, resetKeymap: () => { bindings.length = 0; } };
 }
+
+function popup(options?: PopupOptions) { return pickerModule(options).open(); }
 
 it('opens an 8-column, square-cornered popup with a focused search field and automatic preview', () => {
   expect(JSON.parse(readFileSync(manifest, 'utf8'))).toEqual({ place: 'none', title: 'Space icon', overlay: { kind: 'popup', width: 344, height: 396, frame: 'none' } });
@@ -107,7 +130,7 @@ it('follows the keyboard beyond the viewport and saves the highlighted icon exac
   const h = popup({ icons: { s2: 'database' } });
   const context = h.render().styles.key_context?.[0];
   expect(context).toBeTruthy();
-  expect(h.bindings).toEqual(expect.arrayContaining(['left', 'right', 'up', 'down'].map(keystroke =>
+  expect(h.bindings).toEqual(expect.arrayContaining(arrows.map(keystroke =>
     expect.objectContaining({ keystroke, context: `${context} > Input` }))));
   h.press('right');
   expect(h.previewPath()).toBe(iconPath('terminal'));
@@ -122,6 +145,61 @@ it('follows the keyboard beyond the viewport and saves the highlighted icon exac
   h.press('enter');
   h.submit();
   expect(h.calls).toEqual([['setShared', 'space.icons', { s1: 'network', s2: 'database' }], ['closeOverlay', 'popup-1']]);
+});
+
+it('binds arrows in init when a cached picker opens after the app keymap resets', () => {
+  const { open, resetKeymap } = pickerModule();
+  const first = open();
+  first.press('right');
+  expect(first.previewPath()).toBe(iconPath('terminal'));
+  expect(first.cx.bind_keys).toHaveBeenCalledOnce();
+  first.press('escape');
+  expect(first.calls).toEqual([['closeOverlay', 'popup-1']]);
+  resetKeymap();
+
+  const second = open();
+  expect.soft(second.bindings.map(binding => binding.keystroke)).toEqual(arrows);
+  second.press('right');
+  second.press('down');
+  expect.soft(second.previewPath()).toBe(iconPath('git-commit-horizontal'));
+  second.press('up');
+  second.press('right');
+  second.press('left');
+  expect.soft(second.previewPath()).toBe(iconPath('terminal'));
+  expect(second.cx.bind_keys).toHaveBeenCalledOnce();
+});
+
+it('stops a background left press from reaching the overlay', () => {
+  const h = popup();
+  h.render().mouseEvents?.['on_mouse_down:left']?.({}, h.cx);
+  expect(h.cx.stop_propagation).toHaveBeenCalledOnce();
+});
+
+it('clears a hover highlight when its row is fully scrolled out of view', () => {
+  const h = popup({ fallbackShape: 'star' });
+  h.press('right');
+  h.find('space-icon-choice-terminal').events.on_mouse_move({}, h.cx);
+  h.scroll(-33);
+  expect(h.previewPath()).toBe(iconPath('terminal'));
+  h.scroll(-1);
+  expect(h.previewPath()).toBe('mods/spider-agents/space-star.svg');
+  h.press('enter');
+  expect(h.calls).toEqual([]);
+
+  h.scroll(29); // Reveal only the first pixel of row 7 at the bottom.
+  h.find('space-icon-choice-network').events.on_mouse_move({}, h.cx);
+  expect(h.previewPath()).toBe(iconPath('network'));
+  h.scroll(1);
+  expect(h.previewPath()).toBe('mods/spider-agents/space-star.svg');
+});
+
+it('keeps a keyboard highlight when the wheel scrolls its row out of view', () => {
+  const h = popup();
+  h.find('space-icon-choice-terminal').events.on_mouse_move({}, h.cx);
+  h.press('right');
+  h.scroll(-38);
+  expect(h.find('space-icon-choice-square-terminal')).toBeUndefined();
+  expect(h.previewPath()).toBe(iconPath('square-terminal'));
 });
 
 it('scrolls with the wheel, previews a hovered icon, and saves a click', () => {
@@ -163,6 +241,7 @@ it.each([{ checking: true }, { noProps: true }])('does not take focus or write w
   const h = popup(options);
   expect(h.render()).toBeDefined();
   expect(h.focus).not.toHaveBeenCalled();
+  expect(h.cx.bind_keys).not.toHaveBeenCalled();
   expect(h.bindings).toEqual([]);
   h.click('space-icon-auto');
   h.click('space-icon-choice-terminal');

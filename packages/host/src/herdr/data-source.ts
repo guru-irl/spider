@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { Db, RunEvent } from '@spider/db-core';
 import { RunStore, type RunRow } from '../../../subagents/src/run-store.js';
@@ -18,7 +18,7 @@ import { decisionNoticeTitle } from '../decisions/notifications';
 import type { NeedsStamp } from '../decisions/store.js';
 import { readNotifications, type StoredNotification } from '../notifications/store.js';
 export interface HostDataSourceOptions {
-  /** Each opener transfers a fresh handle; the adapter closes it on replacement or disposal. */
+  /** Each opener transfers fresh handles for one synchronous read. */
   resolveRunDb(owner: Owner): { db: Db; dbPath: string };
   openApprovalDbs(owner: Owner): { global: Db; repo: { db: Db; repoKey: string } | null; repoPath?: string | null };
   runEvents: { on(listener: (event: RunEvent) => void): () => void };
@@ -47,61 +47,54 @@ interface RunFacts { rows: RunRow[]; total: number; truncated: boolean; nextExpi
 interface RunData { runs: SessionFeed['runs']; steerable: number[]; childRevision: number; todos: SessionFeed['todos']; notifications: StoredNotification[]; nextChange: number; readAt: number; completedHours: number; completedRows: number }
 interface ApprovalEntry { uuid: string; category: MemoryRecord['category']; sessionId: string | null; text: string; preview: string; origin: string; originKey: string }
 interface ApprovalData { rows: ApprovalEntry[]; entries: Map<string, ApprovalEntry> }
-interface WatchSample { version: number; changes: number; file: string }
-interface DbWatch { db: Db; file: string; version: ReturnType<Db['prepare']>; changes: ReturnType<Db['prepare']>; seen: WatchSample }
+interface DbSample { file: string; stamp?: { identity: string; writes: string } }
+interface CachedStore<T> { store: DbSample; data: T }
+interface ApprovalCache {
+  global: CachedStore<ApprovalData>; repo: (CachedStore<ApprovalData> & { key: string }) | null;
+  repoPath?: string | null; aliasStamp: string; rows: SessionFeed['approvals'];
+}
 interface UsageCache { at: number; period?: ReturnType<typeof computePace>['period']; valueAt?: number; pending: boolean; publishedPending?: boolean; pace?: PaceSummary; monthCost?: SessionMonthCost }
 interface OwnerCache {
-  sessionId: string; cwd: string; revision: number; run?: DbWatch; global?: DbWatch; repo?: DbWatch; repoKey?: string;
-  repoPath?: string | null; repoPathStamp?: string; locationStamp?: string;
-  runData?: RunData; globalApprovals?: ApprovalData; repoApprovals?: ApprovalData; approvals?: SessionFeed['approvals'];
-  aliasStamp?: string; runPreviews: PreviewCache; todoPreviews: PreviewCache; needs?: { stamp: NeedsStamp; value: SessionNeeds };
+  sessionId: string; cwd: string; revision: number; locationStamp?: string;
+  runs?: CachedStore<RunData>; approvals?: ApprovalCache;
+  runPreviews: PreviewCache; todoPreviews: PreviewCache; needs?: { stamp: NeedsStamp; value: SessionNeeds };
   notifications?: { notes: StoredNotification[]; key: string; value: SessionFeed['notifications'] };
   triggers?: { revision: number; at: number; nextChange: number; value: SessionFeed['triggers'] };
   lastSnapshot?: SessionFeed; usage?: UsageCache;
 }
 
-// A connection's data_version detects other writers; total_changes also detects
-// writes on a shared handle. File identity catches a replaced SQLite store.
-function fileIdentity(file: string): string {
-  if (file === ':memory:' || !file) return file;
-  const entry = (path: string, links: boolean): string => {
-    try { const s = lstatSync(path, { bigint: true }); return `${s.dev}:${s.ino}:${s.mode}:${s.uid}${links ? `:${s.nlink}` : ''}`; }
-    catch { return ''; }
-  };
+// An idle tick must not pin a SQLite file (legacy cutover needs it closed).
+// Include WAL writes even when the main DB has not been checkpointed. The SHM
+// file supplies identity and permission checks, not a content change signal.
+function sampleDb(file: string): DbSample {
+  const sample: DbSample = { file };
+  if (!file || file === ':memory:') return sample;
+  const identity = (s: BigIntStats | undefined) => s ? `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.gid}:${s.nlink}` : '';
+  const writes = (s: BigIntStats | undefined) => s ? `${s.size}:${s.mtimeNs}:${s.ctimeNs}` : '';
+  const sidecar = (suffix: string) => lstatSync(file + suffix, { bigint: true, throwIfNoEntry: false });
   try {
-    const parent = dirname(file);
-    // Linked-store proofs also cover the parent and SQLite sidecars. Do not
-    // include their sizes or timestamps: ordinary SQLite writes change those.
-    return [realpathSync(file), entry(file, true), realpathSync(parent), entry(parent, false),
-      ...['-wal', '-shm', '-journal'].map(suffix => entry(file + suffix, true))].join('|');
-  } catch { return ''; }
+    const db = lstatSync(file, { bigint: true });
+    const parent = directoryIdentity(dirname(file));
+    const wal = sidecar('-wal'), shm = sidecar('-shm'), journal = sidecar('-journal');
+    if (!parent || !db.isFile() || [wal, shm, journal].some(s => s && !s.isFile())) return sample;
+    sample.stamp = { identity: [parent, ...[db, wal, shm, journal].map(identity)].join('|'),
+      writes: [db, wal, journal].map(writes).join('|') };
+  } catch { /* A missing or unstatable store is not eligible for reuse. */ }
+  return sample;
 }
-function watchDb(db: Db): DbWatch {
-  const version = db.prepare('PRAGMA data_version').pluck(), changes = db.prepare('SELECT total_changes()').pluck();
-  const watch = { db, file: db.raw.name, version, changes, seen: { version: 0, changes: 0, file: '' } };
-  watch.seen = sampleDb(watch); return watch;
+function sameStore(a: DbSample | undefined, b: DbSample | undefined): boolean {
+  return a?.stamp !== undefined && a.file === b?.file && a.stamp.identity === b.stamp?.identity;
 }
-function sampleDb(watch: DbWatch): WatchSample {
-  const file = fileIdentity(watch.file);
-  if (!watch.db.raw.open || (watch.file !== '' && watch.file !== ':memory:' && !file) || (watch.seen.file !== '' && file !== watch.seen.file))
-    return { version: -1, changes: -1, file };
-  return { version: Number(watch.version.get()), changes: Number(watch.changes.get()), file };
+function sameDb(a: DbSample | undefined, b: DbSample | undefined): boolean {
+  return sameStore(a, b) && a?.stamp?.writes === b?.stamp?.writes;
 }
-function changedDb(watch: DbWatch, sample: WatchSample): boolean {
-  return sample.version === -1 || sample.file !== watch.seen.file || sample.version !== watch.seen.version || sample.changes !== watch.seen.changes;
+function openedDbSample(db: Db, before: DbSample | undefined): DbSample {
+  const sample = sampleDb(db.raw.name);
+  // Record the stamp before reading rows, never after. If the known path
+  // changed during the open, make the next snapshot validate it again.
+  return before?.file === sample.file && !sameDb(before, sample) ? { file: sample.file } : sample;
 }
 function closeDb(db: Db): void { if (db.raw.open) db.close(); }
-function replaceWatch(previous: DbWatch | undefined, db: Db): { watch: DbWatch; replaced: boolean } {
-  const file = db.raw.name, identity = fileIdentity(file);
-  if (previous?.db.raw.open && previous.file === file && previous.seen.file === identity && (file !== ':memory:' || previous.db.raw === db.raw)) {
-    if (previous.db.raw !== db.raw) closeDb(db);
-    return { watch: previous, replaced: false };
-  }
-  let watch: DbWatch;
-  try { watch = watchDb(db); } catch (error) { closeDb(db); throw error; }
-  if (previous && previous.db.raw !== db.raw) closeDb(previous.db);
-  return { watch, replaced: true };
-}
 function metadataStamp(file: string): string {
   try { const s = lstatSync(file, { bigint: true }); return `${s.dev}:${s.ino}:${s.mode}:${s.uid}:${s.nlink}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`; }
   catch { return ''; }
@@ -110,8 +103,8 @@ function directoryIdentity(file: string): string {
   try { const s = statSync(file, { bigint: true }); return `${realpathSync(file)}:${s.dev}:${s.ino}:${s.mode}:${s.uid}`; }
   catch { return ''; }
 }
-function originLabelStamp(global: DbWatch): string {
-  const root = dirname(global.file), roam = join(root, 'roam');
+function originLabelStamp(globalFile: string): string {
+  const root = dirname(globalFile), roam = join(root, 'roam');
   return [directoryIdentity(root), directoryIdentity(roam), metadataStamp(join(roam, 'config.json')), metadataStamp(join(roam, 'machine.json'))].join('|');
 }
 function locationStamp(cwd: string): string {
@@ -265,80 +258,63 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     });
     return { rows, entries };
   })();
+  const refreshApprovalStore = (db: Db, scope: MemoryScope, before: DbSample | undefined, old: CachedStore<ApprovalData> | undefined): CachedStore<ApprovalData> => {
+    const store = openedDbSample(db, before);
+    if (old && sameDb(old.store, store)) return old;
+    return { store, data: readApprovals(db, scope, sameStore(old?.store, store) ? old?.data : undefined) };
+  };
   const refreshFacts = (owner: Owner, cache: OwnerCache, limits: Limits): void => {
-    const runSample = cache.run && sampleDb(cache.run), globalSample = cache.global && sampleDb(cache.global), repoSample = cache.repo && sampleDb(cache.repo);
-    const runChanged = !cache.run || !runSample || changedDb(cache.run, runSample);
-    const globalChanged = !cache.global || !globalSample || changedDb(cache.global, globalSample);
-    const repoChanged = !!cache.repo && (!repoSample || changedDb(cache.repo, repoSample));
+    const run = cache.runs, approvals = cache.approvals;
+    const runSample = run && sampleDb(run.store.file);
+    const globalSample = approvals && sampleDb(approvals.global.store.file);
+    const repoSample = approvals?.repo ? sampleDb(approvals.repo.store.file) : undefined;
+    const globalChanged = !sameDb(approvals?.global.store, globalSample);
+    const repoChanged = !!approvals?.repo && !sameDb(approvals.repo.store, repoSample);
     const location = locationStamp(owner.cwd);
     const moved = cache.cwd !== owner.cwd || cache.locationStamp !== location;
-    const aliasChanged = !!cache.global && cache.aliasStamp !== originLabelStamp(cache.global);
-    const missingRepoChanged = !cache.repo && typeof cache.repoPath === 'string' && cache.repoPathStamp !== fileIdentity(cache.repoPath);
-    let runReplaced = false, globalReplaced = false, repoReplaced = false, repoKeyChanged = false;
-    if (runChanged || globalChanged || moved || aliasChanged) {
-      const resolved = options.resolveRunDb(owner);
-      const next = replaceWatch(cache.run, resolved.db);
-      cache.run = next.watch; runReplaced = next.replaced;
-      if (runReplaced) cache.runData = undefined;
+    const aliasChanged = !!approvals && approvals.aliasStamp !== originLabelStamp(approvals.global.store.file);
+    const missingRepoAppeared = !approvals?.repo && typeof approvals?.repoPath === 'string' && metadataStamp(approvals.repoPath) !== '';
+    const runNow = options.clock(), data = run?.data;
+    const runExpired = !data || runNow < data.readAt || runNow >= data.nextChange ||
+      data.completedHours !== limits.completedHours || data.completedRows !== limits.completedRows;
+    if (runExpired || !sameDb(run?.store, runSample) || globalChanged || moved || aliasChanged) {
+      const { db } = options.resolveRunDb(owner);
+      try {
+        const store = openedDbSample(db, runSample);
+        if (runExpired || !sameDb(run?.store, store)) cache.runs = { store, data: readRunData(db, owner, cache, limits) };
+      } finally { closeDb(db); }
     }
-    if (globalChanged || repoChanged || moved || aliasChanged || missingRepoChanged || !cache.repo && cache.repoPath === undefined) {
+    const currentRun = cache.runs!;
+    const revision = childRegistryRevision(owner.sessionId);
+    if (revision !== currentRun.data.childRevision) currentRun.data = refreshSteering(owner, currentRun.data, revision);
+
+    if (globalChanged || repoChanged || moved || aliasChanged || missingRepoAppeared || !approvals?.repo && approvals?.repoPath === undefined) {
       const opened = options.openApprovalDbs(owner);
       try {
-        const global = replaceWatch(cache.global, opened.global);
-        cache.global = global.watch; globalReplaced = global.replaced;
-        if (globalReplaced) cache.globalApprovals = undefined;
-        repoKeyChanged = cache.repoKey !== opened.repo?.repoKey;
-        if (opened.repo) {
-          const repo = replaceWatch(cache.repo, opened.repo.db);
-          cache.repo = repo.watch; cache.repoKey = opened.repo.repoKey; repoReplaced = repo.replaced;
-          if (repoReplaced) cache.repoApprovals = undefined;
-        } else {
-          if (cache.repo && cache.repo.db.raw !== cache.global.db.raw) closeDb(cache.repo.db);
-          repoReplaced = !!cache.repo; cache.repo = undefined; cache.repoKey = undefined; cache.repoApprovals = undefined;
+        const aliasStamp = originLabelStamp(opened.global.raw.name);
+        const global = refreshApprovalStore(opened.global, 'global', globalSample, approvals?.global);
+        const repo = opened.repo ? { ...refreshApprovalStore(opened.repo.db, 'repo', repoSample, approvals?.repo ?? undefined), key: opened.repo.repoKey } : null;
+        let rows = approvals?.rows ?? [];
+        if (!approvals || global !== approvals.global || repo?.data !== approvals.repo?.data || repo?.key !== approvals.repo?.key || aliasStamp !== approvals.aliasStamp) {
+          const label = memoryOriginLabels(opened.global);
+          const globalRows: SessionFeed['approvals'] = global.data.rows.map(({ uuid, category, preview, origin }) => ({
+            uuid, scope: 'global', repoKey: null, ownerSessionId: null, category, preview,
+            ...(origin === 'local' ? {} : { origin: label(origin) }),
+          }));
+          const repoRows: SessionFeed['approvals'] = repo ? repo.data.rows.map(({ uuid, category, sessionId, preview, origin }) => ({
+            uuid, scope: 'repo', repoKey: repo.key, ownerSessionId: sessionId as Owner['sessionId'] | null, category, preview,
+            ...(origin === 'local' ? {} : { origin: label(origin) }),
+          })) : [];
+          rows = [...new Map([...globalRows, ...repoRows].map(row => [JSON.stringify([row.scope, row.repoKey, row.uuid]), row])).values()];
         }
-        cache.repoPath = opened.repoPath;
-        cache.repoPathStamp = typeof opened.repoPath === 'string' ? fileIdentity(opened.repoPath) : '';
-      } catch (error) {
-        if (opened.global.raw !== cache.global?.db.raw) closeDb(opened.global);
-        if (opened.repo && opened.repo.db.raw !== cache.repo?.db.raw && opened.repo.db.raw !== cache.global?.db.raw) closeDb(opened.repo.db);
-        throw error;
+        // Commit the stamps and rows together. A failed repo read must not
+        // acknowledge a global change while keeping the old global rows.
+        cache.approvals = { global, repo, repoPath: opened.repoPath, aliasStamp, rows };
+      } finally {
+        try { closeDb(opened.global); } finally { if (opened.repo) closeDb(opened.repo.db); }
       }
     }
     cache.cwd = owner.cwd; cache.locationStamp = location;
-    const run = cache.run!, global = cache.global!, runNow = options.clock();
-    if (!cache.runData || runChanged || runReplaced || runNow < cache.runData.readAt || runNow >= cache.runData.nextChange
-      || cache.runData.completedHours !== limits.completedHours || cache.runData.completedRows !== limits.completedRows) {
-      cache.runData = readRunData(run.db, owner, cache, limits);
-      if (!runReplaced && runSample) run.seen = runSample;
-    } else {
-      const revision = childRegistryRevision(owner.sessionId);
-      if (revision !== cache.runData.childRevision) cache.runData = refreshSteering(owner, cache.runData, revision);
-    }
-    let approvalsChanged = globalReplaced || repoReplaced || repoKeyChanged;
-    if (!cache.globalApprovals || globalChanged || globalReplaced) {
-      cache.globalApprovals = readApprovals(global.db, 'global', cache.globalApprovals);
-      if (!globalReplaced && globalSample) global.seen = globalSample;
-      approvalsChanged = true;
-    }
-    if (cache.repo && (!cache.repoApprovals || repoChanged || repoReplaced)) {
-      cache.repoApprovals = readApprovals(cache.repo.db, 'repo', cache.repoApprovals);
-      if (!repoReplaced && repoSample) cache.repo.seen = repoSample;
-      approvalsChanged = true;
-    }
-    const aliases = originLabelStamp(global);
-    if (!cache.approvals || approvalsChanged || cache.aliasStamp !== aliases) {
-      const label = memoryOriginLabels(global.db);
-      const globalRows: SessionFeed['approvals'] = cache.globalApprovals.rows.map(({ uuid, category, preview, origin }) => ({
-        uuid, scope: 'global', repoKey: null, ownerSessionId: null, category, preview,
-        ...(origin === 'local' ? {} : { origin: label(origin) }),
-      }));
-      const repoRows: SessionFeed['approvals'] = (cache.repoApprovals?.rows ?? []).map(({ uuid, category, sessionId, preview, origin }) => ({
-        uuid, scope: 'repo', repoKey: cache.repoKey!, ownerSessionId: sessionId as Owner['sessionId'] | null, category, preview,
-        ...(origin === 'local' ? {} : { origin: label(origin) }),
-      }));
-      cache.approvals = [...new Map([...globalRows, ...repoRows].map(row => [JSON.stringify([row.scope, row.repoKey, row.uuid]), row])).values()];
-      cache.aliasStamp = aliases;
-    }
   };
   const readNeeds = (owner: Owner, cache: OwnerCache): SessionNeeds | undefined => {
     if (!options.needs) return;
@@ -381,10 +357,6 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     dispose() {
       if (disposed) return;
       disposed = true; clearInterval(timer); removeEvents(); removeScheduler(); removeNeeds?.(); listeners.clear();
-      const closed = new Set<object>();
-      for (const cache of caches.values()) for (const watch of [cache.run, cache.global, cache.repo]) {
-        if (watch && !closed.has(watch.db.raw)) { closed.add(watch.db.raw); closeDb(watch.db); }
-      }
       caches.clear();
     },
     async snapshot(owner, lifecycle = 'live') {
@@ -404,7 +376,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
         return { ...cache.lastSnapshot, runs, lifecycle, ipc: null, revision: ++cache.revision, updatedAt: now };
       }
       refreshFacts(owner, cache, options.readConfig(owner).limits);
-      const facts = cache.runData!;
+      const facts = cache.runs!.data;
       const usage = await accountUsage(owner, cache, now);
       const account = { ...(usage.pace ?? unavailablePace()), ...(usage.pace?.labels ? { labels: { ...usage.pace.labels } } : {}) };
       const errors: SessionFeed['errors'] = [];
@@ -418,7 +390,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
         placement: live?.placement ? { ...live.placement } : null, lifecycle: 'live',
         status: live?.status ? { ...live.status } : { native: null, effective: null, message: null },
         runs: facts.runs, todos: facts.todos, triggers: readTriggers(cache),
-        pace: account, approvals: cache.approvals!, notifications, ipc: live?.ipc ? { ...live.ipc } : null, errors, monthCost: { ...(usage.monthCost ?? UNAVAILABLE_COST) },
+        pace: account, approvals: cache.approvals!.rows, notifications, ipc: live?.ipc ? { ...live.ipc } : null, errors, monthCost: { ...(usage.monthCost ?? UNAVAILABLE_COST) },
         ...(needs ? { needs: { ...needs, ...(needs.decision ? { decision: { ...needs.decision } } : {}), ...(needs.status ? { status: { ...needs.status } } : {}) } } : {}) };
       cache.lastSnapshot = feed; return feed;
     },

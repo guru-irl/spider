@@ -159,6 +159,8 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
 
 it('keeps an unchanged feed alive without reopening or reading its rows', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished); await f.startFeed();
+  expect(f.handles).not.toHaveLength(0);
+  expect(f.handles.every(db => !db.raw.open)).toBe(true);
   const initial = f.feed(), bytes = readFileSync(f.feedPath, 'utf8');
   expect(initial.todos.rows.map(row => row.text)).toEqual(['First todo', 'Inspect [REDACTED:github_personal_token]']);
   expect(initial.approvals.find(row => row.uuid === 'global-1')).toMatchObject({ origin: 'box-a.invalid', preview: 'Global first' });
@@ -341,6 +343,7 @@ it('refreshes global approvals after a later repository watch fails', async ({ o
   });
   await expect(f.source.snapshot(f.owner)).rejects.toThrow('repo watch unavailable');
   expect(oldGlobal.raw.open).toBe(false);
+  expect(f.handles.every(db => !db.raw.open)).toBe(true);
   expect((await f.source.snapshot(f.owner)).approvals).toContainEqual(expect.objectContaining({ uuid: 'global-1', preview: 'Replacement global' }));
 });
 

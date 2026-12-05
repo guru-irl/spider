@@ -1,6 +1,5 @@
 import { afterEach, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { stripTypeScriptTypes } from "node:module";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -58,8 +57,12 @@ fi
   return { root, home, globalRoot, write, inspect };
 }
 
-it("the destination inventory compiles as a TypeScript eval script", () => {
-  expect(() => stripTypeScriptTypes(bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT)).not.toThrow();
+it("the destination inventory starts and returns a refusal for an invalid request", () => {
+  const result = spawnSync(process.execPath, ["--input-type=module-typescript", "-e", bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT], {
+    input: "null", encoding: "utf8", timeout: 5000, env: {},
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
 });
 
 it("the destination inventory fits in one Linux command argument", () => {

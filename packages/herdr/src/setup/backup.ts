@@ -295,7 +295,7 @@ export async function snapshot(path: string): Promise<FileSnapshot> {
     return { bytes: null, hash: null, mode: 0o600 };
   }
 }
-async function syncDirectory(path: string): Promise<void> {
+export async function syncDirectory(path: string): Promise<void> {
   if (process.platform === 'win32')
     return;
   const dir = await open(path, 'r');
@@ -306,7 +306,7 @@ async function syncDirectory(path: string): Promise<void> {
     await dir.close();
   }
 }
-export async function atomicWrite(path: string, bytes: Buffer, mode = 0o600, expected?: string | null, exactMode = false): Promise<void> {
+export async function atomicWrite(path: string, bytes: Buffer, mode = 0o600, expected?: string | null, exactMode = false, syncParent = true): Promise<void> {
   await rejectSymlinks(path);
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   await rejectSymlinks(path);
@@ -331,7 +331,7 @@ export async function atomicWrite(path: string, bytes: Buffer, mode = 0o600, exp
         throw error;
       }
     } else await rename(temporary, path);
-    await syncDirectory(dirname(path));
+    if (syncParent) await syncDirectory(dirname(path));
   }
   finally {
     await unlink(temporary).catch(e => { if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
@@ -1015,7 +1015,7 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
   const stageFor = (file: InstallFile) => journal.modStages?.find(stage => file.path.startsWith(stage.destination + sep));
   const priority = (file: InstallFile) => !file.path.includes(sep + 'mods' + sep) ? 3 : basename(file.path) === 'mod.json' ? 0 : basename(file.path) === 'main.js' ? 2 : 1;
   const ordered = [...files].sort((a, b) => priority(a) - priority(b));
-  const apply = async (f: InstallFile, stage?: ModStage): Promise<boolean> => {
+  const apply = async (f: InstallFile, stage?: ModStage, syncParent = true): Promise<boolean> => {
     if (stage && (stage.state !== 'created' || stage.removing)) throw new HerdrError('mod-publication-conflict', 'Mod staging allocation is incomplete');
     const target = stage ? join(stage.path, relative(stage.destination, f.path)) : f.path;
     const current = await snapshot(target);
@@ -1023,7 +1023,7 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
       if (current.bytes !== null) return false;
       const source = await snapshot(f.copyFrom);
       if (source.bytes === null) return false;
-      try { await atomicWrite(target, source.bytes, f.mode, null); }
+      try { await atomicWrite(target, source.bytes, f.mode, null, false, syncParent); }
       catch (error) { if (!(error instanceof HerdrError) || error.code !== 'concurrent-settings-edit') throw error; return false; }
       return true;
     }
@@ -1034,7 +1034,7 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
     if (current.hash === digest(f.bytes)) return false;
     const entry = journal.entries.find(e => e.path === f.path)!;
     if (current.hash !== f.expected && !(entry.after === digest(f.bytes) && current.hash === entry.before)) throw new HerdrError('concurrent-settings-edit', `Changed after backup: ${f.path}`);
-    await atomicWrite(target, f.bytes, f.mode ?? entry.mode, current.hash);
+    await atomicWrite(target, f.bytes, f.mode ?? entry.mode, current.hash, false, syncParent);
     return true;
   };
   const staged = new Set(ordered.filter(file => stageFor(file)));
@@ -1054,16 +1054,21 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
       });
       if (independent) {
         // The mod is invisible until rename. Drain started writes even if one
-        // fails, before verifying the tree or returning to setup recovery.
-        const batchSize = 8;
+        // fails, then sync each touched directory once before verification.
+        const batchSize = 16;
+        const dirs = new Set<string>();
         for (let i = 0; i < group.length; i += batchSize) {
           const batch = group.slice(i, i + batchSize);
-          const results = await Promise.allSettled(batch.map(file => apply(file, stage)));
+          const results = await Promise.allSettled(batch.map(file => apply(file, stage, false)));
           for (const [j, result] of results.entries()) {
             if (result.status === 'rejected') throw result.reason;
-            if (result.value) writes.push(batch[j]!.path);
+            if (result.value) {
+              writes.push(batch[j]!.path);
+              dirs.add(dirname(join(stage.path, relative(stage.destination, batch[j]!.path))));
+            }
           }
         }
+        for (const dir of dirs) await syncDirectory(dir);
       } else for (const file of group) if (await apply(file, stage)) writes.push(file.path);
       if (stage.state !== 'created') throw new HerdrError('mod-publication-conflict', 'Mod staging allocation is incomplete');
       await rejectSymlinks(stage.path);

@@ -118,6 +118,19 @@ function boxKey(file: string, identity: Readonly<BuildIdentity>): string {
   return JSON.stringify([file, buildKey(identity)]);
 }
 
+function readBoxShim(loaded: BoxBundle): string | undefined {
+  const shim = readBoxText(join(getAgentDir(), "extensions", "spider.ts"), 64 * 1024);
+  if (!shim?.startsWith("// spider STABLE shim, generated from scripts/extension-shim.mjs.\n")) return;
+  // Check the generated declaration without requiring the rest of the shim to match this release's template.
+  const declarations = shim.split("\n").filter(line => line.startsWith("  const bundle = "));
+  if (declarations.length !== 1 || !declarations[0].endsWith(";")) return;
+  const file: unknown = JSON.parse(declarations[0].slice("  const bundle = ".length, -1));
+  if (typeof file !== "string" || declarations[0] !== `  const bundle = ${JSON.stringify(file)};`) return;
+  const release = dirname(dirname(file));
+  if (releasePrefix(release) !== loaded.prefix || file !== join(release, "dist", "extension.js")) return;
+  return file;
+}
+
 function readBoxTarget(loaded: BoxBundle): ReloadTarget | undefined {
   const pointer = readBoxText(join(paths.globalRoot, "roam", "active-release.json"), 4096);
   if (pointer === undefined) return;
@@ -125,11 +138,7 @@ function readBoxTarget(loaded: BoxBundle): ReloadTarget | undefined {
   if (typeof release !== "string" || releasePrefix(release) !== loaded.prefix) return;
   const file = join(release, "dist", "extension.js");
   if (file === loaded.file || !boxDirectory(dirname(file))) return;
-  const shim = readBoxText(join(getAgentDir(), "extensions", "spider.ts"), 64 * 1024);
-  if (!shim?.startsWith("// spider STABLE shim, generated from scripts/extension-shim.mjs.\n")) return;
-  // Check the generated declaration without requiring the rest of the shim to match this release's template.
-  const declarations = shim.split("\n").filter(line => line.startsWith("  const bundle = "));
-  if (declarations.length !== 1 || declarations[0] !== `  const bundle = ${JSON.stringify(file)};`) return;
+  if (readBoxShim(loaded) !== file) return;
   const identity = readReadyBuild(pathToFileURL(file).href, true);
   if (identity) return { key: boxKey(file, identity), identity };
 }
@@ -270,6 +279,16 @@ export function registerAutoReload(
     if (box && boxState && boxState.loadedFile !== box.file) {
       boxState.loadedFile = box.file;
       attempted.clear();
+    } else if (box && event.reason === "reload") {
+      try {
+        const declared = readBoxShim(box);
+        if (declared !== undefined) {
+          for (const key of attempted) {
+            const [file] = JSON.parse(key) as [string, string];
+            if (file !== declared) attempted.delete(key);
+          }
+        }
+      } catch { /* Leave attempts blocked when the shim cannot be validated. */ }
     }
     if (event.reason === "reload" && shared.notice) {
       const notice = shared.notice;

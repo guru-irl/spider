@@ -38,6 +38,7 @@ export function boxReloadFiles(root: string): BoxReloadFiles {
   for (const file of [pointer, shim]) mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const prior = paths.globalRoot;
   onTestFinished(() => { paths.globalRoot = prior; });
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   paths.globalRoot = globalRoot;
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   const release = (id: ReleaseId, prefix = root) => join(prefix, "npm", "spider-releases", id.repeat(64), "node_modules", "@guru-irl", "spider");

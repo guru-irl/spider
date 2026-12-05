@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { boxReloadFiles, publishBoxShim, publishFile } from "./fixtures/box-reload.js";
 import { paths } from "@spider/db-core";
@@ -1029,7 +1029,7 @@ describe("automatic reload", () => {
 });
 
 describe("box automatic reload", () => {
-  function setup() {
+  function setup(writableAncestor = false) {
     vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     vi.useFakeTimers();
     const root = join(paths.scratch("worktree", process.cwd()), "auto-reload-tests");
@@ -1043,7 +1043,15 @@ describe("box automatic reload", () => {
       rmSync(directory, { recursive: true, force: true });
       delete (globalThis as Record<symbol, unknown>)[Symbol.for("spider.auto-reload.v1")];
     });
-    const box = boxReloadFiles(directory);
+    const ancestor = join(directory, "ancestor");
+    let boxRoot = directory;
+    if (writableAncestor) {
+      chmodSync(directory, 0o755);
+      mkdirSync(ancestor, { mode: 0o755 });
+      boxRoot = join(ancestor, "private");
+      mkdirSync(boxRoot, { mode: 0o700 });
+    }
+    const box = boxReloadFiles(boxRoot);
     box.install("a", banner(initial));
     box.install("b", banner(updated));
     box.install("c", banner(updated));
@@ -1053,7 +1061,7 @@ describe("box automatic reload", () => {
       activations.push(harness);
       return harness;
     };
-    return { ...box, old: activation("a"), activation };
+    return { ...box, ancestor, old: activation("a"), activation };
   }
   const poll = (count = 1) => vi.advanceTimersByTimeAsync(count * 30_000);
 
@@ -1113,8 +1121,9 @@ describe("box automatic reload", () => {
   it.each([
     "missing pointer", "malformed pointer", "oversized pointer", "public pointer", "relative path", "noncanonical path",
     "wrong prefix", "linked pointer", "linked release", "missing stamp", "wrong stamp", "old shim", "public shim",
+    "hard-linked bundle", "writable bundle", "writable stamp", "writable ancestor", "fifo pointer", "oversized shim",
   ] as const)("requires two valid observations after rejecting: %s", async failure => {
-    const box = setup();
+    const box = setup(failure === "writable ancestor");
     const { old, pointer, shim, release, writeShim, bundle, activate } = box;
     await old.emit("session_start", { reason: "startup" });
     activate("b");
@@ -1151,6 +1160,17 @@ describe("box automatic reload", () => {
       case "wrong stamp": publishFile(stamp, banner(initial)); break;
       case "old shim": writeShim("a"); break;
       case "public shim": publishBoxShim(shim, bundle("b"), 0o644); break;
+      case "hard-linked bundle": linkSync(bundle("b"), `${bundle("b")}.link`); break;
+      case "writable bundle": chmodSync(bundle("b"), 0o664); break;
+      case "writable stamp": chmodSync(stamp, 0o664); break;
+      case "writable ancestor": chmodSync(box.ancestor, 0o775); break;
+      case "fifo pointer":
+        unlinkSync(pointer);
+        execFileSync("mkfifo", [pointer]);
+        chmodSync(pointer, 0o600);
+        // The regular-file check overlaps with the empty read.
+        break;
+      case "oversized shim": publishFile(shim, readFileSync(shim, "utf8") + "\n" + " ".repeat(65_536)); break;
     }
     await poll(2);
     expect(old.sent).toEqual([]);
@@ -1158,6 +1178,9 @@ describe("box automatic reload", () => {
       unlinkSync(release("b"));
       renameSync(`${release("b")}.real`, release("b"));
     }
+    if (failure === "hard-linked bundle") unlinkSync(`${bundle("b")}.link`);
+    if (failure === "writable bundle") chmodSync(bundle("b"), 0o644);
+    if (failure === "writable ancestor") chmodSync(box.ancestor, 0o755);
     publishFile(stamp, banner(updated));
     activate("b");
     await poll();
@@ -1193,6 +1216,39 @@ describe("box automatic reload", () => {
     expect(replacement.reload).not.toHaveBeenCalled();
     expect(old.listeners.size).toBe(0);
     expect(replacement.listeners.size).toBe(1);
+  });
+
+  it("retries a target after the shim rolls back during reload", async () => {
+    const box = setup(), { old } = box;
+    const stillOld = box.activation("a");
+    old.reload.mockImplementationOnce(async () => {
+      box.writeShim("a");
+      await stillOld.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    box.activate("b");
+    await poll(2);
+    expect(stillOld.reload).toHaveBeenCalledOnce();
+  });
+
+  it.each(["missing", "malformed"] as const)("keeps a target blocked when the shim is %s during reload", async failure => {
+    const box = setup(), { old } = box;
+    const stillOld = box.activation("a");
+    old.reload.mockImplementationOnce(async () => {
+      if (failure === "missing") unlinkSync(box.shim);
+      else publishFile(box.shim, "invalid shim");
+      await stillOld.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    box.activate("b");
+    await poll(2);
+    expect(stillOld.reload).not.toHaveBeenCalled();
   });
 
   it("suppresses a failed target across reloads without suppressing a different release with the same build", async () => {

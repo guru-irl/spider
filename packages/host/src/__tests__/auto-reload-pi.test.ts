@@ -17,8 +17,11 @@ const reloadBridge = Symbol.for("spider.test.box-reload");
 let root: string;
 let session: AgentSession | undefined;
 let reloading: Promise<void> | undefined;
+let agentDirBeforeTest: string | undefined;
+let agentDirBeforeBox: string | undefined;
 
 beforeEach(() => {
+  agentDirBeforeTest = process.env.PI_CODING_AGENT_DIR;
   const parent = join(paths.scratch("worktree", process.cwd()), "auto-reload-pi");
   mkdirSync(parent, { recursive: true });
   root = mkdtempSync(join(realpathSync(parent), "session-"));
@@ -38,6 +41,16 @@ afterEach(async () => {
   delete (globalThis as Record<symbol, unknown>)[Symbol.for("spider.auto-reload.v1")];
   delete (globalThis as Record<symbol, unknown>)[reloadBridge];
   rmSync(root, { recursive: true, force: true });
+});
+
+it("sets the agent directory for a box case", () => {
+  agentDirBeforeBox = agentDirBeforeTest;
+  const box = boxReloadFiles(root);
+  expect(process.env.PI_CODING_AGENT_DIR).toBe(box.agentDir);
+});
+
+it("restores the agent directory after the box case", () => {
+  expect(agentDirBeforeTest).toBe(agentDirBeforeBox);
 });
 
 it("runs the registered command through pi and reloads without input or model turns", async () => {

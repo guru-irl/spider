@@ -461,12 +461,16 @@ describe("v0 local runtime",()=>{
     const pid = child.pid!;
     otherLock = await claimIdLock(join(f.options.root,"herdr"),"other-session",{pid,startIdentity:processStartIdentity(pid)!},async()=>({kind:"unknown"}));
    }
-   const local = createLocalRuntime(f.options);
+   const native = createLocalIO(f.options);
+   const local = createLocalRuntime(f.options, otherLock ? {...native, launch: f.io.launch} : native);
    const stopped = await local.stop(id, moving);
    expect(child.exitCode).toBeNull();
    if (otherLock) {
     expect(stopped).toEqual({ok: true, value: undefined});
     expect(await local.owner(id)).toEqual({kind: "free"});
+    f.options.homes.read = async () => f.home;
+    expect(await local.start(f.home, placement)).toEqual({ok: true, value: {terminal: "core:t"}});
+    expect(f.launches).toHaveLength(1);
     return;
    }
    expect(stopped).toMatchObject({ok: false, refusal: {code: "session-busy",
@@ -475,7 +479,7 @@ describe("v0 local runtime",()=>{
    f.options.homes.read = async () => f.home;
    const started = await local.start(f.home, placement);
    expect(started).toMatchObject({ok: false, refusal: {code: "session-busy"}});
-   const checkoutScope = {refusal:{message:expect.stringMatching(/every pi in this checkout.*other sessions/i)}};
+   const checkoutScope = {refusal:{message:expect.stringMatching(/close or \/reload each listed pi/i)}};
    expect(stopped).toMatchObject(checkoutScope);
    expect(started).toMatchObject(checkoutScope);
   } finally {

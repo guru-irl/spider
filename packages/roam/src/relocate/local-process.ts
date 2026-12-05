@@ -106,11 +106,14 @@ async function currentBootLockOwners(lockRoot: string) {
   return bootId ? owners.filter(owner => owner.bootId === bootId) : [];
 }
 
-export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: string; sessionId: string }): Promise<readonly string[]> {
+export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: string; sessionId: string },
+  environment: { platform: NodeJS.Platform; readCwd: (pid: number) => Promise<string> } = {
+    platform: process.platform, readCwd: pid => readlink(`/proc/${pid}/cwd`),
+  }): Promise<readonly string[]> {
   const candidates = (await processes()).filter(row => row.uid === process.getuid?.() && isPiTitle(row.command));
   if (!candidates.length) return [];
-  const darwin = process.platform === "darwin" ? await darwinCwds(candidates.map(row => row.pid)) : undefined;
-  if (!darwin && process.platform !== "linux") throw new Error("Local pi cwd inspection is unavailable");
+  const darwin = environment.platform === "darwin" ? await darwinCwds(candidates.map(row => row.pid)) : undefined;
+  if (!darwin && environment.platform !== "linux") throw new Error("Local pi cwd inspection is unavailable");
   let owners: ReturnType<typeof currentBootLockOwners> | undefined;
   async function ownsOnlyOtherSessions(pid: number): Promise<boolean> {
     try {
@@ -118,6 +121,8 @@ export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: 
       if (!records.length) return false;
       const startIdentity = processStartIdentity(pid);
       const matches = records.filter(owner => owner.identity.startIdentity === startIdentity);
+      // A failed release during a session switch can leave the old lock held.
+      // The moving session's own ID lock remains the authoritative fence.
       return matches.length > 0 && matches.every(owner => owner.sessionId !== scope.sessionId);
     } catch { return false; } // Unreadable state or an unverified birth cannot clear a blocker.
   }
@@ -125,7 +130,7 @@ export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: 
   for (const row of candidates) {
     let cwd = darwin?.get(row.pid);
     if (!darwin) {
-      try { cwd = await readlink(`/proc/${row.pid}/cwd`); }
+      try { cwd = await environment.readCwd(row.pid); }
       catch { /* A live PID without a readable cwd is uncertain. */ }
     }
     if (cwd && isAbsolute(cwd)) {

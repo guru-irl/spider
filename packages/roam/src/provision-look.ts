@@ -43,11 +43,11 @@ function projectJson(fd: number, size: number, select: (key: string) => boolean,
   }
   function take(): string { const char = peek(); if (!char) invalid(); offset++; return char; }
   function eat(char: string): boolean { if (peek() !== char) return false; offset++; return true; }
-  function require(char: string): void { if (!eat(char)) invalid(); }
+  function expect(char: string): void { if (!eat(char)) invalid(); }
   function space(): void { while (/[ \t\r\n]/.test(peek())) offset++; }
 
   function string(limit = 0): string | undefined {
-    require('"');
+    expect('"');
     let raw = limit ? '"' : undefined;
     const char = () => {
       const next = take();
@@ -82,33 +82,33 @@ function projectJson(fd: number, size: number, select: (key: string) => boolean,
     switch (peek()) {
       case '{': object(); return undefined;
       case '[':
-        require('['); space();
+        expect('['); space();
         if (!eat(']')) {
           do { space(); value(false); space(); } while (eat(','));
-          require(']');
+          expect(']');
         }
         return undefined;
       // An escaped supplementary character can occupy 12 JSON source characters.
       case '"': return string(keep ? maxStringLength * 12 + 2 : 0);
-      case 't': for (const char of "true") require(char); return true;
-      case 'f': for (const char of "false") require(char); return false;
-      case 'n': for (const char of "null") require(char); return null;
+      case 't': for (const char of "true") expect(char); return true;
+      case 'f': for (const char of "false") expect(char); return false;
+      case 'n': for (const char of "null") expect(char); return null;
       default: return number(keep);
     }
   }
   const projection: Record<string, unknown> = Object.create(null);
   function object(top = false): void {
-    require('{'); space();
+    expect('{'); space();
     if (eat('}')) return;
     do {
       space();
       const key = string(top ? Infinity : 0);
-      space(); require(':'); space();
+      space(); expect(':'); space();
       const keep = key !== undefined && select(key), item = value(keep);
       if (keep) projection[key] = item;
       space();
     } while (eat(','));
-    require('}');
+    expect('}');
   }
   try {
     space(); object(true); space();

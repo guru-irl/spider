@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Clock } from "../contracts";
 import type { StoreCut } from "../move-store-cuts";
-import type { RelocateProgressObserver } from "./move-progress";
+import { withinRelocateProgress, type RelocateProgressObserver } from "./move-progress";
 import { AwayHomeRecoveryRequired, MacSessionOccupied } from "./home-refusals";
 import { projectSessionStatus } from "./session-stop-store";
 import { installConfigChanges, type WorkspaceConfigHold } from "./project-config";
@@ -191,8 +191,9 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
   };
   const reportCheckpoint = (checkpoint: RelocateCheckpoint) => progress?.({ kind: "checkpoint",
     completed: checkpoint.completed, stoppedResult: checkpoint.result?.home.state === "stopped" });
-  const reportMoveId = (id: RelocateId, resumed?: true) => { moveId = id; progress?.({ kind: "move", moveId: id, resumed }); };
+  const reportMoveId = (id: RelocateId) => { moveId = id; progress?.({ kind: "move", moveId: id }); };
   const reportSource = (machineId: string) => progress?.({ kind: "source", machineId });
+  const refreshSource = (machineId: string) => withinRelocateProgress(undefined, () => ports.queueSourceSync?.(machineId));
   type StartedTiming = ReturnType<typeof beginTiming>;
   const save = async (checkpoint: RelocateCheckpoint, started?: StartedTiming) => {
     const timing = started && { step: started.step, startedAt: started.startedAt, endedAt: wallNow(), elapsedMs: monotonicNow() - started.monotonicStart };
@@ -296,7 +297,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         } catch { /* An authoritative settled home can resume without a journal. */ }
         if (pending && recovery) {
           reportSource(pending.plan.source.machineId);
-          reportMoveId(home.moveId, true);
+          reportMoveId(home.moveId);
           reportCheckpoint(pending);
           const { placement, disposition } = recovery;
           step = "commit-home";
@@ -307,7 +308,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
             refuse("install-failed", "This move did not verify unchanged project config.",
               `Run spider roam stop ${request.sessionId}, review the destination's project config, then run spider roam start ${request.sessionId}.`);
           resume(pending);
-          if (disposition === "relocated") ports.queueSourceSync?.(pending.plan.source.machineId);
+          if (disposition === "relocated") refreshSource(pending.plan.source.machineId);
           value(await ports.publishHome(home, home.machineId));
           if (disposition === "relocated") await finalizeArrival(home, placement);
           value(await ports.activate(home, placement));
@@ -331,12 +332,12 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           const pending = await loadCheckpoint(home);
           if (pending?.plan.version === 1 && pending.installed && !pending.result && sameHome(committedHome(pending.plan), home)) {
             reportSource(pending.plan.source.machineId);
-            reportMoveId(home.moveId!, true);
+            reportMoveId(home.moveId!);
             reportCheckpoint(pending);
             step = "commit-home";
             const timing = beginTiming(step);
             resume(pending);
-            ports.queueSourceSync?.(pending.plan.source.machineId);
+            refreshSource(pending.plan.source.machineId);
             value(await ports.publishHome(home, home.machineId));
             await finalizeArrival(home, pending.installed.placement);
             await save({ ...pending, completed: pending.completed.includes(step) ? pending.completed : [...pending.completed, step],
@@ -369,7 +370,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       }
       let checkpoint: RelocateCheckpoint;
       if (home.state === "moving") {
-        reportMoveId(home.moveId, true);
+        reportMoveId(home.moveId);
         if (request.destinationMachine !== home.machineId && request.destinationMachine !== home.destination) {
           refuse("move-in-progress", "The session is already moving to another destination.",
             `Finish spider roam relocate ${request.sessionId} ${home.destination}, or undo with spider roam relocate ${request.sessionId} ${home.machineId}.`);
@@ -516,7 +517,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           throw error;
         }
         if (plan.version === 1) {
-          ports.queueSourceSync?.(moving.machineId);
+          refreshSource(moving.machineId);
           value(await ports.publishHome(stopped, stopped.machineId));
           await finalizeArrival(stopped, installed.placement);
         }
@@ -526,7 +527,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       await cas(moving, committed);
       // The former source is already stopped. Refresh its replica without
       // making the destination launch depend on another trip to the source.
-      ports.queueSourceSync?.(moving.machineId);
+      refreshSource(moving.machineId);
       value(await ports.publishHome(committed, committed.machineId));
       await finalizeArrival(committed, installed.placement);
       await complete(step, commitTiming);
@@ -543,7 +544,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       await complete(step, confirmTiming, { terminal: confirmed.terminal, result });
       return { ok: true, value: result };
     };
-    return await ports.withSession(request.sessionId, async () => {
+    const withSession = () => ports.withSession(request.sessionId, async () => {
       try { return await run(); }
       catch (error) {
         const refusal = refusalForError(error);
@@ -554,6 +555,8 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
         return { ok: false, step, home, moveId, refusal };
       }
     });
+    progress?.({ kind: "wait", resource: "waiting-session" });
+    return await (progress ? withinRelocateProgress(progress, withSession) : withSession());
   } catch (error) {
     if (!entered && error instanceof Error && error.name === "HerdrError" && "code" in error && error.code === "lock-occupied") {
       return { ok: false, step, home, moveId, refusal: {

@@ -1,13 +1,22 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { MovePhase } from "../../../herdr/assets/shared/feed.js";
 import type { RelocateId, RelocateStep } from "./types";
 import { isMachineId } from "../machine-id";
 
+export type MoveWait = "waiting-session" | "waiting-sync" | "waiting-peer-sync";
 export type RelocateProgressEvent =
   | { kind: "source"; machineId: string }
-  | { kind: "move"; moveId: RelocateId; resumed?: true }
+  | { kind: "wait"; resource: MoveWait | null }
+  | { kind: "move"; moveId: RelocateId }
   | { kind: "step"; step: RelocateStep; startedAt: number }
   | { kind: "checkpoint"; completed: readonly RelocateStep[]; stoppedResult: boolean };
 export type RelocateProgressObserver = (event: RelocateProgressEvent) => void;
+
+// The resource owner knows when it queued or admitted work, even through an
+// adapter. Carry only the display callback, never move authority.
+const moveProgress = new AsyncLocalStorage<RelocateProgressObserver | undefined>();
+export const withinRelocateProgress = <T>(observer: RelocateProgressObserver | undefined, run: () => T): T => moveProgress.run(observer, run);
+export const currentRelocateProgress = (): RelocateProgressObserver | undefined => moveProgress.getStore();
 
 export const phaseForStep: Record<RelocateStep, MovePhase> = {
   check: "preparing", "mark-moving": "preparing", "stop-source": "stopping",

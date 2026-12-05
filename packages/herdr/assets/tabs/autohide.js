@@ -80,7 +80,7 @@ export function initTabAutoHide(view, cx) {
   const stop = (_event, cx) => cx.stop_propagation();
   const row = (id, icon, name, action, hint = "", enabled = true) => {
     const t = theme();
-    return h_flex().id(id).h(31).px(9).gap(10).rounded(7).items_center().flex_none()
+    return h_flex().id(id).h(31).px(9).gap(10).rounded(0).items_center().flex_none()
       .text_color(enabled ? t.foreground : t.dim).when(enabled, el => el.hover(s => s.bg(t.selected)))
       .on_mouse_down("left", stop).on_click((_event, cx) => { if (enabled) action(cx); })
       .child(icon).child(div().flex_1().child(name)).child(div().text_size(11).text_color(t.dim).child(hint));
@@ -105,10 +105,10 @@ export function initTabAutoHide(view, cx) {
   };
   const renameMenu = () => {
     const t = theme();
-    return v_flex().id("tabs-rename").w(280).p(10).gap(8).rounded(10).bg(t.popover)
+    return v_flex().id("tabs-rename").w(280).p(10).gap(8).rounded(0).bg(t.popover)
       .on_mouse_down("left", stop).on_mouse_down_out((_event, cx) => outside("rename", cx))
       .on_key_down((event, cx) => { if (event.key === "escape") { cx.stop_propagation(); dismiss(cx); } })
-      .child(Input.new(state.rename.input).h(32).px(8).rounded(6).bg(t.input).text_color(t.foreground))
+      .child(Input.new(state.rename.input).h(32).px(8).rounded(0).bg(t.input).text_color(t.foreground))
       .child(h_flex().justify_end().gap(6)
         .child(row("tabs-rename-cancel", div(), "Cancel", cx => dismiss(cx)))
         .child(row("tabs-rename-save", div(), "Save", cx => state.save(cx))));
@@ -120,7 +120,7 @@ export function initTabAutoHide(view, cx) {
       ["New tab", cx => activate(() => run("tab.new", { space: space.id }), cx)],
       ["Close", cx => activate(() => run("tab.close", { id: tab.id }), cx)],
     ];
-    return v_flex().id("tabs-context-menu").w(200).p(5).rounded(10).bg(t.popover).text_size(12.8)
+    return v_flex().id("tabs-context-menu").w(200).p(5).rounded(0).bg(t.popover).text_size(12.8)
       .track_focus(state.handle).on_mouse_down("left", stop).on_mouse_down_out((_event, cx) => outside("menu", cx))
       .on_key_down((event, cx) => {
         if (event.key === "escape") dismiss(cx);
@@ -135,7 +135,7 @@ export function initTabAutoHide(view, cx) {
     const t = theme(), space = spaces().find(space => space.active);
     const installed = state.agents.filter(agent => agent.installed);
     const choices = [...installed, ...state.agents.filter(agent => !agent.installed).slice(0, 2)];
-    return v_flex().id("tabs-new-menu").w(250).h(Math.min(491, 167 + Math.max(1, choices.length) * 31)).min_h(0).bg(t.popover).rounded(10).p(5).text_size(12.8)
+    return v_flex().id("tabs-new-menu").w(250).h(Math.min(491, 167 + Math.max(1, choices.length) * 31)).min_h(0).bg(t.popover).rounded(0).p(5).text_size(12.8)
       .track_focus(state.handle).on_mouse_down("left", stop).on_mouse_down_out((_event, cx) => outside("plus", cx))
       .on_key_down((event, cx) => {
         if (event.key === "escape") { dismiss(cx); cx.stop_propagation(); return; }

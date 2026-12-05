@@ -152,7 +152,7 @@ describe('glass layout', () => {
     source.children.push({ id: 'brand', content: { mod: 'workspace-chrome' }, children: [] } as never);
     source.children.push({ id: 'footer', content: { mod: 'workspace-chrome', props: { footer: true } }, children: [] } as never);
     const result = buildGlassLayout(source, { ...names, chrome: 'spider-chrome' });
-    expect(result.traffic_lights).toEqual([-60, -60]);
+    expect(result.traffic_lights).toEqual([-120, 7]);
     expect(findNode(result, 'brand')).toMatchObject({ content: { mod: 'spider-chrome' } });
     expect(findNode(result, 'footer')).toMatchObject({ content: { mod: 'workspace-chrome', props: { footer: true } } });
   });

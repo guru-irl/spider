@@ -6,7 +6,7 @@ import { HerdrError, object } from '../client/parse.js';
 import type { InstallFile } from './installer.js';
 import type { MachineName } from '../contracts.js';
 import { restoreLayout } from './layout-undo.js';
-import { atomicWrite, digest, snapshot, managedProjection, restoredManaged, rejectSymlinks, type ManagedPart, type SetupJournal } from './backup.js';
+import { atomicWrite, digest, snapshot, syncDirectory, managedProjection, restoredManaged, rejectSymlinks, type ManagedPart, type SetupJournal } from './backup.js';
 
 export interface SavedFile { path: string; hash: string | null; mode: number }
 export interface RecordedRemoteWrite { machine: MachineName; path: string }
@@ -30,16 +30,16 @@ export interface UpgradeCheckpoint {
 const checkpointPath = (root: string) => join(root, 'checkpoint.json');
 const blobPath = (root: string, hash: string) => join(root, 'backups', 'checkpoint-' + hash);
 const invalid = () => new HerdrError('upgrade-checkpoint-invalid', 'Invalid setup checkpoint. Preserve checkpoint.json and backups, then move checkpoint.json aside to start a new sequence; the old sequence cannot be undone until repaired.');
-async function saveBlob(root: string, bytes: Buffer, hash: string): Promise<void> {
+async function saveBlob(root: string, bytes: Buffer, hash: string, syncParent = true): Promise<boolean> {
   const directory = join(root, 'backups');
   await rejectSymlinks(directory);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
   const path = blobPath(root, hash), saved = await snapshot(path);
-  if (saved.hash === hash) { if (saved.mode !== 0o600) await chmod(path, 0o600); return; }
+  if (saved.hash === hash) { if (saved.mode !== 0o600) await chmod(path, 0o600); return false; }
   if (saved.bytes !== null) throw new HerdrError('backup-verification-failed', 'Checkpoint blob differs from its content hash');
-  try { await atomicWrite(path, bytes, 0o600, null); }
-  catch (error) { if ((await snapshot(path)).hash !== hash) throw error; }
+  try { await atomicWrite(path, bytes, 0o600, null, false, syncParent); return true; }
+  catch (error) { if ((await snapshot(path)).hash !== hash) throw error; return false; }
 }
 async function capture(root: string, paths: readonly string[]): Promise<SavedFile[]> {
   // A failed writer must not outlive the lock and race the next command's GC.
@@ -189,12 +189,17 @@ export async function recordCheckpointIntents(root: string, checkpoint: UpgradeC
     planned.set(file.path, { path: file.path, hash, mode: before.hash === null ? requested & ~process.umask() : requested });
   }
   // Distinct hashes have independent destinations. Drain every started writer
-  // before releasing the setup lock, even if a blob write failed.
-  const entries = [...blobs], batchSize = 8;
+  // before releasing the setup lock, then sync backups once before publishing.
+  const entries = [...blobs], batchSize = 16;
+  let wroteBlob = false;
   for (let i = 0; i < entries.length; i += batchSize) {
-    const results = await Promise.allSettled(entries.slice(i, i + batchSize).map(([hash, bytes]) => saveBlob(root, bytes, hash)));
-    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    const results = await Promise.allSettled(entries.slice(i, i + batchSize).map(([hash, bytes]) => saveBlob(root, bytes, hash, false)));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      if (result.value) wroteBlob = true;
+    }
   }
+  if (wroteBlob) await syncDirectory(join(root, 'backups'));
   run.planned = [...planned.values()];
   await save(root, checkpoint);
 }

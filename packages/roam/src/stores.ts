@@ -7,7 +7,7 @@ import { isRoamUuid, storeScope, validateBatch } from "@spider/db-core/roam/code
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
 import { storeArtifactKind, type StoreBatchArtifact } from "./bulk-format";
-import { exportStoreBatch, receiveBulk } from "./bulk-transfer";
+import { bulkApplyLease, exportStoreBatch, receiveBulk } from "./bulk-transfer";
 import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
@@ -15,7 +15,7 @@ import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreBarrier, StoreK
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { listStoreKeys, StoreInventoryError } from "./store-inventory";
-import { acquireTransferLease, defaultStagingRoot, openStaging, openOutgoingStaging, privateDirectory, readPrivate } from "./staging";
+import { acquireBulkArtifactLease, acquireTransferLease, defaultStagingRoot, openStaging, openOutgoingStaging, privateDirectory, readPrivate } from "./staging";
 
 export function batchReceipt(db: Db, batch: BatchArtifact): ApplyReceipt | null {
   const h = batch.header;
@@ -171,7 +171,8 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     let release: (() => void) | null = null;
     try {
       if (!existsSync(join(root, "incoming", artifact.header.senderMachine, "quota.db"))) return;
-      release = acquireTransferLease(root, artifact.header.senderMachine, config.limits.peerConcurrency, movePriority);
+      release = artifact.bulk ? acquireBulkArtifactLease(root, artifact.header.batchId)
+        : acquireTransferLease(root, artifact.header.senderMachine, config.limits.peerConcurrency, movePriority);
       if (!release) return;
       const staging = openStaging(root, artifact.header.senderMachine, config.limits);
       try { cleanReceipt(artifact, staging); } finally { staging.close(); }
@@ -215,7 +216,8 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
         if (isStaged) retryCleanup(artifact, root, movePriority);
         return already;
       }
-      const release = isStaged ? acquireTransferLease(root, artifact.header.senderMachine, config.limits.peerConcurrency, movePriority) : null;
+      const release = !isStaged ? null : artifact.bulk ? acquireBulkArtifactLease(root, artifact.header.batchId)
+        : acquireTransferLease(root, sender, config.limits.peerConcurrency, movePriority);
       if (isStaged && !release) throw Object.assign(new Error("Peer import is busy"), { retryable: true });
       let staging: ReturnType<typeof openStaging> | null = null;
       let validFile: string | undefined;
@@ -243,7 +245,8 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
           };
           if (artifact.bulk) {
             committed = await receiveBulk({ ...artifact, bulk: artifact.bulk }, config.limits,
-              raw => apply(settings => applyBulkBatch(db, artifact, raw, { ...settings, maxRows: config.limits.bulkApplyRows, beforeApply })),
+              raw => apply(settings => applyBulkBatch(db, artifact, raw, { ...settings, maxRows: config.limits.bulkApplyRows, beforeApply,
+                ...(isStaged && { withWindow: bulkApplyLease(root, sender, config.limits, movePriority) }) })),
               stagedSource ?? { file: artifact.file });
           } else {
             let reserved = false;

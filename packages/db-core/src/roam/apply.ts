@@ -12,12 +12,11 @@ import type { ScopedPresentReceiver } from "./scoped-types";
 import { assertBatchHeader, assertRecordChange, batchRecord, isRoamUuid, normalizeHomeProjection, openPrivateBatch } from "./codec";
 import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, InvalidBulkPayload, readBulkWindow, scanBulkFile, type RawBulkFile } from "./bulk-codec";
 import { DESCRIPTORS } from "./descriptors";
-import { compareHlc, observeHlc } from "./hlc";
+import { assertClockWithinSkew, compareHlc, FutureRoamingClockError, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
 import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "./row-authority";
 import type { ApplyReceipt, BatchArtifact, BatchHeader, BatchRecord, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
 
-const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
 // Match the memory package's default without making replication enforce write limits.
 const DEFAULT_MEMORY_CHAR_CAP = 8000;
 
@@ -277,8 +276,7 @@ function assertApplyOptions(options: ApplyOptions): void {
 function assertAuthorAndClock(change: Change, sender: MachineId, options: ApplyOptions): void {
   if (change.entity === "session_homes" && !hubMayPublishHome(options.hubMachine, sender, change.clock.machine))
     throw new Error("Roaming home change did not originate on the hub");
-  if (change.clock.ms > options.now && change.clock.ms - options.now > MAX_FUTURE_SKEW_MS)
-    throw new Error("Remote roaming clock exceeds future skew limit");
+  assertClockWithinSkew(change.clock.ms, options.now);
 }
 
 function checkBatchAuthor(change: Change, sender: MachineId, options: ApplyOptions, receivingOnHub: boolean): "relayed" | "home" | null {
@@ -494,7 +492,10 @@ function apply(db: Db, batch: ValidatedBatch, options: ApplyOptions, unassignedT
 }
 
 type IncomingBatch = Pick<BatchArtifact, "header" | "sha256">;
-type ApplyBulkOptions = ApplyOptions & { maxRows: number; beforeApply?: () => void | Promise<void> };
+type ApplyBulkOptions = ApplyOptions & {
+  maxRows: number; beforeApply?: () => void | Promise<void>;
+  withWindow?<T>(merge: () => T): T;
+};
 const bulkProgress = "bulk-apply";
 const bulkKey = ({ senderMachine, senderStream }: BatchHeader) => JSON.stringify([senderMachine, senderStream]);
 
@@ -503,10 +504,9 @@ function bulkIdentity({ header, sha256 }: IncomingBatch, rawSha256: string) {
 }
 function resumeThrough(db: Db, batch: IncomingBatch, rawSha256?: string): number {
   const progress = readLocal<ReturnType<typeof bulkIdentity> & { appliedThrough: number }>(db, bulkProgress, bulkKey(batch.header));
-  if (progress === undefined) return batch.header.after;
-  if (rawSha256 === undefined) throw new CursorMismatchError();
+  if (progress === undefined || progress.after !== batch.header.after || progress.batchId !== batch.header.batchId) return batch.header.after;
   const { appliedThrough, ...identity } = progress;
-  if (!isDeepStrictEqual(identity, bulkIdentity(batch, rawSha256)) || !Number.isSafeInteger(appliedThrough) ||
+  if (rawSha256 === undefined || !isDeepStrictEqual(identity, bulkIdentity(batch, rawSha256)) || !Number.isSafeInteger(appliedThrough) ||
       appliedThrough <= batch.header.after || appliedThrough >= batch.header.through) throw new CursorMismatchError();
   return appliedThrough;
 }
@@ -556,6 +556,7 @@ export async function applyBulkBatch(db: Db, batch: IncomingBatch, raw: RawBulkF
       } else {
         try { checkBatchAuthor(record, header.senderMachine, options, receivingOnHub); }
         catch (error) {
+          if (error instanceof FutureRoamingClockError) throw error;
           throw new InvalidBulkPayload(error instanceof Error ? error.message : "Invalid roaming bulk record authority", { cause: error });
         }
       }
@@ -566,7 +567,8 @@ export async function applyBulkBatch(db: Db, batch: IncomingBatch, raw: RawBulkF
       if (window.through <= through) continue;
       const changes = readBulkWindow(fd, window, header.storeKey);
       await options.beforeApply?.();
-      const outcome = applyRecords(db, batch, changes, options, false, raw.sha256);
+      const merge = () => applyRecords(db, batch, changes, options, false, raw.sha256);
+      const outcome = options.withWindow ? options.withWindow(merge) : merge();
       if (outcome.kind === "replay") return applyReceipt(batch, null);
       notifyApply(outcome, header, options);
       if (window.through !== header.through) await setImmediate();
@@ -591,6 +593,9 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
     if (meta.roamable !== 1 || meta.problem !== null || meta.importing !== 0) throw new Error("Roaming destination store is not ready for this batch");
     const receivingOnHub = !unassignedTarget && meta.machine_id === options.hubMachine;
     const peer = receivingOnHub && header.senderMachine !== options.hubMachine ? header.senderMachine : null;
+    const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
+      .get(header.senderMachine, header.senderStream) as { last_seq: number } | undefined;
+    if ((cursor?.last_seq ?? 0) !== header.after) throw new CursorMismatchError();
     const resume = resumeThrough(db, batch, rawSha256);
     const through = changes.at(-1)!.seq;
     if (through <= resume) return { kind: "checkpoint" as const };
@@ -610,14 +615,12 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
       if (skip) { skipped[skip]++; continue; }
       applicable.push(change);
     }
-    const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
-      .get(header.senderMachine, header.senderStream) as { last_seq: number } | undefined;
-    if ((cursor?.last_seq ?? 0) !== header.after) throw new CursorMismatchError();
     const { changed, changedMemory } = mergeChanges(db, applicable, meta, options, header.senderMachine, peer, { kind: "normal", skipped });
     if (rawSha256 !== undefined && through < header.through) {
       writeLocal(db, bulkProgress, bulkKey(header), { ...bulkIdentity(batch, rawSha256), appliedThrough: through });
     } else {
-      if (rawSha256 !== undefined) writeLocal(db, bulkProgress, bulkKey(header), undefined);
+      // An ordinary batch can replace an abandoned bulk artifact at the same cursor.
+      writeLocal(db, bulkProgress, bulkKey(header), undefined);
       db.prepare(`INSERT INTO roam_cursors(peer_machine, peer_stream, last_seq) VALUES (?, ?, ?)
         ON CONFLICT(peer_machine, peer_stream) DO UPDATE SET last_seq = excluded.last_seq`)
         .run(header.senderMachine, header.senderStream, header.through);

@@ -120,7 +120,9 @@ function fixtureOwns(file: unknown): boolean {
 }
 vi.mock("node:fs", async load => {
   const fs = await load<typeof import("node:fs")>();
+  const nodeFs = (fs as typeof fs & { default: typeof fs }).default;
   return { ...fs,
+    statfsSync: ((path, options) => nodeFs.statfsSync(path, options)) as typeof fs.statfsSync,
     openSync(file: Parameters<typeof fs.openSync>[0], flags: Parameters<typeof fs.openSync>[1], mode?: number) {
       const fd = fs.openSync(file, flags, mode);
       if (fixtureOwns(file)) fixtureIo.fds.add(fd);

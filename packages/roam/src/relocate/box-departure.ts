@@ -8,12 +8,14 @@ import type { DeparturePriorityIssue } from "./box-departure-priority";
 import { MoveRefusal } from "./logical-path";
 import { departureInstallLock } from "./move-policy";
 
-export function assertBoxDepartureSpace(root: string): void {
+export function assertBoxDepartureSpace(root: string, bytes = 0n): void {
   try {
     const fs = statfsSync(root, { bigint: true });
-    if (fs.bavail * fs.bsize >= 2n * 1024n ** 3n) return;
+    if (fs.bavail * fs.bsize >= 2n * 1024n ** 3n + bytes) return;
   } catch { /* Treat unavailable capacity as unproved. */ }
-  throw new MoveRefusal("source-space-low", "Leaving the box requires at least 2 GiB free on the filesystem that holds its roaming root.");
+  throw new MoveRefusal("source-space-low", bytes > 0n
+    ? "The box needs enough free space for the bulk export above its 2 GiB roaming floor."
+    : "Leaving the box requires at least 2 GiB free on the filesystem that holds its roaming root.");
 }
 
 function installLockHeld(file: string): boolean {

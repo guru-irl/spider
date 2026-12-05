@@ -1,20 +1,25 @@
 import { createHash } from "node:crypto";
-import nodeFs, { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync, type WriteStream } from "node:fs";
+import nodeFs, { existsSync, mkdirSync, readFileSync, unlinkSync, utimesSync, writeFileSync, type WriteStream } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join, sep } from "node:path";
-import type { Db } from "@spider/db-core";
-import { gzipSync } from "node:zlib";
+import { performance } from "node:perf_hooks";
+import { openDb, type Db } from "@spider/db-core";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { exportBatch } from "@spider/db-core/roam/export";
 import type { JsonObject } from "@spider/db-core/roam/types";
 import { handleAgentOperation } from "../agent";
-import { stageArtifact } from "../artifacts";
+import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { parseConfig } from "../config";
-import { createV0ArtifactTransport, createV0SyncTransport, handleRelocateAgent } from "../relocate/remote";
+import { loadPeerState } from "../peer-state";
+import type { ArtifactJournal } from "../journal";
+import { createV0ArtifactTransport, createV0SyncTransport, handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
+import type { CallOptions } from "../contracts";
 import type { RelocateAdapterOptions } from "../relocate/types";
-import { openStaging, readPrivate, sourceChunk } from "../staging";
+import { acquireSweepLease, acquireTransferLease, manifestDigest, openOutgoingStaging, openStaging, readPrivate, sourceChunk } from "../staging";
 import { createStorePort, sweepBatchFiles } from "../stores";
 import { createSync } from "../sync";
+import { deferred } from "./relocate-fakes";
 import { BOX, HUB, network } from "./sync-fixture";
 
 const digest = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -36,7 +41,7 @@ function fixture(legacy = false, beforeBulkApply?: (db: Db) => void) {
   Object.assign(f.config.limits, { targetBatchBytes: 800, bulkCutoffBytes: 1800, bulkMaxBytes: 512 * 1024, bulkApplyRows: 2 });
   const stores = createStorePort(f.config, f.global.db, { stagingRoot: f.root });
   onTestFinished(() => { stores.close(); f.close(); });
-  const outbound: string[] = [], inbound: string[] = [];
+  const outbound: string[] = [], inbound: string[] = [], pushedChunks: number[] = [], pushedRanges: number[] = [];
   const unexpected = (): never => { throw new Error("Unexpected operation in the replication fixture"); };
   const git = { run: unexpected, journal: remote.ports.journal, limits: f.config.limits, scratch: remote.global.root, worktreeCommand: null };
   const options: RelocateAdapterOptions = {
@@ -46,25 +51,45 @@ function fixture(legacy = false, beforeBulkApply?: (db: Db) => void) {
     sync: { start: unexpected, stop: unexpected, sync: unexpected, barriers: unexpected },
     workspaceImport: { ...git, resolveCommonRepository: unexpected, lastExportedSnapshot: unexpected, verifiedArtifactPath: unexpected },
   };
-  const wire = createV0SyncTransport(createV0ArtifactTransport({ ...f.transport, async exec(_peer, argv, call) {
+  const hooks: {
+    read?: typeof f.transport.read;
+    capacity?: number | null;
+    before?: (request: RelocateAgentRequest, call: CallOptions) => void | Promise<void>;
+    after?: (request: RelocateAgentRequest, value: JsonObject | undefined) => void;
+  } = {};
+  const wire = createV0SyncTransport(createV0ArtifactTransport({ ...f.transport, async read(peer, file, call) {
+    return (hooks.read ?? f.transport.read)(peer, file, call);
+  }, async exec(_peer, argv, call) {
     expect(argv).toEqual(["roam", "agent", "--v0"]);
-    const request = JSON.parse(call.stdin!.toString());
-    if (request.kind === "artifact" && request.input.action === "begin") {
-      outbound.push(request.input.operation.args.kind);
-      if (legacy && outbound.at(-1) !== "batch") throw new Error("Legacy peer does not accept a new artifact kind");
+    const request = JSON.parse(call.stdin!.toString()) as RelocateAgentRequest;
+    const old = legacy || hooks.capacity === null;
+    const input = request.kind === "artifact" ? request.input as { action: string; index: number; from: number; operation: { args: { kind: string } } } : undefined;
+    if (input?.action === "begin") {
+      outbound.push(input.operation.args.kind);
+      if (old && outbound.at(-1) !== "batch") throw new Error("Legacy peer does not accept a new artifact kind");
     }
-    if (legacy && request.kind === "data" && "bulkStoreV1" in request.operation.args) throw new Error("Legacy peer rejects new export arguments");
+    if (input?.operation.args.kind === "bulk-batch") {
+      if (input.action === "chunk") pushedChunks.push(input.index);
+      if (input.action === "missing") pushedRanges.push(input.from);
+    }
+    if (old && request.kind === "data" && ("bulkStoreV1" in request.operation.args || "bulk" in request.operation.args))
+      throw new Error("Legacy peer rejects bulk operation arguments");
+    if (hooks.before) await hooks.before(request, call);
     const reply = await handleRelocateAgent(request, options) as { ok: boolean; value?: { outcome?: { value?: JsonObject } } };
     const value = reply.value?.outcome?.value;
-    if (legacy && value) delete value.bulkStoreV1;
+    if (value && "bulkStoreV1" in value) {
+      if (old) delete value.bulkStoreV1;
+      else if (hooks.capacity !== undefined) value.bulkStoreV1 = hooks.capacity;
+    }
     if (request.kind === "data" && request.operation.kind === "export" && value?.artifact)
       inbound.push((value.artifact as { kind: string }).kind);
+    hooks.after?.(request, value);
     return Buffer.from(JSON.stringify(reply));
   } }, HUB));
   const receiving = beforeBulkApply ? { ...stores, accept: ((key, artifact, beforeApply, movePriority) =>
     stores.accept(key, artifact, () => { beforeApply?.(); if (artifact.bulk) beforeBulkApply(f.global.db); }, movePriority)) as typeof stores.accept } : stores;
-  const sync = createSync({ ...f, globalDb: f.global.db, stagingRoot: f.root, transport: wire, stores: receiving });
-  return { f, remote, sync, inbound, outbound };
+  const restart = (clock = f.clock) => createSync({ ...f, clock, globalDb: f.global.db, stagingRoot: f.root, transport: wire, stores: receiving });
+  return { f, remote, sync: restart(), restart, inbound, outbound, pushedChunks, pushedRanges, hooks, wire };
 }
 
 it.each(["push", "pull"] as const)("sends a large %s backlog as one gzip artifact to a capable peer", async direction => {
@@ -77,6 +102,52 @@ it.each(["push", "pull"] as const)("sends a large %s backlog as one gzip artifac
   expect(sink.prepare("SELECT through_seq FROM roam_receipts").all()).toEqual([{ through_seq: 3 }]);
 });
 
+it.each(["push", "pull"] as const)("starts the next capped bulk %s at the committed through sequence", async direction => {
+  const { f, remote, sync, hooks } = fixture();
+  f.config.limits.bulkMaxBytes = 4500;
+  const [source, sink] = direction === "push" ? [f.global.db, remote.global.db] : [remote.global.db, f.global.db];
+  const expected = ["a", "b", "c", "d"];
+  let relay: unknown;
+  if (direction === "pull") {
+    sink.prepare(insert).run("already-here", "proof");
+    relay = sink.prepare("SELECT change_id FROM roam_changes WHERE row_key='already-here'").pluck().get();
+    await sync.sync(BOX);
+    expected.push("already-here");
+    expected.sort();
+  }
+  for (const id of ["a", "b", "c", "d"]) source.prepare(insert).run(id, id.repeat(1000));
+  const headers: unknown[] = [], relayed: unknown[] = [];
+  const bulkArtifacts = new Set<string>();
+  hooks.before = request => {
+    if (direction === "push" && request.kind === "data" && request.operation.kind === "import" && "bulk" in request.operation.args)
+      headers.push(request.operation.args.header);
+  };
+  hooks.after = (request, value) => {
+    if (direction !== "pull" || request.kind !== "data" || request.operation.kind !== "export" || !value?.bulk) return;
+    headers.push(value.header);
+    bulkArtifacts.add(request.operation.id);
+  };
+  hooks.read = async (peer, file, call) => {
+    const bytes = await f.transport.read(peer, file, call);
+    if ([...bulkArtifacts].some(id => file.includes(`${sep}${id}${sep}`))) {
+      for (const line of gunzipSync(bytes).toString("utf8").trimEnd().split("\n").slice(1)) {
+        const record = JSON.parse(line);
+        if (record.relayedChangeId) relayed.push(record);
+      }
+    }
+    return bytes;
+  };
+  await sync.sync(BOX);
+  const shift = direction === "pull" ? 1 : 0;
+  expect(headers).toEqual([
+    expect.objectContaining({ after: 0, through: 2 + shift, count: 2 + shift }),
+    expect.objectContaining({ after: 2 + shift, through: 4 + shift, count: 2 }),
+  ]);
+  expect(relayed).toEqual(direction === "pull" ? [{ seq: 1, relayedChangeId: relay }] : []);
+  expect(sink.prepare(ids).pluck().all()).toEqual(expected);
+  expect(sink.prepare("SELECT through_seq FROM roam_receipts ORDER BY through_seq").pluck().all()).toEqual([2 + shift, 4 + shift]);
+});
+
 it.each(["push", "pull"] as const)("keeps batches for a large %s backlog with an old peer", async direction => {
   const { f, remote, sync, inbound, outbound } = fixture(true);
   const [source, sink, sent] = direction === "push" ? [f.global.db, remote.global.db, outbound] : [remote.global.db, f.global.db, inbound];
@@ -84,6 +155,194 @@ it.each(["push", "pull"] as const)("keeps batches for a large %s backlog with an
   await expect(sync.syncGlobal(f.peers[0])).resolves.toBeUndefined();
   expect(sent).toEqual(["batch", "batch", "batch"]);
   expect(sink.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
+});
+
+it.each([
+  ["push", null], ["push", 6000], ["pull", null], ["pull", 6000],
+] as const)("rebuilds a pending %s with batches after the advertised bulk cap becomes %s", async (direction, reduced) => {
+  const { f, remote, sync, restart, hooks, inbound, outbound } = fixture();
+  const [source, sink, sent] = direction === "push" ? [f.global.db, remote.global.db, outbound] : [remote.global.db, f.global.db, inbound];
+  for (const id of ["a", "b", "c"]) source.prepare(insert).run(id, id.repeat(1000));
+  if (direction === "push") hooks.before = request => {
+    if (request.kind === "data" && request.operation.kind === "import") throw new Error("Fixture interrupted before import delivery");
+  };
+  else hooks.read = async () => { throw new Error("Fixture interrupted before a chunk arrived"); };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(sent).toEqual(["bulk-batch"]);
+  expect(sink.prepare(ids).all()).toEqual([]);
+  hooks.before = hooks.read = undefined;
+  hooks.capacity = reduced;
+  if (reduced !== null) remote.ports.config.limits = { ...f.config.limits, bulkMaxBytes: reduced };
+  await restart().syncGlobal(f.peers[0]);
+  expect(sent).toEqual(["bulk-batch", "batch", "batch", "batch"]);
+  expect(sink.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
+  expect(sink.prepare("SELECT through_seq FROM roam_receipts ORDER BY through_seq").all()).toEqual([{ through_seq: 1 }, { through_seq: 2 }, { through_seq: 3 }]);
+});
+
+it.each(["push", "pull"] as const)("re-exports a refused bulk %s as batches", async direction => {
+  const { f, remote, sync, restart, hooks, inbound, outbound } = fixture();
+  const [source, sink, sent] = direction === "push" ? [f.global.db, remote.global.db, outbound] : [remote.global.db, f.global.db, inbound];
+  for (const id of ["a", "b", "c"]) source.prepare(insert).run(id, id.repeat(1000));
+  if (direction === "push") {
+    // Lose the first refusal reply after the box deletes the rejected staging.
+    let refusing = false;
+    hooks.before = request => {
+      if (request.kind === "data" && request.operation.kind === "import" && "bulk" in request.operation.args) {
+        refusing = true;
+        (request.operation.args.bulk as JsonObject).rawSha256 = "f".repeat(64);
+      }
+    };
+    hooks.after = () => { if (refusing) { refusing = false; throw new Error("Fixture lost the import refusal reply"); } };
+    expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+    expect(sink.prepare(ids).all()).toEqual([]);
+    hooks.after = undefined;
+    const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["push:global"];
+    const journal = f.journal as ArtifactJournal;
+    const cancel = journal.cancel.bind(journal);
+    const interruption = vi.spyOn(journal, "cancel").mockImplementation(id => {
+      if (id === pending.id) throw new Error("Fixture interrupted cleanup after dropping its files");
+      cancel(id);
+    });
+    onTestFinished(() => interruption.mockRestore());
+    await expect(restart().syncGlobal(f.peers[0])).rejects.toThrow("Fixture interrupted cleanup");
+    expect(existsSync(pending.batch!.file)).toBe(false);
+    interruption.mockRestore();
+  } else hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "export" && value?.bulk)
+      (value.bulk as JsonObject).rawSha256 = "f".repeat(64);
+  };
+  await restart().syncGlobal(f.peers[0]);
+  expect(sent).toEqual(["bulk-batch", "batch", "batch", "batch"]);
+  expect(sink.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
+});
+
+it("uses the committed receipt instead of resending bulk to a downgraded peer", async () => {
+  const { f, remote, sync, restart, hooks, outbound } = fixture();
+  for (const id of ["a", "b", "c"]) f.global.db.prepare(insert).run(id, id.repeat(1000));
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "import" && value?.through === 3)
+      throw new Error("Fixture lost the committed receipt reply");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(remote.global.db.prepare(ids).pluck().all()).toEqual(["a", "b", "c"]);
+  expect(outbound).toEqual(["bulk-batch"]);
+  hooks.after = undefined;
+  hooks.capacity = null;
+  await restart().syncGlobal(f.peers[0]);
+  expect(outbound).toEqual(["bulk-batch"]);
+  expect(remote.global.db.prepare("SELECT through_seq FROM roam_receipts").pluck().all()).toEqual([3]);
+});
+
+it.each(["push", "pull"] as const)("rebuilds an abandoned bulk %s whose source staging is gone", async direction => {
+  const { f, remote, sync, restart, hooks, inbound, outbound } = fixture();
+  const pushing = direction === "push";
+  const [source, sink, sent] = pushing ? [f.global.db, remote.global.db, outbound] : [remote.global.db, f.global.db, inbound];
+  for (const id of ["a", "b", "c"]) source.prepare(insert).run(id, id.repeat(1000));
+  const pause = pushing ? "import" : "split";
+  hooks.before = request => {
+    if (request.kind === "data" && request.operation.kind === pause) throw new Error("Fixture interrupted before delivery");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(sent).toEqual(["bulk-batch"]);
+  expect(sink.prepare(ids).all()).toEqual([]);
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending[`${direction}:global`];
+  const staging = openOutgoingStaging(pushing ? f.root : remote.ports.root, f.config.limits, false);
+  try { staging.remove(pending.id); } finally { staging.close(); }
+  if (pushing) unlinkSync(pending.batch!.file);
+  hooks.before = undefined;
+  await restart().syncGlobal(f.peers[0]);
+  expect(sent).toEqual(["bulk-batch", "batch", "batch", "batch"]);
+  expect(sink.prepare(ids).pluck().all()).toEqual(["a", "b", "c"]);
+});
+
+it.each(["push", "pull"] as const)("retries a bulk %s from the staged artifact when the receiver clock catches up", async direction => {
+  const { f, remote, sync, restart, inbound, outbound } = fixture();
+  const [source, sink, sent] = direction === "push" ? [f.global.db, remote.global.db, outbound] : [remote.global.db, f.global.db, inbound];
+  let now = Date.now();
+  const future = now + 6 * 60_000;
+  source.prepare("UPDATE roam_meta SET hlc_ms=?").run(future);
+  for (const id of ["a", "b", "c"]) source.prepare(insert).run(id, id.repeat(1000));
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  onTestFinished(() => clock.mockRestore());
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(sent).toEqual(["bulk-batch"]);
+  expect(sink.prepare(ids).all()).toEqual([]);
+  now = future;
+  await restart().syncGlobal(f.peers[0]);
+  expect(sent).toEqual(["bulk-batch"]);
+  expect(sink.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
+});
+
+it("allows a negotiated export more time than an ordinary batch", async () => {
+  const { f, remote, sync, hooks } = fixture();
+  const budgets: number[] = [];
+  hooks.before = (request, call) => {
+    if (request.kind === "data" && request.operation.kind === "export" && "bulkStoreV1" in request.operation.args)
+      budgets.push(call.timeoutMs);
+  };
+  const create = nodeFs.createWriteStream;
+  const peerSlots: boolean[] = [], sweepBlocked: boolean[] = [];
+  const spy = vi.spyOn(nodeFs, "createWriteStream").mockImplementation((path, options) => {
+    if (typeof path === "string" && path.startsWith(remote.global.root + sep) && path.endsWith(".gz")) {
+      const slot = acquireTransferLease(remote.ports.root, HUB, f.config.limits.peerConcurrency, true);
+      peerSlots.push(slot !== null); slot?.();
+      const sweep = acquireSweepLease(remote.ports.root, f.config.limits.peerConcurrency);
+      sweepBlocked.push(sweep === null); sweep?.();
+    }
+    return create(path, options);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  for (const id of ["a", "b", "c"]) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  await sync.sync(BOX);
+  expect(peerSlots).toEqual([true]);
+  expect(sweepBlocked).toEqual([true]);
+  expect(budgets.length).toBeGreaterThan(0);
+  expect([...new Set(budgets)]).toEqual([f.config.limits.importMs]);
+  expect(f.global.db.prepare(ids).all()).toHaveLength(3);
+});
+
+it("uses ordinary batches when there is not room to spool the offered bulk export", async () => {
+  const { f, remote, sync, inbound } = fixture();
+  for (const id of ["a", "b", "c"]) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  const statfs = nodeFs.statfsSync;
+  const spy = vi.spyOn(nodeFs, "statfsSync").mockImplementation(((path, options) => {
+    if (path === remote.global.root && options?.bigint) return { ...statfs(path, { bigint: true }), bavail: 8192n, bsize: 1n };
+    return statfs(path, options);
+  }) as typeof nodeFs.statfsSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  await sync.syncGlobal(f.peers[0]);
+  expect(inbound).toEqual(["batch", "batch", "batch"]);
+  expect(f.global.db.prepare(ids).all()).toHaveLength(3);
+});
+
+it("does not offer bulk on a receiver quota that can only hold ordinary batches", async () => {
+  const { f, remote, sync, outbound } = fixture();
+  remote.ports.config.limits = { ...f.config.limits, stagingBytes: 6400 };
+  for (const id of ["a", "b", "c"]) f.global.db.prepare(insert).run(id, id.repeat(1000));
+  await sync.syncGlobal(f.peers[0]);
+  expect(outbound).toEqual(["batch", "batch", "batch"]);
+  expect(remote.global.db.prepare(ids).all()).toHaveLength(3);
+});
+
+it("does not download a bulk artifact whose compressed size exceeds the advertised raw bound", async () => {
+  const { f, remote, sync, hooks, inbound } = fixture();
+  let badArtifact: string | undefined;
+  const read: string[] = [];
+  for (const id of ["a", "b", "c"]) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "export" && value?.bulk) {
+      badArtifact = (value.artifact as JsonObject).id as string;
+      (value.bulk as JsonObject).rawBytes = 1;
+    }
+  };
+  hooks.read = (peer, file, call) => { read.push(file); return f.transport.read(peer, file, call); };
+  await sync.syncGlobal(f.peers[0]);
+  expect(badArtifact).toBeDefined();
+  expect(read.some(file => file.includes(`${sep}${badArtifact}${sep}`))).toBe(false);
+  expect(inbound).toEqual(["bulk-batch", "batch", "batch", "batch"]);
+  expect(f.global.db.prepare(ids).all()).toHaveLength(3);
 });
 
 it("keeps small backlogs on the existing batch path even with a capable peer", async () => {
@@ -94,27 +353,212 @@ it("keeps small backlogs on the existing batch path even with a capable peer", a
   expect(remote.global.db.prepare(ids).all()).toEqual([{ uuid: "one" }]);
 });
 
+function seedChunkedBacklog(db: Db, keys = ["a", "b", "c"]) {
+  for (const id of keys) {
+    const text = Array.from({ length: 14 }, (_, index) => digest(Buffer.from(`${id}-${index}`))).join("");
+    db.prepare(insert).run(id, text);
+  }
+}
+
+it("resumes a bulk push without sending an acknowledged chunk twice", async () => {
+  const { f, remote, sync, restart, pushedChunks, pushedRanges } = fixture();
+  Object.assign(f.config.limits, { hardBatchBytes: 2048, chunkBytes: 2048 });
+  sync.start();
+  onTestFinished(() => sync.stop());
+  f.timers.at(-1)!.fn();
+  seedChunkedBacklog(f.global.db, ["a", "b", "c", "d", "e"]);
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(pushedChunks).toEqual([0]);
+  expect(f.timers.at(-1)).toMatchObject({ ms: 0, cancelled: false });
+  expect(remote.global.db.prepare(ids).all()).toEqual([]);
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["push:global"];
+  unlinkSync(pending.batch!.file);
+  expect(await restart().sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 0, reason: "pushed" })]));
+  expect(pushedChunks).toEqual([0, 1]);
+  expect(pushedRanges.filter(index => index === 0)).toEqual([0]);
+  expect(remote.global.db.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }, { uuid: "d" }, { uuid: "e" }]);
+});
+
+it.each(["push", "pull"] as const)("does not lock the peer staging writer while assembling a bulk %s", async direction => {
+  const { f, remote, wire } = fixture();
+  const pulling = direction === "pull";
+  const root = pulling ? f.root : remote.ports.root;
+  const sender = pulling ? BOX : HUB;
+  const source = join(remote.global.root, "payload");
+  writeFileSync(source, "chunk contents\n", { mode: 0o600 });
+  const manifest = await stageArtifact(source, "bulk-batch", f.config.limits,
+    { root: pulling ? remote.ports.root : f.root, artifactId: "bulk-assembly" });
+  const observations: Array<{ peer: boolean; quota: boolean }> = [];
+  const swept: string[][] = [];
+  const open = nodeFs.openSync, sync = nodeFs.fsyncSync;
+  let part: number | undefined;
+  const trackPart = vi.spyOn(nodeFs, "openSync").mockImplementation((path, flags, mode) => {
+    const fd = open(path, flags, mode);
+    if (typeof path === "string" && path.endsWith(`${sep}${manifestDigest(manifest)}.part`)) part = fd;
+    return fd;
+  });
+  const inspectLocks = vi.spyOn(nodeFs, "fsyncSync").mockImplementation(fd => {
+    if (fd === part) {
+      part = undefined;
+      const slot = acquireTransferLease(root, sender, f.config.limits.peerConcurrency, true);
+      slot?.();
+      const quota = openDb(join(root, "incoming", sender, "quota.db"), { busyTimeoutMs: 0, checkpointOnClose: false });
+      let writable = false;
+      try { quota.exec("BEGIN IMMEDIATE"); writable = true; quota.exec("ROLLBACK"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "SQLITE_BUSY") throw error; }
+      finally { quota.close(); }
+      observations.push({ peer: slot !== null, quota: writable });
+      if (writable) {
+        const incoming = openStaging(root, sender, f.config.limits);
+        try { swept.push(incoming.sweep(Date.now() + f.config.limits.retentionMs + 1_000, () => false)); }
+        finally { incoming.close(); }
+      }
+    }
+    sync(fd);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { inspectLocks.mockRestore(); trackPart.mockRestore(); syncBuiltinESMExports(); });
+  const transfer = pulling ? pullArtifact : transferArtifact;
+  expect(await transfer(f.peers[0], manifest, { transport: wire, root: f.root, journal: f.journal, limits: f.config.limits })).toMatchObject({ code: 0 });
+  expect(observations).toEqual([{ peer: true, quota: true }]);
+  expect(swept).toEqual([[]]);
+});
+
+it.each(["read", "write"] as const)("lets a move take the peer slot when a bulk %s has not settled by its file deadline", async direction => {
+  const { f, remote, wire, hooks } = fixture();
+  const ports = { transport: wire, root: f.root, journal: f.journal, limits: f.config.limits };
+  const source = join(remote.global.root, "payload");
+  writeFileSync(source, "chunk contents\n", { mode: 0o600 });
+  const staging = { root: remote.ports.root };
+  const bulk = await stageArtifact(source, "bulk-batch", ports.limits,
+    { root: direction === "read" ? remote.ports.root : f.root, artifactId: "stalled-bulk" });
+  const transcript = await stageArtifact(source, "session", ports.limits, { ...staging, artifactId: "move-session" });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const entered = deferred(), finish = deferred(), leave = deferred();
+  let stalled = false;
+  if (direction === "read") hooks.read = async (peer, file, call) => {
+    if (stalled || !file.includes(`${sep}stalled-bulk${sep}`)) return f.transport.read(peer, file, call);
+    stalled = true;
+    entered.resolve();
+    try { await finish.promise; return await f.transport.read(peer, file, call); }
+    finally { leave.resolve(); }
+  };
+  else {
+    const slow = (request: RelocateAgentRequest) => request.kind === "artifact" &&
+      (request.input as { action?: string }).action === "chunk";
+    let heldRequest: RelocateAgentRequest | undefined;
+    hooks.before = request => {
+      if (!slow(request) || stalled) return;
+      stalled = true; heldRequest = request;
+      entered.resolve();
+      return finish.promise;
+    };
+    hooks.after = request => { if (request === heldRequest) leave.resolve(); };
+  }
+  const transfer = () => (direction === "read" ? pullArtifact : transferArtifact)(f.peers[0], bulk, ports);
+  const background = transfer();
+  try {
+    expect(await Promise.race([entered.promise.then(() => true), background.then(() => false)])).toBe(true);
+    await vi.advanceTimersByTimeAsync(ports.limits.fileMs);
+    expect(await background).toMatchObject({ code: 3 });
+    const move = await pullArtifact(f.peers[0], transcript, { ...ports, movePriority: true });
+    expect(move).toMatchObject({ code: 0 });
+    expect(await transfer()).toMatchObject({ code: 3 });
+    expect(readFileSync(move.value!.file, "utf8")).toBe("chunk contents\n");
+  } finally { finish.resolve(); if (stalled) await leave.promise; await background; }
+});
+
+it("a move store exchange waits for a busy peer slot without losing its staged snapshot", async () => {
+  const { f, remote, restart, inbound } = fixture();
+  for (const id of ["a", "b", "c"]) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  const release = acquireTransferLease(f.root, BOX, f.config.limits.peerConcurrency);
+  expect(release).not.toBeNull();
+  type Wait = { ms: number; proceed(): void };
+  let schedule!: (wait: Wait) => void;
+  const tick = new Promise<Wait>(resolve => { schedule = resolve; });
+  const move = restart({ ...f.clock, later(ms, proceed) { schedule({ ms, proceed }); return () => {}; } }).syncGlobal(f.peers[0]);
+  const settled = move.then(() => null, error => error);
+  const waited = await Promise.race([tick, settled.then(() => null)]).finally(() => release?.());
+  waited?.proceed();
+  expect(await settled).toBeNull();
+  expect(waited?.ms).toBeLessThanOrEqual(f.config.limits.fileMs);
+  expect(inbound).toEqual(["bulk-batch"]);
+  expect(f.global.db.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
+});
+
+it.each(["byte cap", "file deadline"] as const)("gives a move the peer slot at the %s and resumes the bulk pull after restart", async bound => {
+  const { f, remote, sync, restart, inbound, hooks, wire } = fixture();
+  const peer = f.peers[0], limits = f.config.limits;
+  Object.assign(limits, { ...(bound === "byte cap" && { hardBatchBytes: 1024 }), chunkBytes: 1024 });
+  seedChunkedBacklog(remote.global.db);
+  const transcript = join(remote.global.root, "move-session.jsonl");
+  writeFileSync(transcript, "move transcript\n", { mode: 0o600 });
+  const move = await stageArtifact(transcript, "session", limits, { root: remote.ports.root, artifactId: "move-session" });
+  let now = performance.now();
+  const time = vi.spyOn(performance, "now").mockImplementation(() => now);
+  onTestFinished(() => time.mockRestore());
+  const entered = deferred(), first = deferred(), next = deferred(), later = deferred();
+  const reads: string[] = [];
+  hooks.read = async (handle, file, call) => {
+    if (!file.includes(`${sep}move-session${sep}`)) {
+      reads.push(file);
+      if (reads.length === 1) {
+        expect(call.timeoutMs).toBeLessThanOrEqual(limits.fileMs);
+        entered.resolve(); await first.promise;
+      } else if (reads.length === 2) { next.resolve(); await later.promise; }
+    }
+    return f.transport.read(handle, file, call);
+  };
+  const background = sync.sync(BOX);
+  try {
+    expect(await Promise.race([entered.promise.then(() => true), background.then(() => false)])).toBe(true);
+    now += bound === "byte cap" ? limits.fileMs - 1 : limits.fileMs;
+    first.resolve();
+    await Promise.race([background, next.promise]);
+    const moved = await pullArtifact(peer, move, { root: f.root, limits, journal: f.journal, transport: wire, movePriority: true });
+    expect(moved.code).toBe(0);
+    expect(readFileSync(moved.value!.file, "utf8")).toBe("move transcript\n");
+    expect(await background).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+    expect(reads).toHaveLength(1);
+    expect(f.global.db.prepare(ids).all()).toEqual([]);
+  } finally { first.resolve(); later.resolve(); await background; }
+  const afterRestart = restart();
+  expect(await afterRestart.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 0, reason: "pulled" })]));
+  expect(new Set(reads).size).toBe(reads.length);
+  expect(inbound).toEqual(["bulk-batch"]);
+  expect(f.global.db.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
+});
+
 it("resumes the same staged pull after the hub commits a prefix but no receipt", async () => {
   let interrupt = true;
-  const { f, remote, sync, inbound } = fixture(false, db => {
-    if (interrupt && db.prepare(ids).all().length === 2) throw Object.assign(new Error("fixture interrupted after a durable prefix"), { retryable: true });
+  let couldMove = false;
+  const { f, remote, sync, restart, inbound } = fixture(false, db => {
+    if (interrupt && db.prepare(ids).all().length === 2) {
+      const move = acquireTransferLease(f.root, BOX, f.config.limits.peerConcurrency, true);
+      couldMove = move !== null;
+      move?.();
+      throw Object.assign(new Error("fixture interrupted after a durable prefix"), { retryable: true });
+    }
   });
   for (const id of ["a", "b", "c"]) remote.global.db.prepare(insert).run(id, id.repeat(1000));
   await expect(sync.syncGlobal(f.peers[0])).rejects.toThrow("fixture interrupted after a durable prefix");
   expect(f.global.db.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }]);
   expect(f.global.db.prepare("SELECT through_seq FROM roam_receipts").all()).toEqual([]);
   expect(f.global.db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=?").all(BOX)).toEqual([]);
+  expect(couldMove).toBe(true);
   interrupt = false;
-  await sync.syncGlobal(f.peers[0]);
+  await restart().syncGlobal(f.peers[0]);
   expect(inbound).toEqual(["bulk-batch"]);
   expect(f.global.db.prepare(ids).all()).toEqual([{ uuid: "a" }, { uuid: "b" }, { uuid: "c" }]);
   expect(f.global.db.prepare("SELECT through_seq FROM roam_receipts").all()).toEqual([{ through_seq: 3 }]);
 });
 
-async function stagedBulk(fault: "digest" | "size" | "declared size" | "ratio" | "gzip" | "quota") {
+async function stagedBulk(fault?: "digest" | "size" | "declared size" | "ratio" | "gzip" | "quota") {
   const { f, remote } = fixture();
   const oversize = fault === "size" || fault === "declared size";
   f.global.db.prepare(insert).run("one", oversize ? "x".repeat(8000) : "short row");
+  if (!fault) for (const id of ["two", "three"]) f.global.db.prepare(insert).run(id, "short row");
   const batch = await exportBatch(f.global.db, { after: 0, targetBytes: 16_384, batchId: "bulk-input" }, { encode: (_entity, body) => body });
   let raw = readFileSync(batch.file);
   if (fault === "ratio" || fault === "quota") raw = Buffer.concat([raw.subarray(0, -1), Buffer.alloc(192 * 1024, 32), Buffer.from("\n")]);
@@ -138,7 +582,8 @@ async function stagedBulk(fault: "digest" | "size" | "declared size" | "ratio" |
       rawBytes: fault === "size" ? 4096 : raw.length, rawSha256: fault === "digest" ? "0".repeat(64) : digest(raw),
     },
   } };
-  return { remote, request, f, directory: join(remote.ports.root, "incoming", HUB, "artifacts", manifest.id) };
+  const directory = join(remote.ports.root, "incoming", HUB, "artifacts", manifest.id);
+  return { remote, request, f, directory, staged: join(directory, "complete", manifestDigest(manifest)) };
 }
 
 it.each(["digest", "size", "declared size", "ratio", "gzip"] as const)("refuses a bulk payload with invalid %s without importing or leaving staging", async fault => {
@@ -163,6 +608,69 @@ it.each(["digest", "size", "declared size", "ratio", "gzip"] as const)("refuses 
   expect(remote.global.db.prepare(ids).all()).toEqual([]);
   expect(remote.global.db.prepare("SELECT through_seq FROM roam_receipts").all()).toEqual([]);
   expect(existsSync(directory)).toBe(false);
+});
+
+it.each(["missing", "corrupt"] as const)("reports a %s assembled bulk file as a terminal refusal", async fault => {
+  const { remote, request, directory, staged } = await stagedBulk();
+  if (fault === "missing") unlinkSync(staged);
+  else writeFileSync(staged, Buffer.alloc(readFileSync(staged).length));
+  expect(await handleAgentOperation(request, remote.ports)).toMatchObject({ code: 1, causeCode: "ROAM_BULK_REJECTED" });
+  expect(existsSync(directory)).toBe(false);
+  expect(remote.global.db.prepare(ids).all()).toEqual([]);
+});
+
+it("returns the durable receipt even if removing the validation attempt fails", async () => {
+  const { remote, request, directory } = await stagedBulk();
+  let failedCleanup = false;
+  const rm = nodeFs.rmSync;
+  const spy = vi.spyOn(nodeFs, "rmSync").mockImplementation((file, options) => {
+    if (!failedCleanup && typeof file === "string" && file.startsWith(join(directory, "validation") + sep)) {
+      failedCleanup = true;
+      throw new Error("Fixture could not remove the validation attempt");
+    }
+    return rm(file, options);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await handleAgentOperation(request, remote.ports)).toMatchObject({ code: 0, value: { through: 3 } });
+  expect(failedCleanup).toBe(true);
+  expect(remote.global.db.prepare("SELECT through_seq FROM roam_receipts").all()).toEqual([{ through_seq: 3 }]);
+  expect(existsSync(directory)).toBe(false);
+});
+
+it("discards invalid gzip staging even if deleting its partial decode fails", async () => {
+  const { remote, request, directory } = await stagedBulk("gzip");
+  let failedCleanup = false;
+  const unlink = nodeFs.unlinkSync;
+  const spy = vi.spyOn(nodeFs, "unlinkSync").mockImplementation(file => {
+    if (!failedCleanup && typeof file === "string" && file.startsWith(join(directory, "validation") + sep) && file.endsWith(".ndjson")) {
+      failedCleanup = true;
+      throw new Error("Fixture could not unlink the partial decode");
+    }
+    return unlink(file);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(await handleAgentOperation(request, remote.ports)).toMatchObject({ code: 1 });
+  expect(failedCleanup).toBe(true);
+  expect(existsSync(directory)).toBe(false);
+  expect(remote.global.db.prepare(ids).all()).toEqual([]);
+});
+
+it("lets a move acquire the box peer slot between committed bulk apply windows", async () => {
+  const { remote, request, f } = await stagedBulk();
+  const move: { release?: () => void } = {};
+  try {
+    const result = await handleAgentOperation(request, { ...remote.ports, async beforeApply() {
+      if (remote.global.db.prepare(ids).all().length !== 2) return;
+      move.release = acquireTransferLease(remote.ports.root, HUB, f.config.limits.peerConcurrency, true) ?? undefined;
+    } });
+    expect(move.release).toBeTypeOf("function");
+    expect(result).toMatchObject({ code: 3 });
+    expect(remote.global.db.prepare("SELECT through_seq FROM roam_receipts").all()).toEqual([]);
+  } finally { move.release?.(); }
+  expect(await handleAgentOperation(request, remote.ports)).toMatchObject({ code: 0, value: { through: 3 } });
+  expect(remote.global.db.prepare(ids).all()).toHaveLength(3);
 });
 
 it("sweeps old gzip snapshots only when their artifacts are no longer referenced", () => {

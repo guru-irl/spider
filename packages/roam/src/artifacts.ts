@@ -2,13 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
-import type { ArtifactManifest, Journal, Limits, Operation, Outcome, Peer, Transport } from "./contracts";
+import { DEFAULT_LIMITS, type ArtifactManifest, type Clock, type Journal, type Limits, type Operation, type Outcome, type Peer, type Transport } from "./contracts";
 import { isMachineId } from "./machine-id";
 import { artifactLayout, parseArtifactLayout, storedManifestLimits, withArtifactLayout } from "./artifact-layout";
 import { MovePeerRefusal, peerFailureReason } from "./peer-errors";
 import type { StagingHeader, StagingStore } from "./staging";
 import {
-  acquireTransferLease, artifactId, defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
+  acquireBulkArtifactLease, acquireTransferLease, artifactId, defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
   privateIncomingArtifact, privateOutgoingArtifact, readPrivate, sourceChunk, syncStagingAncestors,
   validateManifest, validateStagingHeader, verifyStagedFile,
 } from "./staging";
@@ -182,6 +182,27 @@ export async function stageArtifact(
 }
 
 export const ARTIFACT_PEER_SLOT_BUSY = "Artifact transfer is waiting for a peer slot";
+export const BULK_SLICE_PENDING = "Bulk artifact has more chunks to transfer";
+
+/** Retry only a refused peer slot, never a transfer whose delivery is uncertain. */
+export async function retryMoveArtifact(run: (limits: Limits) => Promise<Outcome<{ file: string }>>, limits: Limits,
+  clock: Clock): Promise<Outcome<{ file: string }>> {
+  const deadline = performance.now() + limits.transferMs;
+  const delays = limits.retryDelaysMs.length ? limits.retryDelaysMs : DEFAULT_LIMITS.retryDelaysMs;
+  let result = await run(limits);
+  let waited = 0;
+  for (let attempt = 0; result.code === 3 && result.reason === ARTIFACT_PEER_SLOT_BUSY; attempt++) {
+    const remaining = Math.min(limits.fileMs - waited, Math.floor(deadline - performance.now()));
+    if (remaining <= 0) break;
+    const delay = Math.min(remaining, 0x7fff_ffff, Math.max(1, delays[Math.min(attempt, delays.length - 1)]));
+    await new Promise<void>(resolve => clock.later(delay, resolve));
+    waited += delay;
+    const left = Math.floor(deadline - performance.now());
+    if (left < 1) break;
+    result = await run({ ...limits, transferMs: left });
+  }
+  return result;
+}
 
 export interface TransferPorts {
   transport: Transport; journal: Journal; limits: Limits; root: string; operationId?: string;
@@ -299,7 +320,7 @@ export async function handleArtifactRequest(input: unknown, stdin: Buffer | unde
       ports.store.receive(manifest, requestIndex(request.index), stdin!);
       return wireReply({ code: 0, reason: "chunk stored", state: "pending" }, ports.limits);
     }
-    const file = ports.store.assemble(manifest);
+    const file = manifest.kind === "bulk-batch" ? await ports.store.assembleBulk(manifest) : ports.store.assemble(manifest);
     const result = { file, artifactId: manifest.id, sha256: manifest.sha256, manifestDigest: header.manifestDigest };
     ports.journal.record(operation.id, "done", result);
     return wireReply(doneReply(result, header), ports.limits);
@@ -322,6 +343,15 @@ function removeActivePeer(root: string, peer: string): void {
   const peers = activePeers.get(root);
   peers?.delete(peer);
   if (!peers?.size) activePeers.delete(root);
+}
+
+function takePeer(root: string, peer: string, { limits, movePriority }: TransferPorts): (() => void) | null {
+  root = resolve(root);
+  if (!movePriority && !peerSlotAvailable(root, peer, limits.peerConcurrency)) return null;
+  const release = acquireTransferLease(root, peer, limits.peerConcurrency, movePriority);
+  if (!release || movePriority) return release;
+  addActivePeer(root, peer);
+  return () => { try { release(); } finally { removeActivePeer(root, peer); } };
 }
 
 class TransferPending extends Error {}
@@ -394,16 +424,25 @@ function inFlightCalls() {
   };
 }
 
+function releaseTransfer(inFlight: ReturnType<typeof inFlightCalls>, peer: (() => void) | null,
+  artifact: (() => void) | null, sliced: boolean): void {
+  if (sliced) {
+    // Late I/O belongs to the immutable artifact, not to the next peer transfer.
+    try { peer?.(); } finally { if (artifact) inFlight.release(artifact); }
+  } else inFlight.release(() => { try { peer?.(); } finally { artifact?.(); } });
+}
+
 /** Send a staged artifact to a peer and return only durable, verified completion. */
 export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, ports: TransferPorts): Promise<Outcome<{ file: string }>> {
   let id = ports.operationId ?? "";
-  let acquired = false;
-  let rootKey = "";
-  let releaseLease: (() => void) | null = null;
+  let releaseLease: (() => void) | null = null, releaseArtifact: (() => void) | null = null;
   const inFlight = inFlightCalls();
+  let sliced = false;
   let phase: "input" | "source" | "remote" = "input";
   try {
     validateManifest(manifest, storedManifestLimits(manifest, ports.limits));
+    const bulk = manifest.kind === "bulk-batch";
+    sliced = bulk && !ports.movePriority;
     if (!isMachineId(peer.machineId) || !isAbsolute(peer.globalRoot) || !isAbsolute(ports.root) ||
         [ports.limits.transferMs, ports.limits.fileMs, ports.limits.controlMs, ports.limits.directMs, ports.limits.importMs, ports.limits.peerConcurrency]
           .some(value => !Number.isSafeInteger(value) || value <= 0) ||
@@ -412,14 +451,16 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
     }
     const deadline = performance.now() + ports.limits.transferMs;
     if (!Number.isFinite(deadline)) throw new Error("Invalid artifact transfer deadline");
+    let sliceDeadline = deadline, sent = 0;
     const remaining = () => {
-      const ms = Math.ceil(deadline - performance.now());
-      if (!Number.isSafeInteger(ms) || ms <= 0) throw new TransferPending("Artifact transfer deadline expired");
+      const ms = Math.ceil(sliceDeadline - performance.now());
+      if (!Number.isSafeInteger(ms) || ms <= 0) throw new TransferPending(sliced && sent ? BULK_SLICE_PENDING : "Artifact transfer deadline expired");
       return ms;
     };
     const digest = manifestDigest(manifest);
     id = artifactId(ports.operationId ?? `transfer-${hash(Buffer.from(`${peer.machineId}:${digest}`)).slice(0, 48)}`);
-    const savedLayout = ports.journal.read(id).find(row => row.action === "layout")?.result;
+    const history = ports.journal.read(id);
+    const savedLayout = history.find(row => row.action === "layout")?.result;
     const layout = savedLayout ? parseArtifactLayout(savedLayout) : artifactLayout(storedManifestLimits(manifest, ports.limits));
     const pages = createManifestPages(manifest, withArtifactLayout(ports.limits, layout));
     const header: StagingHeader = {
@@ -447,14 +488,14 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
       const reply = doneReply(entry.result ?? {}, header);
       return outcome(0, "complete", id, returnedFile(reply, header, peer));
     }
-    rootKey = resolve(ports.root);
-    if (!ports.movePriority && !peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
-      return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
-    }
     phase = "source";
-    releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency, ports.movePriority);
+    if (bulk) {
+      releaseArtifact = acquireBulkArtifactLease(ports.root, manifest.id);
+      if (!releaseArtifact) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
+    }
+    releaseLease = takePeer(ports.root, peer.machineId, ports);
     if (!releaseLease) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
-    if (!ports.movePriority) { addActivePeer(rootKey, peer.machineId); acquired = true; }
+    if (sliced) sliceDeadline = Math.min(deadline, performance.now() + ports.limits.fileMs);
     if (!savedLayout) {
       const current = ports.journal.read(id).find(row => row.action === "layout")?.result;
       if (current && JSON.stringify(parseArtifactLayout(current)) !== JSON.stringify(layout))
@@ -468,14 +509,17 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
     let staged: ArtifactManifest | null;
     try { staged = source.get(manifest.id, digest); } finally { source.close(); }
     if (!staged || manifestDigest(staged) !== digest) throw new TransferRefused("Missing or conflicting staged artifact manifest", 1);
-    for (const chunk of manifest.chunks) {
+    // Bulk verifies each requested chunk below. Do not hash the entire source
+    // again under the peer lease on every resumed slice.
+    if (!bulk) for (const chunk of manifest.chunks) {
       remaining();
       privateOutgoingArtifact(ports.root, manifest.id);
       const bytes = readPrivate(sourceChunk(ports.root, manifest.id, chunk.index, chunk.sha256), chunk.rawLength);
       if (bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) throw new TransferRefused("Corrupt source artifact chunk", 1);
     }
     phase = "remote";
-    const resolved = await bounded(inFlight.track(ports.transport.resolve(peer)), Math.min(ports.limits.controlMs, remaining()));
+    const resolveMs = Math.min(ports.limits.controlMs, remaining());
+    const resolved = await bounded(inFlight.track(ports.transport.resolve(peer, sliced ? { timeoutMs: resolveMs } : undefined)), resolveMs);
     if (resolved.machineId !== peer.machineId || resolved.alias !== peer.alias || resolved.globalRoot !== peer.globalRoot) {
       throw new TransferRefused("Resolved peer identity changed", 1);
     }
@@ -507,9 +551,17 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
     reply = await send("manifest");
     result = finish(reply);
     if (result) return result;
-    const count = Math.min(256, Math.floor((ports.limits.replyBytes - 128) / 12));
+    const inventoryCount = bulk ? Math.max(1, Math.floor(ports.limits.hardBatchBytes / layout.chunkBytes)) : 256;
+    const count = Math.min(256, inventoryCount, Math.floor((ports.limits.replyBytes - 128) / 12));
     if (count < 1) throw new TransferRefused("Artifact reply limit is too small", 2);
-    for (let from = 0; from < manifest.chunks.length;) {
+    const savedPrefix = bulk ? history.findLast(row => row.action === "bulk-chunks")?.result.next : undefined;
+    if (savedPrefix !== undefined && (typeof savedPrefix !== "number" || !Number.isSafeInteger(savedPrefix) || savedPrefix < 0 || savedPrefix > manifest.chunks.length))
+      throw new TransferRefused("Invalid saved bulk chunk progress", 1);
+    const rememberPrefix = (next: number) => {
+      try { ports.journal.record(id, "bulk-chunks", { next }); }
+      catch { throw new TransferPending("Bulk chunk progress is pending reconciliation"); }
+    };
+    for (let from = savedPrefix ?? 0; from < manifest.chunks.length;) {
       reply = await send("missing", { from, count });
       result = finish(reply);
       if (result) return result;
@@ -520,28 +572,41 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
       }
       for (const index of reply.missing) {
         const chunk = manifest.chunks[index];
+        if (sliced && sent && sent + chunk.rawLength > ports.limits.hardBatchBytes) throw new TransferPending(BULK_SLICE_PENDING);
         privateOutgoingArtifact(ports.root, manifest.id);
         const bytes = readPrivate(sourceChunk(ports.root, manifest.id, index, chunk.sha256), chunk.rawLength);
         if (bytes.length !== chunk.rawLength || hash(bytes) !== chunk.sha256) throw new TransferRefused("Corrupt source artifact chunk", 1);
         for (let attempt = 0;; attempt++) {
           try { reply = await send("chunk", { index }, bytes); break; }
           catch (error) {
-            // Move transcript callers retry a busy receiver after we release the lease.
-            if (ports.movePriority && manifest.kind === "session" && error instanceof TransferPending && error.message === ARTIFACT_PEER_SLOT_BUSY)
+            // The move retries a busy receiver after we release the lease.
+            if (ports.movePriority && error instanceof TransferPending && error.message === ARTIFACT_PEER_SLOT_BUSY)
               throw error;
-            if (error instanceof TransferRefused || error instanceof MovePeerRefusal || peerFailureReason(error) || inFlight.busy() ||
+            if (sliced || error instanceof TransferRefused || error instanceof MovePeerRefusal || peerFailureReason(error) || inFlight.busy() ||
                 attempt >= ports.limits.retryDelaysMs.length) throw error;
             const delay = ports.limits.retryDelaysMs[attempt];
             if (!Number.isSafeInteger(delay) || delay < 0 || delay >= remaining()) throw new TransferPending("Artifact transfer deadline expired");
             await bounded(new Promise<void>(resolve => setTimeout(resolve, delay)), remaining());
           }
         }
+        sent += chunk.rawLength;
         result = finish(reply);
         if (result) return result;
       }
       from = end;
+      if (bulk) rememberPrefix(from);
     }
-    reply = await send("assemble");
+    if (bulk) {
+      releaseLease(); releaseLease = null;
+      sliceDeadline = deadline;
+    }
+    try { reply = await send("assemble"); }
+    catch (error) {
+      // A receiver can lose its staging while our journal still has the old acknowledgments.
+      if (!savedPrefix || !(error instanceof TransferRefused) || error.message !== "Missing artifact chunks") throw error;
+      rememberPrefix(0);
+      throw new TransferPending("Bulk artifact chunks need reconciliation");
+    }
     result = finish(reply);
     if (!result) throw new TransferPending("Artifact completion is unconfirmed");
     return result;
@@ -554,7 +619,7 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
     return outcome(phase === "input" ? 2 : phase === "source" ? 1 : 3,
       error instanceof Error ? error.message : "Artifact transfer failed", id);
   } finally {
-    inFlight.release(() => { try { releaseLease?.(); } finally { if (acquired) removeActivePeer(rootKey, peer.machineId); } });
+    releaseTransfer(inFlight, releaseLease, releaseArtifact, sliced);
   }
 }
 
@@ -562,13 +627,13 @@ export async function transferArtifact(peer: Peer, manifest: ArtifactManifest, p
 export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports: TransferPorts): Promise<Outcome<{ file: string }>> {
   let id = ports.operationId ?? "";
   let phase: "input" | "local" | "remote" = "input";
-  let acquired = false;
-  let rootKey = "";
-  let releaseLease: (() => void) | null = null;
+  let releaseLease: (() => void) | null = null, releaseArtifact: (() => void) | null = null;
   const inFlight = inFlightCalls();
-  let store: StagingStore | undefined;
+  let sliced = false, store: StagingStore | undefined;
   try {
     validateManifest(manifest, storedManifestLimits(manifest, ports.limits));
+    const bulk = manifest.kind === "bulk-batch";
+    sliced = bulk && !ports.movePriority;
     if (!isMachineId(peer.machineId) || !isAbsolute(peer.globalRoot) || !isAbsolute(ports.root) ||
         !Number.isSafeInteger(ports.limits.fileMs) || ports.limits.fileMs <= 0 ||
         !Number.isSafeInteger(ports.limits.transferMs) || ports.limits.transferMs <= 0 ||
@@ -596,38 +661,46 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
       catch { return outcome(3, "Committed artifact is unavailable; reconcile its receipt", id); }
       return outcome(0, "complete", id, expectedFile);
     }
-    rootKey = resolve(ports.root);
-    if (!ports.movePriority && !peerSlotAvailable(rootKey, peer.machineId, ports.limits.peerConcurrency)) {
-      return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
-    }
     phase = "local";
-    releaseLease = acquireTransferLease(rootKey, peer.machineId, ports.limits.peerConcurrency, ports.movePriority);
-    if (!releaseLease) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
-    if (!ports.movePriority) { addActivePeer(rootKey, peer.machineId); acquired = true; }
+    if (bulk) {
+      releaseArtifact = acquireBulkArtifactLease(ports.root, manifest.id);
+      if (!releaseArtifact) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
+    } else {
+      releaseLease = takePeer(ports.root, peer.machineId, ports);
+      if (!releaseLease) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
+    }
     phase = "remote";
     const resolveMs = Math.min(ports.limits.fileMs, Math.max(0, Math.floor(deadline - performance.now())));
     if (resolveMs <= 0) throw new TransferPending("Artifact transfer deadline expired");
-    const resolved = await bounded(inFlight.track(ports.transport.resolve(peer)), resolveMs);
+    const resolved = await bounded(inFlight.track(ports.transport.resolve(peer, sliced ? { timeoutMs: resolveMs } : undefined)), resolveMs);
     if (!resolved || resolved.machineId !== peer.machineId || resolved.alias !== peer.alias || resolved.globalRoot !== peer.globalRoot) {
       throw new TransferRefused("Peer identity changed or is unavailable", 1);
     }
     phase = "local";
     store = openStaging(ports.root, peer.machineId, storedManifestLimits(manifest, ports.limits));
     store.declare(manifest, id);
-    for (const index of store.missing(manifest)) {
+    const missing = store.missing(manifest);
+    if (bulk && missing.length) {
+      releaseLease = takePeer(ports.root, peer.machineId, ports);
+      if (!releaseLease) return outcome(3, ARTIFACT_PEER_SLOT_BUSY, id);
+    }
+    const sliceDeadline = sliced ? Math.min(deadline, performance.now() + ports.limits.fileMs) : deadline;
+    let received = 0;
+    for (const index of missing) {
       const chunk = manifest.chunks[index];
+      if (sliced && received && received + chunk.rawLength > ports.limits.hardBatchBytes) throw new TransferPending(BULK_SLICE_PENDING);
       const remoteFile = sourceChunk(join(resolved.globalRoot, "roam", "staging"), manifest.id, index, chunk.sha256);
       let bytes: Buffer | undefined;
       for (let attempt = 0; attempt <= ports.limits.retryDelaysMs.length; attempt++) {
-        const remaining = Math.floor(deadline - performance.now());
-        if (remaining <= 0) throw new TransferPending("Artifact transfer deadline expired");
+        const remaining = Math.floor(sliceDeadline - performance.now());
+        if (remaining <= 0) throw new TransferPending(sliced && received ? BULK_SLICE_PENDING : "Artifact transfer deadline expired");
         phase = "remote";
         try {
           bytes = await bounded(inFlight.track(ports.transport.read(resolved, remoteFile, { timeoutMs: Math.min(remaining, ports.limits.fileMs), maxBytes: chunk.rawLength })),
             Math.min(remaining, ports.limits.fileMs));
           break;
         } catch (error) {
-          if (peerFailureReason(error) || inFlight.busy() || attempt === ports.limits.retryDelaysMs.length) throw error;
+          if (sliced || peerFailureReason(error) || inFlight.busy() || attempt === ports.limits.retryDelaysMs.length) throw error;
           const delay = ports.limits.retryDelaysMs[attempt];
           if (deadline - performance.now() <= delay) throw new TransferPending("Artifact transfer deadline expired");
           await bounded(new Promise<void>(resolve => setTimeout(resolve, delay)), deadline - performance.now());
@@ -638,8 +711,10 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
         throw new TransferRefused("Corrupt or incomplete peer artifact chunk", 1);
       }
       store.receive(manifest, index, bytes);
+      received += chunk.rawLength;
     }
-    const file = store.assemble(manifest);
+    if (bulk && releaseLease) { releaseLease(); releaseLease = null; }
+    const file = bulk ? await store.assembleBulk(manifest) : store.assemble(manifest);
     if (file !== expectedFile) throw new Error("Unexpected reconstructed artifact path");
     if (performance.now() >= deadline) throw new TransferPending("Artifact transfer deadline expired");
     phase = "remote";
@@ -654,7 +729,7 @@ export async function pullArtifact(peer: Peer, manifest: ArtifactManifest, ports
       error instanceof Error ? error.message : "Artifact pull failed", id);
   } finally {
     try { store?.close(); } finally {
-      inFlight.release(() => { try { releaseLease?.(); } finally { if (acquired) removeActivePeer(rootKey, peer.machineId); } });
+      releaseTransfer(inFlight, releaseLease, releaseArtifact, sliced);
     }
   }
 }

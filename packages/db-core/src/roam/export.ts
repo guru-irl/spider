@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, openSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
@@ -131,41 +132,48 @@ export async function exportBatch(
 }
 
 /** Spool one coherent prefix without building the whole raw backlog in memory. */
-export function exportBulkRows(db: Db, request: ExportPosition & { cutoffBytes: number; maxBytes: number },
-  policy: ExportPolicy): Omit<BatchArtifact, "sha256"> | null {
+export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffBytes: number; maxBytes: number },
+  policy: ExportPolicy): Promise<Omit<BatchArtifact, "sha256"> | null> {
   assertExportPosition(db, request, policy);
   const { cutoffBytes, maxBytes } = request;
   if (!Number.isSafeInteger(cutoffBytes) || cutoffBytes < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > HARD_BULK_BYTES)
     throw new Error("Invalid roaming bulk export limits");
   if (cutoffBytes >= maxBytes) return null;
+  // Ledger rows are append-only. Later writers may add rows, but not to this prefix.
+  const { sender, header, end, headerBytes } = db.raw.transaction(() => {
+    const { head, sender, header } = openExport(db, request);
+    const end = Math.min(head, header.after + HARD_BULK_ROWS);
+    return { sender, header, end, headerBytes: encodedHeader({ ...header, through: end, count: end - header.after }).length };
+  }).deferred();
+  const statement = changeRows(db, sender.storeKey, "seq > ? AND seq <= ?");
+  let through = header.after, recordBytes = 0;
+  const step = db.raw.transaction(() => {
+    const lines: Buffer[] = [], caches = new Map<number, string>();
+    let last = through, bytes = 0, capped = false;
+    for (const row of statement.iterate(through, end) as IterableIterator<ChangeRow>) {
+      if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
+      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
+      if (headerBytes + recordBytes + bytes + line.length > maxBytes) { capped = true; break; }
+      if (lines.length && bytes + line.length > HARD_BATCH_BYTES) break;
+      if (cache !== null) caches.set(row.seq, cache);
+      lines.push(line); bytes += line.length; last = row.seq;
+      if (lines.length >= HARD_BULK_APPLY_ROWS) break;
+    }
+    if (!lines.length && !capped) throw new Error("Roaming change sequence has a gap");
+    flushWireCache(db, caches);
+    return { lines, bytes, last, capped };
+  });
+  const buffered: Buffer[] = [];
+  const bufferLimit = Math.min(cutoffBytes, HARD_BATCH_BYTES);
   let file: string | undefined, fd: number | undefined, keep = false;
   try {
-    const snapshot = db.raw.transaction(() => {
-      const { head, sender, header } = openExport(db, request);
-      const end = Math.min(head, header.after + HARD_BULK_ROWS);
-      // Reserve the largest header for this prefix. JSON permits the trailing spaces.
-      const headerBytes = encodedHeader({ ...header, through: end, count: end - header.after }).length;
-      const statement = changeRows(db, sender.storeKey, "seq > ? AND seq <= ?");
-      let through = header.after, recordBytes = 0, capped = false, exceedsCutoff = false;
-      while (through < end && !capped) {
-        const lines: Buffer[] = [], caches = new Map<number, string>();
-        let bytes = 0;
-        for (const row of statement.iterate(through, end) as IterableIterator<ChangeRow>) {
-          if (!Number.isSafeInteger(row.seq) || row.seq !== through + 1) throw new Error("Roaming change sequence has a gap");
-          const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
-          if (recordBytes + bytes + line.length > cutoffBytes) exceedsCutoff = true;
-          if (headerBytes + recordBytes + bytes + line.length > maxBytes) { capped = true; break; }
-          if (lines.length > 0 && bytes + line.length > HARD_BATCH_BYTES) break;
-          if (cache !== null) caches.set(row.seq, cache);
-          lines.push(line); bytes += line.length; through = row.seq;
-          if (lines.length >= HARD_BULK_APPLY_ROWS) break;
-        }
-        if ((through === end || capped) && !exceedsCutoff) return null;
-        if (!lines.length) {
-          if (!capped) throw new Error("Roaming change sequence has a gap");
-          break;
-        }
-        flushWireCache(db, caches);
+    while (through < end) {
+      const { lines, bytes, last, capped } = step.immediate();
+      through = last;
+      recordBytes += bytes;
+      if ((through === end || capped) && recordBytes <= cutoffBytes) return null;
+      if (fd === undefined && recordBytes <= bufferLimit) buffered.push(...lines);
+      else if (bytes) {
         if (fd === undefined) {
           const directory = join(dirname(resolve(db.raw.name)), ".roam-batches");
           privateBatchDirectory(directory);
@@ -174,21 +182,22 @@ export function exportBulkRows(db: Db, request: ExportPosition & { cutoffBytes: 
           file = candidate;
           fchmodSync(fd, 0o600);
           writeFileSync(fd, Buffer.alloc(headerBytes));
+          if (buffered.length) writeFileSync(fd, Buffer.concat(buffered.splice(0)));
         }
         writeFileSync(fd, Buffer.concat(lines, bytes));
-        recordBytes += bytes;
       }
-      if (!exceedsCutoff || fd === undefined || !file) return null;
-      const final = { ...header, through, count: through - header.after };
-      // Pad in bytes, not code units. Store keys can contain non-ASCII text.
-      const first = Buffer.alloc(headerBytes, 32);
-      first.write(JSON.stringify(final));
-      first[headerBytes - 1] = 10;
-      if (writeSync(fd, first, 0, first.length, 0) !== first.length) throw new Error("Incomplete roaming bulk header write");
-      return { header: final, file, byteLength: headerBytes + recordBytes };
-    }).immediate();
-    keep = snapshot !== null;
-    return snapshot;
+      if (capped || through === end) break;
+      await setImmediate();
+    }
+    if (fd === undefined || !file) return null;
+    const final = { ...header, through, count: through - header.after };
+    // JSON permits trailing spaces. Pad in bytes because store keys may contain non-ASCII text.
+    const first = Buffer.alloc(headerBytes, 32);
+    first.write(JSON.stringify(final));
+    first[headerBytes - 1] = 10;
+    if (writeSync(fd, first, 0, first.length, 0) !== first.length) throw new Error("Incomplete roaming bulk header write");
+    keep = true;
+    return { header: final, file, byteLength: headerBytes + recordBytes };
   } finally {
     try { if (fd !== undefined) closeSync(fd); }
     finally { if (!keep && file) unlinkSync(file); }

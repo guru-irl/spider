@@ -34,11 +34,20 @@ export function compareHlc(a: Hlc, b: Hlc): -1 | 0 | 1 {
     order(Buffer.compare(Buffer.from(a.stream), Buffer.from(b.stream)), 0);
 }
 
+export class FutureRoamingClockError extends Error {
+  readonly retryable = true;
+  constructor() { super("Remote roaming clock exceeds future skew limit"); }
+}
+
+export function assertClockWithinSkew(ms: number, now: number): void {
+  if (ms > now && ms - now > MAX_SKEW_MS) throw new FutureRoamingClockError();
+}
+
 export function observeHlc(local: Hlc, remote: Hlc, now: number): Hlc {
   assertHlc(local);
   assertHlc(remote);
   if (!nonnegativeInteger(now)) throw new Error("Invalid roaming wall clock");
-  if (remote.ms > now && remote.ms - now > MAX_SKEW_MS) throw new Error("Remote roaming clock exceeds future skew limit");
+  assertClockWithinSkew(remote.ms, now);
   const ms = Math.max(local.ms, remote.ms, now);
   let count = 0;
   if (local.ms === ms && remote.ms === ms) count = Math.max(local.count, remote.count) + 1;

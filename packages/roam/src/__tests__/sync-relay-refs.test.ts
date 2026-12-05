@@ -17,16 +17,16 @@ function fixture() {
   const remote = f.remotes.get(BOX)!;
   const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport,
     journal: f.journal, clock: f.clock, stores: f.stores });
-  function oldInventory() {
+  function hideCapabilities({ bulk = true } = {}) {
     f.replyHook((_peer, op, bytes) => {
       if (op.kind !== "inventory" && op.kind !== "cursor") return bytes;
       const reply = JSON.parse(bytes.toString());
       delete reply.value.relayRefsV1;
-      delete reply.value.bulkStoreV1;
+      if (bulk) delete reply.value.bulkStoreV1;
       return Buffer.from(JSON.stringify(reply));
     });
   }
-  return { f, remote, sync, oldInventory };
+  return { f, remote, sync, hideCapabilities };
 }
 
 it("requests body-less echoes only when the box advertises support", async () => {
@@ -49,8 +49,8 @@ it("requests body-less echoes only when the box advertises support", async () =>
 });
 
 it("syncs with an old box that rejects unknown export arguments", async () => {
-  const { f, remote, sync, oldInventory } = fixture();
-  oldInventory();
+  const { f, remote, sync, hideCapabilities } = fixture();
+  hideCapabilities();
   f.hook((_peer, op) => {
     if (op.kind === "export") expect(Object.keys(op.args).sort()).toEqual(["after", "batchId", "storeKey", "targetBytes"]);
   });
@@ -70,24 +70,48 @@ it("serves the old hub's exact bytes without a capability in its request", async
   expect(reply).toMatchObject({ code: 0, value: { header: legacy.header, artifact: { sha256: legacy.sha256, byteLength: legacy.byteLength } } });
 });
 
-it.each([false, true])("keeps the original export arguments after interruption (capability=%s)", async advertised => {
-  const { f, remote, sync, oldInventory } = fixture();
+it.each([false, true])("keeps the original export arguments after interruption (relay references=%s)", async advertised => {
+  const { f, remote, sync, hideCapabilities } = fixture();
   addMemory(remote.global.db, "global", { category: "insight", content: "Box note" });
-  if (!advertised) oldInventory();
+  if (!advertised) hideCapabilities({ bulk: false });
   f.hook((_peer, op) => {
     if (op.kind === "export" && op.args.storeKey === "global") throw new Error("fixture interrupted export");
   });
   expect((await sync.sync()).some(row => row.code === 3)).toBe(true);
   const first = f.calls.find(({ operation }) => operation.kind === "export" && operation.args.storeKey === "global")!.operation;
   f.hook(null);
-  if (advertised) oldInventory();
+  if (advertised) hideCapabilities({ bulk: false });
   else f.replyHook(null);
   const next = f.calls.length;
   expect((await sync.sync()).filter(row => row.code !== 0)).toEqual([]);
   const retry = f.calls.slice(next).find(({ operation }) => operation.id === first.id)!.operation;
   expect(retry.args).toEqual(first.args);
   expect(first.args.relayRefsV1).toBe(advertised ? true : undefined);
+  expect(first.args.bulkStoreV1).toEqual(expect.any(Number));
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(1);
+});
+
+it("uses a fresh legacy export when both offers disappear before export delivery", async () => {
+  const { f, remote, sync, hideCapabilities } = fixture();
+  const note = addMemory(remote.global.db, "global", { category: "insight", content: "Box note" });
+  f.hook((_peer, op) => {
+    if (op.kind === "export" && op.args.storeKey === "global") throw new Error("fixture interrupted export");
+  });
+  expect(await sync.sync()).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const first = f.calls.find(({ operation }) => operation.kind === "export" && operation.args.storeKey === "global")!.operation;
+  expect(first.args).toMatchObject({ after: 0, relayRefsV1: true, bulkStoreV1: expect.any(Number) });
+  expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(0);
+  hideCapabilities();
+  f.hook((_peer, op) => {
+    if (op.kind === "export") expect(Object.keys(op.args).sort()).toEqual(["after", "batchId", "storeKey", "targetBytes"]);
+  });
+  const next = f.calls.length;
+  expect((await sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  const fresh = f.calls.slice(next).find(({ operation }) => operation.kind === "export" && operation.args.storeKey === "global")!.operation;
+  expect(fresh.id).not.toBe(first.id);
+  expect(fresh.args).toMatchObject({ after: 0, batchId: fresh.id });
+  expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(1);
+  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([note.uuid]);
 });
 
 it.each([false, true])("retries a missing proof with a fresh legacy export (release interrupted=%s)", async interrupted => {

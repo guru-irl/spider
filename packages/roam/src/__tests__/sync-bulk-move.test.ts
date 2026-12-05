@@ -1,4 +1,6 @@
-import { expect, it } from "vitest";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { contextRelocateFixture, destination, id, mac } from "./fixtures/stopped-relocate";
 
 it("accepts one bulk artifact for the authorized move store", async () => {
@@ -39,4 +41,30 @@ it("accepts one bulk artifact for the authorized move store", async () => {
     expect(repo.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(mac)).toBe(1);
   });
   expect(f.launches).toEqual([]);
+});
+
+it("reserves bulk export space above the free-space floor on a move source", async () => {
+  const f = await contextRelocateFixture({ stopped: true });
+  expect(await f.relocate()).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped" } } });
+  f.writeBoxMemory();
+  f.config.limits.bulkMaxBytes = 64 * 1024 * 1024;
+  let checkingExport = false;
+  const MiB = 1024n ** 2n;
+  const statfs = fs.statfsSync;
+  const spy = vi.spyOn(fs, "statfsSync").mockImplementation(((path, options) => {
+    if (checkingExport && path === f.box.root && options?.bigint) return { bavail: (2048n + 64n) * MiB, bsize: 1n };
+    return statfs(path, options);
+  }) as typeof fs.statfsSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const exports: unknown[] = [];
+  f.hooks(async (request, run) => {
+    if (request.kind !== "data" || !request.move || request.operation.kind !== "export" || !request.operation.args.bulkStoreV1) return run();
+    checkingExport = true;
+    try { const reply = await run(); exports.push(reply); return reply; }
+    finally { checkingExport = false; }
+  });
+  const returned = await f.relocate(mac);
+  expect(exports).toEqual([expect.objectContaining({ ok: false, refusal: expect.objectContaining({ code: "source-space-low" }) })]);
+  expect(returned).toMatchObject({ ok: false, step: "pull-source", refusal: { code: "source-space-low" } });
 });

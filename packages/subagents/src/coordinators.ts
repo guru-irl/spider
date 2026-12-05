@@ -27,12 +27,22 @@ export interface SessionCoordinators {
 // Module-scoped registry — one extension activation owns it. The ONLY cross-build state is the
 // versioned child registry in child-registry.ts (live child handles that survive /reload).
 const registry = new Map<string, SessionCoordinators>();
+const childRevisions = new WeakMap<SessionCoordinators, number>();
+let nextChildRevision = 0;
+const childChanged = (coordinators: SessionCoordinators): void => { childRevisions.set(coordinators, ++nextChildRevision); };
+
+/** Changes when this session adds, replaces or removes a live child handle. */
+export function childRegistryRevision(sessionId: string): number {
+  const coordinators = registry.get(sessionId);
+  return coordinators ? childRevisions.get(coordinators) ?? 0 : 0;
+}
 
 export function getCoordinators(sessionId: string, make: () => SessionCoordinators): SessionCoordinators {
   let c = registry.get(sessionId);
   if (!c) {
     c = make();
     c.children ??= new Map();
+    if (c.children.size) childChanged(c);
     registry.set(sessionId, c);
     return c;
   }
@@ -88,6 +98,7 @@ export function registerChild(sessionId: string, runId: string, handle: ChildHan
   const c = slot(sessionId);
   handle.lastEventAt = Date.now();
   c.children.set(runId, handle);
+  childChanged(c);
   c.childStatusCleanup ??= bus.on(event => {
     if (event.sessionId !== sessionId || !event.runId) return;
     const child = c.children.get(event.runId);
@@ -102,7 +113,7 @@ export function registerChild(sessionId: string, runId: string, handle: ChildHan
 
 export function unregisterChild(sessionId: string, runId: string): void {
   const c = registry.get(sessionId);
-  c?.children?.delete(runId);
+  if (c?.children?.delete(runId)) childChanged(c);
   if (c && c.children.size === 0) {
     c.childStatusCleanup?.();
     c.childStatusCleanup = undefined;
@@ -154,7 +165,7 @@ export function teardownCoordinators(sessionId: string): void {
   // Kill children FIRST: the tailer is what surfaces their final events, and a
   // stopped tailer would swallow them.
   for (const [runId, h] of c.children ?? []) { try { h.kill(shutdownReason("quit")); } catch {} releaseShared(runId); }
-  c.children?.clear();
+  if (c.children?.size) { c.children.clear(); childChanged(c); }
   c.childStatusCleanup?.();
   c.childStatusCleanup = undefined;
   try { c.tailer?.stop(); } catch {}
@@ -209,7 +220,7 @@ export async function teardownSessionAsync(sessionId: string, opts: TeardownAsyn
   await disposeSessionRegistries(sessionId, reason, { exclude: killed, strict: true });
   for (const runId of killed) releaseShared(runId);
   if (c) {
-    c.children?.clear();
+    if (c.children?.size) { c.children.clear(); childChanged(c); }
     c.childStatusCleanup?.();
     c.childStatusCleanup = undefined;
     try { c.tailer?.stop(); } catch {}
@@ -274,7 +285,7 @@ export async function detachForReload(sessionId: string, opts: DetachForReloadOp
       try { c.tailer?.stop(); } catch {}
       for (const p of c.pipelines.splice(0)) { try { (p as { abandonForReload?: () => void }).abandonForReload?.() ?? p.dispose(); } catch {} }
       try { c.escalationNotifierCleanup?.(); } catch {}
-      c.children?.clear();
+      if (c.children?.size) { c.children.clear(); childChanged(c); }
       c.childStatusCleanup?.();
       c.childStatusCleanup = undefined;
       try { c.adoptionCleanup?.(); } catch {}

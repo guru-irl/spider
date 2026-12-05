@@ -40,13 +40,13 @@ export function createMemoryReviewDbs(): MemoryReviewDbs {
   };
 }
 
-export function openApprovalSnapshot(owner: { cwd: string; sessionId: string }): { global: Db; repo: { db: Db; repoKey: string } | null } {
+export function openApprovalSnapshot(owner: { cwd: string; sessionId: string }): { global: Db; repo: { db: Db; repoKey: string } | null; repoPath: string | null } {
   const project = resolveSessionRunProject(owner.cwd, owner.sessionId, "read-only");
   const global = openGlobalReadOnly();
   if (!global) throw new Error("Global memory database is unavailable");
   try {
     const db = project.repoKey ? openRepoReadOnly(project) : undefined;
-    return { global, repo: db ? { db, repoKey: project.repoKey! } : null };
+    return { global, repo: db ? { db, repoKey: project.repoKey! } : null, repoPath: project.repoKey ? project.repoDbPath : null };
   } catch (error) { global.close(); throw error; }
 }
 

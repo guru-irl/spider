@@ -71,12 +71,13 @@ export async function atomicPrivateWrite(path: string, text: string): Promise<vo
   } finally { await file.close(); await rm(temporary, { force: true }); }
 }
 interface Published {
-  stamp: string; generation: string; lifecycle: SessionFeed['lifecycle']; contentHash?: string;
+  stamp: string; generation: string; lifecycle: SessionFeed['lifecycle']; contentHash?: string; receipt?: symbol;
   heartbeat?: { at: number; stamp: string };
 }
 const published = new Map<string, Published>();
 const heartbeats = new Map<string, Promise<void>>();
-const feedWrites = new Map<string, { latest?: SessionFeed; pending: Promise<void> }>();
+interface FeedWrites { latest?: SessionFeed; pending: Promise<void>; completed?: { feed: SessionFeed; receipt?: symbol } }
+const feedWrites = new Map<string, FeedWrites>();
 const cacheKey = (root: string, sessionId: string) => `${resolve(root)}\0${sessionId}`;
 const stamp = (info: Stats) => [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs, info.mode, info.uid, info.nlink].join(':');
 async function privateMetadata(file: string, maxBytes: number): Promise<Stats> {
@@ -119,6 +120,19 @@ export function publishSessionHeartbeat(root: string, owner: Pick<Owner, 'sessio
   if (sessionFeedWritePending(root, owner)) return Promise.resolve();
   return publishHeartbeat(root, owner, updatedAt);
 }
+/** Caller must prove equal content and pass the receipt for its last successful publication. */
+export async function publishUnchangedSessionFeed(root: string, owner: Pick<Owner, 'sessionId' | 'generation'>, updatedAt: number, receipt: symbol | undefined): Promise<boolean> {
+  if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) throw feedError('invalid-heartbeat');
+  const key = cacheKey(root, owner.sessionId), known = published.get(key);
+  if (!receipt || known?.receipt !== receipt || known.generation !== owner.generation || known.lifecycle !== 'live' || sessionFeedWritePending(root, owner)) return false;
+  const file = join(root, 'sessions', owner.sessionId, 'session.json');
+  return withFeedWriterLock(root, owner.sessionId, async () => {
+    if (published.get(key) !== known || sessionFeedWritePending(root, owner) || !await unchanged(file, known.stamp, MAX_FEED_BYTES)) return false;
+    await ensureFeedWriter(root, owner);
+    await writeHeartbeat(root, owner, updatedAt, known);
+    return true;
+  });
+}
 function publishHeartbeat(root: string, owner: Pick<Owner, 'sessionId' | 'generation'>, updatedAt: number): Promise<void> {
   const key = cacheKey(root, owner.sessionId), taskKey = `${key}\0${owner.generation}`;
   const pending = heartbeats.get(taskKey); if (pending) return pending;
@@ -152,22 +166,28 @@ function boundedNotifications(notices: SessionFeed['notifications']): SessionFee
   }
   return result;
 }
-/** Publications of one generation share a drain and retain only the latest queued state. */
-export function publishSessionFeed(root: string, feed: SessionFeed): Promise<void> {
+function enqueueSessionFeed(root: string, feed: SessionFeed): FeedWrites {
   const key = `${cacheKey(root, feed.sessionId)}\0${feed.generation}`, previous = feedWrites.get(key);
-  if (previous) { previous.latest = feed; return previous.pending; }
-  const state: { latest?: SessionFeed; pending: Promise<void> } = { latest: feed, pending: Promise.resolve() };
+  if (previous) { previous.latest = feed; return previous; }
+  const state: FeedWrites = { latest: feed, pending: Promise.resolve() };
   state.pending = Promise.resolve().then(async () => {
     try {
       while (state.latest) {
         const next = state.latest; state.latest = undefined;
-        await writeSessionFeed(root, next);
+        state.completed = { feed: next, receipt: await writeSessionFeed(root, next) };
       }
     } finally { feedWrites.delete(key); }
   });
-  feedWrites.set(key, state); return state.pending;
+  feedWrites.set(key, state); return state;
 }
-async function writeSessionFeed(root: string, feed: SessionFeed): Promise<void> {
+/** Publications of one generation share a drain and retain only the latest queued state. */
+export function publishSessionFeed(root: string, feed: SessionFeed, onReceipt?: (receipt: symbol | undefined) => void): Promise<void> {
+  const state = enqueueSessionFeed(root, feed);
+  if (!onReceipt) return state.pending;
+  // A coalesced-away snapshot has no receipt and cannot use the unchanged path.
+  return state.pending.then(() => { onReceipt(state.completed?.feed === feed ? state.completed.receipt : undefined); });
+}
+async function writeSessionFeed(root: string, feed: SessionFeed): Promise<symbol | undefined> {
   const truncated: SessionFeed['errors'] = [];
   if (feed.approvals.length > MAX_ROWS) truncated.push({ source: 'approvals', message: 'Memory review list truncated.' });
   if (feed.triggers.length > MAX_ROWS) truncated.push({ source: 'triggers', message: 'Trigger list truncated.' });
@@ -200,19 +220,21 @@ async function writeSessionFeed(root: string, feed: SessionFeed): Promise<void> 
   const contentHash = createHash('sha256').update(JSON.stringify({ ...bounded, revision: 0, updatedAt: 0 })).digest('hex');
   const known = published.get(key);
   if (feed.lifecycle === 'live' && known?.generation === feed.generation && known.lifecycle === 'live' && known.contentHash === contentHash && await unchanged(file, known.stamp, MAX_FEED_BYTES)) {
-    await publishHeartbeat(root, feed, feed.updatedAt); return;
+    await publishHeartbeat(root, feed, feed.updatedAt); return known.receipt;
   }
+  let receipt: symbol | undefined;
   await withFeedWriterLock(root, feed.sessionId, async () => {
     await ensureFeedWriter(root, feed);
     await atomicPrivateWrite(file, text);
     const previous = published.get(key);
-    const value: Published = { stamp: stamp(await privateMetadata(file, MAX_FEED_BYTES)), contentHash, generation: feed.generation, lifecycle: feed.lifecycle,
+    const value: Published = { stamp: stamp(await privateMetadata(file, MAX_FEED_BYTES)), contentHash, generation: feed.generation, lifecycle: feed.lifecycle, receipt: Symbol('feed-publication'),
       ...(previous?.generation === feed.generation && previous.heartbeat ? { heartbeat: previous.heartbeat } : {}) };
-    remember(key, value);
+    remember(key, value); receipt = value.receipt;
     if (feed.lifecycle === 'live') await writeHeartbeat(root, feed, feed.updatedAt, value);
     else { await rejectSymlinks(join(dirname(file), 'heartbeat.json')); await rm(join(dirname(file), 'heartbeat.json'), { force: true }); }
   });
-  if (feed.lifecycle === 'closed') await releaseFeedWriter(root, feed);
+  if (feed.lifecycle === 'closed') { await releaseFeedWriter(root, feed); return undefined; }
+  return receipt;
 }
 export interface FeedRetentionOptions { now: number; completedHours: number; maxEntries?: number; excludeSessionId?: string }
 export async function sweepSessionFeeds(root: string, options: FeedRetentionOptions): Promise<{ examined: number; removed: number }> {

@@ -8,7 +8,8 @@ const SYSTEM = `You are the memory/todo digest for an autonomous coding agent's 
 Review the run activity below (subagent runs, their tool-result events, and bounded
 tracked tool activity from the session itself) and surface:
 - zero memory candidates by default; only a verified durable fact that changes future sessions (category one of: preference, convention, tool-quirk, failure, correction, insight). Never treat run counts, status, task progress, or a one-off tool result as durable memory.
-- follow-up todos surfaced by the subagent activity (things left undone or worth doing next)
+- actionable follow-up todos that say what to do, where the work belongs, and why it is needed.
+  Do not propose work that the runs or tracked activity show is already under way, or record progress or completed work as a todo.
 For each memory candidate supply scope (global only when true in every repo, else repo), justification (durability, utility to other agents, and scope), and evidence (current file:line or command output). Do not invent evidence.
 Respond with a JSON object: { "memory": [{ "category": string, "content": string, "scope": "global" | "repo", "justification": string, "evidence": string }], "todos": [{ "text": string }], "skills": [] }.
 If there is nothing worth recording, respond with "Nothing to save."`;

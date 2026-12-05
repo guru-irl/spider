@@ -11,6 +11,18 @@ const bundle: DigestBundle = {
 const fakeModel = (json: object): DigestModel => ({ complete: async () => JSON.stringify(json) });
 
 describe("runMemoryTodoPass", () => {
+  it("asks for actionable follow-ups and includes current activity", async () => {
+    await runMemoryTodoPass({ ...bundle, events: [
+      { id: 2, ts: 2, phase: "before", tool: "bash", description: "Checking the manifest" },
+    ] }, { complete: async (system, messages) => {
+      expect(messages[0].content).toContain("status=done");
+      expect(messages[0].content).toContain("tracked before tool=bash: Checking the manifest");
+      expect(system).toMatch(/actionable follow-up/i);
+      expect(system).toMatch(/what.+where.+why/is);
+      expect(system).toMatch(/do not.+already under way/is);
+      return "Nothing to save.";
+    } });
+  });
   it("captures a durable tool-quirk + a follow-up todo", async () => {
     const r = await runMemoryTodoPass(bundle, fakeModel({
       memory: [{ category: "tool-quirk", content: "vitest needs --run in CI", scope: "repo", justification: "CI behavior affecting future test runs", evidence: "src/ci.ts:4" }],

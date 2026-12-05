@@ -17,7 +17,7 @@ import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import { isAbsolute, join, resolve } from "node:path";
 import { lockParticipant, lockParticipantId, type ParticipantLockOptions } from "../herdr/participant-lock.js";
 import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./activation.js";
-import { AUTO_RELOAD_ARG } from "../auto-reload.js";
+import { AUTO_RELOAD_ARG } from "../auto-reload-arg.js";
 import { productionParticipantAdmission, type ParticipantAdmissionHooks } from "./readiness.js";
 import { lstatSync } from "node:fs";
 import { participantCaptureReady } from "@spider/roam/production-supervisor";

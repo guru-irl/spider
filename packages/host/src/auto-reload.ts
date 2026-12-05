@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { paths } from "@spider/db-core";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
+import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
 import type { InteractiveReloadActivity } from "./reload-activity.js";
 
@@ -13,8 +14,6 @@ export interface ReloadActivity extends InteractiveReloadActivity {
   promptOpen(): boolean;
   promptDepth(): number;
 }
-
-export const AUTO_RELOAD_ARG = "--spider-auto=";
 
 function buildKey(identity: Readonly<BuildIdentity>): string {
   return `${identity.sha}${identity.dirty ? "-dirty" : ""}@${identity.builtAt} v${identity.version}`;

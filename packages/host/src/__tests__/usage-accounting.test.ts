@@ -1,5 +1,5 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -11,6 +11,8 @@ import { resetSharedRegistryForTests } from "../../../subagents/src/child-regist
 import { UsageAccounting } from "../usage-accounting";
 import spiderExtension from "../extension";
 import { controlConfig } from "../control";
+import { windowedHistory } from "./fixtures/windowed-session.js";
+import { testScratchPath } from "./testutil.js";
 
 const projectResolutions = vi.hoisted(() => vi.fn());
 vi.mock("@spider/db-core", async original => {
@@ -45,12 +47,21 @@ function setup(cwd: string, fallback = false, response?: () => Promise<any>, pri
 }
 const entries = (session: SessionManager) => session.getEntries().filter(e => e.type === "usage");
 
+function usageLookupDb() {
+  const cwd = mkdtempSync(testScratchPath("usage-lookup-"));
+  let db: Db | undefined;
+  onTestFinished(() => { db?.close(); rmSync(cwd, { recursive: true, force: true }); });
+  db = openDbAt(join(cwd, "accounting.db"), "project");
+  return { cwd, db };
+}
+
 it("retries a partially appended run without writing an already reported model twice", () => {
-  const cwd = root(), db = openDbAt(join(cwd, "retry.db"), "project"); dbs.push(db);
+  const { cwd, db } = usageLookupDb();
   const session = SessionManager.inMemory(cwd), accounting = new UsageAccounting(); accounting.activate({ sessionManager: session });
   const runs = new RunStore(db), { id } = runs.create({ sessionId: session.getSessionId(), agent: "worker" });
   for (const model of ["one", "two"]) recordRunUsage(db, id, { provider: "fixture", model, usage });
   runs.finish(id, { status: "done" });
+  const getEntries = vi.spyOn(session, "getEntries");
   const append = session.appendUsage.bind(session); let reject = true;
   vi.spyOn(session, "appendUsage").mockImplementation((kind, provider, model, data, note) => {
     if (model === "two" && reject) { reject = false; throw Error("fixture append failure"); }
@@ -58,8 +69,49 @@ it("retries a partially appended run without writing an already reported model t
   });
   expect(() => accounting.reportRun(db, runs.get(id)!)).toThrow("fixture append failure");
   accounting.reportRun(db, runs.get(id)!);
+  expect(getEntries).toHaveBeenCalledTimes(4); // One complete stock read per model, on each attempt.
   expect(entries(session).map(e => e.model)).toEqual(["one", "two"]);
   expect(db.prepare("SELECT COUNT(*) n FROM run_events WHERE type='spider_usage_reported'").get()).toEqual({ n: 1 });
+});
+
+it.each(["readable", "cold read fails", "incomplete API"] as const)("dedupes a windowed run's abandoned-branch usage note (%s)", state => {
+  const { cwd, db } = usageLookupDb();
+  const session = SessionManager.inMemory(cwd), accounting = new UsageAccounting();
+  const runs = new RunStore(db), { id } = runs.create({ sessionId: session.getSessionId(), agent: "worker" });
+  for (const model of ["one", "two"]) recordRunUsage(db, id, { provider: "fixture", model, usage });
+  runs.finish(id, { status: "done" });
+  const rootId = session.appendMessage({ role: "user", content: "Start", timestamp: 0 });
+  session.appendUsage("subagent", "fixture", "one", usage, `worker (${id})`);
+  session.branch(rootId);
+  session.appendCustomEntry("fixture", "selected branch");
+
+  const rawRows = session.getEntries.bind(session);
+  const history = windowedHistory(rawRows, session.getLeafId.bind(session));
+  const getEntries = vi.spyOn(session, "getEntries");
+  const getBranch = vi.spyOn(session, "getBranch");
+  let unreadable = state === "cold read fails";
+  const iterateHistory = vi.fn<typeof history.iterateHistory>(query => unreadable ? {
+    // This is a cold-file read error, not a provider transport failure.
+    *[Symbol.iterator]() { throw Error("cold usage note unreadable"); },
+  } : history.iterateHistory(query));
+  const usageModels = () => rawRows().flatMap(entry => entry.type === "usage" ? [entry.model] : []);
+  const marker = () => db.prepare("SELECT COUNT(*) n FROM run_events WHERE type='spider_usage_reported'").get();
+  if (state === "incomplete API") Object.assign(session, { iterateHistory });
+  else Object.assign(session, history, { iterateHistory });
+  accounting.activate({ sessionManager: session });
+  accounting.reportRun(db, runs.get(id)!);
+  if (state !== "readable") {
+    expect(marker()).toEqual({ n: 0 });
+    expect(usageModels()).toEqual(["one"]);
+    unreadable = false;
+    Object.assign(session, history, { iterateHistory });
+    accounting.reportRun(db, runs.get(id)!);
+  }
+  expect(marker()).toEqual({ n: 1 });
+  expect(usageModels()).toEqual(["one", "two"]);
+  expect(iterateHistory).toHaveBeenCalledWith({ select: [{ type: "usage" }] });
+  expect(getEntries).not.toHaveBeenCalled();
+  expect(getBranch).not.toHaveBeenCalled();
 });
 
 it("does not revive a captured auxiliary sink when the same session reactivates after shutdown", () => {

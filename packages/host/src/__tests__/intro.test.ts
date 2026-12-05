@@ -12,6 +12,9 @@ import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { 
 
 import { readIntroStats, registerIntro } from "../intro/index.js";
 import { resourcesDocument } from "../intro/resources.js";
+import { countVisitCompactions } from "../intro/stats.js";
+import { readVisitUsage } from "../intro/visit-usage.js";
+import { billedAssistant, billingTime, windowedHistory } from "./fixtures/windowed-session.js";
 const theme: IntroTheme = {
   fg: (_role, text) => text, bold: text => text, style: text => text,
   colors: { customMessageBg: parseColor("#202022") },
@@ -61,6 +64,74 @@ it("shows zero for a fresh session and unknown DB counts for a resumed session w
     runs: { total: 0, active: 0 }, todos: 0 });
   addTurn(session, "Previously started");
   expect(readIntroStats(session, now)).toMatchObject({ turns: 1, runs: undefined, todos: undefined });
+});
+
+function visitHistory() {
+  const session = SessionManager.inMemory(temporaryCwd());
+  const first = addTurn(session, "Before this visit");
+  const oldCompaction = session.appendCompaction("Earlier summary", first, 20);
+  const older = billedAssistant("older", oldCompaction, 100_000).message;
+  session.appendMessage(older);
+  const oldTime = "2026-10-03T12:00:00.000Z";
+  const previousRows = session.getEntries();
+  for (const row of previousRows) row.timestamp = oldTime;
+  const sibling = billedAssistant("sibling", null, 10_000, "virtual-selection", "claude-opus-5-5").message;
+  session.appendMessage(sibling);
+  const abandoned = addTurn(session, "Abandoned line");
+  session.appendCompaction("Summary made on the abandoned path", abandoned, 10);
+  session.branch(oldCompaction);
+  addTurn(session, "Current line");
+  const current = billedAssistant("current", null, 20_000, "unpriced").message;
+  session.appendMessage(current);
+  for (const row of session.getEntries().slice(previousRows.length)) row.timestamp = billingTime;
+  return session;
+}
+
+it.each(["stock", "windowed"] as const)("reads intro and visit stats at their original history scopes (%s)", mode => {
+  const session = visitHistory();
+  const history = windowedHistory(session.getEntries.bind(session), session.getLeafId.bind(session));
+  const getBranch = vi.spyOn(session, "getBranch");
+  const getEntries = vi.spyOn(session, "getEntries");
+  const iterateHistory = vi.fn(history.iterateHistory);
+  if (mode === "windowed") Object.assign(session, history, { iterateHistory });
+  const now = Date.parse(session.getHeader()!.timestamp) + 5000;
+  const since = Date.parse(billingTime);
+  expect(readIntroStats(session, now)).toEqual({ compactions: 1, turns: 2, ageMs: 5000, runs: undefined, todos: undefined });
+  expect(countVisitCompactions(session, since)).toBe(1);
+  expect(readVisitUsage(session, since)).toMatchObject({ calls: 2, credits: 4, unpricedCalls: 1, input: 30_000, output: 0 });
+  expect(getBranch).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+  expect(getEntries).toHaveBeenCalledTimes(mode === "stock" ? 2 : 0);
+  expect(iterateHistory).not.toHaveBeenCalled();
+});
+
+it("does not infer an empty branch when the windowed metadata snapshot is unreadable", () => {
+  const session = visitHistory();
+  const history = windowedHistory(session.getEntries.bind(session), session.getLeafId.bind(session));
+  const getBranch = vi.spyOn(session, "getBranch");
+  const getEntries = vi.spyOn(session, "getEntries");
+  Object.assign(session, history, { iterateHistoryMetadata: () => ({
+    *[Symbol.iterator]() { throw Error("history snapshot is stale"); },
+  }) });
+  expect(() => readIntroStats(session, Date.parse(billingTime))).toThrow("Session history is unavailable");
+  expect(() => countVisitCompactions(session, Date.parse(billingTime))).toThrow("Session history is unavailable");
+  expect(readVisitUsage(session, Date.parse(billingTime))).toBeUndefined();
+  expect(getBranch).not.toHaveBeenCalled();
+  expect(getEntries).not.toHaveBeenCalled();
+});
+
+it.each(["stock", "windowed"] as const)("does not report a partial visit with an assistant missing billing facts (%s)", mode => {
+  const session = visitHistory();
+  const rawRows = session.getEntries.bind(session);
+  const last = rawRows().at(-1);
+  if (last?.type !== "message" || last.message.role !== "assistant") throw Error("Expected an assistant row");
+  // Old or hand-edited Pi rows may lack usage. rv34 omits them from billing
+  // facts but still indexes their role in metadata.
+  Reflect.deleteProperty(last.message, "usage");
+  const history = windowedHistory(rawRows, session.getLeafId.bind(session));
+  const getEntries = vi.spyOn(session, "getEntries");
+  if (mode === "windowed") Object.assign(session, history);
+  expect(readVisitUsage(session, Date.parse(billingTime))).toBeUndefined();
+  expect(getEntries).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
 });
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;

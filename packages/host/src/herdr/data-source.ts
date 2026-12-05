@@ -286,18 +286,18 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       try {
         const global = replaceWatch(cache.global, opened.global);
         cache.global = global.watch; globalReplaced = global.replaced;
+        if (globalReplaced) cache.globalApprovals = undefined;
         repoKeyChanged = cache.repoKey !== opened.repo?.repoKey;
         if (opened.repo) {
           const repo = replaceWatch(cache.repo, opened.repo.db);
           cache.repo = repo.watch; cache.repoKey = opened.repo.repoKey; repoReplaced = repo.replaced;
+          if (repoReplaced) cache.repoApprovals = undefined;
         } else {
           if (cache.repo && cache.repo.db.raw !== cache.global.db.raw) closeDb(cache.repo.db);
           repoReplaced = !!cache.repo; cache.repo = undefined; cache.repoKey = undefined; cache.repoApprovals = undefined;
         }
         cache.repoPath = opened.repoPath;
         cache.repoPathStamp = typeof opened.repoPath === 'string' ? fileIdentity(opened.repoPath) : '';
-        if (globalReplaced) cache.globalApprovals = undefined;
-        if (repoReplaced) cache.repoApprovals = undefined;
       } catch (error) {
         if (opened.global.raw !== cache.global?.db.raw) closeDb(opened.global);
         if (opened.repo && opened.repo.db.raw !== cache.repo?.db.raw && opened.repo.db.raw !== cache.global?.db.raw) closeDb(opened.repo.db);

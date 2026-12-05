@@ -174,7 +174,7 @@ export function registerAutoReload(
     attempted: Set<string>;
     notice?: ReloadTarget;
     active?: { stop: () => void };
-    box?: { loadedFile: string; attempted: Set<string> };
+    box?: { loadedFile: string; attempted: Set<string>; retried?: Set<string> };
   };
   const box = loadedBoxBundle(bundle.url);
   const boxState = box ? (shared.box ??= { loadedFile: box.file, attempted: new Set<string>() }) : undefined;
@@ -266,15 +266,20 @@ export function registerAutoReload(
     stop();
     shared.active?.stop();
     activity();
-    // Only a different loaded release proves the switch happened. The command
-    // may fail, or the shim may change between the final check and Pi loading it.
+    // A different file is not proof of success when the automatic target was missed.
+    const failedTarget = event.reason === "reload" && shared.notice !== undefined && loadedKey !== shared.notice.key;
     if (box && boxState && boxState.loadedFile !== box.file) {
       boxState.loadedFile = box.file;
-      attempted.clear();
+      if (!failedTarget) { attempted.clear(); boxState.retried?.clear(); }
     }
     if (event.reason === "reload" && shared.notice) {
       const notice = shared.notice;
       shared.notice = undefined;
+      // Allow one retry after a rollback, but never repeatedly retry a missed target.
+      if (boxState && failedTarget && attempted.has(notice.key) && !boxState.retried?.has(notice.key)) {
+        (boxState.retried ??= new Set<string>()).add(notice.key);
+        attempted.delete(notice.key);
+      }
       if (eligible(ctx) && loadedKey === notice.key) {
         ctx.ui.notify(`Spider updated to ${notice.identity.sha.slice(0, 7)}.`, "info");
       }

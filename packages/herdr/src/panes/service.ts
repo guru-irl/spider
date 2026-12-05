@@ -86,7 +86,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   const renewing = new Map<string, Promise<void>>();
   let renewalSweep: Promise<void> | null = null;
   const abort = new AbortController();
-  const cache = createPaneInventoryCache(ports.root, ports.clock);
+  const cache = createPaneInventoryCache(ports.root);
   const moveSlots = createPaneMoveSlots(ports.root, ports.clock);
   const inventoryOptions = { root: ports.root, readPage: ports.inventory, clock: ports.clock };
   let readInventory = createPaneServiceInventory(inventoryOptions, cache);

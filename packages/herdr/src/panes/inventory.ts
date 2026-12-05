@@ -61,8 +61,8 @@ export function filterInventoryConsoles(rows: readonly PaneAgentRow[], includes:
   });
   return changed ? filtered : rows;
 }
-/** The root is the private herdr/panes directory, not the placement authority. */
-export function createPaneInventoryCache(root: string, clock: () => number = Date.now): Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> & {
+/** The root is the private herdr/panes directory, not the placement authority. The injected clock must be monotonic. */
+export function createPaneInventoryCache(root: string, monotonicClock: () => number = () => performance.now()): Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> & {
   retainSources(keys: ReadonlySet<string>, includesConsole: (console: PaneConsoleRow) => boolean): Promise<void>;
 } {
   const file = join(root, 'remote-agents.json');
@@ -79,13 +79,13 @@ export function createPaneInventoryCache(root: string, clock: () => number = Dat
   };
   let blocked: { error: unknown; until: number } | undefined;
   async function checked<T>(work: () => Promise<T>): Promise<T> {
-    if (blocked && clock() < blocked.until) throw blocked.error;
+    if (blocked && monotonicClock() < blocked.until) throw blocked.error;
     blocked = undefined;
     try { return await work(); }
     catch (error) {
       const { code } = error as NodeJS.ErrnoException;
       if (['EACCES', 'EPERM', 'EROFS', 'ELOOP', 'ENOTDIR', 'unsafe-pane-cache', 'unsafe-state-path'].includes(code ?? ''))
-        blocked = { error, until: clock() + 5000 };
+        blocked = { error, until: monotonicClock() + 5000 };
       throw error;
     }
   }
@@ -133,7 +133,7 @@ export function createPaneServiceInventory(options: {
   root: string;
   readPage(machine: MachineChoice, signal: AbortSignal, cursor?: string | null): Promise<PaneInventoryPage>;
   clock(): number;
-}, cache: Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> = createPaneInventoryCache(options.root, options.clock)): (machine: MachineChoice, signal: AbortSignal) => Promise<RemoteInventorySnapshot> {
+}, cache: Pick<PaneInventoryPorts, 'readCache' | 'writeCache'> = createPaneInventoryCache(options.root)): (machine: MachineChoice, signal: AbortSignal) => Promise<RemoteInventorySnapshot> {
   const ports: PaneInventoryPorts = { ...cache, clock: options.clock,
     async readPage(machine, cursor, signal) {
       const page = parsePaneInventoryPage(await options.readPage(machine, signal!, cursor));

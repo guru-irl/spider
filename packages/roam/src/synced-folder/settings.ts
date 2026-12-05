@@ -2,7 +2,7 @@ import { posix } from "node:path";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
 
 export const syncedFolderSettingsName = "synced-folder.json";
-export const syncedFolderSettingsLimit = 64 * 1024;
+export const syncedFolderSettingsLimit: number = 64 * 1024;
 
 export interface ApprovedAccount {
   readonly tenantId: string;

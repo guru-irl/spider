@@ -1341,6 +1341,145 @@ describe("box automatic reload", () => {
     expect(stillOld.reload).not.toHaveBeenCalled();
   });
 
+  it("retries when the old release loads while the shim still points to the target", async () => {
+    const box = setup(), { old } = box;
+    const restored = box.activation("a"), updated = box.activation("b");
+    old.reload.mockImplementationOnce(async () => {
+      await old.emit("session_shutdown", { reason: "reload" });
+      await restored.emit("session_start", { reason: "reload" });
+    });
+    restored.reload.mockImplementationOnce(async () => {
+      await restored.emit("session_shutdown", { reason: "reload" });
+      await updated.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b"); await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    expect(restored.notify).not.toHaveBeenCalled();
+    box.activate("b"); await poll(2);
+    expect(restored.reload).toHaveBeenCalledOnce();
+    expect(updated.notify).toHaveBeenCalledExactlyOnceWith("Spider updated to bbbbbbb.", "info");
+    await poll(4);
+    expect(updated.reload).not.toHaveBeenCalled();
+  });
+
+  it("does not loop when the same release rolls back twice during reload", async () => {
+    const box = setup(), { old } = box;
+    const first = box.activation("a"), second = box.activation("a");
+    old.reload.mockImplementationOnce(async () => {
+      box.activate("a");
+      await old.emit("session_shutdown", { reason: "reload" });
+      await first.emit("session_start", { reason: "reload" });
+    });
+    first.reload.mockImplementationOnce(async () => {
+      box.activate("a");
+      await first.emit("session_shutdown", { reason: "reload" });
+      await second.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b"); await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    box.activate("b"); await poll(2);
+    expect(first.reload).toHaveBeenCalledOnce();
+    box.activate("b"); await poll(6);
+    expect(second.sent).toEqual([]);
+    expect(second.reload).not.toHaveBeenCalled();
+  });
+
+  it("does not loop when the loader alternates other releases instead of the target", async () => {
+    const box = setup(), { old } = box;
+    const wrong = box.activation("c"), again = box.activation("a");
+    old.reload.mockImplementationOnce(async () => {
+      await old.emit("session_shutdown", { reason: "reload" });
+      await wrong.emit("session_start", { reason: "reload" });
+    });
+    wrong.reload.mockImplementationOnce(async () => {
+      await wrong.emit("session_shutdown", { reason: "reload" });
+      await again.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b"); await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    await poll(2);
+    expect(wrong.reload).toHaveBeenCalledOnce();
+    await poll(4);
+    expect(again.sent).toEqual([]);
+    expect(again.reload).not.toHaveBeenCalled();
+  });
+
+  it("keeps an exhausted target blocked across a manual rollback without blocking another target", async () => {
+    const box = setup(), { old } = box;
+    const first = box.activation("a"), second = box.activation("a"), manual = box.activation("a");
+    old.reload.mockImplementationOnce(async () => {
+      box.activate("a");
+      await old.emit("session_shutdown", { reason: "reload" });
+      await first.emit("session_start", { reason: "reload" });
+    });
+    first.reload.mockImplementationOnce(async () => {
+      box.activate("a");
+      await first.emit("session_shutdown", { reason: "reload" });
+      await second.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b"); await poll(2);
+    box.activate("b"); await poll(2);
+    expect(first.reload).toHaveBeenCalledOnce();
+    await second.emit("session_shutdown", { reason: "reload" });
+    await manual.emit("session_start", { reason: "reload" });
+    box.activate("b"); await poll(3);
+    expect(manual.sent).toEqual([]);
+    box.activate("c"); await poll(2);
+    expect(manual.reload).toHaveBeenCalledOnce();
+  });
+
+  it("allows a fresh retry after successful switches away and back", async () => {
+    const box = setup(), { old } = box;
+    const firstOld = box.activation("a"), firstUpdated = box.activation("b");
+    const secondOld = box.activation("a"), retryOld = box.activation("a"), secondUpdated = box.activation("b");
+    old.reload.mockImplementationOnce(async () => {
+      await old.emit("session_shutdown", { reason: "reload" });
+      await firstOld.emit("session_start", { reason: "reload" });
+    });
+    firstOld.reload.mockImplementationOnce(async () => {
+      await firstOld.emit("session_shutdown", { reason: "reload" });
+      await firstUpdated.emit("session_start", { reason: "reload" });
+    });
+    firstUpdated.reload.mockImplementationOnce(async () => {
+      await firstUpdated.emit("session_shutdown", { reason: "reload" });
+      await secondOld.emit("session_start", { reason: "reload" });
+    });
+    secondOld.reload.mockImplementationOnce(async () => {
+      await secondOld.emit("session_shutdown", { reason: "reload" });
+      await retryOld.emit("session_start", { reason: "reload" });
+    });
+    retryOld.reload.mockImplementationOnce(async () => {
+      await retryOld.emit("session_shutdown", { reason: "reload" });
+      await secondUpdated.emit("session_start", { reason: "reload" });
+    });
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b"); await poll(4);
+    expect(firstUpdated.notify).toHaveBeenCalledOnce();
+    box.activate("a"); await poll(2);
+    expect(secondOld.notify).toHaveBeenCalledOnce();
+    box.activate("b"); await poll(4);
+    expect(retryOld.reload).toHaveBeenCalledOnce();
+    expect(secondUpdated.notify).toHaveBeenCalledOnce();
+  });
+
+  it("clears a failed command's attempt after a validated manual rollback", async () => {
+    const box = setup(), { old } = box;
+    const stillOld = box.activation("a");
+    old.reload.mockRejectedValueOnce(new Error("reload failed"));
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b"); await poll(2);
+    expect(old.reload).toHaveBeenCalledOnce();
+    box.writeShim("a");
+    await old.emit("session_shutdown", { reason: "reload" });
+    await stillOld.emit("session_start", { reason: "reload" });
+    box.activate("b"); await poll(2);
+    expect(stillOld.reload).toHaveBeenCalledOnce();
+  });
+
   it("suppresses a failed target across reloads without suppressing a different release with the same build", async () => {
     const box = setup(), { old } = box;
     old.reload.mockRejectedValueOnce(new Error("reload failed"));

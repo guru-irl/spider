@@ -1,4 +1,7 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { openDbAt, paths } from "@spider/db-core";
 import { RunStore } from "../run-store.js";
 import { PipelineCoordinator } from "../pipeline.js";
 import { makeRunHandler } from "../actions/run.js";
@@ -12,7 +15,52 @@ import { freshDb } from "./helpers/testutil.js";
 const wouldInterrupt = coordinators.reloadWouldInterrupt;
 const databases: ReturnType<typeof freshDb>[] = [];
 const dbFixture = () => { const db = freshDb(); databases.push(db); return db; };
-const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+
+function chainFixture(sessionId: string) {
+  const scratch = paths.scratch("global");
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "reload-chain-"));
+  const priorPi = process.env.PI_SUBAGENT_PI_BINARY;
+  process.env.PI_SUBAGENT_PI_BINARY = join(root, "pi-not-installed");
+  let db: ReturnType<typeof openDbAt> | undefined;
+  type Exit = { exitCode: number; result?: string };
+  type Child = { id: string; finish(exit: Exit): void; fail(error: Error): void; notified: Promise<void>; kills: number };
+  const children: Child[] = [];
+  const listeners = new Map<number, (child: Child) => void>();
+  const handoffStates: boolean[] = [];
+  onTestFinished(async () => {
+    try {
+      for (const child of children) child.finish({ exitCode: 1 });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await coordinators.teardownSessionAsync(sessionId, { graceMs: 0 });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      db?.close();
+    } finally {
+      if (priorPi === undefined) delete process.env.PI_SUBAGENT_PI_BINARY;
+      else process.env.PI_SUBAGENT_PI_BINARY = priorPi;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  db = openDbAt(join(root, "project.db"), "project");
+  const store = new RunStore(db);
+  const notifications = new Map<string, () => void>();
+  const ctx = { db, sessionId, cwd: process.cwd(), runDbPath: db.raw.name,
+    runScratchProject: { stateRoot: root, storage: "worktree" },
+    pi: { sendMessage: (message: any) => notifications.get(message.details?.runId)?.() } };
+  const handler = makeRunHandler({ spawner: spec => {
+    handoffStates.push(wouldInterrupt(sessionId));
+    let finish!: (exit: Exit) => void, fail!: (error: Error) => void, notified!: () => void;
+    const exit = new Promise<Exit>((resolve, reject) => { finish = resolve; fail = reject; });
+    const notice = new Promise<void>(resolve => { notified = resolve; });
+    const child: Child = { id: spec.env.PI_SUBAGENT_RUN_ID, finish, fail, notified: notice, kills: 0 };
+    notifications.set(child.id, notified);
+    const index = children.push(child) - 1;
+    listeners.get(index)?.(child);
+    return { wait: () => exit, kill: () => { child.kills++; finish({ exitCode: 143 }); }, detach() {} };
+  } });
+  const whenLaunched = (index: number) => children[index] ? Promise.resolve(children[index]) : new Promise<Child>(resolve => listeners.set(index, resolve));
+  return { db, store, ctx, handler, children, handoffStates, whenLaunched };
+}
 
 afterEach(async () => {
   await coordinators.teardownAllAsync({ graceMs: 1 });
@@ -80,67 +128,53 @@ it("does not create a registry when queried before any child exists", () => {
 });
 
 it("tracks a chain across its steps without blocking an earlier background run after completion", async () => {
-  const db = dbFixture();
   const sessionId = "chain-session";
-  const background = child(sessionId, "background", true, false);
-  const finishes: Array<(row: { status: "done"; result: string }) => void> = [];
-  const duringHandoff: Array<boolean | undefined> = [];
-  const runner = {
-    runForeground() {
-      if (finishes.length) duringHandoff.push(wouldInterrupt(sessionId));
-      return new Promise<{ status: "done"; result: string }>(resolve => finishes.push(resolve));
-    },
-  };
-  const handler = makeRunHandler({ makeRunner: () => runner });
-  const ctx = { db, sessionId, cwd: process.cwd(), runDbPath: db.raw.name, pi: {}, ui: { notify() {} } };
+  const f = chainFixture(sessionId);
+  const background = await f.handler({ agent: "worker", name: "background", task: "background" }, f.ctx);
   expect(wouldInterrupt(sessionId)).toBe(false);
-  await handler({ chain: [{ agent: "worker", task: "first" }, { agent: "worker", task: "second" }] }, ctx);
-  expect(finishes).toHaveLength(1);
+  await f.handler({ chain: [{ agent: "worker", task: "first" }, { agent: "worker", task: "second" }] }, f.ctx);
+  expect(f.children).toHaveLength(2);
   expect(wouldInterrupt(sessionId)).toBe(true);
-  finishes[0]({ status: "done", result: "first" });
-  await flush();
-  expect(finishes).toHaveLength(2);
-  expect(duringHandoff).toEqual([true]);
+  f.children[1].finish({ exitCode: 0, result: "first" });
+  const second = await f.whenLaunched(2);
+  expect(f.handoffStates[2]).toBe(true);
   expect(wouldInterrupt(sessionId)).toBe(true);
-  finishes[1]({ status: "done", result: "second" });
-  await flush();
+  second.finish({ exitCode: 0, result: "second" });
+  await second.notified;
+  await new Promise<void>(resolve => setImmediate(resolve));
   expect(wouldInterrupt(sessionId)).toBe(false);
-  expect(background.entry.state).toBe("attached");
-  expect(background.kill).not.toHaveBeenCalled();
+  expect(f.store.get(background.details.run.id)?.status).toBe("running");
+  expect(f.children[0].kills).toBe(0);
 });
 
 it("blocks until every concurrent chain completes", async () => {
-  const db = dbFixture();
   const sessionId = "concurrent-chains";
-  const finishes: Array<(row: { status: "done"; result: string }) => void> = [];
-  const runner = { runForeground: () => new Promise<{ status: "done"; result: string }>(resolve => finishes.push(resolve)) };
-  const handler = makeRunHandler({ makeRunner: () => runner });
-  const ctx = { db, sessionId, cwd: process.cwd(), runDbPath: db.raw.name, pi: {}, ui: { notify() {} } };
-  await handler({ chain: [{ agent: "worker" }] }, ctx);
-  await handler({ chain: [{ agent: "worker" }] }, ctx);
-  expect(finishes).toHaveLength(2);
+  const f = chainFixture(sessionId);
+  await f.handler({ chain: [{ name: "first", task: "first" }] }, f.ctx);
+  await f.handler({ chain: [{ name: "second", task: "second" }] }, f.ctx);
+  expect(f.children).toHaveLength(2);
   expect(wouldInterrupt(sessionId)).toBe(true);
-  finishes[0]({ status: "done", result: "first" });
-  await flush();
+  f.children[0].finish({ exitCode: 0, result: "first" });
+  await f.children[0].notified;
+  await new Promise<void>(resolve => setImmediate(resolve));
   expect(wouldInterrupt(sessionId)).toBe(true);
-  finishes[1]({ status: "done", result: "second" });
-  await flush();
+  f.children[1].finish({ exitCode: 0, result: "second" });
+  await f.children[1].notified;
+  await new Promise<void>(resolve => setImmediate(resolve));
   expect(wouldInterrupt(sessionId)).toBe(false);
 });
 
-it("unblocks reload when a chain step rejects", async () => {
-  const db = dbFixture();
+it("unblocks reload when a chain step's child wait fails", async () => {
   const sessionId = "chain-failure";
-  let rejectStep!: (error: Error) => void;
-  const runForeground = vi.fn(() => new Promise<never>((_resolve, reject) => { rejectStep = reject; }));
-  const handler = makeRunHandler({ makeRunner: () => ({ runForeground }) });
-  const ctx = { db, sessionId, cwd: process.cwd(), runDbPath: db.raw.name, pi: {}, ui: { notify() {} } };
-  await handler({ chain: [{ agent: "worker" }, { agent: "worker" }] }, ctx);
+  const f = chainFixture(sessionId);
+  await f.handler({ chain: [{ agent: "worker" }, { agent: "worker" }] }, f.ctx);
   expect(wouldInterrupt(sessionId)).toBe(true);
-  rejectStep(new Error("step failed"));
-  await flush();
+  f.children[0].fail(new Error("step failed"));
+  await f.children[0].notified;
+  await new Promise<void>(resolve => setImmediate(resolve));
   expect(wouldInterrupt(sessionId)).toBe(false);
-  expect(runForeground).toHaveBeenCalledOnce();
+  expect(f.store.get(f.children[0].id)?.status).toBe("failed");
+  expect(f.children).toHaveLength(1);
 });
 
 it("tracks an active pipeline across the handoff between stages", () => {

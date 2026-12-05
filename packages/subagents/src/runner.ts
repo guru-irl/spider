@@ -344,9 +344,11 @@ export class Runner {
     return { ...outcome, result };
   }
 
-  async runForeground(opts: RunOpts): Promise<RunRow> {
+  /** Report the persisted launch row before waiting for the foreground child to exit. */
+  async runForeground(opts: RunOpts, onStarted?: (row: RunRow) => void): Promise<RunRow> {
     const run = this.makeRun(opts);
     const handle = this.launch(run, opts, false);
+    try { onStarted?.(this.deps.store.get(run.id)!); } catch { /* The observer cannot stop the step. */ }
     if (!handle) return this.deps.store.get(run.id)!;
     try {
       const { exitCode, result } = await handle.wait();

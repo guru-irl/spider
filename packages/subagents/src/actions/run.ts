@@ -2,7 +2,7 @@ import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, type Db 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { RunStore } from "../run-store";
+import { RunStore, type RunRow } from "../run-store";
 import { hasOwnership, isLocalRun } from "../roam-origin";
 import { runUsageSummary, sumUsage, safelyReportUsage } from "../usage";
 import { RunEventTailer } from "../event-tailer";
@@ -242,12 +242,30 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     }
     if (Array.isArray(args.chain)) {
       // Each foreground step reports on exit, including the final chain outcome when applicable.
-      const chain = args.chain.map((c: any, index: number) => ({ ...c, ...resolveMT(c.model, c.thinking, c.agent ?? "worker", index + 1) }));
+      const chain: Parameters<typeof runChain>[1] = args.chain.map((c: any, index: number) => ({ ...c, ...resolveMT(c.model, c.thinking, c.agent ?? "worker", index + 1) }));
+      if (!chain.length) return { content: "chain has no steps", details: withWarning({ chain: 0, runs: [] }) };
       const releaseChain = trackChain(ctx.sessionId);
-      void runChain(runner, chain, { task: args.task ?? "", context: args.context ?? "fresh", skill })
-        .catch(() => { /* best-effort */ }).finally(releaseChain);
-      const first = chain[0] ?? {};
-      return { content: [`chain started: ${chain.length} step(s)`, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), details: withWarning({ chain: chain.length, first: first.name ?? first.agent }) };
+      // Dispatch waits for the first row; the chain itself keeps its existing lifetime.
+      let started = false;
+      let resolveFirst!: (row: RunRow) => void;
+      let rejectFirst!: (error: unknown) => void;
+      const firstStarted = new Promise<RunRow>((resolve, reject) => { resolveFirst = resolve; rejectFirst = reject; });
+      void runChain(runner, chain, { task: args.task ?? "", context: args.context ?? "fresh", skill }, row => {
+        started = true;
+        resolveFirst(row);
+      }).then(() => {
+        if (!started) rejectFirst(new Error("Chain ended before the first run was created."));
+      }, error => { if (!started) rejectFirst(error); }).finally(releaseChain);
+      const first = await firstStarted;
+      const stopped = first.status === "failed" || first.status === "cancelled";
+      const pending = !stopped ? chain.slice(1).map(step => ({
+        name: step.name, agent: step.agent ?? "worker", status: "pending" as const,
+        model: step.model, thinking: step.thinking, task: step.task,
+      })) : [];
+      const runs = [first, ...pending];
+      const list = runs.map(r => `  • ${r.name ?? r.agent}${"id" in r ? ` — ${r.id}` : ""} (${r.status})`).join("\n");
+      const notStarted = stopped && chain.length > 1 ? [`later steps not started: ${chain.slice(1).map(step => step.name ?? step.agent ?? "worker").join(", ")}`] : [];
+      return { content: [`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), details: withWarning({ chain: chain.length, first: first.name ?? first.agent, runs }) };
     }
     if (Array.isArray(args.tasks)) {
       const tasks = args.tasks.map((t: any) => ({ ...t, ...resolveMT(t.model, t.thinking, t.agent) }));

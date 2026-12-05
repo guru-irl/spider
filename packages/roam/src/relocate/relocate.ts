@@ -544,7 +544,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       await complete(step, confirmTiming, { terminal: confirmed.terminal, result });
       return { ok: true, value: result };
     };
-    const withSession = () => ports.withSession(request.sessionId, async () => {
+    const withSession = () => ports.withSession(request.sessionId, async (): Promise<SettledRelocateOutcome> => {
       try { return await run(); }
       catch (error) {
         const refusal = refusalForError(error);

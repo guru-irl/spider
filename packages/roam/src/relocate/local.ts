@@ -602,46 +602,35 @@ function waitForCheckoutRow(file: string, signal: AbortSignal, read: () => V0Res
   catch { return Promise.resolve(undefined); }
   return new Promise((resolve, reject) => {
     const name = basename(file), names = [name, `${name}-wal`, `${name}-journal`];
-    const files = new Map<string, ReturnType<typeof watch>>();
+    // Watch only the directory: closing a file watch can drop this process's SQLite locks.
     let folder: ReturnType<typeof watch> | undefined, closed = false;
     let recheck: ReturnType<typeof setInterval> | undefined;
     function close() {
+      if (closed) return;
       closed = true;
       clearInterval(recheck);
       signal.removeEventListener("abort", abort);
       folder?.close();
-      for (const watcher of files.values()) watcher.close();
     }
     function abort() { close(); resolve(undefined); }
     function check() {
+      if (closed) return;
       try {
         const result = read();
         if (result !== undefined) { close(); resolve(result); }
       } catch (error) { close(); reject(error); }
     }
-    function arm(name: string) {
-      files.get(name)?.close(); files.delete(name);
-      try {
-        const watcher = watch(join(directory, name), { persistent: false }, event => {
-          if (closed) return;
-          if (event === "rename") arm(name);
-          check();
-        });
-        watcher.on("error", () => { watcher.close(); });
-        files.set(name, watcher);
-      } catch { /* The directory watcher sees creation or replacement. */ }
-    }
     if (signal.aborted) { abort(); return; }
     signal.addEventListener("abort", abort, { once: true });
     try {
-      folder = watch(directory, { persistent: false }, (event, name) => {
-        if (closed || name && !names.includes(name)) return;
-        if (event === "rename" || !name) for (const item of names) arm(item);
-        check();
+      const watcher = watch(directory, { persistent: false }, (_event, file) => {
+        if (!file || names.includes(file.toString())) check();
       });
-      folder.on("error", () => { folder?.close(); });
-    } catch { /* The individual watches or the start deadline still apply. */ }
-    for (const name of names) arm(name);
+      folder = watcher;
+      watcher.on("error", () => {
+        if (folder === watcher) { folder = undefined; watcher.close(); }
+      });
+    } catch { /* The periodic read and start deadline still apply. */ }
     check(); // Cover a commit between the first read and watch registration.
     if (!closed) { recheck = setInterval(check, CHECKOUT_ROW_RECHECK_MS); recheck.unref(); }
   });

@@ -94,7 +94,7 @@
     {
       "path": "delivery-observation.ts",
       "task": "3.6d",
-      "reason": "Recognize physical waiter entries and refuse absence proofs for competing generations.",
+      "reason": "Recognize physical waiter entries and refuse absence proofs for competing generations. Share the physical receipt selectors and recheck evidence before a retry.",
       "upstreamHash": null
     },
     {
@@ -125,7 +125,7 @@
     {
       "path": "local.ts",
       "task": "3.6f",
-      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Use the card cleaner for remote bodies, replies, and attachments before model delivery. Remove invisible characters from prompt metadata and tool result text. Infer a send's reply from a remote ask only when the send resolved to that remote session. Report the resolved recipient for successful sends, asks, and replies. Name negotiated ask replies from the outbound lookup, not the reply frame. Pass viewer-local peer aliases to the remote roster formatter. Route qualified extension outbox requests over the negotiated link, validate message IDs, identify recipients for approval, and report delivery outcomes. Avoid rescanning an unchanged session while polling presence names, and fall back to polling when the optional entry count is not callable.",
+      "reason": "Integrate admitted epochs, reconciliation, reply threads and named ask failures, and release session observers on shutdown. Poll the owning admission gate and promptly advertise null-to-initial-epoch formalization without changing activation. Keep registration recovery active across failed retries and stale contexts, fence old connection attempts, and warn once per outage, and expose pending asks to the reload gate. Observe durably persisted idle entries without waiting for a turn. Normalize optional tool IDs at the boundary. Retain upstream-compatible failure and warning markers; the host supplies its own card presentation. Hide transcript images while the session list or composer is open. Let the host report disconnect warnings to its background warnings log. Accept the host accent on registration, forward accent changes through presence, and share observed sender rows with the host. Keep bare selection local and share the turn policy with negotiated text. Identify a negotiated plain send and pending asks when explaining the reply refusal. Name unsupported send and ask options on both roaming paths. Show the qualified sender address in negotiated remote prompts without changing local messages. Use the card cleaner for remote bodies, replies, and attachments before model delivery. Remove invisible characters from prompt metadata and tool result text. Infer a send's reply from a remote ask only when the send resolved to that remote session. Report the resolved recipient for successful sends, asks, and replies. Name negotiated ask replies from the outbound lookup, not the reply frame. Pass viewer-local peer aliases to the remote roster formatter. Route qualified extension outbox requests over the negotiated link, validate message IDs, identify recipients for approval, and report delivery outcomes. Avoid rescanning an unchanged session while polling presence names, and fall back to polling when the optional entry count is not callable. Restore selected physical history once. Check only delivery evidence after startup and keep an unreadable scan from authorizing a retry.",
       "upstreamHash": "b99325cd8cb80b4ed41ac4f1427791eb1df916a303ba5ce5b35197eba8972f1c"
     },
     {
@@ -149,7 +149,7 @@
     {
       "path": "protocol.ts",
       "task": "4.3c",
-      "reason": "Export host contracts, named pair failures, notice messages and the shared first-home attestation validator; carry named topology-transition refusals through authorized helpers. Declare the opt-in move-fence feature and additive intake handshake.",
+      "reason": "Export host contracts, named pair failures, notice messages and the shared first-home attestation validator; carry named topology-transition refusals through authorized helpers. Declare the opt-in move-fence feature and additive intake handshake. Share the receipt selectors with the host reconciliation reader.",
       "upstreamHash": null
     },
     {
@@ -203,9 +203,9 @@
     {
       "path": "single-instance.ts",
       "task": "3.6-0",
-      "reason": "Fence duplicate extension registrations during rolling adoption and expose the active registration's pending-ask query. Forward roaming options and the host's background warning reporter through the same duplicate guard; the host owns card presentation. Forward the host accent options and the active registration's accent setter. Forward the negotiated intercom options without duplicating registration.",
+      "reason": "Fence duplicate extension registrations during rolling adoption and expose the active registration's pending-ask query. Forward roaming options and the host's background warning reporter through the same duplicate guard; the host owns card presentation. Forward the host accent options and the active registration's accent setter. Forward the negotiated intercom options without duplicating registration. Forward the host history reader without loading it in intercom.",
       "upstreamHash": null,
-      "forkSha256": "da620eff7322a84dafb6c1004eba4e7a9b6c3faff60b10fde5687a3e4aeac246"
+      "forkSha256": "d2179dcbb0f3e41daa04bca02874b460f0ff91972d9ff519b2af2f303baabe1e"
     },
     {
       "path": "test-support.ts",
@@ -259,6 +259,12 @@
       "path": "remote-asks.test.ts",
       "task": "3.6a",
       "reason": "Supply resolved target metadata when exercising negotiated ask replies. Check qualified outbox delivery, request IDs, recipient approval, refusals, uncertainty, bare roster routing and text-only validation.",
+      "upstreamHash": null
+    },
+    {
+      "path": "receipt-replay-integration.test.ts",
+      "task": "5.2",
+      "reason": "Check old physical receipt replay, acknowledgement, and uncertain reads against stock and windowed history.",
       "upstreamHash": null
     }
   ]

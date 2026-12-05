@@ -3,7 +3,7 @@ export * from "./types.js";
 export * from "./host-api.js";
 import { isMessageReceipt, isConsumptionReceipt } from "./broker/protocol.js";
 export { parseFederationBrokerMessage, isSessionAddress, isSessionEndpoint, isFirstHomeAttestation, isRemoteSessionInfo, isMessage, isMessageReceipt, isMessageControl, isFederationDispatchResult, isConsumptionReceipt, isReceiptEvidence } from "./broker/protocol.js";
-export { createDeliveryObserver, createIntercomDeliveryObserver } from "./delivery-observation.js";
+export { createDeliveryObserver, createIntercomDeliveryObserver, INTERCOM_EVIDENCE_SELECTORS } from "./delivery-observation.js";
 export type { DeliveryObservation, GenerationExclusion, IntercomObservationPorts } from "./delivery-observation.js";
 
 export const RECEIPT_EVIDENCE_FEATURE = "receipt-evidence-v1";

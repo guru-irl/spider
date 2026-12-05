@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { sessionHistory } from "./session-history.js";
+import { latestCustomEntry, sessionHistory } from "./session-history.js";
 import { billedAssistant, billingTime, windowedHistory } from "./__tests__/fixtures/windowed-session.js";
 
 const readId = (rows: Iterable<{ id: string }>) => Array.from(rows, row => row.id);
@@ -49,6 +49,26 @@ describe("session history adapter", () => {
     if (history.kind !== "windowed") throw Error("Expected a complete windowed API");
     expect(history.entries({ select: [{ type: "custom", customType: "notice" }] }, readId)).toEqual({ kind: "unknown" });
     expect(getEntries).not.toHaveBeenCalled();
+  });
+
+  it("selects the latest custom snapshot only after completing its scoped read", () => {
+    const old = customRow("old", "root", "setting");
+    const latest = customRow("latest", "root", "setting");
+    const rows = [billedAssistant("root", null, 10), old, latest, customRow("unrelated", "latest", "different")];
+    const loadStock = vi.fn(() => rows);
+    let fail = false;
+    const bodies: string[] = [];
+    const manager = windowedHistory(() => rows, () => old.id, { readBody(row) {
+      bodies.push(row.id);
+      if (fail && row.id === latest.id) throw Error("Unreadable latest snapshot");
+    } });
+    const read = () => latestCustomEntry(manager, "setting", loadStock);
+    expect(read()).toEqual({ kind: "known", value: latest });
+    fail = true;
+    expect(read()).toEqual({ kind: "unknown" });
+    expect(latestCustomEntry(manager, "setting", loadStock, undefined, () => manager.getLeafId())).toEqual({ kind: "known", value: old });
+    expect(bodies).toEqual(["old", "latest", "old", "latest", "old"]);
+    expect(loadStock).not.toHaveBeenCalled();
   });
 
   it("does not publish counts when opening a narrow query fails", () => {

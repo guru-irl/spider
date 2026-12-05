@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
-import { it, expect, vi, afterEach } from 'vitest';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { it, expect, vi, afterEach, onTestFinished } from 'vitest';
 import { spawn } from 'node:child_process';
 import { appendFile, open, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Owner } from '../contracts.js';
 import { createJobStore } from '../jobs/store.js';
+import * as handoff from '../jobs/handoff.js';
 import { registerHerdrJobs } from '../jobs/register.js';
 import type { JobMonitor, JobNotice } from '../jobs/monitor.js';
-import { bounded, deferred, monitorFixture, on, program } from './herdr-monitor-fixture.js';
+import { bounded, cleanup, deferred, monitorFixture, on, program } from './herdr-monitor-fixture.js';
+import { windowedHistory } from '../../../host/src/__tests__/fixtures/windowed-session.js';
+import { sessionHistory } from '../../../host/src/session-history.js';
 import { recoverJobNotices } from '../jobs/notices.js';
 
 vi.mock('node:fs/promises', async importOriginal => {
@@ -77,6 +81,78 @@ it.each(['saved', 'absent', 'legacy'] as const)('recovers a submitted notice aft
     await resumed.reconcile(); await resumed.reconcile();
     expect(sent).toHaveLength(evidence === 'absent' ? 1 : 0);
   } finally { await registration.dispose(); }
+});
+
+it.each(['stock', 'windowed', 'unreadable'])('drains notices against the old active path without a second delivery (%s)', async mode => {
+  const identity = vi.spyOn(handoff, 'prepareJobRecovery').mockImplementation(async (journal, adopted, callerCrashed) => {
+    expect(adopted || callerCrashed).toBeFalsy();
+    const previous = journal.writer;
+    if (previous) expect(previous.shutdown).toBe('reload');
+    journal.writer = { pid: process.pid, startIdentity: 'fixture-writer', shutdown: null };
+    return previous !== undefined;
+  });
+  onTestFinished(() => { identity.mockRestore(); });
+  const h = await monitorFixture(), submitted = deferred<JobNotice>();
+  const first = h.monitor({ notifier: notice => submitted.resolve(notice) });
+  const job = await first.start(program, h.owner, on, { background: true });
+  await first.detach(job.id);
+  h.complete(job.address);
+  const notice = await submitted.promise;
+  await first.shutdown('reload');
+  const store = createJobStore(h.f.root, h.owner.sessionId), journal = await store.read();
+  // Resume a finished job whose notice reached Pi before the journal acknowledged it.
+  journal.jobs[0].notice = 'pending';
+  journal.jobs[0].noticeDelivered = false;
+  await store.write(journal);
+
+  const manager = SessionManager.inMemory(h.f.root);
+  const root = manager.appendCustomEntry('root', {});
+  const saved = manager.appendCustomMessageEntry(notice.customType, notice.content, notice.display, notice.details);
+  const kept = manager.appendCustomEntry('kept', {});
+  manager.appendCompaction('First summary', kept, 1);
+  const tail = manager.appendCustomEntry('later', {});
+  const leaf = manager.appendCompaction('Second summary', tail, 1);
+  manager.branch(root);
+  const sibling = manager.appendCustomMessageEntry(notice.customType, 'Sibling notice', true, { ...notice.details, generation: 'other-generation' });
+  manager.branch(leaf);
+  const physical = manager.getEntries.bind(manager), getLeaf = manager.getLeafId.bind(manager);
+  const branch = vi.spyOn(manager, 'getBranch'), full = vi.spyOn(manager, 'getEntries');
+  const bodies: string[] = [];
+  if (mode !== 'stock') Object.assign(manager, windowedHistory(physical, getLeaf, { readBody(row) {
+    bodies.push(row.id);
+    if (mode === 'unreadable') throw new Error('Cold job notice unreadable');
+  } }));
+
+  const hooks = new Map<string, Function>(), sent: JobNotice[] = [];
+  let bound: JobMonitor | null = null;
+  const ports = { currentOwner: () => h.owner, monitorOptions: () => h.options, jobIdsForToolResult: () => [],
+    bind: (value: JobMonitor | null) => { bound = value; }, noticeHistory: sessionHistory };
+  const registration = registerHerdrJobs({
+    on(name: string, handler: Function) { hooks.set(name, handler); return () => {}; },
+    sendMessage(message: JobNotice) { sent.push(message); },
+  } as never, ports);
+  cleanup(() => registration.dispose());
+  await hooks.get('session_start')!({}, { sessionManager: manager });
+  const after = (await store.read()).jobs[0];
+  if (mode === 'unreadable') {
+    expect(after.notice).toBe('pending');
+    expect(h.errors).toEqual([expect.objectContaining({ message: expect.stringMatching(/history.*unavailable/i) })]);
+  } else {
+    expect(after).toMatchObject({ notice: 'observed', noticeObservedGeneration: h.owner.generation });
+    await bound!.reconcile();
+    await bound!.reconcile();
+    const appended = manager.appendCustomEntry('ordinary append', {});
+    await bound!.reconcile();
+    if (mode === 'windowed') expect(bodies).toEqual([saved]);
+    manager.branch(sibling);
+    await bound!.reconcile();
+    manager.branch(appended);
+    await bound!.reconcile();
+  }
+  expect(sent).toEqual([]);
+  expect(branch).toHaveBeenCalledTimes(mode === 'stock' ? 3 : 0);
+  expect(full).not.toHaveBeenCalled();
+  if (mode !== 'stock') expect(bodies).toEqual(mode === 'windowed' ? [saved, sibling, saved] : [saved]);
 });
 
 it('activates and launches new work while a saved-notice read is blocked', async () => {

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
 import { registerIntercomSessionNames } from "./intercom-session-names.js";
+import { sessionHistory } from "./session-history.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import { ROAM_ARRIVAL_MESSAGE_TYPE, roamArrivalRenderer } from "./roam-arrival-card.js";
 import { stripVTControlCharacters } from "node:util";
@@ -1116,12 +1117,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // still redraw the old transcript while /resume loads the next session or a signal quit
   // stops. So the accent lookup keeps plain values, never the context. Each extension
   // instance serves one session, so the values stay valid for its old cards.
-  let ownSession: { id: string; accent: string } | undefined;
+  let ownSession: { id: string; accent?: string } | undefined;
   try {
     intercomSessionNames = registerIntercomSessionNames(activity.pi.events);
     hostPi.on("session_start", (_event, ctx) => {
       const context = ctx as ExtensionContext;
-      ownSession = { id: sessionIdOf(context), accent: sessionAccent(context.sessionManager).hex };
+      ownSession = { id: sessionIdOf(context), accent: sessionAccent(context.sessionManager)?.hex };
     });
     const linkFactory = ports.linkIntercom ?? { hasConfig: hasV0IntercomConfig, create: createHostIntercomLink };
     const v0Configured = hasRoamIdentity && !legacyIntercomEnabled && linkFactory.hasConfig(paths.globalRoot);
@@ -1145,9 +1146,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       return intercomSessionNames?.accent(id ?? name ?? "");
     }), ports.intercomBroker, link,
       (ctx, text) => backgroundWarning(ctx, text, "intercom"), {
-        accent: ctx => sessionAccent(ctx.sessionManager).hex,
+        accent: ctx => sessionAccent(ctx.sessionManager)?.hex,
         onPeerSession: session => intercomSessionNames?.observe(session),
-      });
+      }, sessionHistory);
   } catch {
     intercomSessionNames?.dispose();
     intercomSessionNames = undefined;

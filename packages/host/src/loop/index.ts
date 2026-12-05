@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Lauren Tan
 // Copyright (c) 2026 Michael Denyer
 import { backgroundWarning } from "../warnings/index.js";
+import { latestCustomEntry } from "../session-history.js";
 import type { ExtensionAPI, ExtensionContext, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { parseLoop, type LoopCommand } from "./parser";
 
@@ -35,6 +36,7 @@ export type TriggerListing = Trigger & { state: "scheduled" | "due" | "waiting-f
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 const MIN_DELAY_S = 60;
 const MAX_DELAY_S = 3600;
+const TRIGGERS_UNAVAILABLE = "Saved triggers could not be read. Reopen the session to restore them.";
 
 function assertModelPrompt(prompt: string): void {
   if (prompt.trimStart().startsWith("/")) throw new Error("Slash commands are user-only; a loop or schedule prompt cannot start with '/'.");
@@ -134,6 +136,7 @@ export class SessionScheduler {
   private timer?: NodeJS.Timeout;
   private ctx?: ExtensionContext;
   private activated = false;
+  private restoreUnavailable = false;
   private gate?: { sentAt: number; started: boolean };
   running = false;
 
@@ -144,6 +147,7 @@ export class SessionScheduler {
   blocksReload(now: number = Date.now()): boolean {
     return this.running || !!this.gate || [...this.triggers.values()].some(trigger => trigger.nextAt !== null && trigger.nextAt <= now + 60_000);
   }
+  /** Active timers for the live feed, not a read of saved definitions. */
   listTriggers(): TriggerListing[] {
     return [...this.triggers.values()].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0).map(t => ({
       ...t, state: t.nextAt === null ? "waiting-for-rearm" : t.nextAt <= Date.now() ? "due" : "scheduled",
@@ -159,19 +163,26 @@ export class SessionScheduler {
     for (const listener of this.listeners) { try { listener(); } catch { /* readers cannot change scheduler delivery */ } }
   }
 
-  private context(ctx: ExtensionContext): void { if (!this.activated) this.ctx = ctx; }
+  private useSession(action: "loop" | "schedule", ctx: ExtensionContext): void {
+    if (!this.admitted()) throw new Error("Session ownership is not available; run /spider roam doctor.");
+    assertPersistentSession(action, ctx);
+    if (this.restoreUnavailable) throw new Error(TRIGGERS_UNAVAILABLE);
+    if (!this.activated) this.ctx = ctx;
+  }
   start(event: SessionStartEvent, ctx: ExtensionContext): void {
     this.shutdown(); this.activated = true; this.ctx = ctx;
     if (!this.admitted() || process.env.PI_SUBAGENT_CHILD === "1" || ctx.mode === "print" || ctx.mode === "json" || event.reason === "new" || event.reason === "fork") return;
     try {
-      const sessionId = ctx.sessionManager.getSessionId();
-      let latest: { data?: unknown } | undefined;
-      for (const entry of ctx.sessionManager.getEntries()) {
-        if (entry.type === "custom" && entry.customType === "spider-triggers"
-          && (!record(entry.data) || typeof entry.data.sessionId !== "string" || entry.data.sessionId === sessionId)) latest = entry;
+      const manager = ctx.sessionManager;
+      const sessionId = manager.getSessionId();
+      const read = latestCustomEntry(manager, "spider-triggers", () => manager.getEntries(),
+        entry => !record(entry.data) || typeof entry.data.sessionId !== "string" || entry.data.sessionId === sessionId);
+      if (read.kind === "unknown") {
+        this.restoreUnavailable = true;
+        throw new Error(TRIGGERS_UNAVAILABLE);
       }
-      if (!latest) return;
-      const snapshot = parseSnapshot(latest.data, this.time);
+      if (!read.value) return;
+      const snapshot = parseSnapshot(read.value.data, this.time);
       for (const candidate of snapshot.triggers) {
         let tz: string;
         try {
@@ -278,12 +289,12 @@ export class SessionScheduler {
   }
   shutdown(): void {
     clearTimeout(this.timer); this.timer = undefined; this.triggers.clear(); this.ctx = undefined;
-    this.running = false; this.gate = undefined; this.activated = false; this.seals.clear(); this.publishChange();
+    this.running = false; this.gate = undefined; this.activated = false; this.restoreUnavailable = false;
+    this.seals.clear(); this.publishChange();
   }
 
   async loop(args: LoopArgs, ctx: ExtensionContext): Promise<Result> {
-    if (!this.admitted()) throw new Error("Session ownership is not available; run /spider roam doctor.");
-    assertPersistentSession("loop", ctx); this.context(ctx);
+    this.useSession("loop", ctx);
     if (args.prompt !== undefined) assertModelPrompt(args.prompt);
     if (args.at !== undefined) throw new Error("spider loop does not accept at; use spider schedule");
     const name = validName(args.name ?? "loop");
@@ -310,8 +321,7 @@ export class SessionScheduler {
     return { text: (warning ? `Warning: ${warning} ` : "") + (trigger.kind === "self-paced" ? `Self-paced loop started. Re-arm with spider schedule; stop it with spider loop name:${JSON.stringify(name)} stop:true.` : `Loop ${name} scheduled.`), details: { ...this.status().details, ...(warning ? { warning } : {}) } };
   }
   async schedule(args: ScheduleArgs, ctx: ExtensionContext): Promise<Result> {
-    if (!this.admitted()) throw new Error("Session ownership is not available; run /spider roam doctor.");
-    assertPersistentSession("schedule", ctx); this.context(ctx);
+    this.useSession("schedule", ctx);
     const name = validName(args.name ?? "wakeup");
     if (!args.stop && this.seals.has(name)) {
       const message = "A wakeup this run asked for was not scheduled: a loop was ended or replaced during this run. Do not schedule another wakeup in this run.";
@@ -346,8 +356,7 @@ export class SessionScheduler {
     return { text: `Wakeup scheduled${seconds === undefined ? "" : ` in ${seconds}s`}, at ${this.time.formatInZone(nextAt, trigger.tz)}.${replaced ? ` It replaced the trigger named ${name}.` : ""}${warning ? ` Warning: ${warning}` : ""}`, details: { ...(seconds === undefined ? {} : { delaySeconds: seconds }), fireAt: new Date(nextAt).toISOString(), noop: args.noop === true, ...(warning ? { warning } : {}) } };
   }
   async command(cmd: LoopCommand, ctx: ExtensionContext, origin: PromptOrigin = "user"): Promise<Result> {
-    if (!this.admitted()) throw new Error("Session ownership is not available; run /spider roam doctor.");
-    assertPersistentSession("loop", ctx); this.context(ctx);
+    this.useSession("loop", ctx);
     const usage = "Usage: /loop [interval like 5m or 1h] <prompt>, /loop stop [name|all], or /loop to list triggers";
     if (cmd.kind === "list") {
       const status = this.status(); return { text: `${status.text}\n${usage}`, details: status.details };

@@ -1125,7 +1125,7 @@
         "pane/actions.js": "1a6ae37283b7622a245ac01fdbbe47b6fcff5589568728b3fa7d784fb5a380b9",
         "pane/machine.js": "7613c441883642024468c39a6bf3095ff29659a04c6d74f470a0453a94a26bab",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
-        "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
+        "machines/picker.js": "8c055b626a0d5a8e5f3b2732b57eada2886a2a913f8cd233cd6bc2340972557e"
       }
     },
     "0.1.16": {
@@ -1176,7 +1176,7 @@
         "pane/actions.js": "1a6ae37283b7622a245ac01fdbbe47b6fcff5589568728b3fa7d784fb5a380b9",
         "pane/machine.js": "7613c441883642024468c39a6bf3095ff29659a04c6d74f470a0453a94a26bab",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
-        "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
+        "machines/picker.js": "8c055b626a0d5a8e5f3b2732b57eada2886a2a913f8cd233cd6bc2340972557e"
       }
     },
     "0.1.18": {
@@ -1227,7 +1227,7 @@
         "pane/actions.js": "1a6ae37283b7622a245ac01fdbbe47b6fcff5589568728b3fa7d784fb5a380b9",
         "pane/machine.js": "7613c441883642024468c39a6bf3095ff29659a04c6d74f470a0453a94a26bab",
         "machines/actions.js": "111323625688e2069b8317b701478512d5556d33bd97b8cd2b1afaf0a4481c1e",
-        "machines/picker.js": "9a7461401a04fd0ea30807923ea7f0f5bafc9bc28563df070e24ac292ab9a0e8"
+        "machines/picker.js": "8c055b626a0d5a8e5f3b2732b57eada2886a2a913f8cd233cd6bc2340972557e"
       }
     }
   }

@@ -303,14 +303,16 @@ it('hides an unnamed source owner and its child without a verified folder', asyn
   } finally { await h.view.close(); }
 });
 
-it('renders neutral shape rows and named sessions without an input border or shadow', async () => {
+it('renders neutral shape rows and named sessions with sharp corners and the spider logo', async () => {
   const h = host(); await h.view.ready;
   const root = h.view.render();
-  expect(root.styles.rounded?.[0]).toBe(12); expect(root.styles.bg?.[0]).toBe('#161618');
+  expect(root.styles.rounded?.[0]).toBe(0); expect(root.styles.bg?.[0]).toBe('#161618');
+  expect(flatten(root).every(node => (node.styles?.rounded?.[0] ?? 0) === 0)).toBe(true);
   expect(flatten(root).some(node => node.svgPath === 'mods/spider-chrome/search.svg')).toBe(true);
   expect(text(root)).toContain('Writer'); expect(text(root)).not.toContain('Pi · Pi · Pi');
   expect(flatten(root).some(node => Object.keys(node.styles ?? {}).some(key => key.startsWith('border') || key.startsWith('shadow')))).toBe(false);
   expect(flatten(root).some(node => node.svgPath === 'mods/spider-picker/space-triangle.svg')).toBe(true);
+  expect(flatten(id(root, 'pk-session:session')).some(node => node.svgPath === 'mods/spider-tabs/spider.svg')).toBe(true);
   const manifest = JSON.parse(readFileSync(resolve('packages/herdr/assets/picker/mod.json'), 'utf8'));
   expect(manifest.overlay.frame).toBe('none');
   await h.view.close();
@@ -353,6 +355,7 @@ it('indents child identities and uses the sidebar body and name fonts', async ()
   expect(parent).toBeDefined(); expect(child).toBeDefined();
   expect(parent.styles.pl?.[0]).toBe(10); expect(child.styles.pl?.[0]).toBe(26);
   expect(flatten(child).some(node => node.svgPath === 'mods/spider-agents/bot.svg')).toBe(true);
+  expect(flatten(parent).some(node => node.svgPath === 'mods/spider-tabs/spider.svg')).toBe(true);
   expect(root.styles.font_family?.[0]).toBe('CaskaydiaCove Nerd Font');
   expect(textStyle(parent, 'Writer').font_family).toBe('CaskaydiaCove Nerd Font');
   await h.view.close();
@@ -365,6 +368,8 @@ it('uses the same regular sidebar name style for every kind of row', async () =>
   h.state.terms.push({ ...terminal('view1'), parent: 't1', labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 'session', 'spider.run': 'run-a' } },
     { ...terminal('box-1.invalid/console'), parent: 'view1', labels: { 'spider.kind': 'remote-console', 'spider.session': 'session', 'spider.run': 'run-a', 'spider.machine': 'box-1.invalid' } });
   const root = h.view.render();
+  const consoleRow = id(root, 'pk-console:session:run-a:box-1.invalid/console');
+  expect(flatten(consoleRow).some(node => node.svgPath === 'mods/spider-chrome/terminal.svg')).toBe(true);
   for (const label of ['Work', 'Coding', 'Writer', 'Child', 'Child console', 'New tab', 'New space']) {
     expect.soft(textStyle(root, label), label).toMatchObject({ font_family: 'Fixture Mono', text_size: 13, weight: 400, text_color: '#ececed' });
   }

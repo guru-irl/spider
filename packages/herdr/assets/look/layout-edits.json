@@ -28,7 +28,7 @@
     "ui_font": "CaskaydiaCove Nerd Font",
     "terminal_opacity": 0,
     "cell_background_opacity": 0.6,
-    "traffic_lights": [-60, -60],
+    "traffic_lights": [-120, 7],
     "background": { "gradient": ["#18181a", "#22201e"], "angle": 176 },
     "colors": {
       "chrome": "#00000000", "canvas": "#00000000", "hover": "#ffffff12",

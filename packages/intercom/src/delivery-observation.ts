@@ -1,5 +1,10 @@
 import type { ConsumptionEvidence, MessageReceipt } from "./protocol.js";
 
+export const INTERCOM_EVIDENCE_SELECTORS = [
+  { type: "custom_message", customType: "intercom_message" },
+  { type: "custom", customType: "intercom_waiter_receipt" },
+] as const;
+
 export interface GenerationExclusion { excludedGeneration: string; complete: true }
 export interface DeliveryObservation<Evidence> {
   generation: string;
@@ -51,7 +56,7 @@ export function createDeliveryObserver<Evidence = unknown>() {
 export interface IntercomObservationPorts {
   sessionId: string;
   generation: string;
-  /** Complete physical entries of this session, never the active branch or model projection. */
+  /** Complete matching physical evidence of this session, never the active branch or model projection. */
   entries(): readonly unknown[];
   receipt(value: MessageReceipt): void;
   now(): number;
@@ -65,13 +70,14 @@ export function createIntercomDeliveryObserver(ports: IntercomObservationPorts) 
   const report = (id: string) => {
     const value = observer.snapshot(id);
     if (!value || value.state === "pending" || reported.get(id) === value.state) return;
+    if (value.observed) ids.delete(id);
     reported.set(id, value.state);
     ports.receipt({ messageId: id, status: value.state, timestamp: ports.now(), ...(value.evidence ? { evidence: value.evidence } : value.state === "not_injected" ? { evidence: { kind: "absence" as const, sessionId: ports.sessionId, activationEpoch: ports.generation, excludedGeneration: ports.generation, complete: true as const } } : {}) });
   };
   const competing = new Set<string>();
-  const observeEntries = (physicalEntries?: readonly unknown[]): boolean => {
+  const observeEntries = (read = ports.entries): boolean => {
     let entries: readonly unknown[];
-    try { entries = physicalEntries ?? ports.entries(); } catch { return false; }
+    try { entries = read(); } catch { return false; }
     competing.clear();
     for (const entry of entries) {
       if (!record(entry) || typeof entry.id !== "string") continue;
@@ -108,7 +114,19 @@ export function createIntercomDeliveryObserver(ports: IntercomObservationPorts) 
       return registered;
     },
     accept(id: string): void { observer.accept(id, ports.generation); },
-    observeEntries: (entries?: readonly unknown[]): void => { observeEntries(entries); },
+    observeEntries(entries?: readonly unknown[]): void { observeEntries(entries === undefined ? ports.entries : () => entries); },
+    needsEvidence(): boolean { return ids.size !== 0; },
+    recheckAbsence(id: string): boolean {
+      if (observer.snapshot(id)?.state !== "not_injected") return false;
+      // Reopen the observation so any evidence committed since the last scan
+      // can supersede the old absence. Keep the exclusion only on a complete read.
+      observer.settle(id, ports.generation);
+      const complete = observeEntries();
+      const result = observer.settle(id, ports.generation, complete && !competing.has(id)
+        ? { excludedGeneration: ports.generation, complete: true } : undefined);
+      report(id);
+      return result?.state === "not_injected";
+    },
     snapshot: (id: string): DeliveryObservation<ConsumptionEvidence> | undefined => observer.snapshot(id),
     priorReceipt(id: string): void { reported.delete(id); report(id); },
     matchedWaiter(id: string, evidence: Extract<ConsumptionEvidence, { kind: "waiter" }>): void {
@@ -120,8 +138,9 @@ export function createIntercomDeliveryObserver(ports: IntercomObservationPorts) 
       observer.settle(id, ports.generation, complete && !competing.has(id) ? { excludedGeneration: ports.generation, complete: true } : undefined);
       report(id);
     },
-    settle(proof?: GenerationExclusion): void {
-      const complete = observeEntries();
+    // The startup caller may supply its completed scan without keeping it in this observer.
+    settle(proof?: GenerationExclusion, read?: () => readonly unknown[]): void {
+      const complete = observeEntries(read);
       for (const id of ids) {
         observer.settle(id, ports.generation, complete && !competing.has(id) ? proof : undefined);
         report(id);

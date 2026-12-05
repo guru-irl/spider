@@ -3,12 +3,14 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import type { StatusPullRequest, StatusSeenSnapshot, StatusView } from "@spider/ui";
 import { pullRequestView } from "./pull-requests";
 import { isDeepStrictEqual } from "node:util";
+import { latestCustomEntry } from "../session-history.js";
 import type { DecisionSession } from "./session";
 
 const STATUS_SEEN_ENTRY = "spider.status-seen";
 
 type SeenReport = StatusSeenSnapshot["reports"][number];
 type SeenDecision = StatusSeenSnapshot["waiting"][number];
+type StatusHistorySession = { sessionId: string; ctx: { sessionManager: Pick<DecisionSession["ctx"]["sessionManager"], "getEntries"> } };
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every(text => typeof text === "string");
@@ -23,10 +25,12 @@ function isSeenDecision(value: unknown): value is SeenDecision {
   const row = object(value);
   return typeof row?.id === "string" && /^D[1-9]\d*$/u.test(row.id) && typeof row.title === "string";
 }
-function previousView(session: DecisionSession): StatusSeenSnapshot | undefined {
-  const entry = session.ctx.sessionManager.getEntries().findLast(row =>
-    row.type === "custom" && row.customType === STATUS_SEEN_ENTRY && object(row.data)?.sessionId === session.sessionId);
-  if (entry?.type !== "custom") return;
+function previousView(session: StatusHistorySession): StatusSeenSnapshot | undefined {
+  const manager = session.ctx.sessionManager;
+  const read = latestCustomEntry(manager, STATUS_SEEN_ENTRY, () => manager.getEntries(), row => object(row.data)?.sessionId === session.sessionId);
+  if (read.kind === "unknown") throw new Error("Session history is unavailable");
+  const entry = read.value;
+  if (!entry) return;
   const snapshot = object(object(entry.data)?.snapshot);
   if (snapshot && Array.isArray(snapshot.reports) && snapshot.reports.every(isSeenReport) &&
     Array.isArray(snapshot.waiting) && snapshot.waiting.every(isSeenDecision)) {
@@ -48,7 +52,7 @@ export function sessionStatusPullRequests(session: DecisionSession): StatusPullR
 }
 
 export function recordStatusView(
-  pi: Pick<ExtensionAPI, "appendEntry">, session: DecisionSession, status: StatusView | undefined, waiting: StatusSeenSnapshot["waiting"],
+  pi: Pick<ExtensionAPI, "appendEntry">, session: StatusHistorySession, status: StatusView | undefined, waiting: StatusSeenSnapshot["waiting"],
 ): StatusSeenSnapshot | undefined {
   const previous = previousView(session);
   const snapshot: StatusSeenSnapshot = { reports: status ? [{ sessionId: status.sessionId, report: status.report }] : [], waiting };

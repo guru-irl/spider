@@ -3,6 +3,7 @@ import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-codin
 type MessageRole = SessionMessageEntry["message"]["role"];
 type EntryType = SessionEntry["type"];
 type CustomType = "custom" | "custom_message";
+type CustomEntry = Extract<SessionEntry, { type: "custom" }>;
 type Usage = Extract<SessionEntry, { type: "usage" }>["usage"];
 type BillingUsage = Readonly<Omit<Usage, "cost"> & { cost: Readonly<Usage["cost"]> }>;
 
@@ -121,4 +122,31 @@ export function sessionHistory(manager: object): { kind: "stock" } | UnknownHist
     ordinal: id => attempt(() => narrow.getEntryOrdinal(id)),
     position: () => attempt(() => physicalCursor(narrow)),
   };
+}
+
+/** The latest matching custom row, in physical order unless a leaf is supplied. */
+export function latestCustomEntry(
+  manager: object,
+  customType: string,
+  loadStock: () => readonly SessionEntry[] | undefined,
+  matches: (entry: CustomEntry) => boolean = () => true,
+  activeLeaf?: () => string | null,
+): HistoryRead<CustomEntry | undefined> {
+  const history = sessionHistory(manager);
+  const match = (entry: SessionEntry): entry is CustomEntry => entry.type === "custom" && entry.customType === customType && matches(entry);
+  if (history.kind === "stock") return { kind: "known", value: loadStock()?.findLast(match) };
+  if (history.kind === "unknown") return history;
+  const scope = attempt(() => {
+    if (!activeLeaf) return {};
+    const leafId = activeLeaf();
+    if (leafId !== null && typeof leafId !== "string") throw new Error("Invalid history leaf");
+    return { on: { leafId } };
+  });
+  if (scope.kind === "unknown") return scope;
+  return history.entries({ ...scope.value, select: [{ type: "custom", customType }],
+  }, rows => {
+    let latest: CustomEntry | undefined;
+    for (const entry of rows) if (match(entry)) latest = entry;
+    return latest;
+  });
 }

@@ -5,6 +5,7 @@ import { paths } from "@spider/db-core";
 import { safeError } from "@spider/organism";
 import { coverTranscript } from "@spider/ui";
 import { readLayer } from "../control.js";
+import { latestCustomEntry } from "../session-history.js";
 import { ACCENT_KEY, ACCENTS, SPIDER_BLUE, storedAccent, type Accent } from "./palette.js";
 import { accentPicker } from "./picker.js";
 import { accentThemeMatches, copyAccentTheme } from "./theme.js";
@@ -27,9 +28,10 @@ function applyAccent(ui: ExtensionUIContext, accent: Accent): void {
   if (!accentThemeMatches(ui.theme, accent)) setTheme(ui, copyAccentTheme(ui.theme, accent));
 }
 
-export function sessionAccent(manager: Pick<ExtensionContext['sessionManager'], 'getBranch'>): Accent {
-  const entry = manager.getBranch?.().findLast(item => item.type === "custom" && item.customType === ACCENT_ENTRY);
-  const data = entry?.type === "custom" ? entry.data as { accent?: unknown } | undefined : undefined;
+export function sessionAccent(manager: Pick<ExtensionContext['sessionManager'], 'getBranch' | 'getLeafId'>): Accent | undefined {
+  const read = latestCustomEntry(manager, ACCENT_ENTRY, () => manager.getBranch?.(), undefined, () => manager.getLeafId());
+  if (read.kind === "unknown") return;
+  const data = read.value?.data as { accent?: unknown } | undefined;
   return storedAccent(data?.accent) ?? defaultAccent();
 }
 
@@ -42,6 +44,10 @@ export function registerAccentPicker(
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
     const accent = sessionAccent(ctx.sessionManager);
     const { ui } = ctx;
+    if (!accent) {
+      ui.notify("Could not restore the saved session accent. Session history is unavailable.", "warning");
+      return;
+    }
     applyAccent(ui, accent);
     if (event.reason === "startup") return;
 

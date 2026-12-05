@@ -3,7 +3,8 @@ import type { Blocker, Home } from "@spider/db-core/roam/types";
 import { openDbReadOnly, openGlobal, openGlobalReadOnly, paths, type Db } from "@spider/db-core";
 import { join } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
-import { INTERCOM_HOST_EVENT, addressKey, createIntercomDeliveryObserver, isSessionEndpoint, sameAddress, type FederationBlockers, type IntercomHostRequest, type MessageReceipt, type SessionAddress, type SessionEndpoint } from "@spider/intercom/protocol";
+import { INTERCOM_HOST_EVENT, INTERCOM_EVIDENCE_SELECTORS, addressKey, createIntercomDeliveryObserver, isSessionEndpoint, sameAddress, type FederationBlockers, type IntercomHostRequest, type MessageReceipt, type SessionAddress, type SessionEndpoint } from "@spider/intercom/protocol";
+import { sessionHistory } from "../session-history.js";
 import type { SessionGenerationExclusion } from "@spider/roam/intercom-contracts";
 import type { ReconcileProof } from "@spider/roam/intercom-delivery";
 import { intercomExclusion, probeIntercomProcess, recordIntercomGeneration, type NativeProcess } from "@spider/roam/intercom-exclusion";
@@ -142,8 +143,15 @@ export async function reconcileOwnIntercom(ctx: ExtensionContext, requests: read
   return requests.map(request => {
     const receipts: MessageReceipt[] = [], owner = request.owner;
     const entries = () => {
-      if (ctx.sessionManager.getSessionId() !== owner.address.sessionId || !ctx.sessionManager.getSessionFile()) throw new Error("own-session-entries-unavailable");
-      return ctx.sessionManager.getEntries();
+      const manager = ctx.sessionManager;
+      if (manager.getSessionId() !== owner.address.sessionId || !manager.getSessionFile()) throw new Error("own-session-entries-unavailable");
+      const history = sessionHistory(manager);
+      if (history.kind === "stock") return manager.getEntries();
+      if (history.kind === "windowed") {
+        const read = history.entries({ select: INTERCOM_EVIDENCE_SELECTORS }, rows => Array.from(rows));
+        if (read.kind === "known") return read.value;
+      }
+      throw new Error("own-session-entries-unavailable");
     };
     const observer = createIntercomDeliveryObserver({ sessionId: owner.address.sessionId, generation: owner.activationEpoch, entries, receipt: receipt => receipts.push(receipt), now: Date.now });
     observer.register(request.messageId);

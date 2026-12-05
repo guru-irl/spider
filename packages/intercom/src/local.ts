@@ -1,8 +1,8 @@
 import { isMessage, isSessionInfo, isSessionEndpoint } from "./broker/protocol.js";
 import { getIntercomScopeId } from "./config.js";
 import { INTERCOM_HOST_EVENT, INTERCOM_RESOLVE_EVENT, qualifiedLinkSessionId, type IntercomHostRequest, type IntercomResolveRequest, type LinkTargetPlan, type RoamIntercomToolOptions } from "./host-api.js";
-import { FEDERATION_FEATURE, createIntercomDeliveryObserver, receiptReleasesPayload, sessionAddress, sameAddress, resolveSessionTarget as resolveRosterTarget, qualifiedName, type SessionAddress } from "./protocol.js";
-import { defineTool, type ContextEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { FEDERATION_FEATURE, INTERCOM_EVIDENCE_SELECTORS, createIntercomDeliveryObserver, receiptReleasesPayload, sessionAddress, sameAddress, resolveSessionTarget as resolveRosterTarget, qualifiedName, type SessionAddress, type SessionEndpoint } from "./protocol.js";
+import { defineTool, type ContextEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "crypto";
 import { existsSync } from "node:fs";
 import { Type } from "typebox";
@@ -682,7 +682,22 @@ export interface IntercomAccentOptions {
   accent?(ctx: ExtensionContext): string | undefined;
   onPeerSession?(session: SessionInfo): void;
 }
-export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: RoamIntercomToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions): IntercomRegistration {
+const INTERCOM_RESTORE_SELECTORS = [
+  ...INTERCOM_EVIDENCE_SELECTORS,
+  { type: "custom", customType: "intercom_receipt_ack" },
+  { type: "custom", customType: "intercom_pending" },
+  { type: "custom", customType: "intercom_sent" },
+  { type: "custom", customType: "intercom_reply_notice" },
+  { type: "custom", customType: "intercom_expired" },
+  { type: "custom", customType: "intercom_ask_settled" },
+] as const;
+type IntercomHistory = { kind: "stock" } | { kind: "unknown" } | {
+  kind: "windowed";
+  entries<T>(query: { select: readonly { type: "custom" | "custom_message"; customType: string }[] },
+    consume: (entries: Iterable<SessionEntry>) => T): { kind: "known"; value: T } | { kind: "unknown" };
+};
+export type IntercomHistoryReader = (manager: ExtensionContext["sessionManager"]) => IntercomHistory;
+export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: RoamIntercomToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions, historyReader?: IntercomHistoryReader): IntercomRegistration {
   const link = v0 && "registerLink" in v0 ? v0 : undefined;
   const legacy = v0 && "prepare" in v0 ? v0 : undefined;
   let client: IntercomClient | null = null;
@@ -727,13 +742,23 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
 
   const seenInboundMessages = new Map<string, number>();
   const settledInboundAsks = new Set<string>();
+  let historyMode: IntercomHistory["kind"] = "stock";
   function ownSessionEntries(ctx: ExtensionContext, sessionId: string, cached?: readonly unknown[]): readonly unknown[] {
     const manager = ctx.sessionManager;
-    if (manager.getSessionId() !== sessionId || !manager.getEntries) throw new Error("own-session-entries-unavailable");
+    if (manager.getSessionId() !== sessionId || (historyMode === "stock" && !manager.getEntries)) throw new Error("own-session-entries-unavailable");
     const file = manager.getSessionFile?.();
     // Pi keeps fresh sessions in memory until the first conversation message.
     if (file && !existsSync(file)) throw new Error("own-session-entries-unpersisted");
-    return cached ?? manager.getEntries();
+    if (historyMode === "stock") return cached ?? manager.getEntries();
+    if (historyMode === "windowed") {
+      if (cached) return cached;
+      const history = historyReader?.(manager);
+      if (history?.kind === "windowed") {
+        const read = history.entries({ select: INTERCOM_EVIDENCE_SELECTORS }, rows => Array.from(rows));
+        if (read.kind === "known") return read.value;
+      }
+    }
+    throw new Error("own-session-entries-unavailable");
   }
   function indexPhysicalEntries(entries: readonly unknown[]): Map<string, unknown[]> {
     const index = new Map<string, unknown[]>();
@@ -787,7 +812,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       if (settledInboundAsks.has(id) || pending.deadline !== undefined && pending.deadline <= Date.now()) continue;
       const previous = restoredDeliveries.get(id) ?? deliveryObserver;
       if (previous?.snapshot(id)?.state !== "not_injected") continue;
-      restoredDeliveries.delete(id); pendingInbound.delete(id);
+      if (historyMode === "stock") restoredDeliveries.delete(id);
+      pendingInbound.delete(id);
       handleIncomingMessage(runtimeContext!, pending.from, pending.deadline === undefined ? pending.message : { ...pending.message, remainingMs: Math.max(0, pending.deadline - Date.now()) });
     }
   }
@@ -1583,6 +1609,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (!liveContext) {
       return;
     }
+    if (historyMode === "unknown") {
+      emitMessageReceipt(message.id, "unknown", "Saved delivery evidence is unavailable.");
+      return;
+    }
     const receiverReceivedAt = Date.now();
     const historical = historicalReceipts.get(message.id);
     if (historical) { client?.sendMessageReceipt(historical); return; }
@@ -1590,16 +1620,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     if (settledInboundAsks.has(message.id)) return;
     const restored = restoredDeliveries.get(message.id);
     if (restored) {
-      restored.observeEntries();
+      if (historyMode === "windowed" && restored.snapshot(message.id)?.state === "not_injected") {
+        if (!restored.recheckAbsence(message.id)) return;
+      } else restored.observeEntries();
       if (restored.snapshot(message.id)?.state !== "not_injected" || !liveContext.isIdle()) { restored.priorReceipt(message.id); return; }
       restoredDeliveries.delete(message.id);
     }
-    if (hasSeenInboundMessage(from, message, receiverReceivedAt)) {
-      if (deliveryObserver?.snapshot(message.id)?.state !== "not_injected" || !liveContext.isIdle() || settledInboundAsks.has(message.id)) {
-        deliveryObserver?.priorReceipt(message.id);
-        return;
-      }
+    const seen = hasSeenInboundMessage(from, message, receiverReceivedAt);
+    const prior = deliveryObserver?.snapshot(message.id);
+    if (seen && (prior?.state !== "not_injected" || !liveContext.isIdle() || settledInboundAsks.has(message.id))) {
+      deliveryObserver?.priorReceipt(message.id);
+      return;
     }
+    if (historyMode === "windowed" && prior?.state === "not_injected" && !deliveryObserver?.recheckAbsence(message.id)) return;
     if (!deliveryObserver?.register(message.id)) { deliveryObserver?.priorReceipt(message.id); return; }
     const receivedMessage = { ...message, receiverReceivedAt };
     pi.appendEntry("intercom_pending", { messageId: message.id, sessionId: currentSessionId, activationEpoch,
@@ -2074,40 +2107,41 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       return false;
     }
   }
-  function startSessionRuntime(ctx: ExtensionContext): void {
-    const previousClient = client;
-    failPendingOutboxRequests(runtimeGeneration, "session_ended", "Session replaced");
-    shuttingDown = false;
-    disposed = false;
-    runtimeStarted = true;
-    runtimeGeneration += 1;
-    outboxRequestIds.clear();
-    reconnectAttempt = 0;
-    clearDisconnectWarning();
-    clearReconnectTimer();
-    clearStartupConnectTimer();
-    clearNamePollTimer();
-    rejectReplyWaiter(new Error("Session replaced"));
-    v0AskInFlight?.abort.abort();
-    v0AskInFlight = null;
-    replyTracker.reset();
-    initiatingIntercomId = undefined;
-    if (previousClient) {
-      client = null;
-      void previousClient.disconnect().catch(() => undefined);
-    }
-    runtimeContext = ctx;
-    currentSessionId = ctx.sessionManager.getSessionId();
-    activationEpoch = randomUUID();
-    hostContext = { sessionId: currentSessionId, scopeId: getIntercomScopeId() ?? null, activationEpoch };
-    pi.events.emit(INTERCOM_HOST_EVENT, hostContext);
-    const ownSessionId = currentSessionId;
-    deliveryObserver = createIntercomDeliveryObserver({ sessionId: ownSessionId, generation: activationEpoch,
+  function registerRestoredDelivery(ctx: ExtensionContext, ownSessionId: string, id: string, generation: string) {
+    const restored = createIntercomDeliveryObserver({ sessionId: ownSessionId, generation,
       entries: () => ownSessionEntries(ctx, ownSessionId),
-      receipt: recordReceipt, now: () => Date.now() });
-    restoredDeliveries.clear(); durableReceipts.clear(); historicalReceipts.clear(); acknowledgedReceipts.clear(); orphanReplies.clear(); notifiedOrphanReplies.clear(); seenInboundMessages.clear(); settledInboundAsks.clear(); pendingInbound.clear();
-    for (const timer of incomingDeadlines.values()) clearTimeout(timer); incomingDeadlines.clear();
-    const restoredEntries = ctx.sessionManager.getEntries?.() ?? [];
+      receipt(receipt) {
+        // After draining, keep the proof rather than the observer or its history rows.
+        if (historyMode === "windowed" && (receipt.status === "injected" || receipt.status === "matched_waiter")) {
+          historicalReceipts.set(receipt.messageId, receipt);
+        }
+        recordReceipt(receipt);
+      }, now: Date.now });
+    restored.register(id); restored.accept(id);
+    return restored;
+  }
+  function reconcileRestoredDelivery(ownSessionId: string, id: string, owner: SessionEndpoint, reconcile: NonNullable<IntercomHostRequest["reconcile"]>, restored: ReturnType<typeof createIntercomDeliveryObserver>): void {
+    const ticket = runtimeGeneration;
+    void reconcile(id, owner).then(receipt => {
+      if (runtimeGeneration !== ticket || currentSessionId !== ownSessionId) return;
+      const evidence = receipt.status === "not_injected" && receipt.evidence?.kind === "absence" ? receipt.evidence : undefined;
+      restored.settle(evidence ? { excludedGeneration: evidence.excludedGeneration, complete: true } : undefined);
+    }, () => { if (runtimeGeneration === ticket) restored.settle(); });
+  }
+  function restoreBrokerPendingDeliveries(ctx: ExtensionContext, ownSessionId: string): void {
+    const pendingOwn = hostContext?.pendingOwn, reconcile = hostContext?.reconcile, ticket = runtimeGeneration;
+    if (!pendingOwn || !reconcile) return;
+    void pendingOwn().then(items => {
+      if (runtimeGeneration !== ticket || currentSessionId !== ownSessionId) return;
+      for (const item of items.slice(-MAX_PENDING_RECEIPTS)) {
+        if (restoredDeliveries.has(item.messageId) || !sameAddress(item.owner.address, { sessionId: ownSessionId, scopeId: getIntercomScopeId() ?? null })) continue;
+        const restored = registerRestoredDelivery(ctx, ownSessionId, item.messageId, item.owner.activationEpoch);
+        restoredDeliveries.set(item.messageId, restored);
+        reconcileRestoredDelivery(ownSessionId, item.messageId, item.owner, reconcile, restored);
+      }
+    }).catch(() => {});
+  }
+  function restoreSavedDeliveries(ctx: ExtensionContext, ownSessionId: string, restoredEntries: readonly SessionEntry[], stock: boolean): void {
     const restoredFile = ctx.sessionManager.getSessionFile?.();
     const restoredEntriesPersisted = !restoredFile || existsSync(restoredFile);
     for (const entry of restoredEntries) {
@@ -2120,8 +2154,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const pendingHistory = restoredEntries.filter(entry => entry.type === "custom" && entry.customType === "intercom_pending" &&
       (!entry.timestamp || Date.now() - Date.parse(entry.timestamp) <= 60 * 60 * 1000)).slice(-MAX_PENDING_RECEIPTS);
     const pendingIds = new Set(pendingHistory.map(entry => (entry as { data: { messageId?: string } }).data?.messageId));
-    // One cached physical tree is shared by every restored observer during startup.
-    let startupEntries: readonly unknown[] | undefined = restoredEntries;
     const restoredIndex = indexPhysicalEntries(restoredEntries);
     for (const entry of restoredEntries) {
       if (entry.type === "custom" && entry.customType === "intercom_reply_notice") {
@@ -2164,43 +2196,26 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       }
       restoredIds.add(id);
       if (acknowledgedReceipts.has(receiptKey({ messageId: id, status: "injected" })) || acknowledgedReceipts.has(receiptKey({ messageId: id, status: "matched_waiter" }))) continue;
-      const restored = createIntercomDeliveryObserver({ sessionId: ownSessionId, generation,
-        entries: () => ownSessionEntries(ctx, ownSessionId, startupEntries ? restoredIndex.get(id) ?? [] : undefined), receipt: recordReceipt, now: Date.now });
-      restored.register(id); restored.accept(id);
-      const data = entry.type === "custom" ? entry.data as { owner?: import("./protocol.js").SessionEndpoint } | undefined : undefined;
-      const owner = data?.owner, reconcile = hostContext?.reconcile, ticket = runtimeGeneration;
-      if (owner && reconcile) {
-        void reconcile(id, owner).then(receipt => {
-          if (runtimeGeneration !== ticket || currentSessionId !== ownSessionId) return;
-          const evidence = receipt.status === "not_injected" && receipt.evidence?.kind === "absence" ? receipt.evidence : undefined;
-          restored.settle(evidence ? { excludedGeneration: evidence.excludedGeneration, complete: true } : undefined);
-        }, () => { if (runtimeGeneration === ticket) restored.settle(); });
-      } else restored.settle(owner ? hostContext?.exclusion?.(owner) : undefined);
+      const restored = registerRestoredDelivery(ctx, ownSessionId, id, generation);
+      const data = entry.type === "custom" ? entry.data as { owner?: SessionEndpoint } | undefined : undefined;
+      const owner = data?.owner, reconcile = hostContext?.reconcile;
+      if (owner && reconcile) reconcileRestoredDelivery(ownSessionId, id, owner, reconcile, restored);
+      else {
+        const evidence = restoredIndex.get(id) ?? [];
+        restored.settle(owner ? hostContext?.exclusion?.(owner) : undefined, () => ownSessionEntries(ctx, ownSessionId, evidence));
+      }
       if (!restored.snapshot(id)?.observed) restoredDeliveries.set(id, restored);
     }
-    startupEntries = undefined;
-    const pendingOwn = hostContext?.pendingOwn, reconcileOwn = hostContext?.reconcile, reconciliationTicket = runtimeGeneration;
-    if (pendingOwn && reconcileOwn) void pendingOwn().then(items => {
-      if (runtimeGeneration !== reconciliationTicket || currentSessionId !== ownSessionId) return;
-      for (const item of items.slice(-MAX_PENDING_RECEIPTS)) {
-        if (restoredDeliveries.has(item.messageId) || !sameAddress(item.owner.address, { sessionId: ownSessionId, scopeId: getIntercomScopeId() ?? null })) continue;
-        const restored = createIntercomDeliveryObserver({ sessionId: ownSessionId, generation: item.owner.activationEpoch,
-          entries: () => ownSessionEntries(ctx, ownSessionId, startupEntries ? restoredIndex.get(item.messageId) ?? [] : undefined), receipt: recordReceipt, now: Date.now });
-        restored.register(item.messageId); restored.accept(item.messageId); restoredDeliveries.set(item.messageId, restored);
-        void reconcileOwn(item.messageId, item.owner).then(receipt => {
-          if (runtimeGeneration !== reconciliationTicket || currentSessionId !== ownSessionId) return;
-          const evidence = receipt.status === "not_injected" && receipt.evidence?.kind === "absence" ? receipt.evidence : undefined;
-          restored.settle(evidence ? { excludedGeneration: evidence.excludedGeneration, complete: true } : undefined);
-        }, () => { if (runtimeGeneration === reconciliationTicket) restored.settle(); });
-      }
-    }).catch(() => {});
-    for (const entry of ctx.sessionManager.getEntries?.() ?? []) {
+    restoreBrokerPendingDeliveries(ctx, ownSessionId);
+    // On stock Pi retain the original reads around restore and synchronous receipt writes.
+    const entries = () => stock ? ctx.sessionManager.getEntries?.() ?? [] : restoredEntries;
+    for (const entry of entries()) {
       if (entry.type === "custom" && entry.customType === "intercom_sent") {
         const data = entry.data as { message?: { replyTo?: string } } | undefined;
         if (data?.message?.replyTo) replyTracker.markReplied(data.message.replyTo);
       }
     }
-    for (const entry of ctx.sessionManager.getEntries?.() ?? []) {
+    for (const entry of entries()) {
       if (entry.type !== "custom" || entry.customType !== "intercom_pending") continue;
       const data = entry.data as { sessionId?: string; messageId?: string; expectsReply?: boolean; deadline?: number; receivedAt?: number; from?: SessionInfo } | undefined;
       if (data?.sessionId === ownSessionId && typeof data.messageId === "string" && data.expectsReply && typeof data.deadline === "number" && typeof data.receivedAt === "number" && data.from) {
@@ -2208,6 +2223,51 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       }
     }
     for (const ask of settledInboundAsks) replyTracker.dismissPendingAsk(ask);
+  }
+  function startSessionRuntime(ctx: ExtensionContext): void {
+    const previousClient = client;
+    failPendingOutboxRequests(runtimeGeneration, "session_ended", "Session replaced");
+    shuttingDown = false;
+    disposed = false;
+    runtimeStarted = true;
+    runtimeGeneration += 1;
+    outboxRequestIds.clear();
+    reconnectAttempt = 0;
+    clearDisconnectWarning();
+    clearReconnectTimer();
+    clearStartupConnectTimer();
+    clearNamePollTimer();
+    rejectReplyWaiter(new Error("Session replaced"));
+    v0AskInFlight?.abort.abort();
+    v0AskInFlight = null;
+    replyTracker.reset();
+    initiatingIntercomId = undefined;
+    if (previousClient) {
+      client = null;
+      void previousClient.disconnect().catch(() => undefined);
+    }
+    runtimeContext = ctx;
+    currentSessionId = ctx.sessionManager.getSessionId();
+    activationEpoch = randomUUID();
+    hostContext = { sessionId: currentSessionId, scopeId: getIntercomScopeId() ?? null, activationEpoch };
+    pi.events.emit(INTERCOM_HOST_EVENT, hostContext);
+    const ownSessionId = currentSessionId;
+    deliveryObserver = createIntercomDeliveryObserver({ sessionId: ownSessionId, generation: activationEpoch,
+      entries: () => ownSessionEntries(ctx, ownSessionId),
+      receipt: recordReceipt, now: () => Date.now() });
+    restoredDeliveries.clear(); durableReceipts.clear(); historicalReceipts.clear(); acknowledgedReceipts.clear(); orphanReplies.clear(); notifiedOrphanReplies.clear(); seenInboundMessages.clear(); settledInboundAsks.clear(); pendingInbound.clear();
+    for (const timer of incomingDeadlines.values()) clearTimeout(timer); incomingDeadlines.clear();
+    const history = historyReader?.(ctx.sessionManager) ?? { kind: "stock" as const };
+    const restored = history.kind === "windowed"
+      ? history.entries({ select: INTERCOM_RESTORE_SELECTORS }, rows => Array.from(rows)) : history;
+    historyMode = restored.kind === "unknown" ? "unknown" : history.kind;
+    if (restored.kind === "unknown") {
+      // Incoming work may already have been delivered. Do not reoffer it to Pi on an incomplete restore.
+      notifyIfLive(ctx, "Intercom could not restore saved delivery evidence. Reopen the session before receiving messages.", "warning");
+    } else {
+      const entries = restored.kind === "stock" ? ctx.sessionManager.getEntries?.() ?? [] : restored.value;
+      restoreSavedDeliveries(ctx, ownSessionId, entries, restored.kind === "stock");
+    }
     currentIntercomSessionId = resolveConfiguredIntercomSessionId(currentSessionId, config);
     publishIntercomSessionId(currentIntercomSessionId);
     currentModel = ctx.model?.id ?? "unknown";
@@ -2351,21 +2411,26 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   });
 
   pi.on("message_end", () => {
+    if (historyMode === "unknown" || (historyMode === "windowed" && !deliveryObserver?.needsEvidence() && !restoredDeliveries.size)) return;
     try {
-      deliveryObserver?.observeEntries();
-      const physicalEntries = indexPhysicalEntries(ownSessionEntries(runtimeContext!, currentSessionId!));
+      const evidence = historyMode === "windowed" ? ownSessionEntries(runtimeContext!, currentSessionId!) : undefined;
+      deliveryObserver?.observeEntries(evidence);
+      const physicalEntries = indexPhysicalEntries(evidence ?? ownSessionEntries(runtimeContext!, currentSessionId!));
       for (const [id, observer] of restoredDeliveries) {
         observer.observeEntries(physicalEntries.get(id) ?? []);
         if (observer.snapshot(id)?.observed) restoredDeliveries.delete(id);
       }
     } catch { /* Missing physical metadata never proves injection. */ }
   });
+  function settleDelivery(): void {
+    if (historyMode === "stock" || deliveryObserver?.needsEvidence()) deliveryObserver?.settle();
+  }
   pi.on("agent_settled", () => {
-    try { deliveryObserver?.settle(); } catch { /* Settlement alone does not exclude old queued messages. */ }
+    try { settleDelivery(); } catch { /* Settlement alone does not exclude old queued messages. */ }
   });
   pi.on("session_shutdown", async (event) => {
     // Pi emits shutdown before stopping the old agent, including on quit.
-    try { deliveryObserver?.settle(); } catch { /* Shutdown intent is not old-generation exclusion proof. */ }
+    try { settleDelivery(); } catch { /* Shutdown intent is not old-generation exclusion proof. */ }
     unsubscribeExtensionRegister();
     unsubscribeSubagentControlIntercom();
     unsubscribeSubagentResultIntercom();

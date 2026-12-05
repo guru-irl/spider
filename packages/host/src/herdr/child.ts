@@ -12,6 +12,7 @@ import { HerdrError } from '@spider/herdr/client/parse';
 import { HERDR_NOTICES, herdrErrorNotice, remoteUnavailableNotice, inactiveHerdrNotice, inactiveHerdrGuardNotice, type InactiveReason } from '@spider/herdr/notices';
 import { parseHerdrConfig } from '@spider/herdr/config';
 import { registerHerdrJobs } from '@spider/herdr/jobs/register';
+import { sessionHistory } from '../session-history.js';
 import type { JobMonitor } from '@spider/herdr/jobs/monitor';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { jobJournalRoot } from '@spider/herdr/jobs/store';
@@ -186,7 +187,7 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
     if (!path) throw new HerdrError('runtime-target-unavailable', 'Destination runtime has not been resolved');
     return path;
   };
-  const jobs = registerHerdrJobs(registrationPi, { currentOwner: () => owner, jobIdsForToolResult,
+  const jobs = registerHerdrJobs(registrationPi, { currentOwner: () => owner, jobIdsForToolResult, noticeHistory: sessionHistory,
     activationFailed: error => { remoteUnavailableReason = remoteUnavailableNotice(error, 'subagent', 'monitor'); }, bind: m => {
     monitor = m;
     if (m) remoteUnavailableReason = undefined;

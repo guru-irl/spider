@@ -10,6 +10,7 @@ import { openDbAt, paths } from "@spider/db-core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { configValues, controlConfig } from "../control";
 import { createHostSessionFixture } from "../__tests__/fixtures/pi-events";
+import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import { protectAdmissionApi, type Admission, type AdmissionGate } from "../roam/admission";
 import { executeDecisionAction } from "./actions";
 import { registerDecisionSessions } from "./session";
@@ -39,14 +40,15 @@ function wire(pi: ExtensionAPI, now: () => number, minutes = () => 20) {
   return { ...sessions, dispose };
 }
 function controlled(manager: SessionManager, minutes?: () => number, gate?: AdmissionGate) {
-  const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager });
+  const notices: string[] = [];
+  const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager, notify: text => notices.push(text) });
   const api = { ...fixture.pi, appendEntry: manager.appendCustomEntry.bind(manager) } as unknown as ExtensionAPI;
   const mounted = wire(gate ? protectAdmissionApi(api, gate) : api, () => performance.now(), minutes);
   function emit(type: string, extra = {}) {
     for (const handler of fixture.hooks.get(type) ?? []) handler({ type, ...extra }, fixture.ctx);
   }
   return {
-    ...mounted, emit,
+    ...mounted, emit, manager: fixture.ctx.sessionManager, notices,
     reminders: () => manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "spider.status_nudge"),
     start: () => emit("session_start", { reason: "startup" }),
     shutdown: () => emit("session_shutdown", { reason: "reload" }),
@@ -113,6 +115,35 @@ it("counts only active time and appends at most one reminder per window", () => 
     child.emit("turn_end");
     expect(child.reminders()).toHaveLength(4);
   } finally { child.shutdown(); child.dispose(); }
+});
+
+it.each(["stock", "windowed", "wrong-report", "unreadable"])("uses the physical status clock without inventing elapsed time (%s)", mode => {
+  vi.useFakeTimers({ toFake: ["performance"] });
+  const manager = SessionManager.inMemory(cwd), sessionId = manager.getSessionId();
+  const root = manager.appendCustomEntry("root", {});
+  const checkpoint = (sessionId: string, reportVersion: number, activeMs: number) => ({ sessionId, reportVersion, activeMs, lastNudgeAtActiveMs: 0 });
+  manager.appendCustomEntry("spider.status-clock", checkpoint(sessionId, 0, (mode === "wrong-report" ? 20 : 18) * minute));
+  const latest = manager.appendCustomEntry("spider.status-clock", checkpoint(sessionId, mode === "wrong-report" ? 1 : 0, 19 * minute));
+  manager.appendCustomEntry("spider.status-clock", checkpoint("other-session", 0, 0));
+  manager.branch(root);
+  manager.appendCustomEntry("active-branch", {});
+  const pi = controlled(manager), full = vi.spyOn(pi.manager, "getEntries");
+  if (mode !== "stock") Object.assign(pi.manager, windowedHistory(() => manager.getEntries(), () => manager.getLeafId(), {
+    readBody(row) { if (mode === "unreadable" && row.id === latest) throw Error("Cold clock unreadable"); },
+  }));
+  try {
+    pi.start();
+    pi.emit("agent_start");
+    vi.advanceTimersByTime(minute);
+    pi.emit("turn_end");
+    expect(pi.reminders()).toHaveLength(mode === "wrong-report" || mode === "unreadable" ? 0 : 1);
+    pi.emit("agent_end");
+    expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+    if (mode === "unreadable") {
+      expect(pi.notices).toEqual([expect.stringMatching(/saved status clock.*history is unavailable/)]);
+      expect(manager.getEntries().filter(row => row.type === "custom" && row.customType === "spider.status-clock")).toHaveLength(3);
+    }
+  } finally { pi.shutdown(); pi.dispose(); }
 });
 
 it("uses configured active minutes and reports invalid values with fallback", () => {

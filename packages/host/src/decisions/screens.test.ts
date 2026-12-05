@@ -13,10 +13,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
 import { FakeTerminal, transcriptTestImage } from "../__tests__/fixtures/agents-tui";
 import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/pi-events";
+import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import { configValues, controlConfig } from "../control";
 import spiderExtension from "../extension";
 import { trackReloadActivity } from "../reload-activity";
 import { registerDecisionScreens } from "./screens";
+import { recordStatusView } from "./status-screen";
 import { openDecisionStore } from "./store";
 
 const identity = (text: string) => text;
@@ -400,6 +402,27 @@ it("opens a waiting item in Decisions, answers it, and removes it from Status", 
   expect(app.screen().join("\n")).not.toContain("Release timing");
   app.send("\x1b");
   expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
+});
+
+it.each(["stock", "windowed", "unreadable"])("compares the status view with its last physical snapshot (%s)", mode => {
+  const manager = SessionManager.inMemory("/fixture"), sessionId = manager.getSessionId();
+  const saved = { reports: [{ sessionId, report }], waiting: [] };
+  const root = manager.appendCustomEntry("spider.status-seen", { sessionId, snapshot: { reports: [], waiting: [] } });
+  const latest = manager.appendCustomEntry("spider.status-seen", { sessionId, snapshot: saved });
+  manager.appendCustomEntry("spider.status-seen", { sessionId: "another-session", snapshot: { reports: [], waiting: [] } });
+  manager.branch(root);
+  manager.appendCustomEntry("active-branch", {});
+  const readRows = manager.getEntries.bind(manager), leaf = manager.getLeafId.bind(manager);
+  const full = vi.spyOn(manager, "getEntries"), appendEntry = vi.fn();
+  if (mode !== "stock") Object.assign(manager, windowedHistory(readRows, leaf, {
+    readBody(row) { if (mode === "unreadable" && row.id === latest) throw Error("Cold view unreadable"); },
+  }));
+  const session = { ctx: { sessionManager: manager }, sessionId };
+  const compare = () => recordStatusView({ appendEntry }, session, { sessionId, sessionName: "Fixture", createdAt: 0, report }, []);
+  if (mode === "unreadable") expect(compare).toThrow(/history.*unavailable/i);
+  else expect(compare()).toEqual(saved);
+  expect(appendEntry).not.toHaveBeenCalled();
+  expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
 });
 
 it("uses the previous view after reload even when its report version was pruned", async () => {

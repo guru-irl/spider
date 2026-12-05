@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { MOVE_ELAPSED_MS_LIMIT, MOVE_PROGRESS_LIMIT, type MoveProgress } from "../../../herdr/assets/shared/feed.js";
 import type { Clock } from "../contracts";
-import { completedMovePhases, moveMachineLabel, phaseForStep, unknownMachine, type RelocateProgressObserver } from "./move-progress";
+import { completedMovePhases, moveMachineLabel, phaseForStep, unknownMachine, type MoveWait, type RelocateProgressObserver } from "./move-progress";
 import type { SettledRelocateOutcome } from "./relocate";
 import type { SessionStatus } from "./session-stop-types";
 import type { MovingHome, RelocateHome, RelocateRequest, SessionId, StoppedHome } from "./types";
 
 export const MOVE_PROGRESS_ELAPSED_MS_LIMIT: number = MOVE_ELAPSED_MS_LIMIT;
-const HEARTBEAT_MS = 2_000, RESULT_TTL_MS = 10 * 60_000, MAX_RECENT = 32;
+const HEARTBEAT_MS = 2_000, STALL_MS = 60_000, RESULT_TTL_MS = 10 * 60_000, MAX_RECENT = 32;
 const realClock: Clock = { now: Date.now, later(ms, fn) {
   const timer = setTimeout(fn, ms); timer.unref();
   return () => clearTimeout(timer);
@@ -42,7 +42,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
   const tails = new Map<SessionId, Promise<void>>();
   const moves = new Map<SessionId, MoveTurn>();
   const pending = new Map<string, MoveProgress>();
-  const recent = new Map<string, { progress: MoveProgress; expires: number; began: number | null }>();
+  const recent = new Map<string, { progress: MoveProgress; expires: number }>();
   const recovered = new Map(interrupted.map(row => [row.sessionId, row]));
 
   function labels(): ReadonlyMap<string, string> | undefined {
@@ -84,73 +84,82 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
           result: new Promise<RelocateHome | null>(resolve => { settle = resolve; }) };
         moves.set(id, move);
         const startedAt = clock.now();
-        let began: number | null = monotonicNow();
+        const began = monotonicNow();
+        let lastAdvance = began, waiting: MoveWait | null = null, finished = false;
         const roster = labels();
         const destinationLabel = moveMachineLabel(roster?.get(destinationMachine));
         prune();
-        const prior = recent.get(id);
         let sourceMachine: string | undefined;
         let cancelHeartbeat: (() => void) | undefined;
         const publish = (update: Partial<MoveProgress> = {}) => {
-          progress = { ...progress, ...update, revision: progress.revision + 1, updatedAt: clock.now(),
-            elapsedMs: began === null ? null : Math.min(MOVE_PROGRESS_ELAPSED_MS_LIMIT, Math.floor(Math.max(0, monotonicNow() - began))) };
+          const { reasonCode, ...row } = { ...progress, ...update, revision: progress.revision + 1, updatedAt: clock.now(),
+            elapsedMs: update.elapsedMs === null ? null : Math.min(MOVE_PROGRESS_ELAPSED_MS_LIMIT, Math.floor(Math.max(0, monotonicNow() - began))) };
+          progress = reasonCode === undefined ? row : { ...row, reasonCode };
           pending.set(requestId, progress);
         };
         const clearStep = () => {
           const { step: _step, stepStartedAt: _stepStartedAt, ...rest } = progress;
           progress = rest;
         };
-        const heartbeat = () => { publish(); armHeartbeat(); };
+        const heartbeat = () => {
+          if (finished) return;
+          publish({ reasonCode: waiting ?? (monotonicNow() - lastAdvance >= STALL_MS ? "stalled" : undefined) });
+          armHeartbeat();
+        };
         const armHeartbeat = () => { cancelHeartbeat = clock.later(HEARTBEAT_MS, heartbeat); };
         const observe: RelocateProgressObserver = event => {
+          if (finished) return;
+          lastAdvance = monotonicNow();
           switch (event.kind) {
+            case "wait":
+              waiting = event.resource;
+              publish({ reasonCode: waiting ?? undefined });
+              break;
             case "source":
               if (sourceMachine === undefined) {
                 sourceMachine = event.machineId;
                 publish({ sourceLabel: moveMachineLabel(roster?.get(sourceMachine)) });
               }
               break;
-            case "move": {
-              if (event.resumed) {
-                const original = prior?.progress.moveId === event.moveId ? prior : undefined;
-                began = original?.began ?? null;
-                publish({ moveId: event.moveId, startedAt: original?.progress.startedAt ?? null });
-              } else publish({ moveId: event.moveId });
+            case "move":
+              publish({ moveId: event.moveId });
               break;
-            }
             case "step": {
               const phase = phaseForStep[event.step];
-              publish({ phase, phaseStartedAt: progress.phase === phase ? progress.phaseStartedAt : event.startedAt,
+              waiting = null;
+              publish({ reasonCode: undefined, phase, phaseStartedAt: progress.phase === phase ? progress.phaseStartedAt : event.startedAt,
                 step: event.step, stepStartedAt: event.startedAt });
               break;
             }
             case "checkpoint":
               clearStep();
-              publish({ completedPhases: completedMovePhases(event.completed, event.stoppedResult) });
+              publish({ completedPhases: completedMovePhases(event.completed, event.stoppedResult), reasonCode: undefined });
               break;
           }
         };
         const finish = (result?: SettledRelocateOutcome) => {
+          finished = true;
           cancelHeartbeat?.();
           clearStep();
           const finishedAt = clock.now();
-          if (!result) publish({ state: "interrupted" });
+          if (!result) publish({ state: "interrupted", reasonCode: undefined, startedAt: null, elapsedMs: null });
           else if (!result.ok) {
             const code = result.refusal.code;
             const unresolved = pendingCodes.has(code) || (code === "journal-unavailable" && result.moveId !== null && result.home?.moveId === result.moveId);
-            publish(unresolved ? { state: "interrupted", reasonCode: code } : { state: "settled", reasonCode: code, outcome: "failed", finishedAt });
+            if (!unresolved) return;
+            publish({ state: "interrupted", reasonCode: code, startedAt: null, elapsedMs: null });
           } else {
             const { home, disposition } = result.value;
             const machineLabel = home.machineId === destinationMachine ? destinationLabel : progress.sourceLabel;
             const stopped = "stop" in result.value ? result.value.stop : null;
             const availability = home.state === "running" || stoppedProof(home, stopped)
               ? { state: home.state, machineLabel, homeEpoch: home.epoch } as const : { state: "unknown" } as const;
-            publish({ state: "settled", availability, ...(disposition !== "already-home" && {
+            publish({ state: "settled", availability, reasonCode: undefined, ...(disposition !== "already-home" && {
               phase: "done", phaseStartedAt: finishedAt, outcome: disposition, finishedAt,
             }), ...(stopped?.workspaceConfigHold ? { reasonCode: "workspace-config-changed" } : disposition === "undone" ? { reasonCode: "undone" } : {}) });
           }
           recent.delete(id);
-          recent.set(id, { progress, expires: monotonicNow() + RESULT_TTL_MS, began });
+          recent.set(id, { progress, expires: monotonicNow() + RESULT_TTL_MS });
           prune();
         };
         let result: SettledRelocateOutcome | undefined;

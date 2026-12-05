@@ -5,6 +5,7 @@ import type { AuthPorts, AuthStage } from "./auth";
 import type { Limits, Peer } from "./contracts";
 import type { ProvisionDestination, ProvisionPorts, ProvisionVerification } from "./provision-contracts";
 import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, VerifiedReleaseFailure } from "./provision-contracts";
+import { lookRefusals, type LookWrite } from "./look-values";
 import { isProvisionAction, isProvisionCause, UnsupportedProvisioningNodeError } from "./provision-remote-script";
 import type { SelectedFile } from "./selected-files";
 import { assertCredentialSelectedFile, assertPublicSelectedFile } from "./selected-files";
@@ -20,8 +21,8 @@ export interface AdapterOptions {
   peer: Peer; operationId: string; destination: ProvisionDestination;
   limits: Limits; transport: ProvisionTransport; piProviders: readonly string[]; enrollment?: EnrollmentReservation;
 }
-export type HcProvisionAdapter = ProvisionPorts["transfer"] & { verifyPeer(): Promise<ProvisionVerification>;
-  permissionTightening: ProvisionPorts["permissionTightening"] };
+export type HcProvisionAdapter = ProvisionPorts["transfer"] & Required<Pick<ProvisionPorts["transfer"], "installLook">> & {
+  verifyPeer(): Promise<ProvisionVerification>; permissionTightening: ProvisionPorts["permissionTightening"] };
 const digest = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex");
 function failure(error: unknown, action: string, destination: ProvisionDestination): HerdrError {
   if (error instanceof UnsupportedProvisioningNodeError) return new HerdrError("provision-failed", MISSING_NODE_TYPE_STRIPPING_MESSAGE);
@@ -36,7 +37,7 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
     "provider-unavailable", "unsupported-credential-command", "release-arguments-changed", "invalid-release-receipt", "release-evidence-unavailable", "release-evidence-unfiltered",
     "release-in-progress", "process-identity-unavailable", "release-launch-uncertain", "operation-arguments-changed", "short-write-pending", "destination-permissions-unsafe",
     "invalid-limits", "invalid-staging-name", "invalid-release-request", "unknown-provision-action", "provision-transport-failed",
-    "intercom-unit-unavailable", "intercom-unit-mismatch", "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable"]);
+    "intercom-unit-unavailable", "intercom-unit-mismatch", "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable", ...Object.keys(lookRefusals)]);
   const candidate = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
   const details = error && typeof error === "object" && "details" in error ? error.details : undefined;
   const roots = ["release-observe", "release-prepare"].includes(action) ? [destination.npmPrefix] : [destination.agentDir];
@@ -247,6 +248,24 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
         await new Promise<void>(resolve => setTimeout(resolve, Math.min(delay, Math.max(1, deadline - Date.now()))));
         observation = await observe();
       }
+    },
+    async installLook(target, look) {
+      const warnings: string[] = [];
+      async function write(label: string, look: LookWrite): Promise<void> {
+        try {
+          if (await action(target, "install-look", { look }) !== true) throw new HerdrError("invalid-provision-reply", "Invalid look install reply");
+        } catch (error) {
+          if (!(error instanceof HerdrError) || !Object.hasOwn(lookRefusals, error.code)) throw error;
+          warnings.push(`${label} left unchanged: ${lookRefusals[error.code as keyof typeof lookRefusals]}.`);
+        }
+      }
+      if (look.theme) {
+        const { name, file } = look.theme;
+        if (file !== undefined) await write("Destination Pi theme file", { kind: "theme-file", name, file });
+        await write("Destination Pi settings.json", { kind: "theme-setting", name });
+      }
+      if (look.ui) await write("Destination Spider config.json", { kind: "ui", values: look.ui });
+      return warnings;
     },
     installFiles: (target: Peer, files: readonly SelectedFile[], expectedSettingsFingerprint?: string) => installFiles(target, files, undefined, expectedSettingsFingerprint),
     installCredentialFiles: (target: Peer, files: readonly SelectedFile[], providers: readonly string[], expectedSettingsFingerprint?: string) =>

@@ -148,7 +148,7 @@ function fileStat(stat: Stats, privateMode: boolean, recoverableLink = false, re
 function readFile(path: string, maximum: number, privateMode = true, recoverTemporary = true, recognizeTemporary = false, repairablePrivateModes = false): { bytes: Buffer; mode: 0o600 | 0o700; privateMode: boolean } {
   const link = lstatSync(path);
   if (link.isSymbolicLink()) throw new Error("Unsafe file");
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     let stat = fstatSync(fd), recoverableLink = false;
     if ((recoverTemporary || recognizeTemporary) && stat.nlink === 2 && stat.isFile() && own(stat)) {
@@ -307,15 +307,17 @@ function selectedSettings(file: SelectedFile): Record<string, unknown> {
   return value;
 }
 const rawJson = JSON as unknown as { rawJSON(value: string): unknown; isRawJSON(value: unknown): value is { rawJSON: string } };
+function parseDestinationObject(bytes: Buffer): Record<string, unknown> {
+  const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  const parse = JSON.parse as unknown as (text: string, reviver: (key: string, value: unknown, context: { source?: string }) => unknown) => unknown;
+  const value = parse(source, (_key, item, context) => typeof item === "number" && context.source !== undefined && JSON.stringify(item) !== context.source
+    ? rawJson.rawJSON(context.source) : item);
+  if (!objectValue(value)) throw new Error("Invalid configuration");
+  return value;
+}
 function parseDestinationSettings(file: SelectedFile): Record<string, unknown> {
-  try {
-    const source = new TextDecoder("utf-8", { fatal: true }).decode(file.bytes);
-    const parse = JSON.parse as unknown as (text: string, reviver: (key: string, value: unknown, context: { source?: string }) => unknown) => unknown;
-    const value = parse(source, (_key, item, context) => typeof item === "number" && context.source !== undefined && JSON.stringify(item) !== context.source
-      ? rawJson.rawJSON(context.source) : item);
-    if (!objectValue(value)) throw new Error("Invalid configuration");
-    return value;
-  } catch { return fail("invalid-destination-settings", ["settings.json"]); }
+  try { return parseDestinationObject(file.bytes); }
+  catch { return fail("invalid-destination-settings", ["settings.json"]); }
 }
 function objectValue(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) && !rawJson.isRawJSON(value);
@@ -502,7 +504,7 @@ export function assertCredentialSelectedFile(file: SelectedFile, consented: read
 }
 
 /** Snapshot selected files. Credential-bearing configuration is kept separate. */
-export function prepareSelectedFiles(input: { sourceRoot: string; selected: readonly string[]; maxBytes: number; sourceHome?: string }): PreparedFiles {
+export function prepareSelectedFiles(input: { sourceRoot: string; selected: readonly string[]; maxBytes: number; sourceHome?: string; omitTheme?: boolean }): PreparedFiles {
   if (!input || !Array.isArray(input.selected) || input.selected.length > maxFileCount || input.selected.some(value => !allowed(value))) fail("selection-not-allowed");
   if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0 || input.maxBytes > 256 * 1024 * 1024) fail("selection-too-large");
   let root: string;
@@ -519,6 +521,7 @@ export function prepareSelectedFiles(input: { sourceRoot: string; selected: read
       const comments: string[] = [];
       let data = parseConfig(file, comments);
       if (file.path === "settings.json") {
+        if (input.omitTheme) delete data.theme;
         bytes = rewriteSettings(data);
         data = parseConfig({ ...file, bytes });
       }

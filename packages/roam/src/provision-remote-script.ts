@@ -9,6 +9,8 @@ import coreSocketConfigSource from "../../herdr/src/client/socket-config.ts?raw"
 import configSource from "./config.ts?raw";
 import machineIdSource from "./machine-id.ts?raw";
 import intercomReadinessSource from "./intercom-readiness.ts?raw";
+import lookSource from "./look-values.ts?raw";
+import { lookRefusals } from "./look-values";
 import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";
 import { MAX_PERMISSION_TIGHTENINGS } from "./provision-permissions";
 import { MISSING_NODE_TYPE_STRIPPING_MESSAGE } from "./provision-contracts";
@@ -61,7 +63,7 @@ const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-r
     "unsupported-credential-command", "invalid-release-request", "invalid-release-receipt", "release-arguments-changed",
     "release-evidence-unavailable", "release-evidence-unfiltered", "release-in-progress", "process-identity-unavailable", "operation-arguments-changed", "short-write-pending", "core-unavailable", "core-changed",
     "destination-permissions-unsafe", "invalid-provision-reply", "intercom-unit-unavailable", "intercom-unit-mismatch",
-    "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable"];
+    "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable", ...Object.keys(lookRefusals)];
 const supportedProvisionReplyCodes = new Set(provisionReplyCodes);
 export const isProvisionReplyCode = (code: string): boolean => supportedProvisionReplyCodes.has(code);
 
@@ -78,7 +80,7 @@ export function isProvisionCause(value: unknown): value is ProvisionCause {
   return keys[0] === "name" && provisionErrorNames.some(allowed => name === allowed);
 }
 
-const provisionActions = ["roaming-enabled", "enrollment", "prepare", "secret-chunk", "cleanup", "install-files", "auth-install", "release-prepare",
+const provisionActions = ["roaming-enabled", "enrollment", "prepare", "secret-chunk", "cleanup", "install-files", "install-look", "auth-install", "release-prepare",
   "release-observe", "switchover", "verify", "clear-secrets", "permission-summary", "agent-private-modes"] as const;
 const supportedProvisionActions = new Set<string>(provisionActions);
 export const isProvisionAction = (action: unknown): action is typeof provisionActions[number] =>
@@ -88,7 +90,7 @@ const provisionFailureDiagnostic = new RegExp(
 );
 export const isProvisionFailureDiagnostic = (reason: string): boolean => provisionFailureDiagnostic.test(reason);
 
-const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + String.raw`
+const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + "\n" + lookSource + String.raw`
 import { readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -164,6 +166,70 @@ function ensurePrivate(base: string, target: string, privateMode = true, reportP
     else directory(current, privateMode && current === target);
   }
   if (realpathSync(target) !== target) bad("unsafe-path");
+}
+function parseLookWrite(value: unknown): LookWrite {
+  if (!isLookObject(value)) bad("invalid-request");
+  if (value.kind === "ui" && isLookObject(value.values)) return { kind: value.kind, values: filterLookUi(value.values) };
+  if (value.kind !== "theme-setting" && value.kind !== "theme-file") bad("invalid-request");
+  const { kind, name, file } = value;
+  if (!validLookThemeName(name)) bad("invalid-look-name");
+  if (kind === "theme-setting") return { kind, name };
+  if (!validLookThemeFile(name, file)) bad("invalid-look-theme-file");
+  return { kind, name, file };
+}
+function tightenLookDirectory(path: string): void {
+  const link = lstatSync(path);
+  directory(path, false);
+  if ((link.mode & 0o7777) === 0o700) return;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    const stat = fstatSync(fd);
+    if (!own(stat) || stat.ino !== link.ino || stat.dev !== link.dev || stat.mode !== link.mode) bad("unsafe-look-target");
+    fchmodSync(fd, 0o700);
+  } finally { closeSync(fd); }
+}
+function installLook(home: string, agentDir: string, globalRoot: string, maximum: number, write: LookWrite): true {
+  if (write.kind === "ui" && !Object.keys(write.values).length) return true;
+  const root = write.kind === "ui" ? globalRoot : agentDir;
+  const target = write.kind === "ui" ? join(root, "config.json") : write.kind === "theme-setting" ? join(root, "settings.json") : join(root, "themes", write.name + ".json");
+  const parent = dirname(target);
+  if (!inside(root, target)) bad("unsafe-look-target");
+  let current: Stats | undefined, previous: ReturnType<typeof readFile> | undefined;
+  try {
+    // Provisioning already previews the agent tree's private modes. Recheck
+    // this write's parent and target, including global config outside that tree.
+    ensurePrivate(home, parent, false);
+    current = lstatSync(target, { throwIfNoEntry: false });
+    if (current) {
+      fileStat(current, false);
+      if (realpathSync(target) !== target) bad("unsafe-look-target");
+      if (write.kind !== "theme-file") previous = readFile(target, maximum, false, false);
+    }
+  } catch { bad("unsafe-look-target"); }
+  let next: Buffer | undefined;
+  try {
+    if (write.kind === "theme-file") next = Buffer.from(write.file);
+    else {
+      let json: Record<string, unknown>;
+      try { json = previous ? parseDestinationObject(previous.bytes) : {}; }
+      catch { bad("invalid-look-target-json"); }
+      const patch = write.kind === "ui" ? write.values : { theme: write.name };
+      if (!current || (current.mode & 0o7777) !== 0o600 || Object.entries(patch).some(([key, value]) => !sameSettingValue(json[key], value))) {
+        next = Buffer.from(JSON.stringify({ ...json, ...patch }, null, 2) + "\n");
+      }
+    }
+    try {
+      tightenLookDirectory(root);
+      if (parent !== root) tightenLookDirectory(parent);
+    } catch { bad("unsafe-look-target"); }
+    if (next) {
+      const latest = lstatSync(target, { throwIfNoEntry: false });
+      if (latest?.ino !== current?.ino || latest?.dev !== current?.dev || latest?.ctimeMs !== current?.ctimeMs || latest?.isSymbolicLink() ||
+          realpathSync(parent) !== parent) bad("unsafe-look-target");
+      atomicWrite(target, next, 0o600, false);
+    }
+    return true;
+  } finally { previous?.bytes.fill(0); next?.fill(0); }
 }
 // A private creation receipt binds installer ownership to this exact inode.
 function installerReceipt(roam: string, root: string): string {
@@ -527,6 +593,7 @@ async function run(): Promise<unknown> {
   const identity = readPrivateBytes(roam, "machine.json", 4096);
   if (!identity || (JSON.parse(identity.toString("utf8")) as { machineId?: unknown }).machineId !== machineId) bad("machine-mismatch");
   const provision = join(roam, "provision"), stage = join(provision, operationId);
+  const look = action === "install-look" ? parseLookWrite(request.look) : undefined;
   const liveReleaseStage = action === "release-observe" ? stage : undefined;
   installerDirectory(home, roam, provision, true, undefined, liveReleaseStage);
   installerDirectory(home, roam, stage, true, undefined, liveReleaseStage);
@@ -543,6 +610,7 @@ async function run(): Promise<unknown> {
     else if (action === "secret-chunk") key = [action, request.name, request.offset];
     else if (action === "cleanup") key = [action, request.names];
     else if (action === "install-files") key = [action, request.file?.path];
+    else if (look) key = [action, look.kind];
     const step = createHash("sha256").update(JSON.stringify(key)).digest("hex");
     const intent = "intent-" + step, file = join(intentDir, intent);
     const hash = createHash("sha256").update(JSON.stringify(request)).digest("hex");
@@ -763,6 +831,7 @@ async function run(): Promise<unknown> {
     } finally { bytes.fill(0); }
     return true;
   }
+  if (look) return installLook(home, agentDir, globalRoot, maximum, look);
   if (action === "auth-install") {
     ensurePrivate(home, agentDir, false, true);
     const file = name(request.name);

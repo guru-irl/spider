@@ -102,17 +102,18 @@ export interface FreshInstallRequest {
   releaseHash: string;
   expectedFiles?: ProvisionRequest["expectedFiles"];
   expectedSelectionDigest?: string;
+  look?: ProvisionRequest["look"];
 }
 export type FreshInstallPorts = ProvisionPorts;
 
-/** A fresh root uses destination sign-in and never copies hub agent files. */
+/** A fresh root uses destination sign-in and carries only the hub look. */
 export function installFreshPeer(input: FreshInstallRequest, ports: FreshInstallPorts): Promise<ProvisionInstallOutcome> {
-  const { reservation, releaseHash, expectedFiles, expectedSelectionDigest } = input;
+  const { reservation, releaseHash, expectedFiles, expectedSelectionDigest, look } = input;
   const id = `${reservation.operationId}-install`, peer = enrollmentPeer(reservation, releaseHash);
   if (ports.hubMachineId !== reservation.hubMachineId || ports.release.spiderSha256 !== releaseHash ||
       ports.destination.npmPrefix !== reservation.paths.npmPrefix || ports.destination.agentDir !== reservation.paths.agentDir) {
     throw new Error("provision-enrollment-conflict");
   }
   return provision({ operation: { id, kind: "provision", machineId: peer.machineId, expectedEpoch: null, args: {} },
-    peer, selected: [], includeAuth: false, requireDestinationAuth: true, confirmedProviders: [], expectedFiles, expectedSelectionDigest }, ports);
+    peer, selected: [], includeAuth: false, requireDestinationAuth: true, confirmedProviders: [], expectedFiles, expectedSelectionDigest, look }, ports);
 }

@@ -2,10 +2,12 @@
 
 Run enrollment, upgrades, and removal on the Mac hub. Run each box's enable and disable commands from a terminal on that box's Herdr core.
 
+Enrollment and upgrades carry the hub's Pi theme and Spider `ui.*` settings in every mode, even with `--no-settings`.
+
 ## Enroll another box
 
 1. Keep roaming enabled on the hub. Choose an unused alias and check that its Herdr route reaches the intended Linux box. Use a separate Linux user service environment for each box.
-2. Choose fresh paths for the Spider root, npm prefix, and Pi agent directory. Sign in to Pi in that agent directory before enrollment. Enrollment does not copy credentials or agent settings.
+2. Choose fresh paths for the Spider root, npm prefix, and Pi agent directory. Sign in to Pi in that agent directory before enrollment. Enrollment keeps the box's sign-in and other Pi agent settings.
 3. Run `spider roam enroll <alias>` on the hub with the paths and authentication options shown in `spider --help`. Check the destination paths and release before confirming. If the result is pending, repeat the same request with the same operation ID, if one was assigned. Use the abandon form only for an unpublished attempt that the command confirms can be abandoned.
 4. From a terminal on the enrolled box's Herdr core, run the enable command printed by enrollment. Enrollment leaves the box disabled until you run that command.
 5. On the hub, use `spider roam doctor <alias>` to check the box. Use `spider roam sync <alias>` to sync it, or omit the alias to sync all enrolled boxes. You do not need a repository map or a destination checkout for an ordinary move.
@@ -21,7 +23,7 @@ If you repeat a completed enrollment while the hub is disabled, the command retu
 Each Spider release specifies the exact pi version to install on boxes. When the pin changes, the upgrade replaces pi in place under the same npm prefix. It does not restart sessions or roll back pi.
 
 1. On the box, follow the [disable procedure](#forget-and-remove-a-box) in step 2, without retiring the box. Close the enrollment's pi sessions and leave roaming disabled during the upgrade.
-2. On the hub, run `spider roam upgrade <machine>` from the Spider build you want to install. Use `--use-destination-auth` to keep the box's sign-in and agent files. If you pass `--release <tarball>`, the archive's roam bundle must carry the same pi pin as the running build.
+2. On the hub, run `spider roam upgrade <machine>` from the Spider build you want to install. Use `--use-destination-auth` to keep the box's sign-in and other agent files. If you pass `--release <tarball>`, the archive's roam bundle must carry the same pi pin as the running build.
 3. If the upgrade succeeds, follow the printed instruction to run `spider roam enable` locally on the box.
 
 If the upgrade reports `pi-in-use`, it did not replace pi. On that box, run its disable command as in step 1, close the enrollment's sessions, and start a new upgrade. A disable from the hub only clears the box's flag: the box's supervisor keeps running and can still start pi. Use `--allow-running-pi` only if you accept that replacing pi in place can break active sessions. The worker checks processes that identify the enrollment's agent directory and reports how many it could not inspect. Close manually started sessions too, even if they do not carry that identifier.

@@ -4,6 +4,7 @@ import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { 
 import { Box, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { flushLeft } from "@spider/ui";
 import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage } from "../render-result";
+import { toToolResult } from "../result";
 import type { StageResult } from "@spider/memory";
 
 // Minimal fakes for pi's renderResult call shape. We only exercise the fields the
@@ -310,6 +311,24 @@ describe("renderSpiderResult dispatcher", () => {
 const marker = { fg: (t: string, s: string) => `⟨${t}|${s}⟩`, bold: (s: string) => s, italic: (s: string) => s };
 
 describe("todo receipts", () => {
+  it.each([
+    ["added", "Added #1: Check the manifest", "Check the manifest", true],
+    ["duplicate", "Rejected as a duplicate of #1 in another session: Check the manifest", "Check the manifest", false],
+    ["updated", "Merged into #1 in another session: Check the manifest", "Check the manifest\n\nValidate trailers", false],
+    ["review_skipped", "Stored #1 (review skipped: reviewer unavailable): Check the manifest", "Check the manifest", true],
+  ] as const)("shows the %s decision in collapsed and expanded cards", (status, label, text, current) => {
+    const details = { status, seq: 1, text, done: false, current, session: current ? "current" : "other",
+      ...(status === "review_skipped" ? { reviewSkipped: "reviewer unavailable" } : {}) };
+    const receipt = label + (status === "updated" ? "\n\nValidate trailers" : "");
+    const result = toToolResult({ text: receipt, display: receipt, details });
+    expect(result.content).toEqual([{ type: "text", text: receipt }]);
+    for (const expanded of [false, true]) {
+      const out = renderSpiderResult(result, { expanded }, theme, mkCtx({ action: "todo", op: "add" })).render(120).join("\n");
+      expect(out).toContain(label);
+      if (expanded && status === "updated") expect(out).toContain("Validate trailers");
+    }
+  });
+
   const item = { seq: 935, text: "Check the manifest", session: "session-id", name: "Release" };
   const render = (op: string, details: object, args: object = {}) =>
     renderSpiderResult({ details }, {}, theme, mkCtx({ action: "todo", op, ...args })).render(80);

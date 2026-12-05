@@ -768,6 +768,7 @@ function renderSpiderResultBody(
     }
     case "recall": return wrapBespoke(renderRecallResult((details as MemoryRecord[]).map(record => ({ ...record, content: nonblankLines(record.content).join(expanded ? "\n" : " ") })), expanded, adaptTheme(t)));
     case "todo": {
+      if (context?.args?.op === "add" && details?.status) return textComponent(result, expanded, true);
       const d = toTodoDetails(context?.args, details, expanded);
       const th = adaptTheme(t);
       return { render: (w: number) => renderTodoChecklist(d, { theme: th, width: w, expanded }), invalidate() {} };

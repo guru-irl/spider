@@ -3,7 +3,6 @@ import { resolveSessionReplica } from "@spider/db-core/roam/catalog";
 import type { Component } from "@spider/ui";
 import {
   listTodos,
-  addTodo,
   toggleTodo,
   removeTodo,
   resolveSession,
@@ -11,11 +10,20 @@ import {
   sessionSummaries,
   viewSession,
 } from "./store";
+import { reviewedAddTodo, type TodoReviewOptions } from "./reviewed-add";
 import { renderTodos, renderSessions, renderView } from "./renderers";
 
 export interface TodoDeps {
   projectDb: Db;
   getSessionId: () => string;
+}
+
+interface TodoActionContext {
+  db?: Db;
+  globalDb?: Db;
+  sessionId?: string;
+  signal?: AbortSignal;
+  todoReview?: () => TodoReviewOptions;
 }
 
 export interface ActionResult {
@@ -49,7 +57,7 @@ export function viewCatalogSession(globalDb: Db, selector: string, currentSessio
  * (used by the fakePi test, which passes an empty ctx).
  */
 export function makeTodo(deps?: TodoDeps) {
-  return async (args: any, ctx: any): Promise<ActionResult> => {
+  return async (args: any, ctx?: TodoActionContext): Promise<ActionResult> => {
     const db: Db | undefined = ctx?.db ?? deps?.projectDb;
     const sessionId: string = ctx?.sessionId ?? deps?.getSessionId?.() ?? "";
     if (!db) throw new Error("todo action: no db available (ctx.db or deps.projectDb required)");
@@ -59,8 +67,27 @@ export function makeTodo(deps?: TodoDeps) {
     switch (op) {
       case "add": {
         if (typeof args.text !== "string" || !args.text.trim()) return fail("todo add: text must be a non-blank string");
-        const t = addTodo(db, sessionId, args.text);
-        return { display: renderTodos(listTodos(db, sessionId)), details: t };
+        const options = ctx?.todoReview?.();
+        const outcome = await reviewedAddTodo(db, { source: "tool", sessionId, text: args.text }, {
+          ...options, signal: ctx?.signal ?? options?.signal,
+        });
+        if (outcome.status === "dropped" || outcome.status === "not_actionable") {
+          throw new Error("Unexpected tool todo outcome");
+        }
+        const { todo, status, sessionId: session } = outcome;
+        const current = session === sessionId;
+        const elsewhere = current ? "" : " in another session";
+        const labels = {
+          added: `Added #${todo.seq}`,
+          duplicate: `Rejected as a duplicate of #${todo.seq}${elsewhere}`,
+          updated: `Merged into #${todo.seq}${elsewhere}`,
+          review_skipped: status === "review_skipped" ? `Stored #${todo.seq} (review skipped: ${outcome.reviewSkipped})` : "",
+        };
+        const text = `${labels[status]}: ${todo.text}`;
+        return {
+          text, display: text,
+          details: { ...todo, status, session, current, ...(status === "review_skipped" ? { reviewSkipped: outcome.reviewSkipped } : {}) },
+        };
       }
       case "toggle":
       case "remove": {

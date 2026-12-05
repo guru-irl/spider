@@ -1,5 +1,5 @@
 import { expect, it, onTestFinished } from "vitest";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { scratchDbPath } from "@spider/db-core/testutil";
@@ -194,5 +194,33 @@ it("waits out contention on settings.json.lock by refusing without modifying set
   expect(existsSync(lock)).toBe(false);
   writeFileSync(f.settings, "not json", { mode: 0o600 });
   expect(f.install({ kind: "theme-setting", name: "sample" }, "look-2")).toMatchObject({ error: "invalid-look-target-json" });
+  expect(existsSync(lock)).toBe(false);
+});
+
+it("reclaims a stale empty settings.json.lock left by a crashed process, but refuses non-empty or symlink locks", () => {
+  const f = fixture(), lock = f.settings + ".lock";
+  mkdirSync(f.agentDir, { recursive: true, mode: 0o700 });
+  writeFileSync(f.settings, '{"theme":"old"}', { mode: 0o600 });
+  const staleTime = new Date(Date.now() - 30_000);
+  // A non-empty stale directory is refused (rmdir fails with ENOTEMPTY) and preserved.
+  mkdirSync(lock, { mode: 0o700 });
+  writeFileSync(join(lock, "keep"), "x", { mode: 0o600 });
+  utimesSync(lock, staleTime, staleTime);
+  expect(f.install({ kind: "theme-setting", name: "sample" })).toMatchObject({ error: "look-settings-lock-held" });
+  expect(existsSync(join(lock, "keep"))).toBe(true);
+  // A symlink at settings.json.lock is refused as unsafe, never unlinked.
+  rmSync(lock, { recursive: true });
+  const outside = join(f.home, "outside-dir");
+  mkdirSync(outside, { mode: 0o700 });
+  utimesSync(outside, staleTime, staleTime);
+  symlinkSync(outside, lock);
+  expect(f.install({ kind: "theme-setting", name: "sample" })).toMatchObject({ error: "unsafe-look-target" });
+  expect(lstatSync(lock).isSymbolicLink()).toBe(true);
+  // An empty stale owned lock directory (>10s old) is reclaimed so retries succeed.
+  rmSync(lock);
+  mkdirSync(lock, { mode: 0o700 });
+  utimesSync(lock, staleTime, staleTime);
+  expect(f.install({ kind: "theme-setting", name: "sample" })).toMatchObject({ value: true });
+  expect(json(f.settings)).toEqual({ theme: "sample" });
   expect(existsSync(lock)).toBe(false);
 });

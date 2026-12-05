@@ -30,3 +30,16 @@ it("inspects the active custom-prefix SDK and destination agent directory", asyn
   expect(invalid.diagnostics.some(row => row.reason.startsWith("intercom-readiness-unavailable"))).toBe(true);
   expect(observed).toHaveLength(1);
 }, 5000);
+
+
+it("keeps an unconfigured box doctor response compatible", async () => {
+  const machineId = "00000000-0000-4000-8000-000000000002", f = createReplica("global", machineId); fixtures.push(f);
+  mkdirSync(join(f.root, "roam"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(f.root, "roam", "config.json"), JSON.stringify({ enabled: false, role: "box", machineId,
+    hubMachineId: "00000000-0000-4000-8000-000000000001", coreUnit: "fixture.service" }), { mode: 0o600 });
+  const baseline = await runLocalDoctor({ root: f.root });
+  writeFileSync(join(f.root, "roam", "synced-folder.json"), JSON.stringify({ version: 1, enabled: false }), { mode: 0o600 });
+  const disabled = await runLocalDoctor({ root: f.root });
+  expect(Object.keys(disabled).sort()).toEqual(["consumers", "diagnostics", "enabled"]);
+  expect(disabled).toEqual(baseline);
+});

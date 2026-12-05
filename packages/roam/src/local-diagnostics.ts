@@ -31,7 +31,7 @@ import type { ProcessProbe } from "@spider/herdr/sessions/lease";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { loadConfig } from "./config";
 import { DEFAULT_LIMITS, disabledIntercom, type Diagnostic, type RoamConfig } from "./contracts";
-import { LEGACY_MOVE_UPGRADE_ADVICE, doctorLocal, inspectStore, localCaptureRequired, readStatus, type DiagnosticMachine, type DiagnosticPorts, type DiagnosticStore, type LoadedConsumer, type PeerObservation, type RoamStatus, type UsageWorker } from "./diagnostics";
+import { LEGACY_MOVE_UPGRADE_ADVICE, doctorLocal, inspectStore, localCaptureRequired, readStatus, syncedFolderDiagnostic, type DiagnosticMachine, type DiagnosticPorts, type DiagnosticStore, type LoadedConsumer, type PeerObservation, type RoamStatus, type UsageWorker } from "./diagnostics";
 import { listStoreKeys, readStoreDiscoveryFacts, StoreInventoryError, storeInventoryDiagnostic } from "./store-inventory";
 import { createDiagnosticSnapshotReader, openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { readPendingMoves } from "./pending-moves";
@@ -46,6 +46,9 @@ import { publicationDiagnostics } from "./intercom-publication";
 import { formatRevocationGates } from "./cause-codes";
 import { inspectIntercomReadiness, intercomReadinessDiagnostics, validIntercomReadiness, type IntercomReadiness } from "./intercom-readiness";
 import { readPrivateBytes } from "./selected-files";
+import { parseSyncedFolderSettings, syncedFolderSettingsLimit, syncedFolderSettingsName } from "./synced-folder/settings";
+import { probeSyncedRoot, type SyncedFolderProvider } from "./synced-folder/roots";
+import type { CheckedReader } from "./synced-folder/checked-reader";
 import { PeerRouteJournalError, readWithheldManagedRouteAliases } from "./peer-publication";
 import { linkManagerStartFailed } from "./relocate/relay-service";
 import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
@@ -697,6 +700,25 @@ const cutoverAdvice: Record<CutoverCause, string> = {
   "inventory-unproved": "Verify the local enrollment and resolve the other inventory blockers before retrying.",
 };
 
+interface SyncedFolderDoctorPorts { provider: SyncedFolderProvider; reader: CheckedReader }
+
+async function inspectSyncedFolder(root: string, role: RoamConfig["role"], ports?: SyncedFolderDoctorPorts): Promise<Diagnostic | null> {
+  const directory = join(root, "roam");
+  try {
+    assertTestConfigPath(join(directory, syncedFolderSettingsName));
+    const bytes = readPrivateBytes(directory, syncedFolderSettingsName, syncedFolderSettingsLimit);
+    if (!bytes) return null;
+    const settings = parseSyncedFolderSettings(JSON.parse(bytes.toString("utf8")));
+    if (!settings.enabled) return null;
+    if (settings.role !== role) return syncedFolderDiagnostic({ reason: "settings-invalid" });
+    // Without an independently qualified platform observer, settings alone prove nothing.
+    if (!ports) return syncedFolderDiagnostic({ reason: "work-unverified" });
+    return syncedFolderDiagnostic(await probeSyncedRoot(settings, ports.provider, ports.reader));
+  } catch (error) {
+    return missing(error) ? null : syncedFolderDiagnostic({ reason: "settings-invalid" });
+  }
+}
+
 /** Inspect registered local stores without modifying them. */
 export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; currentCore?: () => Promise<string | null>; inspectIntercomDoctor?: boolean;
   inspectCutover?: boolean;
@@ -707,6 +729,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
   intercomReadiness?: () => Promise<IntercomReadiness>;
   ensureIntercomBroker?: () => Promise<void>;
   supervisorAutostart?: () => Promise<SupervisorAutostart>;
+  syncedFolder?: SyncedFolderDoctorPorts;
   intercomDoctor?: (input: { root: string; config: RoamConfig; agentDir: string }) => Promise<Diagnostic[]> }): Promise<{ enabled: boolean; diagnostics: readonly Diagnostic[]; consumers: LoadedConsumer[] }> {
   if (!isAbsolute(input.root)) throw new Error("The roaming root must be absolute");
   let root = resolve(input.root);
@@ -715,6 +738,8 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
   const config = existsSync(configFile) ? loadConfig(configFile) : disabledConfig();
   const required = localCaptureRequired(config), severity = required ? "block" : "warning";
   const inventory: Diagnostic[] = [], storeDiagnostics: Diagnostic[] = [], peerFailures: Diagnostic[] = [], consumers: LoadedConsumer[] = [];
+  const syncedFolder = await inspectSyncedFolder(root, config.role, input.syncedFolder);
+  if (syncedFolder) inventory.push(syncedFolder);
   if (input.inspectCutover && existsSync(configFile)) {
     const cutover = await inspectContextCutover(root);
     const safe = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 512);

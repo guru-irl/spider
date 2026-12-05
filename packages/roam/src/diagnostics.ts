@@ -8,6 +8,24 @@ import type { PresenceBuild, PresenceRecord } from "@spider/herdr/sessions/prese
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import type { ProcessProbe } from "@spider/herdr/sessions/lease";
 import type { Diagnostic, Peer, RoamConfig } from "./contracts";
+import type { SyncedRootStatus } from "./synced-folder/roots";
+
+const syncedFolderMessages: Record<Exclude<SyncedRootStatus["reason"], "disabled">, string> = {
+  "settings-invalid": "Invalid local settings. Check the private synced folder settings.",
+  personal: "Personal account refused. Use an approved work account.",
+  "work-unverified": "Work account could not be verified. Check current provider sign-in and account approval.",
+  "box-signed-out": "Work account: Windows sync not running or not signed in. Sign in to the approved account on the box.",
+  "root-unapproved": "Work account found. Not an approved synced folder. Check the registered root and directory approval.",
+  "guarded-read-unavailable": "Work account verified. Guarded read unavailable. Qualify the receiver before using the synced folder.",
+  "work-verified": "Work account verified. Keep using the tunnel until rollout is approved.",
+  "download-on-read": "Work account verified. Online-only; download on read. Keep using the tunnel until rollout is approved.",
+};
+
+export function syncedFolderDiagnostic({ reason }: Pick<SyncedRootStatus, "reason">): Diagnostic | null {
+  if (reason === "disabled") return null;
+  return { severity: reason === "work-verified" || reason === "download-on-read" ? "info" : "warning",
+    reason: `Synced folder: ${syncedFolderMessages[reason]}`, repairCommand: null };
+}
 
 export const LEGACY_MOVE_UPGRADE_ADVICE = "See the pre-cut release procedure in docs/guide/roaming-upgrade.md#settle-old-work-only-after-approval.";
 

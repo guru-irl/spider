@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
@@ -537,4 +537,19 @@ it("one malformed cleanup row does not hide other incomplete operations or valid
     expect(status.complete).toBe(false);
     expect(status.diagnostics).toContainEqual({ severity: "warning", reason: "Source cleanup evidence is invalid.", repairCommand: null });
   } finally { db.close(); global.close(); }
+});
+
+
+it("reports invalid private synced folder settings without echoing their contents", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("synced-folder-doctor")), "synced-folder-doctor-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  const file = join(root, "roam", "synced-folder.json"), contents = '{"accountId":"private-account"}';
+  writeFileSync(file, contents, { mode: 0o600 });
+  const report = await runLocalDoctor({ root });
+  expect(report.diagnostics).toContainEqual({ severity: "warning", repairCommand: null,
+    reason: "Synced folder: Invalid local settings. Check the private synced folder settings." });
+  expect(JSON.stringify(report)).not.toContain("private-account");
+  expect(JSON.stringify(report)).not.toContain(file);
+  expect(readFileSync(file, "utf8")).toBe(contents);
 });

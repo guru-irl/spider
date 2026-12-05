@@ -12,16 +12,17 @@ const fakeModel = (json: object): DigestModel => ({ complete: async () => JSON.s
 
 describe("runMemoryTodoPass", () => {
   it("asks for actionable follow-ups and includes current activity", async () => {
+    const requests: Parameters<DigestModel["complete"]>[] = [];
     await runMemoryTodoPass({ ...bundle, events: [
       { id: 2, ts: 2, phase: "before", tool: "bash", description: "Checking the manifest" },
-    ] }, { complete: async (system, messages) => {
-      expect(messages[0].content).toContain("status=done");
-      expect(messages[0].content).toContain("tracked before tool=bash: Checking the manifest");
-      expect(system).toMatch(/actionable follow-up/i);
-      expect(system).toMatch(/what.+where.+why/is);
-      expect(system).toMatch(/do not.+already under way/is);
-      return "Nothing to save.";
-    } });
+    ] }, { complete: async (...args) => { requests.push(args); return "Nothing to save."; } });
+    expect(requests).toHaveLength(1);
+    const [system, messages] = requests[0];
+    expect(messages[0].content).toContain("status=done");
+    expect(messages[0].content).toContain("tracked before tool=bash: Checking the manifest");
+    expect(system).toMatch(/actionable follow-up/i);
+    expect(system).toMatch(/what.+where.+why/is);
+    expect(system).toMatch(/do not.+already under way/is);
   });
   it("captures a durable tool-quirk + a follow-up todo", async () => {
     const r = await runMemoryTodoPass(bundle, fakeModel({

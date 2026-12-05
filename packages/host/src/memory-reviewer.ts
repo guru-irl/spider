@@ -5,13 +5,12 @@ import type { ReviewCandidate, ReviewEntry } from "@spider/memory";
 import { controlConfig, type ConfigProject } from "./control";
 
 export function memoryReviewerSettings(project: ConfigProject): { enabled: boolean; modelRef: string; thinking: ThinkingLevel; timeoutMs: unknown } {
-  const config = controlConfig("get", project) as Record<string, unknown>;
-  const model = config["memory.reviewer.model"];
+  const model = controlConfig("get", project, "memory.reviewer.model");
   return {
-    enabled: config["memory.reviewer.enabled"] !== false,
+    enabled: controlConfig("get", project, "memory.reviewer.enabled") !== false,
     modelRef: typeof model === "string" ? model : "github-copilot/gpt-6-luna",
-    thinking: config["memory.reviewer.thinking"] as ThinkingLevel,
-    timeoutMs: config["memory.reviewer.timeoutMs"],
+    thinking: controlConfig("get", project, "memory.reviewer.thinking") as ThinkingLevel,
+    timeoutMs: controlConfig("get", project, "memory.reviewer.timeoutMs"),
   };
 }
 

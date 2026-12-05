@@ -1,4 +1,4 @@
-import { normalizeTodoText, type OpenTodoSnapshot } from "./review-context";
+import { MAX_ENTRY_LENGTH, normalizeTodoText, type OpenTodoSnapshot } from "./review-context";
 
 export type TodoProposal = { source: "tool" | "learner"; sessionId: string; text: string };
 export type TodoReviewVerdict = { reason: string } & (
@@ -49,5 +49,6 @@ export function parseTodoVerdict(
   const { detail } = reply;
   if (typeof detail !== "string" || !detail || detail !== detail.trim() || detail.length > 512 ||
     !proposal.text.includes(detail) || normalizeTodoText(target.text).includes(normalizeTodoText(detail))) invalidVerdict();
+  if (target.text.length + 2 + detail.length > MAX_ENTRY_LENGTH) return { verdict: "duplicate", reason, target };
   return { verdict, reason, target, detail };
 }

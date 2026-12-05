@@ -33,18 +33,21 @@ const fakeModel: DigestModel = {
 };
 
 function fixture() {
-  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
-  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "organism-smoke-"));
-  const db = openDbAt(join(root, "worktree.db"), "worktree");
-  const repoDb = openDbAt(join(root, "repo.db"), "repo");
-  const globalDb = openDbAt(join(root, "global.db"), "global");
+  let root: string | undefined;
+  const close: Array<() => void> = [];
   onTestFinished(() => {
-    globalDb.close();
-    repoDb.close();
-    db.close();
-    rmSync(root, { recursive: true, force: true });
+    for (const done of close.reverse()) done();
+    if (root) rmSync(root, { recursive: true, force: true });
     vi.unstubAllEnvs();
   });
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "organism-smoke-"));
+  const db = openDbAt(join(root, "worktree.db"), "worktree");
+  close.push(() => db.close());
+  const repoDb = openDbAt(join(root, "repo.db"), "repo");
+  close.push(() => repoDb.close());
+  const globalDb = openDbAt(join(root, "global.db"), "global");
+  close.push(() => globalDb.close());
   return { root, db, repoDb, globalDb };
 }
 

@@ -8,7 +8,7 @@ type Ranked = { row: OpenTodoSnapshot; score: number };
 
 const SHORTLIST_SIZE = 12;
 const CURRENT_RESERVE = 8;
-const MAX_ENTRY_LENGTH = 2_000;
+export const MAX_ENTRY_LENGTH = 2_000;
 
 export function normalizeTodoText(text: string): string {
   return text.normalize("NFC").replace(/\s+/gu, " ").trim();

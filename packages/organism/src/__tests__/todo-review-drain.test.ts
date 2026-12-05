@@ -19,13 +19,28 @@ const verdict = { verdict: "add", reason: "New follow-up" };
 
 function fixture(reviewer: TodoReviewer, child = false, output = Promise.resolve(JSON.stringify({
   memory: [], skills: [], todos: [{ text: "Check the manifest" }, { text: "Update the changelog" }],
-}))) {
+})), release?: () => void) {
+  let root: string | undefined;
+  let activeWorker: OrganismWorker | undefined;
+  const close: Array<() => void> = [];
+  onTestFinished(async () => {
+    release?.();
+    try { await activeWorker?.pause(); } finally {
+      for (const done of close.reverse()) done();
+      if (root) rmSync(root, { recursive: true, force: true });
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
   vi.stubEnv("PI_SUBAGENT_CHILD", child ? "1" : "0");
   vi.useFakeTimers();
-  const root = mkdtempSync(join(tmpdir(), "todo-review-drain-"));
+  root = mkdtempSync(join(tmpdir(), "todo-review-drain-"));
   const worktreeDb = openDbAt(join(root, "worktree.db"), "worktree");
+  close.push(() => worktreeDb.close());
   const db = openDbAt(join(root, "repo.db"), "repo");
+  close.push(() => db.close());
   const globalDb = openDbAt(join(root, "global.db"), "global");
+  close.push(() => globalDb.close());
   worktreeDb.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('r1','s1','worker','done')").run();
   const complete = vi.fn(() => output);
   const worker = new OrganismWorker({
@@ -35,16 +50,9 @@ function fixture(reviewer: TodoReviewer, child = false, output = Promise.resolve
       runMemoryTodo: true, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false,
     } }, curator: CURATOR_DEFAULTS,
   });
+  activeWorker = worker;
   const receipts = () => worktreeDb.prepare("SELECT payload FROM run_events WHERE summary LIKE 'organism drain (%'").all();
-  return { worker, complete, worktreeDb, receipts, async cleanup() {
-    await worker.pause();
-    worktreeDb.close();
-    db.close();
-    globalDb.close();
-    rmSync(root, { recursive: true, force: true });
-    vi.useRealTimers();
-    vi.unstubAllEnvs();
-  } };
+  return { worker, complete, worktreeDb, receipts };
 }
 
 it("review_uses_remaining_drain_budget", async () => {
@@ -55,9 +63,8 @@ it("review_uses_remaining_drain_budget", async () => {
     started.resolve(signal);
     return reply.promise;
   });
-  const f = fixture(reviewer, false, digest.promise);
   const output = JSON.stringify({ memory: [], skills: [], todos: [{ text: "Check the manifest" }, { text: "Update the changelog" }] });
-  onTestFinished(async () => { digest.resolve(output); reply.resolve(verdict); await f.cleanup(); });
+  const f = fixture(reviewer, false, digest.promise, () => { digest.resolve(output); reply.resolve(verdict); });
   let settled = false;
   const pending = f.worker.runDrain("s1", "before_compact").then(summary => { settled = true; return summary; });
   await vi.advanceTimersByTimeAsync(20_000); // The digest has already spent part of the drain's budget.
@@ -85,7 +92,6 @@ it("review_uses_remaining_drain_budget", async () => {
 it("refuses a direct drain in a subagent child", async () => {
   const reviewer = vi.fn(async () => verdict);
   const f = fixture(reviewer, true);
-  onTestFinished(f.cleanup);
   await expect(f.worker.runDrain("s1", "before_compact")).rejects.toThrow("disabled in subagent sessions");
   expect(f.complete).not.toHaveBeenCalled();
   expect(reviewer).not.toHaveBeenCalled();

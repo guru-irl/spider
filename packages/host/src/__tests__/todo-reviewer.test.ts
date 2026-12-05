@@ -234,9 +234,34 @@ function learnerFixture() {
   return { ...f, drain };
 }
 
-it("uses separate digest and todo models and does not await the review in compaction", async () => {
-  vi.useFakeTimers();
+it("refuses a learner write when host ownership is lost during review", async () => {
   const f = learnerFixture();
+  let admitted = true;
+  const started = deferred<void>();
+  const reply = deferred<ReturnType<typeof message>>();
+  f.release.push(() => reply.resolve(message(add)));
+  const modelRegistry = registry(async (_model, request) => {
+    if (request.systemPrompt?.includes("memory/todo digest")) return message(digest);
+    started.resolve();
+    return reply.promise;
+  });
+  const runtime = new HostOrganismRuntime(async () => null, undefined, undefined, undefined, () => admitted);
+  f.pause.push(async () => { await runtime.pause(); runtime.dispose(); });
+  const { worker } = runtime.resolve({ sessionId: "current", cwd: f.project.realPath, project: f.project, modelRegistry });
+  const pending = worker.runDrain("current", "before_compact");
+  await Promise.race([started.promise, pending.then(() => { throw new Error("Drain settled before review started"); })]);
+  admitted = false;
+  reply.resolve(message(add));
+  await pending;
+  expect(listTodos(f.db, "current")).toEqual([]);
+  expect(readLastDrainReport(f.db, "current")?.errors).toContainEqual({
+    phase: "apply", message: "Session ownership is not available; run /spider roam doctor.",
+  });
+});
+
+it("uses separate digest and todo models and does not await the review in compaction", async () => {
+  const f = learnerFixture();
+  vi.useFakeTimers();
   addTodo(f.db, "other", existingText);
   const started = deferred<void>();
   const reply = deferred<ReturnType<typeof message>>();

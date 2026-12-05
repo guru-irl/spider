@@ -1,5 +1,5 @@
 export * from "./types";
-export * from "./store";
+export { addTodo, listTodos, toggleTodo, removeTodo, clearTodos, sessionSummaries, resolveSession, viewSession } from "./store";
 export * from "./actions";
 export * from "./renderers";
 export * from "./command";

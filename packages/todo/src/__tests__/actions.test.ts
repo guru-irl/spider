@@ -3,21 +3,28 @@ import { setGlobalDbPathForTests } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { makeTodo, registerTodo, type TodoPiApi } from "../index";
+import * as todoPackage from "../index";
 
 function fixture() {
   const local = "11111111-1111-4111-8111-111111111111";
-  const worktree = createReplica("worktree", local);
-  const global = createReplica("global", local);
+  const close: Array<() => void> = [];
   onTestFinished(() => {
     setGlobalDbPathForTests(null);
-    worktree.close();
-    global.close();
+    for (const done of close.reverse()) done();
   });
+  const worktree = createReplica("worktree", local);
+  close.push(() => worktree.close());
+  const global = createReplica("global", local);
+  close.push(() => global.close());
   setGlobalDbPathForTests(join(global.root, "store.db"));
   return worktree.db;
 }
 
 const verdictAdd = async () => ({ verdict: "add", reason: "new task" });
+
+it("does not expose the unreviewed commit operation from the package entry", () => {
+  expect(todoPackage).not.toHaveProperty("commitTodoReview");
+});
 
 describe("todo action", () => {
   it("add then list round-trips through the action", async () => {
@@ -49,6 +56,36 @@ describe("todo action", () => {
     expect(merged).toMatchObject({ text: receipt, display: receipt });
     expect(merged.details).toEqual({ status: "updated", seq: 1, text: `${text}\n\n${detail}`, done: false, current: false, session: "other" });
     expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual([]);
+  });
+
+  it("treats a merge that exceeds the shortlist limit as a duplicate", async () => {
+    const db = fixture();
+    const todo = makeTodo();
+    const detail = "Validate trailers";
+    const prefix = "Check manifest ";
+    const original = prefix + "x".repeat(2000 - detail.length - 1 - prefix.length);
+    await todo({ op: "add", text: original }, { db, sessionId: "other", todoReview: () => ({ reviewer: verdictAdd }) });
+    const result = await todo({ op: "add", text: `Inspect manifest. ${detail}` }, {
+      db, sessionId: "s1", todoReview: () => ({ reviewer: async () => ({ verdict: "update", reason: "new condition", session_id: "other", seq: 1, detail }) }),
+    });
+    expect(result.text).toBe(`Rejected as a duplicate of #1 in another session: ${original}`);
+    expect(result.details).toMatchObject({ status: "duplicate", seq: 1, text: original, session: "other", current: false });
+    expect((await todo({ op: "list" }, { db, sessionId: "other" })).details).toEqual([{ seq: 1, text: original, done: false }]);
+    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual([]);
+  });
+
+  it("allows a merge exactly at the shortlist limit", async () => {
+    const db = fixture();
+    const todo = makeTodo();
+    const detail = "Validate trailers";
+    const prefix = "Check manifest ";
+    const original = prefix + "x".repeat(2000 - detail.length - 2 - prefix.length);
+    await todo({ op: "add", text: original }, { db, sessionId: "s1", todoReview: () => ({ reviewer: verdictAdd }) });
+    const result = await todo({ op: "add", text: `Inspect manifest. ${detail}` }, {
+      db, sessionId: "s1", todoReview: () => ({ reviewer: async () => ({ verdict: "update", reason: "new condition", session_id: "s1", seq: 1, detail }) }),
+    });
+    expect(result.details).toMatchObject({ status: "updated", text: `${original}\n\n${detail}` });
+    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual([{ seq: 1, text: `${original}\n\n${detail}`, done: false }]);
   });
 
   it("does not resolve the port for invalid text", async () => {

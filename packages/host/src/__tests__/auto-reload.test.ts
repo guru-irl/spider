@@ -5,7 +5,8 @@ import { boxReloadFiles, publishBoxShim, publishFile } from "./fixtures/box-relo
 import { paths } from "@spider/db-core";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { billingTime, windowedHistory } from "./fixtures/windowed-session.js";
 import { activeChildCount, registerChild, registerShared, releaseShared, reloadWouldInterrupt, unregisterChild } from "@spider/subagents";
 import { withPiEvents, hostUnitPorts } from "./fixtures/pi-events.js";
 import { agentsHostFixture } from "./fixtures/agents-host.js";
@@ -351,11 +352,14 @@ function fixtureHarness(directory: string, loaded: typeof initial = initial, que
   const hooks = new Map<string, Hook[]>();
   const commands = new Map<string, Command>();
   const listeners = new Set<(data: string) => unknown>();
-  const entries: Array<{ type: string; id: string; parentId: string | null; timestamp: string; message: { role: string; command: string; output: string; exitCode: number; cancelled: boolean; truncated: boolean; timestamp: number; excludeFromContext: boolean } }> = [];
-  const finishBash = (command: string, excludeFromContext = false) => {
-    entries.push({ type: "message", id: `bash-${entries.length}`, parentId: null, timestamp: new Date().toISOString(),
+  const entries: SessionEntry[] = [];
+  const finishBash = (command: string, excludeFromContext = false, parentId: string | null = null) => {
+    const id = `bash-${entries.length}`;
+    entries.push({ type: "message", id, parentId, timestamp: new Date().toISOString(),
       message: { role: "bashExecution", command, output: "", exitCode: 0, cancelled: false, truncated: false, timestamp: Date.now(), excludeFromContext } });
+    return id;
   };
+  const getEntries = vi.fn(() => structuredClone(entries));
   const sent: Array<{ text: string; options: unknown }> = [];
   const errors: unknown[] = [];
   const state = { mode: "tui" as ExtensionMode, hasUI: true, streaming: false, compacting: false,
@@ -366,7 +370,7 @@ function fixtureHarness(directory: string, loaded: typeof initial = initial, que
     get mode() { return state.mode; }, get hasUI() { return state.hasUI; }, cwd: directory,
     isIdle: () => !state.streaming && !state.compacting,
     hasPendingMessages: () => state.pending,
-    sessionManager: { getSessionId: () => "auto-reload-test", getEntries: () => structuredClone(entries) },
+    sessionManager: { getSessionId: () => "auto-reload-test", getEntries },
     ui: { notify, getEditorText: () => state.editor,
       onTerminalInput(listener: (data: string) => unknown) { listeners.add(listener); return () => listeners.delete(listener); } },
     reload,
@@ -387,7 +391,7 @@ function fixtureHarness(directory: string, loaded: typeof initial = initial, que
     for (const handler of hooks.get(name) ?? []) await handler(event, context);
   };
   const dispatchQueued = (index = sent.length - 1) => commands.get("spider-reload")!.handler(sent[index].text.slice("/spider-reload".length).trim(), context);
-  return { file, hooks, commands, context, state, sent, errors, listeners, notify, reload, emit, finishBash, registration, dispatchQueued };
+  return { file, hooks, commands, context, state, sent, errors, listeners, notify, reload, emit, entries, getEntries, finishBash, registration, dispatchQueued };
 }
 
 describe("automatic reload", () => {
@@ -676,6 +680,81 @@ describe("automatic reload", () => {
     harness.finishBash("echo same");
     await vi.advanceTimersByTimeAsync(30_000);
     expect(harness.reload).toHaveBeenCalledOnce();
+  });
+
+  it.each(["stock", "windowed"] as const)("matches new off-branch results for concurrent windowed bash commands (%s)", async mode => {
+    const bodies: string[] = [];
+    const h = harness;
+    const old = h.finishBash("echo first", true);
+    h.entries.push({ type: "custom", customType: "selected", id: "selected", parentId: old, timestamp: billingTime });
+    if (mode === "windowed") Object.assign(h.context.sessionManager,
+      windowedHistory(() => h.entries, () => "selected", { readBody: row => bodies.push(row.id) }));
+    await h.emit("session_start", { type: "session_start", reason: "startup" });
+    const reload = () => h.commands.get("spider-reload")!.handler("", h.context);
+    await h.emit("user_bash", { command: "echo first", excludeFromContext: true });
+    await reload();
+    expect(h.reload).not.toHaveBeenCalled();
+    const staleSecond = h.finishBash("echo second", true, old);
+    await h.emit("user_bash", { command: "echo second", excludeFromContext: true });
+    const first = h.finishBash("echo first", true, staleSecond);
+    const mismatch = h.finishBash("echo second", false, first);
+    await reload();
+    expect(h.reload).not.toHaveBeenCalled();
+    const second = h.finishBash("echo second", true, mismatch);
+    await reload();
+    expect(h.reload).toHaveBeenCalledOnce();
+    expect(h.getEntries).toHaveBeenCalledTimes(mode === "stock" ? 5 : 0);
+    if (mode === "windowed") {
+      expect(bodies).toContain(first);
+      expect(bodies).toContain(second);
+      expect(bodies).not.toContain(old);
+      expect(bodies).not.toContain("selected");
+    }
+  });
+
+  it("keeps reload blocked when the windowed bash baseline is unreadable", async () => {
+    const h = harness;
+    let baselineFailed = true;
+    const manager = windowedHistory(() => h.entries, () => null);
+    Object.assign(h.context.sessionManager, manager, { getEntryCount() {
+      if (baselineFailed) throw Error("Unreadable physical cursor");
+      return manager.getEntryCount();
+    } });
+    await h.emit("user_bash", { command: "echo fixture", excludeFromContext: false });
+    baselineFailed = false;
+    h.finishBash("echo fixture");
+    await h.commands.get("spider-reload")!.handler("", h.context);
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.getEntries).not.toHaveBeenCalled();
+  });
+
+  it("rejects windowed bash evidence after the captured physical prefix changes", async () => {
+    const h = harness;
+    h.finishBash("other command");
+    Object.assign(h.context.sessionManager, windowedHistory(() => h.entries, () => null));
+    await h.emit("user_bash", { command: "echo fixture", excludeFromContext: false });
+    h.entries[0] = { ...h.entries[0], id: "different-prefix" };
+    h.finishBash("echo fixture");
+    await h.commands.get("spider-reload")!.handler("", h.context);
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.getEntries).not.toHaveBeenCalled();
+  });
+
+  it("does not consume a partial match from an unreadable bash suffix", async () => {
+    const h = harness;
+    let fail = true;
+    Object.assign(h.context.sessionManager, windowedHistory(() => h.entries, () => null, { readBody(row) {
+      if (fail && row.id === "bash-1") throw Error("Unreadable cold bash body");
+    } }));
+    await h.emit("user_bash", { command: "echo match", excludeFromContext: false });
+    h.finishBash("echo match");
+    h.finishBash("echo other");
+    await h.commands.get("spider-reload")!.handler("", h.context);
+    expect(h.reload).not.toHaveBeenCalled();
+    fail = false;
+    await h.commands.get("spider-reload")!.handler("", h.context);
+    expect(h.reload).toHaveBeenCalledOnce();
+    expect(h.getEntries).not.toHaveBeenCalled();
   });
 
   it("waits for a due trigger and its in-flight delivery to settle", async () => {

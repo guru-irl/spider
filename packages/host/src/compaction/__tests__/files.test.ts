@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { test, beforeEach } from 'vitest';
-import { setup, summaryCalls, pi, assistant, user, ROOT } from './harness.js';
+import { test, beforeEach, vi } from 'vitest';
+import type { CompactionEntry } from '@earendil-works/pi-coding-agent';
+import { billingTime, windowedHistory } from '../../__tests__/fixtures/windowed-session.js';
+import { setup, setupIsolated, summaryCalls, pi, assistant, user, ROOT } from './harness.js';
 // Test-only deep import: pi does not root-export prepareCompaction.
 const { prepareCompaction } = await import(new URL('../../../../../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js', import.meta.url).href);
 beforeEach(() => { summaryCalls.length = 0; });
@@ -41,6 +43,44 @@ test('file lists prioritize newest direct nested and split calls then stored ord
   assert.equal(summaryCalls.length, 1); assert.equal(f.requests.length, 1);
   assert.equal(priorRead.length, 82); assert.equal(priorMod.length, 81);
 });
+const checkpoint = (id: string, parentId: string | null, file: string): CompactionEntry => ({
+  type: 'compaction', id, parentId, timestamp: billingTime, firstKeptEntryId: id, tokensBefore: 8000,
+  summary: '## Goal\nPreviously summarized', fromHook: true,
+  details: { source: 'spider-compaction', readFiles: [file], modifiedFiles: [] },
+});
+
+test.each(['stock', 'windowed'] as const)('reads just the checkpoint of the frozen parent leaf (%s)', async mode => {
+  const f = setupIsolated();
+  const oldest = checkpoint('ancient', null, 'ancient.ts');
+  const frozen = checkpoint('frozen', oldest.id, 'frozen.ts');
+  const live = checkpoint('live', frozen.id, 'live.ts');
+  const sibling = checkpoint('sibling', oldest.id, 'sibling.ts');
+  const bodies: string[] = [];
+  if (mode === 'windowed') Object.assign(f.ctx.sessionManager,
+    windowedHistory(() => [oldest, frozen, live, sibling], () => live.id, { readBody: row => bodies.push(row.id) }));
+  const readSnapshot = vi.fn(() => [oldest, frozen]);
+  Object.defineProperty(f.event, 'branchEntries', { get: readSnapshot });
+  f.event.branchLeafId = frozen.id;
+  f.event.preparation.messagesToSummarize = [calls([['read', 'new.ts']])];
+  f.event.preparation.turnPrefixMessages = [];
+  assertLists((await f.run()).compaction, { readFiles: ['new.ts', 'frozen.ts'], modifiedFiles: [] });
+  assert.equal(readSnapshot.mock.calls.length, mode === 'stock' ? 1 : 0);
+  assert.deepEqual(bodies, mode === 'stock' ? [] : ['frozen']);
+});
+
+test.each(['missing leaf', 'cold read'] as const)('uses default compaction after an unavailable parent checkpoint (%s)', async failure => {
+  const f = setupIsolated();
+  const frozen = checkpoint('frozen', null, 'frozen.ts');
+  Object.assign(f.ctx.sessionManager, windowedHistory(() => [frozen], () => frozen.id, { readBody() {
+    throw Error('Unreadable checkpoint body');
+  } }));
+  if (failure === 'cold read') f.event.branchLeafId = frozen.id;
+  f.event.branchEntries = [frozen];
+  assert.equal(await f.run(), undefined);
+  assert.equal(summaryCalls.length, 0);
+  assert.match(f.notices[0]?.text, /history is unavailable.*using default compaction/i);
+});
+
 // Break: cap applied before dedup; rereads do not refresh recency; >50 new paths survive.
 test('more than 50 current paths are capped after newest-occurrence dedupe in details and text', async () => {
   const f = setup(); f.config['compaction.fileListCap'] = 50; f.event.preparation.fileOps = { read: new Set(), written: new Set(), edited: new Set() };

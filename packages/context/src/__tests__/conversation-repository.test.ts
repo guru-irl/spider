@@ -3,11 +3,15 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { openDbAt } from "@spider/db-core";
+import { openDbAt, type Db } from "@spider/db-core";
 import { membership, registryDirectories, repositoryDirectories } from "../conversations/repository";
 import { listSessionFiles } from "../transcript";
+import { catchUpFile } from "../conversations/catch-up.js";
+import { conversationHits } from "../conversations/search.js";
+import { headerLine, userEntry, writeLines } from "./helpers/sessions.js";
 
 const roots: string[] = [];
+const databases: Db[] = [];
 let root: string;
 const agentRoot = process.env.PI_CODING_AGENT_DIR!;
 
@@ -23,6 +27,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const db of databases.splice(0)) db.close();
   vi.unstubAllEnvs();
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -100,6 +105,27 @@ it("listSessionFiles lists pi's folder for each directory", () => {
   // Pi passes its default directory as the selected session directory.
   const defaultDir = dirname(first);
   expect(listSessionFiles([a, b], { cwd: a, sessionDirectory: defaultDir }).sort()).toEqual([first, second].sort());
+});
+
+it("finds an old prompt from physical JSONL after newer compactions and a fork", async () => {
+  const db = openDbAt(join(root, "index.db"), "repo");
+  databases.push(db);
+  const file = join(root, "complete.jsonl");
+  const timestamp = "2026-10-02T17:27:00.000Z";
+  const checkpoint = (id: string, parentId: string) =>
+    ({ type: "compaction", id, parentId, firstKeptEntryId: id, timestamp, tokensBefore: 100, summary: "Prior work" });
+  writeLines(file, [
+    headerLine("cold-example", root, timestamp),
+    userEntry("old", "Find the sandstone checklist.", timestamp),
+    checkpoint("first", "old"),
+    userEntry("kept", "Recent work on the original branch", timestamp, "first"),
+    checkpoint("second", "kept"),
+    userEntry("other-leaf", "Continue on a separate branch", timestamp),
+  ]);
+  expect(await catchUpFile(db, file, { isMember: membership([root]) })).toMatchObject({ status: "indexed" });
+  expect(conversationHits(db, { query: "sandstone", limit: 3 })).toMatchObject([
+    { id: expect.stringMatching(/^conv:cold-example:/), kind: "conversation", snippet: "Find the sandstone checklist." },
+  ]);
 });
 
 it("listSessionFiles lists a custom session directory once", () => {

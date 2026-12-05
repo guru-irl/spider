@@ -35,6 +35,7 @@ function usageFact(row: SessionEntry, ordinal: number): SessionUsageFact | undef
 
 interface WindowedFixture {
   getLeafId(): string | null;
+  getEntry(id: string): SessionEntry | undefined;
   getEntryCount(): number;
   getEntryOrdinal(id: string): number | undefined;
   getEntryIdAt(ordinal: number): string | undefined;
@@ -80,6 +81,14 @@ export function windowedHistory(readRows: () => readonly SessionEntry[], getLeaf
 
   return {
     getLeafId,
+    getEntry(id: string) {
+      const row = readRows().find(entry => entry.id === id);
+      if (!row) return undefined;
+      reads.assertSnapshot?.();
+      reads.readBody?.(row);
+      reads.assertSnapshot?.();
+      return structuredClone(row);
+    },
     getEntryCount: () => readRows().length,
     getEntryOrdinal: (id: string) => {
       const ordinal = readRows().findIndex(row => row.id === id);
@@ -103,6 +112,7 @@ export function windowedHistory(readRows: () => readonly SessionEntry[], getLeaf
           reads.readBody?.(row);
           yield structuredClone(row);
         }
+        reads.assertSnapshot?.();
       } };
     },
     iterateHistoryMetadata(query?: SessionHistoryQuery): Iterable<SessionHistoryMetadata> {

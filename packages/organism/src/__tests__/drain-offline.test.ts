@@ -5,35 +5,39 @@ import { drainSession } from "../drain.js";
 import { registerOrganism } from "../index.js";
 import { ORGANISM_DEFAULTS } from "../config.js";
 import { CURATOR_DEFAULTS } from "../curator.js";
-import { makeOrgDb } from "./helpers/tmpdb.js";
-import { openDbAt, paths, type Db } from "@spider/db-core";
+import { openDbAt, type Db } from "@spider/db-core";
 import { join } from "node:path";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { readLastDrainReport } from "../diagnostics.js";
 import type { DigestModel, DrainReport } from "../types.js";
 
-let databases: ReturnType<typeof makeOrgDb>;
+let databases: { db: Db; repoDb: Db };
 let globalDb: Db;
-let globalPath: string;
+let root: string;
 const workers: OrganismWorker[] = [];
 beforeEach(() => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-  databases = makeOrgDb();
-  globalPath = join(paths.scratch("worktree", process.cwd()), `drain-offline-${crypto.randomUUID()}.db`);
-  globalDb = openDbAt(globalPath, "global");
+  root = mkdtempSync(join(tmpdir(), "drain-offline-"));
+  databases = { db: openDbAt(join(root, "worktree.db"), "worktree"), repoDb: openDbAt(join(root, "repo.db"), "repo") };
+  globalDb = openDbAt(join(root, "global.db"), "global");
   databases.db.prepare("INSERT INTO sessions(id,started_at) VALUES ('session',1)").run();
 });
 afterEach(async () => {
   for (const worker of workers.splice(0)) await worker.stopSkillReviews();
   globalDb.close();
-  for (const suffix of ["", "-wal", "-shm"]) rmSync(globalPath + suffix, { force: true });
-  databases.cleanup(); vi.useRealTimers(); vi.unstubAllEnvs();
+  databases.db.close();
+  databases.repoDb.close();
+  rmSync(root, { recursive: true, force: true });
+  vi.useRealTimers(); vi.unstubAllEnvs();
 });
 function fixture(complete: DigestModel["complete"], overrides: Partial<WorkerDeps> = {}) {
   const deps: WorkerDeps = {
     db: databases.repoDb, globalDb, worktreeDb: databases.db,
     project: {} as never, getEmbedder: async () => null,
     makeModel: () => ({ complete }),
+    todoReview: { reviewer: async () => addVerdict },
     org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: false, todoMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
     curator: CURATOR_DEFAULTS, ...overrides,
   };
@@ -41,6 +45,10 @@ function fixture(complete: DigestModel["complete"], overrides: Partial<WorkerDep
 }
 const snapshot = (content: string) => ({ transcript: [{ role: "user" as const, content }] });
 const offline = () => Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
+const addVerdict = { verdict: "add", reason: "New follow-up" };
+const todoPass = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: {
+  runMemoryTodo: true, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false,
+} };
 const response = '{"memory":[],"skills":[],"todos":[],"summary":"Recorded context.","selfName":"fixture"}';
 const receipts = () => databases.db.prepare("SELECT payload FROM run_events WHERE summary LIKE 'organism drain (%' ORDER BY id").all() as Array<{ payload: string }>;
 
@@ -124,25 +132,64 @@ it("retains and replays a deferred input after a partial apply failure", async (
     if (!online) throw offline();
     return '{"memory":[],"skills":[],"todos":[{"text":"First saved todo."},{"text":"Second saved todo."}]}';
   });
-  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemoryTodo: true, todoMemory: false, learning: false, consolidation: false, reflection: false, insights: false } } });
+  const seen: string[] = [];
+  const worker = fixture(complete, { org: todoPass, todoReview: { reviewer: async ({ text }) => {
+    seen.push(text);
+    return addVerdict;
+  } } });
   await worker.runDrain("session", "before_compact", snapshot("Keep until apply succeeds."));
-  const originalPrepare = databases.db.prepare.bind(databases.db);
-  let inserts = 0;
-  const prepare = vi.spyOn(databases.db, "prepare").mockImplementation(sql => {
-    if (sql.includes("INSERT INTO todos (") && ++inserts === 2) throw new Error("todo write failed");
-    return originalPrepare(sql);
+  const db = databases.db;
+  db.exec(`CREATE TRIGGER reject_second_todo BEFORE INSERT ON todos
+    WHEN NEW.text = 'Second saved todo.' BEGIN SELECT RAISE(ABORT, 'todo write failed'); END`);
+  online = true; await vi.advanceTimersByTimeAsync(300_000);
+  expect(db.prepare("SELECT text FROM todos WHERE session_id='session' ORDER BY seq").all()).toEqual([{ text: "First saved todo." }]);
+  expect(db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([{ session_id: "session" }]);
+  expect(readLastDrainReport(db, "session")).toMatchObject({ status: "partial", errors: [{ phase: "apply", message: "todo write failed" }] });
+  expect(seen).toEqual(["First saved todo.", "Second saved todo."]);
+  db.exec("DROP TRIGGER reject_second_todo");
+  await vi.advanceTimersByTimeAsync(300_000);
+  expect(seen).toEqual(["First saved todo.", "Second saved todo.", "Second saved todo."]);
+  expect(db.prepare("SELECT text FROM todos WHERE session_id='session' ORDER BY seq").all()).toEqual([
+    { text: "First saved todo." }, { text: "Second saved todo." },
+  ]);
+  expect(db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([]);
+});
+
+it("lease_lost_while_review_pending", async () => {
+  const db = databases.db;
+  db.prepare("INSERT INTO runs(id,session_id,agent,status) VALUES ('run','session','worker','done')").run();
+  let online = false;
+  const started = Promise.withResolvers<string>();
+  const reply = Promise.withResolvers<typeof addVerdict>();
+  const retried = Promise.withResolvers<DrainReport>();
+  const worker = fixture(async () => {
+    if (!online) throw offline();
+    return '{"memory":[],"skills":[],"todos":[{"text":"Check the manifest to catch missing files."}]}';
+  }, {
+    org: todoPass,
+    onDrainReport: report => { if (online) retried.resolve(report); },
+    todoReview: { reviewer: async ({ text }) => { started.resolve(text); return reply.promise; } },
   });
   try {
-    online = true; await vi.advanceTimersByTimeAsync(300_000);
-    expect(databases.db.prepare("SELECT text FROM todos WHERE session_id='session' ORDER BY seq").all()).toEqual([{ text: "First saved todo." }]);
-    expect(databases.db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([{ session_id: "session" }]);
-    expect(worker.getLastDrain()?.errors).toContainEqual({ phase: "apply", message: "todo write failed" });
+    await worker.runDrain("session", "before_compact");
+    expect(receipts()).toHaveLength(1);
+    online = true;
     await vi.advanceTimersByTimeAsync(300_000);
-    expect(databases.db.prepare("SELECT text FROM todos WHERE session_id='session' ORDER BY seq").all()).toEqual([
-      { text: "First saved todo." }, { text: "First saved todo." }, { text: "Second saved todo." },
-    ]);
-    expect(databases.db.prepare("SELECT session_id FROM organism_deferred_drain").all()).toEqual([]);
-  } finally { prepare.mockRestore(); }
+    expect(await Promise.race([started.promise, retried.promise.then(() => "settled before review")]))
+      .toBe("Check the manifest to catch missing files.");
+    vi.setSystemTime(Date.now() + 35_001);
+    const rival = new DrainRetryStore(db);
+    expect(rival.acquire("next-owner", 35_000).acquired).toBe(true);
+    reply.resolve(addVerdict);
+    await worker.pause();
+    expect(db.prepare("SELECT text FROM todos").all()).toEqual([]);
+    expect(receipts()).toHaveLength(1);
+    expect(readLastDrainReport(db, "session")?.status).toBe("failed");
+    expect(rival.next()?.bundle.sessionId).toBe("session");
+  } finally {
+    reply.resolve(addVerdict);
+    await worker.pause();
+  }
 });
 
 it("does not repeat a successful pass when a later provider call fails", async () => {

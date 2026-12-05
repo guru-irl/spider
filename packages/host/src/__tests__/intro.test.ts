@@ -228,7 +228,7 @@ it("shows unavailable history in the intro without repeated errors or prices", a
   Object.assign(session, { getEntryOrdinal: () => undefined });
   const f = fixture({ cwd, session });
   let stopped = false;
-  onTestFinished(async () => { try { if (!stopped) await f.shutdown("reload"); } finally { f.header?.dispose(); } });
+  onTestFinished(async () => { try { if (!stopped) await f.shutdown("reload"); } finally { f.header?.dispose?.(); } });
   expect(() => f.start()).not.toThrow();
   expect(f.header).toBeDefined();
   for (const event of ["turn_end", "session_compact", "session_tree", "model_select", "thinking_level_select"]) {

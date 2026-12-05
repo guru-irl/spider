@@ -1,6 +1,7 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, onTestFinished } from "vitest";
 import { bus, openDbAt, type Db } from "@spider/db-core";
 import { AgentStore, type RunEvent, type RunRow as UiRunRow, type RunSource } from "@spider/ui";
+import { createReplica } from "@spider/db-core/testutil";
 import { RunStore, deriveRunName } from "../run-store";
 import { freshDb } from "./helpers/testutil";
 
@@ -168,3 +169,52 @@ describe("RunStore", () => {
     expect(row.status).toBe("cancelled");
     expect(row.result).toBe("killed (was: edit src/a.ts)");
   });
+
+const question = { status: "waiting", waitId: "wait-a", severity: "question", summary: "Which option?" } as const;
+const resume = { status: "running" } as const;
+
+it("waiting is active and preserves launch facts", () => {
+  const db = freshDb(), globalDb = openDbAt(`${db.raw.name}-routes`, "global");
+  onTestFinished(() => { globalDb.close(); db.close(); });
+  const runs = new RunStore(db, globalDb);
+  const { id } = runs.create({ sessionId: "owner", agent: "worker" });
+  runs.start(id);
+  runs.setLaunch(id, { childMode: "rpc", intercomSession: "answer-owner" });
+  runs.setPid(id, 4242, 99, "fixture-identity");
+  globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(id, "owner", db.raw.name);
+  const before = runs.get(id)!;
+  runs.applyRpcWaitEdge?.(id, question);
+  expect(runs.listActive("owner")).toEqual([expect.objectContaining({ ...before, status: "waiting", ended_at: null, result: null })]);
+  expect(globalDb.prepare("SELECT session_id FROM run_routes WHERE run_id=?").get(id)).toEqual({ session_id: "owner" });
+  expect(runs.applyRpcWaitEdge(id, question)).toBe(false);
+  expect(runs.applyRpcWaitEdge(id, resume)).toBe(true);
+  expect(runs.applyRpcWaitEdge(id, resume)).toBe(false);
+  expect(runs.get(id)).toEqual(before);
+  const events = db.prepare("SELECT summary, payload FROM run_events WHERE run_id=? AND type='status' ORDER BY id").all(id) as { summary: string; payload: string }[];
+  expect(events.map(e => [e.summary, JSON.parse(e.payload)])).toEqual([
+    ["Which option?", { status: "waiting", waitId: "wait-a", severity: "question" }],
+    ["running", { status: "running" }],
+  ]);
+});
+
+it("wait and resume cannot overwrite cancellation or enter non-local or print runs", () => {
+  const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
+  onTestFinished(() => replica.close());
+  const { db } = replica;
+  const runs = new RunStore(db);
+  const { id } = runs.create({ sessionId: "owner", agent: "worker" });
+  runs.start(id);
+  runs.setLaunch(id, { childMode: "rpc" });
+  expect(runs.applyRpcWaitEdge?.(id, question) ?? false).toBe(true);
+  expect(runs.cancel(id, "stopped by owner")).toBe(true);
+  expect(runs.applyRpcWaitEdge(id, resume)).toBe(false);
+  expect(runs.applyRpcWaitEdge(id, question)).toBe(false);
+  expect(runs.get(id)).toMatchObject({ status: "cancelled", result: "stopped by owner" });
+  expect(db.prepare("SELECT COUNT(*) AS count FROM run_events WHERE run_id=? AND type='status'").get(id)).toEqual({ count: 2 });
+
+  db.exec(`INSERT INTO runs (id, session_id, agent, status, child_mode, origin_machine) VALUES
+    ('foreign', 'owner', 'worker', 'running', 'rpc', '22222222-2222-4222-8222-222222222222'),
+    ('print', 'owner', 'worker', 'running', 'print', '')`);
+  for (const other of ["foreign", "print", "missing"]) expect(runs.applyRpcWaitEdge(other, question)).toBe(false);
+  expect(db.prepare("SELECT COUNT(*) AS count FROM run_events WHERE run_id<>?").get(id)).toEqual({ count: 0 });
+});

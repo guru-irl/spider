@@ -10,7 +10,7 @@ import { portableEnvelope, proveCommittedScopedClosure, proveScopedPrefix, readS
 import { readScopedReceipt, writeScopedReceipt, type ScopedReceipt } from "./scoped-receipts";
 import type { ScopedPresentReceiver } from "./scoped-types";
 import { assertBatchHeader, assertRecordChange, batchRecord, isRoamUuid, normalizeHomeProjection, openPrivateBatch } from "./codec";
-import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, readBulkWindow, scanBulkFile, type RawBulkFile } from "./bulk-codec";
+import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, InvalidBulkPayload, readBulkWindow, scanBulkFile, type RawBulkFile } from "./bulk-codec";
 import { DESCRIPTORS } from "./descriptors";
 import { compareHlc, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
@@ -281,6 +281,16 @@ function assertAuthorAndClock(change: Change, sender: MachineId, options: ApplyO
     throw new Error("Remote roaming clock exceeds future skew limit");
 }
 
+function checkBatchAuthor(change: Change, sender: MachineId, options: ApplyOptions, receivingOnHub: boolean): "relayed" | "home" | null {
+  if (receivingOnHub) {
+    const skip = sender === options.hubMachine ? (change.entity === "session_homes" ? "home" : null)
+      : peerRowSkip(sender, change.clock.machine, change.entity);
+    if (skip) return skip;
+  }
+  assertAuthorAndClock(change, sender, options);
+  return null;
+}
+
 function prepareChangeLookup(db: Db) {
   return db.prepare(`SELECT seq, change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
     writer_session, writer_epoch, schema_version, coalesce(wire_json, body_json) AS portable_json
@@ -534,13 +544,22 @@ export async function applyBulkBatch(db: Db, batch: IncomingBatch, raw: RawBulkF
   }
   const identity = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as Pick<Meta, "machine_id" | "store_key"> | undefined;
   if (!identity || identity.store_key !== header.storeKey) throw new Error("Roaming destination store does not match this batch");
-  const peerToHub = identity.machine_id === options.hubMachine && header.senderMachine !== options.hubMachine;
+  const receivingOnHub = identity.machine_id === options.hubMachine;
+  const peerToHub = receivingOnHub && header.senderMachine !== options.hubMachine;
   let relaySource: ReturnType<typeof relayLookup> | undefined;
   const fd = openPrivateBatch(raw.file, raw.byteLength);
   try {
     const windows = await scanBulkFile(fd, raw, header, { storeKey: header.storeKey, senderMachine: header.senderMachine,
-      senderStream: header.senderStream, now: options.now, peerToHub }, options.maxRows,
-    id => proveRelayedRecord(relaySource ??= relayLookup(db), header.senderMachine, id));
+      senderStream: header.senderStream, now: options.now, peerToHub }, options.maxRows, record => {
+      if ("relayedChangeId" in record) {
+        proveRelayedRecord(relaySource ??= relayLookup(db), header.senderMachine, record.relayedChangeId);
+      } else {
+        try { checkBatchAuthor(record, header.senderMachine, options, receivingOnHub); }
+        catch (error) {
+          throw new InvalidBulkPayload(error instanceof Error ? error.message : "Invalid roaming bulk record authority", { cause: error });
+        }
+      }
+    });
     if (replayReceipt(db, batch)) return applyReceipt(batch, null);
     const through = resumeThrough(db, batch, raw.sha256);
     for (const window of windows) {
@@ -587,10 +606,8 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
         skipped.relayed++;
         continue;
       }
-      const skip = peer !== null ? peerRowSkip(peer, change.clock.machine, change.entity)
-        : receivingOnHub && change.entity === "session_homes" ? "home" : null;
+      const skip = checkBatchAuthor(change, header.senderMachine, options, receivingOnHub);
       if (skip) { skipped[skip]++; continue; }
-      assertAuthorAndClock(change, header.senderMachine, options);
       applicable.push(change);
     }
     const cursor = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")

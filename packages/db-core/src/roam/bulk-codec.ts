@@ -47,7 +47,7 @@ function* lines(fd: number, size: number): Iterable<Buffer> {
 
 /** Validate every record first. Save only offsets and hashes for the later merge. */
 export async function scanBulkFile(fd: number, raw: RawBulkFile, header: BatchHeader, expected: BatchExpectation,
-  maxRows: number, proveRelay: (changeId: string) => void): Promise<Window[]> {
+  maxRows: number, admitRecord: (record: BatchRecord) => void): Promise<Window[]> {
   const windows: Window[] = [];
   const whole = createHash("sha256");
   // Fixed-size digests avoid retaining a view into a large line for each ID.
@@ -70,7 +70,7 @@ export async function scanBulkFile(fd: number, raw: RawBulkFile, header: BatchHe
     }
     whole.update(bytes);
     if (record) {
-      if ("relayedChangeId" in record) proveRelay(record.relayedChangeId);
+      admitRecord(record);
       if (rows === maxRows || length + bytes.length > HARD_BATCH_BYTES) {
         closeWindow();
         await setImmediate();

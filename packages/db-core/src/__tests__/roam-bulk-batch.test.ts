@@ -105,6 +105,24 @@ it("rejects an invalid final record before applying a valid prefix", async () =>
   expect(sink.db.prepare(ledger).all()).toEqual([]);
 });
 
+it("rejects a home change with a different author before committing the prefix", async () => {
+  const source = replica(HUB), sink = replica(BOX);
+  seed(source);
+  source.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('session-a',?,1,1,'running')").run(HUB);
+  const batch = await exportBatch(source.db, { after: 0, targetBytes: 16_384, batchId: "home-author" }, policy);
+  const raw = payload(batch, lines => {
+    const home = JSON.parse(lines.at(-1)!);
+    expect(home.entity).toBe("session_homes");
+    home.clock.machine = BOX;
+    lines[lines.length - 1] = JSON.stringify(home);
+  });
+  const opts = options();
+  const ordinary = await validateBatch({ ...batch, ...raw }, { storeKey: "global", senderMachine: HUB, senderStream: batch.header.senderStream, now: opts.now });
+  expect(() => applyBatch(sink.db, ordinary, opts)).toThrow(/did not originate on the hub/);
+  await expect(applyBulkBatch(sink.db, batch, raw, opts)).rejects.toThrow(/did not originate on the hub/);
+  expect(sink.db.prepare(ledger).all()).toEqual([]);
+});
+
 it("checks relay proofs in the final window before applying any rows", async () => {
   const source = replica(BOX), sink = replica(HUB);
   seed(source);

@@ -318,6 +318,26 @@ it('renders neutral shape rows and named sessions with sharp corners and the spi
   await h.view.close();
 });
 
+it('keeps the terminal icon for plain shell rows while agents use the spider logo', async () => {
+  const h = host({ configured: true });
+  h.state.paneSnapshot = {
+    ...sourceSnapshot('Source writer'),
+    presentations: [{
+      id: 'pres-shell-1', revision: 1, role: 'shell', visibility: 'open',
+      target: { coreId: 'local-core', terminalId: 'sh1', address: 'local-core/sh1', createdMs: 1, identityLabels: {}, alias: null, machineId: null, kind: 'shell', sessionId: null, generation: null, homeEpoch: null, runId: null, consoleId: null, name: 'zsh', cwd: '/tmp' },
+      slot: { space: localSpace.id, tab: localSpace.tabs[0].id, pane: 'p-shell' },
+    }],
+  };
+  await h.view.ready;
+  const root = h.view.render();
+  const shellRow = id(root, 'pk-presentation:pres-shell-1');
+  expect(shellRow).toBeDefined();
+  expect(flatten(shellRow).some(node => node.svgPath === 'mods/spider-chrome/terminal.svg')).toBe(true);
+  expect(flatten(shellRow).some(node => node.svgPath === 'mods/spider-tabs/spider.svg')).toBe(false);
+  expect(flatten(id(root, 'pk-session:remote-session')).some(node => node.svgPath === 'mods/spider-tabs/spider.svg')).toBe(true);
+  await h.view.close();
+});
+
 it.each([['blocked', 'needs you', '#ffcb6b'], ['error', 'error', '#ff5555']])('styles %s status without coloring the machine pill', async (status, label, color) => {
   const value = feed(); value.status.effective = status;
   const h = host({ feeds: [value] }); await h.view.ready;

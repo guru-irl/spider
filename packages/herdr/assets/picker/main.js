@@ -233,7 +233,7 @@ export class Picker extends View {
     const rowView = (row, index) => {
       const status = row.kind === 'target' ? row.target.status : null;
       const shape = row.kind === 'space' ? svg(`mods/spider-picker/space-${this.spaceIdentities.get(row.space)?.shape ?? 'triangle'}.svg`).size(14).text_color(t.muted)
-        : row.kind === 'target' ? svg(row.target.kind === 'subagent' ? 'mods/spider-agents/bot.svg' : row.target.kind === 'console' ? 'mods/spider-chrome/terminal.svg' : 'mods/spider-tabs/spider.svg').size(14).text_color(t.muted)
+        : row.kind === 'target' ? svg(row.target.kind === 'subagent' ? 'mods/spider-agents/bot.svg' : row.target.kind === 'agent' ? 'mods/spider-tabs/spider.svg' : 'mods/spider-chrome/terminal.svg').size(14).text_color(t.muted)
         : div().w(14).text_color(t.muted).child(row.kind === 'new-tab' || row.kind === 'new-space' ? '+' : '');
       const item = h_flex().id(`pk-${row.id}`).mx(4).px(10).pl(10 + (row.kind === 'target' ? row.depth * 16 : 0)).h(32).rounded(0).gap(8).items_center()
         .when(row.id === this.selectedId, element => element.bg(SELECTED))

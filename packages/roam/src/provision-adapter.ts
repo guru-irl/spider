@@ -38,7 +38,7 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
     "provider-unavailable", "unsupported-credential-command", "release-arguments-changed", "invalid-release-receipt", "release-evidence-unavailable", "release-evidence-unfiltered",
     "release-in-progress", "process-identity-unavailable", "release-launch-uncertain", "operation-arguments-changed", "short-write-pending", "destination-permissions-unsafe",
     "invalid-limits", "invalid-staging-name", "invalid-release-request", "unknown-provision-action", "provision-transport-failed",
-    "intercom-unit-unavailable", "intercom-unit-mismatch", "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable", ...Object.keys(lookRefusals)]);
+    "intercom-unit-unavailable", "intercom-unit-mismatch", "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable", "look-settings-lock-held", ...Object.keys(lookRefusals)]);
   const candidate = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
   const details = error && typeof error === "object" && "details" in error ? error.details : undefined;
   const roots = ["release-observe", "release-prepare"].includes(action) ? [destination.npmPrefix] : [destination.agentDir];

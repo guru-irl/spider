@@ -100,7 +100,7 @@ function safeReason(error: unknown): string {
     "invalid-provision-options", "invalid-provision-request", "staging-cleanup-pending", "invalid-bootstrap-reply", "invalid-bootstrap-request", "invalid-bootstrap-kind",
     "invalid-byte-limit", "invalid-cli-deadline", "invalid-reply", "bootstrap-probe-failed", "agent-directory-probe-failed", "provision-transport-failed", "provision-enrollment-conflict", "provision-peer-publication-unconfirmed", "provision-lock-unavailable", "machine-revoked", "invalid-release-request",
     "destination-permissions-unsafe", "invalid-limits", "invalid-staging-name", "unknown-provision-action", "intercom-unit-unavailable",
-    "intercom-unit-mismatch", "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable"]);
+    "intercom-unit-mismatch", "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable", "look-settings-lock-held"]);
   if (typeof code === "string" && allowed.has(code)) return code;
   const message = error instanceof Error ? error.message : "";
   if (message === "Operation ID already has different arguments") return "operation-arguments-changed";

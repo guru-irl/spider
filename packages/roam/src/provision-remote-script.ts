@@ -63,7 +63,7 @@ const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-r
     "unsupported-credential-command", "invalid-release-request", "invalid-release-receipt", "release-arguments-changed",
     "release-evidence-unavailable", "release-evidence-unfiltered", "release-in-progress", "process-identity-unavailable", "operation-arguments-changed", "short-write-pending", "core-unavailable", "core-changed",
     "destination-permissions-unsafe", "invalid-provision-reply", "intercom-unit-unavailable", "intercom-unit-mismatch",
-    "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable", ...Object.keys(lookRefusals)];
+    "connector-not-pair-scoped", "revocation-pending", "intercom-unit-repair-unavailable", "look-settings-lock-held", ...Object.keys(lookRefusals)];
 const supportedProvisionReplyCodes = new Set(provisionReplyCodes);
 export const isProvisionReplyCode = (code: string): boolean => supportedProvisionReplyCodes.has(code);
 
@@ -91,7 +91,7 @@ const provisionFailureDiagnostic = new RegExp(
 export const isProvisionFailureDiagnostic = (reason: string): boolean => provisionFailureDiagnostic.test(reason);
 
 const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + "\n" + lookSource + String.raw`
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -198,20 +198,33 @@ function installLook(home: string, agentDir: string, globalRoot: string, maximum
   const target = write.kind === "ui" ? join(root, "config.json") : write.kind === "theme-setting" ? join(root, "settings.json") : join(root, "themes", write.name + ".json");
   const parent = dirname(target);
   if (!inside(root, target)) bad("unsafe-look-target");
-  let current: Stats | undefined, previous: ReturnType<typeof readFile> | undefined;
   try {
     // Provisioning already previews the agent tree's private modes. Recheck
     // this write's parent and target, including global config outside that tree.
     ensurePrivate(home, parent, false);
-    current = lstatSync(target, { throwIfNoEntry: false });
-    if (current) {
-      fileStat(current, false);
-      if (realpathSync(target) !== target) bad("unsafe-look-target");
-      previous = readFile(target, maximum, false, false);
-    }
   } catch { bad("unsafe-look-target"); }
+  // Pi's FileSettingsStorage serializes settings.json writes with proper-lockfile
+  // (realpath:false), whose lock is the exclusive directory settings.json.lock.
+  let settingsLock: string | undefined;
+  if (write.kind === "theme-setting") {
+    const lock = target + ".lock";
+    try { mkdirSync(lock, { mode: 0o700 }); settingsLock = lock; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") bad("look-settings-lock-held");
+      bad("unsafe-look-target");
+    }
+  }
+  let current: Stats | undefined, previous: ReturnType<typeof readFile> | undefined;
   let next: Buffer | undefined;
   try {
+    try {
+      current = lstatSync(target, { throwIfNoEntry: false });
+      if (current) {
+        fileStat(current, false);
+        if (realpathSync(target) !== target) bad("unsafe-look-target");
+        previous = readFile(target, maximum, false, false);
+      }
+    } catch { bad("unsafe-look-target"); }
     if (write.kind === "theme-file") {
       next = Buffer.from(write.file);
       if (previous?.bytes.equals(next)) {
@@ -242,7 +255,11 @@ function installLook(home: string, agentDir: string, globalRoot: string, maximum
           realpathSync(parent) !== parent) bad("unsafe-look-target");
     });
     return true;
-  } finally { previous?.bytes.fill(0); next?.fill(0); }
+  } finally {
+    previous?.bytes.fill(0);
+    next?.fill(0);
+    if (settingsLock) try { rmdirSync(settingsLock); } catch { /* lock already released */ }
+  }
 }
 // A private creation receipt binds installer ownership to this exact inode.
 function installerReceipt(roam: string, root: string): string {

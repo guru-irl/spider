@@ -1,7 +1,7 @@
 {
   "name": "@guru-irl/spider",
   "version": "0.1.0",
-  "license": "MIT AND Elastic-2.0 AND Apache-2.0 AND BSD-3-Clause",
+  "license": "MIT AND Elastic-2.0 AND Apache-2.0 AND BSD-3-Clause AND ISC",
   "description": "Give the pi coding agent a memory and a team. Spider keeps project knowledge between sessions, splits work among subagents, and shows what each one is doing, in your terminal or side by side in Herdr.",
   "type": "module",
   "bin": {
@@ -70,6 +70,7 @@
     "packages/herdr/assets/picker/main.js",
     "packages/herdr/assets/picker/mod.json",
     "packages/herdr/assets/picker/NOTICE",
+    "packages/herdr/assets/space-icons",
     "packages/herdr/assets/mods/spider/sound.js",
     "packages/herdr/assets/toast/main.js",
     "packages/herdr/assets/toast/main-0.1.18.js",

@@ -66,8 +66,8 @@ const HELP = `Usage: spider <command>
     [--release <tarball>] [--yes] [--operation-id <id>] [--json]
   spider roam enroll <alias> --abandon [--json]
   spider roam upgrade <machine> --use-destination-auth
-    [--release <tarball>] [--yes] [--operation-id <id>] [--node <path>] [--core-unit <name>]
-    [--allow-running-pi] [--json]
+    [--release <tarball>] [--no-settings] [--yes] [--operation-id <id>] [--node <path>]
+    [--core-unit <name>] [--allow-running-pi] [--json]
   spider roam upgrade <machine> [--release <tarball>] [--no-settings] [--skill <name>]...
     [--yes --consent copilot-auth] [--consent-provider <name>]... [--operation-id <id>]
     [--node <path>] [--core-unit <name>] [--allow-running-pi] [--json]
@@ -91,7 +91,7 @@ Stop and start accept their flags in any order. Use -- before a session name sta
 For sync or doctor, use -- <machine> or --machine <machine> for names starting with a dash.
 Use enroll to add a box, or upgrade to install or repair an enrolled box.
 Enrollment and upgrades carry the hub's active Pi theme files and Spider ui.* settings in every mode.
-With --no-settings, the box keeps its own theme choice.
+On upgrade, --no-settings keeps the box's own theme choice.
 Use --use-destination-auth --yes to keep the destination's sign-in; only the look is carried.
 With --use-destination-auth, --skill has no effect.
 Enrollment leaves box enable as a separate local step.

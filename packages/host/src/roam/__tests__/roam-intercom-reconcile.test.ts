@@ -14,6 +14,12 @@ const physical: SessionEntry = { type: "custom_message", customType: "intercom_m
 const active: SessionEntry = { type: "custom", customType: "unrelated", id: "compacted", parentId: null, timestamp: billingTime };
 const fenced = { ...request, exclusion: { owner, excludedGeneration: "old", kind: "generation-fenced" as const } };
 
+it("complete own-session metadata resolves unknown", async () => {
+  const entries = [{ type: "custom_message", customType: "intercom_message", id: "physical", parentId: "older-branch", details: { message: { id: "message" }, intercom: { sessionId: "own", activationEpoch: "old" } } }];
+  const [proof] = await reconcileOwnIntercom(context(entries), [request]);
+  expect(proof.receipt).toMatchObject({ status: "injected", evidence: { kind: "entry", entryId: "physical", activationEpoch: "old" } });
+}, 5000);
+
 it.each(["stock", "windowed"])("finds a cold sibling receipt and never authorizes retry (%s)", async mode => {
   const entries = [physical, active];
   const ctx = context(entries);

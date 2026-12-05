@@ -22,7 +22,7 @@ const BLUE = "\x1b[38;2;130;170;255m";
 const GREEN = "\x1b[38;2;80;250;123m";
 const STRIP = "\x1b[48;2;16;16;18m";
 
-function session(existing?: typeof stock, register = registerInputBand, history?: ReturnType<typeof windowedHistory>) {
+function session(existing?: typeof stock, register = registerInputBand, history?: Partial<ReturnType<typeof windowedHistory>>) {
   type Factory = Parameters<ExtensionUIContext["setEditorComponent"]>[0];
   let factory: Factory = existing;
   let config: Record<string, unknown> = {};
@@ -118,6 +118,14 @@ describe("input band", () => {
     expect(s.factory()).toBeUndefined();
     expect(s.notify).toHaveBeenCalledWith("Editor history is unavailable.", "warning");
     expect(s.buildContextEntries).toHaveBeenCalledOnce();
+  });
+
+  it("keeps Pi's editor when the history API is incomplete", () => {
+    const s = session(undefined, registerInputBand, { getEntryOrdinal: () => undefined });
+    s.start("resume");
+    expect(s.factory()).toBeUndefined();
+    expect(s.notify).toHaveBeenCalledWith("Editor history is unavailable.", "warning");
+    expect(s.buildContextEntries).not.toHaveBeenCalled();
   });
 
   it("draws two half edges and one opaque text row for empty or single-line input", () => {

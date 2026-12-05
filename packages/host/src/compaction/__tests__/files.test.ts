@@ -68,13 +68,14 @@ test.each(['stock', 'windowed'] as const)('reads just the checkpoint of the froz
   assert.deepEqual(bodies, mode === 'stock' ? [] : ['frozen']);
 });
 
-test.each(['missing leaf', 'cold read'] as const)('uses default compaction after an unavailable parent checkpoint (%s)', async failure => {
+test.each(['missing leaf', 'absent-id', 'cold read'] as const)('uses default compaction after an unavailable parent checkpoint (%s)', async failure => {
   const f = setupIsolated();
   const frozen = checkpoint('frozen', null, 'frozen.ts');
   Object.assign(f.ctx.sessionManager, windowedHistory(() => [frozen], () => frozen.id, { readBody() {
     throw Error('Unreadable checkpoint body');
   } }));
   if (failure === 'cold read') f.event.branchLeafId = frozen.id;
+  if (failure === 'absent-id') f.event.branchLeafId = 'absent-id';
   f.event.branchEntries = [frozen];
   assert.equal(await f.run(), undefined);
   assert.equal(summaryCalls.length, 0);

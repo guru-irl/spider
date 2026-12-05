@@ -9,15 +9,20 @@ import { priceCall, summaryModelRef } from "../usage/price.js";
 import type { UsageTokens } from "../usage/types.js";
 import { renderCompactionBars, type CompactionBill } from "./compaction-metrics.js";
 import type { InputBandHost } from "./index.js";
+import type { HistoryRead } from "../session-history.js";
 
 type CardConstructor = NonNullable<InputBandHost["CompactionSummaryMessageComponent"]>;
 type Card = InstanceType<CardConstructor>;
 type Message = ConstructorParameters<CardConstructor>[0];
+type CardDetails = {
+  entryId?: string;
+  model?: string;
+  billing: () => HistoryRead<{ model: unknown; timestamp: string } | undefined>;
+};
 type Options = {
   theme: () => Theme;
   iconStyle: () => IconStyle;
-  model: (id: string | undefined, message: Message) => string | undefined;
-  billing: (id: string | undefined, message: Message) => { model: unknown; timestamp: string } | undefined;
+  describe: (id: string | undefined, message: Message) => CardDetails;
   open?: (id: string | undefined, message: Message, bill: CompactionBill | undefined) => void;
 };
 type Receipt = { before: number; summary: number; expanded: boolean; model?: string; key?: string; bill?: CompactionBill };
@@ -132,19 +137,23 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
       state.key = /\(([^()]*) to expand\)$/u.exec(stripTerminalSequences(body.render(240).join("")).trim())?.[1];
     }
     const id = typeof box.messageId === "string" ? box.messageId : undefined;
-    const receipt = { before: current.tokensBefore, summary: estimateTokens(current), expanded, key: state.key, model: opts.model(id, current) };
+    const details = opts.describe(id, current);
+    const receipt = { before: current.tokensBefore, summary: estimateTokens(current), expanded, key: state.key, model: details.model };
     const open = opts.open;
     let target: { x: number; y: number; width: number } | undefined;
     const header: Component = {
       render(cols) {
         let bill = state.bill;
-        const attribution = opts.billing(id, current);
-        const model = summaryModelRef(attribution?.model);
-        // Copilot bills in AIC, so its compaction never shows Pi's dollar
-        // estimate: the AIC price when the token buckets price, else no cost.
-        if (bill && model?.provider === "github-copilot" && attribution) {
-          const price = fields(state.usage) ? priceCall(model, state.usage as UsageTokens, Date.parse(attribution.timestamp)) : undefined;
-          bill = price?.status === "priced" ? { ...bill, cost: `~${formatAic(price.aic)} AIC` } : { tokens: bill.tokens };
+        const billing = details.billing();
+        if (bill && billing.kind === "unknown") bill = { tokens: bill.tokens };
+        if (bill && billing.kind === "known" && billing.value) {
+          const { model: ref, timestamp } = billing.value;
+          const model = summaryModelRef(ref);
+          // Copilot uses AIC, never Pi's dollar estimate.
+          if (model?.provider === "github-copilot") {
+            const price = fields(state.usage) ? priceCall(model, state.usage as UsageTokens, Date.parse(timestamp)) : undefined;
+            bill = price?.status === "priced" ? { ...bill, cost: `~${formatAic(price.aic)} AIC` } : { tokens: bill.tokens };
+          }
         }
         const { rows, openX, openY } = renderReceipt({ ...receipt, bill }, cols, opts.theme(), opts.iconStyle(), !!open);
         target = openY === undefined ? undefined : { x: openX, y: openY, width: cols };
@@ -153,7 +162,7 @@ export function installCompactionCard(host: InputBandHost, options: Options): ()
       handleMouse(event) {
         if (!open || !target || event.type !== "click" || event.button !== "left" || event.width !== target.width ||
             event.y !== target.y || event.x < target.x || event.x >= target.x + OPEN_WIDTH) return undefined;
-        open(id, current, state.bill);
+        open(details.entryId ?? id, current, state.bill);
         return { handled: true };
       },
       invalidate() { target = undefined; },

@@ -5,7 +5,8 @@ import {
   Box, Container, KeybindingsManager, Markdown, Spacer, Text, getKeybindings, setKeybindings,
   parseColor, stripTerminalSequences, visibleWidth, type Component, type TUI,
 } from "@earendil-works/pi-tui";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { billedAssistant, windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { registerInputBand } from "./index.js";
 import { registerCompactionReader } from "./compaction-reader.js";
@@ -22,8 +23,8 @@ const usage = {
   cost: { input: 0.19, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.21 },
 };
 const billing = { type: "compaction_cost", kind: "compaction", usage } as const;
-const entry = { id: "compacted", type: "compaction", summary, tokensBefore: message.tokensBefore,
-  timestamp: "2026-03-10T12:15:00Z", usage, details: { summaryModel: "demo/terra" } };
+const entry = { id: "compacted", type: "compaction" as const, parentId: null as string | null, firstKeptEntryId: "compacted",
+  summary, tokensBefore: message.tokensBefore, timestamp: "2026-03-10T12:15:00Z", usage, details: { summaryModel: "demo/terra" } };
 const width = 90;
 const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
 const render = (chat: Container) => plain(chat.render(width)).join("\n");
@@ -37,7 +38,7 @@ beforeEach(() => {
 });
 afterEach(() => { stop?.(); stop = undefined; setKeybindings(oldKeys); });
 
-function activate(currentEntry = entry, config: Record<string, unknown> = {}, branch?: (typeof entry)[]) {
+function activate(currentEntry = entry, config: Record<string, unknown> = {}, branch?: (typeof entry)[], history?: ReturnType<typeof windowedHistory>) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
   const pi = {
@@ -50,20 +51,24 @@ function activate(currentEntry = entry, config: Record<string, unknown> = {}, br
   const overlays: { component: Component; options: unknown }[] = [];
   const custom: ExtensionUIContext["custom"] = async (factory, options) => {
     const keys = getKeybindings() as Parameters<typeof factory>[2];
-    const component = await factory({ terminal: { rows: 29 }, requestRender() {} } as TUI, theme, keys, () => {});
+    const created = factory({ terminal: { rows: 29 }, requestRender() {} } as TUI, theme, keys, () => {});
+    const component = created instanceof Promise ? await created : created;
     overlays.push({ component, options });
     return undefined as never;
   };
+  const getEntry = vi.fn((id: string) => [currentEntry, ...(branch ?? [])].find(item => item.id === id));
+  const buildContextEntries = vi.fn(() => [currentEntry]);
+  const getBranch = vi.fn(() => branch ?? [currentEntry]);
   const ctx = {
     cwd: "/project", mode: "tui", hasUI: true,
     ui: { theme, setEditorComponent() {}, getEditorComponent: () => undefined, ...(branch ? { custom } : {}), notify: (text: string) => notices.push(text) },
-    sessionManager: { getEntry: (id: string) => [currentEntry, ...(branch ?? [])].find(item => item.id === id),
-      buildContextEntries: () => [currentEntry], getBranch: () => branch ?? [currentEntry] },
-    modelRegistry: { find: (provider: string, id: string) => provider === "demo" && id === "terra" ? { name: "Terra Demo" } : undefined },
+    sessionManager: { ...history, getEntry: history?.getEntry ?? getEntry, buildContextEntries, getBranch },
+    modelRegistry: { find: (provider: string, id: string) => provider === "demo"
+      ? id === "terra" ? { name: "Terra Demo" } : id === "orbit" ? { name: "Orbit Demo" } : undefined : undefined },
   };
   handlers.get("session_start")?.({ reason: "startup" }, ctx);
   stop = () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
-  return { commands, ctx, overlays, notices };
+  return { commands, ctx, overlays, notices, getEntry, buildContextEntries, getBranch };
 }
 
 // Real Pi render, billing and expansion methods; no terminal, model or session I/O.
@@ -295,6 +300,99 @@ it("opens the clicked card only from its own label and leaves nearby clicks and 
   reader.handleInput?.("\t");
   expect(plain(reader.render(width)).join("\n")).toContain("Save the release notes.");
   expect(render(chat)).not.toContain("Keep the searchable release notes.");
+});
+
+function clickReader(chat: Container, label = "compaction") {
+  const rows = plain(chat.render(width));
+  const y = rows.findIndex(row => row.includes(label) && row.includes("open ↗"));
+  expect(y).toBeGreaterThan(0);
+  const x = rows[y].indexOf("open ↗");
+  expect(chat.handleMouse({ type: "click", button: "left", x, y, width, height: rows.length,
+    screenX: x, screenY: y, shift: false, alt: false, ctrl: false,
+  })).toMatchObject({ handled: true });
+}
+
+it.each(["stock", "windowed"] as const)("keeps the exact ID, billing and details on a cold replayed card (%s)", mode => {
+  // The live checkpoint deliberately has identical summary text and token count.
+  const live = { ...entry, id: "live", parentId: entry.id, details: { summaryModel: "demo/orbit" },
+    usage: { ...usage, cost: { ...usage.cost, total: 0.95 } } };
+  const bodies: string[] = [];
+  const branch = [entry, live];
+  const indexed = mode === "windowed" ? windowedHistory(() => branch, () => live.id, { readBody: row => bodies.push(row.id) }) : undefined;
+  const app = activate(live, {}, branch, indexed);
+  const { chat, mode: view } = transcript();
+  if (mode === "windowed") chat.addChild(new Text("Earlier chat: /history", 0, 0));
+  view.addMessageToChat(message, { messageId: entry.id });
+  view.addCompactionCostNotice(billing);
+  if (mode === "windowed") {
+    view.addMessageToChat(message, { messageId: live.id });
+    view.addCompactionCostNotice({ ...billing, usage: live.usage });
+    chat.addChild(new Text("Continued after compaction", 0, 0));
+    const text = render(chat);
+    expect(text).toMatch(/Earlier chat: \/history[\s\S]*Terra Demo[\s\S]*~\$0\.21[\s\S]*Orbit Demo[\s\S]*~\$0\.95[\s\S]*Continued after compaction/u);
+    expect(text).not.toContain("Compaction: 26k");
+  }
+  for (const cols of [width, width - 1]) {
+    const painted = plain(chat.render(cols)).join("\n");
+    expect(painted).toContain("Terra Demo");
+    expect(painted).toContain("26k tokens billed · ~$0.21");
+  }
+  clickReader(chat, "Terra Demo");
+  expect(app.overlays).toHaveLength(1);
+  const overview = plain(app.overlays[0].component.render(width)).join("\n");
+  expect(overview).toMatch(/cost +~\$0\.21/u);
+  expect(overview).toMatch(/model +Terra Demo/u);
+  expect(overview).not.toContain("Orbit Demo");
+  expect(app.buildContextEntries).not.toHaveBeenCalled();
+  expect(app.getBranch).not.toHaveBeenCalled();
+  if (mode === "windowed") expect(bodies).toEqual(["compacted", "live", "compacted"]);
+  else expect(app.getEntry.mock.calls).toEqual(Array.from({ length: 5 }, () => ["compacted"]));
+});
+
+it("attributes a windowed live card without rebuilding context on render", () => {
+  const live = { ...entry, timestamp: "2026-11-20T12:15:00Z", details: { summaryModel: "github-copilot/gpt-5.3-codex" } };
+  const rows = [live, billedAssistant("tail", live.id, 10)];
+  const bodies: string[] = [];
+  const app = activate(live, {}, [live], windowedHistory(() => rows, () => "tail", { readBody: row => bodies.push(row.id) }));
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message);
+  mode.addCompactionCostNotice(billing);
+  for (const cols of [width, width - 1]) expect(plain(chat.render(cols)).join("\n")).toContain("26k tokens billed · ~5.2 AIC");
+  expect(app.buildContextEntries).not.toHaveBeenCalled();
+  expect(app.getBranch).not.toHaveBeenCalled();
+  expect(bodies).toEqual(["compacted"]);
+});
+
+it.each(["stock", "windowed"] as const)("opens the latest active checkpoint only (%s)", async mode => {
+  const active = { ...entry, id: "active", parentId: entry.id, summary: "## Goal\nRead the selected checkpoint." };
+  const sibling = { ...entry, id: "sibling", parentId: entry.id, summary: "## Goal\nDo not read the sibling checkpoint." };
+  const rows = [entry, active, billedAssistant("tail", active.id, 10), sibling];
+  const bodies: string[] = [];
+  const indexed = mode === "windowed" ? windowedHistory(() => rows, () => "tail", { readBody: row => bodies.push(row.id) }) : undefined;
+  const app = activate(active, {}, [entry, active], indexed);
+  await app.commands.get("compaction")!("", app.ctx);
+  const reader = app.overlays[0].component;
+  reader.handleInput?.("\t");
+  const text = plain(reader.render(width)).join("\n");
+  expect(text).toContain("Read the selected checkpoint.");
+  expect(text).not.toContain("Do not read the sibling checkpoint.");
+  expect(app.getBranch).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
+  expect(bodies).toEqual(mode === "stock" ? [] : ["active"]);
+});
+
+it("reports unreadable compaction history instead of opening a partial reader", async () => {
+  const fail = windowedHistory(() => [entry], () => entry.id, { readBody() { throw Error("Unreadable checkpoint"); } });
+  const app = activate(entry, {}, [entry], fail);
+  await app.commands.get("compaction")!("", app.ctx);
+  expect(app.overlays).toHaveLength(0);
+  expect(app.notices).toEqual(["Compaction history is unavailable."]);
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message, { messageId: entry.id });
+  mode.addCompactionCostNotice(billing);
+  expect(render(chat)).not.toContain("$0.21");
+  clickReader(chat);
+  expect(app.overlays).toHaveLength(0);
+  expect(app.notices).toEqual(["Compaction history is unavailable.", "Compaction history is unavailable."]);
 });
 
 const richSummary = [

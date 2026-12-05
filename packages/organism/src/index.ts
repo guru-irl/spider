@@ -73,6 +73,11 @@ import type { DigestMsg } from "@spider/memory";
 /** The host may lazily resolve/cache dependencies by the actual bound session/project. */
 export type OrganismDepsResolver = WorkerDeps | ((ctx: ExtensionContext) => WorkerDeps | OrganismWorker);
 
+/** Host owns Pi compatibility and supplies the complete, selected prose entries. */
+export type OrganismTranscriptReader = (
+  manager: ExtensionContext["sessionManager"], snapshot?: { event: unknown },
+) => { kind: "stock" } | { kind: "unknown" } | { kind: "known"; value: readonly unknown[] };
+
 /**
  * Wire the autonomic organism onto a live pi host. Builds a single
  * {@link OrganismWorker} and registers three lifecycle hooks:
@@ -102,6 +107,7 @@ export function registerOrganism(
   onSetupError?: (phase: string, error: unknown, ctx?: ExtensionContext) => void,
   admitted: () => boolean = () => true,
   automaticReload: () => boolean = () => false,
+  readTranscript?: OrganismTranscriptReader,
 ): void {
   const workers = new WeakMap<WorkerDeps, OrganismWorker>();
   const workerFor = (ctx: ExtensionContext) => {
@@ -114,8 +120,12 @@ export function registerOrganism(
     }
     return worker;
   };
-  const capture = (ctx: ExtensionContext, branchEntries?: readonly unknown[]): DrainOpts => {
-    const entries = branchEntries ?? ctx.sessionManager.getBranch?.();
+  const capture = (ctx: ExtensionContext, snapshot?: { event: unknown }): DrainOpts => {
+    const read = readTranscript?.(ctx.sessionManager, snapshot);
+    if (read?.kind === "unknown") throw Error("Session history is unavailable");
+    const stockEvent = snapshot?.event as { branchEntries?: unknown } | undefined;
+    const entries = read?.kind === "known" ? read.value
+      : Array.isArray(stockEvent?.branchEntries) ? stockEvent.branchEntries : ctx.sessionManager.getBranch?.();
     if (entries !== undefined) {
       return { transcript: normalizeTranscriptEntries(entries, { roles: ["user", "assistant"] }).flatMap((m): DigestMsg[] =>
         m.role === "user" || m.role === "assistant" ? [{ role: m.role, content: m.text }] : [],
@@ -146,7 +156,7 @@ export function registerOrganism(
       try {
         // Capture before awaiting anything: /tree or a later compaction must not
         // change what this particular drain learns from. Never mutate the event.
-        const opts = capture(ctx, Array.isArray(event?.branchEntries) ? event.branchEntries : undefined);
+        const opts = capture(ctx, { event });
         const worker = workerFor(ctx);
         void worker.runDrain(sessionId, "before_compact", opts).then(() => { if (admitted()) worker.startSkillReviews(); }).catch(() => undefined);
       } catch (e) {
@@ -176,8 +186,9 @@ export function registerOrganism(
           await worker.stopSkillReviews();
           return undefined;
         }
-        const opts = capture(ctx);
-        await worker.stopSkillReviews();
+        let opts: DrainOpts;
+        try { opts = capture(ctx); }
+        finally { await worker.stopSkillReviews(); }
         if (!admitted()) return undefined;
         await worker.runDrain(sessionId, "shutdown", opts);
         if (admitted()) await worker.runCurate();

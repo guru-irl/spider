@@ -43,8 +43,8 @@ afterEach(() => { for (const stop of dispose.splice(0).reverse()) stop(); });
 type Kind = "organism" | "intercom" | "compaction" | "done" | "command" | "escalation" | "tool" | "read" | "user" | "assistant" | "thinking" | "branch" | "skill" | "decision";
 function frame(style: IconStyle = "nerd") {
   const opens: unknown[] = [];
-  dispose.push(installCompactionCard(host, { theme: () => theme, iconStyle: () => style, model: () => undefined,
-    billing: () => undefined, open: (...args) => { opens.push(args); } }));
+  dispose.push(installCompactionCard(host, { theme: () => theme, iconStyle: () => style,
+    describe: () => ({ billing: () => ({ kind: "known", value: undefined }) }), open: (...args) => { opens.push(args); } }));
   dispose.push(installTranscriptBands(host, { inputBand: true, theme: () => theme, iconStyle: () => style }));
   let incoming: any;
   withIntercomCards({ registerMessageRenderer: (_name: string, renderer: unknown) => { incoming = renderer; } } as never,

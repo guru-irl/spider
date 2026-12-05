@@ -1,11 +1,11 @@
 import { copyFileSync, mkdirSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { AssistantMessageComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CustomEditor, CustomMessageComponent, ToolExecutionComponent, UserMessageComponent, Theme, createEditToolDefinition, createReadToolDefinition, getAgentDir, initTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, BranchSummaryMessageComponent, CompactionSummaryMessageComponent, SkillInvocationMessageComponent, CustomEditor, CustomMessageComponent, ToolExecutionComponent, UserMessageComponent, SessionManager, Theme, createEditToolDefinition, createReadToolDefinition, getAgentDir, initTheme, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Spacer, Text, stripTerminalSequences, visibleWidth, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { registerInputBand } from "./index.js";
+import { registerInputBand, type InputBandHost } from "./index.js";
 import { createHalfBox } from "./box.js";
 import { registerEditWriteOverrides } from "../routing/overrides.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
@@ -74,12 +74,13 @@ beforeEach(() => { vi.stubEnv("COLORTERM", "truecolor"); initTheme("dracula-plus
 let stop: (() => void) | undefined;
 afterEach(() => { stop?.(); stop = undefined; vi.unstubAllEnvs(); });
 
-function activate(config: Record<string, unknown> = {}, currentTheme: () => Theme = () => theme) {
+function activate(config: Record<string, unknown> = {}, currentTheme: () => Theme = () => theme, bandHost: InputBandHost = host) {
   const handlers = new Map<string, (evt: unknown, ctx: unknown) => void>();
   const pi = { on: (evt: string, handler: (evt: unknown, ctx: unknown) => void) => handlers.set(evt, handler) };
-  const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { get theme() { return currentTheme(); }, setEditorComponent() {}, getEditorComponent: () => undefined } };
-  registerInputBand(pi as never, host, () => config);
-  handlers.get("session_start")?.({}, ctx);
+  const ctx = { cwd: "/project", mode: "tui", hasUI: true, sessionManager: SessionManager.inMemory("/project"),
+    ui: { get theme() { return currentTheme(); }, setEditorComponent() {}, getEditorComponent: () => undefined } };
+  registerInputBand(pi as never, bandHost, () => config);
+  handlers.get("session_start")?.({ reason: "startup" }, ctx);
   return () => handlers.get("session_shutdown")?.({ reason: "reload" }, ctx);
 }
 function verifyEdges(rows: readonly string[], width: number, start = "", end = "") {
@@ -423,12 +424,7 @@ it("joins cards using the active bundled Pi Spacer class", async () => {
   const pt = virtual.VIRTUAL_MODULES["@earendil-works/pi-tui"] as typeof import("@earendil-works/pi-tui");
   expect(pt.Spacer).not.toBe(Spacer);
   pi.initTheme("dark", false);
-  const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
-  registerInputBand({ on: (name: string, handler: (event: unknown, ctx: unknown) => void) => handlers.set(name, handler) } as never,
-    { ...pi, ...pt }, () => ({}));
-  const ctx = { cwd: "/project", mode: "tui", hasUI: true, ui: { theme, setEditorComponent() {}, getEditorComponent: () => undefined } };
-  handlers.get("session_start")?.({}, ctx);
-  stop = () => handlers.get("session_shutdown")?.({}, ctx);
+  stop = activate({}, () => theme, { ...pi, ...pt });
   const first = new pi.ToolExecutionComponent("first", "first", {}, {}, undefined, tui, "/project");
   const middle = new pi.AssistantMessageComponent(response([toolCall]), false, undefined, "", 0);
   const second = new pi.ToolExecutionComponent("second", "second", {}, {}, {

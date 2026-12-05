@@ -1,0 +1,124 @@
+import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+
+type MessageRole = SessionMessageEntry["message"]["role"];
+type EntryType = SessionEntry["type"];
+type CustomType = "custom" | "custom_message";
+type Usage = Extract<SessionEntry, { type: "usage" }>["usage"];
+type BillingUsage = Readonly<Omit<Usage, "cost"> & { cost: Readonly<Usage["cost"]> }>;
+
+export type HistorySelector =
+  | { type: "message"; role?: MessageRole; customType?: never }
+  | { type: CustomType; customType?: string; role?: never }
+  | { type: Exclude<EntryType, "message" | CustomType>; role?: never; customType?: never };
+
+export interface SessionHistoryQuery {
+  /** Omit for physical order. An explicit leaf selects a root-to-leaf path. */
+  on?: { leafId: string | null };
+  /** Inclusive physical ordinal, even when a branch is selected. */
+  fromOrdinal?: number;
+  select?: readonly HistorySelector[];
+}
+
+export interface SessionHistoryMetadata extends Pick<SessionEntry, "id" | "parentId" | "type" | "timestamp"> {
+  ordinal: number;
+  role?: MessageRole;
+  customType?: string;
+}
+
+export type SessionUsageFact = Readonly<{
+  ordinal: number;
+  entryId: string;
+  timestamp: string;
+  usage: BillingUsage;
+} & (
+  | { source: "assistant"; provider: string; model: string; responseModel?: string; messageTimestamp?: number }
+  | { source: "usage"; provider: string; model: string; kind: string }
+  | { source: "toolResult" | "compaction" | "branch_summary" }
+)>;
+
+type UnknownHistory = { kind: "unknown" };
+export type HistoryRead<T> = { kind: "known"; value: T } | UnknownHistory;
+
+export interface HistoryCursor {
+  readonly nextOrdinal: number;
+  readonly lastEntryId: string | undefined;
+}
+
+interface UsageDelta {
+  cursor: HistoryCursor;
+  restart: boolean;
+  facts: readonly SessionUsageFact[];
+}
+
+interface WindowedHistory {
+  kind: "windowed";
+  /** Consume the iterator synchronously here; never return the iterator or let it escape across an await. */
+  entries<T>(query: SessionHistoryQuery | undefined, consume: (rows: Iterable<SessionEntry>) => T): HistoryRead<T>;
+  metadata<T>(query: SessionHistoryQuery | undefined, consume: (rows: Iterable<SessionHistoryMetadata>) => T): HistoryRead<T>;
+  usage<T>(fromOrdinal: number, consume: (facts: Iterable<SessionUsageFact>) => T): HistoryRead<T>;
+  usageDelta(previous?: HistoryCursor): HistoryRead<UsageDelta>;
+  ordinal(id: string): HistoryRead<number | undefined>;
+  position(): HistoryRead<HistoryCursor>;
+}
+
+// Stock Pi exposes getEntryCount at runtime too. It is a requirement for the
+// cursor, not a signal that the manager has the new history API.
+const narrowMethods = ["getContextBranch", "getBranchSelections", "getSessionAccounting", "getUsageRecords",
+  "getEntryOrdinal", "getEntryIdAt", "iterateHistory", "iterateHistoryMetadata"] as const;
+
+// The installed Pi declarations are intentionally stock. Keep the structural
+// compatibility check and the patched method signatures at this boundary.
+interface NarrowManager {
+  getEntryCount(): number;
+  getEntryIdAt(ordinal: number): string | undefined;
+  getEntryOrdinal(id: string): number | undefined;
+  getUsageRecords(fromOrdinal?: number): Iterable<SessionUsageFact>;
+  iterateHistory(query?: SessionHistoryQuery): Iterable<SessionEntry>;
+  iterateHistoryMetadata(query?: SessionHistoryQuery): Iterable<SessionHistoryMetadata>;
+}
+
+function attempt<T>(read: () => T): HistoryRead<T> {
+  try { return { kind: "known", value: read() }; }
+  catch { return { kind: "unknown" }; }
+}
+
+function physicalCursor(manager: NarrowManager): HistoryCursor {
+  const nextOrdinal = manager.getEntryCount();
+  if (!Number.isSafeInteger(nextOrdinal) || nextOrdinal < 0) throw Error("Invalid history count");
+  const lastEntryId = nextOrdinal === 0 ? undefined : manager.getEntryIdAt(nextOrdinal - 1);
+  if (nextOrdinal > 0 && lastEntryId === undefined) throw Error("Missing physical history tail");
+  return { nextOrdinal, lastEntryId };
+}
+
+function usageDelta(manager: NarrowManager, previous?: HistoryCursor): UsageDelta {
+  const cursor = physicalCursor(manager);
+  const restart = !previous || previous.nextOrdinal > cursor.nextOrdinal
+    || (previous.nextOrdinal > 0 && previous.lastEntryId !== (previous.nextOrdinal === cursor.nextOrdinal
+      ? cursor.lastEntryId : manager.getEntryIdAt(previous.nextOrdinal - 1)));
+  const from = restart ? 0 : previous.nextOrdinal;
+  // Finish the read before the caller mutates its running totals or advances the cursor.
+  const facts = from === cursor.nextOrdinal ? [] : Array.from(manager.getUsageRecords(from));
+  return { cursor, restart, facts };
+}
+
+/** Only stock callers may take their original full-history fallback. */
+export function sessionHistory(manager: object): { kind: "stock" } | UnknownHistory | WindowedHistory {
+  const support = attempt(() => {
+    if (!narrowMethods.some(method => method in manager)) return "stock";
+    const candidate = manager as Partial<Record<typeof narrowMethods[number] | "getEntryCount", unknown>>;
+    return (typeof candidate.getEntryCount === "function" && narrowMethods.every(method => typeof candidate[method] === "function"))
+      ? "windowed" : "unknown";
+  });
+  if (support.kind === "unknown" || support.value === "unknown") return { kind: "unknown" };
+  if (support.value === "stock") return { kind: "stock" };
+  const narrow = manager as NarrowManager;
+  return {
+    kind: "windowed",
+    entries: (query, consume) => attempt(() => consume(narrow.iterateHistory(query))),
+    metadata: (query, consume) => attempt(() => consume(narrow.iterateHistoryMetadata(query))),
+    usage: (fromOrdinal, consume) => attempt(() => consume(narrow.getUsageRecords(fromOrdinal))),
+    usageDelta: previous => attempt(() => usageDelta(narrow, previous)),
+    ordinal: id => attempt(() => narrow.getEntryOrdinal(id)),
+    position: () => attempt(() => physicalCursor(narrow)),
+  };
+}

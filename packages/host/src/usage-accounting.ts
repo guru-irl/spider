@@ -2,6 +2,7 @@ import type { UsageSinkFactory } from "@spider/models";
 import { openDb, type Db } from "@spider/db-core";
 import { isLocalRun, localRunPredicate } from "@spider/db-core/roam/run-origin";
 import { recordRunUsage, reportRunUsage, RunStore, sumUsage, getShared, type UsageLike as Usage, type ModelUsage, type RunRow } from "@spider/subagents";
+import { sessionHistory } from "./session-history.js";
 
 interface SessionManager {
   getSessionId(): string;
@@ -54,10 +55,21 @@ export class UsageAccounting {
   private append(sessionId: string, kind: string, records: ModelUsage[], note: string): boolean {
     const sm = this.manager;
     if (!this.owns(sessionId) || typeof sm?.appendUsage !== "function") return false;
+    // Session JSONL and the run DB cannot share a transaction. Recover a partial
+    // append by its durable run note before committing the run-level marker.
+    const history = kind === "subagent" && records.length > 0 ? sessionHistory(sm) : undefined;
+    if (history?.kind === "unknown") return false;
+    const committed = history?.kind === "windowed" ? history.entries({ select: [{ type: "usage" }] }, entries => {
+      const models = new Set<string>();
+      for (const entry of entries) {
+        if (entry.type === "usage" && entry.kind === kind && entry.note === note) models.add(JSON.stringify([entry.provider, entry.model]));
+      }
+      return models;
+    }) : undefined;
+    if (committed?.kind === "unknown") return false;
     for (const record of records) {
-      // Session JSONL and the run DB cannot share a transaction. Recover a partial append
-      // by its durable run note before writing the run-level marker on retry.
-      const written = kind === "subagent" && sm.getEntries?.().some(entry => entry.type === "usage" && entry.kind === kind && entry.note === note && entry.provider === record.provider && entry.model === record.model);
+      const written = committed ? committed.value.has(JSON.stringify([record.provider, record.model]))
+        : kind === "subagent" && sm.getEntries?.().some(entry => entry.type === "usage" && entry.kind === kind && entry.note === note && entry.provider === record.provider && entry.model === record.model);
       if (!written) sm.appendUsage(kind, record.provider, record.model, record.usage, note);
     }
     return true;

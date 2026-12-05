@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtempSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -31,7 +32,7 @@ function inMemoryStore(): PanePlacementStore {
 }
 async function fixture(disk = false) {
   const base = join(paths.scratch('worktree', process.cwd()), 'b3', 'service'); await mkdir(base, { recursive: true });
-  const root = await mkdtemp(join(base, 's-')); roots.push(root);
+  const root = mkdtempSync(join(base, 's-')); roots.push(root);
   const store = disk ? createPanePlacementStore(join(root, 'roam', 'placement')) : inMemoryStore();
   const presentation = parsePanePresentation({ id: 'p1', revision: 1, mode: 'proxy', role: 'agent', target: { coreId: 'core-remote', terminalId: 't7', address: 'core-remote/t7', createdMs: 17, identityLabels: { 'spider.session': 'session-1' }, alias: 'box-1.invalid', machineId: null, kind: 'session', sessionId: 'session-1', generation: 'gen-1', homeEpoch: 2, runId: null, consoleId: null, name: 'Example', cwd: '/home/example/work' }, proxy: 'core-local/t8', slot: null, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null });
   await store.update(s => ({ ...s, presentations: [presentation] }));
@@ -82,17 +83,34 @@ test('subscription readiness does not start inventory before the first operation
     expect(f.ports.inventory).toHaveBeenCalledTimes(1);
   } finally { await service.stop(); }
 });
+test('the service rechecks an unsafe cache after monotonic time even if its wall clock moves back', async ({ onTestFinished }) => {
+  const f = await fixture();
+  const file = join(f.ports.root, 'remote-agents.json');
+  await mkdir(file, { recursive: true, mode: 0o700 });
+  vi.useFakeTimers(); vi.setSystemTime(10_000);
+  onTestFinished(() => { vi.useRealTimers(); });
+  f.ports.clock = Date.now;
+  f.ports.sourceSelection = async () => ({ machines: [], excluded: () => false });
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  await expect(service.reconcile()).rejects.toMatchObject({ code: 'unsafe-pane-cache' });
+  await rm(file, { recursive: true });
+  vi.setSystemTime(1000);
+  await vi.advanceTimersByTimeAsync(5000);
+  await expect(service.reconcile()).resolves.toBeUndefined();
+});
 test('a core heartbeat does not make the idle service reread placement', async ({ onTestFinished }) => {
-  const f = await fixture(true), read = vi.spyOn(f.ports.store, 'read');
+  const f = await fixture(), read = vi.spyOn(f.ports.store, 'read');
   let notify!: (event: HcEvent) => void;
   f.ports.subscribe = listener => { notify = listener; return () => {}; };
   const service = createPaneService(f.ports);
-  onTestFinished(() => service.stop());
-  try {
-    await service.reconcile();
-    read.mockClear();
-    notify({ type: 'heartbeat', seq: 1 });
-  } finally { await service.stop(); }
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= service.stop();
+  onTestFinished(stop);
+  await service.reconcile();
+  read.mockClear();
+  notify({ type: 'heartbeat', seq: 1 });
+  await stop();
   expect(read).not.toHaveBeenCalled();
 });
 test('idle reconciliation does not renew empty display leases or run a second machine sweep', async ({ onTestFinished }) => {

@@ -62,6 +62,19 @@ test('skips drafting when the canonical child projection is unavailable', async 
   expect(getBranch).not.toHaveBeenCalled();
 });
 
+test('reports an incomplete history API only once across eligible turns', async () => {
+  const f = setupIsolated(true);
+  const sm = history(f);
+  const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  onTestFinished(() => { write.mockRestore(); });
+  const getBranch = vi.fn(() => sm.getBranch());
+  f.ctx.sessionManager = { getBranch, getEntryOrdinal: () => undefined };
+  for (let i = 0; i < 3; i++) expect(await f.handlers.get('turn_end')(turn, f.ctx)).toBeUndefined();
+  expect(summaryCalls).toHaveLength(0);
+  expect(getBranch).not.toHaveBeenCalled();
+  expect(write.mock.calls.map(call => call[0]).join('').match(/session history is unavailable/gi)).toHaveLength(1);
+});
+
 // Break: pending edits are summarized, or repeat skips spam stderr.
 test('pending context edits skip with one diagnostic per reason', async () => {
   const f = setup(true); history(f); const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);

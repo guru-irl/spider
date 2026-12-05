@@ -423,7 +423,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
         const projection = history.kind === "stock"
           ? { kind: "known" as const, value: buildSessionProjection(ctx.sessionManager.getBranch()) }
           : history.kind === "windowed" ? history.projection() : history;
-        if (projection.kind === "unknown") throw Error("Session history is unavailable");
+        if (projection.kind === "unknown") { warnSkip("session history is unavailable"); return; }
         const projected = projection.value.entries;
         const previous = projected[0]?.sourceEntry;
         const start = previous?.type === "compaction" ? 1 : 0;

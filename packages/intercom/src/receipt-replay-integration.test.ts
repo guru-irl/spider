@@ -36,6 +36,7 @@ function history(count: number, prefix: string, observed: boolean, acknowledged 
 
 function session(entries: any[], options: {
   dir?: string; history?: (entries: readonly SessionEntry[]) => object; host?: (request: IntercomHostRequest) => void;
+  idle?: () => boolean;
 } = {}) {
   const events = new EventEmitter(), handlers = new Map<string, Array<(...args: any[]) => any>>();
   let channel!: IntercomExtensionChannel, stopped = false;
@@ -43,16 +44,16 @@ function session(entries: any[], options: {
   writeFileSync(sessionFile, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
   if (options.host) events.on(INTERCOM_HOST_EVENT, options.host);
   const getEntries = vi.fn(() => entries), sendMessage = vi.fn();
-  const tools: Array<{ name: string }> = [];
+  const tools: Array<{ name: string; execute?: (...args: any[]) => Promise<any> }> = [];
   const pi = {
     events: { on(name: string, handler: (...args: any[]) => void) { events.on(name, handler); return () => events.off(name, handler); }, emit: events.emit.bind(events) },
     on(name: string, handler: (...args: any[]) => any) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
     getSessionName: () => "own", getAllTools: () => tools,
-    registerTool(tool: { name: string }) { tools.push(tool); }, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
+    registerTool(tool: { name: string; execute?: (...args: any[]) => Promise<any> }) { tools.push(tool); }, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
     appendEntry(customType: string, data: unknown) { entries.push({ id: `record-${entries.length}`, parentId: entries.at(-1)?.id ?? null, timestamp: new Date().toISOString(), type: "custom", customType, data }); },
     sendMessage, getActiveTools: () => ["intercom"], setActiveTools() {},
   };
-  const context = { cwd: process.cwd(), mode: "rpc", model: { id: "fixture" }, hasUI: false, isIdle: () => true, ui: {},
+  const context = { cwd: process.cwd(), mode: "rpc", model: { id: "fixture" }, hasUI: false, isIdle: options.idle ?? (() => true), ui: {},
     sessionManager: { getSessionId: () => "own", getSessionFile: () => sessionFile, getEntries, ...options.history?.(entries) } };
   registerIntercomOnce(pi as never, undefined, undefined, undefined, undefined, sessionHistory);
   const emit = async (name: string, event: unknown = {}) => { for (const handler of handlers.get(name) ?? []) await handler(event, context); };
@@ -61,6 +62,7 @@ function session(entries: any[], options: {
       await emit("session_start");
       events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, { namespace: "replay", ownerEligible: false, onEvent() {}, onReady(value: IntercomExtensionChannel) { channel = value; } });
     }, emit, getEntries, sendMessage,
+    ask: () => tools.find(tool => tool.name === "intercom")!.execute!("ask", { action: "ask", to: "peer", message: "Question" }, undefined, undefined, context),
     connected: () => channel.snapshot().connected,
     async shutdown() { if (!stopped) { stopped = true; await emit("session_shutdown", { reason: "reload" }); } },
   };
@@ -137,6 +139,18 @@ it.each(["stock", "windowed"])("replays exactly one cold receipt and keeps its a
   expect(reloaded.getEntries).toHaveBeenCalledTimes(mode === "stock" ? 3 : 0);
 });
 
+it("refuses an outgoing ask when saved delivery history is unavailable", async () => {
+  const wire = controlledBroker(), dir = replayDir();
+  vi.spyOn(IntercomClient.prototype, "listSessions").mockResolvedValue([peer]);
+  const send = vi.spyOn(IntercomClient.prototype, "send").mockRejectedValue(Error("Ask was sent"));
+  const fixture = session([], { dir, history: () => ({ getEntryOrdinal: () => undefined }) });
+  await wire.start(fixture);
+  const result = await fixture.ask();
+  expect(result.details).toMatchObject({ error: true });
+  expect(result.content[0].text).toContain("Reopen the session");
+  expect(send).not.toHaveBeenCalled();
+});
+
 it("drains an off-branch cold receipt committed after startup without a second delivery", async () => {
   const wire = controlledBroker(), dir = replayDir(), bodies: string[] = [];
   const rows: SessionEntry[] = [marker("pending", "intercom_pending", { messageId: "cold-0", sessionId: "own", activationEpoch: "old" }), marker("active", "unrelated")];
@@ -155,6 +169,63 @@ it("drains an off-branch cold receipt committed after startup without a second d
   expect(fixture.sendMessage).not.toHaveBeenCalled();
   expect(wire.receipts.slice(2)).toMatchObject([{ status: "injected", evidence: { entryId: "off-branch" } }]);
   expect(fixture.getEntries).not.toHaveBeenCalled();
+});
+
+it("reads only appended evidence after a refused delivery on ordinary turns", async () => {
+  const wire = controlledBroker(), dir = replayDir(), bodies: string[] = [];
+  const noise = (id: string): SessionEntry => ({ ...oldReceipt(id, "active"),
+    details: { from: peer, message: oldWork("other"), intercom: { sessionId: "own", activationEpoch: "old" } } });
+  const rows: SessionEntry[] = [marker("active", "unrelated"), noise("cold")];
+  const fixture = session(rows, { dir, idle: () => false,
+    history: entries => windowedHistory(() => entries, () => "active", { readBody: row => bodies.push(row.id) }),
+  });
+  await wire.start(fixture);
+  wire.offer("refused");
+  expect(wire.receipts).toMatchObject([{ messageId: "refused", status: "receiver_received" },
+    { messageId: "refused", status: "acknowledged" }, { messageId: "refused", status: "not_injected" }]);
+  bodies.length = 0;
+  for (let i = 0; i < 5; i++) {
+    rows.push(noise(`new-${i}`));
+    await fixture.emit("message_end");
+    await fixture.emit("agent_settled");
+  }
+  expect(bodies).toEqual(["new-0", "new-1", "new-2", "new-3", "new-4"]);
+  expect(fixture.sendMessage).not.toHaveBeenCalled();
+  expect(fixture.getEntries).not.toHaveBeenCalled();
+});
+
+it("rebuilds evidence when the saved physical tail changes", async () => {
+  const wire = controlledBroker(), dir = replayDir(), bodies: string[] = [];
+  const rows: SessionEntry[] = [marker("pending", "intercom_pending", { messageId: "cold-0", sessionId: "own", activationEpoch: "old" }), marker("active", "unrelated")];
+  const fixture = session(rows, { dir, history: entries => windowedHistory(() => entries, () => "active", { readBody: row => bodies.push(row.id) }) });
+  await wire.start(fixture);
+  expect(wire.receipts.map(receipt => receipt.status)).toEqual(["unknown"]);
+  await fixture.emit("message_end");
+  bodies.length = 0;
+  rows[1] = oldReceipt("replacement-proof", "pending");
+  await fixture.emit("message_end");
+  expect(bodies).toEqual(["replacement-proof"]);
+  expect(wire.receipts.at(-1)).toMatchObject({ status: "injected", evidence: { entryId: "replacement-proof" } });
+  expect(fixture.sendMessage).not.toHaveBeenCalled();
+});
+
+it("uses a complete scan when an incremental evidence read fails", async () => {
+  const wire = controlledBroker(), dir = replayDir(), bodies: string[] = [];
+  const rows: SessionEntry[] = [marker("pending", "intercom_pending", { messageId: "cold-0", sessionId: "own", activationEpoch: "old" }), marker("active", "unrelated")];
+  let failNext = false;
+  const fixture = session(rows, { dir, history: entries => windowedHistory(() => entries, () => "active", {
+    assertSnapshot() { if (failNext) { failNext = false; throw Error("Incremental snapshot unavailable"); } },
+    readBody: row => bodies.push(row.id),
+  }) });
+  await wire.start(fixture);
+  await fixture.emit("message_end");
+  bodies.length = 0;
+  rows.push(oldReceipt("late-proof", "pending"));
+  failNext = true;
+  await fixture.emit("message_end");
+  expect(bodies).toEqual(["late-proof"]);
+  expect(wire.receipts.at(-1)).toMatchObject({ status: "injected", evidence: { entryId: "late-proof" } });
+  expect(fixture.sendMessage).not.toHaveBeenCalled();
 });
 
 it.each(["entry", "waiter"] as const)("honors newly visible cold evidence before retrying an excluded generation (%s)", async kind => {

@@ -9,6 +9,7 @@ import { openDb, paths, withRetry } from "@spider/db-core";
 import { openRoamPathReadOnly } from "@spider/db-core/roam/reads";
 import { isMachineId } from "./machine-id";
 import type { ArtifactManifest, Limits } from "./contracts";
+import { bulkWireLimit } from "./bulk-format";
 import { artifactLayout, parseArtifactLayout, storedManifestLimits, withArtifactLayout } from "./artifact-layout";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -219,6 +220,7 @@ export function writeImmutable(file: string, bytes: Buffer, options: { syncDirec
 export function kindLimit(kind: ArtifactManifest["kind"], limits: Limits): number {
   switch (kind) {
     case "batch": return limits.hardBatchBytes;
+    case "bulk-batch": return bulkWireLimit(limits.bulkMaxBytes);
     case "session": return limits.sessionBytes;
     case "workspace": return limits.workspaceBytes;
     case "release": case "agent": case "auth": return limits.agentBytes;
@@ -532,10 +534,10 @@ export interface StagingStore {
   missing(manifest: ArtifactManifest, from?: number, count?: number): number[];
   receive(manifest: ArtifactManifest, index: number, bytes: Buffer): void;
   assemble(manifest: ArtifactManifest): string;
-  /** Reserve a copy and return the hard-linked input path for validateBatch. */
-  reserveValidationCopy(manifest: ArtifactManifest, attemptId: string): string;
+  /** Reserve output bytes and return a hard link to the verified input. */
+  reserveValidationCopy(manifest: ArtifactManifest, attemptId: string, decodedBytes?: number): string;
   /** If output exists, prove the writer is inactive while holding the peer lease. */
-  cancelValidationCopy(manifest: ArtifactManifest, attemptId: string, verifyInactive?: () => boolean): void;
+  cancelValidationCopy(manifest: ArtifactManifest, attemptId: string, verifyInactive?: () => boolean, reservedBytes?: number): void;
   /** Replace the reconstructed file with the verified validation copy and release its reservation. */
   promoteValidationCopy(manifest: ArtifactManifest, attemptId: string, file: string): string;
   release(id: string, operationId: string): void;
@@ -570,7 +572,7 @@ function verifyTree(path: string): void {
   if (stat.isDirectory()) for (const entry of readdirSync(path)) verifyTree(join(path, entry));
 }
 
-export function verifyStagedFile(file: string, manifest: ArtifactManifest, prefixes: readonly ArtifactManifest[] = []): void {
+export function verifyStagedFile(file: string, manifest: Pick<ArtifactManifest, "byteLength" | "sha256">, prefixes: readonly ArtifactManifest[] = []): void {
   const fd = openPrivate(file, constants.O_RDONLY);
   try {
     if (fstatSync(fd).size !== manifest.byteLength) throw new Error("Conflicting reconstructed artifact length");
@@ -914,17 +916,20 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
         return target;
       }).immediate();
     },
-    reserveValidationCopy(manifest, attemptId) {
+    reserveValidationCopy(manifest, attemptId, decodedBytes) {
       secure();
       const { row } = requireVersion(manifest);
-      if (manifest.kind !== "batch" || !row.complete) throw new Error("Validation requires a completed batch artifact");
+      if (!row.complete || (manifest.kind !== "batch" && manifest.kind !== "bulk-batch")) throw new Error("Validation requires a completed batch artifact");
+      if (manifest.kind === "bulk-batch" ? decodedBytes === undefined || !Number.isSafeInteger(decodedBytes) ||
+          decodedBytes < 1 || decodedBytes > limits.bulkMaxBytes : decodedBytes !== undefined) throw new Error("Invalid decoded reservation size");
+      const reservedBytes = decodedBytes ?? manifest.byteLength;
       const paths = validationPaths(manifest, attemptId);
-      reserve(manifest.id, paths.reservation, manifest.byteLength, true);
+      reserve(manifest.id, paths.reservation, reservedBytes, true);
       try {
         return db.raw.transaction(() => {
           const current = requireVersion(manifest).row;
           if (!current.complete) throw new Error("Validation requires a completed batch artifact");
-          requireValidationReservation(manifest.id, paths.reservation, manifest.byteLength);
+          requireValidationReservation(manifest.id, paths.reservation, reservedBytes);
           privateDirectory(paths.parent); privateDirectory(paths.attempt);
           const target = filePath(manifest.id, paths.version);
           verifyStagedFile(target, manifest);
@@ -933,15 +938,15 @@ export function openStaging(root: string, peer: string, limits: Limits): Staging
           return paths.input;
         }).immediate();
       } catch (error) {
-        try { this.cancelValidationCopy(manifest, attemptId); } catch { /* Keep uncertain reservations. */ }
+        try { this.cancelValidationCopy(manifest, attemptId, undefined, reservedBytes); } catch { /* Keep uncertain reservations. */ }
         throw error;
       }
     },
-    cancelValidationCopy(manifest, attemptId, verifyInactive) {
+    cancelValidationCopy(manifest, attemptId, verifyInactive, reservedBytes = manifest.byteLength) {
       secure(); requireVersion(manifest);
       const paths = validationPaths(manifest, attemptId);
       db.raw.transaction(() => {
-        requireValidationReservation(manifest.id, paths.reservation, manifest.byteLength);
+        requireValidationReservation(manifest.id, paths.reservation, reservedBytes);
         if (present(paths.parent)) privateDirectory(paths.parent);
         if (present(paths.attempt)) {
           privateDirectory(paths.attempt);

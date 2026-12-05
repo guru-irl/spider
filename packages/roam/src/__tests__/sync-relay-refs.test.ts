@@ -19,9 +19,10 @@ function fixture() {
     journal: f.journal, clock: f.clock, stores: f.stores });
   function oldInventory() {
     f.replyHook((_peer, op, bytes) => {
-      if (op.kind !== "inventory") return bytes;
+      if (op.kind !== "inventory" && op.kind !== "cursor") return bytes;
       const reply = JSON.parse(bytes.toString());
       delete reply.value.relayRefsV1;
+      delete reply.value.bulkStoreV1;
       return Buffer.from(JSON.stringify(reply));
     });
   }

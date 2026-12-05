@@ -10,12 +10,13 @@ import { ReadinessParseError } from "@spider/db-core/roam/readiness";
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { applyBatch, MappingFenceError } from "@spider/db-core/roam/apply";
+import { applyBatch, applyBulkBatch, MappingFenceError } from "@spider/db-core/roam/apply";
 import { assertBatchHeader, batchRecord, HARD_BATCH_BYTES, parseRoamJson, storeScope, validateBatch } from "@spider/db-core/roam/codec";
 import { validUnicode } from "@spider/db-core/roam/hlc";
-import { exportBatch } from "@spider/db-core/roam/export";
+import { bulkOffer, isStoreArtifactKind, parseBulkEncoding, storeArtifactKind, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
+import { exportStoreBatch, receiveBulk } from "./bulk-transfer";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import type { ApplyReceipt, BatchArtifact, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
+import type { ApplyReceipt, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
 import { ARTIFACT_PEER_SLOT_BUSY, createManifestPages, handleArtifactRequest, stageArtifact } from "./artifacts";
 import { isMachineId } from "./machine-id";
@@ -23,12 +24,12 @@ import { readOnlyOperation, releaseJournalArtifact } from "./journal";
 import { listStoreKeys } from "./store-inventory";
 import { recheckWorktree } from "./recheck";
 import { removeOutgoing, replicationHome } from "./stores";
-import { acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError } from "./staging";
+import { acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError, verifyStagedFile } from "./staging";
 import type { StagingStore } from "./staging";
 
 type ImportRequest = { kind: "import"; key: StoreKey; sourceMachine: string; transferId: string;
-  artifact: string; sha256: string; header: BatchHeader };
-type ExportRequest = { kind: "export"; key: StoreKey; after: number; targetBytes: number; batchId: string; relayRefs?: true };
+  artifact: string; sha256: string; header: BatchHeader; bulk?: BulkEncoding };
+type ExportRequest = { kind: "export"; key: StoreKey; after: number; targetBytes: number; batchId: string; relayRefs?: true; bulkBytes?: number };
 type AssembleRequest = { kind: "assemble"; sourceMachine: string; transferId: string; artifact: string; sha256: string };
 type Request = { kind: "release-export"; exportId: string; sha256: string } | { kind: "stores" } | { kind: "inventory"; key: StoreKey } | { kind: "enable-capture"; key: StoreKey } | { kind: "recheck-store"; key: StoreKey } | ImportRequest | ExportRequest | AssembleRequest
   | { kind: "split"; artifact: string; digest: string; head: string; pageBytes: number; index: number }
@@ -78,14 +79,17 @@ function parseRequest(operation: Operation, ports: AgentPorts): Request {
   }
   if (operation.kind === "export") {
     const relayRefs = "relayRefsV1" in args;
-    fields(args, ["storeKey", "after", "targetBytes", "batchId", ...(relayRefs ? ["relayRefsV1"] : [])]);
-    if ((relayRefs && (args.relayRefsV1 !== true || ports.config.role !== "box")) || typeof args.after !== "number" || !Number.isSafeInteger(args.after) || args.after < 0 ||
+    const bulk = "bulkStoreV1" in args;
+    const bulkBytes = bulkOffer(args.bulkStoreV1);
+    fields(args, ["storeKey", "after", "targetBytes", "batchId", ...(relayRefs ? ["relayRefsV1"] : []), ...(bulk ? ["bulkStoreV1"] : [])]);
+    if ((bulk && bulkBytes === undefined) || (relayRefs && (args.relayRefsV1 !== true || ports.config.role !== "box")) ||
+        typeof args.after !== "number" || !Number.isSafeInteger(args.after) || args.after < 0 ||
         typeof args.targetBytes !== "number" || !Number.isSafeInteger(args.targetBytes) || args.targetBytes < 1 ||
         args.targetBytes > ports.config.limits.hardBatchBytes || !validUnicode(args.batchId) || !args.batchId) {
       throw new Error("Invalid export request");
     }
     return { kind: "export", key: storeKey(args.storeKey), after: args.after, targetBytes: args.targetBytes, batchId: args.batchId,
-      ...(relayRefs && { relayRefs: true }) };
+      ...(relayRefs && { relayRefs: true }), ...(bulkBytes !== undefined && { bulkBytes }) };
   }
   if (operation.kind === "split") {
     fields(args, ["artifactId", "manifestDigest", "head", "pageBytes", "index"]);
@@ -116,7 +120,8 @@ function parseRequest(operation: Operation, ports: AgentPorts): Request {
     return { kind: "receipt", key: storeKey(args.storeKey), sourceMachine: args.sourceMachine, batchId: args.batchId };
   }
   if (operation.kind === "import") {
-    fields(args, ["storeKey", "sourceMachine", "transferId", "artifactId", "sha256", "header"]);
+    const bulk = "bulk" in args ? parseBulkEncoding(args.bulk, Number.MAX_SAFE_INTEGER) : undefined;
+    fields(args, ["storeKey", "sourceMachine", "transferId", "artifactId", "sha256", "header", ...(bulk ? ["bulk"] : [])]);
     const key = storeKey(args.storeKey);
     if (!enrolledSource(args.sourceMachine, ports) || typeof args.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(args.sha256)) {
       throw new Error("Invalid import identity or digest");
@@ -126,7 +131,7 @@ function parseRequest(operation: Operation, ports: AgentPorts): Request {
       throw new Error("Invalid import header");
     }
     return { kind: "import", key, sourceMachine: args.sourceMachine, transferId: artifactId(args.transferId),
-      artifact: artifactId(args.artifactId), sha256: args.sha256, header: args.header };
+      artifact: artifactId(args.artifactId), sha256: args.sha256, header: args.header, ...(bulk && { bulk }) };
   }
   throw new Error("Invalid agent operation kind");
 }
@@ -146,7 +151,7 @@ function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
   const through = (db.prepare("SELECT coalesce(max(seq), 0) AS seq FROM roam_changes").get() as { seq: number }).seq;
   if (!isMachineId(meta.stream_id) || !Number.isSafeInteger(through) || through < 0) throw new Error("Invalid store inventory");
   return { protocol: 1, schema: 14, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
-    through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1,
+    through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1, bulkStoreV1: ports.config.limits.bulkMaxBytes,
     ...(ports.config.role === "box" && { relayRefsV1: true }),
     ...(key.startsWith("worktree:") ? { sessions: (db.prepare("SELECT id FROM sessions ORDER BY id").all() as { id: string }[]).map(row => row.id) } : {}) };
 }
@@ -183,8 +188,9 @@ function successBound(operation: Operation, request: Request, ports: AgentPorts)
   const max = Number.MAX_SAFE_INTEGER, digest = "f".repeat(64);
   return { header: { protocol: 1, schema: 14, batchId: request.batchId, senderMachine: ports.config.machineId,
     senderStream: ports.config.machineId, storeKey: request.key, after: request.after, through: max, count: max },
-    artifact: { id: operation.id, kind: "batch", byteLength: max, sha256: digest, manifestDigest: digest,
-      head: digest, pageBytes: max, pageCount: max } };
+    artifact: { id: operation.id, kind: request.bulkBytes ? "bulk-batch" : "batch", byteLength: max, sha256: digest, manifestDigest: digest,
+      head: digest, pageBytes: max, pageCount: max },
+    ...(request.bulkBytes && { bulk: { rawBytes: request.bulkBytes, rawSha256: digest } }) };
 }
 function sessionHome(ports: AgentPorts, id: string) {
   return replicationHome(() => openStore(ports, "global").db, id);
@@ -196,19 +202,24 @@ function pageLimits(limits: Limits): Limits {
   if (!Number.isSafeInteger(available) || available <= 0) throw new Error("Reply limit is too small for a manifest page");
   return { ...limits, manifestBytes: Math.min(limits.manifestBytes, available) };
 }
-function snapshot(result: JsonObject, request: ExportRequest, store: Store, ports: AgentPorts): BatchArtifact {
+function bulkExportHeader(result: JsonObject, request: ExportRequest, limits: Limits): BulkEncoding | undefined {
+  return "bulk" in result ? parseBulkEncoding(result.bulk, Math.min(limits.bulkMaxBytes, request.bulkBytes ?? 0)) : undefined;
+}
+function snapshot(result: JsonObject, request: ExportRequest, store: Store, ports: AgentPorts): StoreBatchArtifact {
   if (typeof result.file !== "string" || typeof result.byteLength !== "number" || !Number.isSafeInteger(result.byteLength) ||
       result.byteLength < 1 || typeof result.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(result.sha256)) {
     throw new Error("Invalid saved export snapshot");
   }
   assertBatchHeader(result.header);
   const header = result.header;
+  const bulk = bulkExportHeader(result, request, ports.config.limits);
   const directory = join(dirname(resolve(store.db.raw.name)), ".roam-batches");
-  if (dirname(resolve(result.file)) !== directory ||
-      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ndjson$/.test(basename(result.file)) ||
+  const name = basename(result.file);
+  if (dirname(resolve(result.file)) !== directory || name.endsWith(".gz") !== !!bulk ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ndjson(?:\.gz)?$/.test(name) ||
       header.storeKey !== request.key || header.batchId !== request.batchId || header.after !== request.after ||
       header.senderMachine !== ports.config.machineId) throw new Error("Conflicting saved export snapshot");
-  return { file: result.file, byteLength: result.byteLength, sha256: result.sha256, header };
+  return { file: result.file, byteLength: result.byteLength, sha256: result.sha256, header, ...(bulk && { bulk }) };
 }
 function outgoingManifest(ports: AgentPorts, id: string): ArtifactManifest | null {
   if (!existsSync(join(ports.root, "outgoing", "quota.db"))) return null;
@@ -225,15 +236,15 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
   const store = openStore(ports, request.key);
   let saved = ports.journal.read(operation.id).find(action => action.action === "export-snapshot");
   if (!saved) {
-    const batch = await exportBatch(store.db, request, store.policy);
+    const batch = await exportStoreBatch(store.db, request, store.policy, ports.config.limits);
     try {
       ports.journal.record(operation.id, "export-snapshot", { file: batch.file, byteLength: batch.byteLength,
-        sha256: batch.sha256, header: { ...batch.header } });
+        sha256: batch.sha256, header: { ...batch.header }, ...(batch.bulk && { bulk: { ...batch.bulk } }) });
     } catch {
       try {
         if (!ports.journal.read(operation.id).some(action => action.action === "export-snapshot" && action.result.file === batch.file)) {
-          const bytes = readPrivate(batch.file, batch.byteLength);
-          if (bytes.length === batch.byteLength && hash(bytes) === batch.sha256) unlinkSync(batch.file);
+          verifyStagedFile(batch.file, batch);
+          unlinkSync(batch.file);
         }
       } catch { /* Unknown ownership remains fail-closed for the later sweep. */ }
       throw new PendingOperation("Export snapshot is pending reconciliation");
@@ -242,7 +253,7 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
   }
   if (!saved) throw new Error("Export snapshot was not recorded");
   const batch = snapshot(saved.result, request, store, ports);
-  if (batch.byteLength > ports.config.limits.hardBatchBytes) {
+  if (!batch.bulk && batch.byteLength > ports.config.limits.hardBatchBytes) {
     if (batch.header.count === 1) {
       const bytes = readPrivate(batch.file, HARD_BATCH_BYTES);
       if (bytes.length !== batch.byteLength || hash(bytes) !== batch.sha256) throw new Error("Export snapshot changed");
@@ -255,19 +266,19 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
   if (batch.header.count === 0) return { header: { ...batch.header }, artifact: null };
   let manifest = outgoingManifest(ports, operation.id);
   if (manifest) {
-    if (manifest.kind !== "batch" || manifest.byteLength !== batch.byteLength || manifest.sha256 !== batch.sha256) {
+    if (manifest.kind !== storeArtifactKind(batch.bulk) || manifest.byteLength !== batch.byteLength || manifest.sha256 !== batch.sha256) {
       throw new Error("Conflicting outgoing export artifact");
     }
     verifyOutgoing(ports, manifest);
   } else {
-    const bytes = readPrivate(batch.file, ports.config.limits.hardBatchBytes);
-    if (bytes.length !== batch.byteLength || hash(bytes) !== batch.sha256) throw new Error("Export snapshot changed");
-    manifest = await stageArtifact(batch.file, "batch", ports.config.limits, { root: ports.root, artifactId: operation.id });
+    verifyStagedFile(batch.file, batch);
+    manifest = await stageArtifact(batch.file, storeArtifactKind(batch.bulk), ports.config.limits, { root: ports.root, artifactId: operation.id });
     if (manifest.byteLength !== batch.byteLength || manifest.sha256 !== batch.sha256) throw new Error("Export snapshot changed during staging");
   }
   const limits = pageLimits(ports.config.limits);
   const pages = createManifestPages(manifest, limits);
-  return { header: { ...batch.header }, artifact: { id: manifest.id, kind: manifest.kind, byteLength: manifest.byteLength,
+  return { header: { ...batch.header }, ...(batch.bulk && { bulk: { ...batch.bulk } }),
+    artifact: { id: manifest.id, kind: manifest.kind, byteLength: manifest.byteLength,
     sha256: manifest.sha256, manifestDigest: manifestDigest(manifest), head: pages.head,
     pageBytes: limits.manifestBytes, pageCount: pages.pages.length } };
 }
@@ -284,7 +295,8 @@ function verifyExportResult(operation: Operation, request: ExportRequest, ports:
       typeof artifact.manifestDigest !== "string" || typeof artifact.pageBytes !== "number" ||
       !Number.isSafeInteger(artifact.pageBytes) || artifact.pageBytes < 1) throw new Error("Invalid export evidence");
   const manifest = outgoingManifest(ports, operation.id);
-  if (!manifest || manifest.kind !== "batch" || manifestDigest(manifest) !== artifact.manifestDigest ||
+  const kind = storeArtifactKind(bulkExportHeader(value, request, ports.config.limits));
+  if (!manifest || manifest.kind !== kind || artifact.kind !== kind || manifestDigest(manifest) !== artifact.manifestDigest ||
       manifest.sha256 !== artifact.sha256 || manifest.byteLength !== artifact.byteLength) throw new Error("Missing export artifact");
   verifyOutgoing(ports, manifest);
   const limits = pageLimits(ports.config.limits);
@@ -299,8 +311,8 @@ function cleanupSnapshot(operation: Operation, request: ExportRequest, ports: Ag
     for (const action of saved) {
       try {
         const batch = snapshot(action.result, request, store, ports);
-        const bytes = readPrivate(batch.file, batch.byteLength);
-        if (bytes.length === batch.byteLength && hash(bytes) === batch.sha256) unlinkSync(batch.file);
+        verifyStagedFile(batch.file, batch);
+        unlinkSync(batch.file);
       } catch { /* Keep any snapshot whose path or content cannot be verified. */ }
     }
   } catch { /* A committed export does not depend on temporary-file cleanup. */ }
@@ -329,7 +341,7 @@ function assembleValue(ports: AgentPorts, request: AssembleRequest): JsonObject 
 }
 function cleanReceipt(staging: StagingStore, request: ImportRequest, store: Store, ports: AgentPorts): void {
   const manifest = staging.manifestFor(request.transferId);
-  if (manifest.id !== request.artifact || manifest.sha256 !== request.sha256 || manifest.kind !== "batch") {
+  if (manifest.id !== request.artifact || manifest.sha256 !== request.sha256 || manifest.kind !== storeArtifactKind(request.bulk)) {
     throw new Error("Conflicting staged artifact");
   }
   if (!receipt(store.db, request)) throw new Error("Durable receipt is missing");
@@ -377,34 +389,41 @@ async function importBatch(operation: Operation, request: ImportRequest, ports: 
     const staging = openStaging(ports.root, request.sourceMachine, ports.config.limits);
     try {
       const manifest = staging.manifestFor(request.transferId);
-      if (manifest.id !== request.artifact || manifest.sha256 !== request.sha256 || manifest.kind !== "batch") {
+      if (manifest.id !== request.artifact || manifest.sha256 !== request.sha256 || manifest.kind !== storeArtifactKind(request.bulk)) {
         throw new Error("Conflicting staged artifact");
       }
       for (const action of ports.journal.read(operation.id)) {
         if (action.action !== "validation-attempt" || typeof action.result.attemptId !== "string") continue;
-        try { staging.cancelValidationCopy(manifest, action.result.attemptId, () => true); }
+        try { staging.cancelValidationCopy(manifest, action.result.attemptId, () => true, request.bulk?.rawBytes); }
         catch (error) {
           if (!(error instanceof Error) || error.message !== "Validation reservation is missing") throw error;
         }
       }
       const attemptId = randomUUID();
       ports.journal.record(operation.id, "validation-attempt", { attemptId });
-      let reserved = false;
-      try {
-        const input = staging.reserveValidationCopy(manifest, attemptId);
-        reserved = true;
-        const now = Date.now();
-        const validated = await validateBatch({ file: input, byteLength: manifest.byteLength, sha256: manifest.sha256, header: request.header },
-          { storeKey: request.key, senderMachine: request.sourceMachine, senderStream: request.header.senderStream, now,
-            peerToHub: ports.config.role === "hub" });
-        const file = staging.promoteValidationCopy(manifest, attemptId, validated.file);
-        reserved = false;
-        await ports.beforeApply?.();
-        committed = applyBatch(store.db, { ...validated, file }, { hubMachine: ports.config.hubMachineId, effects: store.effects,
-          now, sessionHome: id => sessionHome(ports, id) });
-      } catch (error) {
-        if (reserved) staging.cancelValidationCopy(manifest, attemptId, () => true);
-        throw error;
+      const now = Date.now(), limit = ports.config.limits;
+      const options = { hubMachine: ports.config.hubMachineId, effects: store.effects, now, sessionHome: (id: string) => sessionHome(ports, id) };
+      const evidence = { header: request.header, sha256: manifest.sha256, byteLength: manifest.byteLength };
+      if (request.bulk) {
+        committed = await receiveBulk({ ...evidence, bulk: request.bulk }, limit,
+          raw => applyBulkBatch(store.db, evidence, raw, { ...options, maxRows: limit.bulkApplyRows, beforeApply: () => ports.beforeApply?.() }),
+          { staging, manifest, attempt: attemptId });
+      } else {
+        let reserved = false;
+        try {
+          const input = staging.reserveValidationCopy(manifest, attemptId);
+          reserved = true;
+          const validated = await validateBatch({ ...evidence, file: input },
+            { storeKey: request.key, senderMachine: request.sourceMachine, senderStream: request.header.senderStream, now,
+              peerToHub: ports.config.role === "hub" });
+          const file = staging.promoteValidationCopy(manifest, attemptId, validated.file);
+          reserved = false;
+          await ports.beforeApply?.();
+          committed = applyBatch(store.db, { ...validated, file }, options);
+        } catch (error) {
+          if (reserved) staging.cancelValidationCopy(manifest, attemptId, () => true);
+          throw error;
+        }
       }
       const result = commitImport(operation, ports, committed);
       try { cleanReceipt(staging, request, store, ports); }
@@ -439,7 +458,7 @@ export async function dispatchArtifactCommand(
   try { input = parseRoamJson(argv[3]); }
   catch { return artifactFailure(ports, 2, "Invalid artifact command"); }
   const request = input as { operation?: { args?: { kind?: unknown } } } | null;
-  if (ports.config.role === "box" && request?.operation?.args?.kind !== "batch") {
+  if (ports.config.role === "box" && !isStoreArtifactKind(request?.operation?.args?.kind)) {
     return artifactFailure(ports, 2, UNSCOPED_BOX_ARTIFACT_REFUSAL);
   }
   return handleAgentArtifactRequest(input, stdin, sourceMachine, ports);
@@ -643,7 +662,7 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
       const row = db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine = ? AND peer_stream = ?")
         .get(request.sourceMachine, request.stream) as { last_seq: number } | undefined;
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid stored cursor");
-      value = { lastSeq: row?.last_seq ?? 0 };
+      value = { lastSeq: row?.last_seq ?? 0, bulkStoreV1: ports.config.limits.bulkMaxBytes };
     } else {
       const row = receiptRow(openStore(ports, request.key).db, request.sourceMachine, request.batchId);
       if (!row) return outcome(3, "Receipt is pending", id);

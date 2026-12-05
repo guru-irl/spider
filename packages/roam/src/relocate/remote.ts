@@ -12,7 +12,8 @@ import { decodeStopBlocker, type StopMode, type StopObservation } from "./sessio
 import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStartupRowsProof, parseStoreCuts, isStartupDigest, sessionArtifactForMove } from "./journal";
 import type { Operation, Outcome, Peer, Transport } from "../contracts";
-import { artifactId } from "../staging";
+import { artifactId, kindLimit } from "../staging";
+import { isStoreArtifactKind, parseBulkEncoding } from "../bulk-format";
 import { errorDiagnostic, object, text } from "./journal";
 import { MovePeerRefusal } from "../peer-errors";
 import { isMachineId } from "../machine-id";
@@ -253,7 +254,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."), stopTime?.signal);
   try {
     switch(r.kind) {
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1}};
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes}};
       case "review-config": {
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
           return refusal("invalid-arguments", "Only the enrolled hub can send config review requests to this box.", "Run spider roam start on the Mac.");
@@ -336,6 +337,9 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         } else if (key !== undefined && !mappedKey(key, options)) {
           return refusal("repo-unmapped", "The requested store has no verified local link or legacy map.");
         }
+        const rawBytes = scoped && op.kind === "import" && "bulk" in op.args
+          ? parseBulkEncoding(op.args.bulk, Number.MAX_SAFE_INTEGER).rawBytes : undefined;
+        const importBytes = rawBytes !== undefined && rawBytes <= options.limits.bulkMaxBytes ? rawBytes : options.limits.hardBatchBytes;
         const dispatch = async () => {
           const stores = createStorePort(options.config, options.globalDb, { blockedStores: options.cutover?.blockedStores });
           try {
@@ -345,7 +349,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
                 return stores.openStore(requested);
               },
               ...(plan && scoped && { async beforeApply() {
-                await checkMoveSpace(plan, options, 2n * BigInt(options.limits.hardBatchBytes));
+                await checkMoveSpace(plan, options, 2n * BigInt(importBytes));
                 admittedBoxPlan(scoped, "destination", scoped.storeKey, options);
                 verifyStoreLink(options.globalDb, scoped.storeKey!);
               } }),
@@ -357,7 +361,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
             return { ok: true, value: { version: 1, outcome } } as const;
           } finally { stores.close(); }
         };
-        const bytes = op.kind === "import" || op.kind === "export" ? 3n * BigInt(options.limits.hardBatchBytes) : 0n;
+        const bytes = op.kind === "import" || op.kind === "export" ? 3n * BigInt(importBytes) : 0n;
         return plan && side ? await withLocalMovePlacement(plan, side, options, bytes, dispatch) : await dispatch();
       }
       case "artifact":{
@@ -379,16 +383,17 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           } finally { stores.close(); }
         };
         const args = object(operation.args);
+        const storeKind = isStoreArtifactKind(args.kind) ? args.kind : undefined;
         if (!r.move) {
-          if (options.config.role === "box" && args.kind !== "batch")
+          if (options.config.role === "box" && !storeKind)
             return refusal("invalid-arguments", UNSCOPED_BOX_ARTIFACT_REFUSAL);
           return await dispatch();
         }
         if (r.sourceMachine !== r.move.hubMachineId || !Number.isSafeInteger(args.byteLength) || (args.byteLength as number) < 0 ||
-            (r.move.storeKey ? args.kind !== "batch" : args.kind !== "session" || args.artifactId !== sessionArtifactForMove(r.move.moveId)))
+            (r.move.storeKey ? !storeKind : args.kind !== "session" || args.artifactId !== sessionArtifactForMove(r.move.moveId)))
           return refusal("home-conflict", "The artifact does not match an authorized context move.");
         const plan = admittedBoxPlan(r.move, "destination", r.move.storeKey, options);
-        const limit = args.kind === "batch" ? options.limits.hardBatchBytes : options.limits.sessionBytes;
+        const limit = kindLimit(storeKind ?? "session", options.limits);
         if ((args.byteLength as number) > limit) return refusal("invalid-arguments", "The move artifact exceeds its size limit.");
         return await withLocalMovePlacement(plan, "destination", options, 2n * BigInt(args.byteLength as number), dispatch);
       }

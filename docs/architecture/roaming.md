@@ -593,7 +593,10 @@ An exchange with a different safe integer protocol version is refused with
 sends message frames on a new edge. The version and validation are defined in
 `packages/roam/src/intercom-contracts.ts`, `packages/roam/src/intercom-codec.ts`,
 `packages/roam/src/intercom-helper.ts`, and `packages/roam/src/intercom-bridge.ts`.
-Replication batch validation is in `packages/db-core/src/roam/codec.ts`.
+Replication batch validation is in `packages/db-core/src/roam/codec.ts`. Peers that advertise `bulkStoreV1` can exchange large store backlogs as gzip artifacts through the same resumable chunk transfer used for transcripts. `limits.bulkCutoffBytes` defaults to 8 MiB of encoded changes before compression. Each artifact carries at most one million changes. `limits.bulkMaxBytes` defaults to 512 MiB of decoded data per artifact, and a peer can advertise a lower cap. The private hello, store inventory, and receive cursor replies advertise the same cap. Sync checks the store replies it already uses. Smaller backlogs and peers without the capability still use adaptive batches.
+
+The receiver checks both SHA-256 digests and rejects expansion above 256:1. It validates the sequence, record fields, authors, and relay proofs before applying rows through the ordinary batch merge. It checkpoints each transaction of up to `limits.bulkApplyRows` records, at most 20,000, so a retry can skip committed work. The regular receive cursor and receipt advance together after the final transaction.
+
 Proved `machine-mismatch` and `peer-revoked` errors stop retries for the current
 edge epoch. `machine-not-enrolled`, helper startup, authorization, protocol-version,
 and reply errors keep queued mail and retry with backoff,

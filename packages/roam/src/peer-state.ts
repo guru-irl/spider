@@ -1,11 +1,13 @@
 import type { Db } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import type { BatchArtifact, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
+import type { BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
+import type { StoreBatchArtifact } from "./bulk-format";
 import type { PeerObservation } from "./diagnostics";
 export interface PendingBatch {
   id: string; key: StoreKey; after: number; targetBytes: number;
-  batch: BatchArtifact | null; exported: JsonObject | null;
+  batch: StoreBatchArtifact | null; exported: JsonObject | null;
   relayRefs?: "requested" | "missing-proof";
+  bulkBytes?: number;
 }
 export interface PeerState {
   ungathered?: import("./store-inventory").UngatheredStore[]; readablePulled?: boolean;

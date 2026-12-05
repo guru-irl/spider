@@ -13,9 +13,11 @@ export interface IntercomMovePorts {
   ready(fence: IntercomIntakeFence, endpoint: SessionEndpoint): Promise<{ intercomAddress: string; warnings: readonly string[] }>;
 }
 import type {
-  ApplyReceipt, BatchArtifact, ExportPolicy, Home, JsonObject, MachineId, Probe, ProcessIdentity,
+  ApplyReceipt, ExportPolicy, Home, JsonObject, MachineId, Probe, ProcessIdentity,
   HubOperationReadiness, Readiness, ReplicaEffects, StoreBarrier, StoreKey,
 } from "@spider/db-core/roam/types";
+import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES } from "@spider/db-core/roam/bulk-codec";
+import type { StoreBatchArtifact } from "./bulk-format";
 import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "./move-store-cuts";
 import type { BootstrapOptions, Inventory } from "./provision-contracts";
 import type { AgentOperationKind } from "./cause-codes";
@@ -27,6 +29,7 @@ export interface Peer {
 export type BootstrapPeer = Pick<Peer, "alias" | "node" | "pi" | "cli" | "core" | "globalRoot" | "agentDir">;
 export interface Limits {
   chunkBytes: number; replyBytes: number; manifestBytes: number; targetBatchBytes: number; hardBatchBytes: number;
+  bulkCutoffBytes: number; bulkMaxBytes: number; bulkApplyRows: number;
   applyTargetMs: number; workspaceBytes: number; sessionBytes: number; agentBytes: number; stagingBytes: number;
   fileMs: number; controlMs: number; exportMs: number; importMs: number; directMs: number; launchMs: number;
   readyMs: number; transferMs: number; peerConcurrency: number; retryDelaysMs: readonly number[]; retentionMs: number;
@@ -38,6 +41,9 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   manifestBytes: 512 * 1024,
   targetBatchBytes: 4 * 1024 * 1024,
   hardBatchBytes: 16 * 1024 * 1024,
+  bulkCutoffBytes: 8 * 1024 * 1024,
+  bulkMaxBytes: HARD_BULK_BYTES,
+  bulkApplyRows: HARD_BULK_APPLY_ROWS,
   applyTargetMs: 250,
   workspaceBytes: 256 * 1024 * 1024,
   sessionBytes: 1024 * 1024 * 1024,
@@ -115,7 +121,7 @@ export interface Journal {
   read(id: string): readonly { action: string; result: JsonObject }[];
 }
 export interface ArtifactManifest {
-  id: string; kind: "batch" | "session" | "workspace" | "release" | "agent" | "auth"; byteLength: number; sha256: string;
+  id: string; kind: "batch" | "bulk-batch" | "session" | "workspace" | "release" | "agent" | "auth"; byteLength: number; sha256: string;
   chunks: readonly { index: number; rawLength: number; sha256: string }[];
 }
 export interface AgentPorts {
@@ -127,8 +133,8 @@ export interface AgentPorts {
 export interface StorePort {
   list(peer: MachineId): readonly StoreKey[];
   cursor(key: StoreKey, machine: MachineId, stream: string): number;
-  accept(key: StoreKey, artifact: BatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
-  export(key: StoreKey, after: number, targetBytes: number, batchId: string): Promise<BatchArtifact>;
+  accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
+  export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;
 }
 export interface SyncService {
   start(): void; stop(): void;

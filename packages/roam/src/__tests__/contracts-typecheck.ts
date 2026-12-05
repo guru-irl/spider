@@ -1,6 +1,7 @@
 import type { Db } from "@spider/db-core";
 import type { SessionAddress, SessionEndpoint } from "@spider/intercom/protocol";
-import type { ApplyReceipt, BatchArtifact, ExportPolicy, Home, JsonObject, MachineId, Probe, ProcessIdentity, HubOperationReadiness, Readiness, ReplicaEffects, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
+import type { ApplyReceipt, ExportPolicy, Home, JsonObject, MachineId, Probe, ProcessIdentity, HubOperationReadiness, Readiness, ReplicaEffects, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
+import type { StoreBatchArtifact } from "../bulk-format";
 import type {
   AgentPorts, ArtifactManifest, BootstrapPeer, CallOptions, Clock, DestinationObservation, Diagnostic, FreezeAck, GitPorts,
   HostIntent, HubPorts, IntercomConfig, IntercomMovePorts, Journal, Limits, MoveCheck, MovePorts, MoveRequest, MoveResult, MoveRefusal, MoveRefusalCode, MoveOutcome, MoveSessionOutcome, ValidatedBlockerId, Operation, Outcome,
@@ -17,6 +18,7 @@ type Assert<T extends true> = T;
 type _Peer = Assert<Equal<Peer, { machineId: MachineId; alias: string; node: string; pi: string; cli: string; core: string; globalRoot: string; agentDir?: string; coreUnit?: string }>>;
 type _Limits = Assert<Equal<Limits, {
   chunkBytes: number; replyBytes: number; manifestBytes: number; targetBatchBytes: number; hardBatchBytes: number;
+  bulkCutoffBytes: number; bulkMaxBytes: number; bulkApplyRows: number;
   applyTargetMs: number; workspaceBytes: number; sessionBytes: number; agentBytes: number; stagingBytes: number;
   fileMs: number; controlMs: number; exportMs: number; importMs: number; directMs: number; launchMs: number;
   readyMs: number; transferMs: number; peerConcurrency: number; retryDelaysMs: readonly number[]; retentionMs: number;
@@ -50,7 +52,7 @@ type _Journal = Assert<Equal<Journal, {
   read(id: string): readonly { action: string; result: JsonObject }[];
 }>>;
 type _ArtifactManifest = Assert<Equal<ArtifactManifest, {
-  id: string; kind: "batch" | "session" | "workspace" | "release" | "agent" | "auth"; byteLength: number; sha256: string;
+  id: string; kind: "batch" | "bulk-batch" | "session" | "workspace" | "release" | "agent" | "auth"; byteLength: number; sha256: string;
   chunks: readonly { index: number; rawLength: number; sha256: string }[];
 }>>;
 type _AgentPorts = Assert<Equal<AgentPorts, {
@@ -61,8 +63,8 @@ type _AgentPorts = Assert<Equal<AgentPorts, {
 }>>;
 type _StorePort = Assert<Equal<StorePort, {
   list(peer: MachineId): readonly StoreKey[]; cursor(key: StoreKey, machine: MachineId, stream: string): number;
-  accept(key: StoreKey, artifact: BatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
-  export(key: StoreKey, after: number, targetBytes: number, batchId: string): Promise<BatchArtifact>;
+  accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
+  export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;
 }>>;
 type _SyncService = Assert<Equal<SyncService, {
   start(): void; stop(): void; sync(peer?: MachineId): Promise<readonly Outcome<ApplyReceipt>[]>;

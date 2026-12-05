@@ -38,6 +38,7 @@ function positiveInteger(value: unknown, label: string): number {
 
 const NUMBER_LIMITS = [
   "chunkBytes", "replyBytes", "manifestBytes", "targetBatchBytes", "hardBatchBytes", "applyTargetMs",
+  "bulkCutoffBytes", "bulkMaxBytes", "bulkApplyRows",
   "workspaceBytes", "sessionBytes", "agentBytes", "stagingBytes", "fileMs", "controlMs", "exportMs", "importMs",
   "directMs", "launchMs", "readyMs", "transferMs", "peerConcurrency", "retentionMs",
 ] as const;
@@ -53,6 +54,9 @@ function readLimits(value: unknown): Limits {
   if ("retryDelaysMs" in input) {
     if (!Array.isArray(input.retryDelaysMs)) throw new Error("Invalid roaming config: retry delay limit");
     result.retryDelaysMs = input.retryDelaysMs.map(delay => positiveInteger(delay, "retry delay limit"));
+  }
+  if (result.bulkMaxBytes > DEFAULT_LIMITS.bulkMaxBytes || result.bulkApplyRows > DEFAULT_LIMITS.bulkApplyRows) {
+    throw new Error("Invalid roaming config: bulk limit exceeds protocol cap");
   }
   if (result.chunkBytes > result.replyBytes || result.manifestBytes > result.replyBytes || result.targetBatchBytes > result.hardBatchBytes) {
     throw new Error("Invalid roaming config: inconsistent transfer limits");

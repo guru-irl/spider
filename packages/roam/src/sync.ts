@@ -9,6 +9,7 @@ import { localEntries, readLocal, writeLocal } from "@spider/db-core/roam/local-
 import { assertBatchHeader, isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import type { ApplyReceipt, Home, JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { pullArtifact, readManifestPages, stageArtifact, transferArtifact } from "./artifacts";
+import { bulkOffer, parseBulkEncoding, storeArtifactKind, type BulkEncoding } from "./bulk-format";
 import { barrierWatermarks } from "./barriers";
 import type { Clock, Journal, Operation, Outcome, Peer, RoamConfig, StorePort, SyncService, Transport } from "./contracts";
 import { appendMirror, type MirrorSource } from "./mirrors";
@@ -17,7 +18,7 @@ import { assignInitialHomeIfAbsent, markInitialConflict } from "./homes";
 import { readOnlyOperation, releaseJournalArtifact, type ArtifactJournal } from "./journal";
 import { agentFailureCode, isPeerConnectivityError, isPeerFailureReason, isSyncConnectivityFailure, MovePeerRefusal, peerFailureReason, RecoveryArtifactError, RecoveryResponseError, syncArtifactFailureReason } from "./peer-errors";
 import { loadPeerState, receiptMatches, sizedBytes, type PeerState, type PendingBatch } from "./peer-state";
-import { acquireTransferLease, defaultStagingRoot, openOutgoingStaging, openStaging } from "./staging";
+import { acquireTransferLease, defaultStagingRoot, kindLimit, openOutgoingStaging, openStaging } from "./staging";
 import { removeOutgoing, type StoreAdapter } from "./stores";
 import { parseFirstHomeWithheld, type FirstHomeWithheld } from "./first-home-diagnostics";
 import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "./move-store-cuts";
@@ -197,26 +198,36 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   function handshake(value: JsonObject, peer: Peer): void {
     if (value.protocol !== 1 || value.schema !== 14 || value.machineId !== peer.machineId) throw new SyncFailure(1, `Peer ${peer.machineId} protocol, schema or enrolled identity needs repair`);
   }
-  async function remoteCursor(peer: Peer, key: StoreKey, stream: string, remaining?: Remaining, move?: MoveTransportScope): Promise<number> {
+  function bulkBytes(capability: unknown): number | undefined {
+    const cap = bulkOffer(capability);
+    return cap !== undefined ? Math.min(cap, config.limits.bulkMaxBytes) : undefined;
+  }
+  async function remoteCursor(peer: Peer, key: StoreKey, stream: string, remaining?: Remaining, move?: MoveTransportScope) {
     const value = await remote(peer, "cursor", { storeKey: key, sourceMachine: config.machineId, stream }, undefined, remaining, move);
     if (typeof value.lastSeq !== "number" || !Number.isSafeInteger(value.lastSeq) || value.lastSeq < 0) throw new SyncFailure(1, "Invalid peer cursor");
-    return value.lastSeq;
+    return { lastSeq: value.lastSeq, bulkBytes: bulkBytes(value.bulkStoreV1) };
   }
-  async function manifest(peer: Peer, value: JsonObject, pending: PendingBatch, remaining?: Remaining, move?: MoveTransportScope) {
-    const descriptor = value.artifact;
-    if (!object(descriptor) || descriptor.id !== pending.id || descriptor.kind !== "batch" || typeof descriptor.head !== "string" ||
+  async function manifest(peer: Peer, value: JsonObject, pending: PendingBatch, bulk: BulkEncoding | undefined, remaining?: Remaining, move?: MoveTransportScope) {
+    const descriptor = value.artifact, kind = storeArtifactKind(bulk);
+    if (!object(descriptor) || descriptor.id !== pending.id || descriptor.kind !== kind || typeof descriptor.head !== "string" ||
+        typeof descriptor.byteLength !== "number" || !Number.isSafeInteger(descriptor.byteLength) ||
+        descriptor.byteLength < 1 || descriptor.byteLength > kindLimit(kind, config.limits) ||
         typeof descriptor.manifestDigest !== "string" || typeof descriptor.pageBytes !== "number" || !Number.isSafeInteger(descriptor.pageBytes) ||
         descriptor.pageBytes < 1 || descriptor.pageBytes > config.limits.manifestBytes || typeof descriptor.pageCount !== "number" ||
         !Number.isSafeInteger(descriptor.pageCount) || descriptor.pageCount < 1 || descriptor.pageCount > config.limits.hardBatchBytes) throw new SyncFailure(1, "Invalid export manifest descriptor");
     const pages: Buffer[] = [];
+    let manifestBytes = 0;
     for (let index = 0; index < descriptor.pageCount; index++) {
       const page = await remote(peer, "split", { artifactId: pending.id, manifestDigest: descriptor.manifestDigest,
         head: descriptor.head, pageBytes: descriptor.pageBytes, index }, `${pending.id}-page-${index}`, remaining, move);
       if (!object(page.page)) throw new SyncFailure(1, "Invalid manifest page");
-      pages.push(Buffer.from(JSON.stringify(page.page)));
+      const bytes = Buffer.from(JSON.stringify(page.page));
+      manifestBytes += bytes.length;
+      if (bulk && manifestBytes > 16 * 1024 * 1024) throw new SyncFailure(1, "Bulk artifact manifest exceeds size limit");
+      pages.push(bytes);
     }
     const result = readManifestPages(descriptor.head, pages, config.limits);
-    if (result.id !== descriptor.id || result.sha256 !== descriptor.sha256 || result.byteLength !== descriptor.byteLength) throw new SyncFailure(1, "Conflicting export manifest");
+    if (result.id !== descriptor.id || result.kind !== kind || result.sha256 !== descriptor.sha256 || result.byteLength !== descriptor.byteLength) throw new SyncFailure(1, "Conflicting export manifest");
     return result;
   }
   function updatePeerState<T>(peer: Peer, change: (state: PeerState) => T): T {
@@ -228,13 +239,13 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     }).immediate();
   }
   function attempt(peer: Peer, direction: "pull" | "push", key: StoreKey, after: number, through?: number,
-    relayRefs?: "requested"): PendingBatch | undefined {
+    capabilities?: Pick<PendingBatch, "relayRefs" | "bulkBytes">): PendingBatch | undefined {
     const name = `${direction}:${key}`;
     return updatePeerState(peer, state => {
       if (state.pending[name]) return state.pending[name];
       if (through !== undefined && after >= through) return undefined;
       return state.pending[name] = { id: randomUUID(), key, after, targetBytes: state.targetBytes, batch: null, exported: null,
-        ...(relayRefs && { relayRefs }) };
+        ...capabilities };
     });
   }
   function checkpoint<T>(peer: Peer, direction: "pull" | "push", pending: PendingBatch, change: (current: PendingBatch) => T): T {
@@ -296,16 +307,20 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       throw new QuarantinedStore(info.sessions as string[]);
     if (info.roamable !== true) throw new SyncFailure(1, "Peer store is quarantined or invalid");
     let acceptRelayRefs = config.role === "hub" && !movePriority && info.relayRefsV1 === true;
+    let offer = bulkBytes(info.bulkStoreV1);
     for (;;) {
       remaining?.();
       const cursor = stores.cursor(key, peer.machineId, info.stream);
-      const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through, acceptRelayRefs ? "requested" : undefined);
+      const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through,
+        { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(offer !== undefined && { bulkBytes: offer }) });
       if (!pending) break;
       const value = pending.exported ?? await remote(peer, "export", { storeKey: key, after: pending.after,
-        targetBytes: pending.targetBytes, batchId: pending.id, ...(pending.relayRefs && { relayRefsV1: true }) }, pending.id, remaining, move);
-      assertBatchHeader(value.header);
-      const header = value.header;
+        targetBytes: pending.targetBytes, batchId: pending.id, ...(pending.relayRefs && { relayRefsV1: true }),
+        ...(pending.bulkBytes !== undefined && { bulkStoreV1: pending.bulkBytes }) }, pending.id, remaining, move);
+      const header: unknown = value.header;
+      assertBatchHeader(header);
       if (header.storeKey !== key || header.senderMachine !== peer.machineId || header.senderStream !== info.stream || header.after !== pending.after || header.batchId !== pending.id) throw new SyncFailure(1, "Conflicting export header");
+      const bulk = "bulk" in value ? parseBulkEncoding(value.bulk, Math.min(config.limits.bulkMaxBytes, pending.bulkBytes ?? 0)) : undefined;
       checkpoint(peer, "pull", pending, current => { current.exported ??= value; });
       if (pending.relayRefs === "missing-proof") {
         acceptRelayRefs = false;
@@ -318,15 +333,16 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
       }
       if (header.count === 0) {
-        if (value.artifact !== null) throw new SyncFailure(1, "Invalid empty export");
+        if (value.artifact !== null || bulk) throw new SyncFailure(1, "Invalid empty export");
         releaseJournalArtifact(journal, pending.id); complete(peer, "pull", pending);
         if (exchange && stores.cursor(key, peer.machineId, info.stream) < exchange.cut.through)
           throw new SyncFailure(3, "Move source has not reached the saved cut");
         break;
       }
-      const artifact = await manifest(peer, value, pending, remaining, move);
+      const artifact = await manifest(peer, value, pending, bulk, remaining, move);
       const receiptId = `accept-${pending.id}`;
-      const operation: Operation = { id: receiptId, machineId: config.machineId, expectedEpoch: null, kind: "sync-accept", args: { header: JSON.parse(JSON.stringify(header)) as JsonObject, sha256: artifact.sha256 } };
+      const operation: Operation = { id: receiptId, machineId: config.machineId, expectedEpoch: null, kind: "sync-accept",
+        args: { header: { ...header }, sha256: artifact.sha256, ...(bulk && { bulk: { ...bulk } }) } };
       const saved = journal.begin(operation);
       let receipt: ApplyReceipt;
       if (saved.kind === "done" && object(saved.result?.value) && receiptMatches(saved.result.value, header, artifact.sha256)) receipt = saved.result.value as unknown as ApplyReceipt;
@@ -341,7 +357,11 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           record(receiptId, "staged", { file });
         }
         remaining?.(); assertNotRevoked(peer);
-        try { receipt = await stores.accept(key, { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength }, exchange?.move?.beforeAccept, movePriority); }
+        const beforeAccept = bulk ? () => { remaining?.(); assertNotRevoked(peer); exchange?.move?.beforeAccept?.(); } : exchange?.move?.beforeAccept;
+        try {
+          receipt = await stores.accept(key, { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength, ...(bulk && { bulk }) },
+            beforeAccept, movePriority);
+        }
         catch (error) {
           if (error instanceof MissingRelayProofError && pending.relayRefs === "requested") {
             // Commit the cleanup decision before releasing the remote snapshot. Recovery must not pull it again.
@@ -360,7 +380,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       // A receipt on this hub is the authorization to release the peer's export.
       await remote(peer, "release-export", { exportId: pending.id, sha256: artifact.sha256 }, `release-${pending.id}`, remaining, move);
       releaseJournalArtifact(journal, pending.id);
-      complete(peer, "pull", pending, receipt);
+      complete(peer, "pull", pending, bulk ? undefined : receipt);
+      // A regular result means the snapshot fit below the bulk cutoff. Avoid
+      // measuring the remaining tail again on each adaptive batch in this round.
+      if (!bulk && pending.bulkBytes !== undefined) offer = undefined;
     }
     if (exchange && stores.cursor(key, peer.machineId, info.stream) < exchange.cut.through)
       throw new SyncFailure(3, "Move receiver cursor read-back is below the cut");
@@ -376,13 +399,17 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const stream = probe.header.senderStream; discard(probe.file);
     if (exchange && (probe.header.senderMachine !== config.machineId || probe.header.storeKey !== key || stream !== exchange.cut.streamId))
       throw new SyncFailure(1, "Move source stream changed");
+    let checkBulk = true;
     for (;;) {
       remaining?.();
-      const cursor = await remoteCursor(peer, key, stream, remaining, move);
+      const { lastSeq: cursor, bulkBytes: offer } = await remoteCursor(peer, key, stream, remaining, move);
       observe(key, stream, cursor);
-      const pending = attempt(peer, "push", key, cursor, exchange?.cut.through);
+      const pending = attempt(peer, "push", key, cursor, exchange?.cut.through, checkBulk && offer !== undefined ? { bulkBytes: offer } : undefined);
       if (!pending) break;
-      const batch = pending.batch ?? await stores.export(key, pending.after, pending.targetBytes, pending.id);
+      const batch = pending.batch ?? await (pending.bulkBytes === undefined
+        ? stores.export(key, pending.after, pending.targetBytes, pending.id)
+        : stores.export(key, pending.after, pending.targetBytes, pending.id, pending.bulkBytes));
+      if (!batch.bulk && pending.bulkBytes !== undefined) checkBulk = false;
       if (batch.header.senderMachine !== config.machineId || batch.header.storeKey !== key || batch.header.senderStream !== (pending.batch?.header.senderStream ?? stream) ||
           exchange && (batch.header.senderStream !== stream || batch.header.after !== pending.after || batch.header.batchId !== pending.id)) throw new SyncFailure(1, "Local store identity does not match");
       const chosen = checkpoint(peer, "push", pending, current => current.batch ??= batch);
@@ -405,10 +432,11 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         removeOutgoing(syncRoot(), pending.id, config, () => true);
         releaseJournalArtifact(journal, pending.id);
         discard(batch.file);
-        complete(peer, "push", pending, prior as unknown as ApplyReceipt);
+        complete(peer, "push", pending, batch.bulk ? undefined : prior as unknown as ApplyReceipt);
         continue;
       }
-      const manifest = await stageArtifact(batch.file, "batch", config.limits, { root: syncRoot(), artifactId: pending.id });
+      const manifest = await stageArtifact(batch.file, storeArtifactKind(batch.bulk), config.limits, { root: syncRoot(), artifactId: pending.id });
+      if (manifest.sha256 !== batch.sha256 || manifest.byteLength !== batch.byteLength) throw new SyncFailure(1, "Local export changed during staging");
       const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
       const wire = move ? { ...transport, exec: (peer: Peer, argv: readonly string[], options: import("./contracts").CallOptions) =>
         transport.exec(peer, argv, { ...options, move }) } : transport;
@@ -416,17 +444,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (transfer.code !== 0) throw new SyncFailure(transfer.code,
         syncArtifactFailureReason(transfer.reason, "Artifact push is pending"), transfer.operationId);
       const value = await remote(peer, "import", { storeKey: key, sourceMachine: config.machineId, transferId: `send-${pending.id}`,
-        artifactId: manifest.id, sha256: manifest.sha256, header: { ...batch.header } }, `import-${pending.id}`, remaining, move);
+        artifactId: manifest.id, sha256: manifest.sha256, header: { ...batch.header },
+        ...(batch.bulk && { bulk: { ...batch.bulk } }) }, `import-${pending.id}`, remaining, move);
       if (!receiptMatches(value, batch.header, manifest.sha256)) throw new SyncFailure(1, "Invalid peer apply receipt");
       const receipt = value as unknown as ApplyReceipt;
-      if (exchange && await remoteCursor(peer, key, stream, remaining, move) < batch.header.through)
+      if (exchange && (await remoteCursor(peer, key, stream, remaining, move)).lastSeq < batch.header.through)
         throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
       results.push(outcome(0, "pushed", `import-${pending.id}`, receipt));
       removeOutgoing(syncRoot(), manifest.id, config, () => journal.read(`import-${pending.id}`).some(row => row.action === "done" && object(row.result.value) && receiptMatches(row.result.value, batch.header, manifest.sha256)));
       releaseJournalArtifact(journal, manifest.id);
-      discard(batch.file); complete(peer, "push", pending, receipt);
+      discard(batch.file); complete(peer, "push", pending, batch.bulk ? undefined : receipt);
     }
-    if (exchange && await remoteCursor(peer, key, stream, remaining, move) < exchange.cut.through)
+    if (exchange && (await remoteCursor(peer, key, stream, remaining, move)).lastSeq < exchange.cut.through)
       throw new SyncFailure(3, "Move receiver cursor read-back is below the cut");
   }
   function assignHomes() {
@@ -680,7 +709,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         for (const cut of saved) {
           remaining();
           const cursor = direction === "pull" ? stores.cursor(cut.key, cut.sender, cut.streamId)
-            : await remoteCursor(enrolled, cut.key, cut.streamId, remaining, move && { ...move.fence, storeKey: cut.key });
+            : (await remoteCursor(enrolled, cut.key, cut.streamId, remaining, move && { ...move.fence, storeKey: cut.key })).lastSeq;
           if (cursor < cut.through) throw new SyncFailure(3, "Move receiver cursor read-back is below the cut");
         }
         remaining();
@@ -703,7 +732,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         assertNotRevoked(peer);
         const satisfied = async () => {
           const watermarks = await barrierWatermarks(stores, config, required); if (!watermarks) return false;
-          for (const barrier of watermarks) if (await remoteCursor(peer, barrier.storeKey, barrier.stream) < barrier.through) return false;
+          for (const barrier of watermarks) if ((await remoteCursor(peer, barrier.storeKey, barrier.stream)).lastSeq < barrier.through) return false;
           return true;
         };
         try { if (await satisfied()) return true; } catch { /* Retry through synchronization. */ }

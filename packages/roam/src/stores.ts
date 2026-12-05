@@ -1,12 +1,13 @@
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { migrate, openDb, openDbReadOnly, readRoamMachineRole, type Db } from "@spider/db-core";
-import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch } from "@spider/db-core/roam/apply";
+import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch, applyBulkBatch } from "@spider/db-core/roam/apply";
 import { catalogReplica, replicaPath } from "@spider/db-core/roam/catalog";
 import { isRoamUuid, storeScope, validateBatch } from "@spider/db-core/roam/codec";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
-import { exportBatch } from "@spider/db-core/roam/export";
+import { storeArtifactKind, type StoreBatchArtifact } from "./bulk-format";
+import { exportStoreBatch, receiveBulk } from "./bulk-transfer";
 import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
@@ -154,8 +155,10 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     }
     return db;
   }
-  function cleanReceipt(artifact: BatchArtifact, staging: ReturnType<typeof openStaging>): void {
+  function cleanReceipt(artifact: StoreBatchArtifact, staging: ReturnType<typeof openStaging>): void {
     const manifest = staging.manifestFor(`pull-${artifact.header.batchId}`);
+    if (manifest.kind !== storeArtifactKind(artifact.bulk) || manifest.sha256 !== artifact.sha256 || manifest.byteLength !== artifact.byteLength)
+      throw new Error("Conflicting staged artifact");
     staging.release(manifest.id, `pull-${artifact.header.batchId}`);
     staging.removeAfterReceipt(manifest, { artifactId: manifest.id, sha256: manifest.sha256 },
       () => batchReceipt(openStore(artifact.header.storeKey).db, artifact) !== null);
@@ -164,7 +167,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     try { catalogReplica(globalDb, key, db); }
     catch { /* Catalog recovery retries this committed store. */ }
   }
-  function retryCleanup(artifact: BatchArtifact, root: string, movePriority: boolean): void {
+  function retryCleanup(artifact: StoreBatchArtifact, root: string, movePriority: boolean): void {
     let release: (() => void) | null = null;
     try {
       if (!existsSync(join(root, "incoming", artifact.header.senderMachine, "quota.db"))) return;
@@ -224,30 +227,37 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
         committed = batchReceipt(db, artifact);
         if (!committed) {
           const attempt = `validate-${artifact.header.batchId}`;
-          let reserved = false;
-          try {
-            if (staging && manifest) {
-              try { staging.cancelValidationCopy(manifest, attempt, () => true); } catch (error) {
-                if (!(error instanceof Error) || error.message !== "Validation reservation is missing") throw error;
-              }
-            }
-            const input = staging && manifest ? staging.reserveValidationCopy(manifest, attempt) : artifact.file;
-            reserved = !!staging;
-            const valid = await validateBatch({ ...artifact, file: input }, { storeKey: key, senderMachine: sender,
-              senderStream: artifact.header.senderStream, now: Date.now(), peerToHub });
-            validFile = staging && manifest ? staging.promoteValidationCopy(manifest, attempt, valid.file) : valid.file;
-            reserved = false;
-            for (let attempt = 0;; attempt++) {
+          const stagedSource = staging && manifest ? { staging, manifest, attempt } : undefined;
+          if (stagedSource) {
+            if (stagedSource.manifest.kind !== storeArtifactKind(artifact.bulk) || stagedSource.manifest.sha256 !== artifact.sha256 ||
+                stagedSource.manifest.byteLength !== artifact.byteLength) throw new Error("Conflicting staged artifact");
+            try { stagedSource.staging.cancelValidationCopy(stagedSource.manifest, attempt, () => true, artifact.bulk?.rawBytes); }
+            catch (error) { if (!(error instanceof Error) || error.message !== "Validation reservation is missing") throw error; }
+          }
+          const apply = async (run: (options: Parameters<typeof applyBatch>[2]) => ApplyReceipt | Promise<ApplyReceipt>) => {
+            for (let retry = 0;; retry++) {
               db = openStore(key).db;
-              try {
-                beforeApply?.();
-                committed = applyBatch(db, { ...valid, file: validFile }, { hubMachine: config.hubMachineId, effects,
-                  now: Date.now(), sessionHome: id => replicationHome(() => globalDb, id) });
-                break;
-              }
-              catch (error) { if (!(error instanceof MappingFenceError) || attempt >= 1) throw error; }
+              try { return await run({ hubMachine: config.hubMachineId, effects, now: Date.now(), sessionHome: id => replicationHome(() => globalDb, id) }); }
+              catch (error) { if (!(error instanceof MappingFenceError) || retry >= 1) throw error; }
             }
-          } catch (error) { if (reserved && staging && manifest) staging.cancelValidationCopy(manifest, attempt, () => true); throw error; }
+          };
+          if (artifact.bulk) {
+            committed = await receiveBulk({ ...artifact, bulk: artifact.bulk }, config.limits,
+              raw => apply(settings => applyBulkBatch(db, artifact, raw, { ...settings, maxRows: config.limits.bulkApplyRows, beforeApply })),
+              stagedSource ?? { file: artifact.file });
+          } else {
+            let reserved = false;
+            try {
+              const input = staging && manifest ? staging.reserveValidationCopy(manifest, attempt) : artifact.file;
+              reserved = !!staging;
+              const valid = await validateBatch({ ...artifact, file: input }, { storeKey: key, senderMachine: sender,
+                senderStream: artifact.header.senderStream, now: Date.now(), peerToHub });
+              const file = staging && manifest ? staging.promoteValidationCopy(manifest, attempt, valid.file) : valid.file;
+              validFile = file;
+              reserved = false;
+              committed = await apply(settings => { beforeApply?.(); return applyBatch(db, { ...valid, file }, settings); });
+            } catch (error) { if (reserved && staging && manifest) staging.cancelValidationCopy(manifest, attempt, () => true); throw error; }
+          }
         }
         catalogCommitted(key, db);
         if (staging && manifest) {
@@ -260,9 +270,9 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
         staging?.close(); release?.();
       }
     },
-    async export(key, after, targetBytes, batchId) {
-      const batch = await exportBatch(openStore(key).db, { after, targetBytes, batchId }, policy);
-      if (batch.byteLength > config.limits.hardBatchBytes && batch.header.count > 0) {
+    async export(key, after, targetBytes, batchId, bulkBytes) {
+      const batch = await exportStoreBatch(openStore(key).db, { after, targetBytes, batchId, bulkBytes }, policy, config.limits);
+      if (!batch.bulk && batch.byteLength > config.limits.hardBatchBytes && batch.header.count > 0) {
         const line = readPrivate(batch.file, batch.byteLength).toString("utf8").split("\n")[1];
         const row = JSON.parse(line) as { entity: string; rowKey: string };
         unlinkSync(batch.file);
@@ -368,7 +378,7 @@ export function sweepBatchFiles(directories: readonly string[], options: { now: 
     if (!parent.isDirectory() || parent.isSymbolicLink() || realpathSync(directory) !== directory ||
         typeof process.getuid === "function" && parent.uid !== process.getuid()) throw new Error("Unsafe batch directory");
     for (const name of readdirSync(directory)) {
-      if (!/^[a-f0-9-]{36}\.ndjson$/.test(name)) continue;
+      if (!/^[a-f0-9-]{36}\.ndjson(?:\.gz)?$/.test(name)) continue;
       const file = join(directory, name), stat = lstatSync(file);
       if (!stat.isFile() || stat.isSymbolicLink() || typeof process.getuid === "function" && stat.uid !== process.getuid()) continue;
       if (stat.mtimeMs > options.now - options.maxAgeMs) continue;

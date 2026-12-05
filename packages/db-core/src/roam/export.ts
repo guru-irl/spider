@@ -1,8 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, fchmodSync, openSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
 import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
+import { HARD_BULK_BYTES, HARD_BULK_ROWS, HARD_BULK_APPLY_ROWS } from "./bulk-codec";
 import { peerRowSkip } from "./row-authority";
 import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit, scopedRowLimit } from "./scoped-codec";
 import {
@@ -57,44 +59,58 @@ function headAtCursor(db: Db, after: number): number {
 
 function encodedHeader(header: BatchHeader): Buffer { return Buffer.from(`${JSON.stringify(header)}\n`); }
 
-export async function exportBatch(
-  db: Db,
-  request: { after: number; targetBytes: number; batchId: string; relayRefs?: true },
-  policy: ExportPolicy,
-): Promise<BatchArtifact> {
-  if (!Number.isSafeInteger(request.after) || request.after < 0 || !Number.isSafeInteger(request.targetBytes) ||
-      request.targetBytes < 1 || typeof request.batchId !== "string" || !request.batchId ||
+type ExportPosition = { after: number; batchId: string; relayRefs?: true };
+function assertExportPosition(db: Db, request: ExportPosition, policy: ExportPolicy): void {
+  if (!Number.isSafeInteger(request.after) || request.after < 0 || typeof request.batchId !== "string" || !request.batchId ||
       !policy || typeof policy.encode !== "function") throw new Error("Invalid roaming export request");
   if (db.raw.inTransaction) throw new Error("Cannot export from an open transaction");
   if (!db.raw.name || db.raw.name === ":memory:") throw new Error("Roaming export requires a file-backed store");
+}
+function openExport(db: Db, request: ExportPosition) {
+  const meta = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1").get() as Meta | undefined;
+  if (!meta || meta.store_key === null || meta.roamable !== 1 || meta.problem !== null) throw new Error("Roaming store is not ready for export");
+  storeScope(meta.store_key);
+  const head = headAtCursor(db, request.after);
+  const sender = { storeKey: meta.store_key, machineId: meta.machine_id, stream: meta.stream_id };
+  const header: BatchHeader = {
+    protocol: 1, schema: 14, batchId: request.batchId, senderMachine: meta.machine_id, senderStream: meta.stream_id,
+    storeKey: meta.store_key, after: request.after, through: request.after, count: 0,
+  };
+  assertBatchHeader(header);
+  if (encodedHeader(header).length > HARD_BATCH_BYTES) throw new Error("Roaming batch header exceeds the hard limit");
+  return { head, sender, header };
+}
+function encodedChange(row: ChangeRow, header: BatchHeader, sender: ScopedStream, policy: ExportPolicy, relayRefs?: true) {
+  const { record, cache } = relayRefs === true && peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed"
+    ? { record: { seq: row.seq, relayedChangeId: row.change_id }, cache: null }
+    : project(row, sender, policy);
+  const line = Buffer.from(`${JSON.stringify(record)}\n`);
+  const singleton = { ...header, after: row.seq - 1, through: row.seq, count: 1 };
+  if (encodedHeader(singleton).length + line.length > HARD_BATCH_BYTES) {
+    throw new Error(`Roaming row ${row.entity}/${row.row_key} exceeds the hard wire limit`);
+  }
+  return { line, cache };
+}
+
+export async function exportBatch(
+  db: Db,
+  request: ExportPosition & { targetBytes: number },
+  policy: ExportPolicy,
+): Promise<BatchArtifact> {
+  assertExportPosition(db, request, policy);
+  if (!Number.isSafeInteger(request.targetBytes) || request.targetBytes < 1) throw new Error("Invalid roaming export request");
   const target = Math.min(request.targetBytes, HARD_BATCH_BYTES);
   const snapshot = db.raw.transaction(() => {
-    const meta = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1").get() as Meta | undefined;
-    if (!meta || meta.store_key === null || meta.roamable !== 1 || meta.problem !== null) throw new Error("Roaming store is not ready for export");
-    storeScope(meta.store_key);
-    headAtCursor(db, request.after);
-    const sender = { storeKey: meta.store_key, machineId: meta.machine_id, stream: meta.stream_id };
-    let header: BatchHeader = {
-      protocol: 1, schema: 14, batchId: request.batchId, senderMachine: meta.machine_id, senderStream: meta.stream_id,
-      storeKey: meta.store_key, after: request.after, through: request.after, count: 0,
-    };
-    assertBatchHeader(header);
-    if (encodedHeader(header).length > HARD_BATCH_BYTES) throw new Error("Roaming batch header exceeds the hard limit");
+    const { sender, header: initial } = openExport(db, request);
+    let header = initial;
     const records: Buffer[] = [];
     const caches = new Map<number, string>();
     let recordBytes = 0;
     let last = request.after;
-    const rows = changeRows(db, meta.store_key, "seq > ?").iterate(request.after) as IterableIterator<ChangeRow>;
+    const rows = changeRows(db, sender.storeKey, "seq > ?").iterate(request.after) as IterableIterator<ChangeRow>;
     for (const row of rows) {
       if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
-      const { record, cache } = request.relayRefs === true && peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed"
-        ? { record: { seq: row.seq, relayedChangeId: row.change_id }, cache: null }
-        : project(row, sender, policy);
-      const line = Buffer.from(`${JSON.stringify(record)}\n`);
-      const singleton: BatchHeader = { ...header, after: row.seq - 1, through: row.seq, count: 1 };
-      if (encodedHeader(singleton).length + line.length > HARD_BATCH_BYTES) {
-        throw new Error(`Roaming row ${row.entity}/${row.row_key} exceeds the hard wire limit`);
-      }
+      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
       const next: BatchHeader = { ...header, through: row.seq, count: records.length + 1 };
       const size = encodedHeader(next).length + recordBytes + line.length;
       if (cache !== null) caches.set(row.seq, cache);
@@ -112,6 +128,71 @@ export async function exportBatch(
   privateBatchDirectory(directory);
   const file = writePrivateBatch(directory, snapshot.bytes);
   return { file, byteLength: snapshot.bytes.length, sha256: createHash("sha256").update(snapshot.bytes).digest("hex"), header: snapshot.header };
+}
+
+/** Spool one coherent prefix without building the whole raw backlog in memory. */
+export function exportBulkRows(db: Db, request: ExportPosition & { cutoffBytes: number; maxBytes: number },
+  policy: ExportPolicy): Omit<BatchArtifact, "sha256"> | null {
+  assertExportPosition(db, request, policy);
+  const { cutoffBytes, maxBytes } = request;
+  if (!Number.isSafeInteger(cutoffBytes) || cutoffBytes < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > HARD_BULK_BYTES)
+    throw new Error("Invalid roaming bulk export limits");
+  if (cutoffBytes >= maxBytes) return null;
+  let file: string | undefined, fd: number | undefined, keep = false;
+  try {
+    const snapshot = db.raw.transaction(() => {
+      const { head, sender, header } = openExport(db, request);
+      const end = Math.min(head, header.after + HARD_BULK_ROWS);
+      // Reserve the largest header for this prefix. JSON permits the trailing spaces.
+      const headerBytes = encodedHeader({ ...header, through: end, count: end - header.after }).length;
+      const statement = changeRows(db, sender.storeKey, "seq > ? AND seq <= ?");
+      let through = header.after, recordBytes = 0, capped = false, exceedsCutoff = false;
+      while (through < end && !capped) {
+        const lines: Buffer[] = [], caches = new Map<number, string>();
+        let bytes = 0;
+        for (const row of statement.iterate(through, end) as IterableIterator<ChangeRow>) {
+          if (!Number.isSafeInteger(row.seq) || row.seq !== through + 1) throw new Error("Roaming change sequence has a gap");
+          const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
+          if (recordBytes + bytes + line.length > cutoffBytes) exceedsCutoff = true;
+          if (headerBytes + recordBytes + bytes + line.length > maxBytes) { capped = true; break; }
+          if (lines.length > 0 && bytes + line.length > HARD_BATCH_BYTES) break;
+          if (cache !== null) caches.set(row.seq, cache);
+          lines.push(line); bytes += line.length; through = row.seq;
+          if (lines.length >= HARD_BULK_APPLY_ROWS) break;
+        }
+        if ((through === end || capped) && !exceedsCutoff) return null;
+        if (!lines.length) {
+          if (!capped) throw new Error("Roaming change sequence has a gap");
+          break;
+        }
+        flushWireCache(db, caches);
+        if (fd === undefined) {
+          const directory = join(dirname(resolve(db.raw.name)), ".roam-batches");
+          privateBatchDirectory(directory);
+          const candidate = join(directory, `${randomUUID()}.ndjson`);
+          fd = openSync(candidate, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+          file = candidate;
+          fchmodSync(fd, 0o600);
+          writeFileSync(fd, Buffer.alloc(headerBytes));
+        }
+        writeFileSync(fd, Buffer.concat(lines, bytes));
+        recordBytes += bytes;
+      }
+      if (!exceedsCutoff || fd === undefined || !file) return null;
+      const final = { ...header, through, count: through - header.after };
+      // Pad in bytes, not code units. Store keys can contain non-ASCII text.
+      const first = Buffer.alloc(headerBytes, 32);
+      first.write(JSON.stringify(final));
+      first[headerBytes - 1] = 10;
+      if (writeSync(fd, first, 0, first.length, 0) !== first.length) throw new Error("Incomplete roaming bulk header write");
+      return { header: final, file, byteLength: headerBytes + recordBytes };
+    }).immediate();
+    keep = snapshot !== null;
+    return snapshot;
+  } finally {
+    try { if (fd !== undefined) closeSync(fd); }
+    finally { if (!keep && file) unlinkSync(file); }
+  }
 }
 
 function parentProofs(db: Db, intent: ScopedIntent, records: readonly RecordChange[],

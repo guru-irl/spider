@@ -83,6 +83,7 @@ const TOOL_CARD_NERD_ICONS: ReadonlyMap<string, string> = new Map([
   ["index", "\uF1C0"], // database
   ["import", "\uEE38"], // file-import
   ["message", "\uF1D8"], // paper plane
+  ["moved", "\uF090"], // sign-in
   ["intercom", "\uEFC0"], ["contact_supervisor", "\uEFC0"], // walkie-talkie
   ["notify", "\uF0F3"], // bell
   ["kill", "\uF04D"], // stop

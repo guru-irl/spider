@@ -85,16 +85,51 @@ it('distinguishes clock identities from machine and SSH destinations', () => {
   ]);
 }, 5000);
 
-it('package test machine names and SSH destinations use reserved domains', async () => {
-  const failures: string[] = [];
-  const roots = ['packages'];
-  for (const root of roots) {
-    for (const entry of await readdir(resolve(root), { recursive: true })) {
-      if (!/\.(?:ts|mts|js|mjs)$/.test(entry) || !/(?:^|[\\/])__tests__[\\/]|\.(?:test|spec)\./.test(entry)) continue;
-      const file = join(root, entry);
-      if (file === 'packages/herdr/src/__tests__/reserved-machines.test.ts') continue;
+it.each([
+  ['machine', 'const selection = { machine: "unsafe.example" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['machineName', 'const selection = { machineName: "unsafe.example" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['on', 'const selection = { on: "unsafe.example" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['quoted label key', 'const selection = { "spider.machine": "unsafe.example" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['runtime name', 'const box = { name: "unsafe.example", runtime: "node" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['summary destinations', 'const box = { id: "1", name: "x", host: "unsafe.example", target: "other.example" };', [
+    'fixture.test.ts:1: unreserved test machine unsafe.example', 'fixture.test.ts:1: unreserved test machine other.example',
+  ]],
+  ['alias array', 'const config = { aliases: ["unsafe.example"] };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['alias mapping', 'const config = { aliases: { "unsafe.example": ["other.example"] } };', [
+    'fixture.test.ts:1: unreserved test machine unsafe.example', 'fixture.test.ts:1: unreserved test machine other.example',
+  ]],
+  ['machine type assertion', 'const box = "unsafe.example" as MachineName;', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['SSH command', 'const command = "ssh unsafe.example";', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['escaped SSH command', 'const command = "s\\u0073h unsafe.example";', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['SSH template head', 'const command = `ssh unsafe.example ${argument}`;', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['absolute SSH executable', 'run("/usr/bin/ssh", []);', ['fixture.test.ts: direct absolute SSH executable is forbidden in tests']],
+  ['nested copy destination', 'const command = "scp remote:/file box.invalid:/file";', ['fixture.test.ts:1: unreserved test machine remote']],
+])('preserves detection of %s', (_name, text, expected) => {
+  expect(scanTestSource('fixture.test.ts', text)).toEqual(expected);
+}, 5000);
+
+let listedFiles: Promise<readonly string[]> | undefined;
+function listTestFiles(): Promise<readonly string[]> {
+  return listedFiles ??= readdir(resolve('packages'), { recursive: true }).then(entries => entries
+    .filter(entry => /\.(?:ts|mts|js|mjs)$/.test(entry) && /(?:^|[\\/])__tests__[\\/]|\.(?:test|spec)\./.test(entry))
+    .map(entry => join('packages', entry))
+    .filter(file => file !== 'packages/herdr/src/__tests__/reserved-machines.test.ts'));
+}
+
+const partitionCount = 8;
+function partitionFor(file: string): number {
+  let hash = 0;
+  for (let i = 0; i < file.length; i++) hash = (Math.imul(hash, 31) + file.charCodeAt(i)) >>> 0;
+  return hash % partitionCount;
+}
+
+it.each(Array.from({ length: partitionCount }, (_, index) => index))(
+  'package test machine names and SSH destinations use reserved domains (part %i)', async (partition) => {
+    const failures: string[] = [];
+    for (const file of await listTestFiles()) {
+      if (partitionFor(file) !== partition) continue;
       failures.push(...scanTestSource(file, await readFile(file, 'utf8')));
     }
-  }
-  expect(failures).toEqual([]);
-});
+    expect(failures).toEqual([]);
+  },
+);

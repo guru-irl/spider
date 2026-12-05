@@ -13,6 +13,7 @@ export type ValidatedScopedExchange = Readonly<{
 }> & { readonly [validatedScopedBrand]: true };
 
 export class ScopedBoundsError extends Error {}
+export const SCOPED_STARTUP_MAX_ROWS = 256;
 
 export function scopedByteLimit(maxBytes: number): number {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new ScopedBoundsError("Invalid scoped byte limit");
@@ -36,8 +37,9 @@ function stream(value: unknown): value is ScopedIntent["cursor"]["sender"] {
 }
 
 function assertIntent(value: unknown): asserts value is ScopedIntent {
+  const hasStartup = value !== null && typeof value === "object" && Object.hasOwn(value, "startup");
   if (!keys(value, "phase", "role", "planDigest", "operationId", "sessionId", "moveId", "expectedHome",
-    "hubMachine", "sourceMachine", "destinationMachine", "cursor")) throw new Error("Invalid scoped intent");
+    "hubMachine", "sourceMachine", "destinationMachine", "cursor", ...(hasStartup ? ["startup"] as const : []))) throw new Error("Invalid scoped intent");
   const { phase, role, hubMachine: hub, sourceMachine: source, destinationMachine: destination, moveId, sessionId, expectedHome: home, cursor } = value;
   if (!digest(value.planDigest) || !digest(value.operationId) || !id(sessionId) ||
     typeof moveId !== "string" || !moveId.startsWith("v0-") || !isRoamUuid(moveId.slice(3)) ||
@@ -60,11 +62,18 @@ function assertIntent(value: unknown): asserts value is ScopedIntent {
   if (!phaseRole || scope !== (role === "worktree" ? "worktree" : role === "outward-repo" ? "repo" : "global")) {
     throw new Error("Invalid scoped phase or store role");
   }
+  if (hasStartup) {
+    const { startup } = value;
+    if (phase !== "push-destination" || (role !== "worktree" && role !== "outward-repo") ||
+        !keys(startup, "version", "through", "sourceInstance", "capture") || startup.version !== 1 ||
+        !position(startup.through) || startup.through < cursor.after || !digest(startup.sourceInstance) || !digest(startup.capture))
+      throw new Error("Invalid scoped startup profile");
+  }
   const receiverMachine = phase === "mark-moving" ? source : destination;
   if (sender.machineId !== (phase === "pull-source" ? source : hub)) throw new Error("Invalid scoped sender");
   if (keys(receiver, "kind", "store", "instance") && receiver.kind === "present" && stream(receiver.store) && digest(receiver.instance) &&
     receiver.store.storeKey === sender.storeKey && receiver.store.machineId === receiverMachine) return;
-  if (keys(receiver, "kind", "storeKey", "machineId", "placement") && receiver.kind === "absent" &&
+  if (!hasStartup && keys(receiver, "kind", "storeKey", "machineId", "placement") && receiver.kind === "absent" &&
     role === "worktree" && id(receiver.placement) && cursor.after === 0 &&
     receiver.storeKey === sender.storeKey && receiver.machineId === receiverMachine) return;
   throw new Error("Invalid scoped receiver");
@@ -83,9 +92,11 @@ function assertHeader(value: unknown): asserts value is ScopedHeader {
     throw new Error("Invalid scoped header");
   }
   assertIntent(value.intent);
-  const { role, cursor, sessionId } = value.intent;
+  const { role, cursor, sessionId, startup } = value.intent;
   const { home, parents } = value.prefix;
-  if (value.cut < cursor.after || value.count > value.cut - cursor.after) throw new Error("Invalid scoped cut");
+  if (value.cut < cursor.after || value.count > value.cut - cursor.after || (startup && value.cut !== startup.through))
+    throw new Error("Invalid scoped cut");
+  if (startup && value.count + parents.length > SCOPED_STARTUP_MAX_ROWS) throw new ScopedBoundsError("Scoped startup exceeds row limit");
   if (role === "home" || role === "outward-global") {
     if (!keys(home, "count", "sha256") || !position(home.count) || home.count > cursor.after || !digest(home.sha256)) {
       throw new Error("Invalid scoped home prefix");
@@ -102,6 +113,9 @@ function assertHeader(value: unknown): asserts value is ScopedHeader {
 }
 
 function assertScope(record: RecordChange, intent: ScopedIntent): void {
+  if (intent.startup && (record.entity === "run_events" ||
+      (record.writerEpoch !== null && record.writerEpoch >= intent.expectedHome.epoch)))
+    throw new Error("Out-of-scope scoped startup row");
   if (record.entity === "session_homes") {
     if (record.op !== "put" || record.rowKey !== intent.sessionId || record.clock.machine !== intent.hubMachine) {
       throw new Error("Out-of-scope scoped home");

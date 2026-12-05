@@ -5,6 +5,7 @@ import type { Db } from "@spider/db-core";
 import type { StoreLink } from "@spider/db-core/roam/store-links";
 import type { MachineId, JsonObject } from "@spider/db-core/roam/types";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { isMachineId } from "../machine-id";
 import type { Journal } from "../contracts";
 import type { StoreCut } from "../move-store-cuts";
@@ -13,7 +14,7 @@ import { parseMoveStores, type MoveTargetRequest, type NativeOrigin } from "./fo
 import { parseLogicalPath, type FolderIdentity } from "./logical-path";
 import { decodeManagedHome, readManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
-import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome } from "./types";
+import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome, StartupRowsProof } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
   const credentialLabel = /(?:^|[^a-z0-9])(?:passwords?|passwd|auth(?:entication|orization)?|bearer|basic|cookies?|credentials?|tokens?|secrets?|(?:api|access|private)[ _-]?key)(?=$|[^a-z0-9])/iu;
@@ -124,8 +125,10 @@ export function parseMoveHome(value: unknown): RelocateHome {
   return decodeManagedHome(fields(value, "sessionId", "machineId", "epoch", "state", "destination", "moveId", "updatedAt"));
 }
 export function parseContextPlan(value: unknown): ContextRelocatePlan {
-  const p = fields(value, "version", "moveId", "source", "sourcePlacement", "destinationPlacement", "startedAt");
-  if (p.version !== 1) throw new Error("Invalid context move version");
+  const capability = Object.hasOwn(object(value), "startupRows");
+  const p = fields(value, "version", "moveId", "source", "sourcePlacement", "destinationPlacement", "startedAt",
+    ...(capability ? ["startupRows"] : []));
+  if (p.version !== 1 || (capability && p.startupRows !== 1)) throw new Error("Invalid context move version");
   parseMoveId(p.moveId); integer(p.startedAt);
   const h = parseMoveHome(p.source), s = parsePlacementV1(p.sourcePlacement), d = parsePlacementV1(p.destinationPlacement);
   if (h.state === "moving" || h.epoch > Number.MAX_SAFE_INTEGER - 2 || h.sessionId !== s.sessionId || s.sessionId !== d.sessionId ||
@@ -201,10 +204,34 @@ export function parseMoveStoreLinks(value: unknown, placement: PlacementV1): rea
   }
   return value as unknown as readonly [StoreLink, StoreLink];
 }
-function parseArrivalProof(value: unknown, placement: PlacementV1, sender: string, cuts?: readonly StoreCut[]): ArrivalStoreProof {
-  const proof = fields(value, "stores", "sessionId", "originMachine");
+export function startupCaptureDigest(captured: ContextCapturedSession): string {
+  const { session, sourceCuts } = captured;
+  return createHash("sha256").update(canonicalScopedJson([session.artifactId, session.sha256, session.historySha256, session.leaf, sourceCuts])).digest("hex");
+}
+
+export const isStartupDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+export function parseStartupRowsProof(value: unknown): StartupRowsProof {
+  const proof = fields(value, "capture", "digests");
+  if (!isStartupDigest(proof.capture) || !Array.isArray(proof.digests) || proof.digests.length !== 2 || !proof.digests.every(isStartupDigest))
+    throw new Error("Invalid startup row proof");
+  return value as StartupRowsProof;
+}
+
+function parseArrivalProof(value: unknown, plan: ContextRelocatePlan, cuts?: readonly StoreCut[]): ArrivalStoreProof {
+  const placement = plan.destinationPlacement, sender = plan.source.machineId;
+  const scoped = Object.hasOwn(object(value), "startupRows");
+  const proof = fields(value, "stores", "sessionId", "originMachine", ...(scoped ? ["startupRows"] : []));
   if (proof.sessionId !== placement.sessionId || proof.originMachine !== placement.historyMachine || !Array.isArray(proof.stores))
     throw new Error("Arrival proof has different session identity");
+  if (scoped) {
+    if (!plan.startupRows) throw new Error("The move did not negotiate startup rows");
+    const { cuts: frozen, ...offered } = fields(proof.startupRows, "capture", "digests", "cuts");
+    parseStartupRowsProof(offered);
+    parseMoveStoreLinks(proof.stores, placement);
+    parseStoreCuts(frozen, placement, sender);
+    if (cuts && !isDeepStrictEqual(frozen, cuts)) throw new Error("Startup proof names different move cuts");
+    return value as ArrivalStoreProof;
+  }
   const observedStores = proof.stores.map(raw => {
     const { cursor, ...link } = object(raw);
     return { cursor, link };
@@ -228,7 +255,7 @@ function parseContextInstalledSession(value: unknown, plan: ContextRelocatePlan,
   const session = object(i.session);
   if (session.file !== expected.file || session.cwd !== expected.cwd || session.sessionId !== expected.sessionId || session.artifactId !== plan.moveId)
     throw new Error("Installed transcript differs from the planned destination");
-  parseArrivalProof(i.proof, expected, plan.source.machineId, cuts);
+  parseArrivalProof(i.proof, plan, cuts);
   const note = fields(i.arrival, "epoch", "timestamp", "text", "bytes");
   if (note.epoch !== plan.source.epoch + 2 || typeof note.text !== "string" || note.text.length > 8192)
     throw new Error("Invalid saved arrival note");
@@ -240,8 +267,9 @@ function parseContextInstalledSession(value: unknown, plan: ContextRelocatePlan,
 export function parseContextInstall(value: unknown, plan: ContextRelocatePlan, captured: ContextCapturedSession,
   cuts: readonly StoreCut[]): ContextInstalledSession {
   const installed = parseContextInstalledSession(value, plan, cuts);
-  if (installed.session.leaf !== captured.session.leaf || installed.session.historySha256 !== captured.session.historySha256)
-    throw new Error("Installed transcript differs from the frozen transcript");
+  if (installed.session.leaf !== captured.session.leaf || installed.session.historySha256 !== captured.session.historySha256 ||
+      (installed.proof.startupRows && installed.proof.startupRows.capture !== startupCaptureDigest(captured)))
+    throw new Error("Installed transcript or startup proof differs from the frozen capture");
   return installed;
 }
 export function parseCheckpoint(value: unknown): RelocateCheckpoint {
@@ -288,7 +316,9 @@ export function parseCheckpoint(value: unknown): RelocateCheckpoint {
 export function json(value: unknown): JsonObject { return JSON.parse(JSON.stringify(value)) as JsonObject; }
 const installedAction = "relocate-installed";
 export const incomingMoveAction: "relocate-incoming" = "relocate-incoming";
+export const transcriptReadyAction = "relocate-transcript-ready";
 const finalizedAction = "relocate-arrival-finalized";
+const startupSpawnAction = "relocate-startup-spawn";
 export function recordInstalledSession(journal: Journal, moveId: RelocateId, installed: InstalledSession): void {
   journal.record(moveId, installedAction, json({ installed }));
 }
@@ -301,15 +331,20 @@ export function readArrivalInstall(journal: Journal, plan: ContextRelocatePlan):
   return record && parseContextInstalledSession(record.result.installed, plan);
 }
 function arrivalReceipt(installed: ContextInstalledSession): JsonObject {
-  return json({ sessionId: installed.placement.sessionId, leaf: installed.session.leaf, sha256: installed.session.sha256, note: installed.arrival });
+  const { startupRows } = installed.proof;
+  return json({ sessionId: installed.placement.sessionId, leaf: installed.session.leaf, sha256: installed.session.sha256,
+    note: installed.arrival, ...(startupRows && { startupRows }) });
 }
 export function recordFinalizedArrival(journal: Journal, plan: ContextRelocatePlan, installed: ContextInstalledSession): void {
   journal.record(plan.moveId, finalizedAction, arrivalReceipt(installed));
 }
+export function recordStartupSpawn(journal: Journal, plan: ContextRelocatePlan, installed: ContextInstalledSession): void {
+  journal.record(plan.moveId, startupSpawnAction, arrivalReceipt(installed));
+}
 
 /** An outbound or ordinary home has no incoming authorization for its move ID. */
 export function readLocalArrival(journal: Pick<Journal, "read">, home: SettledHome, placement: PlacementV1, convertedLegacy = false): {
-  plan: ContextRelocatePlan; installed: ContextInstalledSession; finalized: boolean;
+  plan: ContextRelocatePlan; installed: ContextInstalledSession; finalized: boolean; startupSpawnProved: boolean;
 } | undefined {
   if (!home.moveId) return undefined;
   const rows = journal.read(home.moveId), incoming = rows.find(row => row.action === incomingMoveAction);
@@ -324,7 +359,10 @@ export function readLocalArrival(journal: Pick<Journal, "read">, home: SettledHo
     throw new Error("The local arrival does not match this home");
   const installed = parseContextInstalledSession(record?.result.installed, plan);
   if (receipt && !isDeepStrictEqual(receipt.result, arrivalReceipt(installed))) throw new Error("The arrival read-back differs from the install receipt");
-  return { plan, installed, finalized: receipt !== undefined };
+  const startupSpawn = installed.proof.startupRows && rows.findLast(row => row.action === startupSpawnAction);
+  if (startupSpawn && (!receipt || !isDeepStrictEqual(startupSpawn.result, receipt.result)))
+    throw new Error("The startup spawn proof differs from the finalized arrival");
+  return { plan, installed, finalized: receipt !== undefined, startupSpawnProved: Boolean(startupSpawn) };
 }
 
 type CutoverActions = { action: string; result: Record<string, unknown> }[];

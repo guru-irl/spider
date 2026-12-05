@@ -84,6 +84,7 @@ interface ContextRelocateFixture {
   onBox<T>(run: () => Promise<T>): Promise<T>;
   setBoxAgentEnv(value: string | undefined): void;
   beforeSpawn(run: () => void): void;
+  exitOwner(machineId: string): boolean;
   now(): number;
   moveJournal: RelocateJournal;
   stopStore: ReturnType<typeof createSessionStopStore>;
@@ -167,8 +168,8 @@ function writeWhole(file: string, value: string | Buffer) {
   renameSync(`${file}.new`, file);
 }
 
-export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false, siblingAgent = false }: {
-  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean; siblingAgent?: boolean;
+export async function contextRelocateFixture({ stopped = false, baseline, nativeEffects = false, siblingAgent = false, startupRows = false }: {
+  stopped?: boolean; baseline?: VisitedSnapshot; nativeEffects?: boolean; siblingAgent?: boolean; startupRows?: boolean;
 } = {}): Promise<ContextRelocateFixture> {
   if (stopped && baseline) throw new Error("Visited snapshots start running");
   const caseRoot = fixtureRoot("mv-");
@@ -390,12 +391,22 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
         if (input.kind === "hello" && oldBox) {
           return { ok: true, value: { version: 1, machineId: destination, sessionStopVersion: 1, pi: true, spider: true, projectConfigCheck: 2 } };
         }
+        if (!startupRows && "plan" in input && Object.hasOwn(input.plan, "startupRows")) {
+          return { ok: false, refusal: { code: "invalid-arguments", message: "Unsupported fixture plan.", nextStep: "Use the older plan." } };
+        }
         return withBoxEnv(async () => {
           if (observeArrival && input.kind === "session-observation" && input.home.machineId === destination &&
               (await target.homes.read(id))?.state === "stopped") {
             await target.adapters.stop.enforceLocal(input.home);
           }
-          return handleRelocateAgent(input, target.options);
+          const reply = await handleRelocateAgent(input, target.options);
+          if (input.kind === "hello" && !startupRows && reply.ok) {
+            // Default to the preceding context-only release. Its batch fault
+            // cases must still exercise the full cut, even on a new hub.
+            const { startupRows: _capability, ...value } = reply.value as Record<string, unknown>;
+            return { ok: true, value };
+          }
+          return reply;
         });
       };
       return Buffer.from(JSON.stringify(await (hook ? hook(input, run) : run())));
@@ -521,6 +532,7 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
   return { runtime, target, hub, box, config, cwd, bound, arrival, boxHome, boxAgent, boxTranscript, file, body, originalFolder, project, repo, calls, launches, approve,
     moveJournal: createRelocateJournal(runtime.options.journal, mac), stopStore, membership, writeBoxHome, stops,
     onBox: withBoxEnv, setBoxAgentEnv(value) { boxAgentEnv = value; }, now: clock.now, beforeSpawn(run) { beforeSpawn = run; },
+    exitOwner: machineId => owners.delete(machineId),
     holdArrivalObservation() { observeArrival = false; }, observeArrival() { observeArrival = true; advance(1); }, advance,
     setBoxEnabled(enabled: boolean) { Object.assign(boxConfig, { enabled }); },
     faultAtCommit(fault: "before" | "after") {

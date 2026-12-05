@@ -16,6 +16,7 @@ export type ScopedIntent = {
   sessionId: string; moveId: string; expectedHome: ScopedHome;
   hubMachine: MachineId; sourceMachine: MachineId; destinationMachine: MachineId;
   cursor: ScopedCursor;
+  startup?: { version: 1; through: number; sourceInstance: string; capture: string };
 };
 export type ScopedParent = {
   entity: "sessions" | "runs"; rowKey: string; originMachine: MachineId;

@@ -28,6 +28,11 @@ const conflict = (message: string) => new MoveRefusal("home-conflict", message);
 export function moveMachineRole(options: RelocateAdapterOptions): ReturnType<typeof readRoamMachineRole> {
   return readRoamMachineRole(options.globalDb, options.root);
 }
+// The original native return proof stays on the hub.
+export function wireContextPlan(plan: ContextRelocatePlan): ContextRelocatePlan {
+  return { ...plan, sourcePlacement: { ...plan.sourcePlacement, nativeOrigin: null },
+    destinationPlacement: { ...plan.destinationPlacement, nativeOrigin: null } };
+}
 export function contextMovingHome(plan: ContextRelocatePlan): MovingHome {
   return { ...plan.source, state: "moving", epoch: plan.source.epoch + 1, destination: plan.destinationPlacement.machineId,
     moveId: plan.moveId, updatedAt: plan.startedAt };

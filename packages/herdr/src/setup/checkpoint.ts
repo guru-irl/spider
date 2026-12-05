@@ -39,7 +39,7 @@ async function saveBlob(root: string, bytes: Buffer, hash: string, syncParent = 
   if (saved.hash === hash) { if (saved.mode !== 0o600) await chmod(path, 0o600); return false; }
   if (saved.bytes !== null) throw new HerdrError('backup-verification-failed', 'Checkpoint blob differs from its content hash');
   try { await atomicWrite(path, bytes, 0o600, null, false, syncParent); return true; }
-  catch (error) { if ((await snapshot(path)).hash !== hash) throw error; return false; }
+  catch (error) { if ((await snapshot(path)).hash !== hash) throw error; return true; }
 }
 async function capture(root: string, paths: readonly string[]): Promise<SavedFile[]> {
   // A failed writer must not outlive the lock and race the next command's GC.

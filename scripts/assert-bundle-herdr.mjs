@@ -1,6 +1,40 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 
+// BEGIN generated space icon IDs
+// Run node scripts/vendor-space-icons.mjs --source <extracted-package-dir>.
+export const spaceIconIds = [
+  'terminal', 'square-terminal', 'code', 'code-xml', 'braces', 'brackets', 'binary',
+  'git-branch', 'git-commit-horizontal', 'git-merge', 'git-pull-request', 'git-fork', 'git-compare',
+  'bug', 'file-code', 'folder-code', 'folder-git-2', 'folder', 'folder-open', 'files',
+  'blocks', 'component', 'puzzle', 'workflow', 'webhook', 'regex', 'diff', 'variable',
+  'command', 'hash', 'sliders-horizontal', 'wrench',
+  'server', 'database', 'hard-drive', 'cpu', 'microchip', 'memory-stick', 'circuit-board', 'gpu',
+  'cloud', 'cloud-upload', 'cloud-download', 'container', 'box', 'boxes', 'package', 'layers',
+  'network', 'globe', 'wifi', 'radio', 'antenna', 'satellite', 'router', 'cable',
+  'plug', 'power', 'battery-charging', 'monitor', 'laptop', 'smartphone', 'tablet', 'keyboard',
+  'bot', 'brain', 'brain-circuit', 'sparkles', 'wand-sparkles', 'flask-conical', 'flask-round', 'test-tube',
+  'microscope', 'telescope', 'atom', 'dna', 'orbit', 'radar', 'scan-search', 'search',
+  'eye', 'glasses', 'lightbulb', 'bar-chart-3', 'line-chart', 'pie-chart', 'trending-up', 'activity',
+  'gauge', 'timer', 'watch', 'hourglass',
+  'shield', 'shield-check', 'shield-alert', 'lock', 'unlock', 'key', 'key-round', 'fingerprint',
+  'bug-off', 'siren', 'flame', 'fire-extinguisher', 'construction', 'hard-hat', 'hammer', 'anvil',
+  'drill', 'cog', 'settings', 'life-buoy',
+  'book', 'book-open', 'notebook', 'library', 'file-text', 'scroll-text', 'newspaper', 'bookmark',
+  'tag', 'tags', 'inbox', 'mail', 'send', 'message-square', 'message-circle', 'messages-square',
+  'bell', 'megaphone', 'radio-tower', 'podcast', 'calendar', 'clock', 'list-todo', 'check-square',
+  'clipboard-list', 'kanban', 'table', 'pin',
+  'rocket', 'plane', 'ship', 'anchor', 'compass', 'map', 'map-pin', 'navigation',
+  'route', 'milestone', 'signpost', 'flag', 'car', 'train-front', 'bike', 'truck',
+  'sailboat', 'footprints', 'mountain', 'tent', 'luggage', 'earth', 'waypoints', 'crosshair',
+  'sun', 'moon', 'cloud-sun', 'cloud-rain', 'snowflake', 'wind', 'zap', 'rainbow',
+  'leaf', 'sprout', 'trees', 'flower-2', 'feather', 'bird', 'cat', 'dog',
+  'fish', 'turtle', 'paw-print', 'shell',
+  'star', 'heart', 'crown', 'gem', 'trophy', 'medal', 'target', 'coffee',
+  'cup-soda', 'pizza', 'apple', 'music', 'headphones', 'gamepad-2', 'camera', 'palette',
+];
+// END generated space icon IDs
+
 export const entries = ['cli.mjs', 'feed-reader.mjs', 'pane-endpoint.mjs', 'remote-runtime.mjs', 'subagent-supervisor.mjs', 'viewer-pi.mjs', 'viewer.mjs'];
 export const assets = [
   'look/brand/spider-mark.svg', 'look/brand/spider-mark-light.svg', 'look/brand/spider-wordmark.svg',
@@ -20,6 +54,8 @@ export const assets = [
   'mods/spider/data.js', 'mods/spider/main.js', 'mods/spider/mod.json',
   'mods/spider-rail/main.js', 'mods/spider-rail/mod.json', 'mods/spider-rail/LICENSE-APACHE-2.0.txt',
   ...['folder_open', 'compare_arrows', 'terminal', 'notifications', 'balance', 'route'].map(icon => `mods/spider-rail/icons/${icon}.svg`),
+  'space-icons/main.js', 'space-icons/mod.json', 'space-icons/model.js', 'space-icons/catalog.js', 'space-icons/LICENSE-LUCIDE.txt',
+  ...spaceIconIds.map(id => `space-icons/icons/${id}.svg`),
   'themes/dracula-plus-glass.json', 'themes/spider-glass.json', 'keys.json',
   'shell/resume.sh', 'templates/role.md', 'templates/role-instructions.md',
 ];

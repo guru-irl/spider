@@ -42,6 +42,7 @@ assert(ids.every(id => /^[a-z0-9-]+$/.test(id)));
 const assets = new URL('../packages/herdr/assets/space-icons/', import.meta.url);
 const asset = path => new URL(path, assets);
 const lookFile = new URL('../shared/look.js', assets);
+const bundleFile = new URL('./assert-bundle-herdr.mjs', import.meta.url);
 const lookBlock = /\/\/ BEGIN generated space icon IDs[\s\S]*?\/\/ END generated space icon IDs/;
 const generatedIds = [
   '// BEGIN generated space icon IDs',
@@ -49,6 +50,14 @@ const generatedIds = [
   'export const SPACE_ICON_IDS = new Set([',
   ...ids.map(id => `  '${id}',`),
   ']);',
+  '// END generated space icon IDs',
+].join('\n');
+const generatedBundleIds = [
+  '// BEGIN generated space icon IDs',
+  '// Run node scripts/vendor-space-icons.mjs --source <extracted-package-dir>.',
+  'export const spaceIconIds = [',
+  ...ids.map(id => `  '${id}',`),
+  '];',
   '// END generated space icon IDs',
 ].join('\n');
 
@@ -79,6 +88,8 @@ function generate(source) {
   const license = readFileSync(join(source, 'LICENSE'));
   const look = readFileSync(lookFile, 'utf8');
   assert(lookBlock.test(look), 'Missing generated ID block in shared/look.js');
+  const bundle = readFileSync(bundleFile, 'utf8');
+  assert(lookBlock.test(bundle), 'Missing generated ID block in scripts/assert-bundle-herdr.mjs');
   const icons = ids.map(id => {
     const svg = readFileSync(join(source, 'icons', `${id}.svg`), 'utf8')
       .replace(/<!--[\s\S]*?-->/g, '')
@@ -92,6 +103,7 @@ function generate(source) {
   writeFileSync(asset('catalog.js'), catalogSource(catalog));
   writeFileSync(asset('LICENSE-LUCIDE.txt'), license);
   writeFileSync(lookFile, look.replace(lookBlock, generatedIds));
+  writeFileSync(bundleFile, bundle.replace(lookBlock, generatedBundleIds));
 }
 
 async function check() {
@@ -106,6 +118,8 @@ async function check() {
   assert.match(readFileSync(asset('LICENSE-LUCIDE.txt'), 'utf8'), /ISC License[\s\S]*The MIT License \(MIT\)/);
   const { SPACE_ICON_IDS: resolverIds } = await import(lookFile.href);
   assert.deepEqual([...resolverIds], ids, 'Resolver IDs differ from the catalog');
+  const { spaceIconIds: bundleIds } = await import(bundleFile.href);
+  assert.deepEqual(bundleIds, ids, 'Bundle allowlist IDs differ from the catalog');
 }
 
 const args = process.argv.slice(2);

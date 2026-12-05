@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import fs from 'node:fs/promises';
+import { chmod, mkdtemp, rm, stat } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createPaneServiceInventory } from '../panes/inventory.js';
+import { createPaneInventoryCache, createPaneServiceInventory } from '../panes/inventory.js';
 import type { MachineChoice, PaneAgentRow, PaneInventoryPage } from '../panes/types.js';
+import { privateDirectory } from '../sessions/registry.js';
 const machine: MachineChoice = { key: 'box-1.invalid', alias: 'box-1.invalid', label: 'box-1.invalid', coreId: 'core-1' as never, machineId: null, state: 'connected' };
 const row: PaneAgentRow = { sessionId: 'session-1' as never, generation: null, name: 'Builder', owner: null, target: null, status: 'working', updatedAt: 17, machineKey: machine.key, unavailableReason: 'not-in-hc', children: [], consoles: [] };
 const page: PaneInventoryPage = { version: 1, rows: [row], next: null, complete: true };
@@ -21,6 +24,46 @@ test('service inventory survives restart and marks a disconnected machine unreac
   expect(await restarted({ ...machine, state: 'disconnected' }, signal)).toMatchObject({ complete: false, stale: true, rows: [{ sessionId: 'session-1', status: 'unreachable', machineKey: machine.key }] });
   expect(readPage).toHaveBeenCalledTimes(1);
   expect(await restarted({ ...machine, coreId: 'replacement-core' as never, state: 'disconnected' }, signal)).toMatchObject({ complete: false, stale: true, rows: [] });
+});
+test('rechecking an existing private directory does not attempt another mkdir', async ({ onTestFinished }) => {
+  const path = await root();
+  const mkdir = vi.spyOn(fs, 'mkdir'); syncBuiltinESMExports();
+  onTestFinished(() => { mkdir.mockRestore(); syncBuiltinESMExports(); });
+  await privateDirectory(path);
+  expect(mkdir.mock.calls.some(([name]) => name === path)).toBe(false);
+});
+test('an unchanged complete inventory refreshes its live time without replacing the private fallback', async () => {
+  const path = await root(), file = join(path, 'remote-agents.json'), signal = new AbortController().signal;
+  let now = 100, current = page;
+  const read = createPaneServiceInventory({ root: path, clock: () => now, readPage: async () => current });
+  await read(machine, signal);
+  const first = await stat(file);
+  now = 200;
+  expect(await read(machine, signal)).toMatchObject({ complete: true, updatedAt: 200 });
+  expect((await stat(file)).ino).toBe(first.ino);
+
+  now = 300; current = { ...page, rows: [{ ...row, name: 'Renamed' }] };
+  await read(machine, signal);
+  const restarted = createPaneServiceInventory({ root: path, clock: () => 400, readPage: async () => { throw new Error('disconnected'); } });
+  expect(await restarted({ ...machine, state: 'disconnected' }, signal)).toMatchObject({ complete: false, updatedAt: 300, rows: [{ name: 'Renamed', status: 'unreachable' }] });
+});
+test('an unsafe fallback path is rechecked on the next sweep, not on every request', async ({ onTestFinished }) => {
+  const path = await root();
+  if (process.platform !== 'win32') await chmod(path, 0o755);
+  // A directory in place of the cache file is unsafe on every supported OS.
+  const file = join(path, 'remote-agents.json');
+  await fs.mkdir(file);
+  const lstat = vi.spyOn(fs, 'lstat'); syncBuiltinESMExports();
+  onTestFinished(() => { lstat.mockRestore(); syncBuiltinESMExports(); });
+  let now = 100;
+  const cache = createPaneInventoryCache(path, () => now);
+  await expect(cache.readCache(machine.key)).rejects.toMatchObject({ code: 'unsafe-pane-cache' });
+  await expect(cache.retainSources(new Set(), () => false)).rejects.toMatchObject({ code: 'unsafe-pane-cache' });
+  expect(lstat.mock.calls.filter(([name]) => name === path)).toHaveLength(1);
+
+  await rm(file, { recursive: true }); await chmod(path, 0o700);
+  now += 5000;
+  expect(await cache.readCache(machine.key)).toBeNull();
 });
 test('service inventory walks 257 projected rows and forwards the selected cancellation signal', async () => {
   const path = await root(), signal = new AbortController().signal;

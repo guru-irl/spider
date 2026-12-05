@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import type { AppClient, HcClient } from '../contracts.js';
+import type { AppClient, HcClient, HcEvent } from '../contracts.js';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -48,8 +48,9 @@ export interface PaneServicePorts<Arrival extends PaneMoveArrival = PaneMoveArri
   agentSessionEnded?(presentation: PanePresentation, terminalEnded: boolean): Promise<boolean>;
   targetFacts(presentations: readonly PanePresentation[], signal: AbortSignal): Promise<Readonly<Record<string, PaneTerminalFacts>>>;
   renewLeases(machine: MachineChoice, signal: AbortSignal): Promise<void>;
+  hasLeaseWork?(): boolean;
   appCapabilities(): Promise<AppPaneCapabilities>;
-  subscribe(changed: () => void): () => void;
+  subscribe(changed: (event: HcEvent) => void): () => void;
   schedule(tick: () => void, ms: number): () => void;
   /** Source-owned operations, including generation and home validation, are injected. */
   dispatch(input: PaneMutation, beforeLaunch: () => Promise<void>, inventory: PrivatePaneInventory): Promise<PaneActionOutcome>;
@@ -85,10 +86,10 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   const renewing = new Map<string, Promise<void>>();
   let renewalSweep: Promise<void> | null = null;
   const abort = new AbortController();
-  const cache = createPaneInventoryCache(ports.root);
+  const cache = createPaneInventoryCache(ports.root, ports.clock);
   const moveSlots = createPaneMoveSlots(ports.root, ports.clock);
   const inventoryOptions = { root: ports.root, readPage: ports.inventory, clock: ports.clock };
-  let readInventory = createPaneServiceInventory(inventoryOptions);
+  let readInventory = createPaneServiceInventory(inventoryOptions, cache);
   const lifecycle: PaneLifecyclePorts = { store: ports.store, hc: ports.hc, app: ports.app, validateTarget: ports.validateTarget, closeSession: ports.closeSession };
   async function live() {
     if (stopped) throw new HerdrError('service-stopped', 'Presentation service stopped');
@@ -141,7 +142,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     if (!ports.sourceSelection) { machines = await ports.machines(); return; }
     const selection = await ports.sourceSelection();
     const keys = new Set(selection.machines.map(machine => machine.key));
-    if (machines.some(machine => !keys.has(machine.key))) readInventory = createPaneServiceInventory(inventoryOptions);
+    if (machines.some(machine => !keys.has(machine.key))) readInventory = createPaneServiceInventory(inventoryOptions, cache);
     machines = selection.machines;
     sourceSelection = selection;
     const includesConsole = (console: PaneConsoleRow) => machines.some(machine => console.target
@@ -243,7 +244,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   function renewLease(machine: MachineChoice): Promise<void> {
     const running = renewing.get(machine.key);
     if (running) return running;
-    if (stopped || machine.state !== 'connected' || ports.clock() - (leaseTicks.get(machine.key) ?? -Infinity) < 5000) return Promise.resolve();
+    if (stopped || ports.hasLeaseWork?.() === false || machine.state !== 'connected' || ports.clock() - (leaseTicks.get(machine.key) ?? -Infinity) < 5000) return Promise.resolve();
     leaseTicks.set(machine.key, ports.clock());
     const work = bounded(signal => ports.renewLeases(machine, signal)).catch(() => {}).finally(() => { renewing.delete(machine.key); });
     renewing.set(machine.key, work);
@@ -430,14 +431,15 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
       })]);
     } finally { clearTimeout(timer); }
   }
-  const unsubscribe = ports.subscribe(() => {
-    if (initialized && (!refreshing || activeRequests)) requestRefresh();
+  const unsubscribe = ports.subscribe(event => {
+    if (event.type !== 'heartbeat' && initialized && (!refreshing || activeRequests)) requestRefresh();
   });
+  // Feed writes, app placement and hub move arrivals need not emit a core event.
   const cancelTimer = ports.schedule(() => {
     if (initialized && !stopped && !refreshing) requestRefresh();
   }, 5000);
   const cancelLeaseTimer = ports.schedule(() => {
-    if (!initialized || stopped || renewalSweep) return;
+    if (!initialized || stopped || renewalSweep || ports.hasLeaseWork?.() === false) return;
     renewalSweep = withHcOperation(async () => {
       const current = await bounded(() => ports.machines());
       await Promise.all(current.map(renewLease));

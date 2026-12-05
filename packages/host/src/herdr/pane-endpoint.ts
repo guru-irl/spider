@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { commandEnv } from '../../../db-core/src/command-env.js';
 import type { CoreIdentity, Generation, Owner, SessionFeed, SessionId } from '../../../herdr/src/contracts.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { operationObservation, withHcOperation } from '../../../herdr/src/client/operation.js';
@@ -29,6 +31,7 @@ export interface PaneSourceInventoryPorts {
   listPresence(): Promise<readonly PresenceRecord[]>;
   listMappings(): Promise<readonly TerminalAssociation[]>;
   probe(pid: number): Promise<ProcessProbe>;
+  probeMany?(pids: readonly number[]): Promise<ReadonlyMap<number, ProcessProbe>>;
   /** Returns only a valid, fresh, source-local feed. */
   readFeed(sessionId: SessionId): Promise<SessionFeed | null>;
   readTerminal(owner: Owner): Promise<PaneTerminalFacts>;
@@ -36,6 +39,41 @@ export interface PaneSourceInventoryPorts {
   readConsoles(owner: Owner, consoleCores?: readonly string[]): Promise<readonly PaneConsoleRow[] | null>;
   readHomeEpoch?(sessionId: SessionId): Promise<number>;
   clock(): number;
+}
+const unknownProcess: ProcessProbe = { kind: 'unknown' };
+function signalProbe(pid: number): ProcessProbe | undefined {
+  try { process.kill(pid, 0); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? { kind: 'absent' } : unknownProcess; }
+}
+/** Darwin's per-PID start identity comes from ps. Observe the selected PIDs in bounded batches. */
+export async function probePaneProcesses(pids: readonly number[]): Promise<ReadonlyMap<number, ProcessProbe>> {
+  const result = new Map<number, ProcessProbe>();
+  const live = pids.filter(pid => {
+    const failed = signalProbe(pid);
+    if (failed) result.set(pid, failed);
+    return failed === undefined;
+  });
+  for (let i = 0; i < live.length; i += 256) {
+    const batch = live.slice(i, i + 256), selected = new Set(batch);
+    const output = await new Promise<string>(resolve => {
+      execFile('ps', ['-p', batch.join(','), '-o', 'pid=', '-o', 'lstart='], {
+        encoding: 'utf8', env: { ...commandEnv(), LC_ALL: 'C', TZ: 'UTC' }, timeout: 1000, maxBuffer: 32768,
+      }, (error, stdout) => resolve(error ? '' : stdout));
+    });
+    for (const line of output.split('\n')) {
+      const match = /^\s*(\d+)\s+(\S.*)\s*$/.exec(line);
+      if (match && selected.has(Number(match[1]))) result.set(Number(match[1]), { kind: 'live', startIdentity: `posix:${match[2].trimEnd()}` });
+    }
+    for (const pid of batch) if (!result.has(pid)) result.set(pid, signalProbe(pid) ?? unknownProcess);
+  }
+  return result;
+}
+async function probePresence(ports: PaneSourceInventoryPorts, records: readonly PresenceRecord[]): Promise<ReadonlyMap<number, ProcessProbe>> {
+  const pids = [...new Set(records.map(record => record.pid))];
+  if (ports.probeMany && pids.length) return ports.probeMany(pids);
+  const result = new Map<number, ProcessProbe>();
+  for (const pid of pids) result.set(pid, await ports.probe(pid));
+  return result;
 }
 function sameCore(owner: Owner, identity: CoreIdentity): boolean {
   return owner.terminal.coreId === identity.coreId && owner.terminal.socket === identity.socket && owner.terminal.sessionNamespace === identity.sessionNamespace;
@@ -62,11 +100,14 @@ export function readPaneSourceInventory(cursor: string | null, ports: PaneSource
 async function buildPaneSourceInventory(cursor: string | null, ports: PaneSourceInventoryPorts, includeConsoles: boolean, snapshot: Awaited<ReturnType<typeof sourceSnapshot>>, consoleCores?: readonly string[]): Promise<PaneInventoryPage> {
   const { identity, presence, mappings } = snapshot;
   let complete = true;
+  const candidates = presence.filter(item => {
+    if (item.kind !== 'top-level' || !item.sessionId) return false;
+    try { paneId(item.sessionId); return true; } catch { complete = false; return false; }
+  });
+  const initial = await probePresence(ports, candidates);
   const live: PresenceRecord[] = [];
-  for (const item of presence) {
-    if (item.kind !== 'top-level' || !item.sessionId) continue;
-    try { paneId(item.sessionId); } catch { complete = false; continue; }
-    const probe = await ports.probe(item.pid);
+  for (const item of candidates) {
+    const probe = initial.get(item.pid) ?? unknownProcess;
     if (probe.kind === 'unknown') { complete = false; continue; }
     if (probe.kind === 'live' && probe.startIdentity === item.startIdentity) live.push(item);
   }
@@ -101,9 +142,11 @@ async function buildPaneSourceInventory(cursor: string | null, ports: PaneSource
       rows.push({ sessionId, generation: owner.generation, name: item.sessionName, owner, target, status: feed.status.effective ?? feed.status.native ?? 'unknown', updatedAt: feed.updatedAt, machineKey: identity.coreId, unavailableReason: null, children: feed.runs.rows.map(run => ({ runId: run.id, name: run.name, status: run.status })), consoles: consoles ?? [] });
     } catch { complete = false; }
   }
+  const bySession = new Map(live.map(record => [record.sessionId, record]));
+  const observations = await probePresence(ports, rows.map(row => bySession.get(row.sessionId)!));
   for (let i = rows.length - 1; i >= 0; i--) {
-    const item = live.find(record => record.sessionId === rows[i].sessionId)!;
-    const current = await ports.probe(item.pid);
+    const item = bySession.get(rows[i].sessionId)!;
+    const current = observations.get(item.pid) ?? unknownProcess;
     if (current.kind !== 'live' || current.startIdentity !== item.startIdentity) { rows.splice(i, 1); complete = false; }
   }
   const currentCore = await ports.identity();

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
 import { registerIntercomSessionNames } from "./intercom-session-names.js";
-import { sessionHistory } from "./session-history.js";
+import { readOrganismTranscript, sessionHistory } from "./session-history.js";
 import { withClickExpansion } from "./message-click-expansion.js";
 import { ROAM_ARRIVAL_MESSAGE_TYPE, roamArrivalRenderer } from "./roam-arrival-card.js";
 import { stripVTControlCharacters } from "node:util";
@@ -1776,7 +1776,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   // Cancel storage maintenance and reviewers before any shutdown learning drain starts.
   pi.on("session_shutdown", async () => { await organism.stopSkillReviews(); });
   if (process.env.PI_SUBAGENT_CHILD !== "1") {
-    registerOrganism(pi, pi, ctx => organism.fromContext(ctx).worker, (phase, error, ctx) => organism.recordSetupFailure(phase, error, ctx), ordinaryWorkAllowed, autoReload.isAutomaticReload);
+    registerOrganism(pi, pi, ctx => organism.fromContext(ctx).worker,
+      (phase, error, ctx) => organism.recordSetupFailure(phase, error, ctx), ordinaryWorkAllowed,
+      autoReload.isAutomaticReload, readOrganismTranscript);
   }
 
   try {

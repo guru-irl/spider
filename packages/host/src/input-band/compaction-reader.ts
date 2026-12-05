@@ -6,6 +6,7 @@ import { coverTranscript, FULLSCREEN_READER_OVERLAY, TabbedReader, type ReaderTa
 import { Lexer, type MarkedToken } from "marked";
 import { blocksToPlain } from "../copy-buttons/plain.js";
 import { modelName } from "../model-name.js";
+import { sessionHistory } from "../session-history.js";
 import { formatAic } from "../usage/aic-display.js";
 import { priceCall, summaryModelRef } from "../usage/price.js";
 import { compactionTokenCount, renderCompactionBars, type CompactionBill } from "./compaction-metrics.js";
@@ -142,7 +143,12 @@ export function registerCompactionReader(pi: Partial<Pick<ExtensionAPI, "registe
     description: "Read the latest compaction summary on this branch",
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui" || !ctx.hasUI) return;
-      const entry = getLatestCompactionEntry(ctx.sessionManager.getBranch());
+      const history = sessionHistory(ctx.sessionManager);
+      const read = history.kind === "stock"
+        ? { kind: "known" as const, value: getLatestCompactionEntry(ctx.sessionManager.getBranch()) }
+        : history.kind === "windowed" ? history.latestCompaction() : history;
+      if (read.kind === "unknown") { ctx.ui.notify("Compaction history is unavailable.", "error"); return; }
+      const entry = read.value;
       if (!entry) { ctx.ui.notify("No compaction on this branch yet.", "info"); return; }
       await openCompactionReader(ctx.ui, { ...entry, model: compactionModel(ctx, entry), bill: compactionBill(entry) });
     },

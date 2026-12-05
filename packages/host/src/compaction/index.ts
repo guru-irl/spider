@@ -26,6 +26,7 @@ import { SUMMARY_SECTION_NAMES, readCompactionConfig } from './config.js';
 import { legacyCompactionPath, legacyCompactionWarning } from './legacy.js';
 import { modelName } from '../model-name.js';
 import { backgroundWarning } from '../warnings/index.js';
+import { sessionHistory } from '../session-history.js';
 
 function warn(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
@@ -109,7 +110,7 @@ function computeFileLists(fileOps: ReturnType<typeof createFileOps>) {
 function computeMainFileLists(
   messages: SummaryMessages,
   preparedFileOps: ReturnType<typeof createFileOps>,
-  branchEntries: SessionEntry[],
+  previous: CompactionEntry | undefined,
   fileListCap: number,
 ) {
   const recent = createFileOps();
@@ -129,11 +130,8 @@ function computeMainFileLists(
       }
     }
   }
-  const previous = branchEntries.findLast((entry) => entry.type === "compaction");
-  const details = previous?.type === "compaction"
-    ? previous.details as { readFiles?: string[]; modifiedFiles?: string[]; source?: unknown } | undefined
-    : undefined;
-  const eligible = previous?.type === "compaction" && (!previous.fromHook || (details?.source === "per-model-compaction" || details?.source === "spider-compaction"));
+  const details = previous?.details as { readFiles?: string[]; modifiedFiles?: string[]; source?: unknown } | undefined;
+  const eligible = previous && (!previous.fromHook || details?.source === "per-model-compaction" || details?.source === "spider-compaction");
   const earlier = eligible && details && (Array.isArray(details.readFiles) || Array.isArray(details.modifiedFiles))
     ? { readFiles: details.readFiles ?? [], modifiedFiles: details.modifiedFiles ?? [] }
     : computeFileLists(preparedFileOps);
@@ -421,7 +419,12 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
         // Projection starts with the latest summary, then its firstKeptEntryId
         // range and the new tail. It also applies context edits and converts
         // custom_message and branch_summary entries using pi's own rules.
-        const projected = buildSessionProjection(ctx.sessionManager.getBranch()).entries;
+        const history = sessionHistory(ctx.sessionManager);
+        const projection = history.kind === "stock"
+          ? { kind: "known" as const, value: buildSessionProjection(ctx.sessionManager.getBranch()) }
+          : history.kind === "windowed" ? history.projection() : history;
+        if (projection.kind === "unknown") throw Error("Session history is unavailable");
+        const projected = projection.value.entries;
         const previous = projected[0]?.sourceEntry;
         const start = previous?.type === "compaction" ? 1 : 0;
         const previousSummary = previous?.type === "compaction" ? previous.summary : undefined;
@@ -501,15 +504,17 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       }
       const { preparation } = event;
       const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
+      const retry = settingsManager.getRetrySettings();
+      const history = sessionHistory(ctx.sessionManager);
+      const previous = history.kind === "stock"
+        ? { kind: "known" as const, value: event.branchEntries.findLast(entry => entry.type === "compaction") }
+        : history.kind === "windowed" ? history.latestCompaction({ event }) : history;
+      if (previous.kind === "unknown") throw Error("Session history is unavailable");
+      const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
       const summary = await summarize(
-        ctx, [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
-        model, Math.max(preparation.settings.reserveTokens, SUMMARY_MIN_RESERVE_TOKENS), event.signal,
-        event.customInstructions, preparation.previousSummary, SUMMARY_THINKING,
-        settingsManager.getRetrySettings(), preparation.fileOps,
-        computeMainFileLists(
-          [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
-          preparation.fileOps, event.branchEntries, config.fileListCap,
-        ),
+        ctx, messages, model, Math.max(preparation.settings.reserveTokens, SUMMARY_MIN_RESERVE_TOKENS), event.signal,
+        event.customInstructions, preparation.previousSummary, SUMMARY_THINKING, retry, preparation.fileOps,
+        computeMainFileLists(messages, preparation.fileOps, previous.value, config.fileListCap),
       );
       const measurements = measureMainSummary(
         summary.summary, formatFileOperations(summary.details.readFiles, summary.details.modifiedFiles),

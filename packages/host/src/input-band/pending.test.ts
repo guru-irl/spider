@@ -226,6 +226,21 @@ it("does not rearrange either list when the fullscreen dock is unknown", () => {
   expect(entries).toEqual(dockEntries);
 });
 
+it("rechecks queue order after the archive layout closes", () => {
+  stop = activate();
+  const { instance, tui, stock, pending, status, dock } = mountedQueue();
+  if (!(tui instanceof TuiAltScreen)) throw Error("Expected fullscreen");
+  tui.setLayoutRoot(new Text("Earlier chat", 0, 0));
+  instance.updatePendingMessagesDisplay();
+  expect(tui.children).toEqual(stock);
+  expect(dock.children.slice(0, 2)).toEqual([pending, status]);
+
+  tui.setLayoutRoot(instance.fullscreenLayoutRoot);
+  instance.updatePendingMessagesDisplay();
+  expect(tui.children.slice(1, 3)).toEqual([status, pending]);
+  expect(dock.children.slice(0, 2)).toEqual([status, pending]);
+});
+
 it("moves a working indicator above the queue with one blank row on each side", () => {
   const { instance, tui } = mountedQueue({ fullscreen: false });
   instance.updatePendingMessagesDisplay(); // Show status first under the new binding.

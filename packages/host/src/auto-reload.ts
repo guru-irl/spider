@@ -2,12 +2,13 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { paths } from "@spider/db-core";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
 import type { InteractiveReloadActivity } from "./reload-activity.js";
+import { sessionHistory, type HistoryCursor } from "./session-history.js";
 
 export interface ReloadActivity extends InteractiveReloadActivity {
   bashRunning(ctx: ExtensionContext): boolean;
@@ -143,6 +144,12 @@ function readBoxTarget(loaded: BoxBundle): ReloadTarget | undefined {
   if (identity) return { key: boxKey(file, identity), identity };
 }
 
+type BashBaseline =
+  | { kind: "stock"; entryIds: Set<string> }
+  | { kind: "windowed"; manager: ExtensionContext["sessionManager"]; cursor: HistoryCursor }
+  | { kind: "unknown" };
+type PendingBash = { command: string; excluded: boolean; baseline: BashBaseline };
+
 export function registerAutoReload(
   pi: ExtensionAPI,
   bundle: LoadedBundle,
@@ -154,18 +161,57 @@ export function registerAutoReload(
 ): { isAutomaticReload: () => boolean; activity: ReloadActivity } {
   let automaticReload = false;
   let promptDepth = 0;
-  const pendingBash: Array<{ command: string; excluded: boolean; previous: Set<string> | null }> = [];
+  let pendingBash: PendingBash[] = [];
   const consumedBashResults = new Set<string>();
   const inspectBash = (ctx: ExtensionContext, consume: boolean): boolean => {
     if (!pendingBash.length) return false;
-    const pending = consume ? pendingBash : pendingBash.slice();
-    const consumed = consume ? consumedBashResults : new Set(consumedBashResults);
-    for (const entry of ctx.sessionManager.getEntries()) {
-      if (entry.type !== "message" || entry.message.role !== "bashExecution" || consumed.has(entry.id)) continue;
-      const message = entry.message;
-      const index = pending.findIndex(item => item.previous !== null && !item.previous.has(entry.id) &&
-        item.command === message.command && item.excluded === !!message.excludeFromContext);
-      if (index >= 0) { pending.splice(index, 1); consumed.add(entry.id); }
+    const manager = ctx.sessionManager;
+    const history = sessionHistory(manager);
+    if (history.kind === "unknown") return true;
+    const pending = pendingBash.slice();
+    const matched = new Set<string>();
+    const inspect = (entries: Iterable<SessionEntry>, afterStart: (item: PendingBash, id: string) => boolean) => {
+      for (const entry of entries) {
+        if (entry.type !== "message" || entry.message.role !== "bashExecution" ||
+            consumedBashResults.has(entry.id) || matched.has(entry.id)) continue;
+        const { command, excludeFromContext } = entry.message;
+        const index = pending.findIndex(item => item.command === command && item.excluded === !!excludeFromContext && afterStart(item, entry.id));
+        if (index >= 0) { pending.splice(index, 1); matched.add(entry.id); }
+      }
+    };
+    if (history.kind === "stock") {
+      inspect(manager.getEntries(), (item, id) => item.baseline.kind === "stock" && !item.baseline.entryIds.has(id));
+    } else {
+      const position = history.position();
+      if (position.kind === "unknown") return true;
+      const starts = new Map<PendingBash, number>();
+      let fromOrdinal = position.value.nextOrdinal;
+      for (const item of pending) {
+        if (item.baseline.kind !== "windowed" || item.baseline.manager !== manager) continue;
+        const { nextOrdinal, lastEntryId } = item.baseline.cursor;
+        if (nextOrdinal >= position.value.nextOrdinal) continue;
+        if (lastEntryId !== undefined) {
+          const tail = history.ordinal(lastEntryId);
+          if (tail.kind === "unknown" || tail.value !== nextOrdinal - 1) continue;
+        }
+        starts.set(item, nextOrdinal);
+        fromOrdinal = Math.min(fromOrdinal, nextOrdinal);
+      }
+      if (starts.size === 0) return true;
+      // A matching entry can be on another branch. Commit nothing until the
+      // entire selected suffix has been read successfully.
+      const read = history.entries({ fromOrdinal, select: [{ type: "message", role: "bashExecution" }] }, rows => inspect(rows, (item, id) => {
+        const start = starts.get(item);
+        if (start === undefined) return false;
+        const ordinal = history.ordinal(id);
+        if (ordinal.kind === "unknown" || ordinal.value === undefined) throw Error("Bash result ordinal is unavailable");
+        return ordinal.value >= start;
+      }));
+      if (read.kind === "unknown") return true;
+    }
+    if (consume) {
+      pendingBash = pending;
+      for (const id of matched) consumedBashResults.add(id);
     }
     return pending.length > 0;
   };
@@ -257,10 +303,18 @@ export function registerAutoReload(
   pi.on("ui_prompt_start", () => { promptDepth++; });
   pi.on("ui_prompt_end", () => { promptDepth = Math.max(0, promptDepth - 1); });
   pi.on("user_bash", (event, ctx) => {
-    let previous: Set<string> | null = null;
-    try { previous = new Set(ctx.sessionManager.getEntries().map(entry => entry.id)); } catch { /* Fail closed if history is unavailable. */ }
+    let baseline: BashBaseline = { kind: "unknown" };
+    const manager = ctx.sessionManager;
+    const history = sessionHistory(manager);
+    if (history.kind === "stock") {
+      try { baseline = { kind: "stock", entryIds: new Set(manager.getEntries().map(entry => entry.id)) }; }
+      catch { /* Fail closed if history is unavailable. */ }
+    } else if (history.kind === "windowed") {
+      const position = history.position();
+      if (position.kind === "known") baseline = { kind: "windowed", manager, cursor: position.value };
+    }
     // Pi emits no completion event. A launch error with no result leaves reload blocked.
-    pendingBash.push({ command: event.command, excluded: event.excludeFromContext, previous });
+    pendingBash.push({ command: event.command, excluded: event.excludeFromContext, baseline });
   });
   pi.on("turn_end", activity);
   pi.on("agent_start", activity);

@@ -21,6 +21,7 @@ import { acquireTransferLease, defaultStagingRoot, openOutgoingStaging, openStag
 import { removeOutgoing, type StoreAdapter } from "./stores";
 import { parseFirstHomeWithheld, type FirstHomeWithheld } from "./first-home-diagnostics";
 import type { MoveSyncOptions, MoveTransportScope, StoreCut } from "./move-store-cuts";
+import { currentRelocateProgress, withinRelocateProgress, type MoveWait } from "./relocate/move-progress";
 
 export interface SyncPorts {
   stagingRoot?: string;
@@ -66,7 +67,7 @@ function outcome(code: 0 | 1 | 2 | 3, reason: string, operationId: string, value
 function discard(file: string): void { if (existsSync(file)) unlinkSync(file); }
 
 type SyncSlots = { active: number; capacity: number };
-type QueuedSync = { machineId?: string; slots: SyncSlots; run(): Promise<void> };
+type QueuedSync = { machineId?: string; slots: SyncSlots; reportWait?(resource: MoveWait | null): void; run(): Promise<void> };
 type SyncAdmission = { background: SyncSlots; machineId?: string } | { background?: never; machineId: string };
 type CatalogQueue = {
   active: number;
@@ -86,8 +87,13 @@ function pumpSyncQueue(key: string, queue: CatalogQueue): void {
       const peerBlocked = machineId !== undefined && blockedPeers.has(machineId);
       // A blocked job keeps its place for this peer only. Other peers can use free slots.
       if (machineId !== undefined) blockedPeers.add(machineId);
-      if (peerBlocked || slots.active >= slots.capacity) { i++; continue; }
+      if (peerBlocked || slots.active >= slots.capacity) {
+        job.reportWait?.(slots.active >= slots.capacity ? "waiting-sync" : "waiting-peer-sync");
+        i++;
+        continue;
+      }
       jobs.splice(i, 1);
+      job.reportWait?.(null);
       slots.active++;
       queue.active++;
       if (machineId !== undefined) queue.activePeers.add(machineId);
@@ -110,8 +116,15 @@ function queueSync<T>(globalDb: Db, work: () => Promise<T>, { background, machin
   }
   const slots = background ?? queue.moveSlots;
   const jobs = background ? queue.background : queue.moves;
+  const observe = background ? undefined : currentRelocateProgress();
+  let waiting: MoveWait | null = null;
+  const reportWait = observe && ((resource: MoveWait | null) => {
+    if (waiting === resource) return;
+    waiting = resource;
+    observe({ kind: "wait", resource });
+  });
   return new Promise<T>((resolve, reject) => {
-    jobs.push({ machineId, slots, run: () => Promise.resolve().then(work).then(resolve, reject) });
+    jobs.push({ machineId, slots, reportWait, run: () => withinRelocateProgress(observe, () => Promise.resolve().then(work).then(resolve, reject)) });
     pumpSyncQueue(key, queue);
   });
 }

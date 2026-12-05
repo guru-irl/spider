@@ -1,10 +1,9 @@
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { unexpectedBootstrapProbe } from "./transport-fixture";
-import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, onTestFinished } from "vitest";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import nodeFs, { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createServer, type Socket } from "node:net";
 import { dirname, join, resolve, sep } from "node:path";
@@ -18,43 +17,6 @@ import { openJournal } from "../journal";
 const HUB = "00000000-0000-4000-8000-000000000001";
 const BOX = "00000000-0000-4000-8000-000000000002";
 const children = new Set<ChildProcessWithoutNullStreams>();
-
-function fixtureFlushes(root: string, fs: Pick<typeof nodeFs, "openSync" | "closeSync" | "fsyncSync">) {
-  const owned = new Set<number>();
-  const { openSync, closeSync, fsyncSync } = fs;
-  const fixtureRoot = resolve(root);
-  return {
-    openSync: ((...args: Parameters<typeof nodeFs.openSync>) => {
-      const fd = openSync(...args);
-      const file = args[0];
-      if (typeof file === "string" && (resolve(file) === fixtureRoot || resolve(file).startsWith(fixtureRoot + sep))) owned.add(fd);
-      return fd;
-    }) as typeof nodeFs.openSync,
-    closeSync: (fd: number) => { owned.delete(fd); closeSync(fd); },
-    fsyncSync: (fd: number) => { if (!owned.has(fd)) fsyncSync(fd); },
-  };
-}
-
-it("skips only flushes on open fixture-owned files", () => {
-  // These paths only reach the fake operations below; no files are created.
-  const root = resolve("fixture-owned");
-  const fs = {
-    openSync: vi.fn().mockReturnValueOnce(7).mockReturnValueOnce(8).mockReturnValueOnce(7),
-    closeSync: vi.fn(),
-    fsyncSync: vi.fn(),
-  };
-  const io = fixtureFlushes(root, fs as unknown as Pick<typeof nodeFs, "openSync" | "closeSync" | "fsyncSync">);
-  const owned = io.openSync(join(root, "file"), "w");
-  const outside = io.openSync(join(`${root}-other`, "file"), "w");
-  io.fsyncSync(owned);
-  expect(fs.fsyncSync).not.toHaveBeenCalled();
-  io.fsyncSync(outside);
-  expect(fs.fsyncSync).toHaveBeenCalledWith(outside);
-  io.closeSync(owned);
-  const reused = io.openSync(join(`${root}-other`, "reused"), "w");
-  io.fsyncSync(reused);
-  expect(fs.fsyncSync).toHaveBeenNthCalledWith(2, reused);
-}, 5000);
 
 let built: string;
 beforeAll(async () => {
@@ -85,6 +47,7 @@ function fixture(identity = BOX, assigned = true, role: "hub" | "box" = "box", e
   migrate(db, "global", { machineId, globalRoot: root });
   if (assigned) db.prepare("UPDATE roam_meta SET store_key='global'").run();
   db.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES ('memory-a','insight','portable',1)").run();
+  // T4 exception: one compile cache per test file; it changes compile time only and is removed with the build directory.
   const env = { ...process.env, HOME: root, SPIDER_GLOBAL_ROOT: root,
     NODE_COMPILE_CACHE: join(built, "compile-cache"), NODE_DISABLE_COMPILE_CACHE: undefined };
   const invoke = (args: string[], input?: Buffer, override: NodeJS.ProcessEnv = {}) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
@@ -94,13 +57,14 @@ function fixture(identity = BOX, assigned = true, role: "hub" | "box" = "box", e
     child.stdout.setEncoding("utf8").on("data", (text: string) => { stdout += text; });
     child.stderr.setEncoding("utf8").on("data", (text: string) => { stderr += text; });
     child.once("error", reject);
-    child.stdin.once("error", reject);
+    child.stdin.on("error", (e) => { if ((e as NodeJS.ErrnoException).code !== "EPIPE") reject(e); });
     child.once("close", (status) => { children.delete(child); resolve({ status, stdout, stderr }); });
     child.stdin.end(input);
   });
   return { root, db, invoke };
 }
 
+// Guards an async helper without a separate child deadline; reintroduced spawnSync fails here.
 it("the packaged agent waits for an explicit release before exiting", async () => {
   const f = fixture();
   const server = createServer();
@@ -145,7 +109,7 @@ it("the packaged agent waits for an explicit release before exiting", async () =
     ready.then((socket) => ({ kind: "ready", socket } as const)),
     result.then((value) => ({ kind: "exited", value } as const)),
   ]);
-  const detail = first.kind === "exited" ? `child exited ${first.value.status}: ${"error" in first.value ? String(first.value.error) : first.value.stderr}` : "";
+  const detail = first.kind === "exited" ? `child exited ${first.value.status}: ${first.value.stderr}` : "";
   expect(first.kind, detail).toBe("ready");
   if (first.kind !== "ready") throw new Error(detail);
   first.socket.end("G");
@@ -187,17 +151,6 @@ it("the packaged agent enables global capture and replays its durable result", a
 
 it("the packaged agent receives verified raw batch chunks from the hub", async () => {
   const f = fixture();
-  // Source setup checks committed bytes, not crash recovery. Keep flushes outside this fixture real.
-  const io = fixtureFlushes(f.root, nodeFs);
-  const restore: Array<() => void> = [];
-  onTestFinished(() => { for (const fn of restore.reverse()) fn(); syncBuiltinESMExports(); });
-  const openSpy = vi.spyOn(nodeFs, "openSync").mockImplementation(io.openSync);
-  restore.push(() => openSpy.mockRestore());
-  const closeSpy = vi.spyOn(nodeFs, "closeSync").mockImplementation(io.closeSync);
-  restore.push(() => closeSpy.mockRestore());
-  const syncSpy = vi.spyOn(nodeFs, "fsyncSync").mockImplementation(io.fsyncSync);
-  restore.push(() => syncSpy.mockRestore());
-  syncBuiltinESMExports();
   const source = join(f.root, "source"), staging = join(f.root, "source-staging");
   const bytes = Buffer.from([0, 255, 10, 128, 1, 2, 3, 4, 5]);
   writeFileSync(source, bytes);

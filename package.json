@@ -71,6 +71,7 @@
     "packages/herdr/assets/picker/mod.json",
     "packages/herdr/assets/picker/NOTICE",
     "packages/herdr/assets/space-icons",
+    "!packages/herdr/assets/space-icons/*.d.ts",
     "packages/herdr/assets/mods/spider/sound.js",
     "packages/herdr/assets/toast/main.js",
     "packages/herdr/assets/toast/main-0.1.18.js",

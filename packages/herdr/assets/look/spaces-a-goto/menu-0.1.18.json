@@ -57,7 +57,7 @@
     "id": "a-menu-space-icon-action",
     "file": "main.js",
     "anchor": "if (it[1] === \"worktree\")",
-    "replacement": "if (it[1] === \"space-icon\") openOverlay({ mod: \"spider-space-icons\", kind: \"popup\", width: 344, height: 396, props: it[2] });\n    else if (it[1] === \"worktree\")"
+    "replacement": "if (it[1] === \"space-icon\") openOverlay({ mod: \"spider-space-icons\", kind: \"popup\", width: 344, height: 396, frame: \"none\", props: { ...it[2], fonts: props()?.fonts } });\n    else if (it[1] === \"worktree\")"
   },
   {
     "id": "a-menu-row-square",

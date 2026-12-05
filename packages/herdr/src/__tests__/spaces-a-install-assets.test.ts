@@ -4,7 +4,9 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { setupHerdr } from '../setup/installer.js';
+import { SPACE_ICON_IDS } from '../../assets/space-icons/catalog.js';
 import { cleanup, fixture } from '../../../host/src/__tests__/herdr-setup-fixture.js';
+import { focusedSetupFixture } from '../../../host/src/__tests__/herdr-setup-focused-fixture.js';
 import { releaseFixture } from '../../../host/src/__tests__/herdr-setup-release-fixture.js';
 import { fingerprint, unresolvedImports } from './spaces-a-install-fixture.js';
 
@@ -14,8 +16,8 @@ vi.mock('node:child_process', async importOriginal => {
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
-test('installs the packaged picker View and manifest with resolvable imports', async () => {
-  const f = await fixture('fake', false, { coreTransport: 'socket' }); await setupHerdr(f.request, f.parts);
+test('installs the pickers with resolvable imports and checks their files in doctor', async () => {
+  const f = await focusedSetupFixture(); await setupHerdr(f.request, f.parts);
   const mods = join(f.h.directories.app, 'mods'), root = join(mods, 'spider-picker');
   const main = await readFile(join(root, 'main.js'), 'utf8');
   expect(main).toContain("from './shared/navigation.js'");
@@ -26,9 +28,27 @@ test('installs the packaged picker View and manifest with resolvable imports', a
   expect(JSON.parse(await readFile(join(root, 'mod.json'), 'utf8'))).toMatchObject({ place: 'none', overlay: { kind: 'popup' } });
   expect(await unresolvedImports(mods, ['main.js', 'model.js', 'shared/navigation.js', 'shared/look.js', 'shared/feed.js', 'spider-children.js'].map(file => join(root, file)))).toEqual([]);
   expect((await stat(join(root, 'config.json'))).mode & 0o777).toBe(0o600);
+  const iconMod = join(mods, 'spider-space-icons');
+  expect((await readdir(mods)).filter(name => name.startsWith('spider-space-icons'))).toEqual(['spider-space-icons']);
+  expect((await readdir(iconMod)).sort()).toEqual(['LICENSE-LUCIDE.txt', 'catalog.js', 'icons', 'main.js', 'mod.json', 'model.js', 'shared']);
+  expect((await readdir(join(iconMod, 'shared'))).sort()).toEqual(['italic.js', 'look.js']);
+  expect((await readdir(join(iconMod, 'icons'))).sort()).toEqual([...SPACE_ICON_IDS].map(id => `${id}.svg`).sort());
+  const sources = join(f.root, 'packages/herdr/assets/space-icons');
+  expect(await readFile(join(iconMod, 'LICENSE-LUCIDE.txt'))).toEqual(await readFile(join(sources, 'LICENSE-LUCIDE.txt')));
+  expect(await readFile(join(iconMod, 'mod.json'))).toEqual(await readFile(join(sources, 'mod.json')));
+  expect(await unresolvedImports(mods, ['main.js', 'model.js', 'catalog.js', 'shared/italic.js', 'shared/look.js'].map(file => join(iconMod, file)))).toEqual([]);
+
   const before = await fingerprint(f.h.directories.app), doctor = await f.ports.doctorParts(f.request);
   expect((await doctor.inspect('mods', f.request)).failures).toEqual([]);
   expect(await fingerprint(f.h.directories.app)).toEqual(before);
+  const icon = join(iconMod, 'icons/rocket.svg');
+  const original = await readFile(join(sources, 'icons/rocket.svg'));
+  expect(await readFile(icon)).toEqual(original);
+  await writeFile(icon, '<svg/>');
+  expect((await doctor.inspect('mods', f.request)).failures).toContainEqual(expect.objectContaining({
+    code: 'installed-artifact-changed', message: expect.stringContaining(icon),
+  }));
+  expect(await readFile(icon, 'utf8')).toBe('<svg/>');
 });
 
 test('doctor verifies native key commands or reports that inspection is unavailable', async () => {
@@ -107,7 +127,7 @@ test.each([
     if (group === 'agent-machine') return `spider-agent-machine-menu/${rest.join('/')}`;
     if (group === 'shared') return `spider-picker/shared/${rest.join('/')}`;
     if (group === 'mods') return `spider-panel/${rest.slice(1).join('/')}`;
-    return `spider-${group === 'spaces' ? 'spaces' : group}/${rest.join('/')}`;
+    return `spider-${group}/${rest.join('/')}`;
   };
   expect(sourceJs.length).toBeGreaterThan(10);
   const moveAssets = ['agents/move-rows.js', 'shared/move-progress.js', 'toast/move-progress.js'];

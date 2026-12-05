@@ -97,7 +97,7 @@ const palette = { chrome: '#161618', foreground: '#ededed', muted: '#b8b8ba', di
   hover: '#262628', selected: '#29292a', raised: '#303031', accent: '#ededed', ansi1: '#ff5555',
   ansi2: '#50fa7b', blocked: '#ffcb6b', working: '#ededed', idle: '#88888b', done: '#88888b', unknown: '#88888b' };
 
-function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; icons?: unknown; hidden?: string[]; published?: boolean; pathFont?: string; italics?: boolean; zoom?: number; localMachineName?: string; machines?: { name: string | null; layout: string }[] } = {}) {
+function renderFixture(version: SpacesAVersion, options: { width?: number; checking?: boolean; spaces?: any[]; icons?: unknown; hidden?: string[]; published?: boolean; pathFont?: string; bodyFont?: string; italics?: boolean; zoom?: number; localMachineName?: string; machines?: { name: string | null; layout: string }[] } = {}) {
   const spaces = options.spaces ?? [
     { ...remoteA, folder: '/fixture/remote', status: null },
     { ...localB, folder: '/fixture/branch-b', status: null },
@@ -139,7 +139,7 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(),
     image: () => element(), svg: (path: string) => element(path),
     Scrollbar: { vertical: () => element() }, ScrollHandle: { new: () => ({ scroll_to_item: (index: number) => scrolls.push(index) }) },
-    props: () => ({ modId: 'spider-spaces', fonts: { paths: options.pathFont }, ...(options.localMachineName ? { localMachineName: options.localMachineName } : {}) }),
+    props: () => ({ modId: 'spider-spaces', fonts: { body: options.bodyFont, paths: options.pathFont }, ...(options.localMachineName ? { localMachineName: options.localMachineName } : {}) }),
     spaces: () => spaces, panes: () => [], machines: listMachines,
     run, openOverlay: (value: unknown) => overlays.push(value), exec: async (...args: unknown[]) => { execCalls.push(args); return { code: 1, stdout: '', stderr: '' }; },
     hc: async (...args: unknown[]) => { hcCalls.push(args); return { code: 0, stdout: '{"machines":[]}', stderr: '' }; },
@@ -272,7 +272,8 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
   });
 
   it(`${version}: drags the correct local ID to the target global index with interleaved remote spaces`, () => {
-    const fixture = renderFixture(version);
+    const fonts = { body: 'Fixture Body', paths: 'Fixture Paths' };
+    const fixture = renderFixture(version, { bodyFont: fonts.body, pathFont: fonts.paths });
     const root = fixture.view.render();
     const source = all(root).find(node => node.id === 'space-s2')!;
     const target = all(root).find(node => node.id === 'space-s1')!;
@@ -281,7 +282,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     target.events['on_mouse_up:left']({}, fixture.cx);
     expect(fixture.commands.filter(([name]) => name === 'space.move')).toEqual([['space.move', { id: 's2', index: 4 }]]);
     target.events['on_mouse_down:right']({}, fixture.cx);
-    expect(fixture.overlays).toContainEqual({ mod: 'menu', kind: 'popup', width: 200, height: 260, props: { tab: 'space', target: { id: 's1' } } });
+    expect(fixture.overlays).toContainEqual({ mod: 'menu', kind: 'popup', width: 200, height: 260, props: { tab: 'space', target: { id: 's1' }, fonts } });
   });
 
   it(`${version}: uses the target's native index instead of its array offset`, () => {
@@ -498,7 +499,9 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spac
 });
 
 it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker without selecting or dragging an expanded space', version => {
-  const fixture = renderFixture(version, { published: true, spaces: [localA, remoteA, localB], icons: { s1: 'rocket', r1: 'database', s2: '../unknown' } });
+  const fonts = { body: 'Fixture Body', paths: 'Fixture Paths' };
+  const fixture = renderFixture(version, { published: true, spaces: [localA, remoteA, localB], bodyFont: fonts.body, pathFont: fonts.paths,
+    icons: { s1: 'rocket', r1: 'database', s2: '../unknown' } });
   const rendered = all(fixture.view.render());
   const paths = (row: RecordedNode) => within(row).flatMap(node => node.svg ?? []);
   for (const [space, expectedIcon] of [[localA, 'rocket'], [remoteA, 'database']] as const) {
@@ -518,8 +521,10 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker witho
   }
   const identities = assignSpaceIdentities(fixture.spaces);
   expect(paths(rendered.find(node => node.id === 'space-s2')!)).toContain(`mods/spider-agents/space-${identities.get('s2')!.shape}.svg`);
-  expect(fixture.overlays).toEqual([localA, remoteA].map(space => ({ mod: 'spider-space-icons', kind: 'popup', width: 344, height: 396,
-    props: { spaceId: space.id, spaceName: space.name, fallbackShape: identities.get(space.id)!.shape } })));
+  expect(fixture.overlays).toEqual([localA, remoteA].map(space => ({ mod: 'spider-space-icons', kind: 'popup', width: 344, height: 396, frame: 'none',
+    props: { spaceId: space.id, spaceName: space.name, fallbackShape: identities.get(space.id)!.shape, fonts } })));
+  rendered.find(node => node.id === 'space-s1')!.events['on_mouse_down:right']({}, fixture.cx);
+  expect(fixture.overlays.at(-1)).toMatchObject({ props: { tab: 'space', target: { id: 's1' }, fonts } });
   expect(fixture.commands.filter(([command]) => command === 'space.move' || command === 'space.select')).toEqual([]);
 });
 

@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { verifiedHerdrFile } from '../herdr/ports.js';
 import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
@@ -70,12 +70,18 @@ test('production rollback reverses only managed parts after unrelated shared edi
   await writeFile(keys, JSON.stringify({ terminal: { 'cmd-shift-o': 'user.original', 'ctrl-x': 'user.keep' } }));
   f.request.overwriteUnownedKeys = true;
   await setupHerdr(f.request, f.parts); await editUnrelated(f);
+  const iconMod = join(f.h.directories.app, 'mods/spider-space-icons');
+  const shared = join(f.h.directories.app, 'shared.json'), icons = { s1: 'rocket' };
+  await writeFile(shared, JSON.stringify({ ...JSON.parse(await readFile(shared, 'utf8')), 'space.icons': icons }));
+  expect((await stat(join(iconMod, 'icons/rocket.svg'))).isFile()).toBe(true);
   const appSettings = join(f.h.directories.app, 'settings.json');
   await writeFile(appSettings, JSON.stringify({ ...JSON.parse(await readFile(appSettings, 'utf8')), zoom: 2 }));
   const global = join(f.h.directories.global, 'config.json');
   await writeFile(global, JSON.stringify({ ...JSON.parse(await readFile(global, 'utf8')), userChoice: 'keep' }));
   const restored = await rollbackHerdr(f.request, f.parts);
   expect(restored).toContain(f.request.config.shellRc);
+  await expect(stat(iconMod)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(JSON.parse(await readFile(shared, 'utf8'))['space.icons']).toEqual(icons);
   expect(await readFile(f.request.config.shellRc, 'utf8')).toBe('export ORIGINAL=kept\nexport USER_CHOICE=kept\n');
   expect(JSON.parse(await readFile(join(f.h.directories.agent, 'settings.json'), 'utf8'))).toEqual({ theme: 'stock', unrelated: 'edited' });
   expect(JSON.parse(await readFile(appSettings, 'utf8'))).toEqual({ zoom: 2, theme: 'stock' });

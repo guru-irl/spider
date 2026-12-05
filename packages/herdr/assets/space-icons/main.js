@@ -43,7 +43,8 @@ export default class SpaceIconPicker extends View {
       current.notify();
     });
     this.input.on('submit', () => this.chooseHighlighted());
-    if (this.checking) return;
+    // Older Herdr releases can omit checking(); only a live popup has an overlay ID.
+    if (this.checking || !this.overlay) return;
     if (!keysBound) {
       // GPUI dispatches Input's caret actions before raw key events. Bind the
       // arrows at Input's depth, but only while this popup is its ancestor.
@@ -123,12 +124,12 @@ export default class SpaceIconPicker extends View {
   }
 
   render() {
-    const t = herdr.theme(), selected = this.matches[this.index];
+    const t = herdr.theme(), selected = this.matches[this.index], body = this.fonts?.body ?? FONT;
     const button = (id, label, color, click) => div().id(id).h(28).px(8).flex_none().flex().items_center().rounded(0)
       .text_size(12).text_color(color).cursor_pointer().hover(style => style.bg(HIGHLIGHT))
       .on_click(click).child(label);
     const root = v_flex().id('space-icon-picker').size_full().px(12).pt(14).pb(14).gap(12).rounded(0)
-      .bg(BG).border_1().border_color(BORDER).font_family(this.fonts?.body ?? FONT).text_size(13)
+      .bg(BG).border_1().border_color(BORDER).font_family(body).text_size(13)
       .key_context(KEY_CONTEXT).on_key_down((event, cx) => {
         if (ARROWS.includes(event.key)) return this.move(event.key, cx);
         if (event.key === 'escape') this.close();
@@ -145,7 +146,7 @@ export default class SpaceIconPicker extends View {
         .child(button('space-icon-esc', 'Esc', t.muted, () => this.close())))
       .child(h_flex().h(36).flex_none().px(9).gap(8).items_center().rounded(0).border_1().border_color(BORDER)
         .child(glyph('mods/spider-chrome/search.svg', 15, t.dim))
-        .child(Input.new(this.input).flex_1().min_w(0).h_full().rounded(0).text_size(13).text_color(t.foreground))
+        .child(Input.new(this.input).flex_1().min_w(0).h_full().rounded(0).font_family(body).font_normal().text_size(13).text_color(t.foreground))
         .child(div().rounded(0).flex_none().text_size(12).text_color(t.muted).child(String(this.matches.length))))
       .child(this.grid(t))
       .child(h_flex().h(42).flex_none().items_center().gap(8).rounded(0)

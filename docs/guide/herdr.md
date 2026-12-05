@@ -470,6 +470,12 @@ The list includes agents from every machine. Use the sort control in the Agents 
 
 When several agents share a tab, each spider session uses its session name, and other agents use their terminal titles.
 
+### Change a space icon
+
+On Herdr 0.1.13, 0.1.16, and 0.1.18, click a space's icon in the expanded sidebar to open the picker without switching spaces. For a local space, you can also right-click the row and choose **Change icon**. In the collapsed sidebar, clicking the icon still switches spaces.
+
+Search the 200 icons by name or tag. Click an icon to save it, or move with the arrow keys and press Enter. Choose **Auto shape** to restore the geometric icon, or press Esc to close without saving. Your choice survives a restart and appears in Spaces, Agents, and **Go to**.
+
 ### Panes
 
 Each tab shares `limits.auxiliaryPanes` auxiliary slots across all its sessions, 2 by default. Spider counts the viewer panes in the app layout, including viewers opened by another session process. Opening an auxiliary view never parks, moves, resizes, or hides your main agent panes.

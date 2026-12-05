@@ -3,7 +3,7 @@ import { createSessionOperations, MOVE_PROGRESS_ELAPSED_MS_LIMIT } from "../relo
 import { isMoveProgress, MOVE_ELAPSED_MS_LIMIT } from "../../../herdr/assets/shared/feed.js";
 import { relocate, type SettledRelocateOutcome } from "../relocate/relocate";
 import type { RelocateId, RelocateRequest, SessionId, StoppedHome } from "../relocate/types";
-import { assertSafeHistories, deferred, destination, ports, request, sessionId, source, state } from "./relocate-fakes";
+import { assertSafeHistories, deferred, destination, placement, ports, request, running, sessionId, source, state } from "./relocate-fakes";
 
 const clock = { now: () => Date.now(), later(ms: number, run: () => void) {
   const timer = setTimeout(run, ms);
@@ -97,11 +97,8 @@ it.each(["success", "refusal", "throw"] as const)("clears the active heartbeat o
     expect(ops.moveProgress()).toMatchObject([{ state: "interrupted", outcome: null }]);
   } else {
     await result;
-    expect(ops.moveProgress()).toMatchObject([{ state: "settled", outcome: ending === "success" ? "relocated" : "failed" }]);
-  }
-  if (ending === "refusal") {
-    expect(ops.moveProgress()).toMatchObject([{ reasonCode: "replication-disabled", moveId: null, availability: { state: "unknown" } }]);
-    expect(JSON.stringify(ops.moveProgress())).not.toContain("private");
+    if (ending === "success") expect(ops.moveProgress()).toMatchObject([{ state: "settled", outcome: "relocated" }]);
+    else expect(ops.moveProgress()).toEqual([]);
   }
   const settled = ops.moveProgress();
   expect(settled.every(isMoveProgress)).toBe(true);
@@ -146,7 +143,9 @@ it("retains only the last 32 settled results, for ten minutes", async () => {
   const ops = fixture();
   for (let i = 0; i < 34; i++) {
     const req: RelocateRequest = { sessionId: `move-test-${i}` as SessionId, destinationMachine: destination };
-    await ops.relocate(req, async () => notAllowed, async () => null);
+    const home = { ...running(), sessionId: req.sessionId, machineId: destination };
+    await ops.relocate(req, async () => ({ ok: true, value: { home, disposition: "already-home", moveId: null,
+      placement: { ...placement(destination), sessionId: req.sessionId }, terminal: "fixture-terminal" } }), async () => home);
   }
   expect(ops.moveProgress()).toHaveLength(32);
   expect(ops.moveProgress().map(row => row.sessionId)).not.toContain("move-test-1");
@@ -181,16 +180,15 @@ it.each([false, true])("publishes entry ahead of work and completion after durab
   expect(events.filter(row => row.kind === "checkpoint").every(row => row.stepStartedAt === undefined)).toBe(true);
   expect(events.every((row, i) => i === 0 || row.revision > events[i - 1].revision)).toBe(true);
   expect(events.find(x => x.effect === "save-install-destination")?.completed).toEqual(refused ? undefined : ["preparing", "stopping", "copying"]);
-  if (refused) expect(ops.moveProgress()).toMatchObject([{ state: "settled", outcome: "failed", phase: "copying",
-    completedPhases: ["preparing", "stopping"], reasonCode: "transfer-failed" }]);
+  if (refused) expect(ops.moveProgress()).toEqual([]);
 });
 
-it("reports a refused activation in startup after the home is committed", async () => {
+it("clears progress after activation is refused without claiming the committed home launched", async () => {
   const ops = fixture(), s = state();
   s.refuse = { effect: `activate-${destination}`, code: "install-failed" };
   const result = await ops.relocate(request, (_mark, publish) => relocate(request, ports(s), undefined, publish), async () => s.home);
   expect(result).toMatchObject({ ok: false, step: "start-destination", home: { machineId: destination, state: "running", epoch: 3 } });
-  expect(ops.moveProgress()).toMatchObject([{ state: "settled", phase: "starting", reasonCode: "install-failed", availability: { state: "unknown" } }]);
+  expect(ops.moveProgress()).toEqual([]);
   expect(s.attempts).not.toContain(`start-${destination}`);
 });
 
@@ -198,17 +196,21 @@ it("keeps committed but unconfirmed startup interrupted, not failed or running",
   const ops = fixture(), s = state();
   s.refuse = { effect: "confirm-destination", code: "start-pending" };
   await ops.relocate(request, (_mark, publish) => relocate(request, ports(s), undefined, publish), async () => s.home);
-  expect(ops.moveProgress()).toMatchObject([{ state: "interrupted", outcome: null, phase: "starting", reasonCode: "start-pending", availability: { state: "unknown" } }]);
+  expect(ops.moveProgress()).toMatchObject([{ state: "interrupted", outcome: null, phase: "starting", reasonCode: "start-pending", elapsedMs: null, availability: { state: "unknown" } }]);
   expect(ops.moveProgress()[0]).not.toHaveProperty("finishedAt");
 });
 
 
-it.each([false, true])("reuses an original admission time only when it is known (restart=%s)", async restarted => {
+it.each([false, true])("starts the same move at zero after a failure (restart=%s)", async restarted => {
   const ops = fixture(), s = state();
   s.failBefore = "install-destination";
-  await ops.relocate(request, (_mark, publish) => relocate(request, ports(s), undefined, publish), async () => s.home);
-  const [first] = ops.moveProgress();
-  expect(first).toMatchObject({ moveId: "v0-move-1", startedAt: 10_000, state: "settled", outcome: "failed" });
+  let firstRequest: string | undefined;
+  await ops.relocate(request, (_mark, publish) => relocate(request, ports(s), undefined, event => {
+    publish(event);
+    if (event.kind === "move") firstRequest = ops.moveProgress()[0].requestId;
+  }), async () => s.home);
+  expect(firstRequest).toBeDefined();
+  expect(ops.moveProgress()).toEqual([]);
   await vi.advanceTimersByTimeAsync(5_000);
   const retry = restarted ? createSessionOperations({ clock, monotonicNow: Date.now, machineLabels }) : ops;
   const observed: ReturnType<typeof retry.moveProgress>[number][] = [];
@@ -216,9 +218,8 @@ it.each([false, true])("reuses an original admission time only when it is known 
     publish(event);
     if (event.kind === "move") observed.push(...retry.moveProgress());
   }), async () => s.home);
-  expect(observed).toMatchObject([{ moveId: first.moveId, state: "active", startedAt: restarted ? null : 10_000,
-    elapsedMs: restarted ? null : 5_000 }]);
-  expect(observed[0].requestId).not.toBe(first.requestId);
+  expect(observed).toMatchObject([{ moveId: "v0-move-1", state: "active", startedAt: 15_000, elapsedMs: 0 }]);
+  expect(observed[0].requestId).not.toBe(firstRequest);
 });
 
 

@@ -519,7 +519,9 @@ export function createRelocateJournal(journal: Journal, hubMachineId: MachineId)
   return {
     async load(moveId) { return load(moveId); },
     async finishRefusal(moveId, refusal) {
-      journal.record(moveId, "done", json({ refusal }));
+      let saved: RelocateCheckpoint | null = null;
+      try { saved = load(moveId); } catch { /* A damaged checkpoint is not proof of success. */ }
+      journal.record(moveId, "done", saved?.result ? json({ result: saved.result }) : json({ refusal }));
     },
     async save(value, timing) {
       const checkpoint = parseCheckpoint(value), plan = checkpoint.plan;

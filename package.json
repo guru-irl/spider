@@ -36,6 +36,8 @@
   "files": [
     "dist",
     "scripts/postinstall.mjs",
+    "scripts/build-synced-folder-writer.mjs",
+    "packages/roam/src/synced-folder/checked-writer.c",
     "scripts/link.mjs",
     "scripts/dev-link.mjs",
     "scripts/link-roam.mjs",
@@ -171,6 +173,7 @@
     "sync:models": "node scripts/sync-copilot-models.mjs",
     "build:herdr": "node scripts/build-herdr.mjs",
     "build:roam": "node scripts/build-roam.mjs",
+    "build:synced-folder-writer": "node scripts/build-synced-folder-writer.mjs",
     "build:intercom": "node scripts/build-intercom.mjs"
   },
   "overrides": {

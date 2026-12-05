@@ -54,7 +54,15 @@ export interface SkillReviewSummary {
   skillReviewReasons?: string[];
   skillCapDropped?: number;
 }
-export interface AppliedSummary extends SkillReviewSummary { memoryStaged: number; todosAdded: number; skillsStaged: number; dropped: number; rejected: number; }
+export interface AppliedSummary extends SkillReviewSummary {
+  memoryStaged: number;
+  todosAdded: number;
+  todosUpdated?: number;
+  todoReviewDropped?: number;
+  skillsStaged: number;
+  dropped: number;
+  rejected: number;
+}
 
 export interface DrainError { phase: string; message: string; }
 /** Counts describe new staged proposals, not approvals or completed user work. */

@@ -134,33 +134,30 @@ export function createSupervisorEvents(databaseFile: string, core: Pick<HcClient
     try { unsubscribe = stream.subscribe(event => { if (event.type !== "heartbeat") listener(); }); }
     catch (error) { stream.dispose(); throw error; }
     const directory = dirname(databaseFile), names = [basename(databaseFile), `${basename(databaseFile)}-wal`];
-    const files = new Map<string, ReturnType<typeof watch>>();
+    // On macOS a file watch can close a descriptor to the DB and drop this process's SQLite locks.
     let closed = false, directoryWatcher: ReturnType<typeof watch> | undefined;
-    function arm(name: string): void {
-      files.get(name)?.close(); files.delete(name);
-      if (closed) return;
-      try {
-        const watcher = watch(join(directory, name), { persistent: false }, event => {
-          if (closed) return;
-          if (event === "rename") arm(name);
-          listener();
-        });
-        files.set(name, watcher);
-        watcher.on("error", () => { if (files.get(name) === watcher) { files.delete(name); watcher.close(); } if (!closed) listener(); });
-      } catch { /* A missing WAL is watched when the directory reports its creation. */ }
-    }
-    for (const name of names) arm(name);
     try {
-      directoryWatcher = watch(directory, { persistent: false }, (event, file) => {
+      const watcher = watch(directory, { persistent: false }, (_event, file) => {
         if (closed) return;
         const name = file?.toString();
-        if (name && !names.includes(name)) return;
-        if (event === "rename" || !name) for (const target of names) arm(target);
-        listener();
+        if (!name || names.includes(name)) listener();
       });
-      directoryWatcher.on("error", () => { directoryWatcher?.close(); if (!closed) listener(); });
+      directoryWatcher = watcher;
+      watcher.on("error", () => {
+        if (directoryWatcher === watcher) { directoryWatcher = undefined; watcher.close(); }
+        if (!closed) listener();
+      });
     } catch { /* The periodic sweep still reconciles if file notifications are unavailable. */ }
-    return () => { closed = true; directoryWatcher?.close(); for (const watcher of files.values()) watcher.close(); unsubscribe(); stream.dispose(); };
+    // The watcher can register at the next poll on macOS, after a commit that
+    // would otherwise never notify us. Re-read once after giving it that turn.
+    const recheck = directoryWatcher && setImmediate(() => { if (!closed && directoryWatcher) listener(); });
+    return () => {
+      if (closed) return;
+      closed = true;
+      clearImmediate(recheck);
+      try { directoryWatcher?.close(); }
+      finally { try { unsubscribe(); } finally { stream.dispose(); } }
+    };
   } };
 }
 

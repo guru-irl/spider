@@ -728,6 +728,17 @@ describe("automatic reload", () => {
     expect(h.getEntries).not.toHaveBeenCalled();
   });
 
+  it("keeps reload blocked when the session manager changes after bash starts", async () => {
+    const h = harness;
+    Object.assign(h.context.sessionManager, windowedHistory(() => h.entries, () => null));
+    await h.emit("user_bash", { command: "echo fixture", excludeFromContext: false });
+    h.context.sessionManager = { ...h.context.sessionManager, ...windowedHistory(() => h.entries, () => null) };
+    h.finishBash("echo fixture");
+    await h.commands.get("spider-reload")!.handler("", h.context);
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.getEntries).not.toHaveBeenCalled();
+  });
+
   it("rejects windowed bash evidence after the captured physical prefix changes", async () => {
     const h = harness;
     h.finishBash("other command");

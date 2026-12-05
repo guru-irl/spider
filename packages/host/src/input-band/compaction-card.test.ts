@@ -38,7 +38,7 @@ beforeEach(() => {
 });
 afterEach(() => { stop?.(); stop = undefined; setKeybindings(oldKeys); });
 
-function activate(currentEntry = entry, config: Record<string, unknown> = {}, branch?: (typeof entry)[], history?: ReturnType<typeof windowedHistory>) {
+function activate(currentEntry = entry, config: Record<string, unknown> = {}, branch?: (typeof entry)[], history?: Partial<ReturnType<typeof windowedHistory>>) {
   const handlers = new Map<string, (event: unknown, ctx: unknown) => void>();
   const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
   const pi = {
@@ -393,6 +393,22 @@ it("reports unreadable compaction history instead of opening a partial reader", 
   clickReader(chat);
   expect(app.overlays).toHaveLength(0);
   expect(app.notices).toEqual(["Compaction history is unavailable.", "Compaction history is unavailable."]);
+});
+
+it("withholds the compaction reader and price for an incomplete history API", async () => {
+  const app = activate(entry, {}, [entry], { getEntryOrdinal: () => undefined });
+  await app.commands.get("compaction")!("", app.ctx);
+  expect(app.overlays).toHaveLength(0);
+  expect(app.notices).toEqual(["Compaction history is unavailable."]);
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message, { messageId: entry.id });
+  mode.addCompactionCostNotice(billing);
+  expect(render(chat)).not.toContain("$0.21");
+  clickReader(chat);
+  expect(app.overlays).toHaveLength(0);
+  expect(app.notices).toEqual(["Compaction history is unavailable.", "Compaction history is unavailable."]);
+  expect(app.getBranch).not.toHaveBeenCalled();
+  expect(app.getEntry).not.toHaveBeenCalled();
 });
 
 const richSummary = [

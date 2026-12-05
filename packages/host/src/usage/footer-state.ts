@@ -1,5 +1,6 @@
+import type { SessionUsageFact } from "../session-history.js";
 import { priceCall } from "./price.js";
-import type { UsageTokens } from "./types.js";
+import type { ModelRef, UsageTokens } from "./types.js";
 
 export type FooterTotals = {
   input: number;
@@ -31,7 +32,16 @@ function tokenCount(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
-/** Callers supply all entries on reset and only the newly persisted suffix on append. */
+interface Charge {
+  usage: UsageTokens;
+  cost: unknown;
+  assistant: boolean;
+  aggregate: boolean;
+  model: ModelRef;
+  at: number;
+}
+
+/** Reset for a new history, then append only its newly committed suffix. */
 export class FooterAccumulator {
   private totals = emptyTotals();
 
@@ -51,40 +61,56 @@ export class FooterAccumulator {
         : assistant || message?.role === "toolResult" ? message : undefined;
       const raw = record(source?.usage);
       if (!raw) continue;
-      const usage = raw as unknown as UsageTokens;
-      // The four buckets already include reasoning and one-hour cache writes.
-      this.totals.input += tokenCount(usage.input);
-      this.totals.output += tokenCount(usage.output);
-      this.totals.cacheRead += tokenCount(usage.cacheRead);
-      this.totals.cacheWrite += tokenCount(usage.cacheWrite);
-      const cost = record(raw.cost)?.total;
-      if (typeof cost === "number" && Number.isFinite(cost)) this.totals.piCost += cost;
-      if (assistant) {
-        const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
-        this.totals.latestCacheHitRate = Number.isFinite(prompt) && prompt > 0
-          && [usage.input, usage.cacheRead, usage.cacheWrite].every(value => Number.isFinite(value) && value >= 0)
-          ? usage.cacheRead / prompt * 100 : null;
-      }
-
-      const aggregate = entry.type === "usage" && entry.kind === "subagent";
-      if (aggregate) this.totals.aggregateEntries++;
-      // Tools and summaries have no public billing-model attribution. Never borrow
-      // a nearby model_change or the currently selected model for their pricing.
+      // Tools and summaries have no public billing-model attribution.
       const attributed = assistant || entry.type === "usage";
-      const provider = attributed ? text(source?.provider) : null;
-      const model = attributed ? text(assistant ? source?.responseModel ?? source?.model : source?.model) : null;
       const entryTime = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
-      const at = Number.isFinite(entryTime) ? entryTime
-        : typeof message?.timestamp === "number" ? message.timestamp : NaN;
-      const price = priceCall({ provider, id: model }, usage, at, { aggregate });
-      if (price.status === "priced") {
-        this.totals.aic += price.aic;
-        this.totals.estimated ||= price.confidence === "estimated";
-      } else {
-        this.totals.unpricedEntries++;
-      }
-      this.totals.estimated ||= aggregate;
+      this.charge({
+        usage: raw as unknown as UsageTokens, cost: record(raw.cost)?.total, assistant,
+        aggregate: entry.type === "usage" && entry.kind === "subagent",
+        model: { provider: attributed ? text(source?.provider) : null,
+          id: attributed ? text(assistant ? source?.responseModel ?? source?.model : source?.model) : null },
+        at: Number.isFinite(entryTime) ? entryTime : typeof message?.timestamp === "number" ? message.timestamp : NaN,
+      });
     }
+  }
+
+  appendUsageFacts(facts: Iterable<SessionUsageFact>): void {
+    for (const fact of facts) {
+      const assistant = fact.source === "assistant";
+      const attributed = assistant || fact.source === "usage";
+      const entryTime = typeof fact.timestamp === "string" ? Date.parse(fact.timestamp) : NaN;
+      this.charge({
+        usage: fact.usage, cost: fact.usage.cost.total, assistant,
+        aggregate: fact.source === "usage" && fact.kind === "subagent",
+        model: { provider: attributed ? text(fact.provider) : null,
+          id: attributed ? text(assistant ? fact.responseModel ?? fact.model : fact.model) : null },
+        at: Number.isFinite(entryTime) ? entryTime : assistant ? fact.messageTimestamp ?? NaN : NaN,
+      });
+    }
+  }
+
+  private charge({ usage, cost, assistant, aggregate, model, at }: Charge): void {
+    // The four buckets already include reasoning and one-hour cache writes.
+    this.totals.input += tokenCount(usage.input);
+    this.totals.output += tokenCount(usage.output);
+    this.totals.cacheRead += tokenCount(usage.cacheRead);
+    this.totals.cacheWrite += tokenCount(usage.cacheWrite);
+    if (typeof cost === "number" && Number.isFinite(cost)) this.totals.piCost += cost;
+    if (assistant) {
+      const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
+      this.totals.latestCacheHitRate = Number.isFinite(prompt) && prompt > 0
+        && [usage.input, usage.cacheRead, usage.cacheWrite].every(value => Number.isFinite(value) && value >= 0)
+        ? usage.cacheRead / prompt * 100 : null;
+    }
+    if (aggregate) this.totals.aggregateEntries++;
+    const price = priceCall(model, usage, at, { aggregate });
+    if (price.status === "priced") {
+      this.totals.aic += price.aic;
+      this.totals.estimated ||= price.confidence === "estimated";
+    } else {
+      this.totals.unpricedEntries++;
+    }
+    this.totals.estimated ||= aggregate;
   }
 
   snapshot(): FooterTotals {

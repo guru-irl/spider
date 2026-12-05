@@ -3,6 +3,10 @@ export * from "./store";
 export * from "./actions";
 export * from "./renderers";
 export * from "./command";
+export { reviewedAddTodo } from "./reviewed-add";
+export type { TodoAddOutcome, TodoReviewer, TodoReviewOptions, TodoReviewRequest } from "./reviewed-add";
+export type { TodoReviewEntry } from "./review-context";
+export type { TodoProposal } from "./review-verdict";
 
 import type { Db } from "@spider/db-core";
 import type { TodoDeps } from "./actions";

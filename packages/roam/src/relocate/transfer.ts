@@ -26,7 +26,7 @@ import { openOutgoingStaging, openStaging, privateDirectory, readPrivate, source
 import { sameManagedHome } from "./home";
 import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
 import { arrivalNoteTarget, errorDiagnostic, json, parseCaptured, parseContextCapture, parseLegacyPlan, parseLegacyPlacement, parseStoreCuts,
-  readArrivalInstall, readLocalArrival, recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove } from "./journal";
+  readArrivalInstall, readLocalArrival, recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove, startupCaptureDigest, transcriptReadyAction } from "./journal";
 import { writeLocalRecord } from "./local-records";
 import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
@@ -34,8 +34,9 @@ import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, box
   moveMachineRole, withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
 import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
+import { verifyStartupArrival } from "./startup-rows";
 import type { ArrivalNote, ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
-  MovingHome, RelocateAdapterOptions, SettledHome, SessionOwner, V0RefusalCode, V0Result } from "./types";
+  MovingHome, RelocateAdapterOptions, SettledHome, SessionOwner, StartupRowsProof, V0RefusalCode, V0Result } from "./types";
 
 export const stagingRoot = (options: RelocateAdapterOptions): string => join(options.root,"roam","staging");
 export function beginLocalMove(plan: LegacyRelocatePlan, options: RelocateAdapterOptions): void {
@@ -330,7 +331,7 @@ export async function stageContextArrival(plan: ContextRelocatePlan, captured: C
   try {
     return await withLocalMovePlacement(plan, "destination", options, 4n * bytes, async () => {
       assertPinnedMoveLinks(plan, "destination", options);
-      const previous = options.journal.read(plan.moveId).find(row => row.action === "relocate-transcript-ready");
+      const previous = options.journal.read(plan.moveId).find(row => row.action === transcriptReadyAction);
       if (previous) { await checkInstalledTranscript(plan, captured, options); return { ok: true, value: undefined }; }
       if (placement.nativeOrigin) {
         // Unlike a new box profile, the original hub transcript directory must already exist.
@@ -351,7 +352,8 @@ export async function stageContextArrival(plan: ContextRelocatePlan, captured: C
           return { kind: "absent" };
         },
       });
-      options.journal.record(plan.moveId, "relocate-transcript-ready", json({ session: { ...staged, file: placement.file } }));
+      options.journal.record(plan.moveId, transcriptReadyAction, json({ session: { ...staged, file: placement.file },
+        ...(plan.startupRows && { capture: startupCaptureDigest(captured), cuts: captured.sourceCuts }) }));
       return { ok: true, value: undefined };
     });
   } catch (error) { return contextFailure(error, "install-failed", "The exact destination transcript could not be installed."); }
@@ -359,7 +361,9 @@ export async function stageContextArrival(plan: ContextRelocatePlan, captured: C
 
 async function checkInstalledTranscript(plan: ContextRelocatePlan, captured: ContextCapturedSession, options: RelocateAdapterOptions) {
   const placement = plan.destinationPlacement;
-  const saved = options.journal.read(plan.moveId).find(row => row.action === "relocate-transcript-ready")?.result.session;
+  const ready = options.journal.read(plan.moveId).find(row => row.action === transcriptReadyAction)?.result;
+  if (plan.startupRows && ready?.capture !== startupCaptureDigest(captured)) throw new Error("The staged startup capture changed");
+  const saved = ready?.session;
   const observed = await inspectSession(placement.file, placement.sessionId, captured.session.leaf, options.limits);
   if (!saved || typeof saved !== "object" || Array.isArray(saved) || saved.sha256 !== observed.sha256 || saved.size !== observed.size ||
       observed.cwd !== placement.cwd || observed.historySha256 !== captured.session.historySha256 || realpathSync(placement.file) !== placement.file)
@@ -367,13 +371,16 @@ async function checkInstalledTranscript(plan: ContextRelocatePlan, captured: Con
   return { ...observed, artifactId: plan.moveId };
 }
 
-/** Read the real committed cursors and origin row, not a transfer receipt or a catalog entry. */
+/** Prove the exact admitted startup rows or the two real contiguous cursors. */
 export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly StoreCut[], options: RelocateAdapterOptions,
-  busyTimeoutMs = 1_000): ArrivalStoreProof {
+  busyTimeoutMs = 1_000, startupRows?: StartupRowsProof): ArrivalStoreProof {
   const placement = plan.destinationPlacement;
   parseStoreCuts(cuts, placement, plan.source.machineId);
   assertPinnedMoveLinks(plan, "destination", options);
   const { links } = contextStoreLinks(placement, options, busyTimeoutMs);
+  const session = { sessionId: placement.sessionId, originMachine: placement.historyMachine };
+  if (plan.startupRows || startupRows) verifyStartupArrival(plan, cuts, startupRows, links, options, busyTimeoutMs);
+  if (startupRows) return { ...session, stores: links, startupRows: { ...startupRows, cuts } };
   const stores = links.map((link, i) => {
     const db = openLinkedStore(options.globalDb, link, file => openDbReadOnly(file, { busyTimeoutMs }));
     try {
@@ -391,7 +398,7 @@ export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly St
       }).deferred();
     } finally { db.close(); }
   });
-  return { stores: [stores[0], stores[1]], sessionId: placement.sessionId, originMachine: placement.historyMachine };
+  return { ...session, stores: [stores[0], stores[1]] };
 }
 
 export function isBusyArrivalRead(error: unknown): boolean {
@@ -399,16 +406,22 @@ export function isBusyArrivalRead(error: unknown): boolean {
   return typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"));
 }
 
-function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, options: RelocateAdapterOptions): void {
+export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, options: RelocateAdapterOptions): void {
   try {
     const { proof } = installed;
-    const observed = verifyArrivalStores(plan, proof.stores.map(store => store.cursor), options, 0);
+    const locators = (value: ArrivalStoreProof) => value.startupRows ? value.stores : value.stores.map(({ cursor: _cursor, ...link }) => link);
+    let observed: ArrivalStoreProof;
+    if (proof.startupRows) {
+      const { cuts, ...startupRows } = proof.startupRows;
+      observed = verifyArrivalStores(plan, cuts, options, 0, startupRows);
+    } else {
+      observed = verifyArrivalStores(plan, proof.stores.map(store => store.cursor), options, 0);
+    }
     // Cursor progress can advance. The files, streams, and origins cannot change.
-    const locators = (value: ArrivalStoreProof) => value.stores.map(({ cursor: _cursor, ...link }) => link);
     if (!isDeepStrictEqual(locators(proof), locators(observed))) throw new Error("Receiving locators changed");
   } catch (error) {
     if (isBusyArrivalRead(error)) throw error;
-    throw new MoveRefusal("home-conflict", "The installed stores, cursor cuts, or session origin no longer match the arrival.");
+    throw new MoveRefusal("home-conflict", "The installed stores, row proof, or session origin no longer match the arrival.");
   }
 }
 
@@ -460,8 +473,10 @@ function createArrivalNote(plan: ContextRelocatePlan, home: SettledHome, leaf: s
 }
 
 export async function installContextArrival(plan: ContextRelocatePlan, captured: ContextCapturedSession, cuts: readonly StoreCut[],
-  home: SettledHome, options: RelocateAdapterOptions): Promise<V0Result<ContextInstalledSession>> {
+  home: SettledHome, options: RelocateAdapterOptions, startupRows?: StartupRowsProof): Promise<V0Result<ContextInstalledSession>> {
   if (!sameManagedHome(home, contextArrivalHome(plan))) return refusal("home-conflict", "The arrival home differs from the authorized plan.");
+  if (startupRows && (startupRows.capture !== startupCaptureDigest(captured) || !isDeepStrictEqual(cuts, captured.sourceCuts)))
+    return refusal("install-failed", "The startup proof differs from the frozen transcript and cuts.");
   const placement = plan.destinationPlacement;
   try {
     return await withLocalMovePlacement(plan, "destination", options, 64n * 1024n,
@@ -481,7 +496,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
         assertContextMoving(plan, options);
         // This is the placement Pi will consume. Roll its publication back if either store cannot be proved.
         writeLocalRecord(options.globalDb, "relocate-managed", placement.sessionId, placement);
-        const proof = verifyArrivalStores(plan, cuts, options);
+        const proof = verifyArrivalStores(plan, cuts, options, 1_000, startupRows);
         recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file, cwd: placement.cwd, home });
         if (home.state === "stopped") {
           const stores = createStorePort(options.config, options.globalDb);

@@ -10,7 +10,7 @@ import { readinessDeadline } from "./local-stop";
 import { decodeManagedHome, sameManagedHome } from "./home";
 import { decodeStopBlocker, type StopMode, type StopObservation } from "./session-stop-types";
 import { captureContextSession, installContextArrival, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
-import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStoreCuts, sessionArtifactForMove } from "./journal";
+import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStartupRowsProof, parseStoreCuts, isStartupDigest, sessionArtifactForMove } from "./journal";
 import type { Operation, Outcome, Peer, Transport } from "../contracts";
 import { artifactId } from "../staging";
 import { errorDiagnostic, object, text } from "./journal";
@@ -23,8 +23,10 @@ import { MoveRefusal, parseLogicalPath, type LogicalPath } from "./logical-path"
 import { admittedBoxPlan, assertBoxHub, authorizeContextDestination, checkMoveSpace, selectBoxDestination, selectBoxSource, withLocalMovePlacement } from "./context-placement";
 import type { MoveTargetRequest } from "./folder-registry";
 import { noteBoxDeparture } from "./box-departure";
+import { finishStartupPages, readStartupPins, receiveStartupOffer, receiveStartupPage, receiveStartupRows } from "./startup-rows";
+import { SCOPED_PAGE_BYTES } from "@spider/db-core/roam/scoped-codec";
 import type { DeparturePriorityIssue } from "./box-departure-priority";
-import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0RefusalCode, V0Result, RelocateAdapterOptions, SessionId, SessionPlacement, RunningHome, SettledHome, StoppedHome } from "./types";
+import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0RefusalCode, V0Result, RelocateAdapterOptions, SessionId, SessionPlacement, RunningHome, SettledHome, StoppedHome, StartupRowsProof } from "./types";
 
 import { v0RefusalCodes } from "./types";
 
@@ -104,9 +106,14 @@ export type RelocateAgentRequest =
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
   | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath}
   | {version:1;kind:"destination";hubMachineId:MachineId;target:MoveTargetRequest}
-  | (ContextPlanRequest & {kind:"authorize"|"stop"|"capture"})
+  | (ContextPlanRequest & {kind:"stop"|"capture"})
+  | (ContextPlanRequest & {kind:"authorize";cuts?:readonly StoreCut[]})
   | (ContextPlanRequest & {kind:"stage-transcript";captured:ContextCapturedSession})
-  | (ContextPlanRequest & {kind:"install";captured:ContextCapturedSession;cuts:readonly StoreCut[];home:SettledHome})
+  | (ContextPlanRequest & {kind:"startup-rows";cuts:readonly StoreCut[];capture:string;frames:unknown})
+  | (ContextPlanRequest & {kind:"startup-rows-begin";cuts:readonly StoreCut[];capture:string;manifest:unknown})
+  | (ContextPlanRequest & {kind:"startup-rows-page";offer:string;index:number;bytes:string})
+  | (ContextPlanRequest & {kind:"startup-rows-finish";offer:string})
+  | (ContextPlanRequest & {kind:"install";captured:ContextCapturedSession;cuts:readonly StoreCut[];home:SettledHome;startupRows?:StartupRowsProof})
   | {version:1;kind:"review-config";sourceMachine:MachineId;home:StoppedHome;generation:string}
   | {version:1;kind:"finalize-arrival";hubMachineId:MachineId;home:SettledHome;placement:SessionPlacement}
   | {version:1;kind:"activate"|"start";home:RunningHome;placement:SessionPlacement}
@@ -138,15 +145,31 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
       fields(r, "version", "kind", "hubMachineId", "target");
       if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
       parseMoveTarget(r.target);break;
-    case "authorize":case "stop":case "capture":case "stage-transcript":case "install": {
-      fields(r,"version","kind","hubMachineId","plan", ...(r.kind === "stage-transcript" ? ["captured"] : r.kind === "install" ? ["captured","cuts","home"] : []));
+    case "authorize":case "stop":case "capture":case "stage-transcript":case "startup-rows":case "install":
+    case "startup-rows-begin":case "startup-rows-page":case "startup-rows-finish": {
       if (!isMachineId(r.hubMachineId)) throw new Error("Invalid move hub");
-      const plan=parseContextPlan(r.plan);
-      if (r.kind === "stage-transcript" || r.kind === "install") parseContextCapture(r.captured,plan);
-      if (r.kind === "install") {
-        if (parseMoveHome(r.home).state!==plan.source.state) throw new Error("Invalid install home");
-        parseStoreCuts(r.cuts,plan.destinationPlacement,plan.source.machineId);
+      const plan = parseContextPlan(r.plan);
+      const startupProof = r.kind === "install" && Object.hasOwn(r, "startupRows");
+      const begin = r.kind === "startup-rows-begin", page = r.kind === "startup-rows-page", finish = r.kind === "startup-rows-finish";
+      const cuts = r.kind === "install" || r.kind === "startup-rows" || begin || r.kind === "authorize" && plan.startupRows;
+      fields(r, "version", "kind", "hubMachineId", "plan", ...(cuts ? ["cuts"] : []),
+        ...(r.kind === "stage-transcript" || r.kind === "install" ? ["captured"] : []), ...(r.kind === "install" ? ["home"] : []),
+        ...(startupProof ? ["startupRows"] : []), ...(r.kind === "startup-rows" ? ["capture", "frames"] : []),
+        ...(begin ? ["capture", "manifest"] : []), ...(page || finish ? ["offer"] : []), ...(page ? ["index", "bytes"] : []));
+      if (r.kind === "stage-transcript" || r.kind === "install") parseContextCapture(r.captured, plan);
+      if (cuts) parseStoreCuts(r.cuts, plan.destinationPlacement, plan.source.machineId);
+      if (r.kind === "install" && parseMoveHome(r.home).state !== plan.source.state) throw new Error("Invalid install home");
+      if (startupProof) {
+        if (!plan.startupRows) throw new Error("Startup proof without negotiation");
+        parseStartupRowsProof(r.startupRows);
       }
+      if (r.kind === "startup-rows" && (plan.startupRows !== 1 || !isStartupDigest(r.capture) || !Array.isArray(r.frames) || r.frames.length !== 2))
+        throw new Error("Invalid startup delivery");
+      if ((begin || page || finish) && plan.startupRows !== 2 || begin && !isStartupDigest(r.capture) ||
+          (page || finish) && !isStartupDigest(r.offer) || page &&
+          (typeof r.index !== "number" || !Number.isSafeInteger(r.index) || r.index < 0 ||
+            typeof r.bytes !== "string" || r.bytes.length > 4 * Math.ceil(SCOPED_PAGE_BYTES / 3)))
+        throw new Error("Invalid startup page request");
       break;
     }
     case "finalize-arrival":
@@ -230,7 +253,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       : refusal("replication-disabled", "The destination box has disabled roaming.", "Run spider roam enable on the destination box, then retry relocate from the Mac."), stopTime?.signal);
   try {
     switch(r.kind) {
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2}};
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1}};
       case "review-config": {
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
           return refusal("invalid-arguments", "Only the enrolled hub can send config review requests to this box.", "Run spider roam start on the Mac.");
@@ -259,17 +282,25 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         assertBoxHub(r.hubMachineId, options);
         return wrap(await createLocalRuntime(options).finalizeArrival(r.home, r.placement));
       });
-      case "authorize":case "stop":case "capture":case "stage-transcript":case "install":return await receive(async () => {
+      case "authorize":case "stop":case "capture":case "stage-transcript":case "startup-rows":case "install":
+      case "startup-rows-begin":case "startup-rows-page":case "startup-rows-finish":return await receive(async () => {
         assertBoxHub(r.hubMachineId, options);
         if ((r.kind === "stop" || r.kind === "capture") && r.plan.source.machineId === options.config.machineId)
           noteBoxDeparture(options.root, r.plan.source.sessionId, r.plan.moveId, priorityIssue);
         switch (r.kind) {
-          case "authorize":return wrap({ ok: true, value: await authorizeContextDestination(r.plan,options) }, "links");
+          case "authorize": {
+            const links = await authorizeContextDestination(r.plan, options);
+            return wrap({ ok: true, value: { links, ...(r.cuts && { startupPins: readStartupPins(r.plan, r.cuts, options) }) } });
+          }
           case "stop":return wrap(await stopContextSource(r.plan, options, undefined, stopTime));
           case "capture":return wrap(await captureContextSession(r.plan,options), "captured");
           case "stage-transcript":return wrap(await stageContextArrival(r.plan,r.captured,options));
+          case "startup-rows":return wrap({ ok: true, value: await receiveStartupRows(r.plan, r.cuts, r.capture, r.frames, options) }, "startupRows");
+          case "startup-rows-begin":return wrap({ ok: true, value: await receiveStartupOffer(r.plan, r.cuts, r.capture, r.manifest, options) });
+          case "startup-rows-page":return wrap({ ok: true, value: await receiveStartupPage(r.plan, r.offer, r.index, r.bytes, options) });
+          case "startup-rows-finish":return wrap({ ok: true, value: await finishStartupPages(r.plan, r.offer, options) }, "startupRows");
           case "install":
-            try { return wrap(await installContextArrival(r.plan,r.captured,r.cuts,r.home,options),"installed"); }
+            try { return wrap(await installContextArrival(r.plan,r.captured,r.cuts,r.home,options,r.startupRows),"installed"); }
             catch (error) {
               if (error instanceof MoveRefusal) throw error;
               return refusal("install-failed", "The staged transcript, receiving store pair or session row did not pass read-back.");

@@ -165,7 +165,7 @@ describe("solid tool title pills", () => {
     const fullHost = { ...host, InteractiveMode };
     stop = installTranscriptBands(fullHost, { inputBand: true, theme: () => theme, iconStyle: () => "text" });
     const restore = installCompactionCard(fullHost, {
-      theme: () => theme, iconStyle: () => "text", model: () => undefined, billing: () => undefined,
+      theme: () => theme, iconStyle: () => "text", describe: () => ({ billing: () => ({ kind: "known", value: undefined }) }),
     });
     try {
       const summary = new CompactionSummaryMessageComponent({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });

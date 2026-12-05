@@ -12,7 +12,8 @@ it("runs the new compaction receipt renderer under the same patch key", async ()
   class Summary extends CompactionSummaryMessageComponent {}
   class Mode extends InteractiveMode {}
   const host = { Box, CustomEditor, Markdown, Spacer, Text, CompactionSummaryMessageComponent: Summary, InteractiveMode: Mode };
-  const options = { theme: () => theme, iconStyle: () => "text" as const, model: () => undefined, billing: () => undefined };
+  const options = { theme: () => theme, iconStyle: () => "text" as const,
+    describe: () => ({ billing: () => ({ kind: "known" as const, value: undefined }) }) };
   let card = new Summary({ role: "compactionSummary", summary: "Summary", tokensBefore: 100, timestamp: 0 });
   const plain = () => card.render(80).map(stripTerminalSequences).join("\n");
   const first = installCompactionCard(host, options);

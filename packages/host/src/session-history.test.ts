@@ -71,6 +71,17 @@ describe("session history adapter", () => {
     expect(loadStock).not.toHaveBeenCalled();
   });
 
+  it("distinguishes an empty branch from a missing indexed checkpoint body", () => {
+    const checkpoint: SessionEntry = { type: "compaction", id: "checkpoint", parentId: null, timestamp: billingTime,
+      firstKeptEntryId: "checkpoint", summary: "Saved checkpoint", tokensBefore: 8 };
+    const manager = windowedHistory(() => [checkpoint], () => null);
+    const history = sessionHistory({ ...manager, getEntry: () => undefined });
+    if (history.kind !== "windowed") throw Error("Expected a complete windowed API");
+    expect(history.latestCompaction()).toEqual({ kind: "known", value: undefined });
+    expect(history.latestCompaction({ event: { branchLeafId: checkpoint.id } })).toEqual({ kind: "unknown" });
+    expect(history.latestCompaction({ event: { branchLeafId: "missing-leaf" } })).toEqual({ kind: "unknown" });
+  });
+
   it("does not publish counts when opening a narrow query fails", () => {
     const manager = windowedHistory(() => [], () => null);
     const history = sessionHistory({ ...manager, iterateHistoryMetadata() { throw Error("stale history snapshot"); } });

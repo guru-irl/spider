@@ -1,4 +1,8 @@
-import type { SessionEntry, SessionMessageEntry } from "@earendil-works/pi-coding-agent";
+import type { CompactionEntry, ExtensionContext, SessionEntry, SessionMessageEntry, SessionProjection } from "@earendil-works/pi-coding-agent";
+
+type HistoryManager = ExtensionContext["sessionManager"];
+// An explicit event, even an invalid one, must never select the live leaf.
+type CompactionSnapshot = { event: unknown };
 
 type MessageRole = SessionMessageEntry["message"]["role"];
 type EntryType = SessionEntry["type"];
@@ -60,6 +64,11 @@ interface WindowedHistory {
   usageDelta(previous?: HistoryCursor): HistoryRead<UsageDelta>;
   ordinal(id: string): HistoryRead<number | undefined>;
   position(): HistoryRead<HistoryCursor>;
+  contextEntries(): HistoryRead<SessionEntry[]>;
+  projection(): HistoryRead<SessionProjection>;
+  compaction(id: string): HistoryRead<CompactionEntry | undefined>;
+  latestCompaction(snapshot?: CompactionSnapshot): HistoryRead<CompactionEntry | undefined>;
+  proseEntries(snapshot?: CompactionSnapshot): HistoryRead<SessionEntry[]>;
 }
 
 // Stock Pi exposes getEntryCount at runtime too. It is a requirement for the
@@ -69,7 +78,7 @@ const narrowMethods = ["getContextBranch", "getBranchSelections", "getSessionAcc
 
 // The installed Pi declarations are intentionally stock. Keep the structural
 // compatibility check and the patched method signatures at this boundary.
-interface NarrowManager {
+interface NarrowManager extends Pick<HistoryManager, "getLeafId" | "getEntry" | "buildContextEntries" | "buildSessionProjection"> {
   getEntryCount(): number;
   getEntryIdAt(ordinal: number): string | undefined;
   getEntryOrdinal(id: string): number | undefined;
@@ -102,6 +111,29 @@ function usageDelta(manager: NarrowManager, previous?: HistoryCursor): UsageDelt
   return { cursor, restart, facts };
 }
 
+function branchScope(manager: NarrowManager, snapshot?: CompactionSnapshot): { leafId: string | null } {
+  const leafId = snapshot ? (snapshot.event as { branchLeafId?: unknown } | undefined)?.branchLeafId : manager.getLeafId();
+  if (leafId !== null && typeof leafId !== "string") throw Error("Invalid history leaf");
+  if (leafId !== null && manager.getEntryOrdinal(leafId) === undefined) throw Error("Missing history leaf");
+  return { leafId };
+}
+
+function readCompaction(manager: NarrowManager, id: string): CompactionEntry | undefined {
+  const entry = manager.getEntry(id);
+  if (entry && entry.id !== id) throw Error("History entry ID does not match");
+  return entry?.type === "compaction" ? entry : undefined;
+}
+
+function latestCompaction(manager: NarrowManager, snapshot?: CompactionSnapshot): CompactionEntry | undefined {
+  const on = branchScope(manager, snapshot);
+  let id: string | undefined;
+  for (const row of manager.iterateHistoryMetadata({ on, select: [{ type: "compaction" }] })) id = row.id;
+  if (id === undefined) return undefined;
+  const entry = readCompaction(manager, id);
+  if (!entry) throw Error("Indexed compaction is unavailable");
+  return entry;
+}
+
 /** Only stock callers may take their original full-history fallback. */
 export function sessionHistory(manager: object): { kind: "stock" } | UnknownHistory | WindowedHistory {
   const support = attempt(() => {
@@ -121,7 +153,20 @@ export function sessionHistory(manager: object): { kind: "stock" } | UnknownHist
     usageDelta: previous => attempt(() => usageDelta(narrow, previous)),
     ordinal: id => attempt(() => narrow.getEntryOrdinal(id)),
     position: () => attempt(() => physicalCursor(narrow)),
+    contextEntries: () => attempt(() => narrow.buildContextEntries()),
+    projection: () => attempt(() => narrow.buildSessionProjection()),
+    compaction: id => attempt(() => readCompaction(narrow, id)),
+    latestCompaction: snapshot => attempt(() => latestCompaction(narrow, snapshot)),
+    proseEntries: snapshot => attempt(() => Array.from(narrow.iterateHistory({ on: branchScope(narrow, snapshot), select: [
+      { type: "message", role: "user" }, { type: "message", role: "assistant" },
+    ] }))),
   };
+}
+
+/** Capture only the selected branch's user and assistant entries, never a window or the file's last leaf. */
+export function readOrganismTranscript(manager: HistoryManager, snapshot?: CompactionSnapshot): { kind: "stock" } | HistoryRead<SessionEntry[]> {
+  const history = sessionHistory(manager);
+  return history.kind === "windowed" ? history.proseEntries(snapshot) : history;
 }
 
 /** The latest matching custom row, in physical order unless a leaf is supplied. */

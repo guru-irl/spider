@@ -5,9 +5,15 @@ export interface TopologyWarning {
   coreId: string;
 }
 
+export type TopologyRefusal = "topology-unavailable" | "box-route-to-hub";
 export type TopologyVerdict =
   | { ok: true; warnings: TopologyWarning[] }
-  | { ok: false; code: "topology-unavailable" | "box-route-to-hub"; warnings: TopologyWarning[]; unmatchedCore?: true };
+  | { ok: false; code: TopologyRefusal; warnings: TopologyWarning[] };
+
+export interface BoxTopologyInventory {
+  readonly coreIds: ReadonlySet<string>;
+  readonly complete: boolean;
+}
 
 // Match the enrolled core identity rules without normalizing IDs for comparison.
 function validCoreId(value: unknown): value is string {
@@ -19,60 +25,45 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/**
- * Check a successful machine-list reply as parsed data, JSON text, or UTF-8 bytes.
- * The caller owns the pinned route, command timeout and refresh schedule. A
- * blocked verdict retains any independently observed other-box warnings.
- */
-export async function checkLinkTopology(input: {
-  hubCoreIds: ReadonlySet<string>;
-  otherEnrolledCoreIds: ReadonlySet<string>;
-  hasUnknownEnrolledCores?: boolean;
-  ownCoreId?: string;
-  readBoxMachines(): Promise<unknown>;
-}): Promise<TopologyVerdict> {
-  let incomplete = input.hubCoreIds.size === 0;
-  for (const id of input.hubCoreIds) if (!validCoreId(id)) incomplete = true;
-  const otherCores = new Set<string>();
-  for (const id of input.otherEnrolledCoreIds) {
-    if (validCoreId(id)) otherCores.add(id);
-    else incomplete = true;
-  }
-
+/** A valid ID is still evidence of a route even if another row is malformed. */
+export function readBoxTopology(raw: unknown): BoxTopologyInventory {
+  const coreIds = new Set<string>();
   let rows: unknown;
   try {
-    let raw = await input.readBoxMachines();
     if (raw instanceof Uint8Array) raw = new TextDecoder("utf-8", { fatal: true }).decode(raw);
     if (typeof raw === "string") raw = JSON.parse(raw);
     rows = record(raw) && Object.hasOwn(raw, "machines") ? raw.machines : undefined;
-  } catch {
-    return { ok: false, code: "topology-unavailable", warnings: [] };
-  }
-  if (!Array.isArray(rows)) return { ok: false, code: "topology-unavailable", warnings: [] };
-
-  let hubRoute = false, unmatchedCore = false;
-  const warnedCores = new Set<string>();
+  } catch { return { coreIds, complete: false }; }
+  if (!Array.isArray(rows)) return { coreIds, complete: false };
+  let complete = true;
   for (let index = 0; index < rows.length; index++) {
-    let id: unknown;
     try {
       const row = rows[index];
-      id = record(row) && Object.hasOwn(row, "id") ? row.id : undefined;
-    } catch {
-      incomplete = true;
-      continue;
-    }
-    if (!validCoreId(id)) {
-      incomplete = true;
-      continue;
-    }
-    if (input.hubCoreIds.has(id)) hubRoute = true;
-    else if (otherCores.has(id)) warnedCores.add(id);
-    else if (input.hasUnknownEnrolledCores && id !== input.ownCoreId) unmatchedCore = true;
+      const id = record(row) && Object.hasOwn(row, "id") ? row.id : undefined;
+      if (validCoreId(id)) coreIds.add(id);
+      else complete = false;
+    } catch { complete = false; }
   }
-  const warnings: TopologyWarning[] = [...warnedCores].sort().map(coreId => ({ code: "box-route-to-box", coreId }));
-  // A known hub route remains the most specific refusal even if another row is incomplete.
+  return { coreIds, complete };
+}
+
+/** Direct routes are decided by the locally inventoried hub IDs alone. */
+export function checkLinkTopology(input: {
+  hubCoreIds: ReadonlySet<string>;
+  otherEnrolledCoreIds: ReadonlySet<string>;
+  inventory: BoxTopologyInventory;
+}): TopologyVerdict {
+  const { hubCoreIds, otherEnrolledCoreIds, inventory } = input;
+  const complete = inventory.complete && hubCoreIds.size > 0 && [...hubCoreIds].every(validCoreId) &&
+    [...otherEnrolledCoreIds].every(validCoreId);
+  let hubRoute = false;
+  const warnedCores: string[] = [];
+  for (const id of inventory.coreIds) {
+    if (hubCoreIds.has(id)) hubRoute = true;
+    else if (otherEnrolledCoreIds.has(id)) warnedCores.push(id);
+  }
+  const warnings: TopologyWarning[] = warnedCores.sort().map(coreId => ({ code: "box-route-to-box", coreId }));
   if (hubRoute) return { ok: false, code: "box-route-to-hub", warnings };
-  if (unmatchedCore) return { ok: false, code: "topology-unavailable", warnings, unmatchedCore: true };
-  if (incomplete) return { ok: false, code: "topology-unavailable", warnings };
+  if (!complete) return { ok: false, code: "topology-unavailable", warnings };
   return { ok: true, warnings };
 }

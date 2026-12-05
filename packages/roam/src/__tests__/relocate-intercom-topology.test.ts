@@ -1,15 +1,15 @@
 import { expect, it } from "vitest";
-import { checkLinkTopology, TOPOLOGY_RECHECK_MS } from "../relocate/intercom-topology";
+import { checkLinkTopology, readBoxTopology, TOPOLOGY_RECHECK_MS } from "../relocate/intercom-topology";
 
 const HUB = "hub-core";
 const OTHER = "other-core";
 const UNRELATED = "unrelated-core";
 
 function machine(id: unknown, state = "connected") {
-  return { id, name: "box", host: "box", session: "default", state, target: "box", temporary: false, version: "0.1.16", via: false };
+  return { id, name: "box.invalid", host: "box.invalid", session: "default", state, target: "box.invalid", temporary: false, version: "0.1.16", via: false };
 }
 function check(reply: unknown, hubCoreId = HUB, otherEnrolledCoreIds: ReadonlySet<string> = new Set([OTHER])) {
-  return checkLinkTopology({ hubCoreIds: new Set([hubCoreId]), otherEnrolledCoreIds, readBoxMachines: async () => reply });
+  return checkLinkTopology({ hubCoreIds: new Set([hubCoreId]), otherEnrolledCoreIds, inventory: readBoxTopology(reply) });
 }
 
 it("missing_core_id_blocks_even_an_unrelated_row", async () => {
@@ -31,9 +31,21 @@ it.each(["connecting", "connected", "needs_login", "needs_update", "unreachable"
   expect(await check({ machines: [machine(OTHER, state)] })).toEqual({ ok: true, warnings: [{ code: "box-route-to-box", coreId: OTHER }] });
 });
 
+it("uses the complete hub ID set even when an unrelated identity is unknown", async () => {
+  const evidence = { hubCoreIds: new Set([HUB, "hub-second", "hub-stopped"]), otherEnrolledCoreIds: new Set([OTHER]),
+    inventory: readBoxTopology({ machines: [machine(UNRELATED), machine(OTHER)] }) };
+  expect(await checkLinkTopology(evidence)).toMatchObject({ ok: true, warnings: [{ code: "box-route-to-box", coreId: OTHER }] });
+});
+
+it("blocks a disconnected route to a stopped hub core", async () => {
+  expect(await checkLinkTopology({ hubCoreIds: new Set([HUB, "hub-stopped"]), otherEnrolledCoreIds: new Set(),
+    inventory: readBoxTopology({ machines: [machine("hub-stopped", "disconnected")] }) }))
+    .toMatchObject({ ok: false, code: "box-route-to-hub", warnings: [] });
+});
+
 it("blocks a route to a second hub core", async () => {
   expect(await checkLinkTopology({ hubCoreIds: new Set([HUB, "hub-second"]), otherEnrolledCoreIds: new Set(),
-    readBoxMachines: async () => ({ machines: [machine("hub-second")] }) }))
+    inventory: readBoxTopology({ machines: [machine("hub-second")] }) }))
     .toEqual({ ok: false, code: "box-route-to-hub", warnings: [] });
 });
 
@@ -114,7 +126,7 @@ it.each([
 });
 
 it("fails closed when no hub IDs are known", async () => {
-  expect(await checkLinkTopology({ hubCoreIds: new Set(), otherEnrolledCoreIds: new Set(), readBoxMachines: async () => ({ machines: [] }) }))
+  expect(await checkLinkTopology({ hubCoreIds: new Set(), otherEnrolledCoreIds: new Set(), inventory: readBoxTopology({ machines: [] }) }))
     .toMatchObject({ ok: false, code: "topology-unavailable" });
 });
 
@@ -155,9 +167,9 @@ it("rejects malformed UTF-8 even inside an otherwise valid JSON string", async (
   expect(await check(malformed)).toMatchObject({ ok: false, code: "topology-unavailable" });
 });
 
-it("fails closed if the inventory command fails", async () => {
-  const result = await checkLinkTopology({ hubCoreIds: new Set([HUB]), otherEnrolledCoreIds: new Set([OTHER]),
-    async readBoxMachines() { throw new Error("command failed"); } });
+it("fails closed when the inventory provided no bytes", () => {
+  const result = checkLinkTopology({ hubCoreIds: new Set([HUB]), otherEnrolledCoreIds: new Set([OTHER]),
+    inventory: readBoxTopology(Buffer.alloc(0)) });
   expect(result).toEqual({ ok: false, code: "topology-unavailable", warnings: [] });
 });
 

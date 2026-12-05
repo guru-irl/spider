@@ -1,16 +1,18 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { testTmpDir } from "@spider/intercom/test-support";
+import { HerdrError } from "@spider/herdr/client/parse";
 import * as broker from "@spider/intercom/broker/roam-link-client";
 import { decodeNegotiatedPoll, encodeNegotiatedReply } from "@spider/intercom/broker/roam-relay-client";
-import { readManagedLinkObservation } from "@spider/intercom/broker/relay-observations";
+import * as observations from "@spider/intercom/broker/relay-observations";
 import { INTERCOM_LINK_FEATURE, type LinkLookup, type LinkResult } from "@spider/intercom/roam-link";
 import { DEFAULT_LIMITS, disabledIntercom, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { startManagedIntercomLinks } from "../relocate/relay-service";
 import * as transport from "../transport";
 import { deferred } from "./relocate-fakes";
 
+const { readManagedLinkObservation } = observations;
 const hubId = "11111111-1111-4111-8111-111111111111";
 const boxId = "22222222-2222-4222-8222-222222222222";
 const clock = { now: Date.now, later: () => () => {} };
@@ -20,7 +22,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubMachineId">> = {}) {
+function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubMachineId">> = {}, failResult = false) {
   const root = mkdtempSync(join(testTmpDir(), "managed-")); roots.push(root);
   const agentDir = join(root, "agent");
   for (const dir of ["herdr", "roam", "agent"]) mkdirSync(join(root, dir), { mode: 0o700 });
@@ -50,6 +52,7 @@ function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubM
     if (poll.result) {
       submitted.push(poll.result);
       resultSubmitted.resolve();
+      if (failResult) throw new HerdrError("cli-timeout", "untrusted fixture diagnostics");
       return encodeNegotiatedReply(poll, { ok: true, submissions: [] });
     }
     if (!submittedLookup) {
@@ -68,8 +71,9 @@ function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubM
   vi.spyOn(transport, "readIntercomHubCoreIds").mockResolvedValue(new Set(["hub-core"]));
   vi.spyOn(transport, "createIntercomLinkTransport").mockReturnValue({
     transport: { exec, resolve: unused, bootstrapProbe: unused, run: unused, read: unused, write: unused },
-    pin: async handle => ({ handle, coreId: "box-core" }), checkPin: async () => true,
-    readBoxMachines: async () => Buffer.from('{"machines":[]}'),
+    readRoutes: async () => new Map([[boxId, { kind: "connected", fence: { localCoreId: "hub-core", coreId: "box-core", namespace: "default" } }]]),
+    pin: async handle => ({ handle, coreId: "box-core" }), checkPin: async () => {},
+    readBoxMachines: async () => ({ kind: "inventory", bytes: Buffer.from('{"machines":[]}') }),
   });
   return { root, peer, agentDir, submitted, resultSubmitted: resultSubmitted.promise };
 }
@@ -95,6 +99,74 @@ it.each([
     expect(service.currentLink(boxId)).toBeNull();
     expect(readManagedLinkObservation(f.root, f.peer, Date.now())).toMatchObject({ state: "down", failure });
   } finally { await service.stop(); }
+});
+
+it("keeps private generation history after a broker instance change and a manager restart", async () => {
+  const f = fixture();
+  const request = vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "ready", brokerInstanceId: "hub-broker" });
+  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  let generation: string | undefined;
+  try {
+    await service.refresh();
+    await f.resultSubmitted;
+    const link = service.currentLink(boxId)!;
+    generation = link.generation;
+    request.mockResolvedValue({ kind: "ready", brokerInstanceId: "replacement-broker" });
+    expect(await service.checkCurrent(link)).toBe(false);
+    expect(readManagedLinkObservation(f.root, f.peer, Date.now())).toMatchObject({ state: "down", failure: "changed" });
+  } finally { await service.stop(); }
+
+  request.mockResolvedValue({ kind: "refused", code: "unsupported" });
+  const restarted = startManagedIntercomLinks(f.root, hubId, clock);
+  try { await restarted.refresh(); } finally { await restarted.stop(); }
+  const file = join(f.root, "roam", "intercom-link-transitions.json");
+  expect(existsSync(file)).toBe(true);
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+  const { records } = JSON.parse(readFileSync(file, "utf8"));
+  expect(records).toContainEqual(expect.objectContaining({ event: "start", peerId: boxId, generation }));
+  expect(records).toContainEqual(expect.objectContaining({ event: "end", peerId: boxId, generation,
+    stage: "hub-broker", failure: "broker-instance-changed" }));
+});
+
+it("records a result-call failure without copying its diagnostics", async ({ onTestFinished }) => {
+  const f = fixture({}, true);
+  vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "ready", brokerInstanceId: "hub-broker" });
+  const publish = observations.writeManagedLinkObservation;
+  const down = deferred();
+  vi.spyOn(observations, "writeManagedLinkObservation").mockImplementation((...args) => {
+    publish(...args);
+    if (args[2].state === "down" && args[2].failure === "poll-timeout") down.resolve();
+  });
+  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  let stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= service.stop();
+  onTestFinished(stop);
+  await down.promise;
+  expect(service.currentLink(boxId)).toBeNull();
+  expect(readManagedLinkObservation(f.root, f.peer, Date.now())).toMatchObject({ state: "down", failure: "poll-timeout" });
+  await stop();
+  const file = join(f.root, "roam", "intercom-link-transitions.json");
+  expect(existsSync(file)).toBe(true);
+  const raw = readFileSync(file, "utf8");
+  expect(raw).not.toContain("untrusted fixture diagnostics");
+  const { records } = JSON.parse(raw);
+  expect(records).toContainEqual(expect.objectContaining({ event: "end", peerId: boxId, stage: "result",
+    failure: "poll-failure", detail: "poll-timeout" }));
+});
+
+it("retains only the last 128 generation transitions", async () => {
+  const f = fixture();
+  const file = join(f.root, "roam", "intercom-link-transitions.json");
+  const prior = Array.from({ length: 128 }, (_, i) => ({ peerId: boxId, event: "start", stage: "poll",
+    generation: `past-${i}`, observedAtMs: i }));
+  writeFileSync(file, JSON.stringify({ version: 1, records: prior }), { mode: 0o600, flag: "wx" });
+  vi.spyOn(broker, "requestLinkBroker").mockResolvedValue({ kind: "refused", code: "unsupported" });
+  const service = startManagedIntercomLinks(f.root, hubId, clock);
+  try { await service.refresh(); } finally { await service.stop(); }
+  const { records } = JSON.parse(readFileSync(file, "utf8"));
+  expect(records).toHaveLength(128);
+  expect(records[0]).toMatchObject({ generation: "past-1" });
+  expect(records.at(-1)).toMatchObject({ event: "refused", generation: null, stage: "hub-broker", failure: "broker-unavailable" });
 });
 
 it("returns a correlated unsupported reply when the hub has no dispatcher", async () => {

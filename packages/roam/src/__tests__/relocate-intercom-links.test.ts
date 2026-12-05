@@ -6,6 +6,8 @@ import { join } from "node:path";
 import * as child from "node:child_process";
 import * as hc from "@spider/herdr/client/hc";
 import * as argvClient from "@spider/herdr/client/argv-client";
+import { HerdrError } from "@spider/herdr/client/parse";
+import type { ManagedLinkStatus } from "@spider/intercom/broker/relay-observations";
 import { createReplica } from "@spider/db-core/testutil";
 import { openDb } from "@spider/db-core";
 import { testTmpDir } from "@spider/intercom/test-support";
@@ -19,7 +21,8 @@ import { openJournal } from "../journal";
 import { revokeMachine } from "../revocation";
 import { createManagedIntercomLinks, type ManagedIntercomPorts } from "../relocate/relay-service";
 import { probeLink } from "../relocate/relay-poll";
-import { createIntercomLinkTransport, readIntercomHubCoreIds } from "../transport";
+import { createIntercomLinkTransport, readIntercomHubCoreIds, type IntercomRouteObservation } from "../transport";
+import { deferred } from "./relocate-fakes";
 
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof child>();
@@ -27,29 +30,64 @@ vi.mock("node:child_process", async importOriginal => {
 });
 
 const hubId = "11111111-1111-4111-8111-111111111111";
-const peer = (name: string): Peer => ({ machineId: name, alias: name, node: "/node", pi: "/pi", cli: "/spider", core: "/hc",
+const peer = (name: string): Peer => ({ machineId: name, alias: `${name}.invalid`, node: "/node", pi: "/pi", cli: "/spider", core: "/hc",
   globalRoot: "/box", agentDir: "/agent" });
-const a = peer("alpha"), b = peer("beta"), c = peer("gamma");
+const a = peer("alpha"), b = peer("beta"), c = peer("gamma"), d = peer("delta");
 const broker = (id: string) => `broker-${id}`;
+const hour = 60 * 60 * 1000;
+const timeout = () => new HerdrError("cli-timeout", "fixture deadline");
+const identityTimeout = () => new HerdrError("identity-command-timeout", "fixture identity deadline");
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 function fixture(peers: Peer[] = [a, b]) {
-  vi.useFakeTimers({ now: 0 });
   const inventory = new Map<string, unknown>();
   const old = new Set<string>();
+  const pinErrors = new Map<string, HerdrError>();
+  const unknownRoutes = new Set<string>(), disconnectedRoutes = new Set<string>();
   const calls: string[] = [];
   const observations: unknown[] = [];
+  const statuses = new Map<string, ManagedLinkStatus>();
+  const transitions: unknown[] = [];
+  const nextDown = new Map<string, () => void>();
   const polls = new Map<string, (code: string) => void>();
-  let publication = peers, localSupported = true;
-  const actualCores = new Map<string, string>();
-  const linkPorts: ManagedIntercomPorts = {
-    hubId, now: Date.now,
+  let now = 0, publication = peers, localSupported = true;
+  const actualCores = new Map<string, string>(), namespaces = new Map<string, string>();
+  const hubCores = new Set(["hub-default", "hub-other-namespace", "hub-stopped"]);
+  const coreId = (id: string) => actualCores.get(id) ?? `core-${id}`;
+  const linkPorts: ManagedIntercomPorts & { transition(event: unknown): void } = {
+    hubId, now: () => now,
     readPeers: () => publication,
-    async readHubCoreIds() { return new Set(["hub-default", "hub-other-namespace"]); },
-    async pin(peer) { return { handle: { ...peer }, coreId: actualCores.get(peer.machineId) ?? `core-${peer.machineId}` }; },
-    async readBoxMachines(pin) { return inventory.get(pin.handle.machineId) ?? { machines: [] }; },
-    async checkPin(pin) { return pin.coreId === (actualCores.get(pin.handle.machineId) ?? `core-${pin.handle.machineId}`); },
+    async readHubCoreIds() { return new Set(hubCores); },
+    async readRoutes(peers) {
+      return new Map(peers.map(({ machineId }): [string, IntercomRouteObservation] => {
+        if (unknownRoutes.has(machineId)) return [machineId, { kind: "unavailable", code: "machine-not-found", coreIds: [], complete: false }];
+        if (disconnectedRoutes.has(machineId)) return [machineId, { kind: "unavailable", code: "machine-disconnected",
+          coreIds: [coreId(machineId)], complete: true }];
+        return [machineId, { kind: "connected", fence: { localCoreId: "hub-default", coreId: coreId(machineId),
+          namespace: namespaces.get(machineId) ?? "default" } }];
+      }));
+    },
+    async pin(peer, _signal, fence) {
+      const denied = pinErrors.get(peer.machineId);
+      if (denied) throw denied;
+      if (fence.coreId !== coreId(peer.machineId) || fence.namespace !== (namespaces.get(peer.machineId) ?? "default"))
+        throw new HerdrError("core-changed", "fixture route changed");
+      return { handle: { ...peer }, coreId: fence.coreId };
+    },
+    async readBoxMachines(peer) {
+      const value = inventory.get(peer.machineId) ?? { machines: [] };
+      if (value instanceof HerdrError && value.code === "cli-timeout") return { kind: "timeout" };
+      if (value instanceof Error) throw value;
+      return { kind: "inventory", bytes: Buffer.from(JSON.stringify(value)) };
+    },
+    async checkPin(pin, _signal, fence) {
+      const id = pin.handle.machineId;
+      if (disconnectedRoutes.has(id)) throw new HerdrError("machine-disconnected", "fixture route disconnected");
+      if (unknownRoutes.has(id)) throw new HerdrError("machine-not-found", "fixture route missing");
+      if (pin.coreId !== coreId(id) || fence.namespace !== (namespaces.get(id) ?? "default"))
+        throw new HerdrError("core-changed", "fixture route changed");
+    },
     async localBroker() { return localSupported ? { kind: "ready", instanceId: broker("hub") } : { kind: "unsupported" }; },
     async probe(pin) {
       const id = pin.handle.machineId;
@@ -65,11 +103,19 @@ function fixture(peers: Peer[] = [a, b]) {
         signal.addEventListener("abort", () => resolve("relay-stopping"), { once: true });
       });
     },
-    observe(peer, status) { observations.push({ id: peer.machineId, ...status }); },
+    observe(peer, status) {
+      observations.push({ id: peer.machineId, ...status });
+      statuses.set(peer.machineId, status);
+      if (status.state === "down") { nextDown.get(peer.machineId)?.(); nextDown.delete(peer.machineId); }
+    },
+    transition(event) { transitions.push(event); },
   };
   const service = createManagedIntercomLinks(linkPorts);
-  return { service, calls, observations, inventory, old, polls, linkPorts,
-    setPeers: (p: Peer[]) => { publication = p; }, useUnsupportedLocalBroker: () => { localSupported = false; }, actualCores };
+  return { service, calls, observations, inventory, old, polls, linkPorts, statuses, transitions, pinErrors, hubCores,
+    unknownRoutes, disconnectedRoutes, namespaces, actualCores,
+    nextDown: (peerId: string) => { const event = deferred(); nextDown.set(peerId, event.resolve); return event.promise; },
+    advance: (ms: number) => { now += ms; },
+    setPeers: (p: Peer[]) => { publication = p; }, useUnsupportedLocalBroker: () => { localSupported = false; } };
 }
 
 it("one new box and one old box negotiate independently", async () => {
@@ -84,35 +130,168 @@ it("one new box and one old box negotiate independently", async () => {
   } finally { await f.service.stop(); }
 });
 
-it("keeps accounted-for boxes linked when one enrolled pin is unavailable", async () => {
+it("keeps an unrelated link up when another identity pin times out", async () => {
   const f = fixture([a, b, c]);
-  const pin = f.linkPorts.pin;
-  f.linkPorts.pin = async (peer, signal) => {
-    if (peer.machineId === c.machineId) throw new Error("offline");
-    return pin(peer, signal);
-  };
-  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  f.inventory.set(a.machineId, { machines: [{ id: "outside-enrollment" }] });
   try {
     await f.service.refresh();
-    expect(f.service.currentLink(a.machineId)).not.toBeNull();
-    expect(f.service.currentLink(b.machineId)).not.toBeNull();
-    expect(f.service.currentLink(c.machineId)).toBeNull();
-    f.inventory.set(a.machineId, { machines: [{ id: "unaccounted-core" }] });
-    await vi.advanceTimersByTimeAsync(5000);
+    const active = f.service.currentLink(a.machineId);
+    expect(active).not.toBeNull();
+    f.pinErrors.set(b.machineId, identityTimeout());
+    f.old.add(c.machineId);
+    f.advance(23 * hour);
     await f.service.refresh();
-    expect(f.service.currentLink(a.machineId)).toBeNull();
-    expect(f.service.currentLink(b.machineId)).not.toBeNull();
-    expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, topologyRefusal: "topology-unavailable" }));
+    expect(f.statuses.get(b.machineId)?.state).toBe("down");
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "up", topologyRefusal: null });
+    expect(f.service.currentLink(a.machineId)).toBe(active);
+    expect(f.calls.filter(call => call === `probe ${a.machineId}`)).toHaveLength(1);
   } finally { await f.service.stop(); }
 });
 
-it("refuses every link when two enrolled pins report the same core ID", async () => {
-  const f = fixture([a, b, c]);
-  f.actualCores.set(a.machineId, "core-beta");
+it("admits a healthy probe while an unrelated identity read is still held", async ({ onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const f = fixture();
+  const pin = f.linkPorts.pin, entered = deferred(), release = deferred();
+  f.linkPorts.pin = async (...args) => {
+    if (args[0].machineId === b.machineId) {
+      entered.resolve();
+      await release.promise;
+      throw identityTimeout();
+    }
+    return pin(...args);
+  };
+  const audit = f.service.refresh();
+  let retry: Promise<void> | undefined, stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= (async () => {
+    release.resolve();
+    try { await Promise.allSettled([audit, ...(retry ? [retry] : [])]); }
+    finally { await f.service.stop(); }
+  })();
+  onTestFinished(stop);
+  try {
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.statuses.get(a.machineId)?.state).toBe("up");
+    expect(f.calls).toContain(`probe ${a.machineId}`);
+    const first = f.service.currentLink(a.machineId);
+    expect(first).not.toBeNull();
+
+    const down = f.nextDown(a.machineId);
+    f.polls.get(a.machineId)!("unreachable");
+    await down;
+    f.advance(5000);
+    retry = f.service.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.statuses.get(a.machineId)?.state).toBe("up");
+    expect(f.service.currentLink(a.machineId)?.generation).not.toBe(first?.generation);
+  } finally { await stop(); }
+});
+
+it("admits the target when its neighbor's identity pin times out but the neighbor's inventory is clear", async () => {
+  const f = fixture();
+  f.pinErrors.set(b.machineId, identityTimeout());
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
   try {
     await f.service.refresh();
-    expect(f.calls).toEqual([]);
-    for (const peer of [a, b, c]) expect(f.service.currentLink(peer.machineId)).toBeNull();
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "up", topologyRefusal: null,
+      warnings: [{ code: "box-route-to-box", coreId: "core-beta" }] });
+    expect(f.service.currentLink(b.machineId)).toBeNull();
+    expect(f.calls.filter(call => call.startsWith("probe "))).toEqual([`probe ${a.machineId}`]);
+  } finally { await f.service.stop(); }
+});
+
+it.each([
+  { name: "unreadable", inventory: timeout(), refusal: "topology-unavailable" },
+  { name: "hub-routed", inventory: { machines: [{ id: "hub-stopped", state: "disconnected" }] }, refusal: "box-route-to-hub" },
+])("a $name neighbor blocks only targets that route to it, even if its identity pin would time out", async ({ inventory, refusal }) => {
+  const f = fixture([a, b, c]);
+  f.pinErrors.set(b.machineId, identityTimeout());
+  f.inventory.set(b.machineId, inventory);
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta", state: "disconnected" }] });
+  try {
+    await f.service.refresh();
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "down", topologyRefusal: refusal,
+      warnings: [{ code: "box-route-to-box", coreId: "core-beta" }] });
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    expect(f.statuses.get(c.machineId)).toMatchObject({ state: "up", topologyRefusal: null });
+    expect(f.calls.filter(call => call.startsWith("probe "))).toEqual([`probe ${c.machineId}`]);
+  } finally { await f.service.stop(); }
+});
+
+it("a newer dependency refusal prevents an admission that is still pinning", async ({ onTestFinished }) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const f = fixture([a, b, c]);
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  f.old.add(c.machineId);
+  const pin = f.linkPorts.pin, entered = deferred(), release = deferred();
+  f.linkPorts.pin = async (...args) => {
+    if (args[0].machineId === a.machineId) { entered.resolve(); await release.promise; }
+    return pin(...args);
+  };
+  const retryDue = f.nextDown(c.machineId);
+  const first = f.service.refresh();
+  let second: Promise<void> | undefined, stopping: Promise<void> | undefined;
+  const stop = () => stopping ??= (async () => {
+    release.resolve();
+    try { await Promise.allSettled([first, ...(second ? [second] : [])]); }
+    finally { await f.service.stop(); }
+  })();
+  onTestFinished(stop);
+  try {
+    await Promise.all([entered.promise, retryDue]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.statuses.get(b.machineId)?.state).toBe("up");
+    const bDown = f.nextDown(b.machineId);
+    f.inventory.set(b.machineId, { machines: [{ id: "hub-other-namespace" }] });
+    f.old.delete(c.machineId);
+    f.advance(5000);
+    second = f.service.refresh();
+    await bDown;
+    release.resolve();
+    await Promise.all([first, second]);
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "down", topologyRefusal: "box-route-to-hub" });
+    expect(f.calls).not.toContain(`probe ${a.machineId}`);
+    expect(f.statuses.get(c.machineId)?.state).toBe("up");
+  } finally { await stop(); }
+});
+
+it("refuses an unclassified edge when some enrolled route IDs are missing", async () => {
+  const f = fixture([a, b, c]);
+  f.unknownRoutes.add(b.machineId);
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  try {
+    await f.service.refresh();
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "down", topologyRefusal: "topology-unavailable" });
+    expect(f.statuses.get(c.machineId)?.state).toBe("up");
+    expect(f.calls.filter(call => call.startsWith("probe "))).toEqual([`probe ${c.machineId}`]);
+  } finally { await f.service.stop(); }
+});
+
+it("does not mistake a known disconnected route for an unrelated edge", async () => {
+  const f = fixture([a, b, c]);
+  f.disconnectedRoutes.add(b.machineId);
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  try {
+    await f.service.refresh();
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "down", topologyRefusal: "topology-unavailable",
+      warnings: [{ code: "box-route-to-box", coreId: "core-beta" }] });
+    expect(f.statuses.get(c.machineId)?.state).toBe("up");
+    expect(f.calls.filter(call => call.startsWith("probe "))).toEqual([`probe ${c.machineId}`]);
+  } finally { await f.service.stop(); }
+});
+
+it("refuses an ambiguous core mapping without blocking a target that does not use it", async () => {
+  const f = fixture([a, b, c, d]);
+  f.actualCores.set(a.machineId, "core-beta");
+  f.inventory.set(d.machineId, { machines: [{ id: "core-beta" }] });
+  try {
+    await f.service.refresh();
+    for (const peer of [a, b, d]) {
+      expect(f.service.currentLink(peer.machineId)).toBeNull();
+      expect(f.statuses.get(peer.machineId)).toMatchObject({ state: "down", topologyRefusal: "topology-unavailable" });
+    }
+    expect(f.statuses.get(c.machineId)?.state).toBe("up");
+    expect(f.calls.filter(call => call.startsWith("probe "))).toEqual([`probe ${c.machineId}`]);
   } finally { await f.service.stop(); }
 });
 
@@ -124,7 +303,7 @@ it("reports a failed local broker check as unreachable", async () => {
     await f.service.refresh();
     expect(f.observations.at(-1)).toMatchObject({ failure: "unreachable" });
     f.linkPorts.localBroker = broker;
-    await vi.advanceTimersByTimeAsync(5000);
+    f.advance(5000);
     await f.service.refresh();
     const link = f.service.currentLink(a.machineId)!;
     expect(link).not.toBeNull();
@@ -177,43 +356,121 @@ it("rejects an active generation on pin change and drops a revoked route without
 
 it("audits before the daily deadline and renews the same healthy generation", async () => {
   const f = fixture([a]);
-  const audit = vi.spyOn(f.linkPorts, "readBoxMachines");
   try {
     await f.service.refresh();
     const link = f.service.currentLink(a.machineId);
     expect(link).not.toBeNull();
-    await vi.advanceTimersByTimeAsync(23 * 60 * 60 * 1000);
+    f.advance(23 * hour);
     await f.service.refresh();
-    expect(audit).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    f.advance(hour);
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).toBe(link);
     expect(f.calls).toEqual([`probe ${a.machineId}`, `poll ${a.machineId}`]);
   } finally { await f.service.stop(); }
 });
 
-it("rechecks on reopening and expires an unrenewed topology proof", async () => {
+it("retains exactly the existing proof after a neighbor topology timeout", async () => {
+  const f = fixture();
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  try {
+    await f.service.refresh();
+    const active = f.service.currentLink(a.machineId)!;
+    expect(active).not.toBeNull();
+    f.inventory.set(b.machineId, timeout());
+    f.pinErrors.set(b.machineId, identityTimeout());
+    f.advance(23 * hour);
+    await f.service.refresh();
+    expect(f.statuses.get(a.machineId)?.state).toBe("up");
+    expect(f.service.currentLink(a.machineId)).toBe(active);
+    f.advance(hour - 1);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBe(active);
+    f.advance(1);
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    await f.service.refresh();
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "down", topologyRefusal: "topology-unavailable" });
+    expect(f.calls.filter(call => call === `probe ${a.machineId}`)).toHaveLength(1);
+  } finally { await f.service.stop(); }
+});
+
+it.each(["core", "namespace", "hub-ID set", "ambiguous mapping", "malformed inventory"])(
+  "does not keep a proof across a changed %s", async changed => {
+    const f = fixture([a, b, c]);
+    f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+    try {
+      await f.service.refresh();
+      expect(f.service.currentLink(a.machineId)).not.toBeNull();
+      f.inventory.set(b.machineId, timeout());
+      switch (changed) {
+        case "core":
+          f.actualCores.set(b.machineId, "replacement-core");
+          f.inventory.set(a.machineId, { machines: [{ id: "replacement-core" }] });
+          break;
+        case "namespace": f.namespaces.set(b.machineId, "replacement"); break;
+        case "hub-ID set": f.hubCores.add("new-local-core"); break;
+        case "ambiguous mapping": f.actualCores.set(c.machineId, "core-beta"); break;
+        case "malformed inventory": f.inventory.set(b.machineId, { machines: [{}] }); break;
+      }
+      f.advance(23 * hour);
+      await f.service.refresh();
+      expect(f.service.currentLink(a.machineId)).toBeNull();
+      expect(f.statuses.get(a.machineId)).toMatchObject({ state: "down", topologyRefusal: "topology-unavailable" });
+      expect(f.calls.filter(call => call === `probe ${a.machineId}`)).toHaveLength(1);
+    } finally { await f.service.stop(); }
+  });
+
+it("does not reuse a timed-out proof to open a new generation after a poll ends", async () => {
+  const f = fixture();
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  try {
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    f.inventory.set(b.machineId, timeout());
+    const down = f.nextDown(a.machineId);
+    f.polls.get(a.machineId)!("unreachable");
+    await down;
+    expect(f.statuses.get(a.machineId)?.state).toBe("down");
+    f.advance(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    expect(f.calls.filter(call => call === `probe ${a.machineId}`)).toHaveLength(1);
+    f.inventory.delete(b.machineId);
+    f.advance(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    expect(f.calls.filter(call => call === `probe ${a.machineId}`)).toHaveLength(2);
+  } finally { await f.service.stop(); }
+});
+
+it("records identity timeout and its generation when an established pin fails", async () => {
   const f = fixture([a]);
   try {
     await f.service.refresh();
-    const before = f.service.currentLink(a.machineId)!;
-    f.polls.get(a.machineId)!("unreachable");
-    await vi.advanceTimersByTimeAsync(5000);
+    const active = f.service.currentLink(a.machineId)!;
+    expect(active).not.toBeNull();
+    f.pinErrors.set(a.machineId, identityTimeout());
+    f.advance(23 * hour);
     await f.service.refresh();
-    const reopened = f.service.currentLink(a.machineId)!;
-    expect(reopened.generation).not.toBe(before.generation);
-    f.inventory.set(a.machineId, { machines: [{ name: "unrelated" }] });
-    await vi.advanceTimersByTimeAsync(23 * 60 * 60 * 1000);
+    expect(f.statuses.get(a.machineId)?.state).toBe("down");
+    expect(f.transitions).toContainEqual(expect.objectContaining({ event: "start", peerId: a.machineId, generation: active.generation }));
+    expect(f.transitions).toContainEqual(expect.objectContaining({ event: "end", peerId: a.machineId, generation: active.generation,
+      stage: "identity", failure: "identity-command-timeout" }));
+  } finally { await f.service.stop(); }
+});
+
+it("records which dependency's topology ended a generation", async () => {
+  const f = fixture();
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  try {
     await f.service.refresh();
-    expect(f.service.currentLink(a.machineId)).toBe(reopened);
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 - 1);
+    const active = f.service.currentLink(a.machineId)!;
+    expect(active).not.toBeNull();
+    f.inventory.set(b.machineId, { machines: [{ id: "hub-other-namespace" }] });
+    f.advance(23 * hour);
     await f.service.refresh();
-    expect(f.service.currentLink(a.machineId)).toBe(reopened);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(f.service.currentLink(a.machineId)).toBeNull();
-    await f.service.refresh();
-    expect(f.service.currentLink(a.machineId)).toBeNull();
-    expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, topologyRefusal: "topology-unavailable" }));
+    expect(f.statuses.get(a.machineId)).toMatchObject({ state: "down", topologyRefusal: "box-route-to-hub" });
+    expect(f.transitions).toContainEqual(expect.objectContaining({ event: "end", peerId: a.machineId, generation: active.generation,
+      stage: "topology", failure: "topology-refusal", dependency: b.machineId }));
   } finally { await f.service.stop(); }
 });
 
@@ -310,31 +567,57 @@ it("inventories a running core while an idle hc client has no Unix socket", asyn
   }
 });
 
-it("reads machine inventory from the route's actual pinned namespace and refuses a different core", async () => {
+it("reads topology in the pinned namespace even when the identity command times out", async () => {
   const signal = new AbortController().signal;
   let remoteCore = "box-core";
   vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, argv) => argv[0] === "server"
     ? { version: "0.1.16", core: { id: "local-core" } }
     : { machines: [{ id: "box-core", name: a.alias, session: "box-namespace", state: "connected" }] });
-  const calls: string[][] = [];
-  const exec = async (_on: string, argv: readonly string[]) => {
-    calls.push([...argv]);
-    if (argv[0] === "cat") return Buffer.from(JSON.stringify({ machineId: a.machineId }));
-    return Buffer.from(JSON.stringify(argv.includes("server")
-      ? { version: "0.1.16", core: { id: remoteCore } } : { machines: [] }));
-  };
-  vi.spyOn(argvClient, "createArgvClient").mockReturnValue({ exec, run: async () => ({ terminal: "unused" }) });
+  vi.spyOn(argvClient, "createArgvClient").mockReturnValue({
+    async exec(_on, argv) {
+      if (argv[0] === "cat") throw timeout();
+      const correctNamespace = argv[1] === "HC_SESSION=box-namespace";
+      return Buffer.from(JSON.stringify(argv.includes("server")
+        ? { version: "0.1.16", core: { id: correctNamespace ? remoteCore : "default-core" } } : { machines: [] }));
+    },
+    async run() { throw new Error("unexpected launch"); },
+  });
   const transport = createIntercomLinkTransport({ binary: "/hc", env: { HC_SOCKET: "/fixture.sock" }, enrolled: [a] });
-  const pin = await transport.pin(a, signal);
-  expect(JSON.parse((await transport.readBoxMachines(pin, signal)).toString())).toEqual({ machines: [] });
-  const prefix = ["/usr/bin/env", "HC_SESSION=box-namespace", "/hc"];
-  expect(calls.slice(1)).toEqual([[...prefix, "server", "status", "--json"], [...prefix, "machine", "ls", "--json"],
-    [...prefix, "server", "status", "--json"]]);
+  const route = (await transport.readRoutes([a], signal)).get(a.machineId);
+  expect(route?.kind).toBe("connected");
+  if (route?.kind !== "connected") throw new Error("fixture route unavailable");
+  await expect(transport.pin(a, signal, route.fence)).rejects.toMatchObject({ code: "identity-command-timeout" });
+  await expect(transport.readBoxMachines(a, signal, route.fence)).resolves.toEqual({ kind: "inventory", bytes: Buffer.from('{"machines":[]}') });
   remoteCore = "unexpected-core";
-  await expect(transport.readBoxMachines(pin, signal)).rejects.toMatchObject({ code: "core-changed" });
-  expect(calls.slice(4)).toEqual([[...prefix, "server", "status", "--json"]]);
+  await expect(transport.readBoxMachines(a, signal, route.fence)).rejects.toMatchObject({ code: "core-changed" });
 });
 
+
+it.each([
+  { name: "namespace changes", namespace: "replacement", state: "connected", error: "core-changed", timedOut: false },
+  { name: "route disconnects after the inventory times out", namespace: "fixture", state: "disconnected", error: "machine-disconnected", timedOut: true },
+])("refuses topology evidence when the $name", async ({ namespace, state, error, timedOut }) => {
+  const signal = new AbortController().signal;
+  let current = { session: "fixture", state: "connected" };
+  vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, argv) => argv[0] === "server"
+    ? { version: "0.1.16", core: { id: "local-core" } }
+    : { machines: [{ id: "box-core", name: a.alias, ...current }] });
+  vi.spyOn(argvClient, "createArgvClient").mockReturnValue({
+    async exec(_on, argv) {
+      if (argv[0] === "cat") return Buffer.from(JSON.stringify({ machineId: a.machineId }));
+      if (argv.includes("server")) return Buffer.from('{"version":"0.1.16","core":{"id":"box-core"}}');
+      current = { session: namespace, state };
+      if (timedOut) throw timeout();
+      return Buffer.from('{"machines":[]}');
+    },
+    async run() { throw new Error("unexpected launch"); },
+  });
+  const transport = createIntercomLinkTransport({ binary: "/hc", env: { HC_SOCKET: "/fixture.sock" }, enrolled: [a] });
+  const route = (await transport.readRoutes([a], signal)).get(a.machineId);
+  expect(route?.kind).toBe("connected");
+  if (route?.kind !== "connected") throw new Error("fixture route unavailable");
+  await expect(transport.readBoxMachines(a, signal, route.fence)).rejects.toMatchObject({ code: error });
+});
 
 const hubConfig: RoamConfig = { enabled: true, role: "hub", machineId: hubId, hubMachineId: hubId, peers: [], discoveryRoots: [],
   coreUnit: "launchd", syncMs: 10000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };

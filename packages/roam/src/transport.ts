@@ -5,7 +5,7 @@ import { posix } from 'node:path';
 import { createArgvClient } from '@spider/herdr/client/argv-client';
 import { invokeCli, machineAliases } from '@spider/herdr/client/hc';
 import type { CliRequestOptions } from '@spider/herdr/client/cli-transport';
-import { HerdrError, object, parseCore, selectedSocket, text } from '@spider/herdr/client/parse';
+import { HerdrError, object, parseCore, parseJson, selectedSocket, text } from '@spider/herdr/client/parse';
 import { identifier } from "@spider/intercom/roam-link";
 import { DEFAULT_LIMITS } from './contracts';
 import { BOOTSTRAP_HOME_SCRIPT, BOOTSTRAP_AGENT_DIRECTORY_SCRIPT, BOOTSTRAP_IDENTITY_SCRIPT, BOOTSTRAP_LEGACY_PAIR_SCRIPT, BOOTSTRAP_SCRIPT, BOOTSTRAP_SETTINGS_SCRIPT } from './bootstrap-script';
@@ -98,11 +98,60 @@ function deadline(value: number): void {
 interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[] }
 const INTERCOM_ROUTE_CHECK_MS = 10_000;
 export interface IntercomRoutePin { handle: Peer; coreId: string }
-interface IntercomRouteTransport {
+export interface IntercomRouteFence {
+  readonly localCoreId: string;
+  readonly coreId: string;
+  readonly namespace: string;
+}
+export function sameIntercomRouteFence(a: IntercomRouteFence, b: IntercomRouteFence): boolean {
+  return a.localCoreId === b.localCoreId && a.coreId === b.coreId && a.namespace === b.namespace;
+}
+export type IntercomRouteObservation =
+  | { kind: 'connected'; fence: IntercomRouteFence }
+  | { kind: 'unavailable'; code: 'machine-not-found' | 'machine-ambiguous' | 'machine-disconnected' | 'invalid-reply'; coreIds: readonly string[]; complete: boolean };
+export type IntercomTopologyRead = { kind: 'inventory'; bytes: Buffer } | { kind: 'timeout' };
+export interface IntercomRouteTransport {
   transport: Transport;
-  pin(peer: Peer, signal: AbortSignal): Promise<IntercomRoutePin>;
-  checkPin(pin: IntercomRoutePin, signal: AbortSignal): Promise<boolean>;
-  readBoxMachines(pin: IntercomRoutePin, signal: AbortSignal): Promise<Buffer>;
+  readRoutes(peers: readonly Peer[], signal: AbortSignal): Promise<ReadonlyMap<string, IntercomRouteObservation>>;
+  pin(peer: Peer, signal: AbortSignal, fence: IntercomRouteFence): Promise<IntercomRoutePin>;
+  checkPin(pin: IntercomRoutePin, signal: AbortSignal, fence: IntercomRouteFence): Promise<void>;
+  readBoxMachines(peer: Peer, signal: AbortSignal, fence: IntercomRouteFence): Promise<IntercomTopologyRead>;
+}
+
+function intercomNamespace(value: unknown): string {
+  if (value === null) return 'default';
+  if (typeof value !== 'string' || !namespace(value)) throw new HerdrError('invalid-reply', 'Invalid remote core namespace');
+  return value;
+}
+function validIntercomCoreId(value: unknown): value is string {
+  return identifier(value, 4096) && value.trim() === value;
+}
+function intercomCommandTimeout(error: unknown): boolean {
+  return error instanceof HerdrError && error.code === 'cli-timeout';
+}
+async function boundedIntercomRead<T>(signal: AbortSignal, read: (active: AbortSignal, remaining: () => number) => Promise<T>): Promise<T> {
+  const end = performance.now() + INTERCOM_ROUTE_CHECK_MS;
+  const budget = AbortSignal.timeout(INTERCOM_ROUTE_CHECK_MS);
+  const active = AbortSignal.any([signal, budget]);
+  const cancelled = () => new HerdrError('cli-aborted', 'Intercom route check cancelled');
+  const timeout = () => new HerdrError('cli-timeout', 'Intercom route check timed out');
+  const remaining = () => {
+    if (signal.aborted) throw cancelled();
+    const ms = Math.floor(end - performance.now());
+    if (budget.aborted || ms <= 0) throw timeout();
+    return ms;
+  };
+  remaining();
+  try {
+    const value = await read(active, remaining);
+    remaining();
+    return value;
+  } catch (error) {
+    if (signal.aborted) throw cancelled();
+    // Do not turn evidence of a changed route or malformed reply into a timeout.
+    if (budget.aborted && error instanceof HerdrError && error.code === 'cli-aborted') throw timeout();
+    throw error;
+  }
 }
 export interface ProvisionTransport {
   transport: Transport;
@@ -361,43 +410,118 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
     },
   };
 
+  async function requireIntercomRoute(peer: Peer, expected: IntercomRouteFence, signal: AbortSignal): Promise<void> {
+    enrollment(peer);
+    const { core, remoteSession } = await observeRoute(binary, env, peer.alias, signal, true);
+    if (!sameIntercomRouteFence(expected, { localCoreId: core.local, coreId: core.remote, namespace: intercomNamespace(remoteSession) }))
+      throw coreChanged();
+    enrollment(peer);
+  }
+
   return {
     transport,
-    async pin(peer, signal) {
-      const handle = await transport.resolve(peer, { signal, timeoutMs: INTERCOM_ROUTE_CHECK_MS });
-      const state = resolved(handle);
-      if (!validCore(state.core)) throw new HerdrError('core-unavailable', 'Cannot verify the intercom route identity');
-      return { handle, coreId: state.core.remote };
+    async readRoutes(peers, signal) {
+      const configured = peers.map(enrollment);
+      return boundedIntercomRead(signal, async (active, remaining) => {
+        const call = (argv: string[]) => invokeCli(binary, argv, env, DEFAULT_LIMITS.replyBytes, undefined,
+          { timeoutMs: remaining(), signal: active });
+        const readLocal = async () => parseCore(await call(['server', 'status', '--json']), env).coreId;
+        const localCoreId = await readLocal();
+        if (!validIntercomCoreId(localCoreId)) throw new HerdrError('invalid-reply', 'Invalid local core identity');
+        const { machines } = object(await call(['machine', 'ls', '--json']));
+        if (!Array.isArray(machines)) throw new HerdrError('invalid-reply', 'Expected a machine list');
+        const byName = new Map<string, Record<string, unknown>[]>();
+        for (const value of machines) {
+          const row = object(value), name = text(row.name);
+          const matches = byName.get(name);
+          if (matches) matches.push(row); else byName.set(name, [row]);
+        }
+        if (await readLocal() !== localCoreId) throw coreChanged();
+        return new Map(configured.map((peer): [string, IntercomRouteObservation] => {
+          enrollment(peer);
+          const matches = byName.get(peer.alias) ?? [];
+          const ids = matches.map(row => row.id).filter(validIntercomCoreId);
+          const coreIds = [...new Set(ids)], complete = ids.length > 0 && ids.length === matches.length;
+          const unavailable = (code: Extract<IntercomRouteObservation, { kind: 'unavailable' }>['code']): [string, IntercomRouteObservation] =>
+            [peer.machineId, { kind: 'unavailable', code, coreIds, complete }];
+          if (matches.length === 0) return unavailable('machine-not-found');
+          if (matches.length > 1) return unavailable('machine-ambiguous');
+          const row = matches[0];
+          if (typeof row.state !== 'string') return unavailable('invalid-reply');
+          if (row.state !== 'connected') return unavailable('machine-disconnected');
+          if (!complete || ids[0] === localCoreId) return unavailable('invalid-reply');
+          let namespace: string;
+          try { namespace = intercomNamespace(row.session); } catch { return unavailable('invalid-reply'); }
+          return [peer.machineId, { kind: 'connected', fence: { localCoreId, coreId: ids[0], namespace } }];
+        }));
+      });
     },
-    async checkPin(pin, signal) {
+    async pin(peer, signal, fence) {
+      const configured = Object.freeze({ ...enrollment(peer) });
+      const { alias } = configured, previous = current.get(alias);
+      const core = { local: fence.localCoreId, remote: fence.coreId };
+      const provisioned = provisionCores.get(alias);
+      let identityCommand = false;
       try {
-        const state = resolved(pin.handle);
-        if (state.core.remote !== pin.coreId) return false;
-        const now = await observe(state.peer.alias, AbortSignal.any([signal, AbortSignal.timeout(INTERCOM_ROUTE_CHECK_MS)]));
-        if (signal.aborted || !sameCore(now.core, state.core) || !now.connected) return false;
-        return resolved(pin.handle) === state;
-      } catch { return false; }
+        const bytes = await boundedIntercomRead(signal, async (active, remaining) => {
+          await requireIntercomRoute(configured, fence, active);
+          if (provisioned && !sameCore(core, provisioned)) throw coreChanged();
+          const timeoutMs = remaining();
+          identityCommand = true;
+          const identity = await client.exec(alias, ['cat', '--', posix.join(configured.globalRoot, 'roam', 'machine.json')],
+            { timeoutMs, maxBytes: DEFAULT_LIMITS.replyBytes, signal: active });
+          remaining();
+          identityCommand = false;
+          await requireIntercomRoute(configured, fence, active);
+          return identity;
+        });
+        const matches = () => { try { return object(parseJson(bytes)).machineId === configured.machineId; } catch { return false; } };
+        if (!matches()) throw new HerdrError('machine-mismatch', 'Cannot verify the enrolled machine identity');
+        // Only a successful UUID read can register a handle that sends work.
+        const existing = current.get(alias);
+        const state = existing && sameCore(existing.core, core) && samePeer(existing.peer, configured)
+          ? existing : { peer: configured, core };
+        if (existing && state !== existing) existing.invalidated = sameCore(existing.core, core) ? 'peer-invalidated' : 'core-changed';
+        current.set(alias, state);
+        handles.set(configured, state);
+        return { handle: configured, coreId: core.remote };
+      } catch (error) {
+        invalidate(alias, previous, error instanceof HerdrError && error.code === 'core-changed' ? 'core-changed' : 'peer-invalidated');
+        if (identityCommand && intercomCommandTimeout(error))
+          throw new HerdrError('identity-command-timeout', 'The enrolled machine identity read timed out');
+        throw error;
+      }
     },
-    async readBoxMachines(pin, signal) {
+    async checkPin(pin, signal, fence) {
       const state = resolved(pin.handle);
-      if (state.core.remote !== pin.coreId) throw coreChanged();
-      return (await bracket({ kind: 'enrolled', peer: state.peer }, state, INTERCOM_ROUTE_CHECK_MS,
-        async (active, remaining, core, remoteSession) => {
-          if (remoteSession !== null && (typeof remoteSession !== 'string' || !namespace(remoteSession)))
-            throw new HerdrError('invalid-reply', 'The pinned route has no usable core namespace');
-          const until = performance.now() + remaining;
-          const call = (argv: readonly string[]) => client.exec(state.peer.alias,
-            ['/usr/bin/env', `HC_SESSION=${remoteSession ?? 'default'}`, state.peer.core, ...argv],
-            { timeoutMs: Math.max(1, Math.floor(until - performance.now())), signal: active, maxBytes: DEFAULT_LIMITS.replyBytes });
-          const requireCore = async () => {
-            const status = await call(['server', 'status', '--json']);
-            if (parseCore(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(status)), env).coreId !== core.remote) throw coreChanged();
-          };
-          await requireCore();
-          const inventory = await call(['machine', 'ls', '--json']);
-          await requireCore();
-          return inventory;
-        }, { signal })).value;
+      if (state.core.local !== fence.localCoreId || state.core.remote !== fence.coreId || pin.coreId !== fence.coreId) throw coreChanged();
+      await boundedIntercomRead(signal, active => requireIntercomRoute(state.peer, fence, active));
+      if (resolved(pin.handle) !== state) throw invalidHandle(state);
+    },
+    async readBoxMachines(peer, signal, fence) {
+      const configured = Object.freeze({ ...enrollment(peer) });
+      await boundedIntercomRead(signal, active => requireIntercomRoute(configured, fence, active));
+      let receivedInventory = false;
+      const read = await boundedIntercomRead(signal, async (active, remaining) => {
+        const call = (argv: readonly string[]) => client.exec(configured.alias,
+          ['/usr/bin/env', `HC_SESSION=${fence.namespace}`, configured.core, ...argv],
+          { timeoutMs: remaining(), signal: active, maxBytes: DEFAULT_LIMITS.replyBytes });
+        const requireCore = async () => {
+          const status = await call(['server', 'status', '--json']);
+          if (parseCore(parseJson(status), env).coreId !== fence.coreId) throw coreChanged();
+        };
+        await requireCore();
+        const bytes = await call(['machine', 'ls', '--json']);
+        receivedInventory = true;
+        await requireCore();
+        return bytes;
+      }).then(bytes => ({ ok: true as const, bytes }), error => ({ ok: false as const, error }));
+      // A fresh local fence is required even on timeout. A locally unverified
+      // route or a returned but unfenced inventory cannot retain an old proof.
+      await boundedIntercomRead(signal, active => requireIntercomRoute(configured, fence, active));
+      if (read.ok) return { kind: 'inventory', bytes: read.bytes };
+      if (!receivedInventory && intercomCommandTimeout(read.error)) return { kind: 'timeout' };
+      throw read.error;
     },
     async pinIntercomPeer(peer) {
       const handle = await transport.resolve(peer), state = resolved(handle);
@@ -730,7 +854,7 @@ export function createTransport(options: TransportOptions): Transport {
   return transportPorts(options).transport;
 }
 
-/** Read-only identity and inventory checks use the same enrolled handles as intercom polls. */
+/** Topology reads never register a handle. Only pinning an enrolled identity can. */
 export function createIntercomLinkTransport(options: TransportOptions): IntercomRouteTransport {
   return transportPorts(options);
 }

@@ -229,6 +229,19 @@ export interface NegotiatedRelayPollOptions {
   checkCurrent(): Promise<boolean>;
   forward(context: PolledOrigin, operation: LinkOperation, signal: AbortSignal): Promise<LinkResult>;
   onReady?(): void;
+  onFailure?(failure: NegotiatedPollFailure): void;
+}
+
+const negotiatedPollCodes = ["changed", "core-unavailable", "poll-timeout", "protocol-error", "relay-busy", "route-missing",
+  "unauthorized", "unreachable", "upgrade-required"] as const;
+export interface NegotiatedPollFailure {
+  stage: "poll" | "result";
+  failure: "poll-failure" | "route-disconnected";
+  detail: typeof negotiatedPollCodes[number];
+}
+export function negotiatedPollFailure(stage: NegotiatedPollFailure["stage"], code: string, disconnected = false): NegotiatedPollFailure {
+  return { stage, failure: disconnected ? "route-disconnected" : "poll-failure",
+    detail: negotiatedPollCodes.find(candidate => candidate === code) ?? "unreachable" };
 }
 
 const MAX_SEEN_OPERATIONS = 4096;
@@ -247,15 +260,19 @@ export async function runNegotiatedRelayPoll(options: NegotiatedRelayPollOptions
   let wake: (() => void) | undefined;
   const abort = () => wake?.();
   signal.addEventListener("abort", abort, { once: true });
-  function fail(code: string): void {
+  function fail(cause: NegotiatedPollFailure): void {
     if (signal.aborted) return;
-    failure = code;
+    failure = cause.detail;
     controller.abort();
+    options.onFailure?.(cause);
   }
-  async function current(): Promise<boolean> {
+  function failedCall(stage: NegotiatedPollFailure["stage"], error: unknown): void {
+    fail(negotiatedPollFailure(stage, pollError(error), error instanceof HerdrError && error.code === "machine-disconnected"));
+  }
+  async function current(stage: NegotiatedPollFailure["stage"]): Promise<boolean> {
     if (signal.aborted) return false;
     if (await options.checkCurrent() && !signal.aborted) return true;
-    fail("changed");
+    fail(negotiatedPollFailure(stage, "changed"));
     return false;
   }
   async function forward(operation: LinkSubmission): Promise<void> {
@@ -283,14 +300,14 @@ export async function runNegotiatedRelayPoll(options: NegotiatedRelayPollOptions
   }
   async function call(holdMs: RelayPoll["holdMs"], result?: LinkResult): Promise<void> {
     // Confirm before sending a result, or before using the work a hold returned.
-    if (signal.aborted || (holdMs === 0 && !await current())) return;
+    if (signal.aborted || (holdMs === 0 && !await current("result"))) return;
     const poll: NegotiatedPoll = { machineId: context.machineId, hubId, generation: context.generation,
       brokerInstanceId, pollId: randomUUID(), holdMs, ...(result && { result }) };
     const bytes = await transport.exec(peer, ["roam", "agent", "--v0", "intercom-link", "poll"], {
       stdin: encodeNegotiatedPoll(poll), signal, timeoutMs: holdMs === 0 ? 9000 : RELAY_POLL_CALL_MS, postReserveMs: 2000,
       remoteTimeoutMs: holdMs === 0 ? 5000 : RELAY_POLL_REMOTE_MS, maxBytes: RELAY_POLL_MAX_BYTES,
     });
-    if (signal.aborted || (holdMs !== 0 && !await current())) return;
+    if (signal.aborted || (holdMs !== 0 && !await current("poll"))) return;
     let reply: ReturnType<typeof decodeNegotiatedReply>;
     try { reply = decodeNegotiatedReply(bytes, poll); } catch { throw new PollFailure("protocol-error"); }
     if (!reply.ok) throw new PollFailure(reply.code);
@@ -322,19 +339,18 @@ export async function runNegotiatedRelayPoll(options: NegotiatedRelayPollOptions
           if (!result) continue;
           // The box can free its slot before the result call's response arrives.
           pending.delete(id);
-          const sent = call(0, result).catch(error => fail(pollError(error)));
+          const sent = call(0, result).catch(error => failedCall("result", error));
           calls.add(sent);
           void sent.then(() => { calls.delete(sent); wake?.(); });
         }
         if (signal.aborted) break;
-        if (draining && !pending.size && !calls.size) { fail("changed"); break; }
+        if (draining && !pending.size && !calls.size) { fail(negotiatedPollFailure("poll", "changed")); break; }
         await new Promise<void>(resolve => { wake = resolve; });
         wake = undefined;
       }
     } finally { await Promise.allSettled(calls); }
   }
-  const run = (fn: () => Promise<void>) => fn().catch(error => fail(pollError(error)));
-  try { await Promise.all([run(held), run(results)]); }
+  try { await Promise.all([held().catch(error => failedCall("poll", error)), results().catch(error => failedCall("result", error))]); }
   finally {
     controller.abort();
     // Let cooperative handlers finish cleanup, bounded by each forward deadline.

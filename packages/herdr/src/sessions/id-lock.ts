@@ -128,12 +128,10 @@ export async function inspectReleasedIdLock(root: string, sessionId: string, ope
   return value.operationId === operationId ? { sessionId, operationId, identity: { ...value.identity }, bootId: value.bootId } : null;
 }
 
-/** Inspect pending handoffs without returning their nonce, token, or file contents. */
-export async function listPendingIdLocks(root: string): Promise<Array<{ sessionId: string; operationId: string; coreId: string | null }>> {
+async function* idLockRecords(root: string): AsyncGenerator<IdLockRecord> {
   const stateRoot = resolve(root), directory = join(stateRoot, 'id-locks');
   try { await checkPrivate(stateRoot, true); await checkPrivate(directory, true); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-  const pending: Array<{ sessionId: string; operationId: string; coreId: string | null }> = [];
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
   for (const file of await jsonFiles(directory)) {
     // readPrivateJson returns null for both a missing file and JSON null.
     let opened = false;
@@ -145,7 +143,23 @@ export async function listPendingIdLocks(root: string): Promise<Array<{ sessionI
     if (!value || typeof value.sessionId !== 'string' || !value.sessionId || value.sessionId.includes('\0') || file !== join(directory, `${hash(value.sessionId)}.json`)) {
       throw new HerdrError('invalid-session-id-lock', 'Session ID ownership record is invalid');
     }
-    const record = parseRecord(value, value.sessionId);
+    yield parseRecord(value, value.sessionId);
+  }
+}
+
+/** List recorded owners. Callers must verify the boot and process identities before treating an owner as live. */
+export async function listIdLockOwners(root: string): Promise<Array<{ sessionId: string; identity: ProcessIdentity; bootId: string }>> {
+  const owners = [];
+  for await (const { sessionId, identity: { pid, startIdentity }, bootId } of idLockRecords(root)) {
+    owners.push({ sessionId, identity: { pid, startIdentity }, bootId });
+  }
+  return owners;
+}
+
+/** Inspect pending handoffs without returning their nonce, token, or file contents. */
+export async function listPendingIdLocks(root: string): Promise<Array<{ sessionId: string; operationId: string; coreId: string | null }>> {
+  const pending = [];
+  for await (const record of idLockRecords(root)) {
     if (record.handoff) pending.push({ sessionId: record.sessionId, operationId: record.handoff.operationId, coreId: record.handoff.coreId ?? null });
   }
   return pending;

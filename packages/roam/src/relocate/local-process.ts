@@ -3,6 +3,7 @@ import { readlink } from "node:fs/promises";
 import { isAbsolute, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import { listIdLockOwners, localBootId } from "@spider/herdr/sessions/id-lock";
 
 export interface SessionProcess {
   pid: number;
@@ -99,11 +100,27 @@ async function darwinCwds(pids: readonly number[]): Promise<ReadonlyMap<number, 
   return result;
 }
 
-export async function locklessPiInCheckout(checkout: string): Promise<readonly string[]> {
+async function currentBootLockOwners(lockRoot: string) {
+  const owners = await listIdLockOwners(lockRoot);
+  const bootId = owners.length ? await localBootId() : "";
+  return bootId ? owners.filter(owner => owner.bootId === bootId) : [];
+}
+
+export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: string; sessionId: string }): Promise<readonly string[]> {
   const candidates = (await processes()).filter(row => row.uid === process.getuid?.() && isPiTitle(row.command));
   if (!candidates.length) return [];
   const darwin = process.platform === "darwin" ? await darwinCwds(candidates.map(row => row.pid)) : undefined;
   if (!darwin && process.platform !== "linux") throw new Error("Local pi cwd inspection is unavailable");
+  let owners: ReturnType<typeof currentBootLockOwners> | undefined;
+  async function ownsOnlyOtherSessions(pid: number): Promise<boolean> {
+    try {
+      const records = (await (owners ??= currentBootLockOwners(scope.lockRoot))).filter(owner => owner.identity.pid === pid);
+      if (!records.length) return false;
+      const startIdentity = processStartIdentity(pid);
+      const matches = records.filter(owner => owner.identity.startIdentity === startIdentity);
+      return matches.length > 0 && matches.every(owner => owner.sessionId !== scope.sessionId);
+    } catch { return false; } // Unreadable state or an unverified birth cannot clear a blocker.
+  }
   const blockers: string[] = [];
   for (const row of candidates) {
     let cwd = darwin?.get(row.pid);
@@ -112,7 +129,7 @@ export async function locklessPiInCheckout(checkout: string): Promise<readonly s
       catch { /* A live PID without a readable cwd is uncertain. */ }
     }
     if (cwd && isAbsolute(cwd)) {
-      if (insideDirectory(checkout, cwd)) blockers.push(`PID ${row.pid} (pi)`);
+      if (insideDirectory(checkout, cwd) && !await ownsOnlyOtherSessions(row.pid)) blockers.push(`PID ${row.pid} (pi)`);
     } else {
       if (processStartIdentity(row.pid) !== null) blockers.push(`PID ${row.pid} (pi; working folder unavailable)`);
     }

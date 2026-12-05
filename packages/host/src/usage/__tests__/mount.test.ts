@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI, ExtensionContext, ReadonlyFooterDataProvider, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ReadonlyFooterDataProvider, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, VStack, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +11,8 @@ import { mountUsage, registerUsage } from "../mount.js";
 import type { UsageRuntime } from "../runtime.js";
 import type { UsageRuntimeSnapshot } from "../protocol.js";
 import { calibrationFallback } from "../calibration.js";
+import { FooterAccumulator } from "../footer-state.js";
+import { billedAssistant, billedTokens, billingTime, windowedHistory } from "../../__tests__/fixtures/windowed-session.js";
 import * as pricing from "../price.js";
 vi.mock("../ledger.js", () => ({ openUsageLedger: () => { throw new Error("main-thread ledger open forbidden"); } }));
 const config = { calibration: "auto" as "auto" | "off", footer: true, counterPoll: true, alertsSessionCredits: 0, alertsRunCredits: 0 };
@@ -56,7 +58,112 @@ beforeEach(() => {
   vi.spyOn(paths, "projectRoot").mockReturnValue(paths.globalRoot);
 });
 afterEach(() => { mounted?.dispose(); mounted = undefined; vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers(); });
-function mount(f: ReturnType<typeof fixture>) { return mounted = mountUsage(f.pi, f.ctx, f.runtime, config); }
+function mount(f: Pick<ReturnType<typeof fixture>, "pi" | "ctx" | "runtime">) { return mounted = mountUsage(f.pi, f.ctx, f.runtime, config); }
+
+function accountingRows(): SessionEntry[] {
+  const old = billedAssistant("old", null, 1_000, "virtual-selection", "claude-opus-5-5");
+  old.timestamp = "invalid"; // The billed assistant timestamp still determines the applicable rate.
+  const abandoned = billedAssistant("abandoned", "old", 2_000);
+  abandoned.message.usage = { ...abandoned.message.usage, cacheRead: 300, cacheWrite: 100, totalTokens: 2_400 };
+  return [
+    old,
+    { type: "message", id: "tool", parentId: "old", timestamp: billingTime, message: { role: "toolResult", content: [],
+      toolCallId: "call", toolName: "fixture", isError: false, timestamp: Date.parse(billingTime), usage: billedTokens(300, 10) } },
+    { type: "compaction", id: "cut", parentId: "tool", timestamp: billingTime, firstKeptEntryId: "tool",
+      summary: "Selected summary", tokensBefore: 400, usage: billedTokens(500) },
+    abandoned,
+    { type: "branch_summary", id: "summary", parentId: "abandoned", timestamp: billingTime, fromId: "cut",
+      summary: "Sibling summary", usage: billedTokens(700) },
+    { type: "custom", id: "tag", parentId: "cut", timestamp: billingTime, customType: "fixture" },
+  ];
+}
+
+const asyncCharge: SessionEntry = { type: "usage", id: "aux", parentId: "tag", timestamp: billingTime,
+  kind: "subagent", provider: "github-copilot", model: "gpt-6.1-sol", usage: billedTokens(1_500) };
+
+function historyFooter(mode: "stock" | "windowed", initial: SessionEntry[], initialLeaf: string) {
+  const f = fixture();
+  let rows = initial, leaf = initialLeaf;
+  const history = windowedHistory(() => rows, () => leaf);
+  const getEntries = vi.fn(() => structuredClone(rows));
+  const getBranch = vi.fn(() => Array.from(history.iterateHistory({ on: { leafId: leaf } })));
+  const getUsageRecords = vi.fn(history.getUsageRecords);
+  const manager = { ...f.ctx.sessionManager, getEntries, getBranch, getLeafId: history.getLeafId, getEntryCount: history.getEntryCount,
+    ...(mode === "windowed" ? { ...history, getUsageRecords } : {}) };
+  f.ctx.sessionManager = manager;
+  return { ...f, manager, getEntries, getBranch, getUsageRecords,
+    navigate: (id: string) => { leaf = id; },
+    appendRow: (row: SessionEntry) => { rows = [...rows, row]; leaf = row.id; },
+    reloadRows: (next: SessionEntry[], id: string) => { rows = next; leaf = id; },
+  };
+}
+
+it("reads only the newly committed facts on an idle tick after an append", () => {
+  const f = historyFooter("windowed", accountingRows(), "tag");
+  mount(f);
+  f.getEntries.mockClear(); f.getBranch.mockClear();
+  f.appendRow(asyncCharge);
+  vi.advanceTimersByTime(1_000);
+  expect(f.getEntries).not.toHaveBeenCalled();
+  expect(f.getBranch).not.toHaveBeenCalled();
+  expect(f.render()[1]).toContain("↑6.0k ↓10");
+  expect(f.render()[1]).toContain("1.1 AIC");
+  vi.advanceTimersByTime(2_000);
+  expect(f.getUsageRecords.mock.calls).toEqual([[0], [6]]);
+});
+
+it.each(["stock", "windowed"] as const)("keeps all physical billing across navigation (%s)", mode => {
+  const f = historyFooter(mode, [...accountingRows(), asyncCharge], "aux");
+  mount(f);
+  const before = f.render()[1];
+  expect(before).toContain("↑6.0k ↓10");
+  expect(before).toContain("1.1 AIC");
+  expect(before).toContain("CH12.5%");
+  expect(before).toContain("R300 W100");
+  const expectedReads = mode === "stock" ? 1 : 0;
+  expect(f.getEntries).toHaveBeenCalledTimes(expectedReads);
+  vi.advanceTimersByTime(2_000);
+  expect(f.getEntries).toHaveBeenCalledTimes(expectedReads);
+  f.navigate("summary");
+  f.emit("session_tree");
+  expect(f.render()[1]).toBe(before);
+  expect(f.getEntries).toHaveBeenCalledTimes(expectedReads * 2);
+  expect(f.getBranch).not.toHaveBeenCalled();
+});
+
+it("rebuilds windowed totals on an equal-count cursor mismatch and on manager replacement", () => {
+  const f = historyFooter("windowed", [billedAssistant("first", null, 100)], "first");
+  mount(f);
+  f.reloadRows([billedAssistant("other", null, 220)], "other");
+  vi.advanceTimersByTime(1_000);
+  expect(f.render()[1]).toContain("↑220 ↓0");
+  const replacement = historyFooter("windowed", [billedAssistant("other", null, 330)], "other");
+  f.ctx.sessionManager = replacement.manager;
+  mounted!.refresh();
+  expect(f.render()[1]).toContain("↑330 ↓0");
+  expect(f.getEntries).not.toHaveBeenCalled();
+  expect(replacement.getEntries).not.toHaveBeenCalled();
+});
+
+it("rebuilds windowed totals when the same manager reopens the same session", () => {
+  const f = historyFooter("windowed", [billedAssistant("tail", null, 100)], "tail");
+  mount(f);
+  f.reloadRows([billedAssistant("tail", null, 220)], "tail");
+  f.emit("session_start", { reason: "resume" });
+  expect(f.render()[1]).toContain("↑220 ↓0");
+  expect(f.getEntries).not.toHaveBeenCalled();
+});
+
+it("keeps Pi dollar totals separate from Spider credits for compact usage facts", () => {
+  const rows = [...accountingRows(), asyncCharge];
+  const manager = windowedHistory(() => rows, () => "aux");
+  const totals = new FooterAccumulator();
+  totals.appendUsageFacts(manager.getUsageRecords(0));
+  expect(totals.snapshot()).toEqual({ input: 6_000, output: 10, cacheRead: 300, cacheWrite: 100, piCost: 6,
+    unpricedEntries: 3, aggregateEntries: 1, estimated: true, latestCacheHitRate: 12.5,
+    aic: expect.closeTo(1.128, 10) });
+});
+
 describe("public usage footer mount", () => {
   it.each(["disabled", "replaced", "not admitted"])("warns inline when the footer is %s", state => {
     const f = fixture();

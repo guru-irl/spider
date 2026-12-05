@@ -13,7 +13,12 @@ import {
   validateManifest, validateStagingHeader, verifyStagedFile,
 } from "./staging";
 
-export interface StageOptions { root?: string; artifactId?: string }
+export interface StageOptions {
+  root?: string;
+  artifactId?: string;
+  /** Local source intervals, in file order; the resulting manifest has ordinary contiguous chunks. */
+  ranges?: readonly { start: number; end: number }[];
+}
 export interface ManifestPages { head: string; pages: readonly Buffer[] }
 
 type Chunk = ArtifactManifest["chunks"][number];
@@ -135,18 +140,41 @@ export async function stageArtifact(
   try {
     const before = fstatSync(source);
     if (!before.isFile() || !Number.isSafeInteger(before.size) || before.size > cap) throw new Error("Artifact exceeds size limit or is not a regular file");
+    const ranges = options.ranges ?? [{ start: 0, end: before.size }];
+    let end = 0, size = 0;
+    for (const range of ranges) {
+      if (!Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) ||
+          range.start < end || range.end < range.start || range.end > before.size) throw new Error("Invalid artifact range");
+      end = range.end;
+      size += range.end - range.start;
+    }
+    function readChunk(length: number, offset: number): Buffer {
+      if (!options.ranges) return readExact(source, length, offset);
+      const parts: Buffer[] = [];
+      let left = length;
+      for (const { start, end } of ranges) {
+        const width = end - start;
+        if (offset >= width) { offset -= width; continue; }
+        const count = Math.min(left, width - offset);
+        parts.push(readExact(source, count, start + offset));
+        left -= count;
+        if (!left) return Buffer.concat(parts, length);
+        offset = 0;
+      }
+      throw new Error("Artifact range is incomplete");
+    }
     const store = openOutgoingStaging(root, limits);
     try {
       const { current: previous, pending } = store.inspect(id);
       const pinned = previous ?? pending;
       const chunkBytes = pinned?.chunks.reduce((maximum, chunk) => Math.max(maximum, chunk.rawLength), 0) || limits.chunkBytes;
-      if (previous && (previous.kind !== kind || before.size < previous.byteLength ||
-          kind !== "session" && before.size !== previous.byteLength)) throw new Error("Conflicting artifact ID");
+      if (previous && (previous.kind !== kind || size < previous.byteLength ||
+          kind !== "session" && size !== previous.byteLength)) throw new Error("Conflicting artifact ID");
       const chunks: { index: number; rawLength: number; sha256: string }[] = [];
       const whole = createHash("sha256"), prefix = createHash("sha256");
       let prefixRemaining = previous?.byteLength ?? 0;
-      for (let offset = 0, index = 0; offset < before.size; index++) {
-        const bytes = readExact(source, Math.min(chunkBytes, before.size - offset), offset);
+      for (let offset = 0, index = 0; offset < size; index++) {
+        const bytes = readChunk(Math.min(chunkBytes, size - offset), offset);
         whole.update(bytes);
         const prefixBytes = Math.min(prefixRemaining, bytes.length);
         if (prefixBytes) prefix.update(bytes.subarray(0, prefixBytes));
@@ -159,13 +187,13 @@ export async function stageArtifact(
       if (scanned.size !== before.size || scanned.mtimeMs !== before.mtimeMs || scanned.ctimeMs !== before.ctimeMs) {
         throw new Error("Source artifact changed while staging");
       }
-      const manifest: ArtifactManifest = { id, kind, byteLength: before.size, sha256: whole.digest("hex"), chunks };
+      const manifest: ArtifactManifest = { id, kind, byteLength: size, sha256: whole.digest("hex"), chunks };
       validateManifest(manifest, pinned ? storedManifestLimits(pinned, limits) : limits);
       store.prepare(manifest, previous ? manifestDigest(previous) : null);
       const version = manifestDigest(manifest);
       let offset = 0;
       for (const chunk of chunks) {
-        const bytes = readExact(source, chunk.rawLength, offset);
+        const bytes = readChunk(chunk.rawLength, offset);
         if (hash(bytes) !== chunk.sha256) throw new Error("Source artifact changed while staging");
         store.writeChunk(id, version, chunk, bytes);
         offset += bytes.length;

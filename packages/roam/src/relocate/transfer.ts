@@ -25,7 +25,7 @@ import { arrivalNoteBytes, checkArrivalNote, finalizeArrivalNote, inspectSession
 import { openOutgoingStaging, openStaging, privateDirectory, readPrivate, sourceChunk, validateManifest, writeImmutable, verifyStagedFile } from "../staging";
 import { sameManagedHome } from "./home";
 import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
-import { arrivalNoteTarget, errorDiagnostic, json, parseCaptured, parseContextCapture, parseLegacyPlan, parseLegacyPlacement, parseStoreCuts,
+import { arrivalNoteTarget, errorDiagnostic, json, parseCaptured, parseContextCapture, parseLegacyPlan, parseLegacyPlacement, parsePreparedCapture, parseStoreCuts,
   readArrivalInstall, readLocalArrival, recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove, startupCaptureDigest, transcriptReadyAction } from "./journal";
 import { writeLocalRecord } from "./local-records";
 import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
@@ -34,6 +34,8 @@ import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, box
   moveMachineRole, withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
 import { MoveRefusal } from "./logical-path";
 import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
+import { assertParkedGeneration, assertParkedRoute, capturePreparedDelta, parkedGeneration, rebuildPreparedArtifact, recordParkedDeparture } from "./prepared-transcript";
+import type { PreparedCaptureV1 } from "./types";
 import { verifyStartupArrival } from "./startup-rows";
 import type { ArrivalNote, ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
   MovingHome, RelocateAdapterOptions, SettledHome, SessionOwner, StartupRowsProof, V0RefusalCode, V0Result } from "./types";
@@ -313,23 +315,55 @@ export async function captureContextSession(plan: ContextRelocatePlan, options: 
         });
         const prior = options.journal.read(plan.moveId).find(row => row.action === "relocate-capture");
         if (prior) return { ok: true, value: parseContextCapture(prior.result.captured, plan) };
+        // Old departures need no new record. New native departures save only a proof, never a copy.
+        const native = placement.nativeOrigin !== null;
+        let observed: string | undefined;
+        if (native) try { observed = parkedGeneration(placement.file); } catch { /* not a reusable generation */ }
         const session = await inspectSession(placement.file, placement.sessionId, undefined, options.limits);
         await checkMoveSpace(plan, options, BigInt(session.size));
         const transcriptArtifact = await stageArtifact(session.file, "session", options.limits,
           { root: stagingRoot(options), artifactId: sessionArtifactForMove(plan.moveId) });
         const captured = parseContextCapture({ session: { ...session, artifactId: transcriptArtifact.id }, transcriptArtifact, sourceCuts }, plan);
-        options.journal.record(plan.moveId, "relocate-capture", json({ captured }));
+        let prepared: PreparedCaptureV1 | undefined;
+        if (plan.preparedBase) {
+          await checkMoveSpace(plan, options, BigInt(session.size - Math.min(session.size, plan.preparedBase.bodyBytes)));
+          prepared = await capturePreparedDelta(plan, captured, stagingRoot(options), options.limits);
+        } else if (observed) {
+          // Failure to qualify the parked copy does not invalidate this full departure.
+          try { recordParkedDeparture(plan, captured, observed, options.journal); } catch { /* no eligible receipt */ }
+        }
+        options.journal.record(plan.moveId, "relocate-capture", json({ captured, ...(prepared && { prepared }) }));
         return { ok: true, value: captured };
       }, true);
     });
   } catch (error) { return contextFailure(error, "transfer-failed", "The frozen source transcript and store cuts could not be captured."); }
 }
 
-export async function stageContextArrival(plan: ContextRelocatePlan, captured: ContextCapturedSession, options: RelocateAdapterOptions): Promise<V0Result<void>> {
+export function readPreparedCapture(plan: ContextRelocatePlan, captured: ContextCapturedSession, options: RelocateAdapterOptions): PreparedCaptureV1 {
+  const saved = options.journal.read(plan.moveId).find(row => row.action === "relocate-capture");
+  return parsePreparedCapture(saved?.result.prepared, plan, captured);
+}
+
+export async function rebuildContextReturn(plan: ContextRelocatePlan, captured: ContextCapturedSession, prepared: PreparedCaptureV1,
+  deltaFile: string, options: RelocateAdapterOptions): Promise<void> {
   const placement = plan.destinationPlacement;
+  await withLocalMovePlacement(plan, "destination", options, 0n,
+    () => withPhysicalLocks(options, placement.file, placement.sessionId, async () => {
+      assertContextMoving(plan, options);
+      assertPinnedMoveLinks(plan, "destination", options);
+      await checkMoveSpace(plan, options, 2n * BigInt(captured.session.size));
+      await rebuildPreparedArtifact(plan, captured, prepared, deltaFile, stagingRoot(options), options.limits);
+      assertContextMoving(plan, options);
+      assertPinnedMoveLinks(plan, "destination", options);
+    }, true));
+}
+
+export async function stageContextArrival(plan: ContextRelocatePlan, captured: ContextCapturedSession, options: RelocateAdapterOptions): Promise<V0Result<void>> {
+  const placement = plan.destinationPlacement, preparedBase = plan.preparedBase;
   const bytes = BigInt(captured.session.size);
   try {
     return await withLocalMovePlacement(plan, "destination", options, 4n * bytes, async () => {
+      assertParkedRoute(plan, options.config.peers);
       assertPinnedMoveLinks(plan, "destination", options);
       const previous = options.journal.read(plan.moveId).find(row => row.action === transcriptReadyAction);
       if (previous) { await checkInstalledTranscript(plan, captured, options); return { ok: true, value: undefined }; }
@@ -346,8 +380,11 @@ export async function stageContextArrival(plan: ContextRelocatePlan, captured: C
           nextMachine: placement.machineId, historyMachine: placement.historyMachine, parentRef: null } }, stagingRoot(options));
       await installSession(staged, placement.file, { preserveBody: true, journal: options.journal, limits: options.limits,
         withBothLocks: (id, run) => withPhysicalLocks(options, placement.file, id, run, true),
+        ...(preparedBase && { verifyPrior: (file: string) => assertParkedGeneration(file, preparedBase) }),
         async ownership() {
           assertContextMoving(plan, options);
+          assertParkedRoute(plan, options.config.peers);
+          assertPinnedMoveLinks(plan, "destination", options);
           await checkMoveSpace(plan, options, 2n * bytes);
           return { kind: "absent" };
         },
@@ -481,6 +518,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
   try {
     return await withLocalMovePlacement(plan, "destination", options, 64n * 1024n,
       () => withPhysicalLocks(options, placement.file, placement.sessionId, async () => {
+      assertParkedRoute(plan, options.config.peers);
       const session = await checkInstalledTranscript(plan, captured, options);
       const prior = readArrivalInstall(options.journal, plan);
       if (prior && !isDeepStrictEqual(prior.session, session)) throw new Error("The preflight transcript changed on install retry");
@@ -494,6 +532,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
       });
       const installed = withStoreLinkFence(options.globalDb, () => {
         assertContextMoving(plan, options);
+        assertParkedRoute(plan, options.config.peers);
         // This is the placement Pi will consume. Roll its publication back if either store cannot be proved.
         writeLocalRecord(options.globalDb, "relocate-managed", placement.sessionId, placement);
         const proof = verifyArrivalStores(plan, cuts, options, 1_000, startupRows);

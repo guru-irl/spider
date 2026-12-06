@@ -481,6 +481,7 @@
       "packages/subagents/src/__tests__/rpc-real-delivery.test.ts",
       "packages/subagents/src/__tests__/rpc-real-hung-delivery.test.ts",
       "packages/subagents/src/__tests__/rpc-spawn.test.ts",
+      "packages/subagents/src/__tests__/subagent-wait-story.test.ts",
       "packages/superpowers/src/__tests__/packaging.test.ts",
       "packages/superpowers/src/__tests__/skills-dir.test.ts",
       "packages/ui/src/__tests__/runtime-boundary.test.ts"

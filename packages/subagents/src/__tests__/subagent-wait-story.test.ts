@@ -91,7 +91,9 @@ async function fixture(clock = false, holdStop = false) {
   let control: Socket | undefined, clockSocket: Socket | undefined, currentDir: string | undefined;
   let steps = 0, advances = 0;
   let finishPeer: (() => void) | undefined;
+  const controlReady = deferred<void>();
   const settled = deferred<void>();
+  const resumed = deferred<void>();
   const stopTimedOut = deferred<void>();
   let simulateStopTimeout = false;
   const server = createServer(socket => {
@@ -99,7 +101,10 @@ async function fixture(clock = false, holdStop = false) {
     socket.on("error", () => {});
     socket.on("close", () => sockets.delete(socket));
     attachRpcReader(socket, message => {
-      if (message.name === "child-connected") control = socket;
+      if (message.name === "child-connected") {
+        control = socket;
+        controlReady.resolve();
+      }
       if (message.name === "clock-connected") clockSocket = socket;
       received.set(message.name, message);
     }, () => socket.destroy());
@@ -143,6 +148,7 @@ async function fixture(clock = false, holdStop = false) {
       onRpcEvent(event) {
         spec.onRpcEvent?.(event);
         if (event.type === "agent_settled") settled.resolve();
+        if (event.type === "message_start" && event.message?.customType === "intercom_message") resumed.resolve();
       },
       supervisor: { ...spec.supervisor!, directory: currentDir, entry: clock ? clockEntry : supervisorEntry } });
     if (holdStop) {
@@ -166,6 +172,8 @@ async function fixture(clock = false, holdStop = false) {
     const child = getChild(owner, row.id)!;
     const state = await until(() => readSupervisorState(dir), state => state?.ownerPid === process.pid);
     await until(() => received.get("prompt-1"), Boolean);
+    // The child can buffer prompt-1 before its connect callback sends the handshake.
+    await controlReady.promise;
     return { row, child, state: state!, dir };
   };
   const release = async () => {
@@ -188,7 +196,8 @@ async function fixture(clock = false, holdStop = false) {
   const waitOrExit = (id: string) => until(() => store.get(id)!, row => row.status === "waiting" || isTerminalRunStatus(row.status));
   const finishNotice = (id?: string) => until(() => messages.find(m => m.customType === "spider.subagent_done" && (!id || m.details.runId === id)), Boolean);
   return { db, store, globalDb, ctx, start, release, gate, seen, until, waitOrExit, statuses, finishNotice, advance, messages,
-    settled: settled.promise, holdNextStop: () => { simulateStopTimeout = true; }, timeOutStop: () => stopTimedOut.resolve(),
+    settled: settled.promise, resumed: resumed.promise,
+    holdNextStop: () => { simulateStopTimeout = true; }, timeOutStop: () => stopTimedOut.resolve(),
     finishPeer: () => finishPeer!(), steps: () => steps };
 }
 
@@ -326,6 +335,48 @@ it("closes an unrecorded wait even when a stop times out and restores running", 
   expect(await child.wait()).toMatchObject({ exitCode: 1, result: "question: Which option?" });
   await f.finishNotice(row.id);
   expect(f.messages.map(message => message.customType)).toEqual(["spider.subagent_done"]);
+});
+
+it("completes after intercom resumes a waiting child during a failed stop", async () => {
+  const f = await fixture(false, true);
+  const { row, child } = await f.start();
+  f.gate("ask");
+  expect((await f.waitOrExit(row.id)).status).toBe("waiting");
+  f.holdNextStop();
+  const stopped = killRun({ db: f.db, store: f.store }, owner, f.store.get(row.id)!);
+  expect(f.store.get(row.id)?.status).toBe("cancelled");
+
+  f.gate("intercom", "Use option B.");
+  await f.resumed; // The supervisor observed the resume before the stop failed.
+  expect(f.store.get(row.id)?.status).toBe("cancelled");
+  f.timeOutStop();
+  expect(await stopped).toMatchObject({ outcome: "failed", error: expect.stringContaining("No supervisor reply") });
+  const restored = f.store.get(row.id);
+
+  f.gate("finish");
+  await f.seen("eof");
+  f.gate("exit-after-eof");
+  expect(await child.wait()).toEqual({ exitCode: 0, result: "Finished using option B." });
+  await f.finishNotice(row.id);
+  expect(f.store.get(row.id)).toMatchObject({ status: "done", result: "Finished using option B." });
+  expect(restored).toMatchObject({ status: "running", ended_at: null, result: null });
+});
+
+it("a failed stop does not roll back a durable cancellation receipt already issued at exit", async () => {
+  const f = await fixture(false, true);
+  const { row, child } = await f.start();
+  f.holdNextStop();
+  const stopped = killRun({ db: f.db, store: f.store }, owner, row);
+  expect(f.store.get(row.id)?.status).toBe("cancelled");
+
+  f.gate("finish");
+  await f.seen("eof");
+  f.gate("exit-after-eof");
+  const receipt = await child.wait();
+  f.timeOutStop();
+  expect(await stopped).toMatchObject({ outcome: "failed", error: expect.stringContaining("No supervisor reply") });
+  expect(receipt).toEqual({ exitCode: 130, result: "killed by spider kill from this session" });
+  expect(f.store.get(row.id)).toMatchObject({ status: "cancelled", result: receipt.result });
 });
 
 it("expires an unowned parked pipe after a fallback kill cannot verify its identity", async () => {

@@ -155,7 +155,7 @@ it("a child can start itself while waiting and Pi queues the next reply", async 
 
 it("an unknown reply is not resent and does not block a distinct reply", async () => {
   vi.useFakeTimers();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   const f = fixture();
   f.ask();
   const first = f.rpc.steer("First answer");

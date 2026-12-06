@@ -127,7 +127,7 @@ export function getChild(sessionId: string, runId: string): ChildHandle | undefi
 }
 
 /** A registered handle can outlive its owner connection or an in-flight stop. */
-export function getReplyableChild(sessionId: string, runId: string) {
+export function getReplyableChild(sessionId: string, runId: string): ChildHandle | undefined {
   const child = getChild(sessionId, runId);
   return child?.steer && !child.cancellationReason && child.isAttached?.() !== false ? child : undefined;
 }

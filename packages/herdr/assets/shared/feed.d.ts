@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import type { IpcDescriptor, RunViewFrame, SessionFeed, SessionIpcEnvelope, SessionIpcReply, SessionIpcRequest } from '../../src/contracts.js';
+import type { IpcDescriptor, RunSummary, RunViewFrame, SessionFeed, SessionIpcEnvelope, SessionIpcReply, SessionIpcRequest } from '../../src/contracts.js';
 export const FEED_DISCONNECT_MS: number;
 export const FEED_REFRESH_MS: number;
 /** Clean display text without trimming or shortening it. */
 export function cleanDisplayName(name: string): string;
 export function parseFeed(text: string): SessionFeed | null;
+export function runForFeedWire(run: RunSummary): Omit<RunSummary, 'status'> & (
+  { status: Exclude<RunSummary['status'], 'waiting'>; waiting?: undefined } | { status: 'running'; waiting: true }
+);
 export function applyFeedHeartbeat(feed: SessionFeed, text: string | null): SessionFeed;
 export type MovePhase = 'preparing' | 'stopping' | 'copying' | 'starting';
 export type MoveAvailability = { state: 'unknown' } | { state: 'running' | 'stopped'; machineLabel: string; homeEpoch: number };

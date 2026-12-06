@@ -78,7 +78,7 @@ function syncWaitTimer(): void {
     waitTimer = undefined;
   } else waitTimer ??= setTimeout(() => {
     waitTimer = undefined;
-    if (owner || stopping || finished || store.get(runId)?.status !== 'waiting') return;
+    if (!parked || owner || stopping || finished) return;
     waitExpired = true;
     child.closeRpcInput?.();
   }, UNOWNED_WAIT_LIMIT_MS);
@@ -98,11 +98,15 @@ const child = directSpawner({ ...spec, env: childEnv, supervisor: undefined, onR
   for (const client of clients) send(client, { type: 'event', event: { ...event, spiderDurablePersisted: true } });
 } }, waitCapable ? { onWaitEdge(edge) {
   try {
-    if (store.applyRpcWaitEdge(runId, edge)) { parked = edge.status === 'waiting'; syncWaitTimer(); }
+    const recorded = store.applyRpcWaitEdge(runId, edge);
+    parked = edge.status === 'waiting' && recorded;
+    if (edge.status === 'waiting' && !recorded) child.closeRpcInput?.();
   } catch (error) {
     persistenceError = error;
+    parked = false;
     child.closeRpcInput?.();
   }
+  syncWaitTimer();
 } } : undefined);
 state.childPid = child.pid; state.childStartTime = child.startTime;
 if (child.pid !== undefined) store.setPid(runId, child.pid, process.pid, child.startTime);

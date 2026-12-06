@@ -9,17 +9,11 @@ import { runLocalDoctor } from "../local-diagnostics";
 import * as provisionConfig from "../provision-config";
 import { cleanupPairScenarios, scenario } from "./intercom-pair-fixture";
 
-// The scenario supplies every machine operation in-process. No fixture may start
-// an app, system service, broker, or external identity probe.
+// Keep machine operations in-process while doctor reads the fixture journal.
 vi.mock("node:child_process", async importOriginal => {
   const original = await importOriginal<typeof import("node:child_process")>();
-  const blocked = () => { throw new Error("Unexpected process launch"); };
-  const execFileSync = (file: unknown, args: unknown) => {
-    if (file === "sqlite3" && JSON.stringify(args) === JSON.stringify(["--version"])) return "3.42.0";
-    return blocked();
-  };
-  const safe = { exec: blocked, execFile: blocked, execFileSync, execSync: blocked, fork: blocked, spawn: blocked, spawnSync: blocked };
-  return { ...original, ...safe, default: { ...original, ...safe } };
+  const { doctorChildProcess } = await import("./fixtures/doctor-child-process");
+  return doctorChildProcess(original);
 });
 vi.mock("child_process", async () => await import("node:child_process"));
 

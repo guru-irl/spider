@@ -418,7 +418,7 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
   };
   return {
     failureReason: (): string | undefined => failureReason,
-    closeInput: close,
+    closeInput(): void { close(); },
     /** Routes an event through the same gate as the child's own events (for the spawner's warnings). */
     report: (event: Record<string, any>): void => gate.report(event),
     unbindEvents: (): void => gate.unbind(),

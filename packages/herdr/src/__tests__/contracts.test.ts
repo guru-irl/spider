@@ -14,7 +14,7 @@ import type {
 declare namespace Fixed {
   export interface Disposable { dispose(): void | Promise<void> }
   export type AcceptanceMode = "fake" | "hc" | "app";
-  export interface PendingCounts { queued: number; running: number; paused: number }
+  export interface PendingCounts { queued: number; running: number; paused: number; waiting: number }
   export interface TestIsolationProof {
     checkout: string;
     sessionNamespace: string;

@@ -243,7 +243,9 @@ server.unref();
     JSON.stringify({ version: 1, op: 'list', cursor: null, consoleCores: [] })],
   { env: { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot, HC_SOCKET: socket, HC_SESSION: identity.sessionNamespace }, encoding: 'utf8', timeout: 5000 });
   expect(result.status, result.stderr).toBe(0);
-  expect(JSON.parse(result.stdout)).toMatchObject({ rows: [{ sessionId: owner.sessionId, target: { homeEpoch: 17 } }] });
+  expect(JSON.parse(result.stdout)).toMatchObject({ version: 1, op: 'list', page: {
+    complete: true, rows: [{ sessionId: owner.sessionId, target: { homeEpoch: 17 } }],
+  } });
 });
 
 test('source owner checks reuse one inventory but recheck the live feed and process', async () => {

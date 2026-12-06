@@ -264,10 +264,13 @@ export async function assertGlobalRoot(configured: string, effective?: string): 
   });
   if (await canonical(configured) !== await canonical(effective)) throw new HerdrError('global-root-mismatch', `Configured globalRoot ${configured} differs from spider's global root ${effective}. Set globalRoot to ${effective}, then rerun setup or doctor.`);
 }
-export async function rejectSymlinks(path: string): Promise<void> {
+export async function rejectSymlinks(path: string, verifiedParent?: string): Promise<void> {
   if (!isAbsolute(path))
     throw new HerdrError('setup-path-relative', 'Setup paths must be absolute');
-  for (let p = resolve(path);; p = dirname(p)) {
+  const start = resolve(path), stop = verifiedParent ? resolve(verifiedParent) : undefined;
+  for (let p = start;; p = dirname(p)) {
+    if (stop && p === stop && p !== start)
+      break;
     try {
       if ((await lstat(p)).isSymbolicLink())
         throw new HerdrError('destination-symlink', `Refusing symlink: ${p}`);
@@ -280,8 +283,8 @@ export async function rejectSymlinks(path: string): Promise<void> {
       break;
   }
 }
-export async function snapshot(path: string): Promise<FileSnapshot> {
-  await rejectSymlinks(path);
+export async function snapshot(path: string, verifiedParent?: string): Promise<FileSnapshot> {
+  await rejectSymlinks(path, verifiedParent);
   try {
     const stat = await lstat(path);
     if (!stat.isFile())
@@ -306,10 +309,14 @@ export async function syncDirectory(path: string): Promise<void> {
     await dir.close();
   }
 }
-export async function atomicWrite(path: string, bytes: Buffer, mode = 0o600, expected?: string | null, exactMode = false, syncParent = true): Promise<void> {
-  await rejectSymlinks(path);
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  await rejectSymlinks(path);
+export async function atomicWrite(path: string, bytes: Buffer, mode = 0o600, expected?: string | null, exactMode = false, syncParent = true, verifiedParent?: string): Promise<void> {
+  const parent = dirname(resolve(path));
+  const stop = verifiedParent && resolve(verifiedParent) === parent ? parent : undefined;
+  await rejectSymlinks(path, stop);
+  if (!stop) {
+    await mkdir(parent, { recursive: true, mode: 0o700 });
+    await rejectSymlinks(path);
+  }
   const temporary = path + '.spider-' + randomUUID();
   const file = await open(temporary, 'wx', mode);
   try {
@@ -321,9 +328,10 @@ export async function atomicWrite(path: string, bytes: Buffer, mode = 0o600, exp
     await file.close();
   }
   try {
-    await rejectSymlinks(path);
-    if (expected !== undefined && (await snapshot(path)).hash !== expected)
-      throw new HerdrError('concurrent-settings-edit', `Changed after preflight: ${path}`);
+    if (expected !== undefined) {
+      if ((await snapshot(path, stop)).hash !== expected)
+        throw new HerdrError('concurrent-settings-edit', `Changed after preflight: ${path}`);
+    } else await rejectSymlinks(path, stop);
     if (expected === null) {
       try { await link(temporary, path); }
       catch (error) {
@@ -331,7 +339,7 @@ export async function atomicWrite(path: string, bytes: Buffer, mode = 0o600, exp
         throw error;
       }
     } else await rename(temporary, path);
-    if (syncParent) await syncDirectory(dirname(path));
+    if (syncParent) await syncDirectory(parent);
   }
   finally {
     await unlink(temporary).catch(e => { if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
@@ -703,14 +711,21 @@ export interface FileAction {
   action: 'adopt' | 'write' | 'replace' | 'remove' | 'unchanged';
   refusal?: { code: string; message: string };
 }
+async function verifyParents(paths: readonly string[]): Promise<Set<string>> {
+  const dirs = new Set<string>();
+  for (const path of paths) dirs.add(dirname(resolve(path)));
+  for (const dir of dirs) await rejectSymlinks(dir);
+  return dirs;
+}
 export async function validateFiles(files: readonly InstallFile[], journal: SetupJournal, overwriteKeys = false, appSettings?: AppSettingsTransition, options: { replaceChanged?: boolean; planOnly?: boolean; pendingBaselines?: ReadonlyMap<string, string | null> } = {}): Promise<FileAction[]> {
   const actions: FileAction[] = [];
   const seen = new Set<string>();
+  await verifyParents(files.map(f => f.path));
   for (const f of files) {
     if (seen.has(f.path))
       throw new HerdrError('duplicate-install-path', `Repeated target: ${f.path}`);
     seen.add(f.path);
-    const current = await snapshot(f.path);
+    const current = await snapshot(f.path, dirname(resolve(f.path)));
     if (f.observedTargetHash !== undefined && current.hash !== f.observedTargetHash)
       throw new HerdrError('concurrent-settings-edit', `Changed after staging: ${f.path}`);
     if (f.copyFrom) { actions.push({ path: f.path, action: current.bytes === null ? 'write' : 'unchanged' }); continue; }
@@ -767,9 +782,10 @@ export async function validateFiles(files: readonly InstallFile[], journal: Setu
   return actions;
 }
 export async function prepareBackups(root: string, files: readonly InstallFile[], journal: SetupJournal): Promise<void> {
+  await verifyParents(files.filter(f => !f.copyFrom).map(f => f.path));
   for (const f of files) {
     if (f.copyFrom) continue;
-    const current = await snapshot(f.path);
+    const current = await snapshot(f.path, dirname(resolve(f.path)));
     const after = digest(f.bytes);
     const prior = journal.entries.find(e => e.path === f.path);
     const keyPart = f.keys && f.managed?.kind === 'keys' ? f.managed : undefined;
@@ -891,19 +907,25 @@ export async function prepareModDirectories(root: string, appHome: string, files
   }
 }
 
-async function inspectStagedFiles(stage: ModStage, journal: SetupJournal): Promise<{ files: string[]; directories: string[] }> {
-  const files: string[] = [], directories: string[] = [];
+async function inspectStagedFiles(stage: ModStage, journal: SetupJournal): Promise<{ files: string[]; directories: string[]; verified: Set<string> }> {
+  const files: string[] = [], directories: string[] = [], verified = new Set<string>();
+  const entriesByPath = new Map(journal.entries.filter(entry => entry.path.startsWith(stage.destination + sep)).map(entry => [entry.path, entry]));
   const inspect = async (directory: string): Promise<void> => {
     for (const name of await readdir(directory)) {
       const path = join(directory, name), stat = await lstat(path);
       if (stat.isDirectory() && !stat.isSymbolicLink()) { await inspect(path); directories.push(path); continue; }
-      const entry = journal.entries.find(entry => entry.path === join(stage.destination, relative(stage.path, path)));
-      if (stage.state !== 'created' || !entry || stat.isSymbolicLink() || (await snapshot(path)).hash !== entry.after) throw new HerdrError('mod-publication-conflict', 'Unrecognized file in mod staging directory');
+      const logical = join(stage.destination, relative(stage.path, path));
+      const entry = entriesByPath.get(logical);
+      const bytes = stage.state === 'created' && entry && !stat.isSymbolicLink() && stat.isFile()
+        ? await readFile(path).catch(error => { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; })
+        : null;
+      if (!bytes || digest(bytes) !== entry!.after) throw new HerdrError('mod-publication-conflict', 'Unrecognized file in mod staging directory');
       files.push(path);
+      verified.add(logical);
     }
   };
   await inspect(stage.path);
-  return { files, directories };
+  return { files, directories, verified };
 }
 export async function discardModStages(journal: SetupJournal): Promise<void> {
   for (const stage of journal.modStages ?? []) {
@@ -923,17 +945,22 @@ export async function discardModStages(journal: SetupJournal): Promise<void> {
   delete journal.modStages;
 }
 
-async function inspectRemovalFiles(path: string, destination: string, journal: SetupJournal): Promise<{ files: string[]; directories: string[] }> {
+async function inspectRemovalFiles(path: string, destination: string, journal: SetupJournal, entriesByPath = new Map(journal.entries.filter(entry => entry.path.startsWith(destination + sep)).map(entry => [entry.path, entry]))): Promise<{ files: string[]; directories: string[] }> {
   const files: string[] = [], directories: string[] = [];
   for (const name of await readdir(path)) {
     const child = join(path, name), target = join(destination, name), info = await lstat(child);
     if (info.isDirectory() && !info.isSymbolicLink()) {
-      const nested = await inspectRemovalFiles(child, target, journal);
+      const nested = await inspectRemovalFiles(child, target, journal, entriesByPath);
       files.push(...nested.files); directories.push(...nested.directories, child); continue;
     }
-    const entry = journal.entries.find(entry => entry.path === target);
+    const entry = entriesByPath.get(target);
     const generated = info.isFile() && !info.isSymbolicLink() && (name === 'jsconfig.json' || name.endsWith('.d.ts'));
-    if (entry && (!info.isFile() || info.isSymbolicLink() || (await snapshot(child)).hash !== entry.after)) throw new HerdrError('mod-unpublication-conflict', 'Mod contents changed before unpublication');
+    if (entry) {
+      const bytes = info.isFile() && !info.isSymbolicLink()
+        ? await readFile(child).catch(error => { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; })
+        : null;
+      if (!bytes || digest(bytes) !== entry.after) throw new HerdrError('mod-unpublication-conflict', 'Mod contents changed before unpublication');
+    }
     if (entry || generated) files.push(child);
   }
   return { files, directories };
@@ -964,8 +991,9 @@ export async function unpublishNewMods(root: string, journal: SetupJournal, remo
     const info = await directoryInfo(directory.path);
     if (!info) continue;
     if (!info.isDirectory() || info.dev !== directory.dev || info.ino !== directory.ino) throw new HerdrError('mod-unpublication-conflict', 'Mod directory identity changed before unpublication');
+    await verifyParents(entries.map(entry => entry.path));
     for (const entry of entries) {
-      const current = await snapshot(entry.path);
+      const current = await snapshot(entry.path, dirname(resolve(entry.path)));
       if (current.hash !== removable.get(entry.path)) throw new HerdrError('mod-unpublication-conflict', 'Mod file changed before unpublication');
       // Explicit upgrade replacement may have accepted edits. Keep the durable removal record exact.
       if (current.hash !== null) entry.after = current.hash;
@@ -1015,15 +1043,15 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
   const stageFor = (file: InstallFile) => journal.modStages?.find(stage => file.path.startsWith(stage.destination + sep));
   const priority = (file: InstallFile) => !file.path.includes(sep + 'mods' + sep) ? 3 : basename(file.path) === 'mod.json' ? 0 : basename(file.path) === 'main.js' ? 2 : 1;
   const ordered = [...files].sort((a, b) => priority(a) - priority(b));
-  const apply = async (f: InstallFile, stage?: ModStage, syncParent = true): Promise<boolean> => {
+  const apply = async (f: InstallFile, stage?: ModStage, syncParent = true, verifiedParent?: string): Promise<boolean> => {
     if (stage && (stage.state !== 'created' || stage.removing)) throw new HerdrError('mod-publication-conflict', 'Mod staging allocation is incomplete');
     const target = stage ? join(stage.path, relative(stage.destination, f.path)) : f.path;
-    const current = await snapshot(target);
+    const current = await snapshot(target, verifiedParent);
     if (f.copyFrom) {
       if (current.bytes !== null) return false;
       const source = await snapshot(f.copyFrom);
       if (source.bytes === null) return false;
-      try { await atomicWrite(target, source.bytes, f.mode, null, false, syncParent); }
+      try { await atomicWrite(target, source.bytes, f.mode, null, false, syncParent, verifiedParent); }
       catch (error) { if (!(error instanceof HerdrError) || error.code !== 'concurrent-settings-edit') throw error; return false; }
       return true;
     }
@@ -1034,7 +1062,7 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
     if (current.hash === digest(f.bytes)) return false;
     const entry = journal.entries.find(e => e.path === f.path)!;
     if (current.hash !== f.expected && !(entry.after === digest(f.bytes) && current.hash === entry.before)) throw new HerdrError('concurrent-settings-edit', `Changed after backup: ${f.path}`);
-    await atomicWrite(target, f.bytes, f.mode ?? entry.mode, current.hash, false, syncParent);
+    await atomicWrite(target, f.bytes, f.mode ?? entry.mode, current.hash, false, syncParent, verifiedParent);
     return true;
   };
   const staged = new Set(ordered.filter(file => stageFor(file)));
@@ -1053,13 +1081,24 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
           /^[A-Za-z0-9._-]+$/.test(part) && !part.endsWith('.') && (j === parts.length - 1 || !distinct.has(parts.slice(0, j + 1).join(sep).toLowerCase())));
       });
       if (independent) {
-        // The mod is invisible until rename. Drain started writes even if one
-        // fails, then sync each touched directory once before verification.
+        if (stage.state !== 'created' || stage.removing) throw new HerdrError('mod-publication-conflict', 'Mod staging allocation is incomplete');
+        // The mod is invisible until rename. Ensure every target parent exists
+        // and is symlink-free once, write files in bounded batches, then sync
+        // each touched directory once before verification.
+        const stageDirs = new Set(group.map(file => dirname(join(stage.path, relative(stage.destination, file.path)))));
+        for (const dir of stageDirs) {
+          await rejectSymlinks(dir);
+          await mkdir(dir, { recursive: true, mode: 0o700 });
+          await rejectSymlinks(dir);
+        }
         const batchSize = 16;
         const dirs = new Set<string>();
         for (let i = 0; i < group.length; i += batchSize) {
           const batch = group.slice(i, i + batchSize);
-          const results = await Promise.allSettled(batch.map(file => apply(file, stage, false)));
+          const results = await Promise.allSettled(batch.map(file => {
+            const parent = dirname(join(stage.path, relative(stage.destination, file.path)));
+            return apply(file, stage, false, parent);
+          }));
           for (const [j, result] of results.entries()) {
             if (result.status === 'rejected') throw result.reason;
             if (result.value) {
@@ -1074,10 +1113,10 @@ export async function applyFiles(root: string, files: readonly InstallFile[], jo
       await rejectSymlinks(stage.path);
       const info = await lstat(stage.path);
       if (!info.isDirectory() || info.dev !== stage.dev || info.ino !== stage.ino) throw new HerdrError('mod-publication-conflict', 'Mod staging directory changed');
-      await inspectStagedFiles(stage, journal);
-      if ((await snapshot(join(stage.path, 'mod.json'))).bytes === null) throw new HerdrError('mod-manifest-missing', 'A new mod needs a placement manifest before publication');
+      const inspected = await inspectStagedFiles(stage, journal);
+      if ((await snapshot(join(stage.path, 'mod.json'), stage.path)).bytes === null) throw new HerdrError('mod-manifest-missing', 'A new mod needs a placement manifest before publication');
       const entries = journal.entries.filter(entry => entry.path.startsWith(stage.destination + sep));
-      for (const entry of entries) if ((await snapshot(join(stage.path, relative(stage.destination, entry.path)))).hash !== entry.after) throw new HerdrError('mod-publication-conflict', 'Staged mod is incomplete');
+      for (const entry of entries) if (entry.after !== null && !inspected.verified.has(entry.path)) throw new HerdrError('mod-publication-conflict', 'Staged mod is incomplete');
       await rejectSymlinks(stage.destination);
       if (await directoryInfo(stage.destination)) throw new HerdrError('mod-publication-conflict', 'Mod appeared during publication');
       await rename(stage.path, stage.destination);
@@ -1255,8 +1294,9 @@ export async function rollbackFiles(root: string, journal: SetupJournal, options
   const restored: string[] = [], keep = new Set<string>(), settled = new Set<string>();
   const plans: { entry: BackupEntry; current: FileSnapshot; original: Buffer | null; conflict: boolean; alreadyRestored: boolean; keyPlan?: KeyRollbackPlan; pathPlan?: PathRollbackPlan }[] = [];
   // Verify every baseline and decide which referenced files to keep before removing anything.
+  await verifyParents(journal.entries.map(entry => entry.path));
   for (const entry of [...journal.entries].reverse()) {
-    const current = await snapshot(entry.path);
+    const current = await snapshot(entry.path, dirname(resolve(entry.path)));
     const original = await verifiedBackup(root, entry.backup, entry.before);
     let conflict = false, alreadyRestored = current.hash === entry.before;
     let keyPlan: KeyRollbackPlan | undefined, pathPlan: PathRollbackPlan | undefined;

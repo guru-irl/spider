@@ -76,6 +76,24 @@ it("without a waiting consumer RPC still closes on a question", () => {
   expect(f.edges).toEqual([]);
 });
 
+it("drains a resume that Pi emitted before its process exit", () => {
+  const f = fixture();
+  f.ask();
+  f.child.emit("exit", 0); // Node can deliver the exit before the last stdout records.
+  f.out({ type: "agent_start" });
+  f.assistant("Final report."); f.settle();
+  expect(f.edges.map(edge => edge.status)).toEqual(["waiting", "running"]);
+});
+
+it("does not undo a wait after the supervisor already ended the input", () => {
+  const f = fixture();
+  f.ask();
+  f.rpc.closeInput();
+  f.out({ type: "agent_start" });
+  expect(f.child.stdin.writableEnded).toBe(true);
+  expect(f.edges.map(edge => edge.status)).toEqual(["waiting"]);
+});
+
 const queue = (steering: string[]) => ({ type: "queue_update", steering, followUp: [] });
 const user = (text: string) => ({ type: "message_start", message: { role: "user", content: [{ type: "text", text }], timestamp: 124 } });
 

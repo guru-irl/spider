@@ -1077,7 +1077,10 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
 export function renderEscalationMessage(message: any, options: NotificationOptions, theme: any, iconStyle?: IconStyle): PiComponent {
   const d = message?.details ?? {};
   const severity = d.severity === "blocked" || d.severity === "question" ? d.severity : "warning";
-  const escalationDetails: EscalationDetails = { severity, summary: typeof d.summary === "string" ? d.summary : "Escalation" };
+  const escalationDetails: EscalationDetails = {
+    severity, summary: typeof d.summary === "string" ? d.summary : "Escalation",
+    waiting: d.waiting === true, runId: typeof d.runId === "string" ? d.runId : undefined,
+  };
   const background = severity === "blocked" ? "toolErrorBg" : "toolPendingBg";
   const th = adaptTheme(mkTheme(theme, iconStyle));
   const barColor = severity === "blocked" ? "error" : "warning";

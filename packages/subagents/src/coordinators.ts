@@ -1,9 +1,10 @@
-import { bus } from "@spider/db-core";
+import { bus, type Db } from "@spider/db-core";
 import type { RunEvent } from "@spider/db-core";
 import type { RunEventTailer } from "./event-tailer";
 import type { PipelineCoordinator } from "./pipeline";
 import type { ChildHandle } from "./runner";
-import type { RunStatus, RunStore } from "./run-store";
+import type { RunRow, RunStatus, RunStore } from "./run-store";
+import { localRunPredicate } from "@spider/db-core/roam/run-origin";
 import { cancelPendingIntercom } from "./intercom";
 import { disposeSessionRegistries, hasReloadDoomedChildren, killSharedEntry, parkSession, releaseShared, sharedRegistry, sharedSessionIds } from "./child-registry";
 import { shutdownReason } from "./shutdown-reason";
@@ -296,51 +297,74 @@ export async function detachForReload(sessionId: string, opts: DetachForReloadOp
   }
 }
 
-/** Set up an escalation notifier that watches the bus for escalation events and
- *  notifies the orchestrator. Returns a cleanup function. Best-effort; never throws. */
+const WAITING_HINT = "Waiting for your reply. Use `spider message` to reply to this run.";
+type Escalation = { severity: "blocked" | "question" | "warning"; summary: string; payload?: unknown; waiting?: boolean };
+
+function sendEscalation(ctx: any, run: RunRow, details: Escalation): void {
+  const { severity, summary, waiting } = details;
+  const name = run.name ?? run.agent;
+  const heading = `Escalation "${name}" (run ${run.id}) · *${run.agent}* · ${severity}`;
+  const content = `${heading}\n\n${summary}${waiting ? `\n\n${WAITING_HINT}` : ""}`;
+  ctx.pi?.sendMessage?.({ customType: "spider.escalation", display: true, content,
+    details: { ...details, runId: run.id, agent: run.agent, name } }, { triggerTurn: true });
+  if (ctx.mode !== "tui" || typeof ctx.pi?.sendMessage !== "function") {
+    const fallback = () => ctx.ui?.notify?.(waiting ? content : summary, severity === "blocked" ? "error" : "warning");
+    // If Pi already accepted the card, a secondary display error must not
+    // roll back delivery and post it again on the next adoption.
+    if (typeof ctx.pi?.sendMessage === "function") { try { fallback(); } catch { /* secondary display */ } }
+    else fallback();
+  }
+}
+
+/** Claim the current question in its owning DB. A replay cannot claim a
+ * question after the child has resumed, been stopped, or asked a new one. */
+export function notifyCurrentWait(ctx: any, store: RunStore, runId: string, waitId?: string): void {
+  const child = getChild(ctx.sessionId, runId);
+  if (!child?.steer || child.isAttached?.() !== true) return;
+  if (typeof ctx.pi?.sendMessage !== "function" && typeof ctx.ui?.notify !== "function") return;
+  const db: Db = ctx.db;
+  try {
+    const local = localRunPredicate(db);
+    db.transaction(() => {
+      // Write first, so replay and adoption cannot both post, even across
+      // processes. The active phase and exact question are checked by the write.
+      const notice = db.prepare(`INSERT INTO run_events (run_id, session_id, ts, type, summary, payload)
+        SELECT r.id,r.session_id,@now,'waiting_notice_delivered',e.summary,e.payload
+        FROM runs r JOIN run_events e ON e.id=(SELECT id FROM run_events
+          WHERE run_id=r.id AND type='status'
+          AND CASE WHEN json_valid(payload) THEN json_type(payload,'$.waitId') END='text'
+          ORDER BY id DESC LIMIT 1)
+        WHERE r.id=@runId AND r.session_id=@sessionId AND r.status='waiting' AND r.child_mode='rpc' AND ${local}
+          AND json_extract(e.payload,'$.status')='waiting' AND json_extract(e.payload,'$.severity') IN ('blocked','question')
+          AND (@waitId IS NULL OR @waitId=json_extract(e.payload,'$.waitId'))
+          AND NOT EXISTS (SELECT 1 FROM run_events n WHERE n.run_id=r.id AND n.type='waiting_notice_delivered'
+            AND CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.waitId') END=json_extract(e.payload,'$.waitId'))
+        RETURNING summary,payload`).get({ runId, sessionId: ctx.sessionId, now: Date.now(), waitId: waitId ?? null }) as
+        { summary: string; payload: string } | undefined;
+      if (!notice) return;
+      const payload = JSON.parse(notice.payload);
+      sendEscalation(ctx, store.get(runId)!, { waiting: true, severity: payload.severity, summary: notice.summary, payload });
+    })();
+  } catch { /* failed sends roll back the claim for replay or adoption */ }
+}
+
+/** Watch committed wait edges and legacy raw escalations. */
 export function setupEscalationNotifier(ctx: any, store: RunStore): () => void {
-  const off = bus.on((e: RunEvent) => {
+  return bus.on((e: RunEvent) => {
+    if (!e.runId || e.sessionId !== ctx.sessionId) return;
+    const payload = e.payload as { severity?: unknown; status?: unknown; waitId?: unknown } | undefined;
+    if (e.type === "child_attached" || (e.type === "status" && payload?.status === "waiting")) {
+      notifyCurrentWait(ctx, store, e.runId, typeof payload?.waitId === "string" ? payload.waitId : undefined);
+      return;
+    }
     if (e.type !== "escalation") return;
-    if (!e.runId) return;
-    // IMPORTANT 3: Filter by sessionId to avoid cross-session escalations
-    if (e.sessionId && e.sessionId !== ctx.sessionId) return;
-    
     try {
-      // Check if the run is cancelled — don't notify for deliberately killed runs
       const run = store.get(e.runId);
       if (!run || run.status === "cancelled") return;
-      
-      // Extract severity from payload
-      const severity = (e.payload as any)?.severity ?? "warning";
-      const summary = e.summary ?? "Escalation";
-      const runName = run.name ?? run.agent;
-      
-      // Notify the orchestrator with a themed card
-      ctx.pi?.sendMessage?.(
-        {
-          customType: "spider.escalation",
-          content: `Escalation "${runName}" (run ${e.runId}) · *${run.agent}* · ${severity}\n\n${summary}`,
-          display: true,
-          details: {
-            runId: e.runId,
-            severity,
-            summary,
-            agent: run.agent,
-            name: runName,
-            payload: e.payload,
-          },
-        },
-        { triggerTurn: true },
-      );
-      
-      // RPC clients cannot render the card; retain their notification and the fallback.
-      if (ctx.mode !== "tui" || typeof ctx.pi?.sendMessage !== "function") {
-        ctx.ui?.notify?.(summary, severity === "blocked" ? "error" : "warning");
-      }
-    } catch {
-      // Best-effort: never let notification failures break the tailer
-    }
+      const severity = payload?.severity === "blocked" || payload?.severity === "question" ? payload.severity : "warning";
+      if (severity !== "warning" && run.child_mode === "rpc" && ctx.db.prepare(`SELECT 1 FROM run_events
+        WHERE run_id=? AND type='child_supervisor' AND CASE WHEN json_valid(payload) THEN json_type(payload,'$.waitCapable') END='true'`).get(run.id)) return;
+      sendEscalation(ctx, run, { severity, summary: e.summary ?? "Escalation", payload });
+    } catch { /* notification failures must not stop the tailer */ }
   });
-  
-  return off;
 }

@@ -115,7 +115,8 @@ export function makeChildReporter(db: Db, ctx: { runId: string; sessionId: strin
       for (const escalation of escalations) emitEscalation(db, { ...ctx, ...escalation });
     },
     onStatus(status: string, summary?: string): void {
-      if (isForeignRow(store.get(ctx.runId))) return;
+      const row = store.get(ctx.runId);
+      if (isForeignRow(row) || (row?.status === "waiting" && status === "running")) return;
       emitStatus(db, { ...ctx, status, summary });
     },
     /** pi fires turn_start with a 0-based turnIndex; persist turns as step_count. */
@@ -136,6 +137,9 @@ export function makeChildReporter(db: Db, ctx: { runId: string; sessionId: strin
       const before = store.get(ctx.runId);
       if (isForeignRow(before)) return;
       if (!before || ["done", "failed", "cancelled"].includes(before.status)) return;
+      // The supervisor still has RPC events to drain. Only that pipe owner
+      // can know whether the wait ended before a final report or shutdown.
+      if (before.status === "waiting") return;
       let runStatus: "done" | "failed" | "cancelled" = status === "done" ? "done" : status === "error" ? "failed" : "cancelled";
       let finalResult = result;
       // An explicit, non-blank result is a direct claim from the caller — trust it as-is

@@ -47,6 +47,7 @@ export interface ExitInfo { exitCode: number; result?: string }
 /** Structural subset of the runner's ChildHandle that must survive across builds. */
 export interface SharedHandle {
   durable?: boolean;
+  isAttached?(): boolean;
   release?(): void;
   pid?: number;
   startTime?: string | null;

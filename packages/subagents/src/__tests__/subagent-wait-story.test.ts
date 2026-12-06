@@ -105,7 +105,8 @@ async function fixture(clock = false) {
       if (currentDir) {
         const state = readSupervisorState(currentDir);
         if (state && supervisorIsAlive(state)) {
-          process.kill(state.supervisorPid, "SIGTERM");
+          try { process.kill(state.supervisorPid, "SIGTERM"); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
           await until(() => supervisorIsAlive(state), alive => !alive);
         }
       }

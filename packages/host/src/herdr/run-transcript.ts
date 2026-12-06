@@ -3,14 +3,14 @@
 import { bus, getBinding, openGlobalReadOnly, paths, type Db } from '@spider/db-core';
 import { isRoamUuid } from '@spider/db-core/roam/codec';
 import { RunStore, type RunRow } from '../../../subagents/src/run-store.js';
-import { getChild } from '../../../subagents/src/coordinators.js';
+import { getReplyableChild } from '../../../subagents/src/coordinators.js';
 import { openSessionHistoryDb, resolveSessionRunProject, sessionStateProject } from '../session-run-db.js';
 import { createHash } from 'node:crypto';
 import { openSync, readSync, closeSync, existsSync, fstatSync, realpathSync, readdirSync, constants } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { Owner, RunId, Disposable, RunSummary } from '../../../herdr/src/contracts.js';
 import type { RunCursor, RunViewFrame, RunViewEvent, RunViewInfo } from '../../../herdr/src/contracts.js';
-import { RUN_VIEW_PROTOCOL } from '../../../herdr/src/contracts.js';
+import { isReplyableRunPhase, RUN_VIEW_PROTOCOL } from '../../../herdr/src/contracts.js';
 import { liveRunWorking, subscribeLiveRunEvents } from '../../../subagents/src/live-events.js';
 
 // Keep the session ownership filter without letting its index mask the per-run index.
@@ -66,7 +66,7 @@ const bytes = (text: string | Buffer, max: number): string => {
 };
 function runSummary(row: RunRow, owner: RunTranscriptOwner): RunSummary {
   return { id: row.id as RunId, ownerSessionId: owner.sessionId as RunSummary['ownerSessionId'], name: row.name, status: row.status, childMode: row.child_mode ?? 'print',
-    canSteer: row.status === 'running' && row.child_mode === 'rpc' && Boolean(getChild(owner.sessionId, row.id)?.steer),
+    canSteer: isReplyableRunPhase(row.status) && row.child_mode === 'rpc' && Boolean(getReplyableChild(owner.sessionId, row.id)),
     startedAt: row.started_at, finishedAt: row.ended_at, viewer: null, result: row.result ? bytes(row.result, 8192) : null };
 }
 /** Only complete pi conversation records from the selected run's exact directory produce text. */
@@ -304,7 +304,7 @@ function createOwnedRunTranscriptSource<T extends RunTranscriptOwner>(options: R
               || rangeHash(file.fd, p.anchor.offset, p.anchor.length) !== p.anchor.digest) invalid = true;
           }
           validatedStamp = file?.stamp ?? null;
-          if (!file && !foreignOrigin && !fileError && row.status === 'running' && !invalid) problem('transcript-missing');
+          if (!file && !foreignOrigin && !fileError && isReplyableRunPhase(row.status) && !invalid) problem('transcript-missing');
           else if (file) lastProblem = null;
           if (invalid) {
             // A gap never silently replays the transcript from byte zero.

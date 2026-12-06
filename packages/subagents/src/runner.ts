@@ -12,7 +12,7 @@ import { isHandledPrompt, PERSISTED_EVENT_TYPES } from "./rpc-child";
 import { publishLiveRunEvent } from "./live-events";
 import { recordRunUsage, safelyReportUsage, warnUsage } from "./usage";
 import { isLocalRun, rememberOwnedRun } from "./roam-origin";
-import { DURABLE_ATTACHED } from "./durable-child";
+import { DURABLE_ATTACHMENT } from "./durable-child";
 import { PENDING_COMPLETION } from "./completion-delivery";
 
 export const UNDELIVERED_RUN_QUERY: string = `SELECT 1 FROM runs r WHERE r.id=? AND r.status!='cancelled'
@@ -151,8 +151,9 @@ export class Runner {
   /** Persist the RPC events worth keeping. Rebuilt per activation so a reload rebinds it to the new DB. */
   private rpcSink(run: RunRow): (event: Record<string, any>) => void {
     return event => {
-      if ((event as Record<PropertyKey, unknown>)[DURABLE_ATTACHED] === true) {
-        bus.emit({ runId: run.id, sessionId: this.sessionId, ts: Date.now(), type: "child_attached" });
+      const attached = (event as Record<PropertyKey, unknown>)[DURABLE_ATTACHMENT];
+      if (typeof attached === "boolean") {
+        bus.emit({ runId: run.id, sessionId: this.sessionId, ts: Date.now(), type: attached ? "child_attached" : "child_detached" });
         return;
       }
       publishLiveRunEvent(run.id, event);

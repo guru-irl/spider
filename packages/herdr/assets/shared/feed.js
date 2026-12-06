@@ -59,7 +59,7 @@ const identity = v => shape(v, { coreId: str, terminalId: str, address: str, soc
 const owner = v => shape(v, { sessionId: str, generation: str, terminal: identity, cwd: str, sessionFile: nullable(str), name: nullable(string) });
 const placement = v => shape(v, { spaceId: str, spaceName: nullable(string), spaceOrder: nullable(count), tabId: nullable(str) });
 const rows = check => v => shape(v, { rows: array(check), total: count, truncated: bool }) && v.total >= v.rows.length;
-const run = v => shape(v, { id: str, ownerSessionId: str, name: nullable(string), status: one(['queued', 'running', 'paused', 'done', 'failed', 'cancelled']), childMode: one(['rpc', 'print']), canSteer: bool, startedAt: nullable(count), finishedAt: nullable(count), viewer: nullable(str), result: nullable(string) });
+const run = v => shape(v, { id: str, ownerSessionId: str, name: nullable(string), status: one(['queued', 'running', 'paused', 'waiting', 'done', 'failed', 'cancelled']), childMode: one(['rpc', 'print']), canSteer: bool, startedAt: nullable(count), finishedAt: nullable(count), viewer: nullable(str), result: nullable(string) });
 const todo = v => shape(v, { seq: count, sessionId: str, text: string, done: bool });
 const trigger = v => shape(v, { name: str, kind: one(['loop', 'schedule']), nextAt: nullable(count), tz: nullable(string), state: str, prompt: string });
 const paceLabels = v => shape(v, { month: nullable(string), usedCompact: string, used: string, projected: string, budget: string, remaining: string, updatedAt: nullable(string) });

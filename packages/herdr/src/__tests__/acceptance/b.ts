@@ -26,13 +26,13 @@ const terminal = Object.create(ProcessTerminal.prototype);
 terminal.programStatusSupported = true;
 const reporter = new ProgramStatusReporter(() => terminal, () => 'fixture');
 reporter.reset();
-const adapter = installStatusAdapter(terminal, { running: 2, queued: 0, paused: 0 });
+const adapter = installStatusAdapter(terminal, { running: 2, queued: 0, paused: 0, waiting: 0 });
 if ('disabled' in adapter) throw new Error(adapter.reason);
 reporter.handleEvent({ type: 'agent_settled', aborted: false });
 terminal.writeProgramStatus();
 const deadline = Date.now() + 10000;
 while (!existsSync(${JSON.stringify(release)})) { if (Date.now() > deadline) throw new Error('Status test release timeout'); await delay(20); }
-adapter.update({ running: 0, queued: 0, paused: 0 });
+adapter.update({ running: 0, queued: 0, paused: 0, waiting: 0 });
 await delay(60000);
 `);
   const handle = await h.hc.run({ argv: [h.nodeBinary, script], cwd: h.root, labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe, [HERDR_LABELS.session]: h.owner!.sessionId }, parent: h.owner!.terminal.address, outliveParent: false, background: true, noNotify: true });
@@ -62,7 +62,7 @@ export async function acceptanceB(h: HerdrHarness): Promise<void> {
   const root = dirname(fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent')));
   const { ProgramStatusReporter } = await import(/* @vite-ignore */ pathToFileURL(join(root, 'modes/interactive/program-status-reporter.js')).href);
   const reporter = new ProgramStatusReporter(() => terminal, () => 'fixture'); reporter.reset();
-  const adapter = installStatusAdapter(terminal, { running: 2, queued: 0, paused: 0 });
+  const adapter = installStatusAdapter(terminal, { running: 2, queued: 0, paused: 0, waiting: 0 });
   if ('disabled' in adapter) throw new Error(adapter.reason);
   try {
     reporter.handleEvent({ type: 'agent_settled', aborted: false }); Reflect.get(terminal, 'writeProgramStatus').call(terminal);
@@ -88,7 +88,7 @@ export async function acceptanceB(h: HerdrHarness): Promise<void> {
       replacement = await startSessionEndpoint(current, ports, join(h.directories.global, 'herdr'));
       const next = createSessionIpcClient(replacement.descriptor);
       try { expect(await next.ping()).toMatchObject({ ok: true }); } finally { next.dispose(); }
-      adapter.update({ running: 0, queued: 0, paused: 0 }); expect(Reflect.get(terminal, 'programStatus').state).toBe('done');
+      adapter.update({ running: 0, queued: 0, paused: 0, waiting: 0 }); expect(Reflect.get(terminal, 'programStatus').state).toBe('done');
     } finally { client.dispose(); }
     if (h.mode !== 'fake') await isolatedNativeStatus(h);
   } finally {

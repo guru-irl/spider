@@ -1,0 +1,255 @@
+import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo, type Socket } from "node:net";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { openDbAt } from "@spider/db-core";
+import { buildFixture } from "../../../../scripts/test-bundle";
+import { RunStore, isTerminalRunStatus } from "../run-store";
+import { attachRpcReader } from "../rpc-child";
+import { makeRunHandler, adoptReloadedChildren } from "../actions/run";
+import { makeMessageHandler } from "../actions/message";
+import { detachForReload, getChild, teardownAllAsync } from "../coordinators";
+import { releaseShared } from "../child-registry";
+import { readSupervisorState, spawnDurableChild, supervisorIsAlive } from "../durable-child";
+import { isProcessAlive } from "../kill-process";
+import { testScratchPath } from "./helpers/testutil";
+
+const owner = "waiting-owner";
+const bundles = mkdtempSync(testScratchPath("wait-bundles-"));
+const supervisorEntry = join(bundles, "supervisor.mjs");
+const fakePi = join(bundles, "fake-pi.mjs");
+const clockEntry = join(bundles, "clock.mjs");
+
+afterAll(() => rmSync(bundles, { recursive: true, force: true }));
+beforeAll(async () => {
+  for (const [source, outfile] of [["../supervisor-main.ts", supervisorEntry], ["./helpers/wait-fake-pi.ts", fakePi]]) {
+    await buildFixture({ entryPoints: [fileURLToPath(new URL(source, import.meta.url))], outfile,
+      external: ["better-sqlite3", "sqlite-vec", "@earendil-works/pi-coding-agent", "@earendil-works/pi-ai"] });
+  }
+  // Intercept only the long deadline in this supervisor process. Control messages
+  // advance its clock; the actual sockets, child, and receipt still run normally.
+  writeFileSync(clockEntry, `import { createConnection } from 'node:net';
+import { readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const spec = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const clock = createConnection( { host: '127.0.0.1', port: Number(spec.env.FIXTURE_CONTROL_PORT) } );
+const send = (name, extra={}) => clock.write(JSON.stringify({name,...extra})+'\\n');
+clock.unref();
+const start = globalThis.setTimeout, stop = globalThis.clearTimeout, timers = new Map();
+let now = 0, armed = 0;
+globalThis.setTimeout = (fn, ms, ...args) => {
+  if (ms < 60_000) return start(fn, ms, ...args);
+  const id = { unref() { return this; } };
+  timers.set(id, { at: now + ms, fn: () => fn(...args) });
+  send('armed-'+(++armed), { ms });
+  return id;
+};
+globalThis.clearTimeout = id => { if (!timers.delete(id)) stop(id); };
+createInterface({input:clock}).on('line', line => {
+  const {ms,request} = JSON.parse(line);
+  now += ms;
+  let fired = 0;
+  for (const [id, timer] of timers) if (timer.at <= now) { timers.delete(id); ++fired; timer.fn(); }
+  send(request, {fired, remaining:timers.size});
+});
+clock.on('connect', () => send('clock-connected'));
+await import(${JSON.stringify(supervisorEntry)});
+`);
+});
+
+// Re-read complete SQLite rows and atomically published records. No elapsed
+// time is part of an assertion, and no change notification can get lost.
+function records() {
+  const pending = new Set<NodeJS.Timeout>();
+  onTestFinished(() => { for (const timer of pending) clearInterval(timer); });
+  return <T>(read: () => T, ready: (value: T) => boolean): Promise<T> => new Promise((done, reject) => {
+    const poll = () => {
+      try { const value = read(); if (ready(value)) { clearInterval(timer); pending.delete(timer); done(value); } }
+      catch (error) { clearInterval(timer); pending.delete(timer); reject(error); }
+    };
+    const timer = setInterval(poll, 20);
+    pending.add(timer);
+    poll();
+  });
+}
+
+async function fixture(clock = false) {
+  const root = mkdtempSync(testScratchPath("wait-story-"));
+  const db = openDbAt(join(root, "project.db"), "project"), store = new RunStore(db);
+  const globalDb = openDbAt(join(root, "routes.db"), "global");
+  const messages: any[] = [];
+  const received = new Map<string, Record<string, any>>();
+  const sockets = new Set<Socket>();
+  let control: Socket | undefined, clockSocket: Socket | undefined, currentDir: string | undefined;
+  let steps = 0, advances = 0;
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    attachRpcReader(socket, message => {
+      if (message.name === "child-connected") control = socket;
+      if (message.name === "clock-connected") clockSocket = socket;
+      received.set(message.name, message);
+    }, () => socket.destroy());
+  });
+  const record = records();
+  const until = record;
+  onTestFinished(async () => {
+    try { await teardownAllAsync({ graceMs: 30 }); }
+    finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>(r => server.close(() => r()));
+      if (currentDir) {
+        const state = readSupervisorState(currentDir);
+        if (state && supervisorIsAlive(state)) {
+          process.kill(state.supervisorPid, "SIGTERM");
+          await until(() => supervisorIsAlive(state), alive => !alive);
+        }
+      }
+      db.close(); globalDb.close(); rmSync(root, { recursive: true, force: true });
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const ctx = { db, globalDb, sessionId: owner, cwd: root, runDbPath: db.raw.name,
+    pi: { sendMessage: (m: any) => messages.push(m) } };
+  const run = makeRunHandler({ supervise: true, spawner: spec => {
+    ++steps;
+    currentDir = join(root, "supervisor");
+    return spawnDurableChild({ ...spec, argv: [process.execPath, fakePi],
+      env: { ...spec.env, FIXTURE_CONTROL_PORT: String((server.address() as AddressInfo).port) },
+      supervisor: { ...spec.supervisor!, directory: currentDir, entry: clock ? clockEntry : supervisorEntry } });
+  } });
+  const start = async () => {
+    const row = (await run({ agent: "worker", task: "Choose how to finish.", name: "choose" }, ctx)).details.run;
+    expect(row).toMatchObject({ status: "running" });
+    const dir = currentDir!;
+    const child = getChild(owner, row.id)!;
+    const state = await until(() => readSupervisorState(dir), state => state?.ownerPid === process.pid);
+    await until(() => received.get("prompt-1"), Boolean);
+    return { row, child, state: state!, dir };
+  };
+  const release = async () => {
+    await detachForReload(owner, { durableOnly: true });
+    await until(() => readSupervisorState(currentDir!), state => state?.ownerPid === null);
+    // Lose the old registry entry as a fresh parent process would.
+    const runId = readSupervisorState(currentDir!)!.runId;
+    releaseShared(runId);
+  };
+  const gate = (op: "ask" | "finish") => control!.write(JSON.stringify({ op }) + "\n");
+  const seen = (name: string) => until(() => received.get(name), Boolean);
+  const statuses = (id: string) => (db.prepare("SELECT payload FROM run_events WHERE run_id=? AND type='status' ORDER BY id").all(id) as { payload: string }[])
+    .map(({ payload }) => JSON.parse(payload).status) as string[];
+  const advance = async (ms: number) => {
+    await seen("clock-connected");
+    const request = `clock-${++advances}`;
+    clockSocket!.write(JSON.stringify({ ms, request }) + "\n");
+    return seen(request);
+  };
+  const waitOrExit = (id: string) => until(() => store.get(id)!, row => row.status === "waiting" || isTerminalRunStatus(row.status));
+  const finishNotice = () => until(() => messages.find(m => m.customType === "spider.subagent_done"), Boolean);
+  return { db, store, globalDb, ctx, start, release, gate, seen, until, waitOrExit, statuses, finishNotice, advance, messages, steps: () => steps };
+}
+
+it("a child asks, waits, receives a reply, and completes on the same run", async () => {
+  const f = await fixture();
+  const { row, child, state, dir } = await f.start();
+  f.gate("ask");
+  expect(await f.waitOrExit(row.id)).toMatchObject({ status: "waiting", id: row.id, pid: state.childPid,
+    started_at: row.started_at, ended_at: null, result: null });
+  const notice = await f.until(() => f.messages.find(m => m.details.waiting), Boolean);
+  expect(notice).toMatchObject({ customType: "spider.escalation", details: { runId: row.id, name: "choose", severity: "question", summary: "Which option?" } });
+  expect(notice.content).toContain("Waiting for your reply. Use `spider message` to reply to this run.");
+  expect(f.messages).toHaveLength(1);
+  expect(f.statuses(row.id).filter(isTerminalRunStatus)).toEqual([]);
+  expect(existsSync(join(dir, "exit.json"))).toBe(false);
+  expect(getChild(owner, row.id)).toBe(child);
+  expect(f.globalDb.prepare("SELECT session_id FROM run_routes WHERE run_id=?").get(row.id)).toEqual({ session_id: owner });
+
+  const reply = await makeMessageHandler()({ to: row.id, message: "Use option B." }, f.ctx);
+  expect(reply.details).toMatchObject({ delivered: true, delivery: "delivered" });
+  expect(await f.seen("prompt-2")).toMatchObject({ text: "Use option B.", pid: state.childPid, id: reply.details.requestId });
+  expect(f.store.get(row.id)).toMatchObject({ status: "running", pid: state.childPid, started_at: row.started_at, ended_at: null, result: null });
+  f.gate("finish");
+  await f.finishNotice();
+  expect(await f.seen("eof")).toMatchObject({ prompts: 2 });
+  expect(f.store.get(row.id)).toMatchObject({ status: "done", result: "Finished using option B.\n\n1 steer(s) delivered." });
+  expect(f.statuses(row.id).filter(isTerminalRunStatus)).toEqual(["done"]);
+  expect(f.messages.map(m => m.customType)).toEqual(["spider.escalation", "spider.subagent_done"]);
+  expect(f.messages[1].details.output).toBe("Finished using option B.\n\n1 steer(s) delivered.");
+  expect(f.steps()).toBe(1);
+  expect(await child.wait()).toMatchObject({ exitCode: 0 });
+});
+
+it("an unowned durable child parks and is adopted without a replacement process", async () => {
+  const f = await fixture();
+  const { row, state, dir } = await f.start();
+  await f.release();
+  f.gate("ask");
+  expect(await f.waitOrExit(row.id)).toMatchObject({ status: "waiting", pid: state.childPid, host_pid: state.supervisorPid });
+  expect(f.messages).toHaveLength(0);
+  expect(existsSync(join(dir, "exit.json"))).toBe(false);
+  expect(f.db.prepare("SELECT 1 FROM run_events WHERE run_id=? AND type='completion_delivered'").get(row.id)).toBeUndefined();
+  const adopted = adoptReloadedChildren(f.ctx);
+  expect(adopted.adopted).toEqual([row.id]);
+  const notice = await f.until(() => f.messages.find(m => m.details.waiting), Boolean);
+  expect(notice.details).toMatchObject({ runId: row.id, summary: "Which option?" });
+  expect(readSupervisorState(dir)).toMatchObject({ childPid: state.childPid, supervisorPid: state.supervisorPid, ownerPid: process.pid });
+  const result = await makeMessageHandler()({ to: row.id, message: "Use option B." }, f.ctx);
+  expect(result.details).toMatchObject({ delivery: "delivered" });
+  f.gate("finish");
+  await f.finishNotice();
+  expect(f.messages.map(m => m.customType)).toEqual(["spider.escalation", "spider.subagent_done"]);
+  expect(JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"))).toMatchObject({ exitCode: 0, result: "Finished using option B." });
+  expect(f.steps()).toBe(1);
+});
+
+it("an attached wait has no deadline; reattaching resets the two-hour unowned limit", async () => {
+  const f = await fixture(true);
+  const { row, dir } = await f.start();
+  f.gate("ask");
+  expect((await f.waitOrExit(row.id)).status).toBe("waiting");
+  await f.until(() => f.messages.find(m => m.details.waiting), Boolean);
+  const twoHours = 2 * 60 * 60 * 1000;
+  expect(await f.advance(twoHours)).toMatchObject({ fired: 0, remaining: 0 });
+
+  await f.release();
+  expect(await f.advance(0)).toMatchObject({ fired: 0, remaining: 1 });
+  expect(await f.seen("armed-1")).toMatchObject({ ms: twoHours });
+  expect(await f.advance(twoHours - 1)).toMatchObject({ fired: 0, remaining: 1 });
+  expect(adoptReloadedChildren(f.ctx).adopted).toEqual([row.id]);
+  await f.until(() => readSupervisorState(dir), state => state?.ownerPid === process.pid);
+  expect(await f.advance(1)).toMatchObject({ fired: 0, remaining: 0 });
+  expect(f.store.get(row.id)).toMatchObject({ status: "waiting", result: null, ended_at: null });
+  expect(existsSync(join(dir, "exit.json"))).toBe(false);
+
+  await f.release();
+  expect(await f.advance(0)).toMatchObject({ fired: 0, remaining: 1 });
+  expect(await f.seen("armed-2")).toMatchObject({ ms: twoHours });
+  expect(await f.advance(twoHours)).toMatchObject({ fired: 1, remaining: 0 });
+  expect(await f.seen("eof")).toMatchObject({ prompts: 1 });
+  await f.until(() => existsSync(join(dir, "exit.json")), Boolean);
+  const result = "question: Which option?\n\nStopped after waiting 2 h with no parent attached.";
+  expect(f.store.get(row.id)).toMatchObject({ status: "failed", result });
+  expect(JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"))).toEqual({ exitCode: 1, result });
+  expect(f.statuses(row.id).filter(isTerminalRunStatus)).toEqual(["failed"]);
+  expect(adoptReloadedChildren(f.ctx).adopted).toEqual([row.id]);
+  expect((await f.finishNotice()).details.output).toBe(result);
+});
+
+it("stopping an idle durable child leaves a cancellation receipt and no replyable process", async () => {
+  const f = await fixture();
+  const { row, child, state, dir } = await f.start();
+  f.gate("ask");
+  expect((await f.waitOrExit(row.id)).status).toBe("waiting");
+  await child.killAsync!(300, "Explicit stop");
+  expect(await child.wait()).toMatchObject({ exitCode: 130 });
+  expect(JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"))).toMatchObject({ exitCode: 130, result: "Explicit stop" });
+  expect(f.store.get(row.id)).toMatchObject({ status: "cancelled", result: "Explicit stop" });
+  await f.until(() => isProcessAlive(state.childPid!), alive => !alive);
+  expect((await makeMessageHandler()({ to: row.id, message: "Must not restart." }, f.ctx)).details.delivery).toBe("refused");
+  expect(adoptReloadedChildren(f.ctx).adopted).toEqual([]);
+  expect(f.steps()).toBe(1);
+});

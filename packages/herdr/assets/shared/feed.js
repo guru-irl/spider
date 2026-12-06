@@ -145,20 +145,35 @@ const needs = optional(v => exactShape(v, {
   status: optional(v => exactShape(v, { at: count, headline: boundedLine(240) })),
 }));
 
+// Older readers reject unknown statuses but ignore extra run fields.
+export function runForFeedWire(run) {
+  return run.status === 'waiting' ? { ...run, status: 'running', waiting: true } : run;
+}
+function runFromFeedWire(run) {
+  if (run?.status !== 'running' || run.waiting !== true) return run;
+  const { waiting, ...row } = run;
+  return { ...row, status: 'waiting' };
+}
+
 export function parseFeed(text) {
   if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
   try {
     const feed = JSON.parse(text);
     if (!shape(feed, { version: v => v === 1, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
       placement: nullable(placement), lifecycle: one(['live', 'closed']), status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
-      runs: rows(run), todos: rows(todo), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
+      runs: rows(v => run(v) && (v.waiting === undefined || (v.waiting === true && v.status === 'running'))),
+      todos: rows(todo), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
       ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs })) return null;
     if (Object.hasOwn(feed, 'closeReason') && (feed.lifecycle !== 'closed' || !one(['quit', 'handoff', 'replaced'])(feed.closeReason))) return null;
     if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
     if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId) || feed.todos.rows.some(t => t.sessionId !== feed.sessionId)) return null;
     if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
     if (feed.owner.name !== null) feed.owner.name = cleanDisplayName(feed.owner.name);
-    for (const run of feed.runs.rows) if (run.name !== null) run.name = cleanDisplayName(run.name);
+    feed.runs.rows = feed.runs.rows.map(row => {
+      const run = runFromFeedWire(row);
+      if (run.name !== null) run.name = cleanDisplayName(run.name);
+      return run;
+    });
     return feed;
   } catch { return null; }
 }
@@ -237,7 +252,9 @@ export function createFeedReader(config, ports) {
         const values = new Map(cache), next = new Map(), feeds = [], liveOwners = new Set();
         for (const change of snapshot.changes) {
           if (typeof change?.source !== 'string' || typeof change.stamp !== 'string' || change.feed?.version !== 1 || change.feed.sessionId !== change.source) throw new Error('Invalid feed snapshot');
-          values.set(change.source, { stamp: change.stamp, feed: change.feed });
+          const feed = change.feed;
+          if (Array.isArray(feed.runs?.rows)) feed.runs.rows = feed.runs.rows.map(runFromFeedWire);
+          values.set(change.source, { stamp: change.stamp, feed });
         }
         for (const entry of snapshot.entries) {
           const value = values.get(entry?.source);

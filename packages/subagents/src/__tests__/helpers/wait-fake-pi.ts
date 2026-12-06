@@ -43,6 +43,16 @@ attachRpcReader(process.stdin, c => {
 }, error => { throw error; });
 
 attachRpcReader(control, cmd => {
+  if (cmd.op === "exit-after-eof") { finishAfterEof(); return; }
+  if (cmd.op === "intercom") {
+    if (active) throw new Error("Expected an idle child inbox");
+    active = true;
+    reporter.onStatus("running");
+    send({ type: "agent_start" });
+    send({ type: "message_start", message: { role: "custom", customType: "intercom_message", content: cmd.text } });
+    signal("intercom-turn", { text: cmd.text, pid: process.pid });
+    return;
+  }
   if (!active) throw new Error(`No turn to release: ${cmd.op}`);
   if (steering.length) {
     const queued = steering; steering = []; queue();
@@ -54,9 +64,12 @@ attachRpcReader(control, cmd => {
   settle(false);
 }, error => { throw error; });
 
-process.stdin.on("end", () => {
+function finishAfterEof() {
   reporter.onShutdown("done");
   db.close();
-  signal("eof", { prompts });
   control.end();
+}
+process.stdin.on("end", () => {
+  signal("eof", { prompts });
+  if (process.env.FIXTURE_HOLD_EOF !== "1") finishAfterEof();
 });

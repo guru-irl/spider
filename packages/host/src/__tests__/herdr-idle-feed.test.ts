@@ -738,8 +738,12 @@ it('publishes a waiting row as live and exposes steering only for the attached o
   registerChild(f.owner.sessionId, id, { steer: vi.fn(), isAttached: () => attached, wait: vi.fn(), kill() {}, detach() {} });
   onTestFinished(() => unregisterChild(f.owner.sessionId, id));
   await f.startFeed();
-  const published = () => parseFeed(readFileSync(f.feedPath, 'utf8'));
-  expect(published()?.runs.rows.find((run: SessionFeed['runs']['rows'][number]) => run.id === id)).toMatchObject({ status: 'waiting', canSteer: true });
+  const bytes = readFileSync(f.feedPath, 'utf8');
+  const wire = JSON.parse(bytes) as { runs: { rows: Array<{ id: string; status: string; waiting?: boolean }> } };
+  const legacyStatuses = ['queued', 'running', 'paused', 'done', 'failed', 'cancelled'];
+  expect(wire.runs.rows.map(row => row.status).filter(status => !legacyStatuses.includes(status))).toEqual([]);
+  expect(wire.runs.rows.find(row => row.id === id)).toMatchObject({ status: 'running', waiting: true });
+  expect(parseFeed(bytes)?.runs.rows.find(run => run.id === id)).toMatchObject({ status: 'waiting', canSteer: true });
   const before = { ...f.counts };
   attached = false;
   bus.emit({ runId: id, sessionId: f.owner.sessionId, ts: Date.now(), type: 'child_detached' });

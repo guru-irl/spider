@@ -8,7 +8,7 @@ import { makeRunHandler } from "../actions/run";
 import { MessageStore } from "../message-store";
 import { RunStore } from "../run-store";
 import { freshDb } from "./helpers/testutil";
-import { bus, setGlobalDbPathForTests } from "@spider/db-core";
+import { appendRunEvent, setGlobalDbPathForTests } from "@spider/db-core";
 import { cleanupScratch, scratchDbPath } from "@spider/db-core/testutil";
 import { teardownCoordinators } from "../coordinators";
 
@@ -29,53 +29,40 @@ describe("Production Wiring Integration Tests", () => {
   });
 
   describe("C4: Escalation notifier reaches orchestrator through production", () => {
-    it("escalations from child runs notify the orchestrator via production wiring", async () => {
+    it.each([false, true])("posts the escalation at the right boundary (wait-capable: %s)", async waitCapable => {
       const db = freshDb();
       const sessionId = "test-escalation-sess";
+      cleanups.push(() => { teardownCoordinators(sessionId); db.close(); });
       const sendMessage = vi.fn();
-      
       const ctx = {
-        db,
-        pi: { sendMessage },
-        sessionId,
-        cwd: process.cwd(),
+        db, pi: { sendMessage }, sessionId, cwd: process.cwd(),
         project: { projectKey: process.cwd(), dbPath: ":memory:" },
         models: { catalog: () => [], pick: () => null },
       };
 
-      // Keep the production coordinator and replace only the external child process.
-      const runHandler = makeRunHandler({ spawner: () => ({ wait: () => new Promise(() => {}), kill() {}, detach() {} }) });
-      
-      // Trigger a run (which sets up the notifier through production)
-      await runHandler({ agent: "worker", task: "test", async: true }, ctx);
-      
-      // Now inject an escalation event into the bus (simulating a child escalation)
+      // Run through production. The fake replaces only the external child.
+      const runHandler = makeRunHandler({ supervise: waitCapable, spawner: () => ({
+        wait: () => new Promise(() => {}), kill() {}, detach() {},
+        isAttached: () => true, steer: async () => ({ accepted: true }),
+      }) });
+      const { details: { run } } = await runHandler({ agent: "worker", task: "test", async: true }, ctx);
       const store = new RunStore(db);
-      const runs = db.prepare("SELECT id FROM runs WHERE session_id=?").all(sessionId) as any[];
-      expect(runs.length).toBeGreaterThan(0);
-      const runId = runs[0].id;
-      
-      // Emit escalation via bus (as the child reporter does)
-      bus.emit({
-        type: "escalation",
-        runId,
-        summary: "Test escalation",
-        payload: { severity: "blocked" },
-      } as any);
-
-      // Give the notifier time to process
-      await new Promise(resolve => setTimeout(resolve, 50));
-
-      // Verify orchestrator was notified through production wiring
-      expect(sendMessage).toHaveBeenCalled();
-      const call = sendMessage.mock.calls.find(c => c[0]?.customType === "spider.escalation");
-      expect(call, "Expected spider.escalation message through production wiring").toBeTruthy();
-      if (call) {
-        expect(call[0].content).toContain("blocked");
-        expect(call[1]).toEqual({ triggerTurn: true });
+      if (waitCapable) {
+        expect(run.child_mode).toBe("rpc");
+        appendRunEvent(db, { type: "child_supervisor", runId: run.id, sessionId, ts: 1, payload: { waitCapable: true } });
+      }
+      appendRunEvent(db, { type: "escalation", runId: run.id, sessionId, ts: 2,
+        summary: "Test escalation", payload: { severity: "blocked" } });
+      if (waitCapable) {
+        expect(sendMessage).not.toHaveBeenCalled();
+        expect(store.applyRpcWaitEdge(run.id, { status: "waiting", waitId: "first-wait", severity: "blocked", summary: "Test escalation" })).toBe(true);
       }
 
-      cleanups.push(() => teardownCoordinators(sessionId));
+      expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        customType: "spider.escalation",
+        content: expect.stringContaining("Test escalation"),
+        details: expect.objectContaining({ runId: run.id, severity: "blocked", ...(waitCapable ? { waiting: true } : {}) }),
+      }), { triggerTurn: true });
     });
   });
 

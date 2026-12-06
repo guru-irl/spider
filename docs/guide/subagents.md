@@ -17,7 +17,7 @@
 - If a run finishes while another session is active, its usage is counted when the owning session is next active or makes its next spider call. It is never counted in the other session.
 - On hosts without usage entries attributed to a model, run usage attaches to the owner's next spider tool result, under tools and in summaries. With this fallback, usage can be lost if the host crashes before it saves the result.
 - Parallel dispatch defaults to a concurrency of `4`. Give tasks short names for the UI.
-- A chain passes `{previous}` to the next step. A waiting step holds the chain until it exits. A waiting pipeline stage does not hand off, and parallel siblings can still finish.
+- A chain passes `{previous}` to the next step. A waiting step holds the chain until it exits. A waiting pipeline stage does not hand off, and parallel siblings can still finish. An active chain or pipeline defers automatic reload, even while its current child is waiting. Manual `/reload` and quitting still work.
 - A chain sends one `spider.subagent_done` per finished step. The final step's notice carries the chain outcome and names any steps that did not start. There is no separate chain summary. Failure or cancellation stops the chain.
 - Earlier steps keep their own notices when a chain is cancelled. A kill from the owning session reports through the kill result and normally sends no notice for the cancelled step. It sends one if a steer was accepted but not confirmed, or its delivery is unknown. Other cancellations send the cancelled step's cause and stopped outcome. A shutdown cancellation queues that notice for the next turn; cancelled runs are not re-adopted.
 - Pipeline templates use `{task}` for the first stage's original task text. Both `{previous}` and `{handoff}` use the prior stage's result. Spider does not expand `{outputs.<as>}`, so it stays in the task as literal text.
@@ -149,7 +149,7 @@ The supervisor saves the terminal result before it exits and closes its listener
 ## Peer sessions and intercom
 
 - RPC children register as named peers through spider's bundled intercom.
-- Another session can steer a running child through its saved route and intercom target. Only the owning session can answer a waiting run. Without intercom, steer from the dispatching session.
+- The owning session can answer a waiting child by run ID or in its live viewer. Another session cannot answer by run ID, but a message sent to the child's intercom session name can start its next turn, just as an intercom message can steer a running child. Without intercom, steer from the dispatching session.
 - If intercom is unavailable, the dispatching session can still steer its own RPC child.
 - Peer messages are saved durably before the broker delivers them. Unconfirmed messages stay queued and are retried when the target session starts.
 - Broker acceptance does not prove that the recipient acknowledged the message or that it entered the conversation, so spider reports it as unconfirmed.

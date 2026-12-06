@@ -30,40 +30,58 @@ export interface UpgradeCheckpoint {
 const checkpointPath = (root: string) => join(root, 'checkpoint.json');
 const blobPath = (root: string, hash: string) => join(root, 'backups', 'checkpoint-' + hash);
 const invalid = () => new HerdrError('upgrade-checkpoint-invalid', 'Invalid setup checkpoint. Preserve checkpoint.json and backups, then move checkpoint.json aside to start a new sequence; the old sequence cannot be undone until repaired.');
-async function saveBlob(root: string, bytes: Buffer, hash: string, syncParent = true): Promise<boolean> {
+async function prepareBlobDir(root: string): Promise<string> {
   const directory = join(root, 'backups');
   await rejectSymlinks(directory);
   await mkdir(directory, { recursive: true, mode: 0o700 });
+  await rejectSymlinks(directory);
   await chmod(directory, 0o700);
-  const path = blobPath(root, hash), saved = await snapshot(path);
+  return directory;
+}
+async function saveBlob(root: string, bytes: Buffer, hash: string, syncParent = true, verifiedDir?: string): Promise<boolean> {
+  const directory = verifiedDir ?? await prepareBlobDir(root);
+  const path = blobPath(root, hash), saved = await snapshot(path, directory);
   if (saved.hash === hash) { if (saved.mode !== 0o600) await chmod(path, 0o600); return false; }
   if (saved.bytes !== null) throw new HerdrError('backup-verification-failed', 'Checkpoint blob differs from its content hash');
-  try { await atomicWrite(path, bytes, 0o600, null, false, syncParent); return true; }
-  catch (error) { if ((await snapshot(path)).hash !== hash) throw error; return true; }
+  try { await atomicWrite(path, bytes, 0o600, null, false, syncParent, directory); return true; }
+  catch (error) { if ((await snapshot(path, directory)).hash !== hash) throw error; return true; }
 }
 async function capture(root: string, paths: readonly string[]): Promise<SavedFile[]> {
   // A failed writer must not outlive the lock and race the next command's GC.
   const unique = [...new Set(paths)], batchSize = 16;
   const captured: SavedFile[] = [];
+  const parents = new Set(unique.map(path => dirname(resolve(path))));
+  for (const parent of parents) await rejectSymlinks(parent);
+  let blobDir: string | undefined;
   let wroteBlob = false;
-  for (let i = 0; i < unique.length; i += batchSize) {
-    const results = await Promise.allSettled(unique.slice(i, i + batchSize).map(async path => {
-      const file = await snapshot(path);
-      const wrote = file.bytes !== null ? await saveBlob(root, file.bytes, file.hash!, false) : false;
-      return { saved: { path, hash: file.hash, mode: file.mode }, wrote };
-    }));
-    for (const result of results) {
-      if (result.status === 'rejected') throw result.reason;
-      if (result.value.wrote) wroteBlob = true;
-      captured.push(result.value.saved);
+  try {
+    for (let i = 0; i < unique.length; i += batchSize) {
+      const slice = unique.slice(i, i + batchSize);
+      const files = await Promise.all(slice.map(path => snapshot(path, dirname(resolve(path)))));
+      if (!blobDir && files.some(file => file.bytes !== null)) blobDir = await prepareBlobDir(root);
+      const results = await Promise.allSettled(slice.map(async (path, j) => {
+        const file = files[j]!;
+        const wrote = file.bytes !== null ? await saveBlob(root, file.bytes, file.hash!, false, blobDir) : false;
+        return { saved: { path, hash: file.hash, mode: file.mode }, wrote };
+      }));
+      let failure: unknown;
+      for (const result of results) {
+        if (result.status === 'rejected') { failure ??= result.reason; continue; }
+        if (result.value.wrote) wroteBlob = true;
+        captured.push(result.value.saved);
+      }
+      if (failure !== undefined) throw failure;
     }
+    if (wroteBlob && blobDir) await syncDirectory(blobDir);
+  } catch (error) {
+    if (wroteBlob) await collectCheckpointBlobs(root).catch(() => {});
+    throw error;
   }
-  if (wroteBlob) await syncDirectory(join(root, 'backups'));
   return captured;
 }
-export async function checkpointBytes(root: string, file: SavedFile): Promise<Buffer | null> {
+export async function checkpointBytes(root: string, file: SavedFile, verifiedDir?: string): Promise<Buffer | null> {
   if (file.hash === null) return null;
-  const saved = await snapshot(blobPath(root, file.hash));
+  const saved = await snapshot(blobPath(root, file.hash), verifiedDir);
   if (saved.hash !== file.hash) throw new HerdrError('backup-verification-failed', `Checkpoint blob missing or changed for ${file.path}`);
   return saved.bytes;
 }
@@ -123,10 +141,12 @@ export async function readCheckpoint(root: string): Promise<UpgradeCheckpoint | 
     throw invalid();
   }
 }
-async function save(root: string, checkpoint: UpgradeCheckpoint): Promise<void> {
+async function save(root: string, checkpoint: UpgradeCheckpoint, collect = true): Promise<void> {
   const path = checkpointPath(root), current = await snapshot(path);
+  let failed = false;
   try { await atomicWrite(path, Buffer.from(JSON.stringify(checkpoint) + '\n'), 0o600, current.hash); }
-  finally { await collectCheckpointBlobs(root); }
+  catch (error) { failed = true; throw error; }
+  finally { if (collect || failed) await collectCheckpointBlobs(root); }
 }
 /** Caller holds the setup lock; collect against what reached disk, not memory. */
 export async function collectCheckpointBlobs(root: string): Promise<void> {
@@ -171,9 +191,10 @@ export async function beginRunCheckpoint(root: string, paths: readonly string[],
   if (!substantive && (!previous || !['running', 'complete'].includes(previous.state))) return undefined;
   const checkpoint: UpgradeCheckpoint = previous && (previous.state === 'running' || previous.state === 'complete' && (!substantive || previous.runs.at(-1)!.outcome !== 'complete')) ? previous : { version: 2, state: 'running', runs: [] };
   for (const run of checkpoint.runs) if (run.after === null) { await settleInterruptedRun(run); run.outcome = 'failed'; }
-  const missing = new Set<string>();
+  const missing = new Set<string>(), checked = new Set<string>();
   for (const path of paths) {
-    for (let directory = dirname(path); dirname(directory) !== directory; directory = dirname(directory)) {
+    for (let directory = dirname(path); dirname(directory) !== directory && !checked.has(directory); directory = dirname(directory)) {
+      checked.add(directory);
       try { await lstat(directory); break; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; missing.add(directory); }
     }
@@ -199,28 +220,38 @@ export async function recordCheckpointIntents(root: string, checkpoint: UpgradeC
   // Distinct hashes have independent destinations. Drain every started writer
   // before releasing the setup lock, then sync backups once before publishing.
   const entries = [...blobs], batchSize = 16;
+  const blobDir = entries.length ? await prepareBlobDir(root) : undefined;
   let wroteBlob = false;
-  for (let i = 0; i < entries.length; i += batchSize) {
-    const results = await Promise.allSettled(entries.slice(i, i + batchSize).map(([hash, bytes]) => saveBlob(root, bytes, hash, false)));
-    for (const result of results) {
-      if (result.status === 'rejected') throw result.reason;
-      if (result.value) wroteBlob = true;
+  try {
+    for (let i = 0; i < entries.length; i += batchSize) {
+      const results = await Promise.allSettled(entries.slice(i, i + batchSize).map(([hash, bytes]) => saveBlob(root, bytes, hash, false, blobDir)));
+      let failure: unknown;
+      for (const result of results) {
+        if (result.status === 'rejected') { failure ??= result.reason; continue; }
+        if (result.value) wroteBlob = true;
+      }
+      if (failure !== undefined) throw failure;
     }
+    if (wroteBlob && blobDir) await syncDirectory(blobDir);
+  } catch (error) {
+    if (wroteBlob) await collectCheckpointBlobs(root).catch(() => {});
+    throw error;
   }
-  if (wroteBlob) await syncDirectory(join(root, 'backups'));
   run.planned = [...planned.values()];
-  await save(root, checkpoint);
+  await save(root, checkpoint, false);
 }
 /** Record opaque adapter side effects before entering an external writer. */
 export async function recordCheckpointEffects(root: string, checkpoint: UpgradeCheckpoint, paths: readonly string[]): Promise<void> {
   const run = checkpoint.runs.at(-1)!;
   run.effects = [...new Set([...run.effects, ...paths])];
-  await save(root, checkpoint);
+  await save(root, checkpoint, false);
 }
 async function settleInterruptedRun(run: CheckpointRun): Promise<void> {
   const expected = expectedRun(run);
+  const parents = new Set(expected.map(file => dirname(resolve(file.path))));
+  for (const parent of parents) await rejectSymlinks(parent);
   run.after = await Promise.all(expected.map(async file => {
-    const current = await snapshot(file.path);
+    const current = await snapshot(file.path, dirname(resolve(file.path)));
     return [file, run.before.find(before => before.path === file.path)!].find(candidate => matches(current, candidate)) ?? file;
   }));
 }
@@ -232,18 +263,21 @@ export async function recordCheckpointWrites(root: string, checkpoint: UpgradeCh
   for (const file of states) written.set(file.path, file);
   run.written = [...written.values()];
   await recordDirectories(checkpoint);
-  await save(root, checkpoint);
+  await save(root, checkpoint, false);
 }
 export async function recordRemoteWrite(root: string, checkpoint: UpgradeCheckpoint, machine: MachineName, path: string): Promise<void> {
   const run = checkpoint.runs[checkpoint.runs.length - 1]!;
   if (!run.remoteWrites.some(file => file.machine === machine && file.path === path)) run.remoteWrites.push({ machine, path });
-  await save(root, checkpoint);
+  await save(root, checkpoint, false);
 }
 async function recordDirectories(checkpoint: UpgradeCheckpoint): Promise<void> {
-  for (const run of checkpoint.runs) for (const directory of run.directories) {
-    if (directory.ino !== null) continue;
-    await rejectSymlinks(directory.path);
+  const pending = checkpoint.runs.flatMap(run => run.directories).filter(directory => directory.ino === null);
+  if (!pending.length) return;
+  const parents = new Set(pending.map(directory => dirname(resolve(directory.path))));
+  for (const parent of parents) await rejectSymlinks(parent);
+  for (const directory of pending) {
     const info = await lstat(directory.path).catch(error => { if (error.code !== 'ENOENT') throw error; return null; });
+    if (info?.isSymbolicLink()) throw new HerdrError('destination-symlink', `Refusing symlink: ${directory.path}`);
     if (info?.isDirectory()) { directory.dev = info.dev; directory.ino = info.ino; }
   }
 }
@@ -281,11 +315,11 @@ function lastObserved(checkpoint: UpgradeCheckpoint): SavedFile[] {
 function matches(current: { hash: string | null; mode: number }, saved: SavedFile): boolean {
   return current.hash === saved.hash && (current.hash === null || current.mode === saved.mode);
 }
-async function restore(root: string, file: SavedFile, expected: SavedFile): Promise<boolean> {
-  const current = await snapshot(file.path);
+async function restore(root: string, file: SavedFile, expected: SavedFile, verifiedParent?: string, verifiedBlobDir?: string): Promise<boolean> {
+  const current = await snapshot(file.path, verifiedParent);
   if (matches(current, file)) return false;
   if (!matches(current, expected)) throw new HerdrError('upgrade-checkpoint-changed', `Changed during undo: ${file.path}. Inspect it or retry rollback --undo-upgrade --replace-changed.`);
-  const bytes = await checkpointBytes(root, file);
+  const bytes = await checkpointBytes(root, file, verifiedBlobDir);
   if (bytes === null) {
     await unlink(file.path);
     if (process.platform !== 'win32') {
@@ -316,6 +350,8 @@ export async function undoUpgrade(root: string, options: {
   const baseline = checkpointBaseline(checkpoint), journalPath = join(root, 'journal.json');
   const runtime = new Set(options.runtimePaths), expected = checkpoint.undo?.expected ?? lastObserved(checkpoint);
   // Never claim edits made between attempts, including edits merged into a later write.
+  const blobDir = join(root, 'backups');
+  await rejectSymlinks(blobDir);
   for (let i = 1; i < checkpoint.runs.length; i++) {
     const previous = checkpoint.runs[i - 1]!;
     if (previous.outcome !== 'failed') continue;
@@ -325,49 +361,63 @@ export async function undoUpgrade(root: string, options: {
       const prior = after.find(file => file.path === before.path);
       if (!prior) continue;
       const part = options.managed.get(before.path);
-      const same = part ? managedProjection(await checkpointBytes(root, before), part) === managedProjection(await checkpointBytes(root, prior), part) : matches(before, prior);
+      const same = part ? managedProjection(await checkpointBytes(root, before, blobDir), part) === managedProjection(await checkpointBytes(root, prior, blobDir), part) : matches(before, prior);
       if (!same) throw new HerdrError('upgrade-checkpoint-changed', `Changed between failed setup attempts: ${before.path}. Inspect it, then retry rollback --undo-upgrade --replace-changed to restore setup's parts.`);
     }
   }
   const targets: SavedFile[] = checkpoint.undo?.targets ?? [];
   const checked: SavedFile[] = checkpoint.undo?.expected ? [...checkpoint.undo.expected] : [];
   if (checkpoint.state !== 'undoing') {
-    for (const original of baseline) {
-      const file = expected.find(file => file.path === original.path) ?? original, current = await snapshot(original.path);
-      if (current.bytes !== null && process.platform !== 'win32' && (await lstat(original.path)).uid !== process.getuid?.()) throw new HerdrError('upgrade-checkpoint-owner', 'Checkpoint target is not owned by the current user');
-      if (runtime.has(original.path) || options.runtimeRewrittenPaths.includes(original.path) && !matches(current, file)) continue;
-      if (options.runtimeStorePaths.includes(original.path) && !matches(current, file) && !matches(current, original)) { options.warn(`Runtime store retained: ${original.path}`); continue; }
-      const part = options.managed.get(original.path);
-      let bytes = await checkpointBytes(root, original), mode = original.mode;
-      const observed = await checkpointBytes(root, file);
-      if (part) {
-        const projection = managedProjection(current.bytes, part);
-        if (!options.replaceChanged && projection !== managedProjection(observed, part) && projection !== managedProjection(bytes, part)) throw new HerdrError('upgrade-checkpoint-changed', `Managed part changed after setup: ${original.path}`);
-        bytes = restoredManaged(current.bytes, bytes, part);
-        if (!matches(current, file)) mode = current.mode;
-      } else if (original.path === options.layoutPath) {
-        // Reverse each attempted transition. A later intent may not have been
-        // applied, and a repeat's before-state can contain app or user edits.
-        bytes = current.bytes;
-        for (const run of [...checkpoint.runs].reverse()) {
-          const before = run.before.find(state => state.path === original.path);
-          if (!before) continue;
-          const after = expectedRun(run).find(state => state.path === original.path) ?? before;
-          bytes = restoreLayout(bytes, await checkpointBytes(root, before), await checkpointBytes(root, after), original.path, !!options.replaceChanged);
+    const parents = new Set(baseline.map(file => dirname(resolve(file.path))));
+    for (const parent of parents) await rejectSymlinks(parent);
+    let preparedBlobDir: string | undefined;
+    let wroteBlob = false;
+    try {
+      for (const original of baseline) {
+        const parent = dirname(resolve(original.path));
+        const file = expected.find(file => file.path === original.path) ?? original, current = await snapshot(original.path, parent);
+        if (current.bytes !== null && process.platform !== 'win32' && (await lstat(original.path)).uid !== process.getuid?.()) throw new HerdrError('upgrade-checkpoint-owner', 'Checkpoint target is not owned by the current user');
+        if (runtime.has(original.path) || options.runtimeRewrittenPaths.includes(original.path) && !matches(current, file)) continue;
+        if (options.runtimeStorePaths.includes(original.path) && !matches(current, file) && !matches(current, original)) { options.warn(`Runtime store retained: ${original.path}`); continue; }
+        const part = options.managed.get(original.path);
+        let bytes = await checkpointBytes(root, original, blobDir), mode = original.mode;
+        const observed = await checkpointBytes(root, file, blobDir);
+        if (part) {
+          const projection = managedProjection(current.bytes, part);
+          if (!options.replaceChanged && projection !== managedProjection(observed, part) && projection !== managedProjection(bytes, part)) throw new HerdrError('upgrade-checkpoint-changed', `Managed part changed after setup: ${original.path}`);
+          bytes = restoredManaged(current.bytes, bytes, part);
+          if (!matches(current, file)) mode = current.mode;
+        } else if (original.path === options.layoutPath) {
+          // Reverse each attempted transition. A later intent may not have been
+          // applied, and a repeat's before-state can contain app or user edits.
+          bytes = current.bytes;
+          for (const run of [...checkpoint.runs].reverse()) {
+            const before = run.before.find(state => state.path === original.path);
+            if (!before) continue;
+            const after = expectedRun(run).find(state => state.path === original.path) ?? before;
+            bytes = restoreLayout(bytes, await checkpointBytes(root, before, blobDir), await checkpointBytes(root, after, blobDir), original.path, !!options.replaceChanged);
+          }
+          if (current.mode !== file.mode) mode = current.mode;
+        } else if (original.path !== journalPath && !options.replaceChanged && !matches(current, file) && !matches(current, original)) {
+          // A killed run may have stopped before an intended write. Its baseline is safe too.
+          throw new HerdrError('upgrade-checkpoint-changed', `Changed after setup: ${original.path}. Inspect it or use rollback --undo-upgrade --replace-changed.`);
         }
-        if (current.mode !== file.mode) mode = current.mode;
-      } else if (original.path !== journalPath && !options.replaceChanged && !matches(current, file) && !matches(current, original)) {
-        // A killed run may have stopped before an intended write. Its baseline is safe too.
-        throw new HerdrError('upgrade-checkpoint-changed', `Changed after setup: ${original.path}. Inspect it or use rollback --undo-upgrade --replace-changed.`);
+        if (bytes !== null) { preparedBlobDir ??= await prepareBlobDir(root); if (await saveBlob(root, bytes, digest(bytes), false, preparedBlobDir)) wroteBlob = true; }
+        targets.push({ path: original.path, hash: bytes === null ? null : digest(bytes), mode });
+        if (current.bytes !== null) { preparedBlobDir ??= await prepareBlobDir(root); if (await saveBlob(root, current.bytes, current.hash!, false, preparedBlobDir)) wroteBlob = true; }
+        checked.push({ path: original.path, hash: current.hash, mode: current.mode });
       }
-      if (bytes !== null) await saveBlob(root, bytes, digest(bytes));
-      targets.push({ path: original.path, hash: bytes === null ? null : digest(bytes), mode });
-      if (current.bytes !== null) await saveBlob(root, current.bytes, current.hash!);
-      checked.push({ path: original.path, hash: current.hash, mode: current.mode });
+      if (wroteBlob && preparedBlobDir) await syncDirectory(preparedBlobDir);
+    } catch (error) {
+      if (wroteBlob) await collectCheckpointBlobs(root).catch(() => {});
+      throw error;
     }
     let meaningful = false;
-    for (const target of targets) if (target.path !== journalPath && !matches(await snapshot(target.path), target)) meaningful = true;
-    if (!meaningful) throw new HerdrError('upgrade-checkpoint-bookkeeping-only', 'This sequence would restore only setup bookkeeping; there is no installed upgrade to undo');
+    for (const target of targets) if (target.path !== journalPath && !matches(await snapshot(target.path, dirname(resolve(target.path))), target)) { meaningful = true; break; }
+    if (!meaningful) {
+      if (wroteBlob) await collectCheckpointBlobs(root).catch(() => {});
+      throw new HerdrError('upgrade-checkpoint-bookkeeping-only', 'This sequence would restore only setup bookkeeping; there is no installed upgrade to undo');
+    }
   }
   const assertLayoutReferences = async (layout = targets.find(file => file.path === options.layoutPath)) => {
     if (!layout) return;
@@ -424,16 +474,23 @@ export async function undoUpgrade(root: string, options: {
     await save(root, checkpoint);
   };
   const restored = [...await options.unpublish(baseline, checkpoint.undo!.expected, recordJournalWrite)];
-  for (const file of targets.filter(file => file.path !== journalPath)) {
+  const restoreTargets = targets.filter(file => file.path !== journalPath);
+  const restoreParents = new Set(restoreTargets.map(file => dirname(resolve(file.path))));
+  for (const parent of restoreParents) await rejectSymlinks(parent);
+  for (const file of restoreTargets) {
+    const parent = dirname(resolve(file.path));
     const expected = checkpoint.undo!.expected.find(item => item.path === file.path)!;
-    if ((options.runtimeRewrittenPaths.includes(file.path) || options.runtimeStorePaths.includes(file.path)) && !matches(await snapshot(file.path), expected) && !matches(await snapshot(file.path), file)) {
-      if (options.runtimeStorePaths.includes(file.path)) options.warn(`Runtime store retained: ${file.path}`);
-      const current = (await capture(root, [file.path]))[0]!;
-      Object.assign(file, current);
-      await save(root, checkpoint);
-      continue;
+    if (options.runtimeRewrittenPaths.includes(file.path) || options.runtimeStorePaths.includes(file.path)) {
+      const observed = await snapshot(file.path, parent);
+      if (!matches(observed, expected) && !matches(observed, file)) {
+        if (options.runtimeStorePaths.includes(file.path)) options.warn(`Runtime store retained: ${file.path}`);
+        const current = (await capture(root, [file.path]))[0]!;
+        Object.assign(file, current);
+        await save(root, checkpoint);
+        continue;
+      }
     }
-    const current = await snapshot(file.path);
+    const current = await snapshot(file.path, parent);
     if (!matches(current, file) && !matches(current, expected)) {
       const part = options.managed.get(file.path);
       let bytes = await checkpointBytes(root, file);
@@ -452,7 +509,7 @@ export async function undoUpgrade(root: string, options: {
       Object.assign(expected, { hash: current.hash, mode: current.mode });
       await save(root, checkpoint);
     }
-    if (await restore(root, file, expected)) restored.push(file.path);
+    if (await restore(root, file, expected, parent, blobDir)) restored.push(file.path);
   }
   await options.cleanup(baseline);
   const directories = new Map(checkpoint.runs.flatMap(run => run.directories).map(directory => [directory.path, directory]));
@@ -467,8 +524,10 @@ export async function undoUpgrade(root: string, options: {
   const journal = targets.find(file => file.path === journalPath);
   // This is setup-owned bookkeeping under the setup lock. A crash may have
   // saved the journal without advancing its checkpoint observation.
-  if (journal && await restore(root, journal, (await capture(root, [journalPath]))[0]!)) restored.push(journal.path);
-  for (const file of targets) if (!matches(await snapshot(file.path), file)) throw new HerdrError('upgrade-checkpoint-changed', `Changed while undo completed: ${file.path}`);
+  if (journal && await restore(root, journal, (await capture(root, [journalPath]))[0]!, undefined, blobDir)) restored.push(journal.path);
+  const finalParents = new Set(targets.map(file => dirname(resolve(file.path))));
+  for (const parent of finalParents) await rejectSymlinks(parent);
+  for (const file of targets) if (!matches(await snapshot(file.path, dirname(resolve(file.path))), file)) throw new HerdrError('upgrade-checkpoint-changed', `Changed while undo completed: ${file.path}`);
   checkpoint.state = 'undone'; delete checkpoint.undo; await save(root, checkpoint);
   const remoteNotRestored = [...new Map(checkpoint.runs.flatMap(run => run.remoteWrites).map(file => [JSON.stringify([file.machine, file.path]), file])).values()];
   return { restored, remoteNotRestored };

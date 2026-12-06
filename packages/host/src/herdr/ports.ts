@@ -46,7 +46,7 @@ import { paths } from '@spider/db-core';
 import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type LaunchObservation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
 import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
-import { snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
+import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
 import { planToastFiles } from '@spider/herdr/setup/toast';
 import type { HerdrCliPorts } from '@spider/herdr/setup/cli';
@@ -1010,7 +1010,9 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const hasToast = await toastAvailable(release, request.config.app.home);
       const context: SetupContext = { labelContract: HerdrLabelContract, installed: Object.fromEntries(journal.entries.flatMap(entry => entry.after === null ? [] : [[entry.path, entry.after] as const])), retiredTerminals: [], priorCutover: journal.cutover, recordCutover: async () => { throw new HerdrError('doctor-read-only', 'Doctor cannot record a cutover'); }, modProps: modNames(selected, hasToast).map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(request.config.globalRoot, 'herdr'), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } })) };
       const compareFiles = async (files: readonly InstallFile[]) => {
-        for (const file of files) if (!(await snapshot(file.path)).bytes?.equals(file.bytes)) {
+        const parents = new Set(files.map(file => dirname(resolve(file.path))));
+        for (const parent of parents) await rejectSymlinks(parent);
+        for (const file of files) if (!(await snapshot(file.path, dirname(resolve(file.path)))).bytes?.equals(file.bytes)) {
           if (item === 'mods' || item === 'clones') { const notice = installedModMismatchNotice(file.path); return failure('installed-artifact-changed', notice.message, notice.repair); }
           return failure('installed-artifact-changed', `Installed ${item} content differs: ${file.path}`);
         }
@@ -1036,7 +1038,10 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const result = await compareFiles(effectiveFiles);
         if (result.failures.length) return result;
         const managedRoots = ['spider-picker', 'spider-rail', SPACE_ICONS_MOD, ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])].map(name => resolve(request.config.app.home, 'mods', name) + sep);
-        for (const file of files) if (!fallback?.skipped.has(file.path) && managedRoots.some(root => resolve(file.path).startsWith(root)) && (await snapshot(file.path)).hash !== context.installed[file.path]) {
+        const checkedFiles = files.filter(file => !fallback?.skipped.has(file.path) && managedRoots.some(root => resolve(file.path).startsWith(root)));
+        const checkedParents = new Set(checkedFiles.map(file => dirname(resolve(file.path))));
+        for (const parent of checkedParents) await rejectSymlinks(parent);
+        for (const file of checkedFiles) if ((await snapshot(file.path, dirname(resolve(file.path)))).hash !== context.installed[file.path]) {
           const notice = installedModMismatchNotice(file.path); return failure('installed-artifact-changed', notice.message, notice.repair);
         }
         return loadingUnavailable(['spider-panel', 'spider-rail', 'spider-picker', SPACE_ICONS_MOD, ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])]);

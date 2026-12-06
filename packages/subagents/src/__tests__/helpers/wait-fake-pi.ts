@@ -48,7 +48,7 @@ attachRpcReader(control, cmd => {
     const queued = steering; steering = []; queue();
     for (const input of queued) user(input);
   }
-  const text = cmd.op === "ask" ? "ESCALATION[question]: Which option?" : "Finished using option B.";
+  const text = cmd.op === "ask" ? "ESCALATION[question]: Which option?" : cmd.op === "fail" ? "" : "Finished using option B.";
   reporter.onMessage(text, { stopReason: "stop" });
   send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], timestamp: Date.now(), stopReason: "stop" } });
   settle(false);

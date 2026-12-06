@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { join } from "node:path";
+import { chmodSync } from "node:fs";
 import * as processIdentity from "../../../subagents/src/process-identity";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
@@ -26,12 +27,19 @@ afterEach(() => { vi.restoreAllMocks(); for (const f of fixtures.splice(0)) f.cl
 
 async function fixture() {
   const f = network([BOX, BOX2]); fixtures.push(f);
+  // SQLite can create these fixtures with a shared mode. Real store preparation
+  // repairs that mode in a child; this test fences subprocesses and tests homes.
+  if (process.platform !== "win32") {
+    for (const { worktree } of f.remotes.values()) chmodSync(worktree.db.raw.name, 0o600);
+  }
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(f.root);
   f.seed(BOX, SESSION);
   const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport, journal: f.journal, clock: f.clock, stores: f.stores });
   f.unavailable.add(BOX2);
-  await sync.sync(BOX);
+  const initial = await sync.sync(BOX);
+  expect(initial.filter(row => row.code !== 0)).toEqual([]);
+  expect(f.stores.origins().get(SESSION)).toEqual(new Set([BOX]));
   expect(sessionHome(f.global.db, SESSION)).toBeNull();
   const key = f.remotes.get(BOX)!.worktree.storeKey;
   recordLocation(f.global.db, { sessionId: SESSION, stores: ["global", "repo:fixture-repo", key], home: null,

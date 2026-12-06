@@ -2,6 +2,8 @@ import { createDeliveryObserver } from "@spider/intercom/protocol";
 import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { randomUUID } from "node:crypto";
+import type { RpcWaitEdge } from "./run-store";
+import { messageText, parseEscalationLines } from "./escalation-lines";
 import { bindEventSink, newEventGateState, reportEvent, unbindEventSink, type EventSink } from "./rpc-event-gate";
 export { MAX_BUFFERED_BYTES, MAX_BUFFERED_EVENTS, MAX_BUFFERED_PERSISTED, MAX_BUFFERED_PERSISTED_BYTES } from "./rpc-event-gate";
 export { PERSISTED_EVENT_TYPES } from "./schemas";
@@ -81,8 +83,10 @@ export function createEventGate(initial?: EventSink, requestedModel?: string): E
   };
 }
 
-export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (event: Record<string, any>) => void, requestedModel?: string, testTiming: { steerReplyTimeoutMs?: number } = {}) {
-  let closed = false, settled = false, stopping = false, discardAfterSettle = false;
+export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (event: Record<string, any>) => void, requestedModel?: string, options: { steerReplyTimeoutMs?: number; onWaitEdge?: (edge: RpcWaitEdge) => void } = {}) {
+  let closed = false, stopping = false, discardAfterSettle = false;
+  let turn: "running" | "waiting" | "settled" = "running";
+  let question: Pick<Extract<RpcWaitEdge, { status: "waiting" }>, "severity" | "summary"> | undefined;
   let steering: string[] = [], followUp: string[] = [];
   let promptAccepted = false, failureReason: string | undefined, stderrTail = "", warnedDisposition = false;
   const deliveryObserver = createDeliveryObserver<string>();
@@ -179,7 +183,7 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
     catch { return false; }
   };
   const maybeComplete = () => {
-    if (!stopping && pending.size === 0 && (discardAfterSettle || (settled && steering.length === 0 && followUp.length === 0))) close();
+    if (!stopping && turn !== "waiting" && pending.size === 0 && (discardAfterSettle || (turn === "settled" && steering.length === 0 && followUp.length === 0))) close();
   };
   const request = (command: Record<string, any>, timeoutMs?: number): Promise<SteerAck> => new Promise(resolve => {
     const id = randomUUID();
@@ -275,9 +279,24 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
         if (p.command === "steer") releaseSteer(event.id);
       }
     } else if (event.type === "agent_start") {
-      settled = false;
+      const resumed = turn === "waiting";
+      turn = "running";
+      discardAfterSettle = false;
+      question = undefined;
+      if (resumed) options.onWaitEdge?.({ status: "running" });
+    } else if (event.type === "message_end" && event.message?.role === "assistant" && options.onWaitEdge) {
+      question = undefined;
+      if (event.message.stopReason === "stop") {
+        for (const { severity, summary } of parseEscalationLines((messageText(event.message.content) ?? "").trim())) {
+          if (severity !== "warning" && summary) question = { severity, summary };
+        }
+      }
     } else if (event.type === "agent_settled") {
-      settled = true;
+      if (!closed && !stopping && event.aborted !== true && question && options.onWaitEdge) {
+        turn = "waiting";
+        options.onWaitEdge({ status: "waiting", waitId: randomUUID(), ...question });
+      } else turn = "settled";
+      question = undefined;
       // pi 1.2 can settle an aborted run and then exit RPC mode with code 0.
       // Owned shutdown already has its cancellation cause; unexpected aborts
       // must not become a successful result just because the pipe closed cleanly.
@@ -303,7 +322,7 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
       steering = next;
       followUp = Array.isArray(event.followUp) ? event.followUp : [];
       // Queue removal alone is not delivery: clear_queue also removes entries.
-      if (settled && (steering.length > 0 || followUp.length > 0)) {
+      if (turn === "settled" && (steering.length > 0 || followUp.length > 0)) {
         discardAfterSettle = true; send({ type: "clear_queue" }); finalizeSettledSteers();
       }
     } else if (event.type === "message_start" && event.message?.role === "user" && !stopping) {
@@ -338,13 +357,13 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
     }
   });
   const startSteer = (message: string): Promise<SteerAck> => {
-    if (closed || stopping || settled || discardAfterSettle) {
+    if (closed || stopping || turn !== "running" || discardAfterSettle) {
       const error = "Child has completed or is shutting down; start a fresh run.";
       for (const next of waitingSteers.splice(0)) { clearTimeout(next.timer); next.finish(refused(next.message, error)); }
       return Promise.resolve(refused(message, error));
     }
     steerBusy = true;
-    const ack = request({ type: "steer", message }, testTiming.steerReplyTimeoutMs ?? 10_000);
+    const ack = request({ type: "steer", message }, options.steerReplyTimeoutMs ?? 10_000);
     return ack;
   };
   return {

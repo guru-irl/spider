@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -41,9 +41,9 @@ vi.mock("node:fs", async importOriginal => {
 
 const roots: string[] = [];
 const peer = "00000000-0000-4000-8000-000000000001";
-function fixture(): string {
+function fixture({ ownCleanup = false } = {}): string {
   const root = mkdtempSync(join(dirname(scratchDbPath("artifact-staging")), "staging-"));
-  roots.push(root);
+  if (!ownCleanup) roots.push(root);
   return join(root, "staging");
 }
 function digest(bytes: Buffer): string { return createHash("sha256").update(bytes).digest("hex"); }
@@ -436,7 +436,15 @@ it("startup sweep removes only old outgoing artifacts with no journal operation"
 }, 5000);
 
 it.each(["chunk", "reconstruction"])("concurrent processes safely publish the same incoming %s", async phase => {
-  const root = fixture();
+  const root = fixture({ ownCleanup: true });
+  const children = new Map<ReturnType<typeof spawn>, Promise<void>>();
+  onTestFinished(async () => {
+    for (const proc of children.keys()) {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }
+    await Promise.all(children.values());
+    rmSync(dirname(root), { recursive: true, force: true });
+  });
   const bytes = Buffer.alloc(4096, 42);
   const manifest = makeManifest("concurrent-incoming", bytes, bytes.length);
   const limits = { ...DEFAULT_LIMITS, chunkBytes: bytes.length, stagingBytes: bytes.length * 2 };
@@ -455,48 +463,62 @@ it.each(["chunk", "reconstruction"])("concurrent processes safely publish the sa
       }
       return next(specifier, context);
     } });
-    const wait = (path, ms) => {
-      const end = Date.now() + ms;
-      while (!fs.existsSync(path) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
-    };
+    // The parent kills both children at the case timeout. Re-read each marker
+    // so a signal published before its waiter starts cannot be missed.
+    const gate = new Int32Array(new SharedArrayBuffer(4));
+    const wait = path => { while (!fs.existsSync(path)) Atomics.wait(gate, 0, 0, 5); };
     const original = fs.renameSync;
+    let sawContender = false;
     fs.renameSync = (from, to) => {
       const part = String(from).includes(input.phase === 'chunk' ? '/chunks/' : '/complete/') && String(from).endsWith('.part');
-      if (part && input.role === 'a') { fs.writeFileSync(input.ready, '1'); wait(input.otherDone, 700); }
-      const result = original(from, to);
-      if (part && input.role === 'b') fs.writeFileSync(input.otherDone, '1');
-      return result;
+      if (part && input.role === 'a') {
+        fs.writeFileSync(input.ready, '1');
+        // The second publisher cannot publish while this writer holds SQLite.
+        // Wait until it is about to call the same operation, not until it returns.
+        wait(input.contending);
+        sawContender = true;
+      }
+      return original(from, to);
     };
     syncBuiltinESMExports();
     const { openStaging } = await import(pathToFileURL(input.module).href);
-    if (input.role === 'b') wait(input.ready, 2500);
     const store = openStaging(input.root, input.peer, input.limits);
     try {
       store.declare(input.manifest, input.role + '-op');
+      if (input.role === 'b') {
+        fs.writeFileSync(input.prepared, '1');
+        wait(input.ready);
+        fs.writeFileSync(input.contending, '1');
+      } else wait(input.prepared);
       if (input.phase === 'chunk') store.receive(input.manifest, 0, Buffer.alloc(4096, 42));
       else store.assemble(input.manifest);
-      process.stdout.write(JSON.stringify({ ok: true }));
+      process.stdout.write(JSON.stringify({ ok: true, sawContender }));
     } catch (error) { process.stdout.write(JSON.stringify({ ok: false, error: String(error) })); }
     finally { store.close(); }
   `;
-  const child = (role: "a" | "b") => new Promise<{ ok: boolean; error?: string }>((resolve, reject) => {
+  const child = (role: "a" | "b") => new Promise<{ ok: boolean; sawContender?: boolean }>((resolve, reject) => {
     const proc = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], {
       env: { ...process.env, NODE_NO_WARNINGS: "1" }, stdio: ["pipe", "pipe", "pipe"],
     });
+    children.set(proc, new Promise(done => { proc.once("close", () => done()); }));
+    proc.stdin.on("error", reject);
     let stdout = "", stderr = "";
     proc.stdout.on("data", data => { stdout += data; });
     proc.stderr.on("data", data => { stderr += data; });
     proc.on("error", reject);
     proc.on("close", code => {
       if (code !== 0 || stderr) return reject(new Error(`child ${role}: ${stderr || code}`));
-      try { resolve(JSON.parse(stdout)); } catch (error) { reject(error); }
+      try {
+        const result = JSON.parse(stdout);
+        if (result.error || !result.ok) return reject(new Error(`child ${role}: ${result.error ?? "publication failed"}`));
+        resolve(result);
+      } catch (error) { reject(error); }
     });
     proc.stdin.end(JSON.stringify({ role, phase, root, peer, limits, manifest, module: join(process.cwd(), "packages/roam/src/staging.ts"),
-      ready: join(dirname(root), `${phase}-ready`), otherDone: join(dirname(root), `${phase}-done`) }));
+      prepared: join(dirname(root), "prepared"), ready: join(dirname(root), "ready"), contending: join(dirname(root), "contending") }));
   });
   const [a, b] = await Promise.all([child("a"), child("b")]);
-  expect(a.error).toBeUndefined();
-  expect(b.error).toBeUndefined();
+  expect(a.sawContender).toBe(true);
   expect(a.ok && b.ok).toBe(true);
   const verify = openStaging(root, peer, limits);
   try { expect(readFileSync(verify.assemble(manifest))).toEqual(bytes); } finally { verify.close(); }

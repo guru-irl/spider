@@ -106,7 +106,7 @@ export function registerChild(sessionId: string, runId: string, handle: ChildHan
     child.lastEventAt = Date.now();
     if (event.type !== "status") return;
     const status = (event.payload as { status?: unknown } | undefined)?.status;
-    if (typeof status !== "string" || !["queued", "running", "paused", "done", "failed", "cancelled"].includes(status)) return;
+    if (typeof status !== "string" || !["queued", "running", "paused", "waiting", "done", "failed", "cancelled"].includes(status)) return;
     child.runStatus = status as RunStatus;
   });
 }
@@ -137,8 +137,8 @@ export function activeChildCount(sessionId: string): number {
   return count;
 }
 
-/** Session-local liveness for tool guards. Unlike cache warming, a silent
- * child is still running, so there is no inactivity cutoff or DB query. */
+/** The sleep guard only counts work that can finish without a reply.
+ * Unlike cache warming it has no inactivity cutoff. */
 export function hasRunningChildren(sessionId: string): boolean {
   for (const handle of registry.get(sessionId)?.children?.values() ?? []) {
     const status = handle.runStatus;

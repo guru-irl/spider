@@ -34,7 +34,7 @@ export function readIntroStats(session: Session, now: number, db?: Db): StartupS
 export function readSpiderStats(sessionId: string, fresh: boolean, db?: Db): Pick<StartupSessionStats, "runs" | "todos"> {
   if (!db) return fresh ? { runs: { total: 0, active: 0 }, todos: 0 } : { runs: undefined, todos: undefined };
   const row = db.prepare(`SELECT COUNT(*) AS total,
-    COALESCE(SUM(status IN ('queued', 'running', 'paused')), 0) AS active,
+    COALESCE(SUM(status IN ('queued', 'running', 'paused', 'waiting')), 0) AS active,
     (SELECT COUNT(*) FROM todos WHERE session_id = @id AND done = 0) AS todos
     FROM runs WHERE session_id = @id`).get({ id: sessionId }) as { total: number; active: number; todos: number };
   return { runs: { total: row.total, active: row.active }, todos: row.todos };

@@ -47,7 +47,7 @@ const TASK_WHITESPACE = " \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u
 
 export function readRunningTodoTasks(db: Db, sessionId: string): string[] {
   const rows = db.prepare(`SELECT substr(task, 1, 512) AS task FROM runs
-    WHERE session_id = ? AND status = 'running' AND trim(task, ?) <> ''
+    WHERE session_id = ? AND status IN ('running', 'waiting') AND trim(task, ?) <> ''
     ORDER BY rowid DESC LIMIT 6`).all(sessionId, TASK_WHITESPACE) as { task: string }[];
   return rows.map(row => row.task);
 }

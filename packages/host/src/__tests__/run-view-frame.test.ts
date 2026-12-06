@@ -285,3 +285,29 @@ test('a failed stop is visible inline and does not close the transcript', async 
   expect(f.screen()).toContain('The run changed ownership.');
   expect(f.back).not.toHaveBeenCalled();
 });
+
+test('the current owner can reply to a waiting run and stop it if it asks again', async () => {
+  const f = fixture({ status: 'waiting' });
+  expect(f.frame()[0]).toContain('· waiting ·');
+  f.input('Use option B.'); f.input('\r'); await tick();
+  expect(f.message).toHaveBeenCalledExactlyOnceWith('Use option B.');
+  f.snapshot('running', 'rpc', true, null);
+  expect(f.frame()[0]).toContain('· running ·');
+  f.snapshot('waiting', 'rpc', true, null);
+  expect(f.input(stopKey)).toContain('Alt+X again to stop this run');
+  f.input(stopKey); await tick();
+  expect(f.kill).toHaveBeenCalledTimes(1);
+  f.snapshot('cancelled', 'rpc', false, null); f.finish();
+  f.input('Do not send.'); f.input('\r'); f.input(stopKey); f.input(stopKey);
+  expect(f.message).toHaveBeenCalledTimes(1);
+  expect(f.kill).toHaveBeenCalledTimes(1);
+});
+
+test('an unreachable waiting run keeps the saved view but no live controls', () => {
+  const f = fixture({ status: 'waiting', disablePipe: true });
+  expect(f.screen()).toContain('The owning session has no live RPC pipe.');
+  expect(f.screen()).not.toContain('Alt+X stop');
+  f.input('Do not send.'); f.input('\r'); f.input(stopKey); f.input(stopKey);
+  expect(f.kill).not.toHaveBeenCalled();
+  expect(f.message).not.toHaveBeenCalled();
+});

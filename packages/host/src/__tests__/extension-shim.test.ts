@@ -1,19 +1,22 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, onTestFinished } from "vitest";
 import { createRequire } from "node:module";
 import { runInNewContext, constants as vmConstants } from "node:vm";
 import { isNativeError } from "node:util/types";
 import ts from "typescript";
-import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { accessSync, constants as fsConstants, lstatSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, realpathSync, statSync, rmSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { resolve, join } from "node:path";
+import { basename, dirname, resolve, join, relative, isAbsolute, sep } from "node:path";
 
 const require = createRequire(import.meta.url);
 const { extensionShim } = require("../../../../scripts/extension-shim.mjs");
 
-function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: boolean; compileError?: Error; importThrows?: boolean; importRejects?: boolean; factoryThrows?: boolean; warnings?: unknown[][]; nativeError?: unknown; nativeImport?: (url: string) => Promise<unknown>; bundle?: string } = {}) {
+const emptyMaps = "01000-02000 r--p 00000000 00:00 0 [heap]\n";
+
+function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: boolean; compileError?: Error; importThrows?: boolean; importRejects?: boolean; factoryThrows?: boolean; warnings?: unknown[][]; nativeError?: unknown; nativeImport?: (url: string) => Promise<unknown>; bundle?: string; maps?: string | Error } = {}) {
   const forwarded: { receiver: unknown; args: unknown[] }[] = [];
   const original = function(this: unknown, ...args: unknown[]) { forwarded.push({ receiver: this, args }); };
-  const process = { emitWarning: original };
+  const process = { emitWarning: original, platform: "linux", arch: globalThis.process.arch,
+    env: {}, versions: globalThis.process.versions };
   let wrapped = false;
   let deferredRestored = false;
   let received: unknown;
@@ -26,10 +29,16 @@ function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: bo
     .replace(/^import .*;$/gm, "")
     .replace("export default async function spider", "async function spider");
   const context = {
-    process, URL, isNativeError, pathToFileURL: (path: string) => new URL(path),
+    process, URL, isNativeError, pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
     piHost: { AssistantMessageComponent: class AssistantMessageComponent {}, ToolExecutionComponent: class ToolExecutionComponent {}, copyToClipboard: async (_text: string) => {} },
     piTui: { Markdown: class Markdown {}, Spacer: class Spacer {} },
-    statSync: () => ({ mtimeNs: 1n, size: 2n }),
+    statSync: options.bundle && isAbsolute(options.bundle) ? statSync : () => ({ mtimeNs: 1n, size: 2n }),
+    accessSync, fsConstants, lstatSync, createRequire, realpathSync, basename, dirname, join, relative, isAbsolute, sep, TextDecoder,
+    readFileSync: (path: string, encoding?: BufferEncoding) => {
+      if (path !== "/proc/self/maps") return encoding ? readFileSync(path, encoding) : readFileSync(path);
+      if (options.maps instanceof Error) throw options.maps;
+      return Buffer.from(options.maps ?? emptyMaps);
+    },
     constants: options.missing ? undefined : { USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol("loader") },
     runInThisContext: () => {
       warn();
@@ -223,3 +232,92 @@ it("runs a throwing bundle's real top-level code exactly once and keeps its orig
     expect(thrown).toBe(globals.__shimOriginalError);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+function addonFixture() {
+  const base = resolve(".spider/scratch/build-id");
+  mkdirSync(base, { recursive: true });
+  const dir = mkdtempSync(join(base, "sqlite addon-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const pkg = join(dir, "node_modules", "better-sqlite3");
+  const bindings = join(dir, "node_modules", "bindings");
+  const bundle = join(dir, "bundle.mjs");
+  const effects = join(dir, "effects");
+  // Exercise module evaluation separately from extension activation.
+  writeFileSync(bundle, `import { appendFileSync } from "node:fs";
+const mark = value => appendFileSync(${JSON.stringify(effects)}, value + "\\n");
+mark("module");
+export default () => mark("factory");
+`);
+  mkdirSync(join(pkg, "lib"), { recursive: true });
+  mkdirSync(bindings, { recursive: true });
+  const manifest = (version = "12.11.1") => writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "better-sqlite3", version, main: "lib/index.js" }));
+  manifest();
+  writeFileSync(join(bindings, "package.json"), JSON.stringify({ name: "bindings", version: "1.5.0", main: "bindings.js" }));
+  for (const file of [join(pkg, "lib/index.js"), join(pkg, "lib/database.js"), join(bindings, "bindings.js")]) {
+    writeFileSync(file, `throw new Error("Resolution must not execute a dependency");`);
+  }
+  return {
+    bundle, manifest, effects: () => {
+      try { return readFileSync(effects, "utf8").trim().split("\n"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return []; }
+    },
+    addon(slot = "build/Release") {
+      const path = join(pkg, slot, "better_sqlite3.node");
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "This file can be resolved, not loaded.");
+      return realpathSync(path);
+    },
+  };
+}
+
+function mapsRow(path: string, details: { range?: string; device?: string; inode?: bigint } = {}) {
+  const { dev, ino } = statSync(path, { bigint: true });
+  // Encode host stat values in Linux maps format, including the high minor bits.
+  const major = (dev / 0x100n) % 0x1000n + (dev / 0x100000000000n) * 0x1000n;
+  const minor = dev % 0x100n + ((dev / 0x100000n) % 0x1000000n) * 0x100n;
+  const pair = [major, minor].map(n => n.toString(16)).join(":");
+  return `${details.range ?? "01000-02000"} r-xp 00000000 ${details.device ?? pair} ${details.inode ?? ino} ${path}\n`;
+}
+
+it("keeps exactly one stable bundle line for the release watcher", () => {
+  const bundle = "/release/extension.js";
+  expect(extensionShim(bundle).split("\n").filter((line: string) => line.startsWith("  const bundle = ")))
+    .toEqual(['  const bundle = "/release/extension.js";']);
+});
+
+it("loads on Linux with a verified empty inventory even without package metadata", async () => {
+  const f = fixture({ maps: emptyMaps });
+  expect(await f.context.load()).toBe("native");
+});
+
+it.each(["build/Release", `lib/binding/node-v${process.versions.modules}-linux-${process.arch}`])(
+  "reuses a matching Linux image with repeated segments in %s", async slot => {
+    const candidate = addonFixture();
+    const path = candidate.addon(slot);
+    const f = fixture({ bundle: candidate.bundle, maps: mapsRow(path) + mapsRow(path, { range: "02000-03000" }), missing: true });
+    await f.context.load();
+    expect(candidate.effects()).toEqual(["module", "factory"]);
+  },
+);
+
+it.each(["deleted inode", "wrong device", "multiple images", "malformed row", "empty read", "failed read", "missing addon", "ambiguous slots"].flatMap(scenario =>
+  ["native", "fallback"].map(mode => [scenario, mode] as const)))(
+  "refuses Linux candidate evaluation on %s with the %s loader", async (scenario, mode) => {
+    const candidate = addonFixture();
+    const path = candidate.addon();
+    let maps: string | Error = mapsRow(path);
+    switch (scenario) {
+      case "deleted inode": maps = mapsRow(path, { inode: statSync(path, { bigint: true }).ino + 1n }).trimEnd() + " (deleted)\n"; break;
+      case "wrong device": maps = mapsRow(path, { device: "fff:ffffff" }); break;
+      case "multiple images": maps += mapsRow(candidate.addon("build/Debug"), { range: "02000-03000" }); break;
+      case "malformed row": maps = "01000-02000 r-xp 00000000 not-a-device 1 " + path + "\n"; break;
+      case "empty read": maps = ""; break;
+      case "failed read": maps = new Error("maps unavailable"); break;
+      case "missing addon": rmSync(path); break;
+      case "ambiguous slots": candidate.addon("build/Debug"); break;
+    }
+    const f = fixture({ bundle: candidate.bundle, maps, missing: mode === "fallback", nativeImport: url => import(/* @vite-ignore */ url) });
+    await f.context.load();
+    expect(candidate.effects()).toEqual([]);
+  },
+);

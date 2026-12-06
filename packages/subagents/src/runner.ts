@@ -1,4 +1,4 @@
-import { appendRunEvent, type Db } from "@spider/db-core";
+import { appendRunEvent, bus, type Db } from "@spider/db-core";
 import { RunStore, isTerminalRunStatus, type RunRow, type RunStatus, type TerminalRunStatus } from "./run-store";
 import { RunEventTailer } from "./event-tailer";
 import { emitStatus } from "./run-events";
@@ -12,6 +12,7 @@ import { isHandledPrompt, PERSISTED_EVENT_TYPES } from "./rpc-child";
 import { publishLiveRunEvent } from "./live-events";
 import { recordRunUsage, safelyReportUsage, warnUsage } from "./usage";
 import { isLocalRun, rememberOwnedRun } from "./roam-origin";
+import { DURABLE_ATTACHED } from "./durable-child";
 import { PENDING_COMPLETION } from "./completion-delivery";
 
 export const UNDELIVERED_RUN_QUERY: string = `SELECT 1 FROM runs r WHERE r.id=? AND r.status!='cancelled'
@@ -112,6 +113,7 @@ export class Runner {
       role: opts.role,
       name: run.name ?? undefined,
       childMode: this.deps.childMode,
+      supervise: this.deps.supervise,
       reviewerExcludeTools: this.deps.reviewerExcludeTools,
       subagentOnlyExtensions: this.deps.subagentOnlyExtensions,
       task: opts.task,
@@ -149,6 +151,10 @@ export class Runner {
   /** Persist the RPC events worth keeping. Rebuilt per activation so a reload rebinds it to the new DB. */
   private rpcSink(run: RunRow): (event: Record<string, any>) => void {
     return event => {
+      if ((event as Record<PropertyKey, unknown>)[DURABLE_ATTACHED] === true) {
+        bus.emit({ runId: run.id, sessionId: this.sessionId, ts: Date.now(), type: "child_attached" });
+        return;
+      }
       publishLiveRunEvent(run.id, event);
       if (event.spiderDurablePersisted) return;
       if (event.type === "spider_usage") {
@@ -190,6 +196,7 @@ export class Runner {
       durable: handle.durable, pid: handle.pid, startTime: handle.startTime, wait: () => exit,
       kill: reason => kill(reason), ...(killAsync ? { killAsync: (graceMs?: number, reason?: string) => killAsync(graceMs, reason) } : {}),
       ...(handle.steer ? { steer: handle.steer.bind(handle) } : {}),
+      ...(handle.isAttached ? { isAttached: handle.isAttached.bind(handle) } : {}),
       ...(handle.bindEvents ? { bindEvents: handle.bindEvents.bind(handle) } : {}),
       unbindEvents: () => { handle.relinquished = true; handle.unbindEvents?.(); },
       ...(handle.release ? { release: handle.release.bind(handle) } : {}),
@@ -432,6 +439,7 @@ export class Runner {
       kill: reason => raw.kill(reason),
       ...(raw.killAsync ? { killAsync: (graceMs?: number, reason?: string) => raw.killAsync!(graceMs, reason) } : {}),
       ...(raw.steer ? { steer: (message: string) => raw.steer!(message) } : {}),
+      ...(raw.isAttached ? { isAttached: () => raw.isAttached!() } : {}),
       detach: () => {},
     };
     this.ownHandle(run, handle);

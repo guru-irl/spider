@@ -15,6 +15,8 @@ import type { SupervisorState } from './durable-child';
 import { processStartTime } from './process-identity';
 import { HERDR_NOTICES } from '@spider/herdr/notices';
 
+const UNOWNED_WAIT_LIMIT_MS = 2 * 60 * 60 * 1000;
+
 // This file is a separate executable. Importing the extension never starts it.
 const requestFile = process.argv[2];
 if (!requestFile) throw new Error('A subagent supervisor request file is required.');
@@ -42,6 +44,11 @@ const clients = new Set<Socket>(), connections = new Set<Socket>();
 let owner: Socket | undefined, stopping = false, finished = false;
 const state: SupervisorState = { ...launch, version: 1, socket: socketPath, supervisorPid: process.pid, supervisorStartTime: processStartTime(process.pid), ownerPid: null, herdrTerminal: process.env.HC_TERMINAL_ID };
 const prior = store.get(runId);
+if (prior?.status === 'waiting') {
+  // Only the existing supervisor can end this wait. A stale launch request
+  // must neither start a replacement Pi nor claim that the live one exited.
+  unlinkSync(requestFile); db.close(); process.exit(1);
+}
 if (!prior || !['queued', 'running', 'paused'].includes(prior.status)) {
   const saved = { exitCode: prior?.status === 'done' ? 0 : prior?.status === 'cancelled' ? 130 : 1,
     result: prior?.result ?? (prior ? undefined : 'Run no longer exists.') };
@@ -63,25 +70,49 @@ const persist = (event: Record<string, any>) => {
     summary: event.message ?? event.error ?? (event.type === 'spider_compaction' ? 'Child compacted.' : 'Child pending queue changed.'), payload: event });
 };
 let persistenceError: unknown;
+let parked = false, waitExpired = false;
+let waitTimer: ReturnType<typeof setTimeout> | undefined;
+function syncWaitTimer(): void {
+  if (!parked || owner || stopping || finished) {
+    clearTimeout(waitTimer);
+    waitTimer = undefined;
+  } else waitTimer ??= setTimeout(() => {
+    waitTimer = undefined;
+    if (owner || stopping || finished || store.get(runId)?.status !== 'waiting') return;
+    waitExpired = true;
+    child.closeRpcInput?.();
+  }, UNOWNED_WAIT_LIMIT_MS);
+}
+
 const childEnv: Record<string, string> = { ...spec.env, TMPDIR: directory };
 for (const key of ['HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HC_SCOPE']) {
   if (process.env[key]) childEnv[key] = process.env[key]!;
   else delete childEnv[key];
 }
+const waitCapable = spec.childMode === 'rpc';
+// Record capability before Pi can publish a raw escalation in its own DB connection.
+appendRunEvent(db, { runId, sessionId, ts: Date.now(), type: 'child_supervisor', payload: { version: 1, directory,
+  ...(waitCapable ? { waitCapable: true } : {}) } });
 const child = directSpawner({ ...spec, env: childEnv, supervisor: undefined, onRpcEvent(event) {
   try { persist(event); } catch (error) { persistenceError = error; console.error('Could not persist child event', error); }
   for (const client of clients) send(client, { type: 'event', event: { ...event, spiderDurablePersisted: true } });
-} });
+} }, waitCapable ? { onWaitEdge(edge) {
+  try {
+    if (store.applyRpcWaitEdge(runId, edge)) { parked = edge.status === 'waiting'; syncWaitTimer(); }
+  } catch (error) {
+    persistenceError = error;
+    child.closeRpcInput?.();
+  }
+} } : undefined);
 state.childPid = child.pid; state.childStartTime = child.startTime;
 if (child.pid !== undefined) store.setPid(runId, child.pid, process.pid, child.startTime);
-appendRunEvent(db, { runId, sessionId, ts: Date.now(), type: 'child_supervisor', payload: { version: 1, directory } });
 const server = createServer(client => {
   connections.add(client);
   let authenticated = false;
   client.on('error', () => {});
   client.on('close', () => {
     clients.delete(client); connections.delete(client);
-    if (owner === client) { owner = undefined; state.ownerPid = null; try { saveState(); } catch {} }
+    if (owner === client) { owner = undefined; state.ownerPid = null; syncWaitTimer(); try { saveState(); } catch {} }
   });
   attachRpcReader(client, message => {
     if (message.token !== token) { client.destroy(); return; }
@@ -89,7 +120,7 @@ const server = createServer(client => {
       if (owner && owner !== client && !owner.destroyed) {
         send(client, { type: 'unavailable', reason: 'Another live parent owns this subagent. Reconnect after that parent releases it.' }); client.end(); return;
       }
-      authenticated = true; owner = client; clients.add(client);
+      authenticated = true; owner = client; clients.add(client); syncWaitTimer();
       state.ownerPid = Number.isInteger(message.ownerPid) ? message.ownerPid : null; saveState();
       send(client, { type: 'attached', childPid: child.pid }); return;
     }
@@ -97,7 +128,7 @@ const server = createServer(client => {
     const reply = (value: unknown) => send(client, { type: 'reply', id: message.id, value });
     if (message.op === 'steer' && typeof message.message === 'string') {
       const row = store.get(runId);
-      if (stopping || finished || !row || !['queued', 'running', 'paused'].includes(row.status)) return reply({ accepted: false, delivery: 'refused', error: 'Run has finished or was explicitly stopped.' });
+      if (stopping || finished || !row || !['queued', 'running', 'paused', 'waiting'].includes(row.status)) return reply({ accepted: false, delivery: 'refused', error: 'Run has finished or was explicitly stopped.' });
       if (!child.steer) return reply({ accepted: false, delivery: 'refused', error: 'Print children cannot be steered.' });
       void child.steer(message.message).then(reply, error => reply({ accepted: false, error: String(error) }));
     } else if (message.op === 'stop') {
@@ -126,8 +157,9 @@ stop = () => {
   child.kill();
 };
 const exit = await child.wait();
-finished = true;
+finished = true; syncWaitTimer();
 const outcome = decideOutcome(db, runId, exit.exitCode, exit.result);
+if (waitExpired) outcome.result = `${outcome.result}\n\nStopped after waiting 2 h with no parent attached.`;
 if (persistenceError) { outcome.status = 'failed'; outcome.result = `Child event persistence failed. ${String(persistenceError)}`; }
 db.transaction(() => {
   if (store.finish(runId, outcome)) emitStatus(db, { runId, sessionId, status: outcome.status });

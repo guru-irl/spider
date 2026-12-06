@@ -312,7 +312,7 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
         if (p.reply) releaseSteer(event.id);
       }
     } else if (event.type === "agent_start") {
-      const resumed = turn === "waiting";
+      const resumed = turn === "waiting" && !closed && !stopping;
       turn = "running";
       discardAfterSettle = false;
       question = undefined;
@@ -412,6 +412,7 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
   };
   return {
     failureReason: (): string | undefined => failureReason,
+    closeInput: close,
     /** Routes an event through the same gate as the child's own events (for the spawner's warnings). */
     report: (event: Record<string, any>): void => gate.report(event),
     unbindEvents: (): void => gate.unbind(),

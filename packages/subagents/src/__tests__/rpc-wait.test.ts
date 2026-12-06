@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { attachRpcReader, ownRpcChild } from "../rpc-child";
 import type { RpcWaitEdge } from "../run-store";
 
@@ -74,4 +74,131 @@ it("without a waiting consumer RPC still closes on a question", () => {
   f.ask();
   expect(f.child.stdin.writableEnded).toBe(true);
   expect(f.edges).toEqual([]);
+});
+
+const queue = (steering: string[]) => ({ type: "queue_update", steering, followUp: [] });
+const user = (text: string) => ({ type: "message_start", message: { role: "user", content: [{ type: "text", text }], timestamp: 124 } });
+
+it("waiting reply sends one prompt on the same pipe and waits for conversation entry", async () => {
+  const f = fixture();
+  f.ask();
+  const answer = f.rpc.steer("Use option B.");
+  const command = f.commands.at(-1)!;
+  expect(f.commands).toHaveLength(2);
+  expect(command).toEqual({ id: expect.any(String), type: "prompt", message: "Use option B.", streamingBehavior: "steer" });
+  f.reply(command, "started");
+  expect(f.edges.map(e => e.status)).toEqual(["waiting"]);
+  f.out({ type: "agent_start" });
+  expect(f.edges.map(e => e.status)).toEqual(["waiting", "running"]);
+  expect(f.events.some(e => e.type === "steer_delivery" && e.delivered)).toBe(false);
+  f.out(user("Use option B."));
+  expect(await answer).toMatchObject({ accepted: true, delivered: true, requestId: command.id });
+  expect(f.events.filter(e => e.type === "steer_delivery" && e.delivered)).toEqual([expect.objectContaining({ requestId: command.id })]);
+  f.assistant("Finished using option B.");
+  f.settle();
+  expect(f.child.stdin.writableEnded).toBe(true);
+});
+
+it.each(["handled", "refused"] as const)("a %s reply leaves the wait answerable after queue cleanup", async disposition => {
+  const f = fixture();
+  f.out(queue(["An earlier queued input"]));
+  f.ask();
+  f.out(queue([])); // The clear_queue response does not start a turn.
+  expect(f.commands.at(-1)!.type).toBe("clear_queue");
+  const answer = f.rpc.steer("First answer");
+  expect(f.commands.at(-1)).toMatchObject({ type: "prompt", message: "First answer", streamingBehavior: "steer" });
+  f.reply(f.commands.at(-1)!, disposition === "handled" ? "handled" : new Error("Authentication expired"));
+  expect(await answer).toMatchObject({ delivered: false, delivery: disposition === "handled" ? "consumed by an extension, not delivered" : "refused" });
+  expect(f.child.stdin.writableEnded).toBe(false);
+  expect(f.edges.map(e => e.status)).toEqual(["waiting"]);
+  const next = f.rpc.steer("Second answer");
+  expect(f.commands.at(-1)).toMatchObject({ type: "prompt", message: "Second answer" });
+  f.reply(f.commands.at(-1)!, "started");
+  f.out({ type: "agent_start" });
+  f.out(user("Second answer"));
+  expect(await next).toMatchObject({ delivered: true });
+});
+
+it("a child can start itself while waiting and Pi queues the next reply", async () => {
+  const f = fixture();
+  f.ask();
+  f.out({ type: "agent_start" }); // A job notice started this turn, not a parent reply.
+  expect(f.edges.map(e => e.status)).toEqual(["waiting", "running"]);
+  const reply = f.rpc.steer("Keep the summary short.");
+  const c = f.commands.at(-1)!;
+  expect(c).toMatchObject({ type: "prompt", streamingBehavior: "steer" });
+  f.out(queue(["Keep the summary short."]));
+  f.reply(c, "queued");
+  expect(f.events.filter(e => e.type === "steer_delivery").at(-1)).toMatchObject({ queued: true, delivered: false, requestId: c.id });
+  f.out(queue([]));
+  f.out(user("Keep the summary short."));
+  expect(await reply).toMatchObject({ delivered: true, requestId: c.id });
+});
+
+it("an unknown reply is not resent and does not block a distinct reply", async () => {
+  vi.useFakeTimers();
+  onTestFinished(() => vi.useRealTimers());
+  const f = fixture();
+  f.ask();
+  const first = f.rpc.steer("First answer");
+  const a = f.commands.at(-1)!;
+  expect(a).toMatchObject({ type: "prompt", message: "First answer" });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(await first).toMatchObject({ delivery: "no reply yet, delivery unknown", requestId: a.id });
+  expect(f.commands).toHaveLength(2);
+  const second = f.rpc.steer("Distinct answer");
+  const b = f.commands.at(-1)!;
+  expect(b).toMatchObject({ type: "prompt", message: "Distinct answer" });
+  f.reply(a, "started");
+  f.out({ type: "agent_start" });
+  f.out(user("First answer"));
+  expect(f.events.filter(e => e.type === "steer_delivery" && e.delivered)).toEqual([expect.objectContaining({ requestId: a.id })]);
+  f.reply(b, "handled");
+  expect(await second).toMatchObject({ delivered: false, requestId: b.id });
+  expect(f.commands).toHaveLength(3);
+});
+
+it("a late acceptance reports its own entry without undoing a newer wait", async () => {
+  const f = fixture();
+  f.ask();
+  const first = f.rpc.steer("First answer");
+  const a = f.commands.at(-1)!;
+  expect(a).toMatchObject({ type: "prompt", message: "First answer" });
+  f.out({ type: "agent_start" });
+  f.out(user("First answer"));
+  f.ask("ESCALATION[question]: What next?");
+  const secondWait = f.edges.at(-1);
+  expect(secondWait).toMatchObject({ status: "waiting", summary: "What next?" });
+  expect(secondWait).not.toEqual(f.edges[0]);
+  f.reply(a, "started");
+  expect(await first).toMatchObject({ delivered: true, requestId: a.id });
+  expect(f.edges.at(-1)).toBe(secondWait);
+  expect(f.child.stdin.writableEnded).toBe(false);
+});
+
+it.each(["rewritten text", "different input"])("does not credit an uncorrelated user entry: %s", async text => {
+  const f = fixture();
+  f.ask();
+  const pending = f.rpc.steer("Exact requested reply");
+  const c = f.commands.at(-1)!;
+  expect(c).toMatchObject({ type: "prompt", message: "Exact requested reply" });
+  f.reply(c, "started");
+  f.out({ type: "agent_start" });
+  f.out(user(text));
+  f.ask("ESCALATION[question]: Another question");
+  expect(await pending).toMatchObject({ delivery: "accepted but not confirmed", delivered: false, requestId: c.id });
+  expect(f.edges.at(-1)).toMatchObject({ status: "waiting", summary: "Another question" });
+});
+
+it("uses prompt while running so Pi can start the reply across settlement", async () => {
+  const f = fixture();
+  const pending = f.rpc.steer("At the boundary");
+  const c = f.commands.at(-1)!;
+  expect(c).toMatchObject({ type: "prompt", streamingBehavior: "steer" });
+  f.ask(); // Pi had deferred request preflight while emitting agent_settled.
+  f.reply(c, "started");
+  f.out({ type: "agent_start" });
+  f.out(user("At the boundary"));
+  expect(await pending).toMatchObject({ delivery: "delivered", requestId: c.id });
+  expect(f.edges.map(e => e.status)).toEqual(["waiting", "running"]);
 });

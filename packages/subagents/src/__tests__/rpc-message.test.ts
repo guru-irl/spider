@@ -247,3 +247,40 @@ describe("steerable child message routing", () => {
     expect(writes).toHaveLength(0); expect(f.routed).toHaveLength(0);
   });
 });
+
+it("routes waiting replies only through the owning session", async () => {
+  const f = fixture("rpc", true), received: string[] = [];
+  f.store.applyRpcWaitEdge(f.id, { status: "waiting", waitId: "answer", severity: "question", summary: "Which option?" });
+  registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer: async text => {
+    received.push(text);
+    return { accepted: true, delivered: true, delivery: "delivered" };
+  } });
+  const send = makeMessageHandler(), args = { to: f.id, message: "Use option B." };
+  expect(await send(args, { ...f, sessionId: "owner" })).toMatchObject({ details: { delivery: "delivered" } });
+  expect(await send(args, { ...f, sessionId: "peer" })).toMatchObject({ content: expect.stringContaining("owning session owner"), details: { delivery: "refused" } });
+  expect(received).toEqual(["Use option B."]);
+  expect(f.routed).toEqual([]);
+});
+
+it.each([" ", " /quit", "x".repeat(16 * 1024 + 1)])("does not send invalid waiting reply input (%#. case)", async message => {
+  const f = fixture();
+  f.store.applyRpcWaitEdge(f.id, { status: "waiting", waitId: "answer", severity: "question", summary: "Which option?" });
+  const steer = vi.fn();
+  registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer });
+  const result = await makeMessageHandler()({ to: f.id, message }, { ...f, sessionId: "owner" });
+  expect(result.details.delivery).toBe("refused");
+  expect(steer).not.toHaveBeenCalled();
+});
+
+it("a rejected waiting reply points to the same child and how to stop it", async () => {
+  const f = fixture();
+  registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer: async () => {
+    // The status changed between the initial row read and the RPC response.
+    f.store.applyRpcWaitEdge(f.id, { status: "waiting", waitId: "answer", severity: "question", summary: "Which option?" });
+    return { accepted: false, delivery: "refused", error: "Authentication expired" };
+  } });
+  const result = await makeMessageHandler()({ to: f.id, message: "Use B." }, { ...f, sessionId: "owner" });
+  expect(result.details.delivery).toBe("refused");
+  expect(result.content).toMatch(/Authentication expired.*waiting.*spider kill/i);
+  expect(result.content).not.toMatch(/start a fresh run/i);
+});

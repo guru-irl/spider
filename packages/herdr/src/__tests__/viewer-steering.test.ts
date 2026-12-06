@@ -17,9 +17,12 @@ import type { SteerReply } from '../contracts.js';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); cleanupScratch(); });
-function fixture(requestingSession = 'owner') {
+function fixture(requestingSession = 'owner', initial: 'running' | 'queued' | 'paused' = 'running') {
   const db = openDbAt(scratchDbPath('viewer-steer'), 'worktree'); const store = new RunStore(db);
-  const runId = store.create({ sessionId: 'owner', agent: 'worker' }).id as RunId; store.start(runId); store.setLaunch(runId, { childMode: 'rpc' });
+  const runId = store.create({ sessionId: 'owner', agent: 'worker' }).id as RunId;
+  if (initial !== 'queued') store.start(runId);
+  if (initial === 'paused') db.prepare("UPDATE runs SET status='paused' WHERE id=?").run(runId);
+  store.setLaunch(runId, { childMode: 'rpc' });
   const observed: string[] = [];
   const child = { wait: async () => ({ exitCode: 0 }), kill: () => {}, detach: () => {}, steer: async (text: string) => { observed.push(text); return { accepted: true, delivered: true, delivery: 'delivered' as const }; } };
   registerChild('owner', runId, child);
@@ -45,8 +48,9 @@ describe('viewer steering', () => {
     expect(reply).toEqual({ delivery: 'refused', accepted: false, delivered: false, queued: false, error: 'Owned by another session.' });
   });
   it.each(['queued', 'paused', 'failed', 'cancelled'] as const)('preserves the owning action refusal for a %s child', async status => {
-    const h = fixture();
-    h.store.finish(h.runId, { status });
+    const live = status === 'queued' || status === 'paused';
+    const h = fixture('owner', live ? status : 'running');
+    if (!live) h.store.finish(h.runId, { status });
     expect(await submitViewerSteer(h.client, h.runId, 'Use case B')).toMatchObject({ accepted: false, delivery: 'refused' });
     expect(h.observed).toEqual([]);
   });

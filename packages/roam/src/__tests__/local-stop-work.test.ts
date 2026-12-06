@@ -14,6 +14,8 @@ import { HERDR_LABELS, type Owner, type TerminalSummary } from "@spider/herdr/co
 import { createJobStore, jobJournalRoot, type JournalJob } from "@spider/herdr/jobs/store";
 import { reapStoppedSessionRuns } from "../../../subagents/src/reaper";
 import type { RunRow } from "../../../subagents/src/run-store";
+import { localWriterBlockers } from "../relocate/local-writers";
+import { createStopWork } from "../relocate/local-stop-work";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import type { RelocateAdapterOptions, SessionId } from "../relocate/types";
 
@@ -112,6 +114,19 @@ it("settles only proven absent local runs of this session", async () => {
   expect(project.prepare("SELECT session_id, payload FROM run_events WHERE run_id='own-gone' AND type='status'").all())
     .toEqual([{ session_id: id, payload: JSON.stringify({ status: "cancelled" }) }]);
   expect(replica.prepare("SELECT 1 FROM run_events WHERE run_id='already-terminal'").all()).toEqual([]);
+});
+
+it("waiting work without a PID blocks a move or stop until proved absent", async () => {
+  const { options, checkout, project } = fixture();
+  run(project, "idle-writer", { status: "waiting", pid: null });
+  expect(await localWriterBlockers(id, checkout, [], options)).toEqual([
+    "subagent run idle-writer is waiting for a reply. Answer or stop it before moving.",
+  ]);
+  const work = createStopWork(options);
+  expect(await work.settleRuns(id, async () => false)).toEqual([{ kind: "check", reason: expect.stringContaining("idle-writer") }]);
+  expect(state(project, "idle-writer")).toBe("waiting");
+  expect(await work.settleRuns(id, async row => row.id === "idle-writer" && row.pid === null)).toEqual([]);
+  expect(state(project, "idle-writer")).toBe("cancelled");
 });
 
 it.each(["host_pid", "pid_start_time", "origin_machine", "session_id"] as const)("keeps a run pending if %s changes after the absence probe", async field => {

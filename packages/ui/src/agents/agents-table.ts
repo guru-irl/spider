@@ -164,9 +164,10 @@ export class AgentsTable implements Component {
   render(width: number): string[] {
     this.hits = undefined;
     const agents = this.read();
-    const running = agents.filter(agent => isAgentActive(agent.status)).length;
-    const done = agents.length - running;
-    const subtitle = [running ? `${running} running` : "", done ? `${done} done` : ""].filter(Boolean).join(" · ");
+    const waiting = agents.filter(agent => agent.status === "waiting").length;
+    const running = agents.filter(agent => isAgentActive(agent.status)).length - waiting;
+    const done = agents.length - running - waiting;
+    const subtitle = [running ? `${running} running` : "", waiting ? `${waiting} waiting` : "", done ? `${done} done` : ""].filter(Boolean).join(" · ");
     return renderDecisionFrame(width, this.ports, agents.length ? "Agents" : "No agents", subtitle, {
       beforeClose: [["↑↓", "agent"], ["Enter", "open"]], bottomShortcut: "Option+Shift+↑",
     }, rect => this.body(width, rect, agents));

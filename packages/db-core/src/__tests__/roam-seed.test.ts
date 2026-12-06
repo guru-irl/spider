@@ -34,6 +34,7 @@ describe("roaming seeding", () => {
       addRun.run("queued", SESSION, "queued");
       addRun.run("running", SESSION, "running");
       addRun.run("paused", SESSION, "paused");
+      addRun.run("waiting", SESSION, "waiting");
       addRun.run("finished", SESSION, "done");
       const addEvent = db.prepare("INSERT INTO run_events (uuid, run_id, session_id, ts, type) VALUES (?, ?, ?, ?, 'progress')");
       addEvent.run("old-z", "running", SESSION, 1);
@@ -41,6 +42,7 @@ describe("roaming seeding", () => {
       addEvent.run("queued-event", "queued", SESSION, 3);
       addEvent.run("paused-event", "paused", SESSION, 4);
       addEvent.run("finished-event", "finished", SESSION, 5);
+      addEvent.run("waiting-event", "waiting", SESSION, 5);
       db.exec(`CREATE TEMP TRIGGER fail_seed BEFORE INSERT ON main.roam_changes
         WHEN NEW.entity = 'run_events' BEGIN SELECT RAISE(ABORT, 'fixture seed failure'); END`);
       expect(() => seedSession(db, SESSION, 1, storeKey, 1)).toThrow(/fixture seed failure/);
@@ -53,8 +55,9 @@ describe("roaming seeding", () => {
       expect(result.complete).toBe(false);
       expect(readSessionState(db, SESSION)).toMatchObject({ epoch: 1, state: "active" });
       expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'runs' ORDER BY row_key").all()).toEqual([
-        { row_key: "paused" }, { row_key: "queued" }, { row_key: "running" },
+        { row_key: "paused" }, { row_key: "queued" }, { row_key: "running" }, { row_key: "waiting" },
       ]);
+      expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'run_events' AND row_key = 'waiting-event'").all()).toEqual([{ row_key: "waiting-event" }]);
       expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'todos'").all()).toEqual([{ row_key: "todo-a" }]);
       addEvent.run("new", "running", SESSION, 6);
       expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity = 'run_events' AND json_extract(body_json, '$.run_id') = 'running' ORDER BY seq").all())

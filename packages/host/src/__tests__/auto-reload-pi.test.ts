@@ -13,6 +13,7 @@ import { boxReloadFiles, publishFile } from "./fixtures/box-reload.js";
 
 const initial = { sha: "aaaaaaa", dirty: false, builtAt: "2026-01-01T00:00:00.000Z", version: "0.1.0" };
 const updated = { sha: "bbbbbbb", dirty: false, builtAt: "2026-01-02T00:00:00.000Z", version: "0.1.0" };
+const emptySqliteMaps = "01000-02000 r--p 00000000 00:00 0 [heap]\n";
 const reloadBridge = Symbol.for("spider.test.box-reload");
 let root: string;
 let session: AgentSession | undefined;
@@ -110,6 +111,9 @@ it("runs the registered command through pi and reloads without input or model tu
 it.each(["ordinary switch", "shim replaced after the final check"] as const)(
   "loads the active box release through Pi without a model turn: %s", async scenario => {
     const box = boxReloadFiles(root);
+    const maps = join(root, "sqlite-maps.txt");
+    publishFile(maps, emptySqliteMaps);
+    vi.stubEnv("SPIDER_TEST_SQLITE_MAPS", maps);
     // Real native ESM modules must report their own path and run their own code.
     // The bridge only supplies the detector from this test worker's source tree.
     (globalThis as Record<symbol, unknown>)[reloadBridge] = (pi: Parameters<typeof registerAutoReload>[0], url: string) => {
@@ -203,3 +207,66 @@ export default function (pi) {
     expect(errors).toEqual([]);
   }, 5000,
 );
+
+
+it.each(["reload", "startup"] as const)("shows the SQLite refusal notice through Pi on %s", async phase => {
+  const box = boxReloadFiles(root);
+  const maps = join(root, "sqlite-maps.txt");
+  const mappedImage = "01000-02000 r-xp 00000000 08:01 123 /old release/better_sqlite3.node (deleted)\n";
+  publishFile(maps, phase === "reload" ? emptySqliteMaps : "unreadable maps\n");
+  vi.stubEnv("SPIDER_TEST_SQLITE_MAPS", maps);
+  const events: string[] = [];
+  (globalThis as Record<symbol, unknown>)[reloadBridge] = (event: string) => events.push(event);
+  const mark = 'value => globalThis[Symbol.for("spider.test.box-reload")](value)';
+  box.install("a", "", `
+export default pi => {
+  pi.on("session_shutdown", () => (${mark})("shutdown"));
+  pi.registerTool({ name: "spider_fixture", label: "Spider fixture", description: "Fixture tool",
+    parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }) });
+};`);
+  box.install("b", "", `(${mark})("candidate evaluated"); export default () => (${mark})("candidate activated");`);
+  box.activate(phase === "reload" ? "a" : "b");
+
+  const provider = fauxProvider({ models: [{ id: "fixture" }], tokensPerSecond: 0 });
+  const models = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
+    modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  models.registerNativeProvider(provider.provider);
+  const settings = SettingsManager.inMemory({ packages: [], compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
+  const loader = new DefaultResourceLoader({
+    cwd: root, agentDir: box.agentDir, settingsManager: settings, additionalExtensionPaths: [box.shim],
+    noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
+    systemPromptOverride: () => "Local reload test.",
+  });
+  await loader.reload();
+  expect(loader.getExtensions().errors).toEqual([]);
+  ({ session } = await createAgentSession({ cwd: root, agentDir: box.agentDir, resourceLoader: loader,
+    modelRuntime: models, model: provider.getModel(), settingsManager: settings,
+    sessionManager: SessionManager.inMemory(), noTools: "builtin" }));
+  const oldRunner = session.extensionRunner;
+  const errors: string[] = [];
+  const warnings: Array<string | undefined> = [];
+  let noticeRunner: AgentSession["extensionRunner"] | undefined;
+  const ui = { notify(message: string, type?: string) {
+    noticeRunner = session!.extensionRunner;
+    events.push(message);
+    warnings.push(type);
+  } } as unknown as ExtensionUIContext;
+  await session.bindExtensions({ mode: "tui", uiContext: ui,
+    commandContextActions: {} as ExtensionCommandContextActions, onError: error => errors.push(error.error) });
+  if (phase === "reload") {
+    expect(session.getAllTools().map(tool => tool.name)).toContain("spider_fixture");
+    publishFile(maps, mappedImage);
+    box.activate("b");
+    await session.reload();
+    expect(events).toEqual(["shutdown", "Spider update ready. Restart required."]);
+    expect(noticeRunner).not.toBe(oldRunner);
+  } else {
+    expect(events).toEqual(["Spider could not verify its database library; see the log"]);
+  }
+  expect(noticeRunner).toBe(session.extensionRunner);
+  expect(warnings).toEqual(["warning"]);
+  expect(errors).toEqual([]);
+  expect(loader.getExtensions().errors).toEqual([]);
+  expect(session.getAllTools().map(tool => tool.name)).not.toContain("spider_fixture");
+  expect(provider.state.callCount).toBe(0);
+});

@@ -147,3 +147,38 @@ it('backs off repeated failures and does not publish an in-flight reply after cl
   expect(h.changed).toHaveBeenCalledTimes(notifications); expect(h.state.state().snapshot).toBeNull();
   await h.state.refresh(); expect(h.request).toHaveBeenCalledTimes(3); expect(h.timers.size).toBe(0);
 });
+
+it('recovers if an in-flight refresh promise is orphaned without firing its timeout', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), h = fixture();
+  await h.state.refresh();
+  expect(h.state.state().unavailable).toBe(false);
+
+  // Simulate an orphaned refresh: request never settles AND its timeout timer never fires.
+  let releaseLate!: (value: any) => void;
+  h.request.mockImplementationOnce(() => new Promise(resolve => { releaseLate = resolve; }));
+  clock.mockReturnValue(105000);
+  const orphaned = h.state.refresh();
+  expect(h.request).toHaveBeenCalledTimes(2);
+
+  // Within the in-flight window, callers still coalesce onto the pending promise.
+  clock.mockReturnValue(109000);
+  expect(h.state.refresh()).toBe(orphaned);
+  expect(h.request).toHaveBeenCalledTimes(2);
+
+  // Once the in-flight refresh is well past its own timeout without settling, a new refresh abandons it.
+  clock.mockReturnValue(120001);
+  const nextSnap = { ...snapshot(), revision: 7 };
+  h.request.mockResolvedValueOnce(nextSnap);
+  const recovered = h.state.refresh();
+  expect(recovered).not.toBe(orphaned);
+  await recovered;
+  expect(h.request).toHaveBeenCalledTimes(3);
+  expect(h.state.state()).toMatchObject({ snapshot: nextSnap, unavailable: false });
+
+  // Late settlement of the orphaned promise must not overwrite the newer snapshot or clear a newer pending slot.
+  releaseLate({ ...snapshot(), revision: 999 });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(h.state.state().snapshot).toBe(nextSnap);
+  expect(h.timers.size).toBe(0);
+});

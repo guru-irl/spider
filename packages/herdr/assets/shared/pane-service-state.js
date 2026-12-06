@@ -43,37 +43,46 @@ function validateSnapshot(snapshot) {
 export function createPaneServiceState(config, { exec, timer, request, index, refreshMs, staleMs, changed }) {
   const configured = config?.paneServiceConfigured === true;
   const emptyIndex = { snapshot: null, sources: new Map(), hidden: new Map(), key: '' };
-  let current = null, lastSuccess = null, retryAt = 0, failures = 0, pending = null, closed = false;
+  let current = null, lastSuccess = null, retryAt = 0, failures = 0, pending = null, pendingAt = 0, pendingId = 0, pendingTimeout = null, closed = false;
+  const stalePendingMs = refreshMs * 2;
   const unavailable = () => configured && (lastSuccess === null || Date.now() - lastSuccess > staleMs);
   const state = () => ({ configured, index: configured ? current?.index ?? emptyIndex : null,
     snapshot: current?.snapshot ?? null, unavailable: unavailable() });
   const refresh = () => {
     if (!configured || closed) return Promise.resolve();
-    if (pending) return pending;
-    if (Date.now() < retryAt) return Promise.resolve();
-    retryAt = Date.now() + refreshMs;
-    pending = (async () => {
+    const now = Date.now();
+    if (pending) {
+      if (now - pendingAt <= stalePendingMs) return pending;
+      pendingTimeout?.cancel(); pendingTimeout = null; pending = null;
+    }
+    if (now < retryAt) return Promise.resolve();
+    retryAt = now + refreshMs;
+    const id = ++pendingId;
+    pendingAt = now;
+    const run = (async () => {
       let timeout;
       try {
         const reply = await Promise.race([
           request(config, (program, args, options) => exec(program, args, { ...options, timeout: refreshMs }), { op: 'snapshot', withSessionHomes: true }),
-          new Promise((_, reject) => { timeout = timer.every(refreshMs, () => reject(new Error('Pane service timed out'))); }),
+          new Promise((_, reject) => { timeout = timer.every(refreshMs, () => reject(new Error('Pane service timed out'))); pendingTimeout = timeout; }),
         ]);
         const snapshot = validateSnapshot(reply);
         const parsed = index(snapshot);
-        if (closed) return;
+        if (closed || id !== pendingId) return;
         current = { snapshot, index: parsed }; lastSuccess = Date.now(); failures = 0; retryAt = lastSuccess + refreshMs;
       } catch {
-        if (closed) return;
+        if (closed || id !== pendingId) return;
         retryAt = Date.now() + Math.min(60000, refreshMs * 2 ** Math.min(failures++, 4));
       } finally {
-        timeout?.cancel(); pending = null;
-        if (!closed) changed();
+        timeout?.cancel();
+        if (id === pendingId) { pendingTimeout = null; pending = null; }
+        if (!closed && id === pendingId) changed();
       }
     })();
-    return pending;
+    pending = run;
+    return run;
   };
-  return { state, refresh, close() { closed = true; } };
+  return { state, refresh, close() { closed = true; pendingTimeout?.cancel(); pendingTimeout = null; } };
 }
 
 /** Leave rows visible but prohibit native actions for unavailable remote owners. */

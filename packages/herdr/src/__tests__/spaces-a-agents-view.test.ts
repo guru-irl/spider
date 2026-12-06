@@ -115,7 +115,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   const spaces = [{ id: 's1', index: 1, name: 'Work', machine: null, active: true, tabs: [{ id: 'tab', name: 'Writer', active: true, named: true, status: null }] }];
   const stored = new Map<string, string>(), state = new Map<string, unknown>([['agents.sort', 'machine']]);
   if (options.corruptStorage) { stored.set('changed', '{broken'); stored.set('pins', '{}'); }
-  const commands: [string, any][] = [], hcCalls: string[][] = [], execCalls: unknown[][] = [], timers: { delay: number; callback: (cx: any) => unknown }[] = [], copied: string[] = [], overlays: unknown[] = [], snapshots: any[] = [];
+  const commands: [string, any][] = [], hcCalls: string[][] = [], execCalls: unknown[][] = [], timers: { delay: number; callback: (cx: any) => unknown; cancelled?: boolean }[] = [], copied: string[] = [], overlays: unknown[] = [], snapshots: any[] = [];
   const targets: any[] = [];
   let failed = false, addFails = false, notifications = 0, execStarted: (() => void) | null = null;
   let execResult: () => Promise<{ code: number; stdout: string; stderr: string }> = async () => ok({ ok: true, op: 'openSession', terminal: 'local' });
@@ -129,7 +129,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   const cx: any = {
     notify() { notifications++; for (const resolve of noticeWaiters.splice(0)) resolve(); }, stop_propagation() {}, write_to_clipboard(value: string) { copied.push(value); },
     timer: {
-      every(delay: number, callback: (cx: any) => unknown) { timers.push({ delay, callback }); return { cancel() {} }; },
+      every(delay: number, callback: (cx: any) => unknown) { const entry = { delay, callback, cancelled: false }; timers.push(entry); return { cancel() { entry.cancelled = true; } }; },
       after(_delay: number, callback: (cx: any) => unknown) { const task = { callback, cancelled: false }; deferred.push(task); return { cancel() { task.cancelled = true; } }; },
     },
     spawn(fn: (cx: any) => unknown) { return fn(cx); },
@@ -2448,4 +2448,164 @@ it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and op
   displayed.push({ pane: 'local-pane', terminal: 'local', tab: 'tab' });
   expect(byId(view.render(cx), 'move-kill')).toBeDefined();
   await view.close(); await h.view.close();
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refreshing when a feed read hangs and recovers the feed reload latch', async version => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+  const address = 'core-1/remote-agent';
+  const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
+  const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
+  let feedCalls = 0, paneCalls = 0, visible = true;
+  let releaseHungRead!: (value: any) => void;
+  const h = fixture(version, { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
+    projectNavigation: navigation.projectNavigation,
+    createFeedReader: () => ({
+      read: () => {
+        feedCalls++;
+        if (feedCalls === 1) return new Promise(resolve => { releaseHungRead = resolve; });
+        return Promise.resolve({ feeds: [], errors: [], moves: {} });
+      },
+      close: async () => {},
+    }),
+    requestPaneService: async () => { paneCalls++; return snap; },
+    globalThis: { window: { sessionStorage: {} } },
+    window: () => ({ active: true, platform: 'macos', visible }),
+    createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
+  } });
+  try {
+    await h.ready();
+    await microtasks();
+    h.flushTasks();
+    // First feed read is still hung (simulating an orphaned QuickJS promise),
+    // but the initial pane snapshot succeeded.
+    expect(feedCalls).toBe(1);
+    expect(paneCalls).toBe(1);
+    expect(h.view.spiderLoading).toBe(true);
+    let root = h.view.render(h.cx);
+    expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
+
+    // Advance past FEED_DISCONNECT_MS (20s) while the first read is still hung,
+    // firing the periodic feed timer (1s on 0.1.18, 5s on 0.1.13/0.1.16).
+    const tickDelay = version === '0.1.18' ? 1000 : feed.FEED_REFRESH_MS;
+    const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === tickDelay)!;
+    expect(feedTick).toBeDefined();
+
+    // Even at +6s (while read #1 is legitimately still in flight), pane service refreshes independently.
+    clock.mockReturnValue(106000);
+    feedTick.callback(h.cx);
+    await microtasks();
+    h.flushTasks();
+    expect(paneCalls).toBe(2);
+    expect(feedCalls).toBe(1);
+
+    // At +35s (well past FEED_DISCONNECT_MS), pane service stays fresh and remote actions stay enabled,
+    // AND the stuck feed-reload latch has recovered so a new feed read runs.
+    clock.mockReturnValue(135000);
+    feedTick.callback(h.cx);
+    await microtasks();
+    h.flushTasks();
+    expect(paneCalls).toBe(3);
+    expect(feedCalls).toBe(2);
+    expect(h.view.spiderLoading).toBe(false);
+    root = h.view.render(h.cx);
+    expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
+
+    // If the orphaned read #1 ever resolves late, it must not overwrite newer state or corrupt the latch.
+    releaseHungRead({ feeds: [{ ...emptyRunName, sessionId: 'stale', owner: { ...emptyRunName.owner, name: 'Stale' } }], errors: [{ source: 'stale', message: 'Stale error' }] });
+    await microtasks();
+    expect(h.view.spiderFeeds).toEqual([]);
+    expect(h.view.spiderFeedError).toBeNull();
+  } finally {
+    clock.mockRestore();
+    await h.view.close();
+  }
+});
+
+it('0.1.18: B pane service keeps refreshing even while window is hidden so waking never sees a stale lockout', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+  const address = 'core-1/remote-agent';
+  const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
+  const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
+  let paneCalls = 0, visible = false;
+  const h = fixture('0.1.18', { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
+    projectNavigation: navigation.projectNavigation,
+    createFeedReader: () => ({ read: () => new Promise(() => {}), close: async () => {} }),
+    requestPaneService: async () => { paneCalls++; return snap; },
+    globalThis: { window: { sessionStorage: {} } },
+    window: () => ({ active: true, platform: 'macos', visible }),
+    createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
+  } });
+  try {
+    await h.ready();
+    await microtasks();
+    h.flushTasks();
+    expect(paneCalls).toBe(1);
+    const feedTick = h.timers.find(timer => timer.delay === 1000)!;
+    // Display off for 25s, then wakes.
+    clock.mockReturnValue(125000);
+    feedTick.callback(h.cx);
+    await microtasks();
+    h.flushTasks();
+    // While hidden, pane service was still refreshed (or refreshes immediately on wake).
+    visible = true;
+    clock.mockReturnValue(126000);
+    feedTick.callback(h.cx);
+    await microtasks();
+    h.flushTasks();
+    expect(paneCalls).toBeGreaterThanOrEqual(2);
+    const root = h.view.render(h.cx);
+    expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
+  } finally {
+    clock.mockRestore();
+    await h.view.close();
+  }
+});
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B surfaces the unavailable banner and disables remote rows when pane service stops responding even if feed read is hung', async version => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+  const address = 'core-1/remote-agent';
+  const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
+  const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
+  let paneOk = true;
+  const h = fixture(version, { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
+    projectNavigation: navigation.projectNavigation,
+    createFeedReader: () => ({ read: () => new Promise(() => {}), close: async () => {} }),
+    requestPaneService: async () => {
+      if (paneOk) return snap;
+      throw new Error('pane service down');
+    },
+    globalThis: { window: { sessionStorage: {} } },
+    window: () => ({ active: true, platform: 'macos', visible: true }),
+    createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
+  } });
+  try {
+    await h.ready();
+    await microtasks();
+    h.flushTasks();
+    const tickDelay = version === '0.1.18' ? 1000 : feed.FEED_REFRESH_MS;
+    const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === tickDelay)!;
+
+    // Pane service goes down after initial success; advance past FEED_DISCONNECT_MS (20s).
+    paneOk = false;
+    clock.mockReturnValue(125000);
+    feedTick.callback(h.cx);
+    await microtasks();
+    h.flushTasks();
+    const unavailableRoot = h.view.render(h.cx);
+    expect(byId(unavailableRoot, `ag-${address}`)?.events.on_click).toBeUndefined();
+    expect(texts(unavailableRoot)).toContain('Pane service unavailable; run doctor');
+
+    // When pane service comes back after backoff, remote actions re-enable and banner clears.
+    paneOk = true;
+    clock.mockReturnValue(140000);
+    feedTick.callback(h.cx);
+    await microtasks();
+    h.flushTasks();
+    const recoveredRoot = h.view.render(h.cx);
+    expect(byId(recoveredRoot, `ag-${address}`)?.events.on_click).toBeDefined();
+    expect(texts(recoveredRoot)).not.toContain('Pane service unavailable; run doctor');
+  } finally {
+    clock.mockRestore();
+    await h.view.close();
+  }
 });

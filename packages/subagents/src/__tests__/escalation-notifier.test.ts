@@ -165,15 +165,15 @@ it("posts one actionable notice per committed wait across bus, tailer and adopti
   expect(f.sendMessage.mock.calls[0][0].details).toMatchObject({ severity: "warning", summary: "Heads up" });
   f.wait("wait-a", "Which option?");
   f.tailer.poll();
-  coordinators.notifyCurrentWait?.(f.ctx, f.store, f.id);
+  coordinators.notifyCurrentWait(f.ctx, f.store, f.id);
   const asks = f.sendMessage.mock.calls.filter(([m]) => m.details.severity === "question");
   expect(asks).toEqual([[expect.objectContaining({ customType: "spider.escalation", content: expect.stringContaining(f.id),
     details: expect.objectContaining({ waiting: true, runId: f.id, name: "choose-option", summary: "Which option?" }) }), { triggerTurn: true }]]);
   expect(f.claimed()).toEqual([{ waitId: "wait-a" }]);
   const hint = "Waiting for your reply. Use `spider message` to reply to this run.";
   expect(asks[0][0].content).toContain(hint);
-  expect(f.notify.mock.calls.at(-1)?.[0]).toContain(hint);
-  expect(f.notify.mock.calls.at(-1)?.[0]).toContain(f.id);
+  const waitFallbacks = f.notify.mock.calls.filter(([text]) => text.includes(f.id));
+  expect(waitFallbacks).toEqual([[expect.stringContaining(hint), "warning"]]);
 });
 
 it("adoption skips stale waits and rolls back a failed send for the same current wait", () => {
@@ -184,7 +184,7 @@ it("adoption skips stale waits and rolls back a failed send for the same current
   expect(f.sendMessage).not.toHaveBeenCalled();
   f.attach();
   f.sendMessage.mockImplementationOnce(() => { throw new Error("fixture send failure"); });
-  coordinators.notifyCurrentWait?.(f.ctx, f.store, f.id);
+  coordinators.notifyCurrentWait(f.ctx, f.store, f.id);
   expect(f.sendMessage).toHaveBeenCalledTimes(1);
   expect(f.claimed()).toEqual([]);
   f.tailer.poll();
@@ -192,7 +192,7 @@ it("adoption skips stale waits and rolls back a failed send for the same current
   expect(f.claimed()).toEqual([{ waitId: "current" }]);
   f.store.cancel(f.id, "stopped");
   bus.emit({ runId: f.id, sessionId: f.sessionId, type: "status", ts: 10, payload: { status: "waiting", waitId: "current" } });
-  coordinators.notifyCurrentWait?.(f.ctx, f.store, f.id);
+  coordinators.notifyCurrentWait(f.ctx, f.store, f.id);
   expect(f.sendMessage).toHaveBeenCalledTimes(2);
 });
 

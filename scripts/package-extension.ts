@@ -241,7 +241,20 @@ export default async function spider(pi: ExtensionAPI): Promise<unknown> {
   const testMaps = process.env.VITEST ? process.env.SPIDER_TEST_SQLITE_MAPS : undefined;
   if (testMaps || process.platform === "linux") {
     const refusal = linuxSqliteRefusal(bundle, testMaps || "/proc/self/maps");
-    if (refusal) return;
+    if (refusal) {
+      process.stderr.write("Spider: SQLite guard refused activation; " + refusal + ".\n");
+      let notified = false;
+      pi.on("session_start", (event, ctx) => {
+        if (notified) return;
+        notified = true;
+        const message = event.reason === "reload" || event.reason === "resume"
+          ? "Spider update ready. Restart required."
+          : "Spider could not verify its database library; see the log";
+        if (ctx.hasUI) ctx.ui.notify(message, "warning");
+        else process.stderr.write(message + "\n");
+      });
+      return;
+    }
   }
   const finishMacObservation = !testMaps && process.platform === "darwin" ? observeMacSqlite(bundle, pi) : undefined;
   let mod;

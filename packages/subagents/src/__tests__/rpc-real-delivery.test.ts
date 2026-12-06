@@ -14,6 +14,7 @@ import { DURABLE_ATTACHMENT } from "../durable-child";
 import { buildFixture } from "../../../../scripts/test-bundle";
 import { messageText } from "../escalation-lines";
 import { testScratchPath } from "./helpers/testutil";
+import { deferred } from "./helpers/deferred";
 
 const offlinePiRoot = dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
 const offlineExtension = fileURLToPath(new URL("./helpers/offline-steer-extension.ts", import.meta.url));
@@ -114,9 +115,9 @@ it("one rpc child settles a question and starts again on a prompt", async ({ onT
     external: ["better-sqlite3", "sqlite-vec", "@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"] });
   const release = join(root, "first-response"); writeFileSync(release, "hold");
   const sessionId = "offline-parent", events: Record<string, any>[] = [], notices: Record<string, any>[] = [];
-  const attached = Promise.withResolvers<void>();
-  const firstBoundary = Promise.withResolvers<Record<string, any>>();
-  const ended = Promise.withResolvers<Record<string, any>>();
+  const attached = deferred<void>();
+  const firstBoundary = deferred<Record<string, any>>();
+  const ended = deferred<Record<string, any>>();
   const ctx = { db, sessionId, cwd: root, runDbPath: db.raw.name, pi: { sendMessage(message: Record<string, any>) {
     notices.push(message);
     if (message.details?.waiting || message.customType === "spider.subagent_done") firstBoundary.resolve(message);

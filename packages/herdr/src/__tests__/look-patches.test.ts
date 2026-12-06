@@ -339,7 +339,8 @@ it('keeps waiting children live in the panel and Agents list without changing th
   const rejected = vi.fn();
   const { feeds } = agentRenderInputs({ terminals: [], agents: [], spaces: [], panes: [], machines: [], feeds: [content] }, rejected);
   expect(rejected).not.toHaveBeenCalled();
-  const rows = projectAgentChildren([], feeds, 't1', contract, { now: 2000 });
+  expect(feeds).toEqual([content]);
+  const rows = projectAgentChildren([], [content], 't1', contract, { now: 2000 });
   expect(agentChildRows(rows, rejected)).toMatchObject([{ key: waiting.id, status: 'waiting', retained: false, outcome: null, action: { kind: 'ipc' } }]);
   expect(rejected).not.toHaveBeenCalled();
 });

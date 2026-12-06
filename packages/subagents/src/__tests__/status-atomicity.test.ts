@@ -7,6 +7,7 @@ import { makeChildReporter } from "../child-reporter";
 import { teardownAll } from "../coordinators";
 import { reapOrphanRuns } from "../reaper";
 import { freshDb, testScratchPath } from "./helpers/testutil";
+import { deferred } from "./helpers/deferred";
 
 const dbs: Db[] = [];
 afterEach(() => {
@@ -141,7 +142,7 @@ it("waiting status and event commit together", () => {
 
 it("a real exit finalizes a waiting run once", async () => {
   const { db, store } = fixture();
-  const exit = Promise.withResolvers<{ exitCode: number }>();
+  const exit = deferred<{ exitCode: number }>();
   const pending = runner(db, store, () => ({ wait: () => exit.promise, kill() {}, detach() {} }))
     .runForeground({ agent: "worker", task: "work", context: "fresh" });
   const { id } = store.listActive("atomic")[0];

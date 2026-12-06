@@ -16,6 +16,9 @@ import { readSupervisorState, spawnDurableChild, supervisorIsAlive } from "../du
 import { isProcessAlive } from "../kill-process";
 import { testScratchPath } from "./helpers/testutil";
 
+type Notice = { content: string; customType: string; details: {
+  runId: string; waiting?: boolean; output?: string; chain?: unknown;
+} };
 const owner = "waiting-owner";
 const bundles = mkdtempSync(testScratchPath("wait-bundles-"));
 const supervisorEntry = join(bundles, "supervisor.mjs");
@@ -79,7 +82,7 @@ async function fixture(clock = false) {
   const root = mkdtempSync(testScratchPath("wait-story-"));
   const db = openDbAt(join(root, "project.db"), "project"), store = new RunStore(db);
   const globalDb = openDbAt(join(root, "routes.db"), "global");
-  const messages: any[] = [];
+  const messages: Notice[] = [];
   const received = new Map<string, Record<string, any>>();
   const sockets = new Set<Socket>();
   let control: Socket | undefined, clockSocket: Socket | undefined, currentDir: string | undefined;
@@ -116,7 +119,7 @@ async function fixture(clock = false) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const ctx = { db, globalDb, sessionId: owner, cwd: root, runDbPath: db.raw.name,
-    pi: { sendMessage: (m: any) => messages.push(m) } };
+    pi: { sendMessage: (m: Notice) => messages.push(m) } };
   const run = makeRunHandler({ supervise: true, spawner: spec => {
     if (++steps > 1) {
       // Stage progression uses the real Runner. Only the waiting first child
@@ -171,7 +174,7 @@ it("a child asks, waits, receives a reply, and completes on the same run", async
     started_at: row.started_at, ended_at: null, result: null });
   const notice = await f.until(() => f.messages.find(m => m.details.waiting), Boolean);
   expect(notice).toMatchObject({ customType: "spider.escalation", details: { runId: row.id, name: "choose", severity: "question", summary: "Which option?" } });
-  expect(notice.content).toContain("Waiting for your reply. Use `spider message` to reply to this run.");
+  expect(notice?.content).toContain("Waiting for your reply. Use `spider message` to reply to this run.");
   expect(f.messages).toHaveLength(1);
   expect(f.statuses(row.id).filter(isTerminalRunStatus)).toEqual([]);
   expect(existsSync(join(dir, "exit.json"))).toBe(false);
@@ -206,7 +209,7 @@ it("an unowned durable child parks and is adopted without a replacement process"
   const adopted = adoptReloadedChildren(f.ctx);
   expect(adopted.adopted).toEqual([row.id]);
   const notice = await f.until(() => f.messages.find(m => m.details.waiting), Boolean);
-  expect(notice.details).toMatchObject({ runId: row.id, summary: "Which option?" });
+  expect(notice?.details).toMatchObject({ runId: row.id, summary: "Which option?" });
   expect(readSupervisorState(dir)).toMatchObject({ childPid: state.childPid, supervisorPid: state.supervisorPid, ownerPid: process.pid });
   const result = await makeMessageHandler()({ to: row.id, message: "Use option B." }, f.ctx);
   expect(result.details).toMatchObject({ delivery: "delivered" });
@@ -247,7 +250,7 @@ it("an attached wait has no deadline; reattaching resets the two-hour unowned li
   expect(JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"))).toEqual({ exitCode: 1, result });
   expect(f.statuses(row.id).filter(isTerminalRunStatus)).toEqual(["failed"]);
   expect(adoptReloadedChildren(f.ctx).adopted).toEqual([row.id]);
-  expect((await f.finishNotice()).details.output).toBe(result);
+  expect((await f.finishNotice())?.details.output).toBe(result);
 });
 
 it("stopping an idle durable child leaves a cancellation receipt and no replyable process", async () => {
@@ -301,7 +304,7 @@ it("a resumed chain step with no deliverable still stops the chain", async () =>
   f.gate("fail");
   const done = await f.finishNotice(row.id);
   expect(f.store.get(row.id)?.status).toBe("failed");
-  expect(done.details.chain).toMatchObject({ outcome: "stopped", notStarted: ["verify"] });
+  expect(done?.details.chain).toMatchObject({ outcome: "stopped", notStarted: ["verify"] });
   expect(f.steps()).toBe(1);
 });
 

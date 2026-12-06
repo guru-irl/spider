@@ -1,6 +1,7 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
-import { readFileSync, appendFileSync, writeFileSync, chmodSync, existsSync, mkdirSync, readdirSync, symlinkSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
-import { dirname, join } from "node:path";
+import nodeFs, { readFileSync, appendFileSync, writeFileSync, chmodSync, existsSync, mkdirSync, readdirSync, symlinkSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import { mapWorkspace } from "@spider/db-core/roam/repo-map";
@@ -16,7 +17,7 @@ import * as storeApi from "../stores";
 import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
-import { openDb } from "@spider/db-core";
+import { openDb, openDbReadOnly } from "@spider/db-core";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { StoreCut } from "../move-store-cuts";
@@ -1148,7 +1149,40 @@ it("the hub publishes the home before the box applies worktree batches", async (
   expect(worktree.db.prepare("SELECT uuid,text FROM todos").all()).toEqual([{ uuid: "todo-session-a", text: "portable" }]);
 }, 5000);
 it("receipted transfers release artifact journal references on both machines", async () => {
-  const f = fixture(); f.seed(); await service(f).sync();
+  const f = network();
+  const readers: NonNullable<ReturnType<typeof openDbReadOnly>>[] = [];
+  let sync: ReturnType<typeof service> | undefined;
+  onTestFinished(async () => {
+    syncBuiltinESMExports();
+    try { await sync?.drain(); }
+    finally {
+      try { for (const reader of readers) reader.close(); }
+      finally { f.close(); }
+    }
+  });
+  vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(f.root);
+  sync = service(f);
+  const remote = f.remotes.get(BOX)!;
+  for (const { root } of [f.global, remote.global]) {
+    // Avoid the last-connection checkpoint after each operation. The writers still commit at FULL.
+    const reader = openDbReadOnly(join(root, "roam", "journal.db"));
+    if (!reader) throw new Error("Missing fixture journal");
+    readers.push(reader);
+    reader.prepare("SELECT 1 FROM roam_operations LIMIT 1").get();
+  }
+  // This case checks committed references, not crash recovery. Keep real writes and flushes outside these replicas.
+  const roots = [f.global.root, remote.global.root, remote.worktree.root];
+  const fds = new Set<number>();
+  const { openSync, closeSync, fsyncSync } = nodeFs;
+  vi.spyOn(nodeFs, "openSync").mockImplementation((file, flags, mode) => {
+    const fd = openSync(file, flags, mode);
+    if (typeof file === "string" && roots.some(root => file === root || file.startsWith(root + sep))) fds.add(fd);
+    return fd;
+  });
+  vi.spyOn(nodeFs, "closeSync").mockImplementation(fd => { fds.delete(fd); closeSync(fd); });
+  vi.spyOn(nodeFs, "fsyncSync").mockImplementation(fd => { if (!fds.has(fd)) fsyncSync(fd); });
+  syncBuiltinESMExports();
+  f.seed(); await sync.sync();
   const exported = f.calls.find(call => call.operation.kind === "export" && call.operation.args.storeKey === f.remotes.get(BOX)!.worktree.storeKey)!;
   expect((f.journal as ArtifactJournal).hasArtifactReference(exported.operation.id)).toBe(false);
   expect((f.remotes.get(BOX)!.ports.journal as ArtifactJournal).hasArtifactReference(exported.operation.id)).toBe(false);

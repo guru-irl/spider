@@ -17,6 +17,7 @@ export interface DiagnosticStore {
   registrationOnly?: boolean;
 }
 export interface DiagnosticMachine { machineId: string; label: string; peer: Peer | null }
+type ConsumerMachine = DiagnosticMachine & { role: RoamConfig["role"] };
 export interface UsageWorker { pid: number; processIdentity: string | null; serverBuild: string | null }
 export interface LoadedConsumer { machine: string; kind: "pi" | "usage"; pid: number; build: string; roamSchema: number | null }
 export interface DiagnosticPorts {
@@ -82,11 +83,13 @@ export function inspectStore(store: DiagnosticStore, enabled: boolean): Diagnost
   return result;
 }
 
-function localMachine(config: RoamConfig): DiagnosticMachine {
-  return { machineId: config.machineId, label: "local machine", peer: null };
+function localMachine(config: RoamConfig): ConsumerMachine {
+  return { machineId: config.machineId, label: "local machine", peer: null, role: config.role };
 }
-function enrolledMachines(config: RoamConfig): DiagnosticMachine[] {
-  return [localMachine(config), ...config.peers.map(peer => ({ machineId: peer.machineId, label: peer.alias, peer }))];
+function enrolledMachines(config: RoamConfig): ConsumerMachine[] {
+  return [localMachine(config), ...config.peers.map((peer): ConsumerMachine => ({
+    machineId: peer.machineId, label: peer.alias, peer, role: peer.machineId === config.hubMachineId ? "hub" : "box",
+  }))];
 }
 function knownBuild(build: PresenceBuild | null | undefined): build is PresenceBuild {
   if (!build || typeof build.sha !== "string" || typeof build.builtAt !== "string" || typeof build.version !== "string" ||
@@ -125,13 +128,17 @@ function sqliteAtLeast(value: string | null, minor: number): boolean {
   return [major, versionMinor, patch].every(Number.isSafeInteger) && (major > 3 || major === 3 && versionMinor >= minor);
 }
 
-async function inspectMachine(machine: DiagnosticMachine, ports: DiagnosticPorts, requireCapture: boolean, consumers?: LoadedConsumer[]): Promise<Diagnostic[]> {
+async function inspectMachine(machine: ConsumerMachine, ports: DiagnosticPorts, requireCapture: boolean, consumers?: LoadedConsumer[]): Promise<Diagnostic[]> {
   const found: Diagnostic[] = [];
   const issue = (reason: string, repairCommand: string | null = null) => found.push({
     reason: `${machine.label}: ${reason}`, severity: requireCapture ? "block" : "warning", repairCommand,
   });
   const target = ports.targetBuild;
-  if (!knownBuild(target) || target.dirty) issue("Cannot verify the target release build. Reload after installing a release.", "/reload");
+  const verifyRelease = "Verify the active Spider release before restarting.";
+  const verifiedTarget = knownBuild(target) && !target.dirty;
+  const box = machine.role === "box";
+  const reloadCommand = box ? null : "/reload";
+  if (!verifiedTarget) issue(`Cannot verify the target release build. ${box ? verifyRelease : "Reload after installing a release."}`, reloadCommand);
   let records: readonly PresenceRecord[] | undefined;
   try {
     records = await ports.listPresence(machine);
@@ -153,7 +160,8 @@ async function inspectMachine(machine: DiagnosticMachine, ports: DiagnosticPorts
     consumers?.push({ machine: machine.label, kind: "pi", pid: record.pid, build: buildLabel(record.build),
       roamSchema: typeof schema === "number" && Number.isSafeInteger(schema) ? schema : null });
     if (!knownBuild(target) || !sameBuild(record.build, target) || schema !== SCHEMA_VERSION) {
-      issue(`PID ${record.pid} loaded build ${buildLabel(record.build)} without the required release or roaming schema ${SCHEMA_VERSION}. Reload it.`, "/reload");
+      const advice = box ? verifiedTarget ? "Restart Pi to load the active Spider release." : verifyRelease : "Reload it.";
+      issue(`PID ${record.pid} loaded build ${buildLabel(record.build)} without the required release or roaming schema ${SCHEMA_VERSION}. ${advice}`, reloadCommand);
     }
   }
   try {
@@ -164,12 +172,14 @@ async function inspectMachine(machine: DiagnosticMachine, ports: DiagnosticPorts
       try { current = verifiedProbe(await ports.probeUsage(machine, worker.pid)); }
       catch { current = { kind: "unknown" }; }
       if (current.kind === "unknown" || current.kind === "live" && (typeof worker.processIdentity !== "string" || !worker.processIdentity.trim())) {
-        issue(`Usage worker PID ${worker.pid} has uncertain identity. Reload it.`, "/reload");
+        const advice = box ? "Verify the usage dashboard process before restarting." : "Reload it.";
+        issue(`Usage worker PID ${worker.pid} has uncertain identity. ${advice}`, reloadCommand);
       } else if (current.kind === "live" && current.startIdentity === worker.processIdentity) {
         consumers?.push({ machine: machine.label, kind: "usage", pid: worker.pid,
           build: usageBuildLabel(worker.serverBuild), roamSchema: null });
         if (!knownBuild(target) || worker.serverBuild !== `${target.sha}@${target.builtAt}`) {
-          issue(`Usage worker PID ${worker.pid} has an older or unmarked build. Reload it.`, "/reload");
+          const advice = box ? verifiedTarget ? "Restart the usage dashboard process to load the active Spider release." : verifyRelease : "Reload it.";
+          issue(`Usage worker PID ${worker.pid} has an older or unmarked build. ${advice}`, reloadCommand);
         }
       }
     }

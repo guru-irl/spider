@@ -14,6 +14,7 @@ interface BoxReloadFiles {
   shim: string;
   release(id: ReleaseId, prefix?: string): string;
   bundle(id: ReleaseId): string;
+  ready(id: ReleaseId): string;
   writeShim(id: ReleaseId): void;
   writePointer(id: ReleaseId): void;
   activate(id: ReleaseId): void;
@@ -43,15 +44,16 @@ export function boxReloadFiles(root: string, { testSqliteMaps = false }: { testS
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   const release = (id: ReleaseId, prefix = root) => join(prefix, "npm", "spider-releases", id.repeat(64), "node_modules", "@guru-irl", "spider");
   const bundle = (id: ReleaseId) => join(release(id), "dist", "extension.js");
+  const ready = (id: ReleaseId) => `${bundle(id)}.ready`;
   const writeShim = (id: ReleaseId) => publishFile(shim, extensionShim(bundle(id), false, { testSqliteMaps }));
   const writePointer = (id: ReleaseId) => publishFile(pointer, JSON.stringify(release(id)));
-  return { agentDir, release, bundle, shim, pointer, writeShim, writePointer,
+  return { agentDir, release, bundle, ready, shim, pointer, writeShim, writePointer,
     activate(id) { writeShim(id); writePointer(id); },
     install(id, banner, code = "") {
       const file = bundle(id);
       mkdirSync(dirname(file), { recursive: true, mode: 0o755 });
       publishFile(file, banner + code, 0o644);
-      publishFile(`${file}.ready`, banner, 0o644);
+      publishFile(ready(id), banner, 0o644);
     },
   };
 }

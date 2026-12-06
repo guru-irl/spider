@@ -69,6 +69,60 @@ async function guard() {
   return fn!;
 }
 
+function staleConsumers(machine: string) {
+  const p = ports();
+  p.records.set(machine, [presence({ build: { ...target, sha: "1234567" }, capabilities: { roamSchema: 13 } })]);
+  p.workers.set(machine, { pid: 201, processIdentity: "usage-201", serverBuild: `1234567@${target.builtAt}` });
+  return p;
+}
+
+it("advises restart for stale box consumers without a reload command", async () => {
+  const p = staleConsumers(BOX);
+  const box = config({ role: "box", machineId: BOX, peers: [] });
+  const consumers: LoadedConsumer[] = [];
+  const rows = await diagnostics.doctorLocal(box, p, consumers);
+  expect(rows).toEqual([
+    { severity: "block", repairCommand: null, reason: expect.stringMatching(/^local machine: PID 101 .*Restart Pi to load the active Spider release\.$/) },
+    { severity: "block", repairCommand: null, reason: expect.stringMatching(/^local machine: Usage worker PID 201 .*Restart the usage dashboard process to load the active Spider release\.$/) },
+  ]);
+  expect(consumers).toEqual([
+    { machine: expect.stringMatching(/^local machine$/), kind: "pi", pid: 101, build: `1234567@${target.builtAt} v${target.version}`, roamSchema: 13 },
+    { machine: expect.stringMatching(/^local machine$/), kind: "usage", pid: 201, build: `1234567@${target.builtAt}`, roamSchema: null },
+  ]);
+  await expect(diagnostics.assertCompatibleConsumers(config(), p)).rejects.toThrow(
+    /box-1\.invalid: PID 101 .*Restart Pi to load the active Spider release\. box-1\.invalid: Usage worker PID 201 .*Restart the usage dashboard process to load the active Spider release\./,
+  );
+  p.records.set(BOX, [presence()]);
+  p.workers.set(BOX, { pid: 201, processIdentity: "usage-201", serverBuild: `${target.sha}@${target.builtAt}` });
+  await expect(diagnostics.assertCompatibleConsumers(config(), p)).resolves.toBeUndefined();
+});
+
+it("keeps reload advice for stale hub consumers", async () => {
+  const p = staleConsumers(HUB);
+  const consumers: LoadedConsumer[] = [];
+  const rows = await diagnostics.doctorLocal(config(), p, consumers);
+  expect(rows).toEqual([
+    { severity: "warning", repairCommand: "/reload", reason: expect.stringMatching(/^local machine: PID 101 .*Reload it\.$/) },
+    { severity: "warning", repairCommand: "/reload", reason: expect.stringMatching(/^local machine: Usage worker PID 201 .*Reload it\.$/) },
+  ]);
+  expect(consumers.map(({ kind, pid }) => ({ kind, pid }))).toEqual([{ kind: "pi", pid: 101 }, { kind: "usage", pid: 201 }]);
+  await expect(diagnostics.assertCompatibleConsumers(config(), p)).rejects.toThrow(/Reload it\./);
+});
+
+it("requires verification before restarting an unverified box release or usage owner", async () => {
+  const p = staleConsumers(BOX);
+  p.usageProbes.set(201, { kind: "unknown" });
+  const box = config({ role: "box", machineId: BOX, peers: [] });
+  const consumers: LoadedConsumer[] = [];
+  const rows = await diagnostics.doctorLocal(box, { ...p, targetBuild: null }, consumers);
+  expect(rows).toEqual([
+    { severity: "block", repairCommand: null, reason: expect.stringMatching(/verify the active Spider release before restarting/i) },
+    { severity: "block", repairCommand: null, reason: expect.stringMatching(/PID 101 .*verify the active Spider release before restarting/i) },
+    { severity: "block", repairCommand: null, reason: expect.stringMatching(/PID 201 .*verify (?:the )?usage dashboard process before restarting/i) },
+  ]);
+  expect(consumers.map(({ pid }) => pid)).toEqual([101]);
+});
+
 it("enable refuses an older live top-level build", async () => {
   const p = ports();
   p.records.set(HUB, [presence({ build: { ...target, sha: "1234567" } })]);
@@ -154,10 +208,10 @@ it("malformed live process identity cannot masquerade as a recycled PID", async 
   await expect((await guard())(config(), p)).rejects.toThrow(/uncertain|verify/i);
 }, 5000);
 
-it("old usage worker requires reload", async () => {
+it("a stale box usage worker blocks enable until its build matches", async () => {
   const p = ports();
   p.workers.set(BOX, { pid: 201, processIdentity: "usage-201", serverBuild: "1234567@2026-01-02T03:04:05.000Z" });
-  await expect((await guard())(config(), p)).rejects.toThrow(/usage|reload/i);
+  await expect((await guard())(config(), p)).rejects.toThrow("Restart the usage dashboard process to load the active Spider release.");
   p.workers.set(BOX, { pid: 201, processIdentity: "usage-201", serverBuild: `${target.sha}@${target.builtAt}` });
   await expect((await guard())(config(), p)).resolves.toBeUndefined();
 }, 5000);

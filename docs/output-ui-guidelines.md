@@ -217,9 +217,9 @@ transcript. The text set uses
 `◐ ◓ ◑ ◒` when working and `○` when idle. Pi still handles Esc and shows its
 compaction and retry notices.
 
-The agent dock shows one row for running, queued, and paused agents. One active agent keeps its role, name, turns, and elapsed time. Multiple active agents show the two largest role counts and an `others` count if needed. Role names and counts are italic and use the same role color. Decision and status links are right-aligned and compact before role groups are dropped.
+The agent dock shows one row for running, waiting, queued, and paused agents. One live agent keeps its role, name, turns, and elapsed time. Multiple live agents show a separate waiting count before the role groups. Role names and counts are italic and use the same role color. Decision and status links are right-aligned and compact before role groups are dropped.
 
-Click the agent summary or use `/agents` to open the covering table. The table puts active runs first and keeps finished runs while the store retains them. The arrow keys select a row. `Enter` swaps the table for the run view inside the same cover. The child transcript scrolls above a separate composer and usage footer. `Esc` clears any draft before returning to the same row.
+Click the agent summary or use `/agents` to open the covering table. The table puts live runs first and lists waiting separately from running and done. Waiting rows use a static question mark. Finished rows remain while the store retains them. The arrow keys select a row. `Enter` swaps the table for the run view inside the same cover. The child transcript scrolls above a separate composer and usage footer. An owned waiting run with a live pipe keeps its reply and stop controls. `Esc` clears any draft before returning to the same row.
 The `/agents` views and run cards use the same role colors. Worker uses the
 session accent, which defaults to Spider blue (`#82aaff`). The default colors
 for the other roles are reviewer `#ffb86c`, scout `#8be9fd`, planner `#c792ea`,

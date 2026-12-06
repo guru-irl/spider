@@ -32,7 +32,7 @@ This package does not own:
 
 - Rendering. `@spider/ui` reads the `runs` and `run_events` tables that this
   package writes. It owns the Agents table, the detail view, and the agent dock.
-- Per-run UI controls. `spider message` can steer running RPC children, but
+- Per-run UI controls. `spider message` can steer running RPC children and answer waiting ones, but
   this package does not implement the agents UI.
 - The structured-output capture runtime from upstream pi-subagents. Only the
   two env-var name constants came over
@@ -136,50 +136,17 @@ Node command-line flags. Bun, Electron, Node single-executable applications,
 SDK hosts and other parents use `pi` on `PATH`. Herdr resume and role panes
 also use `pi` on `PATH`.
 
-`subagents.childMode` defaults to `"rpc"`. With `"print"`, new launches use the
-legacy argv. An RPC child gets its name before its extensions start, and it
-receives exactly one prompt over stdin. The prompt acknowledgement has no
-startup deadline. If a child exits before it acknowledges the prompt, the run
-fails with the child's stderr tail. After `agent_settled`, spider reconciles
-any steers still in flight and discards any idle queue left behind, then
-closes stdin. It sends no extra prompt to drain that queue. Outcomes still use
-`genuineCompletion` and `run_events`. A clean exit without a deliverable is
-not success.
+`subagents.childMode` defaults to `"rpc"`. With `"print"`, new launches use the legacy one-shot argv. An RPC child has one initial task prompt. The initial acknowledgement has no startup deadline. If the process exits before acknowledging, the error includes its stderr tail.
 
-The parent owns the pipes. Quit, `/new`, `/resume` and `/fork` kill children.
-`/reload` keeps background children running and stops foreground chain steps.
-An RPC abort clears queued continuations, sends `abort`, and closes stdin. It
-keeps the process-group kill as a fallback. If the parent dies abruptly, the
-child sees EOF on stdin. The reaper still collects children whose owning host
-died. Spider records a child's spawn identity as its pid plus its start time,
-which survives Pi's process-title change. Kill and reaper paths that have only
-a pid signal a process only when its identity matches. The owning session
-always uses its in-process handle, even when it failed to capture a start
-time. Spider can still signal a surviving process group after its leader
-exits. Legacy rows use the old command check. When that check cannot confirm
-the process, they fail closed with a truthful lost or orphan reason.
+The durable supervisor owns stdin, stdout, and the run record. It closes stdin after `agent_settled` unless the last clean assistant response contains a `blocked` or `question` escalation. Then the pipe owner commits `waiting` and keeps the same run and process. The owner can reply with `spider message`. The supervisor sends `prompt` with `streamingBehavior: "steer"`; Pi starts a turn when idle or queues it while working. Only `agent_start` resumes the run. `genuineCompletion` and `run_events` still decide the outcome on exit. An exit without a deliverable is a failure, including an exit while waiting. A waiting edge does not advance a chain or pipeline; parallel siblings can still finish.
 
-A background dispatch that has returned is never tied to the parent turn's
-abort signal, in either mode. All tool dispatches are asynchronous, and
-nothing subscribes to a foreground abort signal. Quit, `/new`, `/resume` and
-`/fork` cancel every child of the ending session, including chain steps and
-pipeline stages, and they cancel its pending intercom calls. `/reload` keeps
-background children running and stops chain steps. Cancellation reports keep
-the actual cause. When a session kills its own run, the kill result already
-reports the completion. Spider sends no extra notification unless a steer is
-accepted but not confirmed, or has no reply yet with delivery unknown. Spider
-persists the cancellation before it terminates the child, so the child's
-shutdown reporter cannot replace it. If an owned kill fails, spider restores
-the previous row and its route. It does so only while the child has not
-reported exit and the row still holds that kill's cancellation. A late failure
-to terminate the process group never brings a dead run back. Shutdown
-notifications use `nextTurn` and do not trigger a model turn, including during
-reload. The reason text and the notifier's check both come from
-`shutdown-reason.ts`, so they cannot drift apart. A cancelled chain or
-pipeline does not launch another stage.
+Quit, `/new`, `/resume`, and a fork release supervised children. `/reload` hands their handles to the next activation but stops later chain steps or pipeline stages from starting. No wait timer runs while the parent is attached. Two hours after an unanswered wait becomes unowned, the supervisor closes stdin, and the result records the question and why the run stopped. Reattaching before expiry cancels the deadline. Direct stdio children keep their one-shot behavior and cannot survive parent exit.
 
-In its owner session, you can steer a running child by run ID. A successful
-RPC reply confirms acceptance, not entry into the conversation. Pi input
+An explicit RPC stop clears queued continuations, sends `abort`, and then closes stdin. The process-group kill remains a fallback. Kill and orphan reaping by PID require the saved process start identity; the owning session can use its live handle. Legacy rows use the command check and fail closed if it cannot confirm identity.
+
+Tool dispatches are asynchronous and do not subscribe to the parent turn's abort signal. An explicit kill writes the cancellation before stopping the child, and a late report cannot replace it. If the owned kill fails before exit, spider restores the previous row and route only if they still hold that cancellation. The kill result reports completion to the owner; an extra notice is needed only for accepted or unknown steers without delivery proof. Shutdown notices wait for the next turn rather than starting one. A cancelled chain or pipeline does not launch another stage.
+
+In its owner session, you can steer a running child or answer a waiting child by run ID. A successful RPC reply confirms acceptance, not entry into the conversation. Pi input
 handlers can swallow or transform steers. A `steer_delivery` run event reports
 **delivered** only after a correlated user `message_start` enters the
 conversation. Removal from the queue alone is not delivery. Steer acceptance
@@ -212,9 +179,7 @@ confirmed**, and observed entry upgrades it to **delivered**. Each later steer
 waits at most 10 seconds for an earlier reply. If no reply comes, the later
 steer is **refused** as not sent. If spider writes the later steer, it has its
 own 10-second send deadline for acceptance and observed entry. A late reply
-releases the next waiter in order. Settlement marks unanswered writes as
-unknown, refuses unwritten waiters, and closes stdin, so the run can complete
-without a reply. Exit or stop before acceptance likewise leaves written input
+releases the next waiter in order. Settlement without an actionable question marks unanswered writes as unknown, refuses unwritten waiters and closes stdin. Exit or stop before acceptance likewise leaves written input
 unknown, unless spider observed entry of the exact text. A delivery that was
 already observed stays delivered, even if exit, abort, settlement or timeout
 comes before the reply. Steers that were accepted but not observed at
@@ -229,8 +194,7 @@ registered extension commands, and RPC steer has no option to send literal
 text. For other sessions, spider uses the persisted intercom name when that
 child launched with intercom enabled. A global `run_routes` locator points to
 the owner's runs database for lookup across worktrees. It stores no transport
-messages, and spider deletes it when the run finalizes. Without intercom,
-steering from another session is refused. If optional package resolution
+messages, and spider deletes it when the run finalizes. A waiting run cannot be answered through another session's intercom. Without intercom, cross-session steering is refused. If optional package resolution
 fails, the dispatch result carries a cross-session-steering warning instead of
 the launch failing. Terminal, queued, paused and print runs also refuse
 steers. Child orchestration stays blocked. RPC children load intercom so they

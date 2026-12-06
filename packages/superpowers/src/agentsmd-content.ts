@@ -51,7 +51,8 @@ Prefer \`spider\` verbs over raw built-ins:
   or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
   Pass an explicit **provider-qualified** \`model:\` (e.g.
   \`github-copilot/gpt-6.1-sol\`) scaled to task complexity, plus \`thinking:\`.
-  Subagents report via \`spider.subagent_done\`; there is no blocking wait.
+  Answer a waiting child by run ID with \`spider message\`.
+  Only completion sends \`spider.subagent_done\`.
   For multi-phase work use
   \`pipeline:[worker, reviewer]\`. Give review-only children
   \`context:"fresh"\` and tell them not to edit source.

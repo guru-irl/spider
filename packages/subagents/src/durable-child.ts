@@ -99,7 +99,10 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
       connection.write(JSON.stringify({ token: state.token, op: 'attach', ownerPid: process.pid }) + '\n');
     });
     attachRpcReader(connection, message => {
-      if (message.type === 'attached') { connected = true; available = true; readyResolve(); }
+      if (message.type === 'attached') {
+        connected = true; available = true; readyResolve();
+        try { sink?.({ type: 'child_attached', [DURABLE_ATTACHED]: true }); } catch { /* observers do not own transport */ }
+      }
       else if (message.type === 'unavailable') { unavailableReason = message.reason; available = false; readyResolve(); connection.destroy(); }
       else if (message.type === 'event') { try { sink?.(message.event); } catch { /* event observers do not own transport */ } }
       else if (message.type === 'exit') settle(message.exit);
@@ -135,6 +138,7 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
   };
   return {
     durable: true,
+    isAttached: () => available && !!socket?.writable && !socket.destroyed,
     wait: () => exit,
     steer: (message: string): Promise<SteerAck> => request('steer', { message }),
     kill(reason = 'Explicit stop') { void request('stop', { reason }); },

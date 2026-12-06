@@ -8,7 +8,7 @@ import { runUsageSummary, sumUsage, safelyReportUsage } from "../usage";
 import { RunEventTailer } from "../event-tailer";
 import { Runner, UNDELIVERED_RUN_QUERY, type Spawner } from "../runner";
 import { PipelineCoordinator } from "../pipeline";
-import { getCoordinators, setupEscalationNotifier, trackChain, type SessionCoordinators } from "../coordinators";
+import { getCoordinators, notifyCurrentWait, setupEscalationNotifier, trackChain, type SessionCoordinators } from "../coordinators";
 import { runChain } from "../chain";
 import { runParallel } from "../parallel";
 import { runSingle } from "../single";
@@ -316,7 +316,7 @@ export function adoptReloadedChildren(ctx: any, overrides: RunDeps = {}): AdoptR
       try {
         const ownStore = overrides.makeStore?.(db) ?? new RunStore(db, ctx.globalDb);
         const tailer = new RunEventTailer(db, cursor === undefined ? {} : { sinceId: cursor });
-        const off = setupEscalationNotifier(ctx, ownStore);
+        const off = setupEscalationNotifier({ ...ctx, db }, ownStore);
         tailer.start();
         resource = { db, store: ownStore, tailer };
         resources.set(entry.dbPath, resource);
@@ -331,6 +331,7 @@ export function adoptReloadedChildren(ctx: any, overrides: RunDeps = {}): AdoptR
       onComplete: makeAsyncNotifier({ ...ctx, db: resource.db }), reportUsage: run => safelyReportUsage(resource!.db, run, row => ctx.reportUsage?.(resource!.db, row)), childMode: entry.mode,
     });
     runner.adopt(entry);
+    notifyCurrentWait({ ...ctx, db: resource.db }, resource.store, entry.runId);
   });
   reportAdoptionFailures(ctx, result);
   return result;

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openDbAt } from "@spider/db-core";
+import { bus, openDbAt } from "@spider/db-core";
 import { buildFixture } from "../../../../scripts/test-bundle";
 import { RunStore, isTerminalRunStatus } from "../run-store";
 import { attachRpcReader } from "../rpc-child";
@@ -315,4 +315,14 @@ it("an async parallel sibling finishes while the waiting child stays live", asyn
   expect(f.store.get(sibling.id)).toMatchObject({ status: "done", result: "Peer finished." });
   expect(f.store.get(row.id)).toMatchObject({ status: "waiting", ended_at: null, result: null });
   expect(f.messages.some(m => m.customType === "spider.subagent_done" && m.details.runId === row.id)).toBe(false);
+});
+
+it("the authenticated supervisor attachment is visible to the owning session", async () => {
+  const f = await fixture();
+  const attached: string[] = [];
+  const off = bus.on(e => { if (e.sessionId === owner && e.type === "child_attached" && e.runId) attached.push(e.runId); });
+  onTestFinished(off);
+  const { row, child } = await f.start();
+  await f.until(() => child.isAttached?.(), Boolean);
+  expect(attached).toEqual([row.id]);
 });

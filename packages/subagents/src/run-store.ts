@@ -1,4 +1,4 @@
-import type { Db } from "@spider/db-core";
+import { appendRunEvent, type Db } from "@spider/db-core";
 import { randomUUID } from "node:crypto";
 import { localRunPredicate } from "@spider/db-core/roam/run-origin";
 import { emitStatus } from "./run-events";
@@ -17,6 +17,8 @@ export function isTerminalRunStatus(status: string | undefined): status is Termi
 export type RpcWaitEdge =
   | { status: "waiting"; waitId: string; severity: "question" | "blocked"; summary: string }
   | { status: "running" };
+
+export const RPC_WAIT_RESUMED_EVENT = "rpc_wait_resumed";
 
 const ACTIVE_STATUSES = "('queued', 'running', 'paused', 'waiting')";
 
@@ -133,6 +135,15 @@ export class RunStore {
         WHERE id=@id AND child_mode='rpc' AND status=@previous AND ${local}
         RETURNING session_id`)
         .get({ id, status: edge.status, previous: edge.status === "waiting" ? "running" : "waiting" }) as { session_id: string } | undefined;
+      if (edge.status === "running") {
+        // A pending stop can hide the transition from the run row. Keep the
+        // pipe owner's observation without reviving the cancelled run.
+        const owner = row ?? this.db.prepare(`SELECT session_id FROM runs
+          WHERE id=? AND child_mode='rpc' AND status='cancelled' AND ${local}`).get(id) as typeof row;
+        if (owner) appendRunEvent(this.db, {
+          runId: id, sessionId: owner.session_id, ts: Date.now(), type: RPC_WAIT_RESUMED_EVENT,
+        });
+      }
       if (!row) return false;
       emitStatus(this.db, {
         runId: id, sessionId: row.session_id, status: edge.status,

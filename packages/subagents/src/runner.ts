@@ -1,5 +1,5 @@
 import { appendRunEvent, bus, type Db } from "@spider/db-core";
-import { RunStore, isTerminalRunStatus, type RunRow, type RunStatus, type TerminalRunStatus } from "./run-store";
+import { RPC_WAIT_RESUMED_EVENT, RunStore, isTerminalRunStatus, type RunRow, type RunStatus, type TerminalRunStatus } from "./run-store";
 import { RunEventTailer } from "./event-tailer";
 import { emitStatus } from "./run-events";
 import { buildChildSpawnSpec, type ChildSpawnSpec } from "./pi-args";
@@ -50,6 +50,8 @@ export interface ChildHandle {
 }
 
 export type Spawner = (spec: ChildSpawnSpec) => ChildHandle;
+
+type StopSnapshot = Pick<RunRow, "status" | "ended_at" | "result" | "name"> & { eventId: number };
 
 export interface RunOpts {
   agent: string;
@@ -203,7 +205,7 @@ export class Runner {
       ...(handle.release ? { release: handle.release.bind(handle) } : {}),
     };
     if (shared) registerShared({ runId: run.id, sessionId: this.sessionId, dbPath: this.deps.dbPath, handle: raw, ...shared, survivable: handle.durable || shared.survivable });
-    const restore = (reason: string, before: RunRow | undefined, previousReason: string | undefined) => {
+    const restore = (reason: string, before: StopSnapshot | undefined, previousReason: string | undefined) => {
       // An exit report is final even if group termination later fails during grace.
       if (exited) { this.removeRoute(run.id); return; }
       handle.cancellationReason = previousReason;
@@ -211,7 +213,7 @@ export class Runner {
     };
     handle.kill = (reason = "Run killed from another path.") => {
       const previousReason = handle.cancellationReason;
-      const before = this.deps.store.get(run.id);
+      const before = this.stopSnapshot(run.id);
       handle.cancellationReason = reason;
       try { this.deps.store.cancel(run.id, reason); } catch { /* the kill must still run; finalize records the reason */ }
       try { kill(reason); } catch (error) {
@@ -223,7 +225,7 @@ export class Runner {
     };
     if (killAsync) handle.killAsync = async (graceMs, reason = "Run killed from another path.") => {
       const previousReason = handle.cancellationReason;
-      const before = this.deps.store.get(run.id);
+      const before = this.stopSnapshot(run.id);
       handle.cancellationReason = reason;
       try { this.deps.store.cancel(run.id, reason); } catch { /* the kill must still run; finalize records the reason */ }
       try { await killAsync(graceMs, reason); } catch (error) {
@@ -238,14 +240,29 @@ export class Runner {
     return handle;
   }
 
+  private stopSnapshot(runId: string): StopSnapshot | undefined {
+    // Read the row and the event cursor from the same SQLite snapshot.
+    return this.db.prepare(`SELECT status, ended_at, result, name,
+      COALESCE((SELECT MAX(id) FROM run_events WHERE run_id=runs.id), 0) AS eventId
+      FROM runs WHERE id=?`).get(runId) as StopSnapshot | undefined;
+  }
+
   /** Undo only our optimistic cancellation, never a different terminal outcome. */
-  private uncancel(runId: string, reason: string, before: RunRow | undefined): void {
+  private uncancel(runId: string, reason: string, before: StopSnapshot | undefined): void {
     if (!before || isTerminalRunStatus(before.status)) return;
     const changed = this.db.transaction(() => {
-      const changed = this.db.prepare("UPDATE runs SET status=?, ended_at=?, result=? WHERE id=? AND status='cancelled' AND result IS ?")
-        .run(before.status, before.ended_at, before.result, runId, reason).changes;
-      if (changed) emitStatus(this.db, { runId, sessionId: this.sessionId, status: before.status, summary: before.name ?? undefined });
-      return changed;
+      // Use only newer pipe-owner edges, not the child's advisory status events.
+      // Doing this in the UPDATE serializes rollback with concurrent RPC edges.
+      const restored = this.db.prepare(`UPDATE runs SET ended_at=@ended_at, result=@result,
+        status=COALESCE((SELECT CASE WHEN type=@resume THEN 'running' ELSE 'waiting' END
+          FROM run_events WHERE run_id=@runId AND id>@eventId AND
+            (type=@resume OR (type='status' AND CASE WHEN json_valid(payload) THEN
+              json_extract(payload,'$.status')='waiting' AND json_type(payload,'$.waitId')='text' END))
+          ORDER BY id DESC LIMIT 1), @status)
+        WHERE id=@runId AND status='cancelled' AND result IS @reason RETURNING status`)
+        .get({ ...before, runId, reason, resume: RPC_WAIT_RESUMED_EVENT }) as { status: RunStatus } | undefined;
+      if (restored) emitStatus(this.db, { runId, sessionId: this.sessionId, status: restored.status, summary: before.name ?? undefined });
+      return restored;
     })();
     if (!changed) return;
     this.db.afterCommit(() => {

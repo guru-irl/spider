@@ -8,7 +8,7 @@ This guide covers setup, each feature, the configuration file, and troubleshooti
 
 ## What the integration adds
 
-Spider keeps the session's Herdr status at `working` while its subagents are queued, running, or paused.
+Herdr keeps the owning session's native Pi state. Its idle or done status can include a hint such as `1 waiting` or `2 subagents running`.
 
 `spider exec`, `exec_file`, and `batch` take an `on` machine name. The command runs on that machine, and the full output comes back to pi. Each agent gets one console per machine that shows its commands. A remote job that finishes after its tool call returns posts a `spider.job_done` message to the owning session, at most once.
 
@@ -594,7 +594,7 @@ Each subagent run gets a viewer terminal, parented to the session's agent pane. 
 
 Press Ctrl+O to expand tool output, Ctrl+T to toggle thinking, and Ctrl+C to close the viewer. Large logs open at the tail and label omitted history. The footer shows the run and owner names, model, thinking level, context use, recorded token usage and cost, and run status. An unfinished status that the owner can no longer confirm is labelled `last known`. Missing values have explicit labels. `tail totals` means the viewer has loaded only part of the saved file.
 
-Only a running RPC child with a live pipe has an editor. Press Enter to send a steer through the owning session. The steer appears above the editor with its real delivery state. It disappears when the child records the instruction. A reply with unknown delivery never triggers a retry. Other runs have no editor and show `read-only` in the footer. Blank text, text that starts with `/`, and text over 16 KiB are refused.
+A running or waiting RPC child has an editor when its owning session is reachable and has a live pipe. Press Enter to send a steer or answer. A waiting child starts a new turn in the same run. Its sidebar row has a static **Waiting** badge, not a working animation. The steer appears above the editor with its real delivery state. It disappears when the child records the instruction. A reply with unknown delivery never triggers a retry. Other runs have no editor and show `read-only` in the footer. Blank text, text that starts with `/`, and text over 16 KiB are refused.
 
 The viewer requires the host's pi 1.2.0 or later as a peer dependency. If pi cannot load, it explains why once and opens the text viewer. Different spider frame versions produce one compatibility notice, not unsupported live output.
 
@@ -606,7 +606,7 @@ Spider starts one parked viewer for each unfinished run. Spider does not automat
 
 While the owning session is live, a viewer closes when its run finishes, fails, or is cancelled. Its footer shows the final status, and it holds the output for 2 seconds before closing. An automatic viewer that starts after the run ends closes the same way. A viewer you open while the run is unfinished also closes when the run ends. Focusing an existing automatic viewer does not keep it open after completion.
 
-Owner quit and replacement are exceptions. Those viewers stay open and read-only while the parent is absent. The supervised subagent keeps running. Resuming the same session restores its live handle and lets the viewer reconnect and steer again. During `/reload`, the viewer reconnects without stopping the child.
+Owner quit and replacement are exceptions. Those viewers stay open and read-only while the parent is absent. The supervised subagent can keep running or wait for a reply. Resuming the same session restores its live handle and lets the viewer reconnect. An unanswered wait expires after two hours with no parent attached. During `/reload`, the viewer reconnects without stopping the child.
 
 Opening an already-finished, failed, or cancelled run from the sidebar or the spider panel opens a saved read-only view until you close it. If the live viewer is still closing, spider waits for it to exit before opening the saved view. Viewers never start another subagent and never change how a child runs. Opening or closing a viewer does not change the agent pane.
 
@@ -858,7 +858,7 @@ Other symptoms:
 | A remote call fails with `release-timeout`, or with a spawn error that says `Payload release deadline expired`. | Spider could not confirm the job's terminal within 10 seconds, so the command never ran. Check that the core and the machine are healthy, then retry. |
 | Setup lists process IDs and waits. | These pi processes hold sessions that setup needs to open, or have no record. Run `/reload` in an unrecorded session, or close it. Close only the sessions that setup lists. |
 | A panel session name is dimmed. | The session is not live. Its heartbeat is more than 20 seconds old, or the session closed. The tooltip names the state. |
-| Status shows working with no visible activity. | The session has queued, running, or paused subagents. Open the agents list with Cmd-Shift-A. |
+| The session status says `1 waiting`. | A subagent needs a reply, but the parent is not working on it. Open the Agents list with Cmd-Shift-A to find the run. |
 | Pi says that Herdr features are off in the session. | The integration did not start. See [Turn the integration on or off](#turn-the-integration-on-or-off). |
 | Pi says Herdr is running again. | Spider does not reconnect on its own. Run `/reload` in the session. |
 | Pi says the session's Herdr pane belongs to an instance that has stopped. | A new core replaced the session's core. Close the session and open it again in Herdr. |

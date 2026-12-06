@@ -4,7 +4,7 @@
 
 - `spider run` supports four dispatch modes: single, parallel (`tasks`), sequential (`chain`), and pipeline.
 - Every run needs a concrete task. Children run in the background and report back through `spider.subagent_done`.
-- `subagents.keepCacheWarm` defaults to `true`. It asks pi to keep the parent prompt cache warm while the session has subagents that are starting or running. Set it to `false` to leave pi's warming decision as it is. Child sessions do not override warming.
+- `subagents.keepCacheWarm` defaults to `true`. It asks pi to keep the parent prompt cache warm while subagents are starting or running, not while they are waiting for a reply. Set it to `false` to leave pi's warming decision as it is. Child sessions do not override warming.
 - Warming happens only when pi knows the model's cache lifetime and idle warming is on.
 - Pi still applies its own limit on idle warming.
 - Spider stops asking for warming once the parent has been idle for `subagents.keepCacheWarmMaxIdleMinutes`, 60 by default, and pi then makes its own decision. The clock restarts at each parent turn.
@@ -17,7 +17,7 @@
 - If a run finishes while another session is active, its usage is counted when the owning session is next active or makes its next spider call. It is never counted in the other session.
 - On hosts without usage entries attributed to a model, run usage attaches to the owner's next spider tool result, under tools and in summaries. With this fallback, usage can be lost if the host crashes before it saves the result.
 - Parallel dispatch defaults to a concurrency of `4`. Give tasks short names for the UI.
-- A chain passes `{previous}` to the next step.
+- A chain passes `{previous}` to the next step. A waiting step holds the chain until it exits. A waiting pipeline stage does not hand off, and parallel siblings can still finish.
 - A chain sends one `spider.subagent_done` per finished step. The final step's notice carries the chain outcome and names any steps that did not start. There is no separate chain summary. Failure or cancellation stops the chain.
 - Earlier steps keep their own notices when a chain is cancelled. A kill from the owning session reports through the kill result and normally sends no notice for the cancelled step. It sends one if a steer was accepted but not confirmed, or its delivery is unknown. Other cancellations send the cancelled step's cause and stopped outcome. A shutdown cancellation queues that notice for the next turn; cancelled runs are not re-adopted.
 - Pipeline templates use `{task}` for the first stage's original task text. Both `{previous}` and `{handoff}` use the prior stage's result. Spider does not expand `{outputs.<as>}`, so it stays in the task as literal text.
@@ -73,7 +73,7 @@ To protect the working tree from accidental edits by a reviewer, keep the review
 - To use the legacy `--mode json -p` launch, set `subagents.childMode` to `"print"`.
 - Only the user can configure [`subagents.extensions`](configuration.md#child-extensions), by editing the global config file. These fully absolute paths load in RPC and print children, for single, parallel, chain and pipeline runs. Spider ignores local values. It skips missing files with one warning run event per path.
 - Compatibility checks read the metadata of the binary that is launched, from PATH or from `PI_SUBAGENT_PI_BINARY`.
-- RPC children need a pi binary that supports `--exclude-tools`, `--name`, the `agent_settled` event and the `clear_queue` RPC command.
+- RPC children need a pi binary that supports `--exclude-tools`, `--name`, the `agent_settled` event, `clear_queue`, and `prompt` with `streamingBehavior: "steer"`.
 - If the pi binary is older than `0.85.1`, the minimum verified for RPC, spider falls back to print mode and records why. If the version is unknown, spider keeps RPC and warns.
 - Spider requires pi `1.2.0` or later, and that includes children that load its extension. The fallback for older binaries does not make older hosts supported.
 - RPC and print children follow pi's project-trust policy for non-interactive runs. RPC does not grant extra trust.
@@ -115,38 +115,41 @@ The parent connects through an authenticated local socket with a per-run capabil
 
 At session start, spider finds the session's recorded supervisors in its run database and saved routes. It restores status, kill, steering, and completion delivery. A child that already finished needs no live supervisor. Spider reads its atomic exit receipt and delivers the saved result. A cancelled row is a permanent stop and is not adopted.
 
-When pi quits or switches sessions with `/new`, `/resume` or a fork, spider releases its supervisor sockets without stopping the children. A resumed parent can then steer or kill them. During `/reload`, the process-wide `spider.childRegistry.v1` registry keeps the sockets and hands their live handles to the new activation. Supervised runs use the `independent` lifetime state, so exit hooks left by an older bundle cannot reap them. They have no adoption timeout and finish even if the session never returns. Older direct-stdio handles cannot survive a parent exit and retain their bounded reload cleanup. Finish any run started under the older transport before closing or quitting its parent after an upgrade.
+When pi quits or switches sessions with `/new`, `/resume` or a fork, spider releases its supervisor sockets without stopping the children. A resumed parent can then steer or kill them. During `/reload`, the process-wide `spider.childRegistry.v1` registry keeps the sockets and hands their live handles to the new activation. Supervised runs use the `independent` lifetime state, so exit hooks left by an older bundle cannot reap them. Running children can finish even if the session never returns. A waiting child starts a two-hour limit only when it has no parent attached. Reattaching cancels the limit. If it expires, spider closes the child's input and saves its question and the expiry reason as a failed result for the parent to see on resume. Older direct-stdio handles cannot survive a parent exit and retain their bounded reload cleanup. Finish any run started under the older transport before closing or quitting its parent after an upgrade.
 
-A running chain step survives, but the old activation cannot start its remaining steps after handover. Its completion notice names the steps that did not start. A pipeline's running stage also survives. Dispatch the remaining chain or pipeline stages again when you resume. The supervisor never replays a prompt or launches a replacement child.
+A running or waiting chain step survives, but the old activation cannot start its remaining steps after handover. Its completion notice names the steps that did not start. The current pipeline stage also survives; `/reload` still interrupts the rest of the chain or pipeline. Dispatch the remaining chain or pipeline stages again when you resume. The supervisor never replays a prompt or launches a replacement child.
 
 The supervisor saves the terminal result before it exits and closes its listener, including idle client connections. The saved receipt and run history remain available for resume. `spider doctor` lists independently running children and flags orphaned supervisor state. Rebooting the machine still ends its local processes. This design does not add remote subagent processes.
 
 ## Escalation
 
 - To raise an issue, a child emits `ESCALATION[blocked|question|warning]: <message>`.
-- The parent shows a card while the child is still running, not only when it completes.
 - Use `blocked` when work cannot go on, `question` when you need a decision that changes the outcome, and `warning` for risks or a false premise.
+- When a supervised RPC child ends a turn with a final `blocked` or `question` escalation, the parent gets one **Waiting for your reply** card with the full run ID. The child stays alive. There is no completion notice or cost line yet.
+- Reply with `spider message to:"<run-id>" message:"<answer>"` from the owning session, or type the answer in its run viewer. Pi starts another turn in the same process, run and conversation. The child only moves back to `running` when a turn starts.
+- There is no time limit while the owning parent is attached. If the child cannot take a reply, for example because it lost access to its model, use `spider kill id:"<run-id>"` to stop it.
+- `warning` cards still appear as soon as the child reports them. Print mode, including compatibility fallback, still exits after its one task; it cannot wait for an answer.
 
 ## Messaging and delivery evidence
 
-- `spider message to:"<run-id>" message:"<text>"` steers a running RPC child through the pipe of the session that owns it.
+- `spider message to:"<run-id>" message:"<text>"` steers a running RPC child or answers a waiting one through the session that owns it. Pi queues the reply if the child is working and starts a new turn if it is idle.
 - Spider refuses to steer completed, queued, paused and print-mode runs. A message cannot resume a completed run. Dispatch it again with a corrected brief.
 - Spider refuses steers that start with a slash, because pi might expand them as skills or templates, or reject them as extension commands. An RPC steer has no option to send literal text.
 - If a successful RPC reply has `data.disposition: "handled"`, the tool returns **consumed by an extension, not delivered** at once. A child extension took the input, and the model never got it. Spider does not wait to observe delivery of that input.
-- For queued input, or a legacy reply without a disposition, the tool waits up to `10` seconds from the send for a matching user `message_start`. It returns **delivered** as soon as it sees the input enter the conversation. That confirms entry, not that the model used the input.
+- For queued input or a newly started prompt, the tool waits up to `10` seconds from the send for a matching user `message_start`. It returns **delivered** as soon as it sees the input enter the conversation. That confirms entry, not that the model used the input.
 - If accepted input has not been seen entering the conversation by the deadline, the result is **accepted but not confirmed**. If the input is still queued in the child, the result says that pi delivers it at the child's next turn boundary unless the run ends first, and says "do not resend". The final state appears in the run events and the completion summary.
 - Among the additions seen in the serialized acceptance window, spider prefers one with exactly the sent text. Different text counts as a transformed delivery only after a successful reply, and only when it is the sole addition.
 - Several additions without an exact match stay unconfirmed. Pi input handlers can swallow or rewrite text, and these events carry no request IDs. So a swallowed steer plus one unrelated injected message can look like a transformation, in the immediate tool result too.
 - A steer that is in flight during a reload stays tracked, and the new activation resolves it.
-- After `10` seconds without a reply, the result is **no reply yet, delivery unknown**. Tracking continues until the run settles, exits or stops. Do not resend while the message might still be delivered.
+- After `10` seconds without a reply, the result is **no reply yet, delivery unknown**. Spider can still record late acceptance or entry. Do not resend while the message might still be delivered.
 - A later steer waits up to `10` seconds for the reply to an earlier one. If none comes, spider refuses it as not sent. Once a steer is written, it gets its own send deadline for acceptance and observed entry. A late reply can release the next waiting steer.
-- When the run settles, spider marks unanswered writes as unknown, refuses steers that were never written, and closes stdin. If no reply came before the run settled, exited or stopped, only an entry with exactly the sent text counts as delivered.
+- When the last turn settles without an actionable wait, spider discards idle queued work and closes stdin. A rejected or extension-consumed answer does not end a wait. An acknowledgement without conversation entry is not proof of delivery.
 - Spider never downgrades an observed delivery. Completion reports the counts of delivered, accepted-unconfirmed, extension-consumed, unknown and refused steers. Refused means rejected or never written.
 
 ## Peer sessions and intercom
 
 - RPC children register as named peers through spider's bundled intercom.
-- Another session can target a run ID through its saved route and intercom target. Without intercom, steer from the dispatching session.
+- Another session can steer a running child through its saved route and intercom target. Only the owning session can answer a waiting run. Without intercom, steer from the dispatching session.
 - If intercom is unavailable, the dispatching session can still steer its own RPC child.
 - Peer messages are saved durably before the broker delivers them. Unconfirmed messages stay queued and are retried when the target session starts.
 - Broker acceptance does not prove that the recipient acknowledged the message or that it entered the conversation, so spider reports it as unconfirmed.
@@ -156,7 +159,7 @@ The supervisor saves the terminal result before it exits and closes its listener
 
 1. Open `/agents`, press `Option+Shift+↑`, or click the agent dock.
 2. Select a row and press `Enter`. To open a run directly, use `/agents <run-id>`.
-3. To steer a running RPC child with a live pipe, type in the run view's composer and press `Enter`. The text goes to that child, not to the parent conversation.
+3. To steer or answer an owned RPC child with a live pipe, type in the run view's composer and press `Enter`. The text goes to that child, not to the parent conversation.
 
 | Control | Result |
 | --- | --- |

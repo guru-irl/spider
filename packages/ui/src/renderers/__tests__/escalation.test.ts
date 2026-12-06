@@ -43,3 +43,11 @@ describe("escalation status rows", () => {
     expect(rows.join("\n")).not.toContain(run.runId.slice(0, 8));
   });
 });
+
+it("renders the full waiting run ID and how to reply", () => {
+  const details = { ...run, severity: "question" as const, summary: "Which option?", waiting: true };
+  const rows = renderEscalation(details, { theme, width: 46 });
+  expect(rows.every(row => visibleWidth(row) <= 46)).toBe(true);
+  expect(rows.map(row => row.trim()).join(" ")).toContain(`Run ${run.runId}`);
+  expect(rows.map(row => row.trim()).join(" ")).toContain("Waiting for your reply. Use `spider message` to reply to this run.");
+});

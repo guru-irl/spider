@@ -1,9 +1,10 @@
 import { afterEach, expect, it, onTestFinished } from "vitest";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { runInNewContext, constants as vmConstants } from "node:vm";
 import { isNativeError } from "node:util/types";
 import ts from "typescript";
-import { accessSync, constants as fsConstants, lstatSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, realpathSync, statSync, rmSync } from "node:fs";
+import { accessSync, constants as fsConstants, lstatSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, realpathSync, statSync, renameSync, rmSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { basename, dirname, resolve, join, relative, isAbsolute, sep } from "node:path";
 
@@ -12,15 +13,20 @@ const { extensionShim } = require("../../../../scripts/extension-shim.mjs");
 
 const emptyMaps = "01000-02000 r--p 00000000 00:00 0 [heap]\n";
 
-function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: boolean; compileError?: Error; importThrows?: boolean; importRejects?: boolean; factoryThrows?: boolean; warnings?: unknown[][]; nativeError?: unknown; nativeImport?: (url: string) => Promise<unknown>; bundle?: string; maps?: string | Error } = {}) {
+function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: boolean; compileError?: Error; importThrows?: boolean; importRejects?: boolean; factoryThrows?: boolean; warnings?: unknown[][]; nativeError?: unknown; nativeImport?: (url: string) => Promise<unknown>; bundle?: string; maps?: string | Error; macReport?: () => { sharedObjects: unknown };
+  cache?: NodeJS.Require["cache"]; activated?: () => void } = {}) {
   const forwarded: { receiver: unknown; args: unknown[] }[] = [];
   const original = function(this: unknown, ...args: unknown[]) { forwarded.push({ receiver: this, args }); };
-  const process = { emitWarning: original, platform: "linux", arch: globalThis.process.arch,
-    env: {}, versions: globalThis.process.versions };
+  const warnings: string[] = [];
+  const process = { emitWarning: original, platform: options.macReport ? "darwin" : "linux", arch: globalThis.process.arch,
+    env: {}, versions: globalThis.process.versions, stderr: { write: (line: string) => warnings.push(line) },
+    report: { getReport: options.macReport } };
+  const startHooks: Array<() => void> = [];
+  const pi = { on(event: string, fn: () => void) { if (event === "session_start") startHooks.push(fn); } };
   let wrapped = false;
   let deferredRestored = false;
   let received: unknown;
-  const namespace = { default: (_pi: unknown, ports: unknown) => { received = ports; if (options.factoryThrows) throw new Error("factory failed"); return "native"; } };
+  const namespace = { default: (_pi: unknown, ports: unknown) => { received = ports; options.activated?.(); if (options.factoryThrows) throw new Error("factory failed"); return "native"; } };
   const warn = () => {
     wrapped = process.emitWarning !== original;
     for (const args of options.warnings ?? []) process.emitWarning.apply(process, args);
@@ -29,11 +35,15 @@ function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: bo
     .replace(/^import .*;$/gm, "")
     .replace("export default async function spider", "async function spider");
   const context = {
-    process, URL, isNativeError, pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
+    process, pi, URL, createHash, isNativeError, pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
     piHost: { AssistantMessageComponent: class AssistantMessageComponent {}, ToolExecutionComponent: class ToolExecutionComponent {}, copyToClipboard: async (_text: string) => {} },
     piTui: { Markdown: class Markdown {}, Spacer: class Spacer {} },
     statSync: options.bundle && isAbsolute(options.bundle) ? statSync : () => ({ mtimeNs: 1n, size: 2n }),
-    accessSync, fsConstants, lstatSync, createRequire, realpathSync, basename, dirname, join, relative, isAbsolute, sep, TextDecoder,
+    accessSync, fsConstants, lstatSync, createRequire: (filename: string) => {
+      const localRequire = createRequire(filename);
+      if (options.cache) localRequire.cache = options.cache;
+      return localRequire;
+    }, realpathSync, basename, dirname, join, relative, isAbsolute, sep, TextDecoder,
     readFileSync: (path: string, encoding?: BufferEncoding) => {
       if (path !== "/proc/self/maps") return encoding ? readFileSync(path, encoding) : readFileSync(path);
       if (options.maps instanceof Error) throw options.maps;
@@ -55,8 +65,8 @@ function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: bo
       };
     },
   };
-  runInNewContext(source + "\nglobalThis.load = spider;", context, { importModuleDynamically: vmConstants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
-  return { context: context as typeof context & { load: () => Promise<string> }, original, forwarded, isWrapped: () => wrapped, isDeferredRestored: () => deferredRestored, received: () => received };
+  runInNewContext(source + "\nglobalThis.load = () => spider(pi);", context, { importModuleDynamically: vmConstants.USE_MAIN_CONTEXT_DEFAULT_LOADER });
+  return { context: context as typeof context & { load: () => Promise<string> }, original, forwarded, warnings, start: () => { for (const hook of startHooks) hook(); }, isWrapped: () => wrapped, isDeferredRestored: () => deferredRestored, received: () => received };
 }
 
 it("drops only matching ExperimentalWarnings and forwards all other arguments and receivers", async () => {
@@ -257,7 +267,12 @@ export default () => mark("factory");
     writeFileSync(file, `throw new Error("Resolution must not execute a dependency");`);
   }
   return {
-    bundle, manifest, effects: () => {
+    bundle, manifest,
+    replaceAddon(path: string) {
+      writeFileSync(path + ".new", "Replacement addon that also cannot load.");
+      renameSync(path + ".new", path);
+    },
+    effects: () => {
       try { return readFileSync(effects, "utf8").trim().split("\n"); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return []; }
     },
@@ -321,3 +336,75 @@ it.each(["deleted inode", "wrong device", "multiple images", "malformed row", "e
     expect(candidate.effects()).toEqual([]);
   },
 );
+
+function cachedAddon(path: string): NodeJS.Module {
+  return { id: path, filename: path, path: dirname(path), loaded: true, exports: {}, children: [], paths: [],
+    parent: null, require: createRequire(path), isPreloading: false };
+}
+
+it.each(["same path and version", "changed path", "changed version", "missing cache proof", "changed before baseline"])(
+  "reports macOS SQLite identity without refusing: %s", async scenario => {
+    const candidate = addonFixture();
+    const path = candidate.addon();
+    let mapped: string[] = [];
+    const cache: NodeJS.Require["cache"] = {};
+    const f = fixture({ bundle: candidate.bundle, macReport: () => ({ sharedObjects: mapped }), cache,
+      nativeImport: url => import(/* @vite-ignore */ url) });
+    await f.context.load();
+    expect(candidate.effects()).toEqual(["module", "factory"]);
+    expect(f.warnings).toEqual([]);
+    if (scenario === "changed before baseline") candidate.replaceAddon(path);
+    mapped = [path];
+    cache[path] = cachedAddon(path);
+    f.start();
+
+    switch (scenario) {
+      case "same path and version": {
+        const before = statSync(path, { bigint: true }).ino;
+        candidate.replaceAddon(path);
+        expect(statSync(path, { bigint: true }).ino).not.toBe(before);
+        break;
+      }
+      case "changed path":
+        rmSync(path);
+        candidate.addon("build/Debug");
+        break;
+      case "changed version": candidate.manifest("12.12.0"); break;
+      case "missing cache proof": delete cache[path]; break;
+    }
+    await f.context.load();
+    expect(candidate.effects()).toEqual(["module", "factory", "factory"]);
+    if (scenario === "same path and version") expect(f.warnings).toEqual([]);
+    else expect(f.warnings).toEqual([expect.stringContaining("macOS SQLite guard would refuse")]);
+  },
+);
+
+it.each(["legacy mapping", "unreadable inventory"])("reports macOS %s without refusing", async scenario => {
+  const candidate = addonFixture();
+  const path = candidate.addon();
+  const f = fixture({ bundle: candidate.bundle,
+    macReport: () => {
+      if (scenario === "unreadable inventory") throw new Error("report unavailable");
+      return { sharedObjects: [path] };
+    },
+    cache: { [path]: cachedAddon(path) }, nativeImport: url => import(/* @vite-ignore */ url) });
+  await f.context.load();
+  expect(f.warnings).toEqual([expect.stringContaining("macOS SQLite guard would refuse")]);
+  expect(candidate.effects()).toEqual(["module", "factory"]);
+});
+
+it("records a macOS image mapped by the factory before session start", async () => {
+  const candidate = addonFixture();
+  const path = candidate.addon();
+  const mapped: string[] = [];
+  const cache: NodeJS.Require["cache"] = {};
+  const f = fixture({ bundle: candidate.bundle, macReport: () => ({ sharedObjects: mapped }), cache,
+    activated: () => { mapped[0] = path; cache[path] = cachedAddon(path); } });
+  await f.context.load();
+  await f.context.load();
+  expect(f.warnings).toEqual([]);
+  expect(f.received()).toHaveProperty("copyButtons");
+  delete cache[path];
+  await f.context.load();
+  expect(f.warnings).toEqual([expect.stringContaining("macOS SQLite guard would refuse")]);
+});

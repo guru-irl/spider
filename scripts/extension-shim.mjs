@@ -104,6 +104,78 @@ function linuxSqliteRefusal(bundle: string, mapsPath: string): string | undefine
     return "could not stat the candidate SQLite addon";
   }
 }
+
+const macBaselineKey = Symbol.for("spider.sqlite-addon.mac-baseline.v1");
+type MacBaseline = Readonly<{ path: string; version: string; digest: string }>;
+const macState = globalThis as typeof globalThis & { [macBaselineKey]?: MacBaseline };
+
+function inspectMacSqlite(): string[] | undefined {
+  try {
+    const { sharedObjects } = process.report.getReport() as { sharedObjects?: unknown };
+    if (!Array.isArray(sharedObjects) || sharedObjects.some(path => typeof path !== "string")) return;
+    return [...new Set<string>(sharedObjects.filter(path => basename(path) === sqliteAddonName))];
+  } catch {
+    // A failed diagnostic report is not evidence of an empty inventory.
+  }
+}
+
+function cachedMacAddon(path: string): boolean {
+  const cached = createRequire(path).cache[path];
+  return cached?.loaded === true && cached.filename === path;
+}
+
+function macFileIdentity(path: string): string {
+  const stat = statSync(path, { bigint: true });
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function macSnapshot(path: string): { identity: string; digest: string } | undefined {
+  try {
+    const identity = macFileIdentity(path);
+    const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
+    if (identity === macFileIdentity(path)) return { identity, digest };
+  } catch {
+    // Do not record an addon whose bytes and identity cannot be verified.
+  }
+}
+
+function observeMacSqlite(bundle: string, pi: ExtensionAPI): (() => void) | undefined {
+  const images = inspectMacSqlite();
+  const addon = resolveSqliteAddon(bundle, "darwin");
+  const baseline = macState[macBaselineKey];
+  if (images?.length === 0) {
+    if (!addon || baseline) return;
+    const snapshot = macSnapshot(addon.path);
+    if (!snapshot) return;
+    const record = (): boolean => {
+      const images = inspectMacSqlite();
+      if (images?.length === 0) return false;
+      if (images?.length === 1 && images[0] === addon.path && cachedMacAddon(addon.path) && !macState[macBaselineKey]) {
+        const current = macSnapshot(addon.path);
+        if (current?.identity === snapshot.identity && current?.digest === snapshot.digest) {
+          macState[macBaselineKey] = Object.freeze({ ...addon, digest: snapshot.digest });
+        }
+      }
+      return true;
+    };
+    return () => {
+      if (record()) return;
+      let observed = false;
+      pi.on("session_start", () => {
+        if (observed) return;
+        observed = true;
+        record();
+      });
+    };
+  }
+  if (images?.length !== 1 || !addon || !baseline || images[0] !== baseline.path
+    || addon.path !== baseline.path || addon.version !== baseline.version || !cachedMacAddon(baseline.path)) {
+    // Mac deployments before the guard cannot supply a baseline. Until enforcement
+    // is rolled out separately, keep loading and report what the guard would do.
+    process.stderr.write("Spider: macOS SQLite guard would refuse; mapped addon path or version could not be verified.\n");
+  }
+}
+
 `;
 
 // jiti rewrites ordinary dynamic import() and can discard its query string.
@@ -115,6 +187,8 @@ ${SQLITE_SHIM_GUARD_MARKER}
 // Rebuilt files load fresh on /reload; unchanged files reuse their module instance.
 import * as piHost from "@earendil-works/pi-coding-agent";
 import * as piTui from "@earendil-works/pi-tui";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createHash } from "node:crypto";
 import { accessSync, constants as fsConstants, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -170,13 +244,14 @@ if (constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER !== undefined) {
     nativeSetupError = error;
   }
 }
-export default async function spider(pi: unknown): Promise<unknown> {
+export default async function spider(pi: ExtensionAPI): Promise<unknown> {
   const bundle = ${bundle === undefined ? 'fileURLToPath(new URL("../dist/extension.js", import.meta.url))' : JSON.stringify(bundle)};
   const testMaps = process.env.VITEST ? process.env.SPIDER_TEST_SQLITE_MAPS : undefined;
   if (testMaps || process.platform === "linux") {
     const refusal = linuxSqliteRefusal(bundle, testMaps || "/proc/self/maps");
     if (refusal) return;
   }
+  const finishMacObservation = !testMaps && process.platform === "darwin" ? observeMacSqlite(bundle, pi) : undefined;
   let mod;
   if (nativeImport) {
     const stat = statSync(bundle, { bigint: true });
@@ -225,8 +300,12 @@ export default async function spider(pi: unknown): Promise<unknown> {
       return { hideThinking: settings.getHideThinkingBlock(), outputPad: settings.getOutputPad() };
     },
   } : undefined;
-  return mod.default(pi, { ...(copyButtons ? { copyButtons } : {}), ...(inputBand ? { inputBand } : {}),
+  const activated = mod.default(pi, { ...(copyButtons ? { copyButtons } : {}), ...(inputBand ? { inputBand } : {}),
     ...(runView ? { runView } : {}), ...(piVersion === undefined ? {} : { piVersion }) });
+  if (!finishMacObservation) return activated;
+  const result = await activated;
+  finishMacObservation();
+  return result;
 }
 `;
 }

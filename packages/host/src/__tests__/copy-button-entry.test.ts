@@ -59,7 +59,7 @@ it.each(["package", "linked"])("passes pi's actual bundled classes through the %
     import { VIRTUAL_MODULES } from ${JSON.stringify(virtual)};
     const load = createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tryNative: false });
     const factory = await load.import(${JSON.stringify(entry)}, { default: true });
-    const result = await factory({});
+    const result = await factory({ on: () => () => {} });
     const pi = VIRTUAL_MODULES['@earendil-works/pi-coding-agent'];
     const tui = VIRTUAL_MODULES['@earendil-works/pi-tui'];
     if (result?.copyButtons?.host?.AssistantMessageComponent !== pi.AssistantMessageComponent ||

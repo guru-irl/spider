@@ -4,10 +4,11 @@ import { lstatSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { Db, RunEvent } from '@spider/db-core';
 import { RunStore, type RunRow } from '../../../subagents/src/run-store.js';
-import { childRegistryRevision, getChild } from '../../../subagents/src/coordinators.js';
+import { childRegistryRevision, getReplyableChild } from '../../../subagents/src/coordinators.js';
 import { listTodos } from '../../../todo/src/store.js';
 import { memoryOriginLabels } from '../pending-memory.js';
 import { listPending, memoryOrigin, scrubSecrets, type MemoryRecord, type MemoryScope } from '@spider/memory';
+import { isReplyableRunPhase } from '../../../herdr/src/contracts.js';
 import type { Owner, SessionDataSource, SessionFeed, SessionNeeds, HerdrConfig, PaceSummary } from '../../../herdr/src/contracts.js';
 import type { SessionScheduler } from '../loop/index.js';
 import { computePace } from '../usage/billing-pace.js';
@@ -214,11 +215,11 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
   const projectRuns = (owner: Owner, facts: RunFacts, previous: PreviewCache) => {
     const next: PreviewCache = new Map(), steerable: number[] = [];
     const rows = facts.rows.map((row, index): SessionFeed['runs']['rows'][number] => {
-      const canSteer = row.status === 'running' && row.child_mode === 'rpc';
+      const canSteer = isReplyableRunPhase(row.status) && row.child_mode === 'rpc';
       if (canSteer) steerable.push(index);
       return { id: row.id as SessionFeed['runs']['rows'][number]['id'], ownerSessionId: owner.sessionId,
         name: row.name === null ? null : cachedPreview(previous, next, `name:${row.id}`, row.name, 180), status: row.status, childMode: row.child_mode ?? 'print',
-        canSteer: canSteer && Boolean(getChild(owner.sessionId, row.id)?.steer), startedAt: row.started_at, finishedAt: row.ended_at, viewer: null,
+        canSteer: canSteer && Boolean(getReplyableChild(owner.sessionId, row.id)), startedAt: row.started_at, finishedAt: row.ended_at, viewer: null,
         result: row.result === null ? null : cachedPreview(previous, next, `result:${row.id}`, row.result, 2000) };
     });
     return { runs: { rows, total: facts.total, truncated: facts.truncated }, steerable, previews: next };
@@ -245,7 +246,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
   const refreshSteering = (owner: Owner, data: RunData, revision: number): RunData => {
     let runs = data.runs;
     for (const index of data.steerable) {
-      const row = runs.rows[index], canSteer = Boolean(getChild(owner.sessionId, row.id)?.steer);
+      const row = runs.rows[index], canSteer = Boolean(getReplyableChild(owner.sessionId, row.id));
       if (row.canSteer === canSteer) continue;
       if (runs === data.runs) runs = { ...runs, rows: runs.rows.slice() };
       runs.rows[index] = { ...row, canSteer };

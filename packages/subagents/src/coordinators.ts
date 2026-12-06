@@ -105,6 +105,7 @@ export function registerChild(sessionId: string, runId: string, handle: ChildHan
     const child = c.children.get(event.runId);
     if (!child) return;
     child.lastEventAt = Date.now();
+    if (event.type === "child_attached" || event.type === "child_detached") childChanged(c);
     if (event.type !== "status") return;
     const status = (event.payload as { status?: unknown } | undefined)?.status;
     if (typeof status !== "string" || !["queued", "running", "paused", "waiting", "done", "failed", "cancelled"].includes(status)) return;
@@ -123,6 +124,12 @@ export function unregisterChild(sessionId: string, runId: string): void {
 
 export function getChild(sessionId: string, runId: string): ChildHandle | undefined {
   return registry.get(sessionId)?.children?.get(runId);
+}
+
+/** A registered handle can outlive its owner connection or an in-flight stop. */
+export function getReplyableChild(sessionId: string, runId: string) {
+  const child = getChild(sessionId, runId);
+  return child?.steer && !child.cancellationReason && child.isAttached?.() !== false ? child : undefined;
 }
 
 /** Cheap in-memory count for idle cache decisions. Handles remain owned while

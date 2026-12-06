@@ -6,8 +6,8 @@ export interface StatusTerminal { setProgramStatus(status: ProgramStatus): void 
 export interface StatusAdapter { update(counts: PendingCounts): void; currentStatus(): SessionFeed['status'] | null; dispose(): void }
 export interface DisabledCapability { disabled: true; reason: string }
 function merge(native: ProgramStatus, counts: PendingCounts): ProgramStatus {
-  if ((native.state !== 'idle' && native.state !== 'done') || !(counts.running + counts.queued + counts.paused)) return native;
-  const message = [counts.running ? `${counts.running} subagent${counts.running === 1 ? '' : 's'} running` : '', counts.queued ? `${counts.queued} queued` : '', counts.paused ? `${counts.paused} paused` : ''].filter(Boolean).join(', ');
+  if ((native.state !== 'idle' && native.state !== 'done') || !(counts.running + counts.queued + counts.paused + counts.waiting)) return native;
+  const message = [counts.running ? `${counts.running} subagent${counts.running === 1 ? '' : 's'} running` : '', counts.waiting ? `${counts.waiting} waiting` : '', counts.queued ? `${counts.queued} queued` : '', counts.paused ? `${counts.paused} paused` : ''].filter(Boolean).join(', ');
   return { ...native, message };
 }
 function validCache(value: unknown): value is ProgramStatus | undefined {

@@ -43,15 +43,23 @@ async function saveBlob(root: string, bytes: Buffer, hash: string, syncParent = 
 }
 async function capture(root: string, paths: readonly string[]): Promise<SavedFile[]> {
   // A failed writer must not outlive the lock and race the next command's GC.
-  const results = await Promise.allSettled([...new Set(paths)].map(async path => {
-    const file = await snapshot(path);
-    if (file.bytes !== null) await saveBlob(root, file.bytes, file.hash!);
-    return { path, hash: file.hash, mode: file.mode };
-  }));
-  return results.map(result => {
-    if (result.status === 'rejected') throw result.reason;
-    return result.value;
-  });
+  const unique = [...new Set(paths)], batchSize = 16;
+  const captured: SavedFile[] = [];
+  let wroteBlob = false;
+  for (let i = 0; i < unique.length; i += batchSize) {
+    const results = await Promise.allSettled(unique.slice(i, i + batchSize).map(async path => {
+      const file = await snapshot(path);
+      const wrote = file.bytes !== null ? await saveBlob(root, file.bytes, file.hash!, false) : false;
+      return { saved: { path, hash: file.hash, mode: file.mode }, wrote };
+    }));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      if (result.value.wrote) wroteBlob = true;
+      captured.push(result.value.saved);
+    }
+  }
+  if (wroteBlob) await syncDirectory(join(root, 'backups'));
+  return captured;
 }
 export async function checkpointBytes(root: string, file: SavedFile): Promise<Buffer | null> {
   if (file.hash === null) return null;

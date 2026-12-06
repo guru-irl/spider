@@ -4,6 +4,7 @@ import { RunStore, type RunRow } from "./run-store";
 import { isLocalRun } from "./roam-origin";
 import { emitIntent, emitToolResult, emitStatus, emitMessage, emitEscalation } from "./run-events";
 import { thinkingFromModel, stripThinkingSuffix } from "./pi-args";
+import { messageText, parseEscalationLines } from "./escalation-lines";
 import { genuineCompletion, NO_DELIVERABLE_RESULT } from "./completion-output";
 
 export function isSubagentChild(): boolean {
@@ -74,15 +75,6 @@ function summarizeResult(tool: string, result: any, isError: boolean): string {
   const prev = extractText(result).replace(/\s+/g, " ").trim().slice(0, 120);
   return `${isError ? "✗" : "✓"} ${tool}${prev ? " — " + prev : ""}`;
 }
-/** Assistant prose (text blocks only) from a finalized message. */
-function extractAssistantText(msg: any): string {
-  if (!msg || msg.role !== "assistant") return "";
-  const content = msg.content;
-  if (typeof content === "string") return content.trim();
-  if (Array.isArray(content)) return content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("").trim();
-  return "";
-}
-
 export function makeChildReporter(db: Db, ctx: { runId: string; sessionId: string }) {
   const store = new RunStore(db);
   // Claim legacy NULL-pid rows atomically before any event can be written.
@@ -117,17 +109,10 @@ export function makeChildReporter(db: Db, ctx: { runId: string; sessionId: strin
     onMessage(text: string, metadata?: { stopReason?: string; errorMessage?: string; durationMs?: number;
       thinkingLevel?: string; providerThinkingLevel?: string }): void {
       if (isForeignRow(store.get(ctx.runId))) return;
-      const lines = text.split('\n');
-      const nonBlank = lines.filter(line => line.trim());
-      const escalationOnly = nonBlank.length > 0 && nonBlank.every(line => /^ESCALATION\[(blocked|question|warning)\]:\s*.+$/i.test(line));
+      const escalations = parseEscalationLines(text);
+      const escalationOnly = escalations.length > 0 && escalations.length === text.split("\n").filter(line => line.trim()).length;
       emitMessage(db, { ...ctx, summary: text, payload: { text, ...metadata, escalationOnly } });
-      for (const line of lines) {
-        const match = /^ESCALATION\[(blocked|question|warning)\]:\s*(.+)$/i.exec(line);
-        if (match) {
-          const severity = match[1].toLowerCase() as "blocked" | "question" | "warning";
-          emitEscalation(db, { ...ctx, severity, summary: match[2].trim() });
-        }
-      }
+      for (const escalation of escalations) emitEscalation(db, { ...ctx, ...escalation });
     },
     onStatus(status: string, summary?: string): void {
       if (isForeignRow(store.get(ctx.runId))) return;
@@ -251,7 +236,7 @@ export function attachChildReporter(pi: any): (() => void) | undefined {
   wire("message_end", (e) => {
     const msg = e?.message;
     if (msg?.role !== "assistant") return;
-    const text = extractAssistantText(msg);
+    const text = (messageText(msg.content) ?? "").trim();
     rep.onMessage(text, {
       stopReason: typeof msg.stopReason === "string" ? msg.stopReason : "unknown",
       errorMessage: typeof msg.errorMessage === "string" ? msg.errorMessage : undefined,

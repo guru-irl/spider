@@ -24,6 +24,8 @@ export { NO_DELIVERABLE_RESULT };
 export interface ChildHandle {
   /** Stdio and finalization belong to a separate process, not this pi. */
   durable?: boolean;
+  /** Whether the durable supervisor currently accepts commands from this handle. */
+  isAttached?(): boolean;
   /** This activation released ownership. An awaiting chain must not launch its next step. */
   relinquished?: boolean;
   pid?: number;

@@ -23,7 +23,7 @@ function projection(descriptor: Descriptor): string {
 
 function seedCandidates(db: Db, entity: SessionEntity, sessionId: string, recentSince?: number): IterableIterator<SeedCandidate> {
   const descriptor = DESCRIPTORS[entity];
-  const runIsActive = (alias: string) => `(${alias}.status IN ('queued', 'running', 'paused')
+  const runIsActive = (alias: string) => `(${alias}.status IN ('queued', 'running', 'paused', 'waiting')
     OR (${alias}.status = 'cancelled' AND (${alias}.ended_at IS NULL OR ${alias}.ended_at >= ?)))`;
   const predicate = recentSince === undefined ? ""
     : entity === "runs" ? ` AND ${runIsActive("source")}`

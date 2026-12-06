@@ -3,11 +3,11 @@ import { basename, dirname, posix } from "node:path";
 import type { JsonObject } from "@spider/db-core/roam/types";
 import type { Peer } from "./contracts";
 import type { AgentDirectoryProbe, ProvisionFailureReason, ProvisionInstallOutcome, ProvisionPorts, ProvisionRequest, ProvisionResult } from "./provision-contracts";
-import { isProvisionFailureReason, LEGACY_PAIR_INVENTORY_FAILURES, MISSING_NODE_TYPE_STRIPPING_MESSAGE, provisionDisposition, VerifiedReleaseFailure } from "./provision-contracts";
+import { isProvisionFailureReason, LEGACY_PAIR_INVENTORY_FAILURES, MISSING_NODE_TYPE_STRIPPING_MESSAGE, provisionDisposition, TARGET_SETUP_LOAD_FAILED, VerifiedReleaseFailure } from "./provision-contracts";
 import { AuthError, copyPiAuth, hasProvisionConsent, previewPiAuthBytes } from "./auth";
 import { inventory } from "./inventory";
 import { isMachineId } from "./machine-id";
-import { isProvisionAction, isProvisionCause } from "./provision-remote-script";
+import { formatTargetSetupLoadFailure, isProvisionAction, isProvisionCause } from "./provision-remote-script";
 import { doctorPeer } from "./resource-doctor";
 import { isExactPiVersion } from "./release-request";
 import { provisionLookDigest } from "./provision-look";
@@ -77,6 +77,10 @@ function safeReason(error: unknown): string {
     return `provision-failed (${MISSING_NODE_TYPE_STRIPPING_MESSAGE})`;
   }
   const details = error && typeof error === "object" && "details" in error ? error.details : undefined;
+  if (code === TARGET_SETUP_LOAD_FAILED) {
+    return formatTargetSetupLoadFailure(details && typeof details === "object" && "cause" in details && isProvisionCause(details.cause)
+      ? details.cause : undefined);
+  }
   if (code === "provision-failed" && details && typeof details === "object" && "action" in details && isProvisionAction(details.action)) {
     const cause = "cause" in details && isProvisionCause(details.cause) ? details.cause : undefined;
     return cause ? `provision-failed (${details.action}: ${"errno" in cause ? cause.errno : cause.name})`

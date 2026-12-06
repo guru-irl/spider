@@ -18,7 +18,7 @@ import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sa
 import type { BootstrapPeer, CallOptions, Journal, Peer, Transport } from './contracts';
 import type { AgentDirectoryProbe, CoreFence, LegacyPairStatus } from './provision-contracts';
 import type { EnrollmentReservation } from "./peer-reservations";
-import { LEGACY_PAIR_INVENTORY_FAILURES } from './provision-contracts';
+import { LEGACY_PAIR_INVENTORY_FAILURES, TARGET_SETUP_LOAD_FAILED } from './provision-contracts';
 import { validSettingsDigests, validSelectedPaths } from './selected-files';
 import { destinationPermissionPath, isPermissionTighteningCount, permissionTreeRoot, isAgentModeFailure, isInstallModeFailure, isAgentModeRepairs, isAgentModePreview, agentModeRefusal } from './provision-permissions';
 import type { SettingsDestinationPreview, SettingsKeyDigest } from './selected-files';
@@ -491,9 +491,10 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         destinationPermissionPath((reply.details as { path: unknown }).path, request.home, [request.agentDir])
         ? { path: (reply.details as { path: string }).path } : undefined;
       const hasCause = Object.hasOwn(reply, 'cause');
-      const cause = hasCause && reply.error === 'provision-failed' && Object.keys(reply).length === 4 &&
-        isProvisionCause(reply.cause) ? { cause: reply.cause } : undefined;
-      if (reply.kind !== 'provision' || reply.version !== 1 ||
+      const setupFailed = reply.error === TARGET_SETUP_LOAD_FAILED;
+      const cause = hasCause && (reply.error === 'provision-failed' || setupFailed && request.action === 'switchover') &&
+        Object.keys(reply).length === 4 && isProvisionCause(reply.cause) ? { cause: reply.cause } : undefined;
+      if (reply.kind !== 'provision' || reply.version !== 1 || setupFailed && !cause ||
           (hasCause ? !cause : !(Object.keys(reply).length === 3 && reply.error !== 'release-in-progress' &&
             reply.error !== 'destination-permissions-unsafe' || blocked || permission || agentFailure || lookFailure))) {
         throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');

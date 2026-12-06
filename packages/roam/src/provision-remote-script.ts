@@ -15,7 +15,7 @@ import lookSource from "./look-values.ts?raw";
 import { lookRefusals } from "./look-values";
 import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";
 import { MAX_PERMISSION_TIGHTENINGS } from "./provision-permissions";
-import { MISSING_NODE_TYPE_STRIPPING_MESSAGE } from "./provision-contracts";
+import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, TARGET_SETUP_LOAD_FAILED } from "./provision-contracts";
 
 // The destination executes the same file and auth checks as the local installer.
 // Strip types before transfer so the destination needs no compiler or package install.
@@ -59,7 +59,7 @@ const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-r
     "invalid-request", "invalid-staging-name", "unsafe-path", "unsafe-staging", "invalid-chunk", "invalid-chunks",
     "chunk-mismatch", "too-large", "command-failed", "unsafe-context", "machine-mismatch", "invalid-limits", "invalid-file",
     "invalid-release", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch",
-    "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "sqlite-shim-guard-required", "unknown-provision-action", "provision-failed",
+    "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "sqlite-shim-guard-required", TARGET_SETUP_LOAD_FAILED, "unknown-provision-action", "provision-failed",
     "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth", "provider-unavailable",
     "unsupported-credential-command", "invalid-release-request", "invalid-release-receipt", "release-arguments-changed",
@@ -90,7 +90,14 @@ export const isProvisionAction = (action: unknown): action is typeof provisionAc
 const provisionFailureDiagnostic = new RegExp(
   `^provision-failed \\((?:${provisionActions.join("|")})(?:: (?:${provisionErrnoPattern}|${provisionErrorNames.join("|")}))?\\)$`,
 );
-export const isProvisionFailureDiagnostic = (reason: string): boolean => provisionFailureDiagnostic.test(reason);
+const targetSetupLoadMessage = "Could not load the target release's setup code";
+const targetSetupLoadDiagnostic = new RegExp(`^${targetSetupLoadMessage} \\((?:${provisionErrnoPattern}|${provisionErrorNames.join("|")})\\)\\.$`);
+export function formatTargetSetupLoadFailure(cause: ProvisionCause | undefined): string {
+  const errorClass = cause ? ("errno" in cause ? cause.errno : cause.name) : "Error";
+  return `${targetSetupLoadMessage} (${errorClass}).`;
+}
+export const isProvisionFailureDiagnostic = (reason: string): boolean =>
+  provisionFailureDiagnostic.test(reason) || targetSetupLoadDiagnostic.test(reason);
 
 const sqliteGuardMarkerPrefix = SQLITE_SHIM_GUARD_MARKER.replace(/[0-9]+$/, "");
 
@@ -1084,15 +1091,15 @@ async function run(): Promise<unknown> {
     const cli = text("cli"), release = resolve(dirname(cli), "..", "..");
     if (!inside(npmPrefix, release)) bad("unsafe-release");
     // Check before the transaction can recover a prior journal or write new state.
-    let shimSource: unknown;
+    let checkedShim: string;
     try {
       const shimModule = await import(pathToFileURL(join(release, "scripts", "extension-shim.mjs")).href);
-      if (typeof shimModule.extensionShim === "function") shimSource = shimModule.extensionShim(join(release, "dist", "extension.js"));
-    } catch {
-      bad("sqlite-shim-guard-required");
+      const shimSource: unknown = shimModule.extensionShim(join(release, "dist", "extension.js"));
+      if (typeof shimSource !== "string") throw new TypeError("Expected generated shim text");
+      checkedShim = shimSource;
+    } catch (cause) {
+      throw Object.assign(new Error("Cannot load target setup", { cause }), { code: ${JSON.stringify(TARGET_SETUP_LOAD_FAILED)} });
     }
-    if (typeof shimSource !== "string") bad("sqlite-shim-guard-required");
-    const checkedShim = shimSource;
     const prefix = ${JSON.stringify(sqliteGuardMarkerPrefix)};
     const marker = checkedShim.split("\n", 2)[1] ?? "";
     const version = marker.slice(prefix.length);
@@ -1157,10 +1164,14 @@ try { const value = await run(); process.stdout.write(JSON.stringify({ kind: "pr
 catch (error) {
   const candidate = error && typeof error === "object" && "code" in error ? error.code : undefined;
   const code = typeof candidate === "string" && ${JSON.stringify(provisionReplyCodes)}.includes(candidate) ? candidate : "provision-failed";
-  const name = error && typeof error === "object" && "name" in error ? error.name : undefined;
-  const cause = code !== "provision-failed" ? undefined
-    : typeof candidate === "string" && Object.hasOwn(releaseOsConstants.errno, candidate) ? { errno: candidate }
-    : typeof name === "string" && ${JSON.stringify(provisionErrorNames)}.includes(name) ? { name } : undefined;
+  const setupFailed = code === ${JSON.stringify(TARGET_SETUP_LOAD_FAILED)};
+  const failure = setupFailed && error instanceof Error ? error.cause : error;
+  const errno = failure && typeof failure === "object" && "code" in failure ? failure.code : undefined;
+  const name = failure && typeof failure === "object" && "name" in failure ? failure.name : undefined;
+  const cause = code !== "provision-failed" && !setupFailed ? undefined
+    : typeof errno === "string" && Object.hasOwn(releaseOsConstants.errno, errno) ? { errno }
+    : typeof name === "string" && ${JSON.stringify(provisionErrorNames)}.includes(name) ? { name }
+    : setupFailed ? { name: "Error" } : undefined;
   const operationId = code === "release-in-progress" && error && typeof error === "object" && "operationId" in error &&
     typeof error.operationId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(error.operationId) ? error.operationId : undefined;
   const path = code === "destination-permissions-unsafe" && error instanceof SelectedFilesError && error.files.length === 1 &&

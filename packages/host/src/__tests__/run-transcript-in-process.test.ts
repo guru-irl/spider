@@ -1,10 +1,11 @@
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { appendRunEvent, openDbAt } from '@spider/db-core';
 import { cleanupScratch, scratchDbPath } from '@spider/db-core/testutil';
-import { RunStore } from '@spider/subagents';
+import { registerChild, RunStore, unregisterChild } from '@spider/subagents';
+import { createAgentActions } from '../agents/actions.js';
 import { RUN_VIEW_PROTOCOL, type Owner, type RunId, type RunViewFrame } from '@spider/herdr/contracts';
 import { createInProcessRunTranscriptSource, createRunTranscriptSource } from '../herdr/run-transcript.js';
 
@@ -101,4 +102,33 @@ test('changing the activation stops the in-process reader before new events can 
   appendRunEvent(db, { runId: run, sessionId: owner.sessionId, ts: Date.now(), type: 'message', summary: 'new activation only' });
   expect(frames.at(-1)).toMatchObject({ kind: 'end', data: { reason: 'wrong-generation' } });
   expect(JSON.stringify(frames)).not.toContain('new activation only');
+});
+
+test('a waiting snapshot stays live and local actions require the current attached owner', async () => {
+  const { db, owner, run, embedded } = fixture();
+  db.prepare("UPDATE runs SET status='waiting', child_mode='rpc' WHERE id=?").run(run);
+  const messages = vi.fn(async () => ({ accepted: true, delivered: true, queued: false, delivery: 'delivered' as const }));
+  let attached = true, current = true;
+  registerChild(owner.sessionId, run, { steer: messages, isAttached: () => attached, kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }) });
+  cleanups.push(() => unregisterChild(owner.sessionId, run));
+  const frames: RunViewFrame[] = [];
+  cleanups.push(embedded.subscribe(run, null, frame => frames.push(frame), { view: RUN_VIEW_PROTOCOL }));
+  expect(frames.find(frame => frame.kind === 'snapshot')).toMatchObject({ data: { run: { status: 'waiting', canSteer: true } } });
+  expect(frames).toContainEqual(expect.objectContaining({ kind: 'gap', data: { reason: 'transcript-missing' } }));
+  expect(frames.some(frame => frame.kind === 'end')).toBe(false);
+
+  const dispatch = vi.fn(async () => ({}));
+  const actions = createAgentActions({ dispatch, steer: { db, sessionId: owner.sessionId, isCurrent: () => current } });
+  expect(await actions.message(run, 'Use B.')).toMatchObject({ delivery: 'delivered' });
+  await actions.kill!(run);
+  expect(messages).toHaveBeenCalledExactlyOnceWith('Use B.');
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith('kill', { id: run });
+  attached = false;
+  expect(await actions.message(run, 'Do not send.')).toMatchObject({ delivery: 'refused' });
+  await expect(actions.kill!(run)).rejects.toThrow('live RPC');
+  attached = true; current = false;
+  expect(await actions.message(run, 'Do not send from the old owner.')).toMatchObject({ delivery: 'refused' });
+  await expect(actions.kill!(run)).rejects.toThrow('Session ownership');
+  expect(messages).toHaveBeenCalledTimes(1);
+  expect(dispatch).toHaveBeenCalledTimes(1);
 });

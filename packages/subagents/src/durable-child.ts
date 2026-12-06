@@ -14,7 +14,7 @@ import { checkProcessIdentity } from './process-identity';
 import { HERDR_NOTICES } from '@spider/herdr/notices';
 
 // In-process signal, not child or supervisor wire input. Symbol.for survives /reload.
-export const DURABLE_ATTACHMENT = Symbol.for("spider.durableAttachment.v1");
+export const DURABLE_ATTACHMENT: unique symbol = Symbol.for("spider.durableAttachment.v1");
 
 export interface SupervisorState extends SupervisorLaunch {
   version: 1;

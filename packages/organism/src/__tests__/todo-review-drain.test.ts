@@ -104,5 +104,6 @@ it("tells the learner which task is waiting instead of treating it as finished",
   const f = fixture(reviewer);
   f.worktreeDb.prepare("UPDATE runs SET status='waiting', task='Check the manifest' WHERE id='r1'").run();
   await f.worker.runDrain("s1", "before_compact");
-  expect(reviewer.mock.calls.map(([req]) => req.runningTasks)).toEqual([["Check the manifest"], ["Check the manifest"]]);
+  expect(reviewer.mock.calls.map(([req]) => req.source === "learner" ? req.runningTasks : undefined))
+    .toEqual([["Check the manifest"], ["Check the manifest"]]);
 });

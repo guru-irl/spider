@@ -16,3 +16,8 @@ it("sorts active agents before finished agents and shows the most recent of each
     "running-new", "running-old", "queued", "paused", "cancelled", "failed", "done",
   ]);
 });
+
+it("orders waiting after running and before queued", () => {
+  const agents = [run("queued", "queued", 3), run("running", "running", 1), run("waiting", "waiting", 2)];
+  expect(orderFooterAgents(agents).map(row => row.runId)).toEqual(["running", "waiting", "queued"]);
+});

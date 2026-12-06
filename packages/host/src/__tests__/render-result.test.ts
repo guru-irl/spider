@@ -972,3 +972,10 @@ it.each(["run", "remember"])("%s rendering shows a thinking cap plainly", action
   const component = renderSpiderResult(mkResult(details), opts, theme, mkCtx({ action }));
   expect(component.render(140).join("\n")).toContain(notice);
 });
+
+it("labels a waiting run card without terminal usage", () => {
+  const details = { run: { name: "choose", agent: "worker", status: "waiting", task: "Choose a design.", token_count: 140, costText: "9.8 AIC" } };
+  const output = renderSpiderResult({ details }, {}, theme, mkCtx({ action: "run" })).render(100).map(stripTerminalSequences).join("\n");
+  expect(output).toMatch(/\?.*choose.*waiting/);
+  expect(output).not.toMatch(/tokens|9\.8 AIC/);
+});

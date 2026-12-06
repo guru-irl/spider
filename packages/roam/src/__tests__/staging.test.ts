@@ -454,6 +454,7 @@ it.each(["chunk", "reconstruction"])("concurrent processes safely publish the sa
   initial.close();
   const script = `
     import fs from 'node:fs';
+    import path from 'node:path';
     import { registerHooks, syncBuiltinESMExports } from 'node:module';
     import { pathToFileURL } from 'node:url';
     const input = JSON.parse(fs.readFileSync(0, 'utf8'));
@@ -470,7 +471,7 @@ it.each(["chunk", "reconstruction"])("concurrent processes safely publish the sa
     const original = fs.renameSync;
     let sawContender = false;
     fs.renameSync = (from, to) => {
-      const part = String(from).includes(input.phase === 'chunk' ? '/chunks/' : '/complete/') && String(from).endsWith('.part');
+      const part = String(from).includes(path.sep + (input.phase === 'chunk' ? 'chunks' : 'complete') + path.sep) && String(from).endsWith('.part');
       if (part && input.role === 'a') {
         fs.writeFileSync(input.ready, '1');
         // The second publisher cannot publish while this writer holds SQLite.

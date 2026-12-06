@@ -23,7 +23,7 @@ import type { SteerAck } from "./rpc-child";
 import { PERSISTED_EVENT_TYPES } from "./schemas";
 import { deliverCompletion } from "./completion-delivery";
 import { recordRunUsage, warnUsage } from "./usage";
-import { RunStore } from "./run-store";
+import { isTerminalRunStatus, RunStore } from "./run-store";
 import { emitStatus } from "./run-events";
 import { decideOutcome, summarizeCompletionEvents } from "./completion-output";
 import { shutdownReason } from "./shutdown-reason";
@@ -195,7 +195,7 @@ export interface DetachOpts {
 }
 
 const TTL_REASON = "Run detached by a reload and never re-adopted by the reloaded extension; child terminated.";
-const ACTIVE = ["queued", "running", "paused"];
+
 
 /**
  * Finalize a run row from outside its activation, through a fresh connection by path (nothing the
@@ -212,7 +212,7 @@ function finalizeRowByPath(entry: SharedChildEntry, cancelReason: string, finish
     const row = store.get(entry.runId);
     if (!row || !isLocalRun(db, entry.runId)) return;
     const notes = bufferedLossNotes(db, entry);
-    if (!ACTIVE.includes(row.status)) return;
+    if (isTerminalRunStatus(row.status)) return;
     if (finished && entry.exit) {
       const outcome = decideOutcome(db, entry.runId, entry.exit.exitCode, entry.exit.result);
       if (notes.length) outcome.result = [outcome.result, ...notes].filter(Boolean).join("\n\n");

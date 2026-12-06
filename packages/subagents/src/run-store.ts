@@ -7,7 +7,18 @@ import { attachOwnership, rememberOwnedRun } from "./roam-origin";
 
 export { deriveRunName };
 
-export type RunStatus = "queued" | "running" | "paused" | "done" | "failed" | "cancelled";
+export type TerminalRunStatus = "done" | "failed" | "cancelled";
+export type RunStatus = "queued" | "running" | "paused" | "waiting" | TerminalRunStatus;
+
+export function isTerminalRunStatus(status: string | undefined): status is TerminalRunStatus {
+  return status === "done" || status === "failed" || status === "cancelled";
+}
+
+export type RpcWaitEdge =
+  | { status: "waiting"; waitId: string; severity: "question" | "blocked"; summary: string }
+  | { status: "running" };
+
+const ACTIVE_STATUSES = "('queued', 'running', 'paused', 'waiting')";
 
 export interface NewRun {
   sessionId: string;
@@ -114,17 +125,34 @@ export class RunStore {
       });
   }
 
-  finish(id: string, patch: { status: RunStatus; result?: string }, opts: { removeRoute?: boolean } = {}): boolean {
+  /** Called by the pipe owner only. Its edges arrive in wire order. */
+  applyRpcWaitEdge(id: string, edge: RpcWaitEdge): boolean {
+    const local = this.local();
+    return this.db.transaction(() => {
+      const row = this.db.prepare(`UPDATE runs SET status=@status
+        WHERE id=@id AND child_mode='rpc' AND status=@previous AND ${local}
+        RETURNING session_id`)
+        .get({ id, status: edge.status, previous: edge.status === "waiting" ? "running" : "waiting" }) as { session_id: string } | undefined;
+      if (!row) return false;
+      emitStatus(this.db, {
+        runId: id, sessionId: row.session_id, status: edge.status,
+        ...(edge.status === "waiting" ? { summary: edge.summary, wait: { waitId: edge.waitId, severity: edge.severity } } : {}),
+      });
+      return true;
+    })();
+  }
+
+  finish(id: string, patch: { status: TerminalRunStatus; result?: string }, opts: { removeRoute?: boolean } = {}): boolean {
     const changed = this.db
       .prepare(
         `UPDATE runs SET
            status = @status,
            ended_at = @now,
            result = COALESCE(@result, result)
-         WHERE id = @id AND ${this.local()} AND status IN ('queued', 'running', 'paused')`
+         WHERE id = @id AND ${this.local()} AND status IN ${ACTIVE_STATUSES}`
       )
       .run({ id, status: patch.status, now: Date.now(), result: patch.result ?? null }).changes;
-    if (changed && opts.removeRoute !== false && ["done", "failed", "cancelled"].includes(patch.status)) this.db.afterCommit(() => this.removeRoute(id));
+    if (changed && opts.removeRoute !== false) this.db.afterCommit(() => this.removeRoute(id));
     return changed === 1;
   }
 
@@ -148,7 +176,7 @@ export class RunStore {
       const result = this.db
         .prepare(
           `UPDATE runs SET status = 'cancelled', ended_at = @now, result = COALESCE(@reason, result)
-           WHERE id = @id AND ${local} AND status IN ('queued', 'running', 'paused')`
+           WHERE id = @id AND ${local} AND status IN ${ACTIVE_STATUSES}`
         )
         .run({ id, now: Date.now(), reason: reason ?? null });
       if (result.changes === 0) return false;
@@ -173,7 +201,7 @@ export class RunStore {
   listActive(sessionId: string): RunRow[] {
     return this.db
       .prepare(
-        `SELECT * FROM runs WHERE session_id = ? AND ${this.local()} AND status IN ('queued', 'running', 'paused')
+        `SELECT * FROM runs WHERE session_id = ? AND ${this.local()} AND status IN ${ACTIVE_STATUSES}
          ORDER BY started_at, id`
       )
       .all(sessionId) as RunRow[];

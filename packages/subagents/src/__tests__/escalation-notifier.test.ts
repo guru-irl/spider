@@ -1,10 +1,10 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { bus } from "@spider/db-core";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
+import { appendRunEvent, bus } from "@spider/db-core";
 import { freshDb } from "./helpers/testutil";
 import { emitEscalation } from "../run-events";
 import { RunStore } from "../run-store";
 import { RunEventTailer } from "../event-tailer";
-import { setupEscalationNotifier } from "../coordinators";
+import * as coordinators from "../coordinators";
 
 describe("escalation notifier", () => {
   const cleanups: Array<() => void> = [];
@@ -28,6 +28,7 @@ describe("escalation notifier", () => {
   // Mutation: remove the `type === "escalation"` recognition → must fail
   it("an escalation row causes a notification", async () => {
     const db = freshDb();
+    onTestFinished(() => db.close());
     const store = new RunStore(db);
     const runId = store.create({
       sessionId: "s1",
@@ -53,14 +54,12 @@ describe("escalation notifier", () => {
 
     // Set up notifier AFTER emission to avoid counting the immediate bus.emit() 
     // from appendRunEvent — we want to test the tailer path specifically
-    const cleanup = setupEscalationNotifier(ctx, store);
+    const cleanup = coordinators.setupEscalationNotifier(ctx, store);
     cleanups.push(cleanup, () => tailer.stop());
 
     // Manually poll once to emit the event via the tailer
     tailer.poll();
     
-    // Small delay for async notification handling
-    await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(sendMessage).toHaveBeenCalledTimes(1);
     const [msg] = sendMessage.mock.calls[0];
@@ -71,6 +70,7 @@ describe("escalation notifier", () => {
   // Mutation: notify on every type → must fail
   it("a non-escalation row does NOT notify", async () => {
     const db = freshDb();
+    onTestFinished(() => db.close());
     const store = new RunStore(db);
     const runId = store.create({
       sessionId: "s2",
@@ -89,11 +89,10 @@ describe("escalation notifier", () => {
       .run(runId, "s2", Date.now(), "tool_result", "Completed");
 
     // Set up notifier after emission
-    const cleanup = setupEscalationNotifier(ctx, store);
+    const cleanup = coordinators.setupEscalationNotifier(ctx, store);
     cleanups.push(cleanup, () => tailer.stop());
 
     tailer.poll();
-    await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(sendMessage).not.toHaveBeenCalled();
   });
@@ -101,6 +100,7 @@ describe("escalation notifier", () => {
   // Mutation: drop the cancelled check → must fail
   it("an escalation on a CANCELLED run does NOT notify", async () => {
     const db = freshDb();
+    onTestFinished(() => db.close());
     const store = new RunStore(db);
     const runId = store.create({
       sessionId: "s3",
@@ -126,12 +126,82 @@ describe("escalation notifier", () => {
     });
 
     // Set up notifier after emission
-    const cleanup = setupEscalationNotifier(ctx, store);
+    const cleanup = coordinators.setupEscalationNotifier(ctx, store);
     cleanups.push(cleanup, () => tailer.stop());
 
     tailer.poll();
-    await new Promise((resolve) => setTimeout(resolve, 10));
 
     expect(sendMessage).not.toHaveBeenCalled();
   });
+});
+
+function waitingNoticeFixture(attached = true) {
+  const db = freshDb(), store = new RunStore(db);
+  const sessionId = "waiting-owner";
+  const { id } = store.create({ sessionId, agent: "worker", name: "choose-option" });
+  store.start(id);
+  store.setLaunch(id, { childMode: "rpc" });
+  appendRunEvent(db, { runId: id, sessionId, ts: 1, type: "child_supervisor", payload: { version: 1, waitCapable: true } });
+  const sendMessage = vi.fn(), notify = vi.fn(), ctx = { db, sessionId, pi: { sendMessage }, ui: { notify }, mode: "rpc" };
+  const tailer = new RunEventTailer(db);
+  tailer.track(id);
+  const off = coordinators.setupEscalationNotifier(ctx, store);
+  const handle = { durable: true, isAttached: () => attached, wait: async () => ({ exitCode: 0 }), kill() {}, detach() {},
+    steer: async () => ({ accepted: true }) };
+  coordinators.registerChild(sessionId, id, handle);
+  onTestFinished(() => { off(); tailer.stop(); coordinators.teardownCoordinators(sessionId); db.close(); });
+  const raw = (severity: "question" | "warning", summary: string) => emitEscalation(db, { runId: id, sessionId, severity, summary });
+  const wait = (waitId: string, summary: string) => store.applyRpcWaitEdge(id, { status: "waiting", waitId, severity: "question", summary });
+  const claimed = () => db.prepare("SELECT json_extract(payload,'$.waitId') AS waitId FROM run_events WHERE run_id=? AND type='waiting_notice_delivered' ORDER BY id").all(id);
+  return { db, store, sessionId, id, ctx, sendMessage, notify, raw, wait, tailer, claimed, attach: () => { attached = true; } };
+}
+
+it("posts one actionable notice per committed wait across bus, tailer and adoption", () => {
+  const f = waitingNoticeFixture();
+  f.raw("question", "Question superseded before settling");
+  expect(f.sendMessage).not.toHaveBeenCalled();
+  f.raw("warning", "Heads up");
+  expect(f.sendMessage).toHaveBeenCalledTimes(1);
+  expect(f.sendMessage.mock.calls[0][0].details).toMatchObject({ severity: "warning", summary: "Heads up" });
+  f.wait("wait-a", "Which option?");
+  f.tailer.poll();
+  coordinators.notifyCurrentWait?.(f.ctx, f.store, f.id);
+  const asks = f.sendMessage.mock.calls.filter(([m]) => m.details.severity === "question");
+  expect(asks).toEqual([[expect.objectContaining({ customType: "spider.escalation", content: expect.stringContaining(f.id),
+    details: expect.objectContaining({ waiting: true, runId: f.id, name: "choose-option", summary: "Which option?" }) }), { triggerTurn: true }]]);
+  expect(f.claimed()).toEqual([{ waitId: "wait-a" }]);
+  const hint = "Waiting for your reply. Use `spider message` to reply to this run.";
+  expect(asks[0][0].content).toContain(hint);
+  expect(f.notify.mock.calls.at(-1)?.[0]).toContain(hint);
+  expect(f.notify.mock.calls.at(-1)?.[0]).toContain(f.id);
+});
+
+it("adoption skips stale waits and rolls back a failed send for the same current wait", () => {
+  const f = waitingNoticeFixture(false);
+  f.wait("stale", "Old question");
+  f.store.applyRpcWaitEdge(f.id, { status: "running" });
+  f.wait("current", "New question");
+  expect(f.sendMessage).not.toHaveBeenCalled();
+  f.attach();
+  f.sendMessage.mockImplementationOnce(() => { throw new Error("fixture send failure"); });
+  coordinators.notifyCurrentWait?.(f.ctx, f.store, f.id);
+  expect(f.sendMessage).toHaveBeenCalledTimes(1);
+  expect(f.claimed()).toEqual([]);
+  f.tailer.poll();
+  expect(f.sendMessage.mock.calls.map(([msg]) => msg.details.summary)).toEqual(["New question", "New question"]);
+  expect(f.claimed()).toEqual([{ waitId: "current" }]);
+  f.store.cancel(f.id, "stopped");
+  bus.emit({ runId: f.id, sessionId: f.sessionId, type: "status", ts: 10, payload: { status: "waiting", waitId: "current" } });
+  coordinators.notifyCurrentWait?.(f.ctx, f.store, f.id);
+  expect(f.sendMessage).toHaveBeenCalledTimes(2);
+});
+
+it("a cancelled wait is not delivered for the first time during replay", () => {
+  const f = waitingNoticeFixture(false);
+  f.wait("cancelled", "Never ask this");
+  f.store.cancel(f.id, "stopped");
+  f.attach();
+  f.tailer.poll();
+  expect(f.sendMessage).not.toHaveBeenCalled();
+  expect(f.claimed()).toEqual([]);
 });

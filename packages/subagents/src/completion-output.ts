@@ -1,5 +1,5 @@
 import type { Db } from "@spider/db-core";
-import type { RunStatus } from "./run-store";
+import type { TerminalRunStatus } from "./run-store";
 
 export interface CompletionSignal {
   done: boolean;
@@ -14,6 +14,14 @@ export const NO_DELIVERABLE_RESULT = "No result was finalized: the child exited 
  * report. Legacy message events without stopReason remain readable as best-effort output.
  */
 export function genuineCompletion(db: Db, runId: string): CompletionSignal {
+  // While the pipe is still parked, its committed question wins even if
+  // there was an earlier report or a shutdown hook wrote later prose.
+  const wait = db.prepare(`SELECT e.summary, json_extract(e.payload,'$.severity') AS severity
+    FROM runs r JOIN run_events e ON e.run_id=r.id AND e.type='status'
+    WHERE r.id=? AND r.status='waiting' AND CASE WHEN json_valid(e.payload) THEN
+      json_extract(e.payload,'$.status')='waiting' AND json_extract(e.payload,'$.severity') IN ('question','blocked') END
+    ORDER BY e.id DESC LIMIT 1`).get(runId) as { summary: string; severity: "question" | "blocked" } | undefined;
+  if (wait) return { done: false, result: "", reason: `${wait.severity}: ${wait.summary}` };
   const rows = db.prepare(
     "SELECT type,summary,payload FROM run_events WHERE run_id=? AND type IN ('message','escalation') ORDER BY id DESC",
   ).all(runId) as Array<{ type: string; summary: string | null; payload: string | null }>;
@@ -110,7 +118,7 @@ function isBlankResult(result: string | null | undefined): boolean {
  * runAsync parent-finalizes path) apply the same rule via `Runner.finalize` — fixing
  * only one is a half-fix.
  */
-export function decideOutcome(db: Db, runId: string, exitCode: number, waitResult: string | null | undefined): { status: RunStatus; result?: string } {
+export function decideOutcome(db: Db, runId: string, exitCode: number, waitResult: string | null | undefined): { status: TerminalRunStatus; result?: string } {
   if (!isBlankResult(waitResult)) {
     return { status: exitCode === 0 ? "done" : "failed", result: waitResult ?? undefined };
   }

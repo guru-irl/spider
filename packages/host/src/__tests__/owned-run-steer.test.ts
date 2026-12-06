@@ -35,7 +35,7 @@ test.each([
   { name: 'uncertain', ack: { accepted: false, delivered: false, delivery: 'no reply yet, delivery unknown' }, delivery: 'no reply yet, delivery unknown' },
   { name: 'finished', status: 'done', delivery: 'refused', error: 'is done. Messaging cannot resume it.' },
   { name: 'unowned', unowned: true, delivery: 'refused', error: 'not owned by this session', wire: { ok: false, code: 'refused', reason: 'wrong-owner', message: 'Run is not owned by this session.' } },
-  { name: 'slash', text: '  /retry', delivery: 'refused', error: "Steer text starting with '/'", wire: { ok: false, code: 'refused', reason: 'slash-prefixed', message: 'Slash commands cannot steer a run.' } },
+  { name: 'slash', text: '  /retry', delivery: 'refused', error: "Reply text starting with '/'", wire: { ok: false, code: 'refused', reason: 'slash-prefixed', message: 'Slash commands cannot steer a run.' } },
   { name: 'blank', text: '  ', delivery: 'refused', error: 'must not be blank', wire: { ok: false, code: 'refused', message: 'Steer text must not be blank.' } },
   { name: 'over 16 KiB', text: '漢'.repeat(5462), delivery: 'refused', error: '16 KiB', wire: { ok: false, code: 'too-large', message: 'too-large' } },
   { name: 'no pipe', noPipe: true, delivery: 'refused', error: 'has no live RPC pipe' },
@@ -87,7 +87,7 @@ test.each([
         const details = scenario.ack ? { ...scenario.ack, runId: run, runName: 'fix catalog', accepted: scenario.ack.accepted,
           delivered: scenario.ack.delivered === true, queued: scenario.ack.queued === true, delivery: scenario.delivery, recipientAcknowledged: false }
           : { error: scenario.status === 'done' ? `Subagent ${run} is done. Messaging cannot resume it. Start a fresh run with the corrected brief.`
-            : `Subagent ${run} has no live RPC pipe in its owning session. It may have completed or been stopped; start a fresh run.`,
+            : `Subagent ${run} has no live RPC pipe in its owning session. Check whether it is still attached to this session.`,
             accepted: false, delivered: false, queued: false, delivery: 'refused', recipientAcknowledged: false, runId: run, runName: 'fix catalog' };
         expect(wire).toBe(JSON.stringify({ ok: true, op: 'steerRun', acknowledgement: details }) + '\n');
         expect(JSON.parse(wire).acknowledgement).toEqual(acknowledgement);

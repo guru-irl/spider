@@ -17,7 +17,7 @@ export function createViewerPorts(argv: readonly string[], io: { stdin: Readable
   const intent = values.get('--intent') ?? 'explicit';
   const initialStatus = values.get('--initial-status') as ViewerOptions['initialStatus'], runDbPath = values.get('--run-db');
   if (runDbPath !== undefined && (!isAbsolute(runDbPath) || runDbPath.includes('\0'))) throw new HerdrError('viewer-usage', 'Invalid viewer arguments');
-  if (initialStatus !== undefined && !['queued', 'running', 'paused', 'done', 'failed', 'cancelled'].includes(initialStatus)) throw new HerdrError('viewer-usage', 'Invalid viewer arguments');
+  if (initialStatus !== undefined && !['queued', 'running', 'paused', 'waiting', 'done', 'failed', 'cancelled'].includes(initialStatus)) throw new HerdrError('viewer-usage', 'Invalid viewer arguments');
   if (intent !== 'automatic' && intent !== 'explicit') throw new HerdrError('viewer-usage', 'Invalid viewer arguments');
   if (!values.has('--run') || !values.has('--session') || !values.has('--feed-root') || !isAbsolute(feedRoot) || !sessionId || !id || [sessionId, id].some(id => /[/\\\0]/.test(id) || id === '.' || id === '..'))
     throw new HerdrError('viewer-usage', 'usage: viewer --feed-root <absolute-root> --session <id> --run <id>');

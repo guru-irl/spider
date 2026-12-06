@@ -728,3 +728,26 @@ it('renews a known unchanged feed without parsing rows and refuses a replaced fi
   await publishSessionFeed(f.feedRoot, await f.source.snapshot(f.owner));
   expect(f.feed().owner.name).toBe('Owner');
 });
+
+it('publishes a waiting row as live and exposes steering only for the attached owner', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  const id = 'run-waiting';
+  f.runDb.prepare("INSERT INTO runs (id, session_id, agent, name, status, child_mode, started_at) VALUES (?, ?, 'worker', 'Choose', 'waiting', 'rpc', ?)")
+    .run(id, f.owner.sessionId, start - 500);
+  let attached = true;
+  registerChild(f.owner.sessionId, id, { steer: vi.fn(), isAttached: () => attached, wait: vi.fn(), kill() {}, detach() {} });
+  onTestFinished(() => unregisterChild(f.owner.sessionId, id));
+  await f.startFeed();
+  const bytes = readFileSync(f.feedPath, 'utf8');
+  const wire = JSON.parse(bytes) as { runs: { rows: Array<{ id: string; status: string; waiting?: boolean }> } };
+  const legacyStatuses = ['queued', 'running', 'paused', 'done', 'failed', 'cancelled'];
+  expect(wire.runs.rows.map(row => row.status).filter(status => !legacyStatuses.includes(status))).toEqual([]);
+  expect(wire.runs.rows.find(row => row.id === id)).toMatchObject({ status: 'running', waiting: true });
+  expect(parseFeed(bytes)?.runs.rows.find(run => run.id === id)).toMatchObject({ status: 'waiting', canSteer: true });
+  const before = { ...f.counts };
+  attached = false;
+  bus.emit({ runId: id, sessionId: f.owner.sessionId, ts: Date.now(), type: 'child_detached' });
+  await f.advance();
+  expect(f.feed().runs.rows.find(row => row.id === id)).toMatchObject({ status: 'waiting', canSteer: false });
+  expect(f.counts).toEqual(before);
+});

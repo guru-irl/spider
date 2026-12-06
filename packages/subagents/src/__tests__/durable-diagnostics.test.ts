@@ -11,16 +11,16 @@ import { registerShared, resetSharedRegistryForTests, killSharedEntry } from '..
 import { recordRunUsage } from '../usage';
 import { teardownAllAsync } from '../coordinators';
 
-test('doctor reads the open current database even when its logical path is not a physical file', () => {
+test.each(['running', 'waiting'])('doctor includes a %s row from the open DB even if its logical path is not a file', status => {
   const db = freshDb(), store = new RunStore(db);
   try {
     const { id } = store.create({ sessionId: 'planner', agent: 'worker', task: 'still running' });
-    store.start(id);
+    db.prepare("UPDATE runs SET status=? WHERE id=?").run(status, id);
     const directory = testScratchPath(`missing-supervisor-${id}`);
     appendRunEvent(db, { runId: id, sessionId: 'planner', ts: Date.now(), type: 'child_supervisor', payload: { version: 1, directory } });
     const notes = diagnoseDurableChildren({ db, sessionId: 'planner', runDbPath: testScratchPath(`logical-${id}.db`) });
     expect(notes).toHaveLength(1);
-    expect(notes[0]).toMatchObject({ runId: id, supervisor: 'unreadable', child: 'unknown' });
+    expect(notes[0]).toMatchObject({ runId: id, status, supervisor: 'unreadable', child: 'unknown' });
   } finally { db.close(); }
 });
 

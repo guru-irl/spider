@@ -3,10 +3,10 @@ import { icon, type IconStyle } from "../icons.js";
 import { robotFrame, robotPulse } from "../components/spinner.js";
 import { SPIDER_BLUE } from "../accent-palette.js";
 
-export type AgentStatus = "queued" | "running" | "paused" | "done" | "failed" | "cancelled";
+export type AgentStatus = "queued" | "running" | "paused" | "waiting" | "done" | "failed" | "cancelled";
 
 export function isAgentActive(status: AgentStatus): boolean {
-  return status === "running" || status === "queued" || status === "paused";
+  return status === "running" || status === "queued" || status === "paused" || status === "waiting";
 }
 
 export type RunUsageCosts = readonly { provider?: string; model?: string; cost: number;
@@ -90,11 +90,11 @@ export interface LineChange { index: number; line: string; }
 export interface LineDiff { changed: LineChange[]; removedFrom?: number; lengthChanged: boolean; }
 
 export const STATUS_GLYPH: Record<AgentStatus, string> = {
-  queued: icon("text", "queued"), running: icon("text", "active"), paused: icon("text", "paused"), done: icon("text", "success"), failed: icon("text", "failure"), cancelled: icon("text", "warning"),
+  queued: icon("text", "queued"), running: icon("text", "active"), paused: icon("text", "paused"), waiting: icon("text", "question"), done: icon("text", "success"), failed: icon("text", "failure"), cancelled: icon("text", "warning"),
 };
 
 export function statusGlyph(theme: ThemeAdapter, status: AgentStatus): string {
-  const role = { queued: "queued", running: "active", paused: "paused", done: "success", failed: "failure", cancelled: "warning" } as const;
+  const role = { queued: "queued", running: "active", paused: "paused", waiting: "question", done: "success", failed: "failure", cancelled: "warning" } as const;
   return icon(theme.iconStyle, role[status]);
 }
 
@@ -102,7 +102,7 @@ export function statusToken(status: AgentStatus): string {
   switch (status) {
     case "done": return "success";
     case "failed": return "error";
-    case "cancelled": return "warning";
+    case "cancelled": case "waiting": return "warning";
     case "running": return "accent";
     default: return "muted"; // queued | paused
   }

@@ -58,7 +58,7 @@ export function notifyHandler(args: SpiderArgs, ctx: ActionCtx, queue: (sessionI
         // Lock before checking identity so ownership cannot change before the event is written.
         db.prepare('UPDATE events SET id = id WHERE 0').run();
         const run = new RunStore(db).get(runId);
-        if (!run || !isLocalRun(db, runId) || run.session_id !== sessionId || run.pid !== process.pid || !['queued', 'running', 'paused'].includes(run.status)) throw new Error('notify child ownership does not match the recorded run; nested or remote subagents cannot notify');
+        if (!run || !isLocalRun(db, runId) || run.session_id !== sessionId || run.pid !== process.pid || !['queued', 'running', 'paused', 'waiting'].includes(run.status)) throw new Error('notify child ownership does not match the recorded run; nested or remote subagents cannot notify');
       }
       return storeNotification(db, { sessionId, runId }, ctx.toolCallId!, input, Date.now());
     })());

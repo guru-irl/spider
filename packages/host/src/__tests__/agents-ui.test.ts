@@ -418,3 +418,16 @@ it("production mount suppresses the agents and items when ui.footer is false", (
     enabled();
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
+
+it("counts waiting agents separately and keeps their static mark in the list", async () => {
+  const db = seededDb("aui-wait-list");
+  db.prepare("UPDATE runs SET status='waiting' WHERE id='r2'").run();
+  const h = realCustomHarness(db);
+  await h.start();
+  const rows = tableRows(h);
+  expect(rows[0]?.trim()).toBe("Agents · 1 running · 1 waiting");
+  expect(rows.find(row => /\bone\b/.test(row))).toMatch(/◇ +worker +one/);
+  expect(rows.find(row => /\btwo\b/.test(row))).toMatch(/\? +worker +two/);
+  const dock = h.ui.widgets.get("spider-agents")! as Component;
+  expect(dock.render(120).map(stripTerminalSequences).join("\n")).toContain("1 waiting");
+});

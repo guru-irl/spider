@@ -272,7 +272,9 @@ export interface ChildSpawnSpec {
  * Compose the spider-owned system prompt for subagent children. Includes
  * the explicit escalation instruction — unhedged, with concrete triggers.
  */
-export function composeChildSystemPrompt(): string {
+export function composeChildSystemPrompt(mode?: "rpc" | "print"): string {
+	const waitInstruction = mode === "rpc"
+		? "\n\nAfter a blocked or question escalation, end your turn and wait. The parent's answer arrives as your next message." : "";
 	return `## Escalation (mandatory)
 
 You MUST escalate to the orchestrator when:
@@ -285,7 +287,7 @@ Escalating is expected and is NOT a failure. Failing silently is worse than esca
 
 To escalate: emit a line beginning with ESCALATION[severity]: followed by your message.
 Supported severities: blocked, question, warning.
-Example: ESCALATION[blocked]: Cannot proceed without approval for production deletion.`;
+Example: ESCALATION[blocked]: Cannot proceed without approval for production deletion.${waitInstruction}`;
 }
 
 export interface BuildChildSpawnSpecInput {
@@ -297,6 +299,7 @@ export interface BuildChildSpawnSpecInput {
 	role?: string;
 	name?: string;
 	childMode?: "rpc" | "print";
+	supervise?: boolean;
 	/** User-global reviewer profile, never taken from run arguments. */
 	reviewerExcludeTools?: readonly string[];
 	subagentOnlyExtensions?: string[];
@@ -399,7 +402,7 @@ export function buildChildSpawnSpec(input: BuildChildSpawnSpecInput): ChildSpawn
 		subagentOnlyExtensions,
 		intercomSessionName: input.intercomSessionName,
 		orchestratorIntercomTarget: childMode === "rpc" ? input.orchestratorTarget : undefined,
-		systemPrompt: composeChildSystemPrompt(),
+		systemPrompt: composeChildSystemPrompt(input.supervise ? childMode : undefined),
 	});
 
 	const argv = [spawnCommand.command, ...spawnCommand.args, ...args];

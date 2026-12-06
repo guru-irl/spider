@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { RUN_VIEW_PROTOCOL, type RunId, type RunSummary, type RunViewFrame, type RunViewInfo } from '@spider/herdr/contracts';
+import { isReplyableRunPhase, RUN_VIEW_PROTOCOL, type RunId, type RunSummary, type RunViewFrame, type RunViewInfo } from '@spider/herdr/contracts';
 import { SessionTail } from '@spider/herdr/viewers/session-tail';
 import { TranscriptMessages, TranscriptSanitizer } from '@spider/herdr/viewers/transcript';
 import type { PiRunView, ViewState } from '@spider/herdr/viewers/pi-app';
@@ -47,13 +47,14 @@ export function startRunPlayback({ view, runId, cwd, task, source, changed }: Pl
       : ownerMissing ? UNAVAILABLE
       : foreign ? 'This run is history from another machine. The saved log is read-only.'
       : status === null ? 'Waiting for the run.'
-      : status !== 'running' ? `This run is ${status}.`
+      : !isReplyableRunPhase(status) ? `This run is ${status}.`
       : run?.childMode === 'print' ? 'This is a one-shot print child. Start a new run to change its brief.'
       : !run?.canSteer ? 'The owning session has no live RPC pipe.'
       : null;
     const state: ViewState = { status, steerable: !ended && readOnlyReason === null, reachable: !ownerMissing, readOnlyReason };
     view.setState(state);
-    changed({ run, problem, readOnlyReason, canStop: !ended && !ownerMissing && !foreign && !notFound && status !== null && !TERMINAL.has(status),
+    changed({ run, problem, readOnlyReason, canStop: !ended && !ownerMissing && !foreign && !notFound && status !== null && !TERMINAL.has(status)
+      && (status !== 'waiting' || run?.canSteer === true),
       completedMessages: view.completedAssistantMessages + recordedMessages }, opening || baseline);
   }
 

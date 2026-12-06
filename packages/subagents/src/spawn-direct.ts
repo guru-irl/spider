@@ -9,7 +9,7 @@ import { finalChildEnvironment } from "@spider/herdr/ssh/shim";
 const isWin = process.platform === "win32";
 
 /** Real child-process spawner (production). NOT exercised in unit tests, which inject a fake. */
-export function directSpawner(spec: Parameters<Spawner>[0], testTiming: { steerReplyTimeoutMs?: number } = {}): ChildHandle {
+export function directSpawner(spec: Parameters<Spawner>[0], rpcOptions?: Parameters<typeof ownRpcChild>[4]): ChildHandle & { closeRpcInput?(): void } {
   const child = spawn(spec.argv[0], spec.argv.slice(1), {
     cwd: spec.cwd,
     env: { ...finalChildEnvironment(process.env, spec.env) },
@@ -43,7 +43,7 @@ export function directSpawner(spec: Parameters<Spawner>[0], testTiming: { steerR
     settle({ exitCode, ...(result ? { result } : {}) });
   });
   child.on("error", (error) => settle({ exitCode: 1, ...(spec.childMode === "rpc" ? { result: `Child launch failed: ${error.message}` } : {}) }));
-  rpc = spec.childMode === "rpc" ? ownRpcChild(child, spec.prompt ?? "", spec.onRpcEvent, spec.model, testTiming) : undefined;
+  rpc = spec.childMode === "rpc" ? ownRpcChild(child, spec.prompt ?? "", spec.onRpcEvent, spec.model, rpcOptions) : undefined;
   if (!rpc) {
     if (child.stdout) attachRpcReader(child.stdout, printGate.report, error => warn({ type: "warning", message: `Invalid child JSONL record: ${error.message}` }));
     child.stderr?.setEncoding("utf8");
@@ -73,7 +73,7 @@ export function directSpawner(spec: Parameters<Spawner>[0], testTiming: { steerR
     } });
   };
   return {
-    ...(rpc ? { steer: rpc.steer } : {}),
+    ...(rpc ? { steer: rpc.steer, closeRpcInput: rpc.closeInput } : {}),
     // Both modes rebind: print children only emit spawner warnings, but those must not reach a dead sink either.
     bindEvents: rpc ? rpc.bindEvents : printGate.bind,
     unbindEvents: rpc ? rpc.unbindEvents : printGate.unbind,
@@ -93,5 +93,5 @@ export function directSpawner(spec: Parameters<Spawner>[0], testTiming: { steerR
       return killAsync(graceMs);
     },
     detach() { child.unref(); },
-  } as ChildHandle;
+  };
 }

@@ -48,8 +48,8 @@ export function agentElapsed(agent: AgentSnapshot, now: number): string {
 function singleAgent(theme: ThemeAdapter, agent: AgentSnapshot, now: number): string[] {
   const role = renderRoleLabel(theme, agent.role ?? agent.agent);
   const name = theme.fg("toolTitle", theme.bold(agent.name));
-  const base = `${renderAgentStatus(theme, agent, now)} ${role} ${name}`;
   const sep = theme.fg("dim", " · ");
+  const base = `${renderAgentStatus(theme, agent, now)} ${role} ${name}${agent.status === "waiting" ? sep + theme.fg("muted", "waiting") : ""}`;
   const turns = theme.fg("dim", `${agent.stepCount} turn${agent.stepCount === 1 ? "" : "s"}`);
   const elapsed = theme.fg("muted", agentElapsed(agent, now));
   return [base + sep + turns + sep + elapsed, base + sep + elapsed, base];
@@ -134,7 +134,9 @@ export class AgentFooter implements Component {
     const links = this.opts.decisionLinks?.() ?? [];
     const now = this.now();
     const candidates = agents.length === 1 ? singleAgent(this.theme, agents[0]!, now) : undefined;
-    const groups = candidates ? [] : agentGroups(this.theme, agents, now);
+    const waiting = candidates ? [] : agents.filter(agent => agent.status === "waiting");
+    const groups = candidates ? [] : agentGroups(this.theme, agents.filter(agent => agent.status !== "waiting"), now);
+    if (waiting.length) groups.unshift(`${renderAgentStatus(this.theme, waiting[0]!, now)} ${this.theme.fg("muted", `${waiting.length} waiting`)}`);
     const base = candidates ? candidates[2]! : groups.join(GAP);
     const baseWidth = visibleWidth(base);
     const link = this.links.layout(width, links, base ? baseWidth + GAP.length : undefined);

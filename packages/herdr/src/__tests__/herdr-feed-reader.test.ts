@@ -8,23 +8,32 @@ import { runPanelScene } from './acceptance/i.js';
 import type { Owner, SessionFeed } from '../contracts.js';
 import { createFeedReader } from '../../assets/shared/feed.js';
 import { createSnapshots } from '../feed/reader.js';
-it('reads intentional occurrences and job results while excluding retired notices', async () => {
+it('reader snapshots keep legacy run statuses and omit retired notices', async ({ onTestFinished }) => {
   const scratch = paths.scratch('worktree', process.cwd()); await mkdir(scratch, { recursive: true });
   const root = await mkdtemp(join(scratch, 'intentional-reader-'));
-  try {
-    const owner: Owner = { sessionId: 'owner' as never, generation: 'g' as never, terminal: { coreId: 'core' as never, terminalId: 'owner' as never, address: 'owner' as never, socket: join(root, 'socket'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: 'Owner' };
-    const base = { createdAt: Date.now(), title: 'Owner', body: 'Choose a fix', scope: 'session' as const, sessionId: owner.sessionId, ownerAddress: owner.terminal.address };
-    const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null },
-      runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [],
-      notifications: [{ ...base, id: 'notice-1', kind: 'intentional', urgency: 'attention', runId: null, action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } },
-        { ...base, id: 'job-1', kind: 'job-result', action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } },
-        { ...base, id: 'old', kind: 'escalation', action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } }], ipc: null, errors: [] };
-    const directory = join(root, 'sessions', owner.sessionId); await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, 'session.json'), JSON.stringify(feed), { mode: 0o600 });
-    const snapshot = await createSnapshots(root)({});
-    expect(snapshot.errors).toEqual([]);
-    expect(snapshot.changes[0].feed.notifications.map(notice => notice.id)).toEqual(['notice-1', 'job-1']);
-  } finally { await rm(root, { recursive: true, force: true }); }
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const owner: Owner = { sessionId: 'owner' as never, generation: 'g' as never, terminal: { coreId: 'core' as never, terminalId: 'owner' as never, address: 'owner' as never, socket: join(root, 'socket'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: 'Owner' };
+  const base = { createdAt: Date.now(), title: 'Owner', body: 'Choose a fix', scope: 'session' as const, sessionId: owner.sessionId, ownerAddress: owner.terminal.address };
+  const feed: SessionFeed = { version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: Date.now(), owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null },
+    runs: { rows: [{ id: 'run' as never, ownerSessionId: owner.sessionId, name: 'Choose', status: 'waiting', childMode: 'rpc', canSteer: true, startedAt: 1, finishedAt: null, viewer: null, result: null }], total: 1, truncated: false },
+    todos: { rows: [], total: 0, truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [],
+    notifications: [{ ...base, id: 'notice-1', kind: 'intentional', urgency: 'attention', runId: null, action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } },
+      { ...base, id: 'job-1', kind: 'job-result', action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } },
+      { ...base, id: 'old', kind: 'escalation', action: { kind: 'focus-owner', sessionId: owner.sessionId, address: owner.terminal.address } }], ipc: null, errors: [] };
+  const directory = join(root, 'sessions', owner.sessionId); await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'session.json'), JSON.stringify(feed), { mode: 0o600 });
+  const snapshot = await createSnapshots(root)({});
+  expect(snapshot.errors).toEqual([]);
+  expect(snapshot.changes[0].feed.notifications.map(notice => notice.id)).toEqual(['notice-1', 'job-1']);
+  expect(snapshot.changes[0].feed.runs.rows).toEqual([expect.objectContaining({ status: 'running', waiting: true })]);
+
+  const reader = createFeedReader({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', feedRoot: root }, {
+    timer: { every: (ms, callback) => { const handle = setTimeout(callback, ms); return { cancel: () => clearTimeout(handle) }; } },
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 32000, pid: 1, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: async () => ({ ok: true, json: async () => structuredClone(snapshot) }),
+  });
+  onTestFinished(() => reader.close());
+  expect((await reader.read()).feeds[0].runs.rows).toEqual(feed.runs.rows);
 });
 
 it('does not wait for an earlier launch during close and closes a late acknowledgement', async () => {

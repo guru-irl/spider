@@ -7,6 +7,7 @@ import { makeChildReporter } from "../child-reporter";
 import { teardownAll } from "../coordinators";
 import { reapOrphanRuns } from "../reaper";
 import { freshDb, testScratchPath } from "./helpers/testutil";
+import { deferred } from "./helpers/deferred";
 
 const dbs: Db[] = [];
 afterEach(() => {
@@ -33,7 +34,7 @@ function statuses(db: Db, id: string) {
   return (db.prepare("SELECT payload FROM run_events WHERE run_id=? AND type='status' ORDER BY id").all(id) as Array<{ payload: string }>).map(e => JSON.parse(e.payload).status);
 }
 
-it.each(["queued", "running", "paused"] as const)("cancel rolls back the entire %s row when the status insert fails", status => {
+it.each(["queued", "running", "paused", "waiting"] as const)("cancel rolls back the entire %s row when the status insert fails", status => {
   const { db } = fixture();
   const globalDb = openDbAt(testScratchPath(`cancel-route-${status}.db`), "global");
   dbs.push(globalDb);
@@ -123,4 +124,37 @@ it("child shutdown rolls back when the terminal status insert fails", () => {
   expect(() => reporter.onShutdown("done", "report")).toThrow("fixture status insert failure");
   expect(store.get(id)).toEqual(before);
   expect(statuses(db, id)).toEqual([]);
+});
+
+it("waiting status and event commit together", () => {
+  const { db, store } = fixture();
+  const { id } = store.create({ sessionId: "atomic", agent: "worker" });
+  store.start(id);
+  store.setLaunch(id, { childMode: "rpc" });
+  const before = store.get(id);
+  failStatusInsert(db, ["waiting"]);
+  expect(() => store.applyRpcWaitEdge(id, {
+    status: "waiting", waitId: "first", severity: "question", summary: "Which option?",
+  })).toThrow("fixture status insert failure");
+  expect(store.get(id)).toEqual(before);
+  expect(statuses(db, id)).toEqual([]);
+});
+
+it("a real exit finalizes a waiting run once", async () => {
+  const { db, store } = fixture();
+  const exit = deferred<{ exitCode: number }>();
+  const pending = runner(db, store, () => ({ wait: () => exit.promise, kill() {}, detach() {} }))
+    .runForeground({ agent: "worker", task: "work", context: "fresh" });
+  const { id } = store.listActive("atomic")[0];
+  const reporter = makeChildReporter(db, { runId: id, sessionId: "atomic" });
+  reporter.onMessage("ESCALATION[question]: Which option?", { stopReason: "stop" });
+  db.prepare("UPDATE runs SET status='waiting' WHERE id=?").run(id);
+  try {
+    reporter.onShutdown("done");
+  } finally {
+    exit.resolve({ exitCode: 0 });
+    await pending;
+  }
+  expect(store.get(id)).toMatchObject({ status: "failed", ended_at: expect.any(Number), result: "question: Which option?" });
+  expect(statuses(db, id)).toEqual(["running", "failed"]);
 });

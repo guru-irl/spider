@@ -1,5 +1,5 @@
-import { appendRunEvent, type Db } from "@spider/db-core";
-import { RunStore, type RunRow, type RunStatus } from "./run-store";
+import { appendRunEvent, bus, type Db } from "@spider/db-core";
+import { RunStore, isTerminalRunStatus, type RunRow, type RunStatus, type TerminalRunStatus } from "./run-store";
 import { RunEventTailer } from "./event-tailer";
 import { emitStatus } from "./run-events";
 import { buildChildSpawnSpec, type ChildSpawnSpec } from "./pi-args";
@@ -12,6 +12,7 @@ import { isHandledPrompt, PERSISTED_EVENT_TYPES } from "./rpc-child";
 import { publishLiveRunEvent } from "./live-events";
 import { recordRunUsage, safelyReportUsage, warnUsage } from "./usage";
 import { isLocalRun, rememberOwnedRun } from "./roam-origin";
+import { DURABLE_ATTACHMENT } from "./durable-child";
 import { PENDING_COMPLETION } from "./completion-delivery";
 
 export const UNDELIVERED_RUN_QUERY: string = `SELECT 1 FROM runs r WHERE r.id=? AND r.status!='cancelled'
@@ -24,6 +25,8 @@ export { NO_DELIVERABLE_RESULT };
 export interface ChildHandle {
   /** Stdio and finalization belong to a separate process, not this pi. */
   durable?: boolean;
+  /** Whether the durable supervisor currently accepts commands from this handle. */
+  isAttached?(): boolean;
   /** This activation released ownership. An awaiting chain must not launch its next step. */
   relinquished?: boolean;
   pid?: number;
@@ -71,7 +74,7 @@ export class Runner {
     private db: Db,
     private sessionId: string,
     private cwd: string,
-    private deps: { supervise?: boolean; supervisorHcBinary?: string; environmentPolicy?: ExecutionEnvironmentPolicy; parentSessionFile?: string; modelRegistry?: unknown; globalDb?: Db; store: RunStore; tailer: RunEventTailer; spawn: Spawner; scratchRoot: string; dbPath: string; childMode?: "rpc" | "print"; reviewerExcludeTools?: readonly string[]; subagentOnlyExtensions?: string[]; orchestratorTarget?: string; reportUsage?: (run: RunRow) => void; onComplete?: (run: RunRow, status: RunStatus, result?: string) => void }
+    private deps: { supervise?: boolean; supervisorHcBinary?: string; environmentPolicy?: ExecutionEnvironmentPolicy; parentSessionFile?: string; modelRegistry?: unknown; globalDb?: Db; store: RunStore; tailer: RunEventTailer; spawn: Spawner; scratchRoot: string; dbPath: string; childMode?: "rpc" | "print"; reviewerExcludeTools?: readonly string[]; subagentOnlyExtensions?: string[]; orchestratorTarget?: string; reportUsage?: (run: RunRow) => void; onComplete?: (run: RunRow, status: TerminalRunStatus, result?: string) => void }
   ) {}
 
   private makeRun(opts: RunOpts): RunRow {
@@ -110,6 +113,7 @@ export class Runner {
       role: opts.role,
       name: run.name ?? undefined,
       childMode: this.deps.childMode,
+      supervise: this.deps.supervise,
       reviewerExcludeTools: this.deps.reviewerExcludeTools,
       subagentOnlyExtensions: this.deps.subagentOnlyExtensions,
       task: opts.task,
@@ -147,6 +151,11 @@ export class Runner {
   /** Persist the RPC events worth keeping. Rebuilt per activation so a reload rebinds it to the new DB. */
   private rpcSink(run: RunRow): (event: Record<string, any>) => void {
     return event => {
+      const attached = (event as Record<PropertyKey, unknown>)[DURABLE_ATTACHMENT];
+      if (typeof attached === "boolean") {
+        bus.emit({ runId: run.id, sessionId: this.sessionId, ts: Date.now(), type: attached ? "child_attached" : "child_detached" });
+        return;
+      }
       publishLiveRunEvent(run.id, event);
       if (event.spiderDurablePersisted) return;
       if (event.type === "spider_usage") {
@@ -188,6 +197,7 @@ export class Runner {
       durable: handle.durable, pid: handle.pid, startTime: handle.startTime, wait: () => exit,
       kill: reason => kill(reason), ...(killAsync ? { killAsync: (graceMs?: number, reason?: string) => killAsync(graceMs, reason) } : {}),
       ...(handle.steer ? { steer: handle.steer.bind(handle) } : {}),
+      ...(handle.isAttached ? { isAttached: handle.isAttached.bind(handle) } : {}),
       ...(handle.bindEvents ? { bindEvents: handle.bindEvents.bind(handle) } : {}),
       unbindEvents: () => { handle.relinquished = true; handle.unbindEvents?.(); },
       ...(handle.release ? { release: handle.release.bind(handle) } : {}),
@@ -230,7 +240,7 @@ export class Runner {
 
   /** Undo only our optimistic cancellation, never a different terminal outcome. */
   private uncancel(runId: string, reason: string, before: RunRow | undefined): void {
-    if (!before || !["queued", "running", "paused"].includes(before.status)) return;
+    if (!before || isTerminalRunStatus(before.status)) return;
     const changed = this.db.transaction(() => {
       const changed = this.db.prepare("UPDATE runs SET status=?, ended_at=?, result=? WHERE id=? AND status='cancelled' AND result IS ?")
         .run(before.status, before.ended_at, before.result, runId, reason).changes;
@@ -292,14 +302,14 @@ export class Runner {
    * A handled initial prompt may refine a failed child's generic shutdown result,
    * without another terminal transition. Cancellation still takes precedence.
    *
-   * Only when the row is still non-terminal (queued/running/paused — the child never
+   * Only when the row is still live (the child never
    * finalized: headless/killed) does the parent compute + persist + emit the outcome,
    * via `decideOutcome` (which itself defers to `genuineCompletion`/run_events rather
    * than the production spawner's always-absent `waitResult`).
    */
-  private finalize(run: RunRow, exitCode: number, waitResult: string | undefined, cancellationReason?: string, options: { handledPrompt?: boolean; deferUsage?: boolean } = {}): { status: RunStatus; result?: string } {
+  private finalize(run: RunRow, exitCode: number, waitResult: string | undefined, cancellationReason?: string, options: { handledPrompt?: boolean; deferUsage?: boolean } = {}): { status: TerminalRunStatus; result?: string } {
     let cur = this.deps.store.get(run.id);
-    if (cur && (cur.status === "queued" || cur.status === "running" || cur.status === "paused")) {
+    if (cur && !isTerminalRunStatus(cur.status)) {
       const outcome = this.withSteerSummary(run.id, cancellationReason ? { status: "cancelled" as const, result: cancellationReason } : decideOutcome(this.db, run.id, exitCode, waitResult));
       const changed = this.db.transaction(() => {
         const changed = this.deps.store.finish(run.id, outcome, { removeRoute: false });
@@ -318,14 +328,14 @@ export class Runner {
     const refine = options.handledPrompt && cur?.status === "failed" && !cancellationReason
       && (cur.result === NO_DELIVERABLE_RESULT || cur.result === genericResult);
     const result = refine ? waitResult : cur?.result ?? undefined;
-    let outcome = this.withSteerSummary(run.id, { status: (cur?.status as RunStatus) ?? (exitCode === 0 ? "done" : "failed"), result });
+    let outcome = this.withSteerSummary(run.id, { status: isTerminalRunStatus(cur?.status) ? cur.status : (exitCode === 0 ? "done" : "failed"), result });
     if (outcome.result !== cur?.result) {
       if (refine) {
         const changed = this.db.prepare("UPDATE runs SET result=? WHERE id=? AND status='failed' AND result=?")
           .run(outcome.result ?? null, run.id, cur!.result).changes;
         if (!changed) {
           const latest = this.deps.store.get(run.id);
-          outcome = { status: latest?.status ?? outcome.status, result: latest?.result ?? undefined };
+          outcome = { status: isTerminalRunStatus(latest?.status) ? latest.status : outcome.status, result: latest?.result ?? undefined };
         }
       } else this.db.prepare("UPDATE runs SET result=? WHERE id=?").run(outcome.result ?? null, run.id);
     }
@@ -334,7 +344,7 @@ export class Runner {
     return outcome;
   }
 
-  private withSteerSummary(runId: string, outcome: { status: RunStatus; result?: string }): { status: RunStatus; result?: string } {
+  private withSteerSummary(runId: string, outcome: { status: TerminalRunStatus; result?: string }): { status: TerminalRunStatus; result?: string } {
     const { steerSummary, eventsLost } = summarizeCompletionEvents(this.db, runId);
     if (!steerSummary && !eventsLost) return outcome;
     const notes = [steerSummary];
@@ -353,9 +363,9 @@ export class Runner {
     try {
       const { exitCode, result } = await handle.wait();
       if (handle.relinquished) throw new Error('Parent session released this chain step. Remaining steps were not started.');
-      this.finalize(run, exitCode, result, handle.cancellationReason);
+      const outcome = this.finalize(run, exitCode, result, handle.cancellationReason);
       const finished = this.deps.store.get(run.id)!;
-      if (opts.async || finished.status === "cancelled") this.deps.onComplete?.(finished, finished.status, finished.result ?? undefined);
+      if (opts.async || finished.status === "cancelled") this.deps.onComplete?.(finished, outcome.status, finished.result ?? undefined);
       return finished;
     } catch (error) {
       if (handle.relinquished) throw error;
@@ -430,6 +440,7 @@ export class Runner {
       kill: reason => raw.kill(reason),
       ...(raw.killAsync ? { killAsync: (graceMs?: number, reason?: string) => raw.killAsync!(graceMs, reason) } : {}),
       ...(raw.steer ? { steer: (message: string) => raw.steer!(message) } : {}),
+      ...(raw.isAttached ? { isAttached: () => raw.isAttached!() } : {}),
       detach: () => {},
     };
     this.ownHandle(run, handle);

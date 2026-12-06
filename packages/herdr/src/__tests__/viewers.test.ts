@@ -6,8 +6,9 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { describe, it, expect, onTestFinished, vi } from 'vitest';
 import { projectTranscript } from '../viewers/transcript.js';
+import { createViewerPorts } from '../viewers/ports.js';
 import { HerdrError } from '../client/parse.js';
-import { runViewer, createViewerFeedSource, type ViewerStreamClient } from '../viewers/program.js';
+import { runViewer, createViewerFeedSource, type ViewerStreamClient, type ViewerState, type ViewerPresenter } from '../viewers/program.js';
 import { registerHerdrViewers, createViewerLauncher } from '../viewers/register.js';
 import { createHerdrHarness, type HerdrHarness } from './testutil.js';
 import { createMemoryViewerHarness } from './viewer-memory-hc.fixture.js';
@@ -447,4 +448,47 @@ describe('external run viewer', () => {
     expect(raw).not.toContain('\u001b]7501');
     expect(t.cursors).toEqual([null, '1']);
   });
+});
+
+it('admits waiting as the initial viewer status', () => {
+  const options = createViewerPorts(['--feed-root', '/fixture', '--session', descriptor.sessionId, '--run', runId, '--initial-status', 'waiting'],
+    { stdin: new PassThrough(), stdout: new PassThrough() });
+  expect(options?.initialStatus).toBe('waiting');
+});
+
+it.each(['finished', 'replaced'] as const)('a waiting viewer can reply across feed lag but not after %s', async end => {
+  const transportPort = transport();
+  const states: ViewerState[] = [];
+  const value = feed(); value.runs.rows = [summary('running')];
+  let publication = value, refresh = () => {};
+  let submit!: Parameters<ViewerPresenter['bindSteer']>[0];
+  const presenter: ViewerPresenter = {
+    snapshot() {}, page() {}, live() {}, notice() {}, owner() {}, onQuit() {},
+    state: state => states.push(state), bindSteer: handler => { submit = handler; },
+  };
+  const sent: string[] = [], abort = new AbortController();
+  const viewing = runViewer({ ...viewerOptions(transportPort), initialStatus: 'waiting', presenter,
+    stdout: new PassThrough(), stdin: new PassThrough(), signal: abort.signal,
+    feedSource: { read: async () => publication, subscribe: listener => { refresh = listener; return () => {}; } },
+    submitSteer: async (_c, text) => { sent.push(text); return { accepted: true, delivered: true, queued: false, delivery: 'delivered' }; },
+  });
+  const snapshot = (status: RunSummary['status']) => transportPort.push({ kind: 'snapshot', runId, cursor: status as RunCursor, data: { run: summary(status) } });
+  try {
+    await flush(); expect(transportPort.cursors).toEqual([null]);
+    snapshot('waiting');
+    expect(states.at(-1)).toMatchObject({ status: 'waiting', canCompose: true, steerable: true });
+    expect(await submit('Use option B.')).toMatchObject({ delivery: 'delivered' });
+    publication = { ...value, revision: 2, runs: { ...value.runs, rows: [summary('waiting')] } }; refresh(); await flush();
+    snapshot('running');
+    expect(states.at(-1)).toMatchObject({ status: 'running', canCompose: true, steerable: true });
+    if (end === 'replaced') {
+      publication = { ...publication, revision: 3, closeReason: 'replaced', lifecycle: 'closed', ipc: null };
+      refresh(); await flush();
+    } else snapshot('done');
+    snapshot('waiting'); // A stale snapshot cannot restore these controls.
+    expect(states.at(-1)).toMatchObject({ canCompose: false, steerable: false });
+    if (end === 'finished') expect(states.at(-1)?.status).toBe('done');
+    expect(await submit('Do not send.')).toMatchObject({ delivery: 'refused' });
+    expect(sent).toEqual(['Use option B.']);
+  } finally { abort.abort(); await viewing; }
 });

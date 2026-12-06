@@ -235,6 +235,20 @@ it("retains a pending bridge message and fails closed when the broker is unreada
   } finally { replica.close(); }
 }, 5000);
 
+it("blocks a move until the waiting child has an answer or is stopped", async () => {
+  const replica = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
+  try {
+    const runs = new RunStore(replica.db);
+    const { id } = runs.create({ sessionId: "owner", agent: "worker" });
+    runs.start(id);
+    runs.setLaunch(id, { childMode: "rpc" });
+    runs.applyRpcWaitEdge(id, { status: "waiting", waitId: "move", severity: "question", summary: "Which option?" });
+    expect(await inspectBlockers(idleContext(), [replica.db], idlePorts())).toEqual([
+      { kind: "run", id, detail: "Child is waiting for a reply. Answer or stop it before moving." },
+    ]);
+  } finally { replica.close(); }
+});
+
 it("inspects every owning run store and excludes foreign replicas without changing either store", async () => {
   const machine = "11111111-1111-4111-8111-111111111111";
   const first = createReplica("worktree", machine), second = createReplica("worktree", machine);

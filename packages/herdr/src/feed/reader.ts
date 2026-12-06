@@ -7,7 +7,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { SessionFeed } from '../contracts.js';
-import { FEED_DISCONNECT_MS, applyFeedHeartbeat, parseFeed, type FeedMoves } from '../../assets/shared/feed.js';
+import { FEED_DISCONNECT_MS, applyFeedHeartbeat, parseFeed, runForFeedWire, type FeedMoves } from '../../assets/shared/feed.js';
 import { createProcessPresence } from '../sessions/presence.js';
 import { createTerminalRegistry, withProcessLock, writePrivateJson } from '../sessions/registry.js';
 import type { ProcessProbe } from '../sessions/lease.js';
@@ -112,7 +112,9 @@ export function createSnapshots(root: string, moves?: () => FeedMoves) {
           const read = await readBounded(candidate.file, MAX_FILE), feed = parseFeed(read.text);
           if (!feed || feed.sessionId !== candidate.source) throw Object.assign(new Error('invalid-feed'), { code: 'invalid-feed' });
           // Retired notices are excluded; job results remain available to existing consumers.
-          value = { stamp: read.stamp, size: read.size, feed: { ...feed, notifications: feed.notifications.filter(n => n.kind === 'job-result' || n.kind === 'intentional') } };
+          value = { stamp: read.stamp, size: read.size, feed: { ...feed,
+            runs: { ...feed.runs, rows: feed.runs.rows.map(runForFeedWire) },
+            notifications: feed.notifications.filter(n => n.kind === 'job-result' || n.kind === 'intentional') } };
         }
         const updatedAt = await heartbeat(root, value.feed);
         const rank = value.feed.lifecycle === 'live' && now - updatedAt <= FEED_DISCONNECT_MS ? 0 : now - candidate.mtime <= 7 * 86400000 ? 1 : 2;

@@ -98,3 +98,12 @@ it("refuses a direct drain in a subagent child", async () => {
   expect(reviewer).not.toHaveBeenCalled();
   expect(f.receipts()).toEqual([]);
 });
+
+it("tells the learner which task is waiting instead of treating it as finished", async () => {
+  const reviewer = vi.fn<TodoReviewer>(async () => verdict);
+  const f = fixture(reviewer);
+  f.worktreeDb.prepare("UPDATE runs SET status='waiting', task='Check the manifest' WHERE id='r1'").run();
+  await f.worker.runDrain("s1", "before_compact");
+  expect(reviewer.mock.calls.map(([req]) => req.source === "learner" ? req.runningTasks : undefined))
+    .toEqual([["Check the manifest"], ["Check the manifest"]]);
+});

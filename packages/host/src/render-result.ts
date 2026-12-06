@@ -99,10 +99,10 @@ function cardRow(prefix: string, text: string, width: number, expanded: boolean)
 
 function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, includeSubject: boolean): string[] {
   const status = r.status ?? "running";
-  const glyph = t.fg(status === "failed" ? "error" : status === "cancelled" ? "warning" : status === "done" ? "success" : "toolTitle",
+  const glyph = t.fg(status === "failed" ? "error" : status === "cancelled" || status === "waiting" ? "warning" : status === "done" ? "success" : "toolTitle",
     status === "failed" ? icon(t.iconStyle, "failure")
       : status === "cancelled" ? icon(t.iconStyle, "warning")
-      : icon(t.iconStyle, status === "done" ? "success" : status === "running" ? "running" : "open"));
+      : icon(t.iconStyle, status === "done" ? "success" : status === "running" ? "running" : status === "waiting" ? "question" : "open"));
   const agent = r.agent ?? "worker";
   const sep = ` ${t.fg("dim", "·")} `;
   const subjects: string[] = [];
@@ -110,6 +110,7 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     if (r.name && r.name !== agent) subjects.push(t.bold(r.name));
     subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   }
+  if (status === "waiting") subjects.push(t.fg("muted", "waiting"));
   const indent = cardDetailIndent();
   const base = subjects.length ? cardMarker(glyph) + subjects.join(sep) : cardMarker(glyph).trimEnd();
   const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
@@ -1077,7 +1078,10 @@ export function renderOrganismEntry(entry: unknown, options: NotificationOptions
 export function renderEscalationMessage(message: any, options: NotificationOptions, theme: any, iconStyle?: IconStyle): PiComponent {
   const d = message?.details ?? {};
   const severity = d.severity === "blocked" || d.severity === "question" ? d.severity : "warning";
-  const escalationDetails: EscalationDetails = { severity, summary: typeof d.summary === "string" ? d.summary : "Escalation" };
+  const escalationDetails: EscalationDetails = {
+    severity, summary: typeof d.summary === "string" ? d.summary : "Escalation",
+    waiting: d.waiting === true, runId: typeof d.runId === "string" ? d.runId : undefined,
+  };
   const background = severity === "blocked" ? "toolErrorBg" : "toolPendingBg";
   const th = adaptTheme(mkTheme(theme, iconStyle));
   const barColor = severity === "blocked" ? "error" : "warning";

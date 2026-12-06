@@ -26,6 +26,7 @@ import { deadline, waitFor } from '../harness/wait.js';
 
 const HUB = '00000000-0000-4000-8000-000000000001';
 const BOX = '00000000-0000-4000-8000-000000000002';
+export const HOSTING_TODO = 'Read the staged project store';
 
 export interface V0SupervisorCommand { command: string; args: string[]; env: Record<string, string> }
 
@@ -112,8 +113,8 @@ exec ${shellQuote(suite.pi.launcher)} "$@"
 `;
   const dependencies = join(checkoutRoot(), 'node_modules');
   const offlineSdk = join(dependencies, '@earendil-works', 'pi-coding-agent', 'dist', 'index.js');
-  const natives = ['better-sqlite3', 'sqlite-vec'];
-  await Promise.all([offlineSdk, ...natives.map(name => join(dependencies, name))].map(file => access(file)));
+  const releaseDependencies = ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec'];
+  await Promise.all([offlineSdk, ...releaseDependencies.map(name => join(dependencies, name))].map(file => access(file)));
   const releasePrefix = join(prefix, 'spider-releases', digest);
   const archive = join(root, 'roam', 'provision', `${operationId}-install`, 'release-release.tgz');
   await writeFile(join(bin, 'npm'), `#!${process.execPath}
@@ -134,7 +135,7 @@ if (args === ${JSON.stringify(JSON.stringify(['install', '--global', '--prefix',
   const installed = join(modules, '@guru-irl/spider');
   mkdirSync(installed, { recursive: true, mode: 0o700 });
   execFileSync('/usr/bin/tar', ['-xzf', ${JSON.stringify(archive)}, '--strip-components=1', '-C', installed]);
-  for (const name of ${JSON.stringify(natives)}) {
+  for (const name of ${JSON.stringify(releaseDependencies)}) {
     cpSync(join(${JSON.stringify(dependencies)}, name), join(modules, name), { recursive: true, dereference: true });
   }
 } else throw new Error('unexpected offline npm command');
@@ -284,6 +285,7 @@ else {
       try {
         worktree.prepare('INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)').run(sessionId, HUB);
         worktree.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active')").run(sessionId, epoch);
+        worktree.prepare('INSERT INTO todos(session_id,seq,text,done,created_at,updated_at) VALUES (?,1,?,0,1,1)').run(sessionId, HOSTING_TODO);
       } finally { worktree.close(); }
       db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?,?,?,?,1,'running',NULL)")
         .run(sessionId, BOX, epoch, moveId);

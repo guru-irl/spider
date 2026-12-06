@@ -1,10 +1,34 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
+import { promisify } from 'node:util';
+import Database from 'better-sqlite3';
+import { writeWiringArtifacts } from './herdr-wiring-artifact.testutil.js';
 import { mountedFixture, heldObserverScenario, assertNoNativeNotes, launchScenario, installFixtureRuntime, closePaneScenario } from './herdr-wiring-fixture.js';
 
 afterEach(() => { vi.unstubAllEnvs(); vi.resetModules(); });
 
 it('explicit openJob opens the production observer and every composed hc run disables native notes', () => launchScenario('fake'), 60_000);
+
+it('the built wiring viewer exits after reading a finished run from its SQLite store', async ({ onTestFinished }) => {
+  const scratch = resolve('.spider/scratch');
+  await mkdir(scratch, { recursive: true });
+  const root = await mkdtemp(join(scratch, 'viewer-db-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const artifacts = join(root, 'artifacts'), dbPath = join(root, 'runs.db');
+  await writeWiringArtifacts(artifacts);
+  const db = new Database(dbPath);
+  try {
+    db.exec("CREATE TABLE runs(id TEXT, session_id TEXT, status TEXT); INSERT INTO runs VALUES ('run-1', 'session-1', 'done')");
+  } finally { db.close(); }
+  // No feed or IPC supplies the terminal status. The viewer must open the DB to finish.
+  const { stderr } = await promisify(execFile)(process.execPath, [join(artifacts, 'viewer-main.mjs'),
+    '--run', 'run-1', '--session', 'session-1', '--intent', 'automatic', '--initial-status', 'running',
+    '--feed-root', root, '--run-db', dbPath, '--pi-root', join(root, 'no-pi')],
+  { cwd: root, env: { ...process.env }, timeout: 10_000 });
+  expect(stderr).toBe('');
+});
 
 it('the production release writer binds the request checksum and the runtime waits for a correct publication', async () => {
   const f = await mountedFixture('fake', 'tui', true, false, true, true);

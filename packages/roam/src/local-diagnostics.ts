@@ -15,7 +15,7 @@ import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, ope
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assertTestConfigPath, SCHEMA_VERSION, type Db } from "@spider/db-core";
+import { assertTestConfigPath, openSqliteRaw, SCHEMA_VERSION, type Db } from "@spider/db-core";
 import { openRoamStoreReadOnly, pendingSnapshotCommand, pendingSnapshotMessage, pendingSnapshots, roamStorePath, type RoamCatalog } from "@spider/db-core/roam/reads";
 import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
@@ -211,8 +211,7 @@ export function createLocalDiagnosticPorts(root: string, stores: readonly Diagno
     async probeUsage(machine, pid) { localOnly(machine); return probeLocal(pid, true); },
     async bundledSqlite(machine) {
       localOnly(machine);
-      const { default: Database } = await import("better-sqlite3");
-      const db = new Database(":memory:");
+      const db = openSqliteRaw(":memory:");
       try { return (db.prepare("SELECT sqlite_version() AS version").get() as { version: string }).version; }
       finally { db.close(); }
     },

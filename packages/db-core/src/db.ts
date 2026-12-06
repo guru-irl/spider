@@ -11,16 +11,9 @@ import type BetterSqlite3 from "better-sqlite3";
 import type { Scope } from "./roam/types";
 import type { MachineIdentityOptions } from "./roam/machine";
 
-const require = createRequire(import.meta.url);
+import { openSqliteRaw } from "./sqlite-native";
 
-let _Database: typeof BetterSqlite3 | null = null;
-function loadDatabase(): typeof BetterSqlite3 {
-  if (!_Database) {
-    const mod = require("better-sqlite3") as { default?: typeof BetterSqlite3 } | typeof BetterSqlite3;
-    _Database = (mod as { default?: typeof BetterSqlite3 }).default ?? (mod as typeof BetterSqlite3);
-  }
-  return _Database;
-}
+const require = createRequire(import.meta.url);
 
 const BUSY_TIMEOUT_MS = 30_000;
 
@@ -204,8 +197,7 @@ function validateBackup(file: string, identity: BackupIdentity, options: Machine
     throw new BackupIdentityMismatch("Core backup store identity or version does not match");
   }
   if (backupDigest(file, options) !== manifest.sha256) throw new Error("Core backup digest does not match");
-  const Database = loadDatabase();
-  const backup = new Database(file, { readonly: true, fileMustExist: true });
+  const backup = openSqliteRaw(file, { readonly: true, fileMustExist: true });
   try {
     if (backup.pragma("user_version", { simple: true }) !== identity.version) {
       throw new BackupIdentityMismatch("Core backup version does not match");
@@ -247,8 +239,7 @@ export function backupBeforeMigration(
   }
   const lockFd = openSync(lockPath, constants.O_RDONLY | (isWindows(options) ? 0 : constants.O_NOFOLLOW));
   try { repairOwnedFd(lockFd, 0o600, "file", options); } finally { closeSync(lockFd); }
-  const Database = loadDatabase();
-  const lock = new Database(lockPath, { timeout: BUSY_TIMEOUT_MS, fileMustExist: true });
+  const lock = openSqliteRaw(lockPath, { timeout: BUSY_TIMEOUT_MS, fileMustExist: true });
   try {
     return lock.transaction(() => {
       const candidates = [baseFile, ...readdirSync(directory)
@@ -325,8 +316,7 @@ export async function snapshotCoreDb(db: Db, destination: string): Promise<void>
 export function openDbReadOnly(dbPath: string, opts: { busyTimeoutMs?: number } = {}): Db | undefined {
   assertTestDbPath(dbPath);
   if (!existsSync(dbPath)) return undefined;
-  const Database = loadDatabase();
-  const raw = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: opts.busyTimeoutMs ?? BUSY_TIMEOUT_MS });
+  const raw = openSqliteRaw(dbPath, { readonly: true, fileMustExist: true, timeout: opts.busyTimeoutMs ?? BUSY_TIMEOUT_MS });
   const readonly = () => { throw new Error("read-only snapshot DB"); };
   let vecLoaded = false;
   return {
@@ -350,8 +340,7 @@ export function openDbReadOnly(dbPath: string, opts: { busyTimeoutMs?: number } 
 export function openDb(dbPath: string, opts: { fileMustExist?: boolean; busyTimeoutMs?: number; checkpointOnClose?: boolean; maxCoreSchemaVersion?: number } = {}): Db {
   assertTestDbPath(dbPath);
   if (!opts.fileMustExist) mkdirSync(dirname(dbPath), { recursive: true });
-  const Database = loadDatabase();
-  const raw = new Database(dbPath, { timeout: opts.busyTimeoutMs ?? BUSY_TIMEOUT_MS, fileMustExist: opts.fileMustExist ?? false });
+  const raw = openSqliteRaw(dbPath, { timeout: opts.busyTimeoutMs ?? BUSY_TIMEOUT_MS, fileMustExist: opts.fileMustExist ?? false });
   try {
     if (opts.maxCoreSchemaVersion !== undefined) {
       const version = Number(raw.pragma("user_version", { simple: true }));

@@ -1,4 +1,4 @@
-import type { Db } from "@spider/db-core";
+import { openSqliteRaw, type Db } from "@spider/db-core";
 import { USAGE_SCHEMA, USAGE_SCHEMA_V2, USAGE_SCHEMA_VERSION, USAGE_SCHEMA_LAYOUT, USAGE_LEASE_SCHEMA, USAGE_LEASE_COLUMNS, upgradeReportedCostSchema } from "./schema.js";
 
 import { USAGE_SCHEMA_V3 } from "./schema-v3.js";
@@ -24,13 +24,12 @@ type SchemaObject = { type: string; name: string; tbl_name: string; sql: string 
 const durableSql = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name != 'leases' AND name NOT LIKE 'sqlite_stat%' ORDER BY type,name";
 const normalizedObjects = (rows: SchemaObject[]) => rows.map(row => ({ ...row, sql: row.sql === null ? null : normalizedDdl(row.sql) }));
 const shippedObjects = new Map<number, SchemaObject[]>();
-function expectedObjects(db: Db, version: number): SchemaObject[] {
+function expectedObjects(version: number): SchemaObject[] {
   let objects = shippedObjects.get(version);
   if (!objects) {
     // Use the same SQLite engine to expand views, triggers and implicit indexes.
     // This connection is strictly in-memory, never a user file or configuration.
-    const Database = db.raw.constructor as new (file: string) => Db["raw"];
-    const reference = new Database(":memory:");
+    const reference = openSqliteRaw(":memory:");
     try {
       for (const migration of USAGE_MIGRATIONS) {
         if (migration.version <= version) { reference.exec(migration.sql); migration.apply?.(reference); }
@@ -57,7 +56,7 @@ export function assertUsageSchemaVersion(db: Db): void {
     // implicit indexes. SQLite-managed statistics are excluded; only leases
     // retain Phase 1's transient repair exception.
     const objects = normalizedObjects(db.prepare(durableSql).all() as SchemaObject[]);
-    if (JSON.stringify(objects) !== JSON.stringify(expectedObjects(db, version))) {
+    if (JSON.stringify(objects) !== JSON.stringify(expectedObjects(version))) {
       throw new Error(`Unsupported usage schema ${version} durable layout`);
     }
   }

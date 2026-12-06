@@ -1,6 +1,7 @@
 // packages/db-core/src/index.ts
 export type { Db } from "./db";
 export { openDb, openDbReadOnly, withRetry, assertTestConfigPath, assertTestDbPath, backupBeforeMigration, snapshotCoreDb } from "./db";
+export { openSqliteRaw } from "./sqlite-native";
 export { paths, projectRoot, repoRoot, worktreeRoot } from "./paths";
 export { appendPrivateWorktreeLog, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory } from "./private-worktree-files";
 export type { Scope } from "./paths";

@@ -180,7 +180,7 @@ export function projectSessionView(feed, now) {
 export function projectSessionFacts(feed, now) {
   const lifecycle = panelSessionState(feed, now);
   const state = lifecycle === 'live' ? feed.status.effective ?? 'idle' : lifecycle;
-  const live = feed.runs.rows.filter(run => ['running', 'queued', 'paused'].includes(run.status)).length;
+  const live = feed.runs.rows.filter(run => ['running', 'queued', 'paused', 'waiting'].includes(run.status)).length;
   const open = feed.todos.rows.filter(todo => !todo.done);
   // Icon and count pairs in the row; the label is the tooltip.
   const facts = [live ? { kind: 'live', count: live, label: `${plural(live, 'live subagent')}` } : null,

@@ -29,7 +29,7 @@
         {
           "id": "deferred-chips",
           "anchor": "    const color = t[a.status] ?? t.dim;",
-          "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+          "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
           "file": "main.js"
         }
       ],
@@ -113,7 +113,7 @@
         {
           "id": "deferred-chips",
           "anchor": "    const color = t[a.status] ?? t.dim;",
-          "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+          "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
           "file": "main.js"
         }
       ],
@@ -250,7 +250,7 @@
         {
           "id": "deferred-chips",
           "anchor": "    const color = t[a.status] ?? t.dim;",
-          "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+          "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
           "file": "main.js"
         }
       ],

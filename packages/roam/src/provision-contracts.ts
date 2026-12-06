@@ -6,6 +6,8 @@ import type { IntercomReadiness } from "./intercom-readiness";
 import type { RevocationGate } from "./cause-codes";
 import type { ProvisionLook } from "./look-values";
 
+export const SQLITE_SHIM_GUARD_REQUIRED_MESSAGE = "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release";
+
 export const MISSING_NODE_TYPE_STRIPPING_MESSAGE = "Node's stripTypeScriptTypes feature is unavailable; provisioning needs a Node version that provides it.";
 
 export type FileLimit = number | "unlimited" | null;

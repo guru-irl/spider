@@ -4,7 +4,7 @@ import { HerdrError } from "@spider/herdr/client/parse";
 import type { AuthPorts, AuthStage } from "./auth";
 import type { Limits, Peer } from "./contracts";
 import type { ProvisionDestination, ProvisionPorts, ProvisionVerification } from "./provision-contracts";
-import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, VerifiedReleaseFailure } from "./provision-contracts";
+import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, SQLITE_SHIM_GUARD_REQUIRED_MESSAGE, VerifiedReleaseFailure } from "./provision-contracts";
 import { carriesThemeSetting } from "./provision-look";
 import { lookRefusals, type LookWrite } from "./look-values";
 import { isProvisionAction, isProvisionCause, UnsupportedProvisioningNodeError } from "./provision-remote-script";
@@ -33,7 +33,7 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
     "consent-required", "invalid-provision-request", "invalid-provision-reply", "invalid-request", "unsafe-path", "unsafe-staging", "unsafe-context",
     "invalid-chunk", "invalid-chunks", "chunk-mismatch", "too-large", "command-failed", "invalid-file", "invalid-release", "release-hash-mismatch",
     "incomplete-release", "pi-version-mismatch", "unsafe-release", "invalid-switchover-journal",
-    "missing-switchover-backup", "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
+    "missing-switchover-backup", "sqlite-shim-guard-required", "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth",
     "provider-unavailable", "unsupported-credential-command", "release-arguments-changed", "invalid-release-receipt", "release-evidence-unavailable", "release-evidence-unfiltered",
     "release-in-progress", "process-identity-unavailable", "release-launch-uncertain", "operation-arguments-changed", "short-write-pending", "destination-permissions-unsafe",
@@ -58,7 +58,9 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
   const diagnostic = code === "provision-failed" && isProvisionAction(action) ? { action,
     ...(candidate === code && details && typeof details === "object" && "cause" in details && isProvisionCause(details.cause)
       ? { cause: details.cause } : {}) } : undefined;
-  return new HerdrError(code, agentFailure ? agentModeRefusal(agentFailure) : `Provisioning ${action} failed (${code})`, blocking ?? permission ?? agentFailure ?? lookPath ?? diagnostic);
+  const message = code === "sqlite-shim-guard-required" ? SQLITE_SHIM_GUARD_REQUIRED_MESSAGE
+    : agentFailure ? agentModeRefusal(agentFailure) : `Provisioning ${action} failed (${code})`;
+  return new HerdrError(code, message, blocking ?? permission ?? agentFailure ?? lookPath ?? diagnostic);
 }
 function samePeer(expected: Peer, actual: Peer): boolean {
   return expected.machineId === actual.machineId && expected.alias === actual.alias && expected.node === actual.node &&

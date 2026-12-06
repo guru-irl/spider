@@ -2216,9 +2216,53 @@ it("activates Spider's own extension after installing filtered settings", async 
   await adapter.switchover(f.peer, "op-1");
   expect(JSON.parse(readFileSync(join(f.agentDir, "settings.json"), "utf8"))).toEqual({ packages: ["npm:other"],
     extensions: ["old.ts"], defaultProjectTrust: "never", theme: "sample" });
-  expect(readFileSync(join(extensionDir, "spider.ts"), "utf8")).toContain(JSON.stringify(bundle));
+  expect(readFileSync(join(extensionDir, "spider.ts"), "utf8")).toBe(extensionShim(bundle));
   expect(readFileSync(join(extensionDir, "keep.ts"), "utf8")).toBe("existing extension");
 }, 5000);
+
+it.each(["no marker", "marker substring only", "version zero", "no generator", "future version"] as const)(
+  "checks the guard before switching releases: %s", async scenario => {
+    const f = fixture(), adapter = create!(f.options);
+    const extensionDir = join(f.agentDir, "extensions"), scripts = join(f.releaseRoot, "scripts");
+    const bundle = join(f.releaseRoot, "dist", "extension.js");
+    for (const directory of [extensionDir, scripts, dirname(f.peer.cli), join(dirname(bundle), "intercom")]) {
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+    }
+    writeFileSync(bundle, "export default () => {};", { mode: 0o600 });
+    writeFileSync(f.peer.cli, "export {};", { mode: 0o600 });
+    writeFileSync(join(dirname(bundle), "intercom", "broker.mjs"), "export {};", { mode: 0o600 });
+    copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+    const prior = [
+      [join(f.agentDir, "settings.json"), '{ "packages": ["npm:pi-intercom"] }\n'],
+      [join(extensionDir, "spider.ts"), "// Prior shim\n"],
+      [join(f.globalRoot, "roam", "active-release.json"), JSON.stringify(join(f.npmPrefix, "current"))],
+    ] as const;
+    for (const [file, bytes] of prior) writeFileSync(file, bytes, { mode: 0o600 });
+    const marker = {
+      "no marker": "// unguarded fixture", "marker substring only": "// copy of // spider sqlite-addon-guard:v1",
+      "version zero": "// spider sqlite-addon-guard:v0", "no generator": "", "future version": "// spider sqlite-addon-guard:v20",
+    }[scenario];
+    const source = `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n${marker}\nexport default () => {};\n`;
+    writeFileSync(join(scripts, "extension-shim.mjs"), scenario === "no generator" ? "export {};" : `
+      let calls = 0;
+      export function extensionShim(bundle) {
+        if (++calls !== 1 || bundle !== ${JSON.stringify(bundle)}) throw Error("Unexpected shim generation");
+        return ${JSON.stringify(source)};
+      }`, { mode: 0o600 });
+    if (scenario === "future version") {
+      await expect(adapter.switchover(f.peer, "op-1")).resolves.toMatchObject({ status: "migration-pending" });
+      expect(readFileSync(prior[1][0], "utf8")).toBe(source);
+      expect(JSON.parse(readFileSync(prior[2][0], "utf8"))).toBe(f.releaseRoot);
+    } else {
+      await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject({ code: "sqlite-shim-guard-required",
+        message: "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release" });
+      for (const [file, bytes] of prior) expect(readFileSync(file)).toEqual(Buffer.from(bytes));
+      expect(existsSync(join(f.globalRoot, "roam", "switchover-op-1.json"))).toBe(false);
+      expect(readdirSync(extensionDir)).toEqual(["spider.ts"]);
+      expect(existsSync(join(f.agentDir, "settings.json.intercom-op-1.bak"))).toBe(false);
+    }
+  }, 5000,
+);
 
 it("uses the existing switchover transaction and retains old package files", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");

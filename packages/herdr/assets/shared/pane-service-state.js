@@ -44,7 +44,7 @@ export function createPaneServiceState(config, { exec, timer, request, index, re
   const configured = config?.paneServiceConfigured === true;
   const emptyIndex = { snapshot: null, sources: new Map(), hidden: new Map(), key: '' };
   let current = null, lastSuccess = null, retryAt = 0, failures = 0, pending = null, pendingAt = 0, pendingId = 0, pendingTimeout = null, closed = false;
-  const stalePendingMs = refreshMs * 2;
+  const stalePendingMs = Math.max(refreshMs, 1) * 2;
   const unavailable = () => configured && (lastSuccess === null || Date.now() - lastSuccess > staleMs);
   const state = () => ({ configured, index: configured ? current?.index ?? emptyIndex : null,
     snapshot: current?.snapshot ?? null, unavailable: unavailable() });

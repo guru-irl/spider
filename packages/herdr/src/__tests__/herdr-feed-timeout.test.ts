@@ -90,3 +90,19 @@ test('a timed-out launch closes a reader that acknowledges late', async () => {
     await reader.close();
   }
 });
+
+test('closing a reader while its launch is still pending closes the helper when it acknowledges late', async () => {
+  let resolveLaunch!: (reply: { code: number; stdout: string; stderr: string }) => void;
+  let closes = 0;
+  const reader = createFeedReader(config, {
+    timer,
+    exec: () => new Promise(resolve => { resolveLaunch = resolve; }),
+    fetch: async url => { if (url.endsWith('/close')) closes++; return { ok: true, json: async () => ({}) }; },
+  });
+  const reading = reader.read().catch(() => {});
+  await reader.close();
+  resolveLaunch({ code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' });
+  await reading;
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  expect(closes).toBe(1);
+});

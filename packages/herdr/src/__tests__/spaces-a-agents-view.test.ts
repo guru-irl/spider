@@ -2450,70 +2450,87 @@ it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and op
   await view.close(); await h.view.close();
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refreshing when a feed read hangs and recovers the feed reload latch', async version => {
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refreshing when a feed read hangs and recovers via a fresh real feed reader', async version => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const address = 'core-1/remote-agent';
   const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
   const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
-  let feedCalls = 0, paneCalls = 0, visible = true;
-  let releaseHungRead!: (value: any) => void;
+  let launchCalls = 0, snapshotFetchCalls = 0, closePorts: number[] = [], paneCalls = 0;
+  let releaseHungLaunch!: (value: { code: number; stdout: string; stderr: string }) => void;
+  const readerAck = (port: number) => ({ version: 1, port, pid: port, token: 'a'.repeat(64) });
   const h = fixture(version, { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
     projectNavigation: navigation.projectNavigation,
-    createFeedReader: () => ({
-      read: () => {
-        feedCalls++;
-        if (feedCalls === 1) return new Promise(resolve => { releaseHungRead = resolve; });
-        return Promise.resolve({ feeds: [], errors: [], moves: {} });
-      },
-      close: async () => {},
-    }),
+    createFeedReader: feed.createFeedReader,
+    exec: (program: string, args: string[]) => {
+      if (args[0]?.endsWith('feed-reader.mjs')) {
+        launchCalls++;
+        if (launchCalls === 1) return new Promise(resolve => { releaseHungLaunch = resolve; });
+        return Promise.resolve({ code: 0, stdout: JSON.stringify(readerAck(40000 + launchCalls)), stderr: '' });
+      }
+      return Promise.resolve({ code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'complete' } }), stderr: '' });
+    },
+    fetch: async (url: string) => {
+      const port = Number(new URL(url).port);
+      if (url.endsWith('/close')) { closePorts.push(port); return { ok: true, json: async () => ({}) }; }
+      snapshotFetchCalls++;
+      return { ok: true, json: async () => ({ version: 1, entries: [], changes: [], errors: [] }) };
+    },
     requestPaneService: async () => { paneCalls++; return snap; },
     globalThis: { window: { sessionStorage: {} } },
-    window: () => ({ active: true, platform: 'macos', visible }),
+    window: () => ({ active: true, platform: 'macos', visible: true }),
     createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
   } });
+  const settle = async () => {
+    for (let i = 0; i < 64 && h.view.spiderLoading; i++) await Promise.resolve();
+    await microtasks();
+    h.flushTasks();
+  };
   try {
     await h.ready();
     await microtasks();
     h.flushTasks();
-    // First feed read is still hung (simulating an orphaned QuickJS promise),
+    // First real reader launch hung inside connect() (orphaned exec + timeout),
     // but the initial pane snapshot succeeded.
-    expect(feedCalls).toBe(1);
+    expect(launchCalls).toBe(1);
     expect(paneCalls).toBe(1);
     expect(h.view.spiderLoading).toBe(true);
     let root = h.view.render(h.cx);
     expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
 
-    // Advance past FEED_DISCONNECT_MS (20s) while the first read is still hung,
-    // firing the periodic feed timer (1s on 0.1.18, 5s on 0.1.13/0.1.16).
     const tickDelay = version === '0.1.18' ? 1000 : feed.FEED_REFRESH_MS;
     const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === tickDelay)!;
     expect(feedTick).toBeDefined();
 
-    // Even at +6s (while read #1 is legitimately still in flight), pane service refreshes independently.
+    // At +6s (while launch #1 is still within the stall window), pane service refreshes independently,
+    // and forcing spiderReloadAt = null (as peek() does) must NOT start a concurrent feed read.
     clock.mockReturnValue(106000);
     feedTick.callback(h.cx);
     await microtasks();
     h.flushTasks();
     expect(paneCalls).toBe(2);
-    expect(feedCalls).toBe(1);
+    expect(launchCalls).toBe(1);
+    h.view.spiderReloadAt = null;
+    await h.view.reloadSpiderFeeds();
+    expect(launchCalls).toBe(1);
 
-    // At +35s (well past FEED_DISCONNECT_MS), pane service stays fresh and remote actions stay enabled,
-    // AND the stuck feed-reload latch has recovered so a new feed read runs.
+    // At +35s (past FEED_DISCONNECT_MS), the stalled reader is retired and a fresh real reader connects.
     clock.mockReturnValue(135000);
     feedTick.callback(h.cx);
-    await microtasks();
-    h.flushTasks();
+    await settle();
     expect(paneCalls).toBe(3);
-    expect(feedCalls).toBe(2);
+    expect(launchCalls).toBe(2);
+    expect(snapshotFetchCalls).toBe(1);
     expect(h.view.spiderLoading).toBe(false);
+    expect(h.view.spiderFeedError).toBeNull();
     root = h.view.render(h.cx);
     expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
 
-    // If the orphaned read #1 ever resolves late, it must not overwrite newer state or corrupt the latch.
-    releaseHungRead({ feeds: [{ ...emptyRunName, sessionId: 'stale', owner: { ...emptyRunName.owner, name: 'Stale' } }], errors: [{ source: 'stale', message: 'Stale error' }] });
+    // If the orphaned launch #1 acknowledges late after its reader was closed,
+    // createFeedReader closes the stray helper instead of corrupting the active reader.
+    releaseHungLaunch({ code: 0, stdout: JSON.stringify(readerAck(40001)), stderr: '' });
     await microtasks();
-    expect(h.view.spiderFeeds).toEqual([]);
+    await microtasks();
+    expect(closePorts).toContain(40001);
     expect(h.view.spiderFeedError).toBeNull();
   } finally {
     clock.mockRestore();
@@ -2521,7 +2538,102 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refre
   }
 });
 
-it('0.1.18: B pane service keeps refreshing even while window is hidden so waking never sees a stale lockout', async () => {
+it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so late reply cannot corrupt new cache', async () => {
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
+  const address = 'core-1/remote-agent';
+  const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
+  const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
+  const freshFeed = { ...emptyRunName, sessionId: 'fresh-session', generation: 'g2', updatedAt: 135000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g2', name: 'Fresh' } };
+  const staleFeed = { ...emptyRunName, sessionId: 'fresh-session', generation: 'g1', updatedAt: 100000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g1', name: 'Stale' } };
+  let launchCalls = 0, snapshotCalls = 0;
+  const closePorts: number[] = [];
+  let releaseHungFetch!: (value: any) => void;
+  const readerAck = (port: number) => ({ version: 1, port, pid: port, token: 'b'.repeat(64) });
+  const h = fixture('0.1.18', { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
+    projectNavigation: navigation.projectNavigation,
+    createFeedReader: feed.createFeedReader,
+    exec: async (_program: string, args: string[]) => {
+      if (args[0]?.endsWith('feed-reader.mjs')) {
+        launchCalls++;
+        return { code: 0, stdout: JSON.stringify(readerAck(41000 + launchCalls)), stderr: '' };
+      }
+      return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'complete' } }), stderr: '' };
+    },
+    fetch: (url: string, init?: { body?: string }) => {
+      const port = Number(new URL(url).port);
+      if (url.endsWith('/close')) { closePorts.push(port); return Promise.resolve({ ok: true, json: async () => ({}) }); }
+      snapshotCalls++;
+      if (snapshotCalls === 1) return new Promise(resolve => { releaseHungFetch = resolve; });
+      const body = JSON.parse(init?.body ?? '{}');
+      const knownStamp = body.known?.['fresh-session'];
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          version: 1,
+          entries: [{ source: 'fresh-session', stamp: 'stamp-2', updatedAt: 135000 }],
+          changes: knownStamp === 'stamp-2' ? [] : [{ source: 'fresh-session', stamp: 'stamp-2', feed: freshFeed }],
+          errors: [],
+        }),
+      });
+    },
+    requestPaneService: async () => snap,
+    globalThis: { window: { sessionStorage: {} } },
+    window: () => ({ active: true, platform: 'macos', visible: true }),
+    createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
+  } });
+  const settle = async () => {
+    for (let i = 0; i < 64 && h.view.spiderLoading; i++) await Promise.resolve();
+    await microtasks();
+    h.flushTasks();
+  };
+  try {
+    await h.ready();
+    await microtasks();
+    h.flushTasks();
+    expect(launchCalls).toBe(1);
+    expect(snapshotCalls).toBe(1);
+    expect(h.view.spiderLoading).toBe(true);
+
+    const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === 1000)!;
+    // Past FEED_DISCONNECT_MS, the stalled reader (41001) is retired and reader 41002 fetches fresh state.
+    clock.mockReturnValue(135000);
+    feedTick.callback(h.cx);
+    await settle();
+    expect(launchCalls).toBe(2);
+    expect(closePorts).toContain(41001);
+    expect(h.view.spiderFeeds).toHaveLength(1);
+    expect(h.view.spiderFeeds[0].owner.name).toBe('Fresh');
+    expect(h.view.spiderFeedError).toBeNull();
+
+    // Release the orphaned fetch from reader 41001 with stale stamps; it must not corrupt reader 41002's cache or view state.
+    releaseHungFetch({
+      ok: true,
+      json: async () => ({
+        version: 1,
+        entries: [{ source: 'fresh-session', stamp: 'stamp-1', updatedAt: 100000 }],
+        changes: [{ source: 'fresh-session', stamp: 'stamp-1', feed: staleFeed }],
+        errors: [],
+      }),
+    });
+    await microtasks();
+    await microtasks();
+    expect(h.view.spiderFeeds[0].owner.name).toBe('Fresh');
+
+    // A subsequent delta read on reader 41002 still validates cleanly with stamp-2.
+    clock.mockReturnValue(141000);
+    feedTick.callback(h.cx);
+    await settle();
+    expect(launchCalls).toBe(2);
+    expect(snapshotCalls).toBe(3);
+    expect(h.view.spiderFeeds[0].owner.name).toBe('Fresh');
+    expect(h.view.spiderFeedError).toBeNull();
+  } finally {
+    clock.mockRestore();
+    await h.view.close();
+  }
+});
+
+it('0.1.18: B pane service keeps refreshing while window is hidden so remote actions never go stale on wake', async () => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const address = 'core-1/remote-agent';
   const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
@@ -2540,19 +2652,15 @@ it('0.1.18: B pane service keeps refreshing even while window is hidden so wakin
     await microtasks();
     h.flushTasks();
     expect(paneCalls).toBe(1);
-    const feedTick = h.timers.find(timer => timer.delay === 1000)!;
-    // Display off for 25s, then wakes.
+    const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === 1000)!;
+    // Display stays hidden for 25s (past FEED_DISCONNECT_MS); hidden tick refreshes pane service.
     clock.mockReturnValue(125000);
     feedTick.callback(h.cx);
     await microtasks();
     h.flushTasks();
-    // While hidden, pane service was still refreshed (or refreshes immediately on wake).
+    expect(paneCalls).toBe(2);
+    // Waking immediately (before any new tick fires) renders enabled remote rows with no stale flash.
     visible = true;
-    clock.mockReturnValue(126000);
-    feedTick.callback(h.cx);
-    await microtasks();
-    h.flushTasks();
-    expect(paneCalls).toBeGreaterThanOrEqual(2);
     const root = h.view.render(h.cx);
     expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
   } finally {

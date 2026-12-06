@@ -22,7 +22,7 @@ const titleText = value => typeof value === 'number' ? String(value) : value;
 const identity = value => typeof value === 'string' && value.length > 0 && !value.includes('\0');
 const texts = (value, keys) => keys.every(key => text(value[key]));
 const numbers = (value, keys) => keys.every(key => value[key] == null || typeof value[key] === 'number' && Number.isFinite(value[key]));
-const status = value => value == null || ['idle', 'working', 'blocked', 'done', 'error', 'queued', 'paused', 'disconnected', 'unreachable', 'cancelled', 'unknown', 'running', 'failed'].includes(value);
+const status = value => value == null || ['idle', 'working', 'blocked', 'done', 'error', 'queued', 'paused', 'waiting', 'disconnected', 'unreachable', 'cancelled', 'unknown', 'running', 'failed'].includes(value);
 const program = value => value == null || object(value) && texts(value, ['key', 'name', 'icon']);
 const paneRect = value => object(value) && ['left', 'top', 'width', 'height'].every(key => Number.isFinite(value[key])) ? value : null;
 function renderRecords(values, kind, decode, rejected) {
@@ -315,7 +315,9 @@ export function projectAgentChildren(terminals, feeds, ownerAddress, labelContra
     const done = ['done', 'failed', 'cancelled'].includes(run.status);
     const action = sessionAction('subagent', run.id, feed.sessionId, native);
     const unreachable = isUnreachable(native ?? (run.viewer ? { address: run.viewer } : null)) && !(done && action?.kind === 'ipc');
-    const status = unreachable ? 'unreachable' : run.status === 'running' ? (feed.lifecycle !== 'live' || now - feed.updatedAt > FEED_DISCONNECT_MS ? 'disconnected' : 'working') : run.status === 'failed' ? 'error' : run.status;
+    const disconnected = ['running', 'waiting'].includes(run.status) && (feed.lifecycle !== 'live' || now - feed.updatedAt > FEED_DISCONNECT_MS);
+    const status = unreachable ? 'unreachable' : disconnected ? 'disconnected'
+      : run.status === 'running' ? 'working' : run.status === 'failed' ? 'error' : run.status;
     const previous = rows.get(run.id);
     rows.set(run.id, {
       key: run.id, kind: 'subagent', address: run.viewer, originalAddress: native?.address ?? run.viewer,

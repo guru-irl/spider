@@ -332,6 +332,28 @@ it('shows running children and counts independently of an idle parent', () => {
   expect(projectAgentChildren([], [content], 't1', contract, { now: 2000 }).map(row => row.status)).toEqual(['working', 'working']);
 });
 
+it('keeps waiting children live in the panel and Agents list without changing the parent’s state', () => {
+  const waiting = { ...run(), status: 'waiting' as const, viewer: null };
+  const content = { ...feed([waiting]), status: { native: 'idle' as const, effective: 'idle' as const, message: '1 waiting' } };
+  expect(projectSessionFacts(content, 2000)).toMatchObject({ state: 'idle', live: 1 });
+  const rejected = vi.fn();
+  const { feeds } = agentRenderInputs({ terminals: [], agents: [], spaces: [], panes: [], machines: [], feeds: [content] }, rejected);
+  expect(rejected).not.toHaveBeenCalled();
+  const rows = projectAgentChildren([], feeds, 't1', contract, { now: 2000 });
+  expect(agentChildRows(rows, rejected)).toMatchObject([{ key: waiting.id, status: 'waiting', retained: false, outcome: null, action: { kind: 'ipc' } }]);
+  expect(rejected).not.toHaveBeenCalled();
+});
+
+it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders a static Waiting badge on %s', async version => {
+  const stock = await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-${version}/mods/agents/main.js`), 'utf8');
+  const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
+  const source = applyModPatches({ 'main.js': stock }, recipe.mods.agents)['main.js'];
+  const Agents = loadView(source, { View: class {}, div: ui, h_flex: ui, svg: ui, terminals: () => [], props: () => ({}) });
+  const mark = new Agents().status({ dim: '#969697' }, { status: 'waiting' }, false);
+  expect(elements(mark).some(el => el.children.includes('Waiting'))).toBe(true);
+  expect(elements(mark).some(el => el.frames)).toBe(false);
+});
+
 it('keeps owner actions and running rows live for twenty seconds, then disconnects them', () => {
   const content = { ...feed(), updatedAt: 1000 };
   const terminals = [terminal('t4', 't1', HERDR_KINDS.subagentViewer, 'run-one'), terminal('alpha.invalid/t2', 't1', HERDR_KINDS.exec, 'job-one')];

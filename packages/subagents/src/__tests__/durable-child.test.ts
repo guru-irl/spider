@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -68,8 +69,8 @@ const db=new Database(process.env.PI_SPIDER_DB_PATH);db.pragma('busy_timeout=500
 let buffer='',n=0; const save=()=>writeFileSync(process.env.FAKE_STATE,JSON.stringify({pid:process.pid,beats:++n}));
 const tick=setInterval(save,Number(process.env.FAKE_BEAT_MS)); save(); const out=v=>process.stdout.write(JSON.stringify(v)+'\\n');
 process.stdin.on('data', chunk=>{buffer+=chunk;let i;while((i=buffer.indexOf('\\n'))>=0){const c=JSON.parse(buffer.slice(0,i));buffer=buffer.slice(i+1);
-if(c.type==='prompt'){out({type:'response',id:c.id,command:c.type,success:true,data:{disposition:'started'}});out({type:'agent_start'});}
-if(c.type==='steer'){out({type:'queue_update',steering:[c.message],followUp:[]});out({type:'response',id:c.id,command:c.type,success:true,data:{disposition:'queued'}});out({type:'message_start',message:{role:'user',content:c.message}});out({type:'queue_update',steering:[],followUp:[]});setTimeout(()=>{db.prepare('INSERT INTO run_events (run_id,session_id,ts,type,summary,payload) VALUES (?,?,?,?,?,?)').run(process.env.PI_SUBAGENT_RUN_ID,'planner',Date.now(),'message','Finished '+c.message,JSON.stringify({stopReason:'stop'}));out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Finished '+c.message}],stopReason:'stop'}});out({type:'agent_settled'});},100);}
+if(c.type==='prompt' && c.streamingBehavior!=='steer'){out({type:'response',id:c.id,command:c.type,success:true,data:{disposition:'started'}});out({type:'agent_start'});}
+if(c.type==='steer'||(c.type==='prompt'&&c.streamingBehavior==='steer')){out({type:'queue_update',steering:[c.message],followUp:[]});out({type:'response',id:c.id,command:c.type,success:true,data:{disposition:'queued'}});out({type:'message_start',message:{role:'user',content:c.message}});out({type:'queue_update',steering:[],followUp:[]});setTimeout(()=>{db.prepare('INSERT INTO run_events (run_id,session_id,ts,type,summary,payload) VALUES (?,?,?,?,?,?)').run(process.env.PI_SUBAGENT_RUN_ID,'planner',Date.now(),'message','Finished '+c.message,JSON.stringify({stopReason:'stop'}));out({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Finished '+c.message}],stopReason:'stop'}});out({type:'agent_settled'});},100);}
 if(c.type==='abort')out({type:'response',id:c.id,command:c.type,success:true});}});
 process.stdin.on('end',()=>{clearInterval(tick);process.exit(0)});`);
   // Build an actual parent process using the production spawner, then hang it up.
@@ -352,3 +353,16 @@ test('long state directories use an authenticated loopback endpoint instead of f
   await h.wait();
   expect(f.store.get(f.id)!.status).toBe('done');
 }, 30000);
+
+test('a startup request for an already waiting row cannot spawn or write an exit receipt', async () => {
+  const f = fixture();
+  f.store.applyRpcWaitEdge(f.id, { status: 'waiting', waitId: 'prior', severity: 'blocked', summary: 'Need an answer' });
+  const request = join(f.directory, 'request.json');
+  writeFileSync(request, JSON.stringify({ ...f.spec, supervisor: { ...f.spec.supervisor, token: randomUUID() } }), { flag: 'wx' });
+  const duplicate = spawn(process.execPath, [runtime, request], { stdio: 'ignore' });
+  cleanups.push(() => { if (duplicate.exitCode === null) duplicate.kill(); });
+  await once(duplicate, 'exit');
+  expect(existsSync(f.spec.env.FAKE_STATE)).toBe(false);
+  expect(existsSync(join(f.directory, 'exit.json'))).toBe(false);
+  expect(f.store.get(f.id)).toMatchObject({ status: 'waiting', ended_at: null, result: null });
+});

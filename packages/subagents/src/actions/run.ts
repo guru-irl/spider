@@ -2,7 +2,7 @@ import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, type Db 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve } from "node:path";
-import { RunStore, type RunRow } from "../run-store";
+import { isTerminalRunStatus, RunStore, type RunRow } from "../run-store";
 import { hasOwnership, isLocalRun } from "../roam-origin";
 import { runUsageSummary, sumUsage, safelyReportUsage } from "../usage";
 import { RunEventTailer } from "../event-tailer";
@@ -34,6 +34,7 @@ function formatCompactionCount(compactionCount?: number): string {
 /** Inject a completion message; retain UI notifications outside the TUI. Best-effort. */
 export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { provider?: string; model?: string; cost: number; usage?: import("../usage").UsageLike; at?: number }[]) => string; [key: string]: any }): (run: any, status: string, result?: string) => void {
   return (run, status, result) => {
+    if (!isTerminalRunStatus(status)) return;
     const local = (row: any): boolean => {
       if (row && hasOwnership(row)) return true;
       try { return !!row && !!ctx.db && isLocalRun(ctx.db, row.id); } catch { return false; }

@@ -9,8 +9,8 @@ export function emitToolResult(db: Db, e: { runId: string; sessionId: string; to
   appendRunEvent(db, { runId: e.runId, sessionId: e.sessionId, ts: Date.now(), type: "tool_result", tool: e.tool, summary: e.summary, payload: e.payload });
 }
 
-export function emitStatus(db: Db, e: { runId: string; sessionId: string; status: string; summary?: string }): void {
-  appendRunEvent(db, { runId: e.runId, sessionId: e.sessionId, ts: Date.now(), type: "status", summary: e.summary ?? e.status, payload: { status: e.status } });
+export function emitStatus(db: Db, e: { runId: string; sessionId: string; status: string; summary?: string; wait?: { waitId: string; severity: "question" | "blocked" } }): void {
+  appendRunEvent(db, { runId: e.runId, sessionId: e.sessionId, ts: Date.now(), type: "status", summary: e.summary ?? e.status, payload: { status: e.status, ...e.wait } });
 }
 
 export function emitHandoff(db: Db, e: { runId: string; sessionId: string; toRunId: string; phase?: string; summary?: string; payload?: unknown }): void {

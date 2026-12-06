@@ -1,5 +1,5 @@
 import { appendRunEvent, type Db } from "@spider/db-core";
-import { RunStore, type RunRow, type RunStatus } from "./run-store";
+import { RunStore, isTerminalRunStatus, type RunRow, type RunStatus, type TerminalRunStatus } from "./run-store";
 import { RunEventTailer } from "./event-tailer";
 import { emitStatus } from "./run-events";
 import { buildChildSpawnSpec, type ChildSpawnSpec } from "./pi-args";
@@ -71,7 +71,7 @@ export class Runner {
     private db: Db,
     private sessionId: string,
     private cwd: string,
-    private deps: { supervise?: boolean; supervisorHcBinary?: string; environmentPolicy?: ExecutionEnvironmentPolicy; parentSessionFile?: string; modelRegistry?: unknown; globalDb?: Db; store: RunStore; tailer: RunEventTailer; spawn: Spawner; scratchRoot: string; dbPath: string; childMode?: "rpc" | "print"; reviewerExcludeTools?: readonly string[]; subagentOnlyExtensions?: string[]; orchestratorTarget?: string; reportUsage?: (run: RunRow) => void; onComplete?: (run: RunRow, status: RunStatus, result?: string) => void }
+    private deps: { supervise?: boolean; supervisorHcBinary?: string; environmentPolicy?: ExecutionEnvironmentPolicy; parentSessionFile?: string; modelRegistry?: unknown; globalDb?: Db; store: RunStore; tailer: RunEventTailer; spawn: Spawner; scratchRoot: string; dbPath: string; childMode?: "rpc" | "print"; reviewerExcludeTools?: readonly string[]; subagentOnlyExtensions?: string[]; orchestratorTarget?: string; reportUsage?: (run: RunRow) => void; onComplete?: (run: RunRow, status: TerminalRunStatus, result?: string) => void }
   ) {}
 
   private makeRun(opts: RunOpts): RunRow {
@@ -230,7 +230,7 @@ export class Runner {
 
   /** Undo only our optimistic cancellation, never a different terminal outcome. */
   private uncancel(runId: string, reason: string, before: RunRow | undefined): void {
-    if (!before || !["queued", "running", "paused"].includes(before.status)) return;
+    if (!before || isTerminalRunStatus(before.status)) return;
     const changed = this.db.transaction(() => {
       const changed = this.db.prepare("UPDATE runs SET status=?, ended_at=?, result=? WHERE id=? AND status='cancelled' AND result IS ?")
         .run(before.status, before.ended_at, before.result, runId, reason).changes;
@@ -292,14 +292,14 @@ export class Runner {
    * A handled initial prompt may refine a failed child's generic shutdown result,
    * without another terminal transition. Cancellation still takes precedence.
    *
-   * Only when the row is still non-terminal (queued/running/paused — the child never
+   * Only when the row is still live (the child never
    * finalized: headless/killed) does the parent compute + persist + emit the outcome,
    * via `decideOutcome` (which itself defers to `genuineCompletion`/run_events rather
    * than the production spawner's always-absent `waitResult`).
    */
-  private finalize(run: RunRow, exitCode: number, waitResult: string | undefined, cancellationReason?: string, options: { handledPrompt?: boolean; deferUsage?: boolean } = {}): { status: RunStatus; result?: string } {
+  private finalize(run: RunRow, exitCode: number, waitResult: string | undefined, cancellationReason?: string, options: { handledPrompt?: boolean; deferUsage?: boolean } = {}): { status: TerminalRunStatus; result?: string } {
     let cur = this.deps.store.get(run.id);
-    if (cur && (cur.status === "queued" || cur.status === "running" || cur.status === "paused")) {
+    if (cur && !isTerminalRunStatus(cur.status)) {
       const outcome = this.withSteerSummary(run.id, cancellationReason ? { status: "cancelled" as const, result: cancellationReason } : decideOutcome(this.db, run.id, exitCode, waitResult));
       const changed = this.db.transaction(() => {
         const changed = this.deps.store.finish(run.id, outcome, { removeRoute: false });
@@ -318,14 +318,14 @@ export class Runner {
     const refine = options.handledPrompt && cur?.status === "failed" && !cancellationReason
       && (cur.result === NO_DELIVERABLE_RESULT || cur.result === genericResult);
     const result = refine ? waitResult : cur?.result ?? undefined;
-    let outcome = this.withSteerSummary(run.id, { status: (cur?.status as RunStatus) ?? (exitCode === 0 ? "done" : "failed"), result });
+    let outcome = this.withSteerSummary(run.id, { status: isTerminalRunStatus(cur?.status) ? cur.status : (exitCode === 0 ? "done" : "failed"), result });
     if (outcome.result !== cur?.result) {
       if (refine) {
         const changed = this.db.prepare("UPDATE runs SET result=? WHERE id=? AND status='failed' AND result=?")
           .run(outcome.result ?? null, run.id, cur!.result).changes;
         if (!changed) {
           const latest = this.deps.store.get(run.id);
-          outcome = { status: latest?.status ?? outcome.status, result: latest?.result ?? undefined };
+          outcome = { status: isTerminalRunStatus(latest?.status) ? latest.status : outcome.status, result: latest?.result ?? undefined };
         }
       } else this.db.prepare("UPDATE runs SET result=? WHERE id=?").run(outcome.result ?? null, run.id);
     }
@@ -334,7 +334,7 @@ export class Runner {
     return outcome;
   }
 
-  private withSteerSummary(runId: string, outcome: { status: RunStatus; result?: string }): { status: RunStatus; result?: string } {
+  private withSteerSummary(runId: string, outcome: { status: TerminalRunStatus; result?: string }): { status: TerminalRunStatus; result?: string } {
     const { steerSummary, eventsLost } = summarizeCompletionEvents(this.db, runId);
     if (!steerSummary && !eventsLost) return outcome;
     const notes = [steerSummary];
@@ -353,9 +353,9 @@ export class Runner {
     try {
       const { exitCode, result } = await handle.wait();
       if (handle.relinquished) throw new Error('Parent session released this chain step. Remaining steps were not started.');
-      this.finalize(run, exitCode, result, handle.cancellationReason);
+      const outcome = this.finalize(run, exitCode, result, handle.cancellationReason);
       const finished = this.deps.store.get(run.id)!;
-      if (opts.async || finished.status === "cancelled") this.deps.onComplete?.(finished, finished.status, finished.result ?? undefined);
+      if (opts.async || finished.status === "cancelled") this.deps.onComplete?.(finished, outcome.status, finished.result ?? undefined);
       return finished;
     } catch (error) {
       if (handle.relinquished) throw error;

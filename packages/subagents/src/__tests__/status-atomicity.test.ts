@@ -132,7 +132,7 @@ it("waiting status and event commit together", () => {
   store.setLaunch(id, { childMode: "rpc" });
   const before = store.get(id);
   failStatusInsert(db, ["waiting"]);
-  expect(() => store.applyRpcWaitEdge?.(id, {
+  expect(() => store.applyRpcWaitEdge(id, {
     status: "waiting", waitId: "first", severity: "question", summary: "Which option?",
   })).toThrow("fixture status insert failure");
   expect(store.get(id)).toEqual(before);

@@ -1,5 +1,5 @@
 import type { Db } from "@spider/db-core";
-import type { RunStatus } from "./run-store";
+import type { TerminalRunStatus } from "./run-store";
 
 export interface CompletionSignal {
   done: boolean;
@@ -110,7 +110,7 @@ function isBlankResult(result: string | null | undefined): boolean {
  * runAsync parent-finalizes path) apply the same rule via `Runner.finalize` — fixing
  * only one is a half-fix.
  */
-export function decideOutcome(db: Db, runId: string, exitCode: number, waitResult: string | null | undefined): { status: RunStatus; result?: string } {
+export function decideOutcome(db: Db, runId: string, exitCode: number, waitResult: string | null | undefined): { status: TerminalRunStatus; result?: string } {
   if (!isBlankResult(waitResult)) {
     return { status: exitCode === 0 ? "done" : "failed", result: waitResult ?? undefined };
   }

@@ -309,6 +309,19 @@ it.each([
 });
 
 it.each([
+  [{ error: "sqlite-shim-guard-required" }, "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release"],
+  [{ error: "target-setup-load-failed", cause: { name: "SyntaxError" } }, "Could not load the target release's setup code (SyntaxError)."],
+  [{ error: "target-setup-load-failed", cause: { errno: "EACCES" } }, "Could not load the target release's setup code (EACCES)."],
+] as const)("prints the switchover refusal for %j", async (reply, message) => {
+  const f = enrollmentFixture(true);
+  f.seedLegacyPeer();
+  f.remote.provisionError = { action: "switchover", reply };
+  expect(await f.run()).toMatchObject({ code: 3 });
+  expect(f.err.join("").split("\n")).toContain(message);
+  expect(f.remote.actions).toContain("switchover");
+});
+
+it.each([
   ["trailing newline", "provision-failed (release-observe: ENOENT)\n"],
   ["lowercase errno", "provision-failed (release-observe: enoent)"],
   ["33-character errno", `provision-failed (release-observe: E${"A".repeat(32)})`],

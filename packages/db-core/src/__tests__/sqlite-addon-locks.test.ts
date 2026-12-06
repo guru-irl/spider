@@ -104,7 +104,8 @@ async function verifyLocks(images: 1 | 2, afterClose: [LockState, LockState]) {
   const receive = async (phase: string) => {
     const message = await messages.next();
     expect(message.done ?? false).toBe(false);
-    expect(message.value).toEqual([{ phase, pid: child.pid, firstOpen: true }]);
+    // The event's second argument is an optional sendHandle, not part of the payload.
+    expect(message.value?.[0]).toEqual({ phase, pid: child.pid, firstOpen: true });
   };
   try {
     await receive("baseline");

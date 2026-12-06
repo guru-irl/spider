@@ -39,6 +39,7 @@
   "scripts/check-roam-bundle.mjs",
   "scripts/herdr-e2e.mjs",
   "scripts/build-id.mjs",
+  "scripts/extension-shim.mjs",
   "scripts/intercom-switchover.mjs",
   "scripts/selection/artifact-build.mjs",
   "scripts/selection/artifact-routing.mjs",

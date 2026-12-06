@@ -5,8 +5,9 @@ import * as piHost from "@earendil-works/pi-coding-agent";
 import * as piTui from "@earendil-works/pi-tui";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { accessSync, constants as fsConstants, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { constants, runInThisContext } from "node:vm";
@@ -120,12 +121,38 @@ type MacBaseline = Readonly<{ path: string; version: string; digest: string }>;
 const macState = globalThis as typeof globalThis & { [macBaselineKey]?: MacBaseline };
 
 function inspectMacSqlite(): string[] | undefined {
+  const report = process.report as typeof process.report & { excludeNetwork: boolean };
+  const excludeNetwork = report.excludeNetwork;
   try {
-    const { sharedObjects } = process.report.getReport() as { sharedObjects?: unknown };
+    report.excludeNetwork = true;
+    const { sharedObjects } = report.getReport() as { sharedObjects?: unknown };
     if (!Array.isArray(sharedObjects) || sharedObjects.some(path => typeof path !== "string")) return;
     return [...new Set<string>(sharedObjects.filter(path => basename(path) === sqliteAddonName))];
   } catch {
     // A failed diagnostic report is not evidence of an empty inventory.
+  } finally {
+    report.excludeNetwork = excludeNetwork;
+  }
+}
+
+function logMacSqliteObservation(): void {
+  try {
+    // Match paths.logs("global") without importing the bundle or opening a store.
+    const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
+    if (!isAbsolute(root)) return;
+    const dir = join(root, "logs");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fsConstants;
+    const fd = openSync(join(dir, "sqlite-guard.log"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);
+    try {
+      const stat = fstatSync(fd);
+      const record = Buffer.from(new Date().toISOString() + " Spider: macOS SQLite guard would refuse; mapped addon path or version could not be verified.\n");
+      if (stat.isFile() && stat.nlink === 1 && stat.size + record.length <= 64 * 1024) writeSync(fd, record);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // An unavailable log must not affect activation or spill into Pi's UI.
   }
 }
 
@@ -182,7 +209,7 @@ function observeMacSqlite(bundle: string, pi: ExtensionAPI): (() => void) | unde
     || addon.path !== baseline.path || addon.version !== baseline.version || !cachedMacAddon(baseline.path)) {
     // Mac deployments before the guard cannot supply a baseline. Until enforcement
     // is rolled out separately, keep loading and report what the guard would do.
-    process.stderr.write("Spider: macOS SQLite guard would refuse; mapped addon path or version could not be verified.\n");
+    logMacSqliteObservation();
   }
 }
 
@@ -238,25 +265,23 @@ if (constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER !== undefined) {
 }
 export default async function spider(pi: ExtensionAPI): Promise<unknown> {
   const bundle = fileURLToPath(new URL("../dist/extension.js", import.meta.url));
-  const testMaps = process.env.VITEST ? process.env.SPIDER_TEST_SQLITE_MAPS : undefined;
-  if (testMaps || process.platform === "linux") {
-    const refusal = linuxSqliteRefusal(bundle, testMaps || "/proc/self/maps");
+  if (process.platform === "linux") {
+    const refusal = linuxSqliteRefusal(bundle, "/proc/self/maps");
     if (refusal) {
       process.stderr.write("Spider: SQLite guard refused activation; " + refusal + ".\n");
       let notified = false;
       pi.on("session_start", (event, ctx) => {
         if (notified) return;
         notified = true;
-        const message = event.reason === "reload" || event.reason === "resume"
-          ? "Spider update ready. Restart required."
-          : "Spider could not verify its database library; see the log";
+        const prefix = event.reason === "reload" || event.reason === "resume" ? "Spider update not loaded" : "Spider did not start";
+        const message = prefix + ": " + refusal + ". Restart Pi to load this Spider release.";
         if (ctx.hasUI) ctx.ui.notify(message, "warning");
         else process.stderr.write(message + "\n");
       });
       return;
     }
   }
-  const finishMacObservation = !testMaps && process.platform === "darwin" ? observeMacSqlite(bundle, pi) : undefined;
+  const finishMacObservation = process.platform === "darwin" ? observeMacSqlite(bundle, pi) : undefined;
   let mod;
   if (nativeImport) {
     const stat = statSync(bundle, { bigint: true });

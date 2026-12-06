@@ -2220,7 +2220,7 @@ it("activates Spider's own extension after installing filtered settings", async 
   expect(readFileSync(join(extensionDir, "keep.ts"), "utf8")).toBe("existing extension");
 }, 5000);
 
-it.each(["no marker", "marker substring only", "version zero", "no generator", "future version"] as const)(
+it.each(["no marker", "marker substring only", "version zero", "no generator", "broken generator", "future version"] as const)(
   "checks the guard before switching releases: %s", async scenario => {
     const f = fixture(), adapter = create!(f.options);
     const extensionDir = join(f.agentDir, "extensions"), scripts = join(f.releaseRoot, "scripts");
@@ -2240,10 +2240,10 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
     for (const [file, bytes] of prior) writeFileSync(file, bytes, { mode: 0o600 });
     const marker = {
       "no marker": "// unguarded fixture", "marker substring only": "// copy of // spider sqlite-addon-guard:v1",
-      "version zero": "// spider sqlite-addon-guard:v0", "no generator": "", "future version": "// spider sqlite-addon-guard:v20",
+      "version zero": "// spider sqlite-addon-guard:v0", "no generator": "", "broken generator": "", "future version": "// spider sqlite-addon-guard:v20",
     }[scenario];
     const source = `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n${marker}\nexport default () => {};\n`;
-    writeFileSync(join(scripts, "extension-shim.mjs"), scenario === "no generator" ? "export {};" : `
+    writeFileSync(join(scripts, "extension-shim.mjs"), scenario === "no generator" ? "export {};" : scenario === "broken generator" ? "export function" : `
       let calls = 0;
       export function extensionShim(bundle) {
         if (++calls !== 1 || bundle !== ${JSON.stringify(bundle)}) throw Error("Unexpected shim generation");
@@ -2254,8 +2254,10 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
       expect(readFileSync(prior[1][0], "utf8")).toBe(source);
       expect(JSON.parse(readFileSync(prior[2][0], "utf8"))).toBe(f.releaseRoot);
     } else {
-      await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject({ code: "sqlite-shim-guard-required",
-        message: "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release" });
+      const setupError = scenario === "no generator" ? "TypeError" : scenario === "broken generator" ? "SyntaxError" : undefined;
+      await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject(setupError
+        ? { code: "target-setup-load-failed", message: `Could not load the target release's setup code (${setupError}).` }
+        : { code: "sqlite-shim-guard-required", message: "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release" });
       for (const [file, bytes] of prior) expect(readFileSync(file)).toEqual(Buffer.from(bytes));
       expect(existsSync(join(f.globalRoot, "roam", "switchover-op-1.json"))).toBe(false);
       expect(readdirSync(extensionDir)).toEqual(["spider.ts"]);

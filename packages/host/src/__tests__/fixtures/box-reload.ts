@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { onTestFinished, vi } from "vitest";
 
 const require = createRequire(import.meta.url);
-const { extensionShim }: { extensionShim: (bundle: string) => string } = require("../../../../../scripts/extension-shim.mjs");
+const { extensionShim }: { extensionShim: (bundle: string, dev?: boolean, options?: { testSqliteMaps?: boolean }) => string } = require("../../../../../scripts/extension-shim.mjs");
 
 type ReleaseId = "a" | "b" | "c";
 interface BoxReloadFiles {
@@ -30,7 +30,7 @@ export function publishBoxShim(shim: string, bundle: string, mode?: number): voi
   publishFile(shim, extensionShim(bundle), mode);
 }
 
-export function boxReloadFiles(root: string): BoxReloadFiles {
+export function boxReloadFiles(root: string, { testSqliteMaps = false }: { testSqliteMaps?: boolean } = {}): BoxReloadFiles {
   const globalRoot = join(root, "global");
   const pointer = join(globalRoot, "roam", "active-release.json");
   const agentDir = join(root, "agent");
@@ -43,7 +43,7 @@ export function boxReloadFiles(root: string): BoxReloadFiles {
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   const release = (id: ReleaseId, prefix = root) => join(prefix, "npm", "spider-releases", id.repeat(64), "node_modules", "@guru-irl", "spider");
   const bundle = (id: ReleaseId) => join(release(id), "dist", "extension.js");
-  const writeShim = (id: ReleaseId) => publishBoxShim(shim, bundle(id));
+  const writeShim = (id: ReleaseId) => publishFile(shim, extensionShim(bundle(id), false, { testSqliteMaps }));
   const writePointer = (id: ReleaseId) => publishFile(pointer, JSON.stringify(release(id)));
   return { agentDir, release, bundle, shim, pointer, writeShim, writePointer,
     activate(id) { writeShim(id); writePointer(id); },

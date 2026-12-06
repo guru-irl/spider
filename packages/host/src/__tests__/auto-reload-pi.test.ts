@@ -110,7 +110,7 @@ it("runs the registered command through pi and reloads without input or model tu
 
 it.each(["ordinary switch", "shim replaced after the final check"] as const)(
   "loads the active box release through Pi without a model turn: %s", async scenario => {
-    const box = boxReloadFiles(root);
+    const box = boxReloadFiles(root, { testSqliteMaps: true });
     const maps = join(root, "sqlite-maps.txt");
     publishFile(maps, emptySqliteMaps);
     vi.stubEnv("SPIDER_TEST_SQLITE_MAPS", maps);
@@ -210,7 +210,7 @@ export default function (pi) {
 
 
 it.each(["reload", "startup"] as const)("shows the SQLite refusal notice through Pi on %s", async phase => {
-  const box = boxReloadFiles(root);
+  const box = boxReloadFiles(root, { testSqliteMaps: true });
   const maps = join(root, "sqlite-maps.txt");
   const mappedImage = "01000-02000 r-xp 00000000 08:01 123 /old release/better_sqlite3.node (deleted)\n";
   publishFile(maps, phase === "reload" ? emptySqliteMaps : "unreadable maps\n");
@@ -258,10 +258,10 @@ export default pi => {
     publishFile(maps, mappedImage);
     box.activate("b");
     await session.reload();
-    expect(events).toEqual(["shutdown", "Spider update ready. Restart required."]);
+    expect(events).toEqual(["shutdown", "Spider update not loaded: candidate would use a different SQLite image. Restart Pi to load this Spider release."]);
     expect(noticeRunner).not.toBe(oldRunner);
   } else {
-    expect(events).toEqual(["Spider could not verify its database library; see the log"]);
+    expect(events).toEqual(["Spider did not start: could not verify mapped SQLite images. Restart Pi to load this Spider release."]);
   }
   expect(noticeRunner).toBe(session.extensionRunner);
   expect(warnings).toEqual(["warning"]);

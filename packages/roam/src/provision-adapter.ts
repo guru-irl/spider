@@ -4,10 +4,10 @@ import { HerdrError } from "@spider/herdr/client/parse";
 import type { AuthPorts, AuthStage } from "./auth";
 import type { Limits, Peer } from "./contracts";
 import type { ProvisionDestination, ProvisionPorts, ProvisionVerification } from "./provision-contracts";
-import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, SQLITE_SHIM_GUARD_REQUIRED_MESSAGE, VerifiedReleaseFailure } from "./provision-contracts";
+import { MISSING_NODE_TYPE_STRIPPING_MESSAGE, SQLITE_SHIM_GUARD_REQUIRED_MESSAGE, TARGET_SETUP_LOAD_FAILED, VerifiedReleaseFailure } from "./provision-contracts";
 import { carriesThemeSetting } from "./provision-look";
 import { lookRefusals, type LookWrite } from "./look-values";
-import { isProvisionAction, isProvisionCause, UnsupportedProvisioningNodeError } from "./provision-remote-script";
+import { formatTargetSetupLoadFailure, isProvisionAction, isProvisionCause, UnsupportedProvisioningNodeError } from "./provision-remote-script";
 import type { SelectedFile } from "./selected-files";
 import { assertCredentialSelectedFile, assertPublicSelectedFile } from "./selected-files";
 import type { EnrollmentReservation } from "./peer-reservations";
@@ -55,9 +55,12 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
   const blocking = code === "release-in-progress" && details && typeof details === "object" && "blockingOperationId" in details &&
     typeof details.blockingOperationId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(details.blockingOperationId)
     ? { blockingOperationId: details.blockingOperationId } : undefined;
+  const cause = details && typeof details === "object" && "cause" in details && isProvisionCause(details.cause) ? details.cause : undefined;
+  if (candidate === TARGET_SETUP_LOAD_FAILED && action === "switchover") {
+    return new HerdrError(candidate, formatTargetSetupLoadFailure(cause), { cause });
+  }
   const diagnostic = code === "provision-failed" && isProvisionAction(action) ? { action,
-    ...(candidate === code && details && typeof details === "object" && "cause" in details && isProvisionCause(details.cause)
-      ? { cause: details.cause } : {}) } : undefined;
+    ...(candidate === code && cause ? { cause } : {}) } : undefined;
   const message = code === "sqlite-shim-guard-required" ? SQLITE_SHIM_GUARD_REQUIRED_MESSAGE
     : agentFailure ? agentModeRefusal(agentFailure) : `Provisioning ${action} failed (${code})`;
   return new HerdrError(code, message, blocking ?? permission ?? agentFailure ?? lookPath ?? diagnostic);

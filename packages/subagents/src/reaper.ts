@@ -32,7 +32,7 @@ export async function reapOrphanRuns(deps: ReapDeps): Promise<{ reaped: string[]
   let rows: RunRow[];
   try {
     rows = deps.db
-      .prepare(`SELECT r.* FROM runs r WHERE status IN ('queued','running','paused') AND host_pid IS NOT NULL AND ${localRunPredicate(deps.db)}`)
+      .prepare(`SELECT r.* FROM runs r WHERE status IN ('queued','running','paused','waiting') AND host_pid IS NOT NULL AND ${localRunPredicate(deps.db)}`)
       .all() as RunRow[];
   } catch (err) {
     return { reaped, error: String((err as Error)?.message ?? err) };
@@ -99,7 +99,7 @@ export async function reapStoppedSessionRuns(deps: {
   const scoped = `SELECT r.* FROM runs r WHERE r.session_id = ? AND ${localRunPredicate(db)}`;
   // Startup or a manual cancellation may already have marked a surviving
   // child terminal. Keep probing its recorded identity until it is gone.
-  const candidates = db.prepare(`${scoped} AND (r.pid IS NOT NULL OR r.status IN ('queued','running','paused')) ORDER BY r.id`);
+  const candidates = db.prepare(`${scoped} AND (r.pid IS NOT NULL OR r.status IN ('queued','running','paused','waiting')) ORDER BY r.id`);
   const reread = db.prepare(`${scoped} AND r.id = ?`);
   const rows = candidates.all(sessionId) as RunRow[];
   const absent = new Map<string, Readonly<RunRow>>();

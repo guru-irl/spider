@@ -70,7 +70,7 @@ export function diagnoseDurableChildren(ctx: DurableContext): DurableDiagnostic[
         const supervisorAlive = Boolean(state && supervisorIsAlive(state));
         const childAlive = Boolean(state?.childPid && isProcessAlive(state.childPid)
           && (!state.childStartTime || checkProcessIdentity(state.childPid, state.childStartTime).matches));
-        if (!['queued', 'running', 'paused'].includes(row.status) && !supervisorAlive && !childAlive) continue;
+        if (!['queued', 'running', 'paused', 'waiting'].includes(row.status) && !supervisorAlive && !childAlive) continue;
         result.push({ runId: row.id, status: row.status, supervisor: state ? supervisorAlive ? 'alive' : 'gone' : 'unreadable',
           child: state?.childPid ? childAlive ? 'alive' : 'gone' : 'unknown', owner: state?.ownerPid && isProcessAlive(state.ownerPid) ? 'attached' : 'detached',
           ...(state ? { supervisorPid: state.supervisorPid, childPid: state.childPid } : {}) });

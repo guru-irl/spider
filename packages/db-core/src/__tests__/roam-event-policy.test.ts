@@ -39,6 +39,12 @@ describe("portable run-event history", () => {
     expect(policy.encode("run_events", body, A)).toEqual(body);
   }, 5000);
 
+  it("exports the payload-free RPC resume marker as inert history", () => {
+    const body = { ...event("rpc_wait_resumed", null), payload: null };
+    expect(EVENT_POLICIES.rpc_wait_resumed).toBe("inert");
+    expect(policy.encode("run_events", body, A)).toEqual(body);
+  }, 5000);
+
   it("keeps unknown event types inert while redacting unknown versions of sensitive types", () => {
     const unknown = event("unknown", { version: 1, value: "keep" });
     expect(policy.encode("run_events", unknown, A)).toEqual(unknown);

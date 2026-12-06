@@ -205,3 +205,13 @@ it('replays native idle and done with owned child counts in the OSC message', ()
     expect(native.lastStatus()).toMatchObject({ state: 'done', message: 'fixture' });
   } finally { adapter.dispose(); }
 });
+
+it('names the waiting child without making its idle parent working or blocked', () => {
+  const n = nativeStatus(); n.reporter.reset();
+  const a = installStatusAdapter(n.terminal, { running: 0, queued: 0, paused: 0, waiting: 1 }) as StatusAdapter;
+  try {
+    expect(a.currentStatus()).toEqual({ native: 'idle', effective: 'idle', message: '1 waiting' });
+    a.update({ running: 1, queued: 0, paused: 0, waiting: 0 });
+    expect(a.currentStatus()).toEqual({ native: 'idle', effective: 'idle', message: '1 subagent running' });
+  } finally { a.dispose(); }
+});

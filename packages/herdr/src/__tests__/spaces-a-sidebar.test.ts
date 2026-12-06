@@ -491,19 +491,21 @@ it('0.1.16: scrolls to the active row, local rows first, then other machines\' r
   expect(fixture.scrolls).toEqual([1, 2]);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spaces as plain rows that only select', version => {
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spaces with select on left-click and space menu on right-click', version => {
   for (const width of [268, 76]) {
     const fixture = renderFixture(version, { width });
     const rendered = all(fixture.view.render());
     const row = rendered.find(node => node.id === 'space-r1')!;
     const pill = within(row).find(node => node.id === 'space-machine-box-1.invalid');
     expect(rendered.some(node => node.id?.startsWith('spaces-machine-'))).toBe(false);
-    expect(Object.keys(row.events)).toEqual(['on_click']);
+    expect(Object.keys(row.events).sort()).toEqual(['on_click', 'on_mouse_down:right']);
     expect(pill ? Object.keys(pill.events) : null).toEqual(width === 268 ? [] : null);
     row.events.on_click({}, fixture.cx);
     expect(fixture.commands).toContainEqual(['space.select', { id: 'r1' }]);
     expect(fixture.commands.filter(([name]) => name === 'space.move')).toEqual([]);
     expect(fixture.overlays).toEqual([]);
+    row.events['on_mouse_down:right']({}, fixture.cx);
+    expect(fixture.overlays).toEqual([expect.objectContaining({ mod: 'spider-menu', props: expect.objectContaining({ tab: 'space', target: { id: 'r1' } }) })]);
     expect(row.calls.find(([name]) => name === 'tooltip')?.[1]).toEqual(['Remote A on box-1.invalid']);
     expect(rendered.some(node => node.items.includes('Remote A'))).toBe(width === 268);
   }

@@ -195,7 +195,11 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
       clearTimeout(next.timer); next.finish(refused(next.message, "Not sent: the child settled and is closing its RPC pipe."));
     }
   };
-  const close = () => { if (closed) return; closed = true; child.stdin?.end(); };
+  let inputEnded = false;
+  const close = () => {
+    if (closed) return;
+    inputEnded = true; closed = true; child.stdin?.end();
+  };
   const send = (command: Record<string, any>): boolean => {
     if (closed || !child.stdin?.writable || child.stdin.destroyed) return false;
     try { child.stdin.write(JSON.stringify(command) + "\n"); return true; }
@@ -312,7 +316,9 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
         if (p.reply) releaseSteer(event.id);
       }
     } else if (event.type === "agent_start") {
-      const resumed = turn === "waiting" && !closed && !stopping;
+      // `exit` can precede the last stdout records. Respect a start Pi
+      // already emitted unless we had explicitly ended the wait ourselves.
+      const resumed = turn === "waiting" && !inputEnded && !stopping;
       turn = "running";
       discardAfterSettle = false;
       question = undefined;

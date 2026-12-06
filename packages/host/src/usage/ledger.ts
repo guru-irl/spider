@@ -78,6 +78,7 @@ export type RunMeta = {
   status?: "queued" | "running" | "paused" | "done" | "failed" | "cancelled" | null;
 };
 export function normalizeRunStatus(status: unknown): NonNullable<RunMeta["status"]> | null {
+  if (status === "waiting") return "paused";
   return typeof status === "string" && ["queued", "running", "paused", "done", "failed", "cancelled"].includes(status)
     ? status as NonNullable<RunMeta["status"]> : null;
 }

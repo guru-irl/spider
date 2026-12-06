@@ -534,7 +534,7 @@ export function controlDoctor(cwd: string, sessionId?: string, bundle?: LoadedBu
         if (!children.length) lines.push('- subagent supervisors: no active runs');
         for (const child of children) {
           const orphaned = child.supervisor !== 'alive';
-          const leaked = !['queued', 'running', 'paused'].includes(child.status);
+          const leaked = !['queued', 'running', 'paused', 'waiting'].includes(child.status);
           if (orphaned || leaked) ok = false;
           lines.push(`- subagent ${child.runId}: ${orphaned ? 'ORPHANED' : leaked ? 'STOPPING' : child.owner === 'detached' ? 'running independently' : 'attached'} supervisor=${child.supervisor} child=${child.child} status=${child.status}${child.supervisorPid ? ` supervisor_pid=${child.supervisorPid}` : ''}${child.childPid ? ` child_pid=${child.childPid}` : ''}`);
         }

@@ -22,16 +22,9 @@ import { createAdmissionPorts, registerAdmission, type AdmissionPorts } from "..
 import { createParticipantAdmission, productionParticipantAdmission } from "../readiness";
 
 vi.mock("node:child_process", async importOriginal => {
-  const original = await importOriginal<typeof import("node:child_process")>();
-  const blocked = () => { throw new Error("Unexpected process launch in fixture"); };
-  const execFileSync = (file: unknown, args: unknown) => {
-    if ((file === "ps" || file === "/bin/ps") && Array.isArray(args) && args[0] === "-p" &&
-        args[1] === String(process.pid) && args[2] === "-o" && args[3] === "lstart=") return "fixture-start";
-    if (file === "sqlite3" && JSON.stringify(args) === JSON.stringify(["--version"])) return "3.42.0";
-    return blocked();
-  };
-  const safe = { exec: blocked, execFile: blocked, execFileSync, execSync: blocked, fork: blocked, spawn: blocked, spawnSync: blocked };
-  return { ...original, ...safe, default: { ...original, ...safe } };
+  // Vitest runs this factory before the file's static imports.
+  const { doctorChildProcess } = await import("../../../../roam/src/__tests__/fixtures/doctor-child-process");
+  return doctorChildProcess(await importOriginal<typeof import("node:child_process")>());
 });
 vi.mock("child_process", async () => await import("node:child_process"));
 

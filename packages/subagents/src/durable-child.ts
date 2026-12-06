@@ -13,6 +13,9 @@ import { isProcessAlive } from './kill-process';
 import { checkProcessIdentity } from './process-identity';
 import { HERDR_NOTICES } from '@spider/herdr/notices';
 
+// In-process signal, not child or supervisor wire input. Symbol.for survives /reload.
+export const DURABLE_ATTACHMENT = Symbol.for("spider.durableAttachment.v1");
+
 export interface SupervisorState extends SupervisorLaunch {
   version: 1;
   token: string;
@@ -70,6 +73,12 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
   let finish!: (exit: ExitInfo) => void;
   const exit = new Promise<ExitInfo>(r => { finish = r; });
   const pending = new Map<string, { resolve(value: any): void; timer: ReturnType<typeof setTimeout> }>();
+  const setAvailable = (next: boolean) => {
+    if (available === next) return;
+    available = next;
+    try { sink?.({ [DURABLE_ATTACHMENT]: next }); }
+    catch { /* observers do not own the transport */ }
+  };
   const settle = (value: ExitInfo) => {
     if (done) return; done = true; readyResolve(); clearTimeout(retry);
     for (const p of pending.values()) { clearTimeout(p.timer); p.resolve({ accepted: false, error: 'Run has finished.', delivery: 'refused' }); }
@@ -100,10 +109,9 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
     });
     attachRpcReader(connection, message => {
       if (message.type === 'attached') {
-        connected = true; available = true; readyResolve();
-        try { sink?.({ type: 'child_attached', [DURABLE_ATTACHED]: true }); } catch { /* observers do not own transport */ }
+        connected = true; setAvailable(true); readyResolve();
       }
-      else if (message.type === 'unavailable') { unavailableReason = message.reason; available = false; readyResolve(); connection.destroy(); }
+      else if (message.type === 'unavailable') { unavailableReason = message.reason; setAvailable(false); readyResolve(); connection.destroy(); }
       else if (message.type === 'event') { try { sink?.(message.event); } catch { /* event observers do not own transport */ } }
       else if (message.type === 'exit') settle(message.exit);
       else if (message.type === 'reply' && typeof message.id === 'string') {
@@ -114,7 +122,7 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
     connection.on('error', () => { /* close handles reconnection */ });
     connection.on('close', () => {
       if (done || released || socket !== connection) return;
-      available = false;
+      setAvailable(false);
       // A sent steer must never be resent after a lost reply. Its delivery is unknown.
       for (const p of pending.values()) { clearTimeout(p.timer); p.resolve({ accepted: false, delivered: false, delivery: 'no reply yet, delivery unknown', error: 'Supervisor connection closed before its reply.' }); }
       pending.clear();

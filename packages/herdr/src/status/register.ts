@@ -28,7 +28,7 @@ export function registerHerdrStatusContribution(pi: ExtensionAPI, ports: StatusP
     if (!terminal) { ports.reportDisabled('status-widget-capture-unavailable'); return; }
     const owner = ports.currentOwner(ctx);
     if (!owner) { ports.reportDisabled('status-owner-unavailable'); return; }
-    const adapter = installStatusAdapter(terminal, { running: 0, queued: 0, paused: 0 });
+    const adapter = installStatusAdapter(terminal, { running: 0, queued: 0, paused: 0, waiting: 0 });
     if ('disabled' in adapter) { ports.reportDisabled(adapter.reason); return; }
     let sequence = 0;
     let warned = false;

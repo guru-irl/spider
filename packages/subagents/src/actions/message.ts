@@ -69,7 +69,7 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
       return refuse(SLASH_REFUSAL);
     }
     const child = getChild(ctx.sessionId, run.id);
-    if (!child?.steer) return refuse(`Subagent ${run.id} has no live RPC pipe in its owning session. Check whether it is still attached to this session.`);
+    if (!child?.steer || child.cancellationReason || (run.status === "waiting" && child.isAttached?.() === false)) return refuse(`Subagent ${run.id} has no live RPC pipe in its owning session. Check whether it is still attached to this session.`);
     const ack = await child.steer(text);
     const delivery = ack.delivery === "consumed by an extension, not delivered" ? ack.delivery : ack.delivered ? "delivered" : ack.delivery === "no reply yet, delivery unknown" ? ack.delivery : ack.accepted || ack.childAccepted ? "accepted but not confirmed" : "refused";
     const warning = recordSteer(db, run, text, { transport: "rpc", ...ack, delivery });

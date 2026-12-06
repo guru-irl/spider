@@ -701,7 +701,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     return registrationPi.on(name as 'session_start', ((event: unknown, ctx: ExtensionContext) => name !== 'session_start' || ctx?.hasUI && owner ? handler(event, ctx) : undefined) as never);
   }; return Reflect.get(target, key); } });
   const status = registerHerdrStatusContribution(statusPi, { currentOwner: () => owner,
-    listPending: o => withStore(o, store => { const counts = { queued: 0, running: 0, paused: 0 }; for (const row of store.listActive(o.sessionId)) if (row.status in counts) counts[row.status as keyof typeof counts]++; return counts; }),
+    listPending: o => withStore(o, store => { const counts = { queued: 0, running: 0, paused: 0, waiting: 0 }; for (const row of store.listActive(o.sessionId)) if (row.status in counts) counts[row.status as keyof typeof counts]++; return counts; }),
     subscribeRuns: (o, listener) => bus.on(event => { if (event.sessionId === o.sessionId) listener(); }), reportDisabled: report,
   });
   const jobPorts: JobRegistrationPorts = { currentOwner: () => owner, noticeHistory: sessionHistory,

@@ -10,7 +10,7 @@ import { openDbReadOnly, type Db } from '@spider/db-core';
 import { parseFeed } from '../../assets/shared/feed.js';
 import type { RunId, SessionId, IpcDescriptor, Disposable, SessionFeed, RunSummary, ViewerIntent } from '../contracts.js';
 import type { RunCursor, RunViewFrame, RunViewInfo, SteerReply, SessionIpcReply } from '../contracts.js';
-import { RUN_VIEW_PROTOCOL } from '../contracts.js';
+import { isReplyableRunPhase, RUN_VIEW_PROTOCOL } from '../contracts.js';
 import { TranscriptMessages, TranscriptSanitizer } from './transcript.js';
 export interface ViewerStreamClient {
   ping?(options?: { timeoutMs?: number }): Promise<SessionIpcReply>;
@@ -105,7 +105,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
   const sanitizer = new TranscriptSanitizer();
   const messages = new TranscriptMessages();
   let cursor: RunCursor | null = null; let lastResult: string | null = null;
-  let finished = false; let closed = false; let userClosed = false; let sawUnfinished = options.initialStatus === 'queued' || options.initialStatus === 'running' || options.initialStatus === 'paused'; let savedFinished = false;
+  let finished = false; let closed = false; let userClosed = false; let sawUnfinished = options.initialStatus === 'queued' || options.initialStatus === 'running' || options.initialStatus === 'paused' || options.initialStatus === 'waiting'; let savedFinished = false;
   let canSteer = false; let canCompose = false; let feedAvailable = false; let reconnecting = false; let ownerClosed = false;
   let reconnectDelay = Math.min(250, reconnectMaxMs); let nextDiscovery = 0; let ownerReplaced = false;
   let unavailableSince: number | null = null; let finalReadOnly = false;
@@ -119,15 +119,15 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
   let runDb: Db | undefined; let ownerlessFinalStatus: RunSummary['status'] | null = null;
   const responsive = () => streamActive && (!connectionState.client?.ping || lastReplyAt !== null && clock() - lastReplyAt < responseWindowMs);
   const finalStatus = (status: RunSummary['status'] | null) => status === 'done' || status === 'failed' || status === 'cancelled';
-  const liveRpc = (run: RunSummary) => run.status === 'running' && run.childMode === 'rpc' && run.canSteer;
+  const liveRpc = (run: RunSummary) => isReplyableRunPhase(run.status) && run.childMode === 'rpc' && run.canSteer;
   const updateSteering = () => {
     const feedRun = currentFeed?.runs.rows.find(run => run.id === options.runId);
-    // The stream owns this run's status; a non-running feed row also rules out steering.
-    const run = lastRun && lastRun.status !== 'running' ? lastRun : feedRun ?? lastRun;
+    // The stream owns the phase; the feed can still revoke availability.
+    const run = lastRun && !isReplyableRunPhase(lastRun.status) ? lastRun : feedRun ?? lastRun;
     canCompose = Boolean(feedAvailable && streamActive && lastRun && liveRpc(lastRun) && run && liveRpc(run) && !finished && !closed && !finalReadOnly && !ownerClosed);
     canSteer = canCompose && responsive();
     if (ownerClosed || finalReadOnly) return;
-    unavailable = run && run.status !== 'running' ? `This run is ${run.status}.`
+    unavailable = run && !isReplyableRunPhase(run.status) ? `This run is ${run.status}.`
       : run?.childMode === 'print' ? 'This is a one-shot print child. Start a new run to change its brief.'
       : !feedAvailable || !responsive() ? 'The owning session is reconnecting.'
       : !run ? 'Waiting for the owning session.' : 'The owning session has no live RPC pipe.';
@@ -315,7 +315,7 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
       runDb ??= openDbReadOnly(options.runDbPath, { busyTimeoutMs: 50 });
       const row = runDb?.prepare('SELECT status FROM runs WHERE id=? AND session_id=?').get(options.runId, options.sessionId) as { status: RunSummary['status'] } | undefined;
       if (!row) return;
-      if (row.status === 'queued' || row.status === 'running' || row.status === 'paused') sawUnfinished = true;
+      if (row.status === 'queued' || row.status === 'running' || row.status === 'paused' || row.status === 'waiting') sawUnfinished = true;
       else if (finalStatus(row.status) && (options.intent === 'automatic' || sawUnfinished)) {
         ownerlessFinalStatus = row.status; finished = true; canSteer = false; pushState(); stop();
       }
@@ -348,12 +348,13 @@ export async function runViewer<Client extends ViewerStreamClient>(options: View
             refusedVersion = version; finalReadOnly = true; streamActive = false; canSteer = false;
             unavailable = 'This run is not owned by the session. Saved log is read-only.'; wake(); return;
           }
+          if (frame.kind === 'snapshot' && lastRun && finalStatus(lastRun.status) && !finalStatus(frame.data.run.status)) return;
           lastReplyAt = clock();
           cursor = frame.cursor;
           switch (frame.kind) {
             case 'snapshot': {
               const run = frame.data.run; lastRun = run; streamActive = true; compatible = frame.data.view?.protocol === RUN_VIEW_PROTOCOL;
-              if (run.status === 'queued' || run.status === 'running' || run.status === 'paused') sawUnfinished = true;
+              if (run.status === 'queued' || run.status === 'running' || run.status === 'paused' || run.status === 'waiting') sawUnfinished = true;
               if (feedAvailable) {
                 reconnecting = false; finalReadOnly = false; ownerClosed = false; unavailableSince = null; handoff = null;
               }

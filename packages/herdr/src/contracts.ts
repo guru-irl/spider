@@ -19,7 +19,7 @@ export type TabId = Id<'tab'>;
 export type PaneId = Id<'pane'>;
 export interface Disposable { dispose(): void | Promise<void> }
 export type AcceptanceMode = "fake" | "hc" | "app";
-export interface PendingCounts { queued: number; running: number; paused: number }
+export interface PendingCounts { queued: number; running: number; paused: number; waiting: number }
 export interface CoreIdentity { coreId: CoreId; socket: string; sessionNamespace: string }
 export interface TerminalIdentity extends CoreIdentity { terminalId: TerminalId; address: TerminalAddress }
 export interface Owner { sessionId: SessionId; generation: Generation; terminal: TerminalIdentity; cwd: string; sessionFile: string | null; name: string | null }
@@ -256,7 +256,12 @@ export interface AuxiliaryPanes extends Disposable {
 	park(runId: RunId): Promise<void>;
 }
 export interface SessionPlacement { spaceId: SpaceId; spaceName: string | null; spaceOrder: number | null; tabId: TabId | null }
-export interface RunSummary { id: RunId; ownerSessionId: SessionId; name: string | null; status: 'queued' | 'running' | 'paused' | 'done' | 'failed' | 'cancelled'; childMode: 'rpc' | 'print'; canSteer: boolean; startedAt: number | null; finishedAt: number | null; viewer: TerminalAddress | null; result: string | null }
+export interface RunSummary { id: RunId; ownerSessionId: SessionId; name: string | null; status: 'queued' | 'running' | 'paused' | 'waiting' | 'done' | 'failed' | 'cancelled'; childMode: 'rpc' | 'print'; canSteer: boolean; startedAt: number | null; finishedAt: number | null; viewer: TerminalAddress | null; result: string | null }
+
+/** The turn phase permits a reply; callers must still prove ownership and a live pipe. */
+export function isReplyableRunPhase(status: RunSummary['status'] | null): boolean {
+  return status === 'running' || status === 'waiting';
+}
 export interface TodoSummary { seq: number; sessionId: SessionId; text: string; done: boolean }
 export interface TriggerSummary { name: string; kind: 'loop' | 'schedule'; nextAt: number | null; tz: string | null; state: string; prompt: string }
 export interface PaceSummary { scope: 'shared' | 'session'; used: number | null; budget: number | null; projected: number | null; remaining: number | null; periodStart: number | null; periodEnd: number | null; updatedAt: number | null; unavailableReason: string | null;

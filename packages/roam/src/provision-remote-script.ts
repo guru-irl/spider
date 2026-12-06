@@ -1,4 +1,6 @@
 import { gzipSync } from "node:zlib";
+// @ts-expect-error The release shim is an executable JavaScript build helper.
+import { SQLITE_SHIM_GUARD_MARKER } from "../../../scripts/extension-shim.mjs";
 import { selectedRemoteSource } from "./selected-remote-source";
 import authSource from "./auth.ts?raw";
 import receiptSource from "./release-receipt.ts?raw";
@@ -57,7 +59,7 @@ const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-r
     "invalid-request", "invalid-staging-name", "unsafe-path", "unsafe-staging", "invalid-chunk", "invalid-chunks",
     "chunk-mismatch", "too-large", "command-failed", "unsafe-context", "machine-mismatch", "invalid-limits", "invalid-file",
     "invalid-release", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch",
-    "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "unknown-provision-action", "provision-failed",
+    "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "sqlite-shim-guard-required", "unknown-provision-action", "provision-failed",
     "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth", "provider-unavailable",
     "unsupported-credential-command", "invalid-release-request", "invalid-release-receipt", "release-arguments-changed",
@@ -89,6 +91,8 @@ const provisionFailureDiagnostic = new RegExp(
   `^provision-failed \\((?:${provisionActions.join("|")})(?:: (?:${provisionErrnoPattern}|${provisionErrorNames.join("|")}))?\\)$`,
 );
 export const isProvisionFailureDiagnostic = (reason: string): boolean => provisionFailureDiagnostic.test(reason);
+
+const sqliteGuardMarkerPrefix = SQLITE_SHIM_GUARD_MARKER.replace(/[0-9]+$/, "");
 
 const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + "\n" + lookSource + String.raw`
 import { readFileSync, rmSync } from "node:fs";
@@ -1079,8 +1083,21 @@ async function run(): Promise<unknown> {
     ensurePrivate(home, agentDir, false, true);
     const cli = text("cli"), release = resolve(dirname(cli), "..", "..");
     if (!inside(npmPrefix, release)) bad("unsafe-release");
+    // Check before the transaction can recover a prior journal or write new state.
+    let shimSource: unknown;
+    try {
+      const shimModule = await import(pathToFileURL(join(release, "scripts", "extension-shim.mjs")).href);
+      if (typeof shimModule.extensionShim === "function") shimSource = shimModule.extensionShim(join(release, "dist", "extension.js"));
+    } catch {
+      bad("sqlite-shim-guard-required");
+    }
+    if (typeof shimSource !== "string") bad("sqlite-shim-guard-required");
+    const checkedShim = shimSource;
+    const prefix = ${JSON.stringify(sqliteGuardMarkerPrefix)};
+    const marker = checkedShim.split("\n", 2)[1] ?? "";
+    const version = marker.slice(prefix.length);
+    if (!marker.startsWith(prefix) || !/^[1-9]/.test(version) || /[^0-9]/.test(version)) bad("sqlite-shim-guard-required");
     const switchover = await import(pathToFileURL(join(release, "scripts", "intercom-switchover.mjs")).href);
-    const shimModule = await import(pathToFileURL(join(release, "scripts", "extension-shim.mjs")).href);
     const activeFile = join(roam, "active-release.json"), extensionDir = join(agentDir, "extensions"), shim = join(extensionDir, "spider.ts");
     ensurePrivate(home, extensionDir, false, true);
     const base = switchover.filesystemSwitchoverPorts(activeFile);
@@ -1106,7 +1123,8 @@ async function run(): Promise<unknown> {
       },
       async activate(value: unknown) {
         if (typeof value === "string") {
-          await base.writeAtomic(shim, shimModule.extensionShim(join(value, "dist", "extension.js")));
+          if (value !== release) bad("unsafe-release");
+          await base.writeAtomic(shim, checkedShim);
           await base.activate(value);
         } else {
           const prior = value as { active: string | null; hadShim: boolean; backup: string };

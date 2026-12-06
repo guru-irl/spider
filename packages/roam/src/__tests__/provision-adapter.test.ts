@@ -1084,6 +1084,9 @@ it("observes a live release while the worker renames its archive temporary", asy
   const f = fixture(); releaseNpm(f);
   const stage = join(f.globalRoot, "roam/provision/op-1"), archive = join(stage, "release-release.tgz");
   const listed = join(f.root, "archive-temporary-listed"), reply = join(f.root, "observation");
+  // Embedding a second copy of remoteProgram can exceed Linux's per-argument limit.
+  const observerSource = join(f.root, "observer.mjs");
+  writeFileSync(observerSource, remoteProgram);
   f.launchState.workerPrelude = `import preFs from 'node:fs'; import {spawnSync as preSpawn} from 'node:child_process';
     import {basename as preBasename} from 'node:path'; import {syncBuiltinESMExports as preSync} from 'node:module';
     const rename = preFs.renameSync; preFs.renameSync = (from, to) => {
@@ -1099,7 +1102,8 @@ it("observes a live release while the worker renames its archive temporary", asy
           return names;
         }; obsSync();\\n\`;
       const request = JSON.parse(preFs.readFileSync(process.argv[1], 'utf8'));
-      const child = preSpawn(process.execPath, ['--input-type=module', '-e', hook + ${JSON.stringify(remoteProgram)}], {
+      const program = preFs.readFileSync(${JSON.stringify(observerSource)}, 'utf8');
+      const child = preSpawn(process.execPath, ['--input-type=module', '-e', hook + program], {
         input: JSON.stringify({...request, action: 'release-observe'}), encoding: 'utf8', timeout: 3000,
       });
       preFs.writeFileSync(${JSON.stringify(reply)}, child.stdout);

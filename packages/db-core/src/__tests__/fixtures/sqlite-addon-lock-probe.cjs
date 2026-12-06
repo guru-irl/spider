@@ -12,7 +12,8 @@ async function writer(db, firstPackage, secondPackage) {
   async function acknowledge(phase) {
     const reply = once(process, "message");
     process.send({ phase, pid: process.pid, firstOpen: first.open });
-    assert.deepEqual(await reply, [{ ack: phase }]);
+    const [message] = await reply;
+    assert.deepEqual(message, { ack: phase });
   }
   try {
     assert.equal(first.pragma("journal_mode = WAL", { simple: true }), "wal");

@@ -10,7 +10,7 @@ import { RunStore, isTerminalRunStatus } from "../run-store";
 import { attachRpcReader } from "../rpc-child";
 import { makeRunHandler, adoptReloadedChildren } from "../actions/run";
 import { makeMessageHandler } from "../actions/message";
-import { detachForReload, getChild, teardownAllAsync } from "../coordinators";
+import { detachForReload, getChild, reloadWouldInterrupt, teardownAllAsync } from "../coordinators";
 import { releaseShared } from "../child-registry";
 import { readSupervisorState, spawnDurableChild, supervisorIsAlive } from "../durable-child";
 import { isProcessAlive } from "../kill-process";
@@ -84,6 +84,7 @@ async function fixture(clock = false) {
   const sockets = new Set<Socket>();
   let control: Socket | undefined, clockSocket: Socket | undefined, currentDir: string | undefined;
   let steps = 0, advances = 0;
+  let finishPeer: (() => void) | undefined;
   const server = createServer(socket => {
     sockets.add(socket);
     socket.on("error", () => {});
@@ -116,14 +117,22 @@ async function fixture(clock = false) {
   const ctx = { db, globalDb, sessionId: owner, cwd: root, runDbPath: db.raw.name,
     pi: { sendMessage: (m: any) => messages.push(m) } };
   const run = makeRunHandler({ supervise: true, spawner: spec => {
-    ++steps;
+    if (++steps > 1) {
+      // Stage progression uses the real Runner. Only the waiting first child
+      // needs a process; the next stage/parallel peer can finish via a gate.
+      const exit = new Promise<{ exitCode: number; result: string }>(resolve => {
+        finishPeer = () => resolve({ exitCode: 0, result: "Peer finished." });
+      });
+      return { wait: () => exit, detach() {}, kill() { finishPeer?.(); } };
+    }
     currentDir = join(root, "supervisor");
     return spawnDurableChild({ ...spec, argv: [process.execPath, fakePi],
       env: { ...spec.env, FIXTURE_CONTROL_PORT: String((server.address() as AddressInfo).port) },
       supervisor: { ...spec.supervisor!, directory: currentDir, entry: clock ? clockEntry : supervisorEntry } });
   } });
-  const start = async () => {
-    const row = (await run({ agent: "worker", task: "Choose how to finish.", name: "choose" }, ctx)).details.run;
+  const start = async (args: Parameters<typeof run>[0] = { agent: "worker", task: "Choose how to finish.", name: "choose" }) => {
+    const { details } = await run(args, ctx);
+    const row = details.run ?? details.runs?.[0] ?? store.get(details.firstRunId);
     expect(row).toMatchObject({ status: "running" });
     const dir = currentDir!;
     const child = getChild(owner, row.id)!;
@@ -138,7 +147,7 @@ async function fixture(clock = false) {
     const runId = readSupervisorState(currentDir!)!.runId;
     releaseShared(runId);
   };
-  const gate = (op: "ask" | "finish") => control!.write(JSON.stringify({ op }) + "\n");
+  const gate = (op: "ask" | "finish" | "fail") => control!.write(JSON.stringify({ op }) + "\n");
   const seen = (name: string) => until(() => received.get(name), Boolean);
   const statuses = (id: string) => (db.prepare("SELECT payload FROM run_events WHERE run_id=? AND type='status' ORDER BY id").all(id) as { payload: string }[])
     .map(({ payload }) => JSON.parse(payload).status) as string[];
@@ -149,8 +158,8 @@ async function fixture(clock = false) {
     return seen(request);
   };
   const waitOrExit = (id: string) => until(() => store.get(id)!, row => row.status === "waiting" || isTerminalRunStatus(row.status));
-  const finishNotice = () => until(() => messages.find(m => m.customType === "spider.subagent_done"), Boolean);
-  return { db, store, globalDb, ctx, start, release, gate, seen, until, waitOrExit, statuses, finishNotice, advance, messages, steps: () => steps };
+  const finishNotice = (id?: string) => until(() => messages.find(m => m.customType === "spider.subagent_done" && (!id || m.details.runId === id)), Boolean);
+  return { db, store, globalDb, ctx, start, release, gate, seen, until, waitOrExit, statuses, finishNotice, advance, messages, finishPeer: () => finishPeer!(), steps: () => steps };
 }
 
 it("a child asks, waits, receives a reply, and completes on the same run", async () => {
@@ -172,6 +181,7 @@ it("a child asks, waits, receives a reply, and completes on the same run", async
   expect(reply.details).toMatchObject({ delivered: true, delivery: "delivered" });
   expect(await f.seen("prompt-2")).toMatchObject({ text: "Use option B.", pid: state.childPid, id: reply.details.requestId });
   expect(f.store.get(row.id)).toMatchObject({ status: "running", pid: state.childPid, started_at: row.started_at, ended_at: null, result: null });
+  expect(f.statuses(row.id).slice(-2)).toEqual(["waiting", "running"]);
   f.gate("finish");
   await f.finishNotice();
   expect(await f.seen("eof")).toMatchObject({ prompts: 2 });
@@ -252,4 +262,57 @@ it("stopping an idle durable child leaves a cancellation receipt and no replyabl
   expect((await makeMessageHandler()({ to: row.id, message: "Must not restart." }, f.ctx)).details.delivery).toBe("refused");
   expect(adoptReloadedChildren(f.ctx).adopted).toEqual([]);
   expect(f.steps()).toBe(1);
+});
+
+const stages = [{ agent: "worker", name: "choose", task: "Choose." },
+  { agent: "worker", name: "verify", task: "Verify {previous}" }];
+
+it.each(["chain", "pipeline"] as const)("a %s holds the next stage until the waiting step exits", async kind => {
+  const f = await fixture();
+  const { row } = await f.start({ [kind]: stages });
+  f.gate("ask");
+  expect((await f.waitOrExit(row.id)).status).toBe("waiting");
+  await f.until(() => f.messages.find(m => m.details.waiting), Boolean);
+  expect(reloadWouldInterrupt(owner)).toBe(true);
+  expect(f.store.listForSession(owner)).toHaveLength(1);
+  const handoffs = () => f.db.prepare("SELECT id FROM run_events WHERE run_id=? AND type='handoff'").all(row.id);
+  expect(handoffs()).toEqual([]);
+  expect(f.messages.map(m => m.customType)).toEqual(["spider.escalation"]);
+
+  expect((await makeMessageHandler()({ to: row.id, message: "Use option B." }, f.ctx)).details.delivery).toBe("delivered");
+  expect(f.steps()).toBe(1); // Starting another turn is not a terminal handoff either.
+  f.gate("finish");
+  const [next] = await f.until(() => f.store.listForSession(owner).filter(r => r.id !== row.id), rows => rows.length === 1);
+  expect(next.task).toContain("Verify Finished using option B.");
+  expect(next.task).not.toContain("Which option?");
+  expect(f.store.get(row.id)?.status).toBe("done");
+  if (kind === "pipeline") expect(handoffs()).toHaveLength(1);
+  f.finishPeer();
+  await f.finishNotice(next.id);
+});
+
+it("a resumed chain step with no deliverable still stops the chain", async () => {
+  const f = await fixture();
+  const { row } = await f.start({ chain: stages });
+  f.gate("ask");
+  expect((await f.waitOrExit(row.id)).status).toBe("waiting");
+  expect((await makeMessageHandler()({ to: row.id, message: "Use option B." }, f.ctx)).details.delivery).toBe("delivered");
+  f.gate("fail");
+  const done = await f.finishNotice(row.id);
+  expect(f.store.get(row.id)?.status).toBe("failed");
+  expect(done.details.chain).toMatchObject({ outcome: "stopped", notStarted: ["verify"] });
+  expect(f.steps()).toBe(1);
+});
+
+it("an async parallel sibling finishes while the waiting child stays live", async () => {
+  const f = await fixture();
+  const { row } = await f.start({ tasks: stages });
+  const sibling = f.store.listForSession(owner).find(r => r.id !== row.id)!;
+  f.gate("ask");
+  expect((await f.waitOrExit(row.id)).status).toBe("waiting");
+  f.finishPeer();
+  await f.finishNotice(sibling.id);
+  expect(f.store.get(sibling.id)).toMatchObject({ status: "done", result: "Peer finished." });
+  expect(f.store.get(row.id)).toMatchObject({ status: "waiting", ended_at: null, result: null });
+  expect(f.messages.some(m => m.customType === "spider.subagent_done" && m.details.runId === row.id)).toBe(false);
 });

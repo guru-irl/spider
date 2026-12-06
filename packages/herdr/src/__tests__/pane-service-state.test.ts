@@ -175,10 +175,22 @@ it('recovers if an in-flight refresh promise is orphaned without firing its time
   expect(h.request).toHaveBeenCalledTimes(3);
   expect(h.state.state()).toMatchObject({ snapshot: nextSnap, unavailable: false });
 
-  // Late settlement of the orphaned promise must not overwrite the newer snapshot or clear a newer pending slot.
+  // Late settlement of the orphaned promise must not overwrite the newer snapshot,
+  // call changed(), or clear a newer in-flight pending refresh.
+  let releaseThird!: (value: any) => void;
+  clock.mockReturnValue(125001);
+  h.request.mockImplementationOnce(() => new Promise(resolve => { releaseThird = resolve; }));
+  const third = h.state.refresh();
+  const changedBeforeLate = h.changed.mock.calls.length;
   releaseLate({ ...snapshot(), revision: 999 });
-  await Promise.resolve();
-  await Promise.resolve();
+  await orphaned;
   expect(h.state.state().snapshot).toBe(nextSnap);
+  expect(h.changed).toHaveBeenCalledTimes(changedBeforeLate);
+  // The third refresh must still be coalesced (not cleared by the orphaned finally).
+  expect(h.state.refresh()).toBe(third);
+  const thirdSnap = { ...snapshot(), revision: 8 };
+  releaseThird(thirdSnap);
+  await third;
+  expect(h.state.state().snapshot).toBe(thirdSnap);
   expect(h.timers.size).toBe(0);
 });

@@ -200,7 +200,8 @@ export function createFeedReader(config, ports) {
     if (connection) return connection;
     if (!starting && Date.now() < retryAt) throw lastFailure;
     if (!starting) starting = (async () => {
-      let abandoned = false;
+      let abandoned = false, closeSent = false;
+      const closeOnce = value => { if (closeSent) return Promise.resolve(); closeSent = true; return request(value, 'close', {}).catch(() => {}); };
       const launch = (async () => {
         const slash = Math.max(config.cliPath.lastIndexOf('/'), config.cliPath.lastIndexOf('\\'));
         const reader = config.cliPath.slice(0, slash + 1) + 'feed-reader.mjs';
@@ -213,10 +214,10 @@ export function createFeedReader(config, ports) {
         if (value?.version !== 1 || !Number.isSafeInteger(value.port) || value.port < 1 || value.port > 65535 || !Number.isSafeInteger(value.pid) || value.pid < 1 || typeof value.token !== 'string' || !/^[a-f0-9]{64}$/.test(value.token)) throw new Error('Invalid feed reader');
         return value;
       })();
-      void launch.then(value => { if (abandoned) void request(value, 'close', {}).catch(() => {}); }, () => {});
+      void launch.then(value => { if (abandoned || closed) void closeOnce(value); }, () => {});
       try {
         const value = await bounded(() => launch, 10000);
-        if (closed) { await request(value, 'close', {}).catch(() => {}); throw new Error('Feed reader closed'); }
+        if (closed) { await closeOnce(value); throw new Error('Feed reader closed'); }
         connection = value; return value;
       } catch (error) {
         abandoned = true;

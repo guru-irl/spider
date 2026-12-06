@@ -205,6 +205,7 @@
     "b-navigation-a-agents-row-focus": "/* spider-look:b-native-row-focus */\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))",
     "b-navigation-a-agents-rail-focus": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))",
     "b-navigation-peek": "  async peek(addr) {\n    const context = this.spiderCurrentNavigation(terminals());\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") return;\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;",
+    "b-navigation-tick": "this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,\n        getLeftoverHomes: () => this.spiderModel ? this.spiderModel.snapshot.paneNavigation?.leftoverHomes ?? null : undefined,\n        getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });\n      this.spiderMoveDisplays.tick();\n      watchFeeds(cx);\n      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays.tick();\n        void this.spiderRefreshPaneService();\n        const reloadStalled = this.spiderLoading && Date.now() - (this.spiderLoadingAt ?? -Infinity) > FEED_DISCONNECT_MS;\n        if (window()?.visible === false || (this.spiderLoading ? !reloadStalled : !moveFeedDue(this))) return;",
     "b-pane-service-close": "this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close(); this.spiderRefreshTimer?.cancel?.();"
   },
   "agents": [
@@ -215,15 +216,9 @@
       "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, movePopupBounds, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus, withMoveDetail } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;\nconst moveFeedDue = view => Date.now() - (view.spiderReloadAt ?? -Infinity) >= (view.spiderMoveDisplays?.hasLive() ? MOVE_REFRESH_MS : FEED_REFRESH_MS);"
     },
     {
-      "id": "b-move-feed-tick",
-      "file": "main.js",
-      "anchor": "watchFeeds(cx);\n      /* spider-look:b-navigation-tick */cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        void this.spiderRefreshPaneService();\n        if (this.spiderLoading && Date.now() - (this.spiderReloadAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;",
-      "replacement": "this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,\n        getLeftoverHomes: () => this.spiderModel ? this.spiderModel.snapshot.paneNavigation?.leftoverHomes ?? null : undefined,\n        getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });\n      this.spiderMoveDisplays.tick();\n      watchFeeds(cx);\n      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays.tick();\n        void this.spiderRefreshPaneService();\n        const reloadStalled = this.spiderLoading && Date.now() - (this.spiderReloadAt ?? -Infinity) > FEED_DISCONNECT_MS;\n        if (window()?.visible === false || (this.spiderLoading && !reloadStalled) || (!reloadStalled && !moveFeedDue(this))) return;"
-    },
-    {
       "id": "b-move-feed-interval",
       "file": "main.js",
-      "anchor": "now - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS",
+      "anchor": "Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS",
       "replacement": "!moveFeedDue(this)"
     },
     {

@@ -141,7 +141,7 @@ export class RunStore {
         const owner = row ?? this.db.prepare(`SELECT session_id FROM runs
           WHERE id=? AND child_mode='rpc' AND status='cancelled' AND ${local}`).get(id) as typeof row;
         if (owner) appendRunEvent(this.db, {
-          runId: id, sessionId: owner.session_id, ts: Date.now(), type: RPC_WAIT_RESUMED_EVENT,
+          runId: id, sessionId: owner.session_id, ts: Date.now(), type: "rpc_wait_resumed",
         });
       }
       if (!row) return false;

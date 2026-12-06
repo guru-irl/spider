@@ -1,7 +1,7 @@
 import type { AgentSnapshot, AgentStatus } from "./types";
 
 const PRIORITY: Record<AgentStatus, number> = {
-  running: 0, queued: 1, paused: 2, failed: 3, cancelled: 3, done: 4,
+  running: 0, waiting: 1, queued: 2, paused: 3, failed: 4, cancelled: 4, done: 5,
 };
 
 export function orderFooterAgents(agents: AgentSnapshot[]): AgentSnapshot[] {

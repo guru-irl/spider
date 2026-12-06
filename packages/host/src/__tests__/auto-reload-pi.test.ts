@@ -108,105 +108,78 @@ it("runs the registered command through pi and reloads without input or model tu
 }, 5000);
 
 
-it.each(["ordinary switch", "shim replaced after the final check"] as const)(
-  "loads the active box release through Pi without a model turn: %s", async scenario => {
-    const box = boxReloadFiles(root, { testSqliteMaps: true });
-    const maps = join(root, "sqlite-maps.txt");
-    publishFile(maps, emptySqliteMaps);
-    vi.stubEnv("SPIDER_TEST_SQLITE_MAPS", maps);
-    // Real native ESM modules must report their own path and run their own code.
-    // The bridge only supplies the detector from this test worker's source tree.
-    (globalThis as Record<symbol, unknown>)[reloadBridge] = (pi: Parameters<typeof registerAutoReload>[0], url: string) => {
-      registerAutoReload(pi, { identity: initial, url }, () => true, () => true, () => false);
-    };
-    for (const id of ["a", "b", "c"] as const) {
-      box.install(id, `// SPIDER_BUILD_ID=aaaaaaa@2026-01-01T00:00:00.000Z v0.1.0\n`, `
-export default function (pi) {
-  globalThis[Symbol.for("spider.test.box-reload")](pi, import.meta.url);
-  pi.on("session_start", (_event, ctx) => ctx.ui.notify("Running ${id}", "info"));
-}
-`);
-    }
-    box.activate("a");
-    const provider = fauxProvider({ models: [{ id: "fixture" }], tokensPerSecond: 0 });
-    const models = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
-      modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
-    models.registerNativeProvider(provider.provider);
-    const settings = SettingsManager.inMemory({ packages: [], compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
-    let inputs = 0, turns = 0, reloads = 0;
-    const starts: string[] = [], notices: string[] = [], errors: string[] = [];
-    const loader = new DefaultResourceLoader({
-      cwd: root, agentDir: box.agentDir, settingsManager: settings, additionalExtensionPaths: [box.shim],
-      noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
-      systemPromptOverride: () => "Local reload test.",
-      extensionFactories: [pi => {
-        pi.on("input", () => { inputs++; });
-        pi.on("agent_start", () => { turns++; });
-      }],
-    });
-    await loader.reload();
-    expect(loader.getExtensions().errors).toEqual([]);
-    ({ session } = await createAgentSession({ cwd: root, agentDir: box.agentDir, resourceLoader: loader,
-      modelRuntime: models, model: provider.getModel(), settingsManager: settings,
-      sessionManager: SessionManager.inMemory(), noTools: "all" }));
-    const listeners = new Set<(data: string) => unknown>();
-    const ui = { notify(message: string) {
-      if (message.startsWith("Running ")) starts.push(message);
-      else notices.push(message);
-    }, getEditorText: () => "", onTerminalInput(listener: (data: string) => unknown) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    } } as unknown as ExtensionUIContext;
-    const actions = { reload: () => {
-      if (++reloads === 1 && scenario === "shim replaced after the final check") box.writeShim("c");
-      reloading = session!.reload();
-      return reloading;
-    } } as ExtensionCommandContextActions;
-    vi.useFakeTimers();
-    await session.bindExtensions({ mode: "tui", uiContext: ui, commandContextActions: actions,
-      onError: error => errors.push(error.error) });
-    const before = session.sessionManager.getEntries().length;
-    const poll = () => vi.advanceTimersByTimeAsync(30_000);
-    const expectSwitch = async (count: number, running: string) => {
-      await poll();
-      expect(reloads).toBe(count - 1);
-      await poll();
-      expect(reloads).toBe(count);
-      await reloading;
-      expect(loader.getExtensions().errors).toEqual([]);
-      expect(starts.at(-1)).toBe(`Running ${running}`);
-      expect(starts).toHaveLength(count + 1);
-      expect(listeners.size).toBe(1);
-    };
-    expect(starts).toEqual(["Running a"]);
-    expect(listeners.size).toBe(1);
+it("reports a box update on A before one same-release Pi rebind", async () => {
+  const box = boxReloadFiles(root);
+  const banner = (identity: typeof initial) => `// SPIDER_BUILD_ID=${identity.sha}@${identity.builtAt} v${identity.version}\n`;
+  // The watcher reads the real publication, but Pi only binds the fixture factory for A.
+  box.install("a", banner(initial));
+  box.install("b", banner(updated));
+  box.activate("a");
+  const provider = fauxProvider({ models: [{ id: "fixture" }], tokensPerSecond: 0 });
+  const models = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
+    modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  models.registerNativeProvider(provider.provider);
+  const settings = SettingsManager.inMemory({ packages: [], compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
+  let inputs = 0, turns = 0, reloads = 0, shutdowns = 0;
+  const starts: string[] = [], errors: string[] = [];
+  const notices: Array<{ message: string; type?: string; runner: AgentSession["extensionRunner"] }> = [];
+  const loader = new DefaultResourceLoader({
+    cwd: root, agentDir: box.agentDir, settingsManager: settings,
+    noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
+    systemPromptOverride: () => "Local reload test.",
+    extensionFactories: [pi => {
+      registerAutoReload(pi, { identity: initial, url: `${pathToFileURL(box.bundle("a")).href}?build=fixture` },
+        () => true, () => true, () => false);
+      pi.on("session_start", event => { starts.push(event.reason); });
+      pi.on("session_shutdown", () => { shutdowns++; });
+      pi.on("input", () => { inputs++; });
+      pi.on("agent_start", () => { turns++; });
+    }],
+  });
+  await loader.reload();
+  expect(loader.getExtensions().errors).toEqual([]);
+  ({ session } = await createAgentSession({ cwd: root, agentDir: box.agentDir, resourceLoader: loader,
+    modelRuntime: models, model: provider.getModel(), settingsManager: settings,
+    sessionManager: SessionManager.inMemory(), noTools: "all" }));
+  const ui = { notify(message: string, type?: string) { notices.push({ message, type, runner: session!.extensionRunner }); },
+    getEditorText: () => "", onTerminalInput: () => () => {},
+  } as unknown as ExtensionUIContext;
+  const actions = { reload: () => { reloads++; reloading = session!.reload(); return reloading; } } as ExtensionCommandContextActions;
+  vi.useFakeTimers();
+  await session.bindExtensions({ mode: "tui", uiContext: ui, commandContextActions: actions,
+    onError: error => errors.push(error.error) });
+  const before = session.sessionManager.getEntries().length;
+  const runnerA = session.extensionRunner;
+  const initialStarts = [...starts];
+  expect(initialStarts).toHaveLength(1);
 
-    box.activate("b");
-    if (scenario === "shim replaced after the final check") {
-      await expectSwitch(1, "c");
-      expect(notices).toEqual([]);
-      await poll();
-      await poll();
-      expect(reloads).toBe(1);
-      box.writeShim("b");
-    }
-    const first = scenario === "ordinary switch" ? 1 : 2;
-    await expectSwitch(first, "b");
-    box.activate("a");
-    await expectSwitch(first + 1, "a");
-    box.activate("b");
-    await expectSwitch(first + 2, "b");
-    await poll();
-    await poll();
-    expect(reloads).toBe(first + 2);
-    expect(notices).toEqual(Array(3).fill("Spider updated to aaaaaaa."));
-    expect(inputs).toBe(0);
-    expect(turns).toBe(0);
-    expect(provider.state.callCount).toBe(0);
-    expect(session.sessionManager.getEntries()).toHaveLength(before);
-    expect(errors).toEqual([]);
-  }, 5000,
-);
+  box.activate("b");
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(notices).toEqual([]);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(reloads).toBe(0);
+  expect(shutdowns).toBe(0);
+  expect(session.extensionRunner).toBe(runnerA);
+  expect(notices).toEqual([{ message: "Spider update ready. Restart required.", type: "info", runner: runnerA }]);
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(notices).toHaveLength(1);
+  expect(starts).toEqual(initialStarts);
+
+  box.activate("a");
+  const command = runnerA.getCommand("spider-reload");
+  expect(command).toBeDefined();
+  await command!.handler("", runnerA.createCommandContext());
+  expect(reloads).toBe(1);
+  expect(shutdowns).toBe(1);
+  expect(starts).toEqual([...initialStarts, "reload"]);
+  expect(session.extensionRunner).not.toBe(runnerA);
+  expect(session.extensionRunner.getCommand("spider-reload")).toBeDefined();
+  expect(inputs).toBe(0);
+  expect(turns).toBe(0);
+  expect(provider.state.callCount).toBe(0);
+  expect(session.sessionManager.getEntries()).toHaveLength(before);
+  expect(errors).toEqual([]);
+}, 5000);
 
 
 it.each(["reload", "startup"] as const)("shows the SQLite refusal notice through Pi on %s", async phase => {

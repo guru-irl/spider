@@ -385,8 +385,7 @@ function fixtureHarness(directory: string, loaded: typeof initial = initial, que
     },
   } as unknown as ExtensionAPI;
   const bundle = { identity: loaded, url: `${pathToFileURL(file).href}${query}` };
-  const registration = registerAutoReload(pi, bundle, () => state.enabled, () => state.admitted, reloadWouldInterrupt, busy) as unknown as
-    { isAutomaticReload?: () => boolean } | undefined;
+  const registration = registerAutoReload(pi, bundle, () => state.enabled, () => state.admitted, reloadWouldInterrupt, busy);
   const emit = async (name: string, event: unknown = { type: name }) => {
     for (const handler of hooks.get(name) ?? []) await handler(event, context);
   };
@@ -1118,16 +1117,16 @@ describe("automatic reload", () => {
   });
 });
 
-describe("box automatic reload", () => {
+describe("box update watcher", () => {
   function setup(writableAncestor = false) {
     vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     vi.useFakeTimers();
-    const root = join(paths.scratch("worktree", process.cwd()), "auto-reload-tests");
+    const root = join(process.cwd(), ".spider", "scratch", "auto-reload-tests");
     mkdirSync(root, { recursive: true });
     const directory = mkdtempSync(join(realpathSync(root), "box-"));
     const activations: Array<ReturnType<typeof fixtureHarness>> = [];
     onTestFinished(async () => {
-      for (const activation of activations) await activation.emit("session_shutdown", { reason: "quit" });
+      for (const active of activations) await active.emit("session_shutdown", { reason: "quit" });
       vi.useRealTimers();
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });
@@ -1146,71 +1145,156 @@ describe("box automatic reload", () => {
     box.install("b", banner(updated));
     box.install("c", banner(updated));
     box.activate("a");
-    const activation = (id: "a" | "b" | "c") => {
-      const harness = fixtureHarness(directory, id === "a" ? initial : updated, "?build=fixture", () => false, box.bundle(id));
+    const loadedA = () => {
+      const harness = fixtureHarness(directory, initial, "?build=fixture", () => false, box.bundle("a"));
       activations.push(harness);
       return harness;
     };
-    return { ...box, ancestor, old: activation("a"), activation };
+    return { ...box, ancestor, old: loadedA(), loadedA };
   }
   const poll = (count = 1) => vi.advanceTimersByTimeAsync(count * 30_000);
+  const restart = "Spider update ready. Restart required.";
+  const unverified = "Could not verify the installed Spider release.";
+  const pending = (harness: ReturnType<typeof fixtureHarness>) => harness.registration.pendingBoxUpdate();
+  function noReload(harness: ReturnType<typeof fixtureHarness>) {
+    expect(harness.sent).toEqual([]);
+    expect(harness.reload).not.toHaveBeenCalled();
+  }
 
-  it("confirms a remote switch twice and waits until Pi becomes idle", async () => {
-    const { old, activate } = setup();
+  it.each(["idle", "busy"] as const)("notices a verified target once without reloading: %s", async owner => {
+    const box = setup(), { old } = box;
+    old.state.streaming = owner === "busy";
     await old.emit("session_start", { reason: "startup" });
-    activate("b");
+    box.activate("b");
     await poll();
-    expect(old.sent).toEqual([]);
-    old.state.streaming = true;
+    expect(old.notify).not.toHaveBeenCalled();
+    expect(pending(old)).toBeUndefined();
     await poll();
-    expect(old.sent).toEqual([]);
+    noReload(old);
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    expect(pending(old)).toEqual({ release: box.release("b"), digest: "b".repeat(64), identity: updated, key: expect.any(String) });
     old.state.streaming = false;
-    await poll();
-    expect(old.reload).toHaveBeenCalledOnce();
-  });
-
-  it("confirms the release path twice even when replacement bundles have the same build", async () => {
-    const { old, activate } = setup();
-    await old.emit("session_start", { reason: "startup" });
-    activate("b");
-    await poll();
-    activate("c");
-    await poll();
-    expect(old.sent).toEqual([]);
-    await poll();
-    expect(old.reload).toHaveBeenCalledOnce();
-  });
-
-  it("does not fall back to polling the loaded box bundle when the pointer is missing", async () => {
-    const { old, pointer, install, activate } = setup();
-    await old.emit("session_start", { reason: "startup" });
-    unlinkSync(pointer);
-    install("a", banner(newer));
-    await poll(3);
-    expect(old.sent).toEqual([]);
-    activate("b");
     await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
+    expect(old.notify).toHaveBeenCalledTimes(1);
+    noReload(old);
   });
 
-  it.each(["disabled", "rpc"] as const)("does not reload when %s, then observes the switch when eligible", async gate => {
-    const { old, activate } = setup();
+  it("confirms a different archive or build generation even if its SHA stays the same", async () => {
+    const box = setup(), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll();
+    box.activate("c");
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    expect(old.notify).not.toHaveBeenCalled();
+    await poll();
+    const c = pending(old);
+    expect(c).toMatchObject({ release: box.release("c"), digest: "c".repeat(64), identity: updated });
+    box.activate("b");
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    await poll();
+    expect(pending(old)).toMatchObject({ release: box.release("b"), digest: "b".repeat(64), identity: updated });
+    expect(pending(old)?.key).not.toBe(c?.key);
+    const b = pending(old);
+    const rebuilt = { ...updated, builtAt: newer.builtAt };
+    box.install("b", banner(rebuilt));
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    await poll();
+    expect(pending(old)?.identity).toEqual(rebuilt);
+    expect(pending(old)?.key).not.toBe(b?.key);
+    expect(old.notify.mock.calls).toEqual(Array(3).fill([restart, "info"]));
+    noReload(old);
+  });
+
+  it.each(["pointer", "shim", "stamp", "bundle"] as const)("clears pending on rollback or incoherence: %s", async changed => {
+    const box = setup(), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    const observed = pending(old);
+    expect(observed?.release).toBe(box.release("b"));
+    if (changed === "pointer") box.writePointer("c");
+    else if (changed === "shim") box.writeShim("c");
+    else if (changed === "stamp") publishFile(box.ready("b"), banner(initial));
+    else publishFile(box.bundle("b"), banner(newer));
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    box.install("b", banner(updated));
+    box.activate("b");
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    await poll();
+    expect(pending(old)).toEqual(observed);
+    expect(old.notify).toHaveBeenCalledTimes(1);
+    box.activate("a");
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    box.activate("b");
+    await poll(2);
+    expect(pending(old)).toEqual(observed);
+    expect(old.notify.mock.calls).toEqual([[restart, "info"], [restart, "info"]]);
+    noReload(old);
+  });
+
+  it.each(["enabled", "admitted"] as const)("clears pending box evidence when %s is false", async gate => {
+    const box = setup(), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    old.state[gate] = false;
+    await poll(3);
+    expect(pending(old)).toBeUndefined();
+    old.state[gate] = true;
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    await poll();
+    expect(pending(old)?.release).toBe(box.release("b"));
+    expect(old.notify).toHaveBeenCalledTimes(1);
+    noReload(old);
+  });
+
+  it("does not repeat a pending notice when A rebinds without a verified rollback", async () => {
+    const box = setup(), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    await old.emit("session_shutdown", { reason: "reload" });
+    expect(pending(old)).toBeUndefined();
+    const rebound = box.loadedA();
+    await rebound.emit("session_start", { reason: "reload" });
+    await poll(2);
+    expect(pending(rebound)?.release).toBe(box.release("b"));
+    expect(rebound.notify).not.toHaveBeenCalled();
+    noReload(old);
+    noReload(rebound);
+  });
+
+  it.each(["disabled", "rpc"] as const)("does not detect a box switch while %s", async gate => {
+    const box = setup(), { old } = box;
     if (gate === "disabled") old.state.enabled = false;
     else old.state.mode = "rpc";
     await old.emit("session_start", { reason: "startup" });
-    activate("b");
+    box.activate("b");
     await poll(3);
-    expect(old.sent).toEqual([]);
+    expect(pending(old)).toBeUndefined();
+    expect(old.notify).not.toHaveBeenCalled();
     old.state.enabled = true;
     old.state.mode = "tui";
     await old.emit("session_start", { reason: "startup" });
     await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    noReload(old);
   });
 
   it.each([
     "missing pointer", "malformed pointer", "oversized pointer", "public pointer", "relative path", "noncanonical path",
-    "wrong prefix", "linked pointer", "linked release", "missing stamp", "wrong stamp", "old shim", "public shim",
+    "wrong prefix", "linked pointer", "linked release", "missing stamp", "wrong stamp", "incomplete stamp", "old shim", "public shim",
     "hard-linked bundle", "writable bundle", "writable stamp", "writable ancestor", "fifo pointer", "oversized shim",
   ] as const)("requires two valid observations after rejecting: %s", async failure => {
     const box = setup(failure === "writable ancestor");
@@ -1218,7 +1302,7 @@ describe("box automatic reload", () => {
     await old.emit("session_start", { reason: "startup" });
     activate("b");
     await poll();
-    const stamp = `${bundle("b")}.ready`;
+    const stamp = box.ready("b");
     switch (failure) {
       case "missing pointer": unlinkSync(pointer); break;
       case "malformed pointer": publishFile(pointer, "{broken"); break;
@@ -1236,18 +1320,17 @@ describe("box automatic reload", () => {
         publishFile(pointer, JSON.stringify(outside));
         break;
       }
-      case "linked pointer": {
+      case "linked pointer":
         renameSync(pointer, `${pointer}.real`);
         symlinkSync(`${pointer}.real`, pointer);
         break;
-      }
-      case "linked release": {
+      case "linked release":
         renameSync(release("b"), `${release("b")}.real`);
         symlinkSync(`${release("b")}.real`, release("b"));
         break;
-      }
       case "missing stamp": unlinkSync(stamp); break;
       case "wrong stamp": publishFile(stamp, banner(initial)); break;
+      case "incomplete stamp": publishFile(stamp, banner(updated).trimEnd()); break;
       case "old shim": writeShim("a"); break;
       case "public shim": publishBoxShim(shim, bundle("b"), 0o644); break;
       case "hard-linked bundle": linkSync(bundle("b"), `${bundle("b")}.link`); break;
@@ -1258,12 +1341,13 @@ describe("box automatic reload", () => {
         unlinkSync(pointer);
         execFileSync("mkfifo", [pointer]);
         chmodSync(pointer, 0o600);
-        // The regular-file check overlaps with the empty read.
         break;
       case "oversized shim": publishFile(shim, readFileSync(shim, "utf8") + "\n" + " ".repeat(65_536)); break;
     }
     await poll(2);
-    expect(old.sent).toEqual([]);
+    expect(pending(old)).toBeUndefined();
+    expect(old.notify).not.toHaveBeenCalled();
+    noReload(old);
     if (failure === "linked release") {
       unlinkSync(release("b"));
       renameSync(`${release("b")}.real`, release("b"));
@@ -1274,226 +1358,87 @@ describe("box automatic reload", () => {
     publishFile(stamp, banner(updated));
     activate("b");
     await poll();
-    expect(old.sent).toEqual([]);
-    await poll();
-    expect(old.reload).toHaveBeenCalledOnce();
-  });
-
-  it.each(["pointer", "shim", "stamp"] as const)("rechecks the %s after queuing, then reloads the replacement", async changed => {
-    const box = setup(), { old } = box;
-    const replacement = box.activation("c");
-    old.state.dispatch = false;
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b");
-    await poll(2);
-    expect(old.sent).toHaveLength(1);
-    if (changed === "pointer") box.writePointer("c");
-    else if (changed === "shim") box.writeShim("c");
-    else publishFile(`${box.bundle("b")}.ready`, banner(initial));
-    await old.dispatchQueued();
-    expect(old.reload).not.toHaveBeenCalled();
-    box.activate("c");
-    old.reload.mockImplementationOnce(async () => {
-      await old.emit("session_shutdown", { reason: "reload" });
-      await replacement.emit("session_start", { reason: "reload" });
-    });
-    old.state.dispatch = true;
-    await poll();
-    expect(old.sent).toHaveLength(1);
-    await poll(4);
-    expect(old.reload).toHaveBeenCalledOnce();
-    expect(replacement.notify).toHaveBeenCalledExactlyOnceWith("Spider updated to bbbbbbb.", "info");
-    expect(replacement.reload).not.toHaveBeenCalled();
-    expect(old.listeners.size).toBe(0);
-    expect(replacement.listeners.size).toBe(1);
-  });
-
-  it("retries a target after the shim rolls back during reload", async () => {
-    const box = setup(), { old } = box;
-    const stillOld = box.activation("a");
-    old.reload.mockImplementationOnce(async () => {
-      box.writeShim("a");
-      await stillOld.emit("session_start", { reason: "reload" });
-    });
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b");
-    await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
-    box.activate("b");
-    await poll(2);
-    expect(stillOld.reload).toHaveBeenCalledOnce();
-  });
-
-  it.each(["missing", "malformed"] as const)("keeps a target blocked when the shim is %s during reload", async failure => {
-    const box = setup(), { old } = box;
-    const stillOld = box.activation("a");
-    old.reload.mockImplementationOnce(async () => {
-      if (failure === "missing") unlinkSync(box.shim);
-      else publishFile(box.shim, "invalid shim");
-      await stillOld.emit("session_start", { reason: "reload" });
-    });
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b");
-    await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
-    box.activate("b");
-    await poll(2);
-    expect(stillOld.reload).not.toHaveBeenCalled();
-  });
-
-  it("retries when the old release loads while the shim still points to the target", async () => {
-    const box = setup(), { old } = box;
-    const restored = box.activation("a"), updated = box.activation("b");
-    old.reload.mockImplementationOnce(async () => {
-      await old.emit("session_shutdown", { reason: "reload" });
-      await restored.emit("session_start", { reason: "reload" });
-    });
-    restored.reload.mockImplementationOnce(async () => {
-      await restored.emit("session_shutdown", { reason: "reload" });
-      await updated.emit("session_start", { reason: "reload" });
-    });
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b"); await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
-    expect(restored.notify).not.toHaveBeenCalled();
-    box.activate("b"); await poll(2);
-    expect(restored.reload).toHaveBeenCalledOnce();
-    expect(updated.notify).toHaveBeenCalledExactlyOnceWith("Spider updated to bbbbbbb.", "info");
-    await poll(4);
-    expect(updated.reload).not.toHaveBeenCalled();
-  });
-
-  it("does not loop when the same release rolls back twice during reload", async () => {
-    const box = setup(), { old } = box;
-    const first = box.activation("a"), second = box.activation("a");
-    old.reload.mockImplementationOnce(async () => {
-      box.activate("a");
-      await old.emit("session_shutdown", { reason: "reload" });
-      await first.emit("session_start", { reason: "reload" });
-    });
-    first.reload.mockImplementationOnce(async () => {
-      box.activate("a");
-      await first.emit("session_shutdown", { reason: "reload" });
-      await second.emit("session_start", { reason: "reload" });
-    });
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b"); await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
-    box.activate("b"); await poll(2);
-    expect(first.reload).toHaveBeenCalledOnce();
-    box.activate("b"); await poll(6);
-    expect(second.sent).toEqual([]);
-    expect(second.reload).not.toHaveBeenCalled();
-  });
-
-  it("does not loop when the loader alternates other releases instead of the target", async () => {
-    const box = setup(), { old } = box;
-    const wrong = box.activation("c"), again = box.activation("a");
-    old.reload.mockImplementationOnce(async () => {
-      await old.emit("session_shutdown", { reason: "reload" });
-      await wrong.emit("session_start", { reason: "reload" });
-    });
-    wrong.reload.mockImplementationOnce(async () => {
-      await wrong.emit("session_shutdown", { reason: "reload" });
-      await again.emit("session_start", { reason: "reload" });
-    });
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b"); await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
-    await poll(2);
-    expect(wrong.reload).toHaveBeenCalledOnce();
-    await poll(4);
-    expect(again.sent).toEqual([]);
-    expect(again.reload).not.toHaveBeenCalled();
-  });
-
-  it("keeps an exhausted target blocked across a manual rollback without blocking another target", async () => {
-    const box = setup(), { old } = box;
-    const first = box.activation("a"), second = box.activation("a"), manual = box.activation("a");
-    old.reload.mockImplementationOnce(async () => {
-      box.activate("a");
-      await old.emit("session_shutdown", { reason: "reload" });
-      await first.emit("session_start", { reason: "reload" });
-    });
-    first.reload.mockImplementationOnce(async () => {
-      box.activate("a");
-      await first.emit("session_shutdown", { reason: "reload" });
-      await second.emit("session_start", { reason: "reload" });
-    });
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b"); await poll(2);
-    box.activate("b"); await poll(2);
-    expect(first.reload).toHaveBeenCalledOnce();
-    await second.emit("session_shutdown", { reason: "reload" });
-    await manual.emit("session_start", { reason: "reload" });
-    box.activate("b"); await poll(3);
-    expect(manual.sent).toEqual([]);
-    box.activate("c"); await poll(2);
-    expect(manual.reload).toHaveBeenCalledOnce();
-  });
-
-  it("allows a fresh retry after successful switches away and back", async () => {
-    const box = setup(), { old } = box;
-    const firstOld = box.activation("a"), firstUpdated = box.activation("b");
-    const secondOld = box.activation("a"), retryOld = box.activation("a"), secondUpdated = box.activation("b");
-    old.reload.mockImplementationOnce(async () => {
-      await old.emit("session_shutdown", { reason: "reload" });
-      await firstOld.emit("session_start", { reason: "reload" });
-    });
-    firstOld.reload.mockImplementationOnce(async () => {
-      await firstOld.emit("session_shutdown", { reason: "reload" });
-      await firstUpdated.emit("session_start", { reason: "reload" });
-    });
-    firstUpdated.reload.mockImplementationOnce(async () => {
-      await firstUpdated.emit("session_shutdown", { reason: "reload" });
-      await secondOld.emit("session_start", { reason: "reload" });
-    });
-    secondOld.reload.mockImplementationOnce(async () => {
-      await secondOld.emit("session_shutdown", { reason: "reload" });
-      await retryOld.emit("session_start", { reason: "reload" });
-    });
-    retryOld.reload.mockImplementationOnce(async () => {
-      await retryOld.emit("session_shutdown", { reason: "reload" });
-      await secondUpdated.emit("session_start", { reason: "reload" });
-    });
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b"); await poll(4);
-    expect(firstUpdated.notify).toHaveBeenCalledOnce();
-    box.activate("a"); await poll(2);
-    expect(secondOld.notify).toHaveBeenCalledOnce();
-    box.activate("b"); await poll(4);
-    expect(retryOld.reload).toHaveBeenCalledOnce();
-    expect(secondUpdated.notify).toHaveBeenCalledOnce();
-  });
-
-  it("clears a failed command's attempt after a validated manual rollback", async () => {
-    const box = setup(), { old } = box;
-    const stillOld = box.activation("a");
-    old.reload.mockRejectedValueOnce(new Error("reload failed"));
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b"); await poll(2);
-    expect(old.reload).toHaveBeenCalledOnce();
-    box.writeShim("a");
-    await old.emit("session_shutdown", { reason: "reload" });
-    await stillOld.emit("session_start", { reason: "reload" });
-    box.activate("b"); await poll(2);
-    expect(stillOld.reload).toHaveBeenCalledOnce();
-  });
-
-  it("suppresses a failed target across reloads without suppressing a different release with the same build", async () => {
-    const box = setup(), { old } = box;
-    old.reload.mockRejectedValueOnce(new Error("reload failed"));
-    await old.emit("session_start", { reason: "startup" });
-    box.activate("b");
-    await poll(4);
-    expect(old.reload).toHaveBeenCalledOnce();
+    expect(pending(old)).toBeUndefined();
     expect(old.notify).not.toHaveBeenCalled();
-    const stillOld = box.activation("a");
-    await stillOld.emit("session_start", { reason: "reload" });
-    await poll(4);
-    expect(stillOld.sent).toEqual([]);
+    await poll();
+    expect(pending(old)?.release).toBe(release("b"));
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    noReload(old);
+  });
+
+  it("requires two fresh polls when a manual observation sees another target", async () => {
+    const box = setup(), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll();
     box.activate("c");
-    await poll(2);
-    expect(stillOld.reload).toHaveBeenCalledOnce();
+    await old.commands.get("spider-reload")!.handler("", old.context);
+    expect(pending(old)?.release).toBe(box.release("c"));
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    box.activate("b");
+    await poll();
+    expect(pending(old)).toBeUndefined();
+    expect(old.notify).toHaveBeenCalledTimes(1);
+    await poll();
+    expect(pending(old)?.release).toBe(box.release("b"));
+    expect(old.notify.mock.calls).toEqual([[restart, "info"], [restart, "info"]]);
+    noReload(old);
+  });
+
+  it("spider-reload checks the release again after testing idleness", async () => {
+    const box = setup(), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    old.context.isIdle = () => { box.activate("b"); return true; };
+    await old.commands.get("spider-reload")!.handler("", old.context);
+    expect(pending(old)?.release).toBe(box.release("b"));
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    noReload(old);
+  });
+
+  it("spider-reload reloads only a verified same release", async () => {
+    const box = setup(), { old } = box;
+    const command = (args = "") => old.commands.get("spider-reload")!.handler(args, old.context);
+    old.state.enabled = false;
+    old.state.streaming = true;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await command("--spider-auto=stale");
+    expect(old.notify).not.toHaveBeenCalled();
+    await command();
+    expect(old.notify).toHaveBeenLastCalledWith(restart, "info");
+    expect(pending(old)?.release).toBe(box.release("b"));
+    noReload(old);
+    box.writePointer("a");
+    await command();
+    expect(old.notify).toHaveBeenLastCalledWith(unverified, "warning");
+    expect(pending(old)).toBeUndefined();
+    noReload(old);
+
+    box.install("a", banner(newer));
+    box.activate("a");
+    old.state.streaming = false;
+    await command();
+    expect(old.notify).toHaveBeenLastCalledWith(unverified, "warning");
+    noReload(old);
+
+    box.install("a", banner(initial));
+    old.state.streaming = true;
+    await command();
+    expect(old.notify).toHaveBeenLastCalledWith("Wait for the session to become idle before reloading.", "info");
+    noReload(old);
+    old.state.streaming = false;
+    old.state.admitted = false;
+    await command();
+    noReload(old);
+    old.state.admitted = true;
+    const notices = old.notify.mock.calls.length;
+    await command("--spider-auto=stale");
+    expect(old.notify).toHaveBeenCalledTimes(notices);
+    noReload(old);
+    await command();
+    expect(old.reload).toHaveBeenCalledOnce();
+    expect(old.sent).toEqual([]);
+    expect(old.notify).toHaveBeenCalledTimes(notices);
+    expect(pending(old)).toBeUndefined();
   });
 });

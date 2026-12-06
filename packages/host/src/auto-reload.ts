@@ -29,7 +29,7 @@ function readBuild(url: string, box = false): BuildIdentity | null {
     while (used < line.length && readSync(fd, line, used, 1, null) === 1) {
       if (line[used++] === 10) break;
     }
-    if (used === line.length && line[used - 1] !== 10) return null;
+    if ((box || used === line.length) && line[used - 1] !== 10) return null;
     return parseBuildId(line.toString("utf8", 0, used));
   } finally {
     closeSync(fd);
@@ -50,11 +50,15 @@ function readReadyBuild(url: string, box = false): BuildIdentity | null {
 
 type BoxBundle = { file: string; prefix: string };
 type ReloadTarget = { key: string; identity: BuildIdentity };
+export type PendingBoxUpdate = Readonly<{ release: string; digest: string; key: string; identity: Readonly<BuildIdentity> }>;
+type BoxObservation = { kind: "same" } | { kind: "different"; target: PendingBoxUpdate } | { kind: "unverified" };
+const restartNotice = "Spider update ready. Restart required.";
 
-function releasePrefix(release: string): string | undefined {
+function releaseLayout(release: string): { prefix: string; digest: string } | undefined {
   if (!isAbsolute(release) || resolve(release) !== release) return;
   // Provision installs each archive under its SHA-256, inside one npm prefix.
-  return /^(\/.+)\/spider-releases\/[a-f0-9]{64}\/node_modules\/@guru-irl\/spider$/.exec(release)?.[1];
+  const match = /^(\/.+)\/spider-releases\/([a-f0-9]{64})\/node_modules\/@guru-irl\/spider$/.exec(release);
+  if (match) return { prefix: match[1], digest: match[2] };
 }
 
 function loadedBoxBundle(url: string): BoxBundle | undefined {
@@ -62,7 +66,7 @@ function loadedBoxBundle(url: string): BoxBundle | undefined {
   if (parsed.protocol !== "file:") return;
   const file = fileURLToPath(parsed);
   const release = dirname(dirname(file));
-  const prefix = releasePrefix(release);
+  const prefix = releaseLayout(release)?.prefix;
   if (prefix && file === join(release, "dist", "extension.js")) return { file, prefix };
 }
 
@@ -128,20 +132,28 @@ function readBoxShim(loaded: BoxBundle): string | undefined {
   const file: unknown = JSON.parse(declarations[0].slice("  const bundle = ".length, -1));
   if (typeof file !== "string" || declarations[0] !== `  const bundle = ${JSON.stringify(file)};`) return;
   const release = dirname(dirname(file));
-  if (releasePrefix(release) !== loaded.prefix || file !== join(release, "dist", "extension.js")) return;
+  if (releaseLayout(release)?.prefix !== loaded.prefix || file !== join(release, "dist", "extension.js")) return;
   return file;
 }
 
-function readBoxTarget(loaded: BoxBundle): ReloadTarget | undefined {
-  const pointer = readBoxText(join(paths.globalRoot, "roam", "active-release.json"), 4096);
-  if (pointer === undefined) return;
-  const release: unknown = JSON.parse(pointer);
-  if (typeof release !== "string" || releasePrefix(release) !== loaded.prefix) return;
-  const file = join(release, "dist", "extension.js");
-  if (file === loaded.file || !boxDirectory(dirname(file))) return;
-  if (readBoxShim(loaded) !== file) return;
-  const identity = readReadyBuild(pathToFileURL(file).href, true);
-  if (identity) return { key: boxKey(file, identity), identity };
+function readBoxObservation(loaded: BoxBundle, loadedKey: string): BoxObservation {
+  const unverified = { kind: "unverified" } as const;
+  try {
+    const pointerFile = join(paths.globalRoot, "roam", "active-release.json");
+    const pointer = readBoxText(pointerFile, 4096);
+    if (pointer === undefined) return unverified;
+    const release: unknown = JSON.parse(pointer);
+    if (typeof release !== "string") return unverified;
+    const layout = releaseLayout(release);
+    if (layout?.prefix !== loaded.prefix) return unverified;
+    const file = join(release, "dist", "extension.js");
+    if (!boxDirectory(dirname(file)) || readBoxShim(loaded) !== file) return unverified;
+    const identity = readReadyBuild(pathToFileURL(file).href, true);
+    if (!identity || readBoxShim(loaded) !== file || readBoxText(pointerFile, 4096) !== pointer) return unverified;
+    const key = boxKey(file, identity);
+    if (file === loaded.file) return key === loadedKey ? { kind: "same" } : unverified;
+    return { kind: "different", target: Object.freeze({ release, digest: layout.digest, key, identity: Object.freeze(identity) }) };
+  } catch { return unverified; }
 }
 
 type BashBaseline =
@@ -158,8 +170,9 @@ export function registerAutoReload(
   wouldInterrupt: (sessionId: string) => boolean,
   busy: () => boolean = () => false,
   interactive: InteractiveReloadActivity = { busy, commandActive: busy, overlayActive: () => false },
-): { isAutomaticReload: () => boolean; activity: ReloadActivity } {
+): { isAutomaticReload: () => boolean; activity: ReloadActivity; pendingBoxUpdate: () => PendingBoxUpdate | undefined } {
   let automaticReload = false;
+  let pendingBox: PendingBoxUpdate | undefined;
   let promptDepth = 0;
   let pendingBash: PendingBash[] = [];
   const consumedBashResults = new Set<string>();
@@ -215,7 +228,7 @@ export function registerAutoReload(
     }
     return pending.length > 0;
   };
-  const activation = { isAutomaticReload: () => automaticReload, activity: {
+  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => pendingBox, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
@@ -228,14 +241,15 @@ export function registerAutoReload(
     attempted: Set<string>;
     notice?: ReloadTarget;
     active?: { stop: () => void };
-    box?: { loadedFile: string; attempted: Set<string>; retried?: Set<string> };
+    boxNotices?: { loadedKey: string; announced: Set<string> };
   };
   const box = loadedBoxBundle(bundle.url);
-  const boxState = box ? (shared.box ??= { loadedFile: box.file, attempted: new Set<string>() }) : undefined;
-  const attempted = boxState?.attempted ?? shared.attempted;
+  const { attempted } = shared;
   const loadedKey = box ? boxKey(box.file, bundle.identity) : buildKey(bundle.identity);
+  // A rebind of A is not evidence that the installation rolled back to A.
+  if (box && shared.boxNotices?.loadedKey !== loadedKey) shared.boxNotices = { loadedKey, announced: new Set() };
+  const announced = box ? shared.boxNotices?.announced : undefined;
   const readTarget = (): ReloadTarget | undefined => {
-    if (box) return readBoxTarget(box);
     const identity = readReadyBuild(bundle.url);
     if (!identity) return;
     const key = buildKey(identity);
@@ -249,18 +263,33 @@ export function registerAutoReload(
   const activity = () => { lastActivity = Date.now(); };
   const eligible = (ctx: ExtensionContext) =>
     ctx.mode === "tui" && ctx.hasUI && process.env.PI_SUBAGENT_CHILD !== "1";
-  const ready = (ctx: ExtensionContext, requireQuiet = true) => {
+  const eligibleAdmission = () => {
+    try { return admitted(); } catch { return false; }
+  };
+  const ready = (ctx: ExtensionContext, requireQuiet = true, requireEnabled = true) => {
     try {
       // Pi's isIdle() is false while streaming or compacting.
       return eligible(ctx) && ctx.isIdle() && !ctx.hasPendingMessages() && promptDepth === 0 && !inspectBash(ctx, true) &&
         !ctx.ui.getEditorText().trim() && (!requireQuiet || Date.now() - lastActivity >= 20_000) &&
-        admitted() && enabled(ctx.cwd) && !busy() && !wouldInterrupt(ctx.sessionManager.getSessionId());
+        eligibleAdmission() && (!requireEnabled || enabled(ctx.cwd)) && !busy() && !wouldInterrupt(ctx.sessionManager.getSessionId());
     } catch { return false; }
+  };
+  const clearBoxObservation = (verifiedRollback = false) => {
+    previous = undefined;
+    pendingBox = undefined;
+    if (verifiedRollback) announced?.clear();
+  };
+  const reportBoxUpdate = (ctx: ExtensionContext, target: PendingBoxUpdate, manual = false) => {
+    pendingBox = target;
+    if (manual || !announced?.has(target.key)) {
+      announced?.add(target.key);
+      ctx.ui.notify(restartNotice, "info");
+    }
   };
   const stop = () => {
     clearInterval(timer); timer = undefined;
     stopInput?.(); stopInput = undefined;
-    previous = undefined;
+    clearBoxObservation();
     pending = undefined;
     promptDepth = 0;
     pendingBash.length = 0;
@@ -272,6 +301,32 @@ export function registerAutoReload(
     description: "Reload spider when the session is idle",
     handler: async (args, ctx) => {
       const internal = args.trim().startsWith(AUTO_RELOAD_ARG);
+      if (box) {
+        if (internal) return;
+        let observation = readBoxObservation(box, loadedKey);
+        if (observation.kind === "same") {
+          clearBoxObservation(true);
+          if (!ready(ctx, false, false)) {
+            if (ctx.hasUI) ctx.ui.notify("Wait for the session to become idle before reloading.", "info");
+            return;
+          }
+          // The release can change on disk while Pi checks that the session is idle.
+          observation = readBoxObservation(box, loadedKey);
+        }
+        if (observation.kind === "same") await ctx.reload();
+        else if (observation.kind === "different") {
+          if (previous !== observation.target.key) previous = undefined;
+          if (eligible(ctx) && eligibleAdmission()) reportBoxUpdate(ctx, observation.target, true);
+          else {
+            clearBoxObservation();
+            if (ctx.hasUI) ctx.ui.notify(restartNotice, "info");
+          }
+        } else {
+          clearBoxObservation();
+          if (ctx.hasUI) ctx.ui.notify("Could not verify the installed Spider release.", "warning");
+        }
+        return;
+      }
       const target = internal ? pending : undefined;
       // A manual command must not consume a queued automatic attempt. Stale
       // internal messages are never treated as manual reloads.
@@ -328,34 +383,9 @@ export function registerAutoReload(
     stop();
     shared.active?.stop();
     activity();
-    // A different file is not proof of success when the automatic target was missed.
-    const failedTarget = event.reason === "reload" && shared.notice !== undefined && loadedKey !== shared.notice.key;
-    if (box && boxState && boxState.loadedFile !== box.file) {
-      boxState.loadedFile = box.file;
-      if (!failedTarget) { attempted.clear(); boxState.retried?.clear(); }
-    } else if (box && boxState && event.reason === "reload" && !failedTarget) {
-      try {
-        const declared = readBoxShim(box);
-        if (declared !== undefined) {
-          for (const key of attempted) {
-            const [file] = JSON.parse(key) as [string, string];
-            if (file !== declared && !boxState.retried?.has(key)) attempted.delete(key);
-          }
-        }
-      } catch { /* Leave attempts blocked when the shim cannot be validated. */ }
-    }
-    if (event.reason === "reload" && shared.notice) {
+    if (!box && event.reason === "reload" && shared.notice) {
       const notice = shared.notice;
       shared.notice = undefined;
-      if (box && boxState && failedTarget && attempted.has(notice.key) && !boxState.retried?.has(notice.key)) {
-        try {
-          // Do not reopen an attempt if the shim cannot be validated.
-          if (readBoxShim(box) !== undefined) {
-            (boxState.retried ??= new Set<string>()).add(notice.key);
-            attempted.delete(notice.key);
-          }
-        } catch { /* Leave attempts blocked when the shim cannot be validated. */ }
-      }
       if (eligible(ctx) && loadedKey === notice.key) {
         ctx.ui.notify(`Spider updated to ${notice.identity.sha.slice(0, 7)}.`, "info");
       }
@@ -363,10 +393,20 @@ export function registerAutoReload(
     // A direct or old-shim import cannot replace its cached module on reload.
     if (!eligible(ctx) || !new URL(bundle.url).searchParams.get("build")) return;
     shared.active = owner;
-    stopInput = ctx.ui.onTerminalInput?.(() => { activity(); return undefined; });
+    if (!box) stopInput = ctx.ui.onTerminalInput?.(() => { activity(); return undefined; });
     timer = setInterval(() => {
       try {
-        if (!admitted() || !enabled(ctx.cwd)) { previous = undefined; return; }
+        if (!eligibleAdmission() || !enabled(ctx.cwd)) { clearBoxObservation(); return; }
+        if (box) {
+          const observation = readBoxObservation(box, loadedKey);
+          if (observation.kind !== "different") { clearBoxObservation(observation.kind === "same"); return; }
+          const { target } = observation;
+          if (pendingBox?.key !== target.key) pendingBox = undefined;
+          const confirmed = target.key === previous;
+          previous = target.key;
+          if (confirmed) reportBoxUpdate(ctx, target);
+          return;
+        }
         const target = readTarget();
         if (!target) { previous = undefined; return; }
         const { key } = target;
@@ -377,7 +417,7 @@ export function registerAutoReload(
           try { pi.sendUserMessage(`/spider-reload ${AUTO_RELOAD_ARG}${pending.token}`, { expandPromptTemplates: true }); }
           catch { pending = undefined; }
         }
-      } catch { previous = undefined; }
+      } catch { clearBoxObservation(); }
     }, 30_000).unref();
   });
   pi.on("session_shutdown", stop);

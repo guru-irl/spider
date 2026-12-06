@@ -582,6 +582,7 @@ export default class SpiderPanel extends View {
   /** The status mark of a run, by state; colour only for failure. */
   runMark(status) {
     const t = theme();
+    if (status === 'waiting') return div().w(12).flex_none().font_family(this.mono()).text_color(t.dim).tooltip('Waiting').child('?');
     const icon = { running: 'spinner', queued: 'clock', paused: 'clock', done: 'check', failed: 'x', cancelled: 'minus' }[status] ?? 'square';
     return svg(`mods/spider-chrome/${icon}.svg`).size(12).flex_none().text_color(status === 'failed' ? t.ansi1 ?? DANGER : t.dim).tooltip(status);
   }

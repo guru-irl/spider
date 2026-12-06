@@ -158,7 +158,7 @@
       {
         "id": "deferred-chips",
         "anchor": "    const color = t[a.status] ?? t.dim;",
-        "replacement": "    const color = t[a.status] ?? t.dim;\n    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);"
+        "replacement": "    const color = t[a.status] ?? t.dim;\n    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);"
       },
       {
         "id": "feed-host-imports",
@@ -741,7 +741,7 @@
           {
             "id": "deferred-chips",
             "anchor": "    const color = t[a.status] ?? t.dim;",
-            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
             "file": "main.js"
           }
         ],
@@ -964,7 +964,7 @@
           {
             "id": "deferred-chips",
             "anchor": "    const color = t[a.status] ?? t.dim;",
-            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
             "file": "main.js"
           },
           {
@@ -1377,8 +1377,8 @@
           },
           {
             "id": "a-agents-unreachable-icon",
-            "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "anchor": "    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
             "file": "main.js"
           },
           {
@@ -1969,7 +1969,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "031e46125f4f6dbb3112920a32e28aa0df1a0e016eef97b7dbcec30ea9eefe0c",
+        "agents/main.js": "bcc9407e7930a572c13cd43c48d80ef1e220f350dc4c790e43d20799d4f76d27",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "8ab6f9d69afbf6e753ecb76759f91c4a8efd2dacf11cc63c578fd12f07b39f5e",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -2313,7 +2313,7 @@
           {
             "id": "deferred-chips",
             "anchor": "    const color = t[a.status] ?? t.dim;",
-            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
             "file": "main.js"
           }
         ],
@@ -2583,7 +2583,7 @@
           {
             "id": "deferred-chips",
             "anchor": "    const color = t[a.status] ?? t.dim;",
-            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
             "file": "main.js"
           },
           {
@@ -3002,8 +3002,8 @@
           },
           {
             "id": "a-agents-unreachable-icon",
-            "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "anchor": "    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
             "file": "main.js"
           },
           {
@@ -3618,7 +3618,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "7315591f7fe852230daae20f2b2e3f2e75cfaaa4415dd96b68648e514880f8f8",
+        "agents/main.js": "466a65187176292690f7f579479ad7cce09eca25c074fb20b2131c739ae6aa6c",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "0b2864cb7a4e29226a0160931b1a28e60d17b7ac16b1c0c2e1ef13a763968ce8",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -3974,7 +3974,7 @@
           {
             "id": "deferred-chips",
             "anchor": "    const color = t[a.status] ?? t.dim;",
-            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
             "file": "main.js"
           }
         ],
@@ -4246,7 +4246,7 @@
           {
             "id": "deferred-chips",
             "anchor": "    const color = t[a.status] ?? t.dim;",
-            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+            "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
             "file": "main.js"
           },
           {
@@ -4665,8 +4665,8 @@
           },
           {
             "id": "a-agents-unreachable-icon",
-            "anchor": "    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
-            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "anchor": "    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
+            "replacement": "    if (a.status === \"unreachable\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).tooltip(\"Unreachable\").accessibility_label(\"Unreachable\").child(\"\\uE3E3\");\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];",
             "file": "main.js"
           },
           {
@@ -5287,7 +5287,7 @@
         }
       ],
       "outputHashes": {
-        "agents/main.js": "ebee468b49725048d05df6de27ed03fbb4e471da048ade2818c78179c374908b",
+        "agents/main.js": "ddfdb407c6953cd9e8b8be9b75fe52fe6004de2be07a9cc11175eb642039f22d",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "7afbfbce44a7b562862e1a063e04d5c5566d30bae0fbefb2645b81bad999daf7",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

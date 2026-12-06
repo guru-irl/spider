@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 import type { DashboardQueryContext, DashboardReader } from "../dashboard-contract.js";
+import { ingestOnce } from "../ingest.js";
 import type { UsageCollector } from "../protocol.js";
 import { readIngestionStatus, queryStatusV4 } from "../ingestion-status.js";
 import { readSourceErrorDiagnostics, sourceErrorCode, sourceErrorLabel } from "../source-error-diagnostics.js";
@@ -121,4 +122,14 @@ it("diagnostic-only import rows count as errors but not tracked files", () => {
     { path: "synthetic/missing.jsonl", code: "ENOENT" },
   ] }));
   expect(readIngestionStatus(context())).toMatchObject({ filesTracked: 1, errors: 3 });
+});
+
+it("ingests waiting as live usage metadata without a terminal charge", async () => {
+  const run = { id: "wait", dbPath: "synthetic/runs.db", project: null, repo: null, sessionId: "viewer-session",
+    parentRunId: null, agent: "worker", role: null, name: "waiting worker", model: null, thinking: null, phase: null,
+    startedAt: now - 1, endedAt: null };
+  await ingestOnce(f.ledger, { sources: [], errors: [], runs: [run], ledgerFile: f.file,
+    runStates: [{ id: run.id, dbPath: run.dbPath, status: "waiting", childMode: "rpc" }] }, now, new AbortController().signal);
+  expect(f.db.prepare("SELECT status, ended_at FROM runs_meta WHERE id=?").get("wait")).toEqual({ status: "paused", ended_at: null });
+  expect(readIngestionStatus(context())).toMatchObject({ callsToday: 0, errors: 0 });
 });

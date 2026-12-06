@@ -1,22 +1,37 @@
 import { expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { openDbAt } from "@spider/db-core";
 import { Runner, type ChildHandle } from "../runner";
 import { defaultSpawner } from "../spawn-default";
 import { makeMessageHandler } from "../actions/message";
-import { makeAsyncNotifier } from "../actions/run";
+import { makeAsyncNotifier, makeRunHandler } from "../actions/run";
 import { RunStore } from "../run-store";
 import { RunEventTailer } from "../event-tailer";
 import { getChild, teardownAllAsync } from "../coordinators";
+import { DURABLE_ATTACHMENT } from "../durable-child";
+import { buildFixture } from "../../../../scripts/test-bundle";
+import { messageText } from "../escalation-lines";
+import { testScratchPath } from "./helpers/testutil";
+
+const offlinePiRoot = dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
+const offlineExtension = fileURLToPath(new URL("./helpers/offline-steer-extension.ts", import.meta.url));
+function offlinePi(sessionArgs: string[]) {
+  return [process.execPath, join(offlinePiRoot, "dist/cli.js"), "--offline", "--mode", "rpc", ...sessionArgs,
+    "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools",
+    "--provider", "spider-offline", "--model", "fixture", "-e", offlineExtension];
+}
+function releaseGate(file: string) {
+  const next = `${file}.next`;
+  writeFileSync(next, "release"); renameSync(next, file);
+}
 
 it("real pi: runner reports swallowed steers as consumed without delivery and normal/transformed steers as delivered", async () => {
   const scratch = resolve(".spider/scratch/steer-delivery/real-pi"); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, "case-")), agentDir = join(root, "agent"), home = join(root, "home");
   mkdirSync(agentDir); mkdirSync(home);
   const release = join(root, "release"); writeFileSync(release, "hold");
-  const piRoot = dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
   const db = openDbAt(join(root, "project.db"), "worktree"), store = new RunStore(db);
   const notifications: any[] = [], events: any[] = [], tools: any[] = [];
   let ready!: () => void, queued!: () => void, completed!: () => void;
@@ -28,7 +43,7 @@ it("real pi: runner reports swallowed steers as consumed without delivery and no
     spawn: spec => {
       const env = { ...process.env, HOME: home, PI_CODING_AGENT_DIR: agentDir, SPIDER_GLOBAL_ROOT: join(root, "global"), STEER_RELEASE_FILE: release, PI_TELEMETRY: "0" };
       for (const key of ["PI_SUBAGENT_CHILD", "PI_SUBAGENT_RUN_ID", "PI_SPIDER_DB_PATH", "PI_SPIDER_SESSION_ID"]) delete env[key as keyof typeof env];
-      handle = defaultSpawner({ ...spec, env: env as Record<string, string>, cwd: root, argv: [process.execPath, join(piRoot, "dist/cli.js"), "--offline", "--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-builtin-tools", "--provider", "spider-offline", "--model", "fixture", "-e", fileURLToPath(new URL("./helpers/offline-steer-extension.ts", import.meta.url))],
+      handle = defaultSpawner({ ...spec, env: env as Record<string, string>, cwd: root, argv: offlinePi(["--no-session"]),
         onRpcEvent: e => { events.push(e); spec.onRpcEvent?.(e); if (e.type === "message_start" && e.message?.role === "assistant") ready(); if (e.type === "queue_update" && e.steering?.includes("INJECT_THEN_PASS marker")) queued(); } });
       const child = handle;
       return { ...child, wait: async () => {
@@ -51,7 +66,7 @@ it("real pi: runner reports swallowed steers as consumed without delivery and no
     await bounded(allQueued);
     const slash = await makeMessageHandler()({ to: row.id, message: "/skill:test" }, { db, sessionId: "offline-owner" });
     expect(slash.isError).toBe(true); expect(slash.content).toContain("expanded by the child as a skill or prompt template");
-    writeFileSync(release, "release"); await bounded(completion);
+    releaseGate(release); await bounded(completion);
     tools.push(...await Promise.all(pendingTools));
     for (const [index, result] of tools.entries()) {
       expect(result.isError).toBe(false);
@@ -75,7 +90,7 @@ it("real pi: runner reports swallowed steers as consumed without delivery and no
     expect(notifications[0].content).toContain("1 steer(s) consumed by an extension, not delivered.");
     expect(notifications[0].content).toContain("1 steer(s) refused.");
     expect(store.get(row.id)?.status).toBe("done"); expect(getChild("offline-owner", row.id)).toBeUndefined();
-    if (process.env.SPIDER_STEER_EVIDENCE === "1") writeFileSync(join(scratch, "evidence.json"), JSON.stringify({ piVersion: JSON.parse(readFileSync(join(piRoot, "package.json"), "utf8")).version, tools, deliveryEvents: evidence.map(e => JSON.parse(e.payload)), completion: notifications[0].content }, null, 2));
+    if (process.env.SPIDER_STEER_EVIDENCE === "1") writeFileSync(join(scratch, "evidence.json"), JSON.stringify({ piVersion: JSON.parse(readFileSync(join(offlinePiRoot, "package.json"), "utf8")).version, tools, deliveryEvents: evidence.map(e => JSON.parse(e.payload)), completion: notifications[0].content }, null, 2));
   } finally {
     // Independent last-resort cleanup, even if a lifecycle assertion fails.
     if (handle?.pid) { try { process.kill(process.platform === "win32" ? handle.pid : -handle.pid, "SIGKILL"); } catch {} }
@@ -83,4 +98,73 @@ it("real pi: runner reports swallowed steers as consumed without delivery and no
     if (handle) await handle.wait();
     db.close(); rmSync(root, { recursive: true, force: true });
   }
+}, 25000);
+
+it("one rpc child settles a question and starts again on a prompt", async ({ onTestFinished }) => {
+  const root = mkdtempSync(testScratchPath("wait-real-pi-"));
+  const agent = join(root, "agent"), home = join(root, "home"), conversations = join(root, "sessions");
+  for (const dir of [agent, home, conversations]) mkdirSync(dir);
+  const db = openDbAt(join(root, "project.db"), "worktree"), store = new RunStore(db);
+  onTestFinished(async () => {
+    try { await teardownAllAsync({ graceMs: 30 }); }
+    finally { db.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+  const supervisorEntry = join(root, "supervisor.mjs");
+  await buildFixture({ entryPoints: [fileURLToPath(new URL("../supervisor-main.ts", import.meta.url))], outfile: supervisorEntry,
+    external: ["better-sqlite3", "sqlite-vec", "@earendil-works/pi-ai", "@earendil-works/pi-coding-agent"] });
+  const release = join(root, "first-response"); writeFileSync(release, "hold");
+  const sessionId = "offline-parent", events: Record<string, any>[] = [], notices: Record<string, any>[] = [];
+  const attached = Promise.withResolvers<void>();
+  const firstBoundary = Promise.withResolvers<Record<string, any>>();
+  const ended = Promise.withResolvers<Record<string, any>>();
+  const ctx = { db, sessionId, cwd: root, runDbPath: db.raw.name, pi: { sendMessage(message: Record<string, any>) {
+    notices.push(message);
+    if (message.details?.waiting || message.customType === "spider.subagent_done") firstBoundary.resolve(message);
+    if (message.customType === "spider.subagent_done") ended.resolve(message);
+  } } };
+  const spawnPi = makeRunHandler({ supervise: true, spawner: spec => defaultSpawner({ ...spec, cwd: root,
+    supervisor: { ...spec.supervisor!, directory: join(root, "supervisor"), entry: supervisorEntry },
+    argv: offlinePi(["--session-dir", conversations]),
+    env: { ...spec.env, HOME: home, PI_CODING_AGENT_DIR: agent, SPIDER_GLOBAL_ROOT: join(root, "global"), STEER_RELEASE_FILE: release,
+      SPIDER_FIXTURE_WAIT: "1", PI_TELEMETRY: "0" },
+    onRpcEvent(event) {
+      events.push(event); spec.onRpcEvent?.(event);
+      if ((event as Record<PropertyKey, unknown>)[DURABLE_ATTACHMENT] === true) attached.resolve();
+    },
+  }) });
+  const { details: { run } } = await spawnPi({ agent: "worker", name: "choose", task: "Ask me which option." }, ctx);
+  const child = getChild(sessionId, run.id)!;
+  // Fail promptly with the real launch result if Pi cannot start. Otherwise
+  // the test releases the first provider response only after attachment.
+  const startup = await Promise.race([attached.promise.then(() => "attached"), child.wait()]);
+  expect(startup).toBe("attached");
+  releaseGate(release);
+  const waitNotice = await firstBoundary.promise;
+  const waiting = store.get(run.id);
+  expect(waiting).toMatchObject({ status: "waiting", id: run.id, started_at: run.started_at, ended_at: null });
+  expect(waitNotice).toMatchObject({ customType: "spider.escalation", details: { waiting: true, runId: run.id, summary: "Which option?" } });
+  expect(waiting?.pid).toEqual(expect.any(Number));
+
+  const text = "Use option B.";
+  const reply = await makeMessageHandler()({ to: run.id, message: text }, ctx);
+  expect(reply.details).toMatchObject({ delivery: "delivered", accepted: true, delivered: true, observedText: text });
+  expect((await ended.promise).details.output).toBe("offline report\n\n1 steer(s) delivered.");
+  expect(await child.wait()).toMatchObject({ exitCode: 0 });
+  expect(store.get(run.id)).toMatchObject({ status: "done", pid: waiting?.pid, started_at: run.started_at });
+  expect(events.find(event => event.type === "response" && event.id === reply.details.requestId)).toMatchObject({ command: "prompt", success: true, data: { disposition: "started" } });
+  const entries = events.filter(event => event.type === "message_start" && event.message?.role === "user" && messageText(event.message.content) === text);
+  expect(entries).toHaveLength(1);
+  const files = readdirSync(conversations).filter(name => name.endsWith(".jsonl"));
+  expect(files).toHaveLength(1);
+  const saved = readFileSync(join(conversations, files[0]!), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  const conversation = saved.filter(event => event.type === "message" && ["user", "assistant"].includes(event.message?.role));
+  expect(conversation.map(event => messageText(event.message.content))).toEqual([
+    "Task: Ask me which option.", "ESCALATION[question]: Which option?", text, "offline report",
+  ]);
+  const firstSettle = events.findIndex(event => event.type === "agent_settled");
+  const resumed = events.findIndex((event, i) => i > firstSettle && event.type === "agent_start");
+  expect(firstSettle).toBeGreaterThanOrEqual(0);
+  expect(resumed).toBeGreaterThan(firstSettle);
+  expect(events.indexOf(entries[0]!)).toBeGreaterThan(resumed);
+  expect(notices.map(notice => notice.customType)).toEqual(["spider.escalation", "spider.subagent_done"]);
 }, 25000);

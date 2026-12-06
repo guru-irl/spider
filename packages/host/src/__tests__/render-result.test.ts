@@ -443,6 +443,13 @@ describe("run status rows", () => {
     expect(renderEscalationMessage(msg, {}, theme).render(120).map(line => line.trimEnd()).join("\n")).toContain("escalation · worker\n");
   });
 
+  it("shows reply instructions in the waiting escalation card", () => {
+    const runId = "2fa25ec1-45d4-4700-876f-14b73e783007";
+    const rows = renderEscalationMessage({ details: { runId, severity: "question", summary: "Which option?", waiting: true } }, {}, theme).render(120);
+    expect(rows.join("\n")).toContain("Waiting for your reply.");
+    expect(rows.join("\n")).toContain(runId);
+  });
+
   it("does not render a task or expansion hint for ANSI-only task text", () => {
     const details = { run: { agent: "worker", status: "running", task: "\x1b[31m  \x1b[0m" } };
     const text = renderSpiderResult({ details }, {}, theme, mkCtx({ action: "run" })).render(120).join("\n");

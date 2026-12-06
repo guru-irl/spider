@@ -1,41 +1,24 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { main } from "../cli";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { runLocalPairOperation, type LocalPairPorts } from "../intercom-local-ops";
 import { createIntercomRegistry } from "../intercom-registry";
 import { openIntercomStore } from "../intercom-store";
 import type { IntercomEnrollmentPair } from "../provision-contracts";
-import type { IntercomStore } from "../intercom-contracts";
-
-const publication = vi.hoisted(() => ({ index: null as null | { dev: number; ino: number; bytes: Buffer } }));
-vi.mock("node:fs", async importOriginal => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  return { ...actual, readSync(...args: unknown[]) {
-    const count = Reflect.apply(actual.readSync, undefined, args);
-    const index = publication.index;
-    if (index && count === 96 && args[4] === 0) {
-      const source = actual.fstatSync(args[0] as number);
-      if (source.dev === index.dev && source.ino === index.ino) index.bytes.copy(args[1] as Buffer, args[2] as number, 0, 96);
-    }
-    return count;
-  } };
-});
 
 const A = "00000000-0000-4000-8000-000000000001", B = "00000000-0000-4000-8000-000000000002";
 const FENCE = "00000000-0000-4000-8000-000000000003", C = "00000000-0000-4000-8000-000000000004";
-const roots: string[] = [], queues: IntercomStore[] = [];
-afterEach(() => {
-  publication.index = null;
-  for (const queue of queues.splice(0)) queue.close();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
 
 function fixture() {
-  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "enroll-fence-")); roots.push(root);
+  const root = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "enroll-fence-"));
+  let closeQueue: (() => void) | undefined;
+  onTestFinished(() => {
+    try { closeQueue?.(); } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   const sourceRoot = join(root, "source"), targetRoot = join(root, "target"), home = join(root, "home");
   for (const directory of [sourceRoot, targetRoot, home]) mkdirSync(directory, { mode: 0o700 });
   mkdirSync(join(sourceRoot, "roam"), { mode: 0o700 });
@@ -50,7 +33,9 @@ function fixture() {
     graphDigest: createHash("sha256").update(JSON.stringify([plan])).digest("hex"), pairs: [plan] };
   writeFileSync(join(sourceRoot, "roam", "machine.json"), JSON.stringify({ machineId: A }), { mode: 0o600 });
   writeFileSync(join(sourceRoot, "roam", "config.json"), JSON.stringify({ role: "hub", machineId: A, hubMachineId: A, coreUnit: "fixture.service" }), { mode: 0o600 });
-  const file = join(sourceRoot, "roam", "intercom", "queue.db"), queue = openIntercomStore({ file, machineId: A, clock: { now: () => 1000 } }); queues.push(queue);
+  const directory = join(sourceRoot, "roam", "intercom"), file = join(directory, "queue.db"), liveFile = join(directory, "live-queue.db");
+  const queue = openIntercomStore({ file: liveFile, machineId: A, clock: { now: () => 1000 } });
+  closeQueue = () => queue.close();
   const ports: LocalPairPorts = { machineId: A, root: sourceRoot, home, node: process.execPath, ssh: "/fixture/ssh", keygen: "/fixture/keygen",
     async inspectFence(input) {
       const request = input as { machineId: string; peer: string };
@@ -64,19 +49,19 @@ function fixture() {
       writeFileSync(`${key}.pub`, `ssh-ed25519 ${pair.hostKey.base64}\n`, { mode: 0o644 });
       return { code: 0, stdout: "" };
     } };
-  return { root, sourceRoot, pair, plan, approval, file, queue, ports };
+  return { root, sourceRoot, pair, plan, approval, file, liveFile, queue, ports };
 }
 
-// Diagnostic reads see the real index just before publication. The live helper
-// reads the real SQLite store, not a replacement queue or a canned fence result.
+// Freeze the diagnostic copy between the WAL write and index publication.
+// The live helper still reads the original queue with the commit published.
 function holdDiagnosticPublication(f: ReturnType<typeof fixture>) {
   f.queue.updateEdgeState(B, "hub-edge", state => ({ ...state, failures: 1 }));
-  const index = `${f.file}-shm`, source = statSync(index), bytes = readFileSync(index).subarray(0, 96);
+  copyFileSync(`${f.liveFile}-shm`, `${f.file}-shm`);
   f.queue.updateEdgeState(B, "hub-edge", state => ({ ...state, failures: 2 }));
-  publication.index = { dev: source.dev, ino: source.ino, bytes };
-  let error: unknown;
-  try { openDiagnosticSnapshot(f.file)?.close(); } catch (caught) { error = caught; }
-  expect(error).toMatchObject({ code: "diagnostic-snapshot-wal-unpublished" });
+  copyFileSync(f.liveFile, f.file);
+  copyFileSync(`${f.liveFile}-wal`, `${f.file}-wal`);
+  expect(() => openDiagnosticSnapshot(f.file)?.close())
+    .toThrow(expect.objectContaining({ code: "diagnostic-snapshot-wal-unpublished" }));
   expect(f.queue.edgeState(B, "hub-edge").failures).toBe(2);
 }
 

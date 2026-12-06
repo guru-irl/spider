@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, onTestFinished } from "vitest";
 import { RunStore } from "../run-store";
 import { reapOrphanRuns } from "../reaper";
 import { freshDb } from "./helpers/testutil";
@@ -158,3 +158,23 @@ describe("reapOrphanRuns", () => {
     expect(kill).not.toHaveBeenCalled();
     expect(store.get(id)!.status).toBe("cancelled");
   });
+
+it.each([
+  { hostAlive: true, match: true, reaped: false, signals: [] },
+  { hostAlive: false, match: true, reaped: true, signals: [[999]] },
+  { hostAlive: false, match: false, reaped: true, signals: [] },
+])("only signals an orphaned waiting child with the same birth identity ($hostAlive / $match)", async ({ hostAlive, match, reaped, signals }) => {
+  const db = freshDb(), store = new RunStore(db);
+  onTestFinished(() => db.close());
+  const { id } = store.create({ sessionId: "owner", agent: "worker" });
+  store.start(id);
+  store.setLaunch(id, { childMode: "rpc" });
+  store.setPid(id, 999, 12345, "original-child");
+  store.applyRpcWaitEdge(id, { status: "waiting", waitId: "wait", severity: "question", summary: "Continue?" });
+  const kill = vi.fn(async (_pid: number) => {});
+  const result = await reapOrphanRuns({ db, alive: pid => pid === 999 || (pid === 12345 && hostAlive), selfPid: 1,
+    probeStartTime: () => match ? "original-child" : "reused-pid", kill });
+  expect(result.reaped).toEqual(reaped ? [id] : []);
+  expect(kill.mock.calls).toEqual(signals);
+  expect(store.get(id)?.status).toBe(reaped ? "cancelled" : "waiting");
+});

@@ -236,6 +236,24 @@ describe("active children in the session registry", () => {
     expect(count()).toBe(0);
   });
 
+  it("waiting retains its handle but does not block sleep or warm the parent cache", async () => {
+    const f = fixture();
+    const row = f.runner.runAsync(task);
+    try {
+      expect(f.store.applyRpcWaitEdge(row.id, { status: "waiting", waitId: "first", severity: "question", summary: "Which option?" })).toBe(true);
+      expect(coordinators.getChild("parent", row.id)).toBe(f.handle);
+      expect(count()).toBe(0);
+      expect(coordinators.hasRunningChildren("parent")).toBe(false);
+      expect(f.store.applyRpcWaitEdge(row.id, { status: "running" })).toBe(true);
+      expect(count()).toBe(1);
+      expect(coordinators.hasRunningChildren("parent")).toBe(true);
+    } finally {
+      const done = f.handle.wait();
+      f.settle({ exitCode: 0, result: "fixture result" });
+      await done;
+    }
+  });
+
   it("ignores other-session and malformed status events", () => {
     const row = fixture().runner.runAsync(task);
     emitStatus(db, { runId: row.id, sessionId: "other", status: "done" });

@@ -183,7 +183,7 @@ it("waiting is active and preserves launch facts", () => {
   runs.setPid(id, 4242, 99, "fixture-identity");
   globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(id, "owner", db.raw.name);
   const before = runs.get(id)!;
-  runs.applyRpcWaitEdge?.(id, question);
+  runs.applyRpcWaitEdge(id, question);
   expect(runs.listActive("owner")).toEqual([expect.objectContaining({ ...before, status: "waiting", ended_at: null, result: null })]);
   expect(globalDb.prepare("SELECT session_id FROM run_routes WHERE run_id=?").get(id)).toEqual({ session_id: "owner" });
   expect(runs.applyRpcWaitEdge(id, question)).toBe(false);
@@ -205,7 +205,7 @@ it("wait and resume cannot overwrite cancellation or enter non-local or print ru
   const { id } = runs.create({ sessionId: "owner", agent: "worker" });
   runs.start(id);
   runs.setLaunch(id, { childMode: "rpc" });
-  expect(runs.applyRpcWaitEdge?.(id, question) ?? false).toBe(true);
+  expect(runs.applyRpcWaitEdge(id, question)).toBe(true);
   expect(runs.cancel(id, "stopped by owner")).toBe(true);
   expect(runs.applyRpcWaitEdge(id, resume)).toBe(false);
   expect(runs.applyRpcWaitEdge(id, question)).toBe(false);

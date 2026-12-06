@@ -176,7 +176,20 @@ it("posts one actionable notice per committed wait across bus, tailer and adopti
   expect(waitFallbacks).toEqual([[expect.stringContaining(hint), "warning"]]);
 });
 
-it("adoption skips stale waits and rolls back a failed send for the same current wait", () => {
+it("commits the wait claim before calling Pi", () => {
+  const f = waitingNoticeFixture(false);
+  f.wait("wait-a", "Which option?");
+  f.attach();
+  const observed: unknown[] = [];
+  f.sendMessage.mockImplementation(() => observed.push({ inTransaction: f.db.raw.inTransaction, claims: f.claimed() }));
+  f.db.transaction(() => {
+    coordinators.notifyCurrentWait(f.ctx, f.store, f.id);
+    expect(observed).toEqual([]);
+  })();
+  expect(observed).toEqual([{ inTransaction: false, claims: [{ waitId: "wait-a" }] }]);
+});
+
+it("adoption skips stale waits and releases the claim after a failed send", () => {
   const f = waitingNoticeFixture(false);
   f.wait("stale", "Old question");
   f.store.applyRpcWaitEdge(f.id, { status: "running" });

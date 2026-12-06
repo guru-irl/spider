@@ -346,13 +346,19 @@ export function notifyCurrentWait(ctx: any, store: RunStore, runId: string, wait
           AND (@waitId IS NULL OR @waitId=json_extract(e.payload,'$.waitId'))
           AND NOT EXISTS (SELECT 1 FROM run_events n WHERE n.run_id=r.id AND n.type='waiting_notice_delivered'
             AND CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.waitId') END=json_extract(e.payload,'$.waitId'))
-        RETURNING summary,payload`).get({ runId, sessionId: ctx.sessionId, now: Date.now(), waitId: waitId ?? null }) as
-        { summary: string; payload: string } | undefined;
+        RETURNING id,summary,payload`).get({ runId, sessionId: ctx.sessionId, now: Date.now(), waitId: waitId ?? null }) as
+        { id: number; summary: string; payload: string } | undefined;
       if (!notice) return;
       const payload = JSON.parse(notice.payload);
-      sendEscalation(ctx, store.get(runId)!, { waiting: true, severity: payload.severity, summary: notice.summary, payload });
+      const run = store.get(runId)!;
+      // Pi can start extension work synchronously. Do not hold a write lock
+      // while sending, even if the claim ran inside another transaction.
+      db.afterCommit(() => {
+        try { sendEscalation(ctx, run, { waiting: true, severity: payload.severity, summary: notice.summary, payload }); }
+        catch { db.prepare("DELETE FROM run_events WHERE id=? AND type='waiting_notice_delivered'").run(notice.id); }
+      });
     })();
-  } catch { /* failed sends roll back the claim for replay or adoption */ }
+  } catch { /* notification failures must not stop the caller */ }
 }
 
 /** Watch committed wait edges and legacy raw escalations. */

@@ -5,7 +5,7 @@ import { chmod, lstat, mkdir, open, rename, rm, rmdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import type { Owner, SessionFeed } from '../contracts.js';
-import { applyFeedHeartbeat, parseFeed } from '../../assets/shared/feed.js';
+import { applyFeedHeartbeat, parseFeed, runForFeedWire } from '../../assets/shared/feed.js';
 import { ensureFeedWriter, releaseFeedWriter, withFeedWriterLock, feedWriterLiveness, removeDeadFeedWriter } from './writer.js';
 import { boundedEntries, socketPresence } from './cleanup.js';
 import { HerdrError } from '../client/parse.js';
@@ -189,8 +189,9 @@ async function writeSessionFeed(root: string, feed: SessionFeed): Promise<symbol
   if (feed.approvals.length > MAX_ROWS) truncated.push({ source: 'approvals', message: 'Memory review list truncated.' });
   if (feed.triggers.length > MAX_ROWS) truncated.push({ source: 'triggers', message: 'Trigger list truncated.' });
   if (feed.errors.length + truncated.length > MAX_ERRORS) truncated.push({ source: 'errors', message: 'Error list truncated.' });
+  const runs = feed.runs.rows.slice(0, MAX_ROWS).map(runForFeedWire);
   const bounded: SessionFeed = { ...feed,
-    runs: { ...feed.runs, rows: feed.runs.rows.slice(0, MAX_ROWS), truncated: feed.runs.truncated || feed.runs.rows.length > MAX_ROWS },
+    runs: { ...feed.runs, rows: runs, truncated: feed.runs.truncated || feed.runs.rows.length > MAX_ROWS },
     todos: { ...feed.todos, rows: feed.todos.rows.slice(0, MAX_ROWS), truncated: feed.todos.truncated || feed.todos.rows.length > MAX_ROWS },
     approvals: feed.approvals.slice(0, MAX_ROWS), triggers: feed.triggers.slice(0, MAX_ROWS),
     notifications: boundedNotifications(feed.notifications), errors: [...feed.errors.slice(0, MAX_ERRORS - truncated.length), ...truncated] };

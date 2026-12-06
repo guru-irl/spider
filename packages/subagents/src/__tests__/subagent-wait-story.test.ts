@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
@@ -14,6 +14,9 @@ import { detachForReload, getChild, reloadWouldInterrupt, teardownAllAsync } fro
 import { releaseShared } from "../child-registry";
 import { readSupervisorState, spawnDurableChild, supervisorIsAlive } from "../durable-child";
 import { isProcessAlive } from "../kill-process";
+import { killRun } from "../kill";
+import { deferred } from "./helpers/deferred";
+import { SUBAGENT_RESULT_INTERCOM_EVENT, SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT } from "../intercom";
 import { testScratchPath } from "./helpers/testutil";
 
 type Notice = { content: string; customType: string; details: {
@@ -78,7 +81,7 @@ function records() {
   });
 }
 
-async function fixture(clock = false) {
+async function fixture(clock = false, holdStop = false) {
   const root = mkdtempSync(testScratchPath("wait-story-"));
   const db = openDbAt(join(root, "project.db"), "project"), store = new RunStore(db);
   const globalDb = openDbAt(join(root, "routes.db"), "global");
@@ -88,6 +91,9 @@ async function fixture(clock = false) {
   let control: Socket | undefined, clockSocket: Socket | undefined, currentDir: string | undefined;
   let steps = 0, advances = 0;
   let finishPeer: (() => void) | undefined;
+  const settled = deferred<void>();
+  const stopTimedOut = deferred<void>();
+  let simulateStopTimeout = false;
   const server = createServer(socket => {
     sockets.add(socket);
     socket.on("error", () => {});
@@ -101,6 +107,8 @@ async function fixture(clock = false) {
   const record = records();
   const until = record;
   onTestFinished(async () => {
+    simulateStopTimeout = false;
+    stopTimedOut.resolve();
     try { await teardownAllAsync({ graceMs: 30 }); }
     finally {
       for (const socket of sockets) socket.destroy();
@@ -130,9 +138,25 @@ async function fixture(clock = false) {
       return { wait: () => exit, detach() {}, kill() { finishPeer?.(); } };
     }
     currentDir = join(root, "supervisor");
-    return spawnDurableChild({ ...spec, argv: [process.execPath, fakePi],
-      env: { ...spec.env, FIXTURE_CONTROL_PORT: String((server.address() as AddressInfo).port) },
+    const child = spawnDurableChild({ ...spec, argv: [process.execPath, fakePi],
+      env: { ...spec.env, FIXTURE_CONTROL_PORT: String((server.address() as AddressInfo).port), FIXTURE_HOLD_EOF: holdStop ? "1" : "0" },
+      onRpcEvent(event) {
+        spec.onRpcEvent?.(event);
+        if (event.type === "agent_settled") settled.resolve();
+      },
       supervisor: { ...spec.supervisor!, directory: currentDir, entry: clock ? clockEntry : supervisorEntry } });
+    if (holdStop) {
+      const stop = child.killAsync!;
+      // Model a stop that never reaches the supervisor. Drive the transport
+      // timeout at this seam; the real Runner still cancels and rolls back.
+      child.killAsync = async (graceMs, reason) => {
+        if (!simulateStopTimeout) return stop(graceMs, reason);
+        simulateStopTimeout = false;
+        await stopTimedOut.promise;
+        throw new Error("No supervisor reply. Do not resend.");
+      };
+    }
+    return child;
   } });
   const start = async (args: Parameters<typeof run>[0] = { agent: "worker", task: "Choose how to finish.", name: "choose" }) => {
     const { details } = await run(args, ctx);
@@ -151,7 +175,7 @@ async function fixture(clock = false) {
     const runId = readSupervisorState(currentDir!)!.runId;
     releaseShared(runId);
   };
-  const gate = (op: "ask" | "finish" | "fail") => control!.write(JSON.stringify({ op }) + "\n");
+  const gate = (op: "ask" | "finish" | "fail" | "exit-after-eof" | "intercom", text?: string) => control!.write(JSON.stringify({ op, text }) + "\n");
   const seen = (name: string) => until(() => received.get(name), Boolean);
   const statuses = (id: string) => (db.prepare("SELECT payload FROM run_events WHERE run_id=? AND type='status' ORDER BY id").all(id) as { payload: string }[])
     .map(({ payload }) => JSON.parse(payload).status) as string[];
@@ -163,7 +187,9 @@ async function fixture(clock = false) {
   };
   const waitOrExit = (id: string) => until(() => store.get(id)!, row => row.status === "waiting" || isTerminalRunStatus(row.status));
   const finishNotice = (id?: string) => until(() => messages.find(m => m.customType === "spider.subagent_done" && (!id || m.details.runId === id)), Boolean);
-  return { db, store, globalDb, ctx, start, release, gate, seen, until, waitOrExit, statuses, finishNotice, advance, messages, finishPeer: () => finishPeer!(), steps: () => steps };
+  return { db, store, globalDb, ctx, start, release, gate, seen, until, waitOrExit, statuses, finishNotice, advance, messages,
+    settled: settled.promise, holdNextStop: () => { simulateStopTimeout = true; }, timeOutStop: () => stopTimedOut.resolve(),
+    finishPeer: () => finishPeer!(), steps: () => steps };
 }
 
 it("a child asks, waits, receives a reply, and completes on the same run", async () => {
@@ -195,6 +221,37 @@ it("a child asks, waits, receives a reply, and completes on the same run", async
   expect(f.messages[1].details.output).toBe("Finished using option B.\n\n1 steer(s) delivered.");
   expect(f.steps()).toBe(1);
   expect(await child.wait()).toMatchObject({ exitCode: 0 });
+});
+
+it("a peer can resume a waiting child by intercom session name, not run ID", async () => {
+  const f = await fixture();
+  const { row, state, child } = await f.start();
+  const inbox = "choose-child-inbox";
+  const text = "Use option B.";
+  f.store.setLaunch(row.id, { childMode: "rpc", intercomSession: inbox });
+  f.gate("ask");
+  expect((await f.waitOrExit(row.id)).status).toBe("waiting");
+
+  // Replace only the broker and child inbox with the fixture transport. The
+  // message routing, supervisor, RPC events and persisted transitions are real.
+  const broker = new EventEmitter();
+  broker.on(SUBAGENT_RESULT_INTERCOM_EVENT, ({ to, message, requestId }) => {
+    if (to === inbox) f.gate("intercom", message);
+    broker.emit(SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT, { requestId, delivered: to === inbox });
+  });
+  const peer = { ...f.ctx, sessionId: "peer", pi: { events: {
+    on(name: string, fn: (...args: any[]) => void) { broker.on(name, fn); return () => broker.off(name, fn); },
+    emit(name: string, payload: unknown) { broker.emit(name, payload); },
+  } } };
+  const send = makeMessageHandler();
+  expect(await send({ to: row.id, message: text }, peer)).toMatchObject({ details: { delivery: "refused" } });
+  expect(f.store.get(row.id)?.status).toBe("waiting");
+  expect(await send({ to: inbox, message: text }, peer)).toMatchObject({ details: { delivery: "broker-accepted" } });
+  expect(await f.seen("intercom-turn")).toMatchObject({ text, pid: state.childPid });
+  expect(await f.until(() => f.store.get(row.id)!, r => r.status === "running")).toMatchObject({ pid: state.childPid, started_at: row.started_at });
+  f.gate("finish");
+  expect(await child.wait()).toMatchObject({ exitCode: 0 });
+  expect(await f.seen("eof")).toMatchObject({ prompts: 1 });
 });
 
 it("an unowned durable child parks and is adopted without a replacement process", async () => {
@@ -251,6 +308,43 @@ it("an attached wait has no deadline; reattaching resets the two-hour unowned li
   expect(f.statuses(row.id).filter(isTerminalRunStatus)).toEqual(["failed"]);
   expect(adoptReloadedChildren(f.ctx).adopted).toEqual([row.id]);
   expect((await f.finishNotice())?.details.output).toBe(result);
+});
+
+it("closes an unrecorded wait even when a stop times out and restores running", async () => {
+  const f = await fixture(false, true);
+  const { row, child } = await f.start();
+  f.holdNextStop();
+  const stopped = killRun({ db: f.db, store: f.store }, owner, row);
+  expect(f.store.get(row.id)?.status).toBe("cancelled");
+  f.gate("ask");
+  await f.settled; // The supervisor already tried to commit the wait edge.
+  f.timeOutStop();
+  expect(await stopped).toMatchObject({ via: "handle", outcome: "failed", error: expect.stringContaining("No supervisor reply") });
+  expect(f.store.get(row.id)?.status).toBe("running");
+  expect(await f.seen("eof"), "the unrecorded wait should close the pipe").toMatchObject({ prompts: 1 });
+  f.gate("exit-after-eof");
+  expect(await child.wait()).toMatchObject({ exitCode: 1, result: "question: Which option?" });
+  await f.finishNotice(row.id);
+  expect(f.messages.map(message => message.customType)).toEqual(["spider.subagent_done"]);
+});
+
+it("expires an unowned parked pipe after a fallback kill cannot verify its identity", async () => {
+  const f = await fixture(true);
+  const { row, state, dir } = await f.start();
+  await f.release();
+  f.gate("ask");
+  const waiting = await f.waitOrExit(row.id);
+  expect(waiting.status).toBe("waiting");
+  await f.seen("armed-1");
+  expect(await killRun({ db: f.db, store: f.store, probeStartTime: () => "different start time" }, owner, waiting))
+    .toMatchObject({ via: "none", outcome: "unconfirmed" });
+  expect(f.store.get(row.id)?.status).toBe("cancelled");
+  expect(isProcessAlive(state.childPid!)).toBe(true);
+  expect(await f.advance(2 * 60 * 60 * 1000)).toMatchObject({ fired: 1, remaining: 0 });
+  expect(await f.seen("eof"), "expiry should close the pipe even on a cancelled row").toMatchObject({ prompts: 1 });
+  await f.until(() => existsSync(join(dir, "exit.json")), Boolean);
+  expect(JSON.parse(readFileSync(join(dir, "exit.json"), "utf8"))).toMatchObject({ exitCode: 130 });
+  expect(f.messages).toEqual([]);
 });
 
 it("stopping an idle durable child leaves a cancellation receipt and no replyable process", async () => {

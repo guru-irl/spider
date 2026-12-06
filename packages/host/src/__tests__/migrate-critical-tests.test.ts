@@ -1,21 +1,25 @@
 // packages/host/src/__tests__/migrate-critical-tests.test.ts
 // Tests for CRITICAL data-loss defects in migrate command
-import { describe, it, expect, afterEach, beforeEach } from "vitest";
-import { mkdirSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, existsSync, readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { openDbAt, paths } from "@spider/db-core";
+import { openDbAt, paths, SCHEMA_VERSION, type ProjectInfo } from "@spider/db-core";
+import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
+import * as nativePaths from "../../../db-core/src/native-paths";
 import type { Db } from "@spider/db-core";
 import { setGlobalDbPathForTests } from "@spider/db-core";
 import { controlMigrate } from "../control/migrate-cmd";
 import DatabaseConstructor from "better-sqlite3";
 
-const scratch = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch", `migrate-critical-${process.pid}`);
+const scratchParent = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch");
+let scratch: string;
 
 beforeEach(() => {
-  mkdirSync(scratch, { recursive: true });
-  setGlobalDbPathForTests(join(scratch, `g-${Date.now()}.db`));
+  mkdirSync(scratchParent, { recursive: true });
+  scratch = realpathSync(mkdtempSync(join(scratchParent, "migrate-critical-")));
+  setGlobalDbPathForTests(join(scratch, "global", "spider.db"));
 });
 
 afterEach(() => {
@@ -124,6 +128,39 @@ function setupOldStyleRepo(useRawDb = false): { repoDir: string; worktree: strin
   
   return { repoDir, worktree: repoDir };
 }
+
+it("migration backup includes a committed WAL-only row", ({ onTestFinished }) => {
+  const stateRoot = join(scratch, ".spider");
+  mkdirSync(stateRoot);
+  const repoDbPath = join(stateRoot, "repo.db");
+  const discovery = vi.spyOn(nativePaths, "discoverGit").mockReturnValue({ root: scratch, checkedAt: 0, fingerprint: "fixture" });
+  onTestFinished(() => { discovery.mockRestore(); });
+  const project: ProjectInfo = {
+    storage: "native", cwd: scratch, realPath: scratch, projectKey: scratch, worktreeRoot: scratch, stateRoot,
+    dbPath: join(stateRoot, "project.db"), repoDbPath,
+  };
+  const writer = new DatabaseConstructor(project.repoDbPath);
+  try {
+    writer.exec(V13.repo);
+    writer.pragma("user_version = 13");
+    expect(writer.pragma("journal_mode = WAL", { simple: true })).toBe("wal");
+    writer.pragma("wal_autocheckpoint = 0");
+    writer.prepare("INSERT INTO memory(uuid, category, content, created_at) VALUES (?, 'convention', ?, 1)")
+      .run("wal-row", "committed after entering WAL mode");
+    expect(statSync(`${repoDbPath}-wal`).size).toBeGreaterThan(32);
+
+    const result = controlMigrate({ apply: true, cwd: scratch, project });
+    expect(result).toMatchObject({ applied: true, backupDir: expect.any(String) });
+    const backupName = project.repoDbPath.replace(/\//g, "_").replace(/^_+/, "");
+    const backup = new DatabaseConstructor(join(result.backupDir!, backupName), { readonly: true, fileMustExist: true });
+    try {
+      expect(backup.pragma("user_version", { simple: true })).toBe(13);
+      expect(backup.prepare("SELECT content FROM memory WHERE uuid = ?").get("wal-row"))
+        .toEqual({ content: "committed after entering WAL mode" });
+    } finally { backup.close(); }
+    expect(writer.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+  } finally { writer.close(); }
+});
 
 describe("C2: repo.db created with WRONG SCHEMA", () => {
   it("repo.db must have REPO_SCHEMA (includes memory_fts, excludes worktree tables)", () => {

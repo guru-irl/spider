@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { inspectIdLock } from '../../src/sessions/id-lock.js';
 import { createSessionLeases } from '../../src/sessions/lease.js';
 import { expect } from 'vitest';
-import { assertHostedLaunches, digestFile, v0HostingFixture, type HostedOwner, type V0HostingFixture } from '../fixtures/roam-hosting.js';
+import { assertHostedLaunches, digestFile, HOSTING_TODO, v0HostingFixture, type HostedOwner, type V0HostingFixture } from '../fixtures/roam-hosting.js';
 import { assertNativeLaunch } from '../fixtures/relocate-assertions.js';
 import { mark, parentTurns, runChild, text, tool } from '../fixtures/child-scripts.js';
 import { writeScript, type ObservedEvent } from '../harness/pi.js';
@@ -81,7 +81,7 @@ async function restartAndRestore(suite: Suite): Promise<void> {
     expect(startup).toMatchObject({ mode: 'tui', stdinTTY: true, sessionFile: fixture.file, cwd: fixture.cwd, hcTerminal: first.terminal });
     const probe = await runTool(fixture, first, 'probe', 'hosting-probe');
     expect(probe.toolName).toBe('spider');
-    expect(probe.result).toMatchObject({ details: expect.any(Array) });
+    expect(probe.result).toMatchObject({ details: [{ seq: 1, text: HOSTING_TODO, done: false }] });
     const config = JSON.parse(await readFile(join(fixture.root, 'herdr', 'config.json'), 'utf8'));
     expect(config.mode).toBe('core-only');
     expect(config).not.toHaveProperty('app');

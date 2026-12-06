@@ -3,7 +3,9 @@
 import { expect, test, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import Database from 'better-sqlite3';
 import { join, resolve } from 'node:path';
 import { createReplica } from '@spider/db-core/testutil';
 import { openDbReadOnly } from '@spider/db-core';
@@ -121,14 +123,19 @@ test('endpoint handshake rejects incompatible build', async () => {
   expect(p.listRows).not.toHaveBeenCalled();
   expect(await handleRemotePaneRequest({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest }, p)).toEqual({ version: 1, op: 'handshake', protocol: 1, buildDigest: digest });
 });
-test('the relocated endpoint resolves package assets and native dependencies from the admitted package', async () => {
+test('the relocated endpoint resolves package assets and native dependencies from the admitted package', async ({ onTestFinished }) => {
   const scratch = resolve('.spider/scratch/pane-endpoint-tests');
   await mkdir(scratch, { recursive: true });
   const root = await mkdtemp(join(scratch, 'endpoint-'));
-  try {
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  {
     const packageRoot = join(root, 'package'), globalRoot = join(root, 'global');
     const dependency = join(packageRoot, 'node_modules/better-sqlite3');
+    const decoy = join(globalRoot, 'node_modules/better-sqlite3');
     await mkdir(dependency, { recursive: true });
+    await mkdir(decoy, { recursive: true });
+    await writeFile(join(dependency, 'package.json'), JSON.stringify({ version: '1.2.3' }));
+    await writeFile(join(decoy, 'package.json'), JSON.stringify({ version: '9.9.9' }));
     await writeFile(join(dependency, 'index.js'), 'module.exports = "package dependency";');
     await writeFile(join(packageRoot, 'asset'), 'package asset');
     await mkdir(join(packageRoot, 'dist/herdr'), { recursive: true });
@@ -141,15 +148,102 @@ test('the relocated endpoint resolves package assets and native dependencies fro
       export const runPaneEndpointCli = async (args, create) => {
         const { protocol, buildDigest, root } = await create();
         if (JSON.parse(args[1]).op === 'handshake') return JSON.stringify({ version: 1, op: 'handshake', protocol, buildDigest });
-        return JSON.stringify({ asset: readFileSync(join(root, 'asset'), 'utf8'), dependency: require('better-sqlite3') });
+        const pkg = JSON.parse(readFileSync(require.resolve('better-sqlite3/package.json'), 'utf8'));
+        return JSON.stringify({ asset: readFileSync(join(root, 'asset'), 'utf8'), dependency: require('better-sqlite3'), version: pkg.version });
       };`;
     await writeFile(join(packageRoot, 'dist/herdr/pane-endpoint.mjs'), code);
     await stagePaneEndpointInstallation(globalRoot, packageRoot);
     const buildDigest = createHash('sha256').update(code).digest('hex');
     const result = spawnSync(process.execPath, ['-e', PANE_ENDPOINT_BOOTSTRAP, buildDigest, '1', JSON.stringify({ version: 1, op: 'list', cursor: null })], { env: { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot }, encoding: 'utf8', timeout: 5000 });
     expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual({ asset: 'package asset', dependency: 'package dependency' });
-  } finally { await rm(root, { recursive: true, force: true }); }
+    expect(JSON.parse(result.stdout)).toEqual({ asset: 'package asset', dependency: 'package dependency', version: '1.2.3' });
+  }
+});
+
+test('reads the home epoch through the relocated SQLite binding', async ({ onTestFinished }) => {
+  const scratch = resolve('.spider/scratch');
+  await mkdir(scratch, { recursive: true });
+  const root = await realpath(await mkdtemp(join(scratch, 'pane-db-')));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const packageRoot = join(root, 'package'), globalRoot = join(root, 'global'), herdr = join(globalRoot, 'herdr');
+  const packageModules = join(packageRoot, 'node_modules');
+  const offlineModules = new URL('../../../../node_modules/', import.meta.url);
+  for (const name of ['bindings', 'file-uri-to-path']) {
+    await cp(new URL(name, offlineModules), join(packageModules, name), { recursive: true, dereference: true });
+  }
+  const sqlite = join(packageModules, 'better-sqlite3');
+  const addon = 'build/Release/better_sqlite3.node';
+  await mkdir(join(sqlite, 'build/Release'), { recursive: true });
+  await copyFile(new URL(`better-sqlite3/${addon}`, offlineModules), join(sqlite, addon));
+  await copyFile(new URL('better-sqlite3/package.json', offlineModules), join(sqlite, 'package.json'));
+  await cp(new URL('better-sqlite3/lib', offlineModules), join(sqlite, 'lib'), { recursive: true });
+  for (const name of ['better-sqlite3', 'bindings']) {
+    const decoy = join(globalRoot, 'node_modules', name);
+    await mkdir(decoy, { recursive: true });
+    await writeFile(join(decoy, 'package.json'), '{"main":"index.js"}');
+    await writeFile(join(decoy, 'index.js'), 'throw new Error("Not an admitted SQLite dependency");');
+  }
+
+  const built = await readFile(new URL('../../../../dist/herdr/pane-endpoint.mjs', import.meta.url));
+  await mkdir(join(packageRoot, 'dist/herdr'), { recursive: true });
+  await writeFile(join(packageRoot, 'dist/herdr/pane-endpoint.mjs'), built);
+  await stagePaneEndpointInstallation(globalRoot, packageRoot);
+  const buildDigest = createHash('sha256').update(built).digest('hex');
+  const db = new Database(join(globalRoot, 'spider.db'));
+  try {
+    db.exec('CREATE TABLE session_homes(session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL)');
+    db.prepare('INSERT INTO session_homes VALUES (?, ?)').run(owner.sessionId, 17);
+  } finally { db.close(); }
+
+  const socket = join(root, 'core.sock'), binary = join(root, 'fixture-cli');
+  const sessionOwner: Owner = { ...owner, cwd: root, sessionFile: null, terminal: { ...owner.terminal, socket } };
+  const address = `${sessionOwner.terminal.coreId}/${sessionOwner.terminal.terminalId}`;
+  await writeFile(join(herdr, 'config.json'), JSON.stringify({ mode: 'core-only', globalRoot,
+    core: { binary, config: join(root, 'core.toml') }, agentDirectory: root, shellRc: join(root, 'shellrc'), machines: [] }));
+  await createProcessPresence(herdr).record({ ...presence, pid: process.pid, startIdentity: processStartTime(process.pid)!, sessionFile: null });
+  await createTerminalRegistry(herdr).record({ owner: sessionOwner, recordedAt: 1, coreStartedAt: 1, environment: { agentDirectory: root, extensionArguments: [] } });
+  await writePrivateJson(join(herdr, 'sessions', sessionOwner.sessionId, 'session.json'), {
+    ...feed, owner: sessionOwner, updatedAt: Date.now(), placement: null, ipc: null, errors: [],
+    runs: { rows: [], total: 0, truncated: false }, todos: { rows: [], total: 0, truncated: false },
+    triggers: [], approvals: [], notifications: [],
+    pace: { scope: 'session', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' },
+  } satisfies SessionFeed);
+
+  // Only the endpoint runs in a fresh process. Core transport returns fixed replies in that process.
+  const replies = {
+    [JSON.stringify(['server', 'status', '--json'])]: { version: '0.1.16', core: { id: identity.coreId } },
+    [JSON.stringify(['get', address, '--json'])]: { address, parent: null, labels: {}, state: 'live', status: { state: 'working' },
+      exit_code: null, reason: null, signal: null, finished_ms: null, created_ms: 42, title: 'pi', app: 'pi', foreground: { cwd: root } },
+  };
+  const preload = join(root, 'core-replies.mjs');
+  await writeFile(preload, `import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:net';
+import { PassThrough } from 'node:stream';
+const replies = ${JSON.stringify(replies)}, spawn = childProcess.spawn;
+childProcess.spawn = function (file, args, options) {
+  if (file !== ${JSON.stringify(binary)}) return spawn(file, args, options);
+  const reply = replies[JSON.stringify(args)];
+  const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+  queueMicrotask(() => {
+    if (reply) child.stdout.end(JSON.stringify(reply));
+    else child.stderr.write('Unexpected fixture core request: ' + JSON.stringify(args));
+    child.stderr.end();
+    child.emit('close', reply ? 0 : 1, null);
+  });
+  return child;
+};
+syncBuiltinESMExports();
+const server = createServer(socket => socket.end());
+await new Promise((resolve, reject) => server.once('error', reject).listen(${JSON.stringify(socket)}, resolve));
+server.unref();
+`);
+  const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, '-e', PANE_ENDPOINT_BOOTSTRAP, buildDigest, '1',
+    JSON.stringify({ version: 1, op: 'list', cursor: null, consoleCores: [] })],
+  { env: { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot, HC_SOCKET: socket, HC_SESSION: identity.sessionNamespace }, encoding: 'utf8', timeout: 5000 });
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ rows: [{ sessionId: owner.sessionId, target: { homeEpoch: 17 } }] });
 });
 
 test('source owner checks reuse one inventory but recheck the live feed and process', async () => {

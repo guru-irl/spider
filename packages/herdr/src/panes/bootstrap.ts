@@ -32,7 +32,7 @@ checkDigest();
 // The bundle's lazy SQLite requires belong to the admitted package, not the state directory.
 const requireFromPackage=module.createRequire(path.join(entry.packageRoot,'package.json'));
 module.registerHooks({resolve(specifier,context,next){
- if(context.parentURL===endpointURL&&(specifier==='better-sqlite3'||specifier==='sqlite-vec'))return {url:url.pathToFileURL(requireFromPackage.resolve(specifier)).href,shortCircuit:true};
+ if(context.parentURL===endpointURL&&(specifier==='better-sqlite3'||specifier==='better-sqlite3/package.json'||specifier==='sqlite-vec'))return {url:url.pathToFileURL(requireFromPackage.resolve(specifier)).href,shortCircuit:true};
  return next(specifier,context);
 }});
 const installed=await import(endpointURL).catch(error=>{if(error.url===endpointURL&&error.code==='ERR_MODULE_NOT_FOUND')fail('pane-installation-missing');throw error});

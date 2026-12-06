@@ -1,9 +1,7 @@
 // packages/host/src/control/migrate-cmd.ts
 import { existsSync, mkdirSync, copyFileSync, readdirSync, statSync, readFileSync, realpathSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
-import { openDbAt, openRepo, openRepoReadOnly, paths, resolveProject, SCHEMA_VERSION, type ProjectInfo } from "@spider/db-core";
-import type { Db } from "@spider/db-core";
-import DatabaseConstructor from "better-sqlite3";
+import { openDbAt, openRepo, openRepoReadOnly, openSqliteRaw, paths, resolveProject, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 
 export interface MigrateOptions {
   dryRun?: boolean;
@@ -59,7 +57,7 @@ function isAlreadyMigrated(dbPath: string): boolean {
   if (!existsSync(dbPath)) return true; // doesn't exist = nothing to migrate
   
   // I4: Open read-only to avoid modifying the DB
-  const db = new DatabaseConstructor(dbPath, { readonly: true, fileMustExist: true });
+  const db = openSqliteRaw(dbPath, { readonly: true, fileMustExist: true });
   try {
     // CRITICAL 1: Row-count-based, not table-existence-based
     // Check if repo-tier tables have any rows (old schema with data to migrate)
@@ -106,7 +104,7 @@ function createBackup(dbFiles: DbFile[], repoPath?: string): string {
   }
   if (repoPath) {
     // VACUUM INTO includes committed WAL contents in a consistent SQLite snapshot.
-    const db = new DatabaseConstructor(repoPath, { readonly: true, fileMustExist: true });
+    const db = openSqliteRaw(repoPath, { readonly: true, fileMustExist: true });
     try {
       const backupName = repoPath.replace(/\//g, "_").replace(/^_+/, "");
       db.prepare("VACUUM INTO ?").run(join(backupDir, backupName));
@@ -117,7 +115,7 @@ function createBackup(dbFiles: DbFile[], repoPath?: string): string {
 }
 
 /** Count rows in a table */
-function countRows(db: Db | DatabaseConstructor.Database, table: string): number {
+function countRows(db: Db | Db["raw"], table: string): number {
   try {
     const result = db.prepare(`SELECT COUNT(*) as n FROM ${table}`).get() as { n: number } | undefined;
     return result?.n ?? 0;
@@ -131,7 +129,7 @@ function analyzeMove(dbFile: DbFile): Record<string, number> {
   const counts: Record<string, number> = {};
   
   // I4: Open read-only
-  const db = new DatabaseConstructor(dbFile.path, { readonly: true, fileMustExist: true });
+  const db = openSqliteRaw(dbFile.path, { readonly: true, fileMustExist: true });
   
   try {
     for (const table of REPO_TABLES) {

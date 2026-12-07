@@ -106,11 +106,11 @@ it("shows cached conversation coverage and the blocked sequence range without op
   const before = snapshot(root), out: string[] = [], err: string[] = [];
   const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text) };
   expect(await main(["roam", "status", "partial", "--json"], io)).toBe(0);
-  expect(JSON.parse(out.join("")).conversationFeeds).toEqual([{ sessionId: "partial", state: "syncing", position: { cursor: 3, head: 8, collision: { seq: 5, through: 6 } } }]);
+  expect(JSON.parse(out.join("")).conversationFeeds).toEqual([{ sessionId: "partial", state: "blocked", position: { cursor: 3, head: 8, collision: { seq: 5, through: 6 } } }]);
   out.length = 0;
   expect(await main(["roam", "status"], io)).toBe(0);
   const text = out.join("");
-  expect(text).toContain("Conversation index partial: syncing (conflict at sequence 5; blocked range 4–6).");
+  expect(text).toContain("Conversation index partial: blocked (conflict at sequence 5; blocked range 4–6).");
   expect(text).toContain("Conversation index caught-up: ready.");
   expect(text).toContain("Conversation index not-offered: not shared.");
   expect(text).toContain("Conversation index outdated: not shared.");

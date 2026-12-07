@@ -108,6 +108,37 @@ it("reopens at zero under a new generation without clearing or renumbering recei
   expect(f.box.prepare("SELECT rev,name FROM conversation_sessions WHERE session_id='moved'").get()).toEqual({ rev: 5, name: "New generation title" });
 });
 
+it("does not rewrite an unchanged active receipt", () => {
+  const f = setup();
+  message(f.hub, 1, "ready");
+  const head = offer(f.hub);
+  beginConversationFeed(f.box, head);
+  const ready = applyConversationPage(f.box, head, page(f.hub, head, 0));
+  expect(ready).toEqual({ cursor: 1, head: 1, collision: null });
+  const changes = () => f.box.prepare("SELECT total_changes()").pluck().get();
+  const before = changes();
+  expect(beginConversationFeed(f.box, head)).toEqual(ready);
+  expect(changes()).toBe(before);
+});
+
+it("keeps the searchable copy when a new generation assigns an existing key a different sequence", () => {
+  const f = setup();
+  message(f.hub, 6, "retained");
+  const first = offer(f.hub);
+  beginConversationFeed(f.box, first);
+  expect(applyConversationPage(f.box, first, page(f.hub, first, 0)).cursor).toBe(6);
+
+  f.hub.exec(`UPDATE conversation_meta SET generation='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    UPDATE conversation_messages SET seq=3 WHERE seq=6;`);
+  const next = offer(f.hub);
+  expect(beginConversationFeed(f.box, next)).toEqual({ cursor: 0, head: 3, collision: null });
+  const blocked = { cursor: 0, head: 3, collision: { seq: 3, through: 3 } };
+  expect(applyConversationPage(f.box, next, page(f.hub, next, 0))).toEqual(blocked);
+  expect(beginConversationFeed(f.box, next)).toEqual(blocked);
+  expect(f.box.prepare(`SELECT m.seq FROM conversation_fts JOIN conversation_messages m ON m.id=conversation_fts.rowid
+    WHERE conversation_fts MATCH 'retained'`).pluck().all()).toEqual([6]);
+});
+
 it("does not advance past an oversized row or accept data for another scope", () => {
   const f = setup();
   message(f.hub, 1, "giant", "moved", "é".repeat(600_000));

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { openDb, setGlobalDbPathForTests } from "@spider/db-core";
+import { openDb, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
 import { createReplica } from "@spider/db-core/testutil";
 import { catalogReplica, recordLocation, replicaPath } from "@spider/db-core/roam/catalog";
@@ -16,11 +16,17 @@ import { addMemory } from "@spider/memory";
 import { RunStore } from "../../../subagents/src/run-store";
 import { emitLog } from "../../../subagents/src/run-events";
 import { runSearch } from "../actions/search";
+import { seedConversation } from "./helpers/conversations";
 
 const machine = "11111111-1111-4111-8111-111111111111";
 const key = "worktree:fixture-repo:fixture-workspace" as const;
 const fixtures: ReturnType<typeof createReplica>[] = [];
-afterEach(() => { setGlobalDbPathForTests(null); for (const f of fixtures.splice(0)) f.close(); });
+const replicas: Db[] = [];
+afterEach(() => {
+  setGlobalDbPathForTests(null);
+  for (const db of replicas.splice(0)) if (db.raw.open) db.close();
+  for (const f of fixtures.splice(0)) f.close();
+});
 
 function setup() {
   const global = createReplica("global", machine), local = createReplica("worktree", machine), repo = createReplica("repo", machine);
@@ -28,6 +34,7 @@ function setup() {
   setGlobalDbPathForTests(global.db.raw.name);
   mkdirSync(join(global.root, "roam", "stores"), { recursive: true, mode: 0o700 });
   const remote = openDbAt(replicaPath(global.db, key), "worktree", { allowRoamStoreCreation: true });
+  replicas.push(remote);
   remote.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
   for (const id of ["selected", "other"]) {
     remote.prepare("INSERT INTO sessions(id,name,summary,started_at) VALUES (?, ?, ?, 1)").run(id, `needle ${id}`, `summary ${id}`);
@@ -156,6 +163,48 @@ it("searches real schema-13 local history without migration or a roaming catalog
     expect(legacy.pragma("user_version")).toBe(13); expect(global.pragma("user_version")).toBe(13);
   } finally { legacy.close(); global.close(); f.remote.close(); }
 }, 5000);
+
+it("ranks only the caller's runs alongside ordinary worktree and repo hits", async () => {
+  const f = setup();
+  new RunStore(f.local.db).create({ sessionId: "selected", agent: "worker", task: "needle stale run" });
+  const ctx = { ...f.ctx, sessionId: "selected" };
+  const args = { query: "needle", kinds: ["run", "session", "memory"] };
+  const result = await runSearch(args, ctx);
+  expect(result.details).toHaveLength(4);
+  expect(result.details).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: "run", snippet: "needle run selected", rrfScore: expect.any(Number) }),
+    expect.objectContaining({ kind: "run", snippet: "needle history selected", rrfScore: expect.any(Number) }),
+    expect.objectContaining({ kind: "session", id: "local" }),
+    expect.objectContaining({ kind: "memory", snippet: "needle memory" }),
+  ]));
+  expect((await runSearch({ ...args, limit: 1 }, ctx)).details).toEqual(result.details.slice(0, 1));
+  const defaults = await runSearch({ query: "needle" }, ctx);
+  expect(defaults.details.map(row => row.kind).sort()).toEqual(["memory", "session"]);
+});
+
+it("does not substitute local runs when the caller's known replica is missing", async () => {
+  const f = setup();
+  recordLocation(f.global.db, { sessionId: "selected", stores: ["worktree:fixture-repo:missing"], home: null });
+  new RunStore(f.local.db).create({ sessionId: "selected", agent: "worker", task: "needle stale caller" });
+  new RunStore(f.local.db).create({ sessionId: "local", agent: "worker", task: "needle unrelated run" });
+  const ctx = { ...f.ctx, sessionId: "selected" };
+  const runs = await runSearch({ query: "needle", kinds: ["run"] }, ctx);
+  expect(runs.details).toEqual([]);
+  expect(runs.text).toMatch(/history unavailable/i);
+  const mixed = await runSearch({ query: "needle", kinds: ["run", "memory"] }, ctx);
+  expect(mixed.details).toMatchObject([{ kind: "memory", snippet: "needle memory" }]);
+  expect(mixed.text).toMatch(/history unavailable/i);
+});
+
+it("honors around before an explicit session or caller run lookup", async () => {
+  const f = setup();
+  const date = "2026-10-02T17:27:00.000Z";
+  seedConversation(f.repo.db, { sessionId: "indexed", startedAt: date, messages: [
+    { entryAt: date, entryId: "entry", part: 0, kind: "user", text: "needle conversation" },
+  ] });
+  const result = await runSearch({ around: "conv:indexed:2", session: "other", query: "needle", kinds: ["run"] }, { ...f.ctx, sessionId: "selected" });
+  expect(result.details).toMatchObject([{ id: "conv:indexed:2", kind: "conversation", snippet: "needle conversation" }]);
+});
 
 it("unknown session search does not fall back", async () => {
   const f = setup();

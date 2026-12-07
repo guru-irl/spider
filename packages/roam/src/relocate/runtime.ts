@@ -12,7 +12,7 @@ import { forgottenDestinationRefusal, isRevoked } from "../revocation";
 import { createTransport } from "../transport";
 import { createSync } from "../sync";
 import { createConversationSender } from "../conversation-feed-send";
-import { catchUpStoppedReturns } from "../conversation-return";
+import { createStoppedReturnIndexer } from "../conversation-return";
 import type { Clock, GitPorts, Transport } from "../contracts";
 import { openOutgoingStaging } from "../staging";
 import { createHomeStore, readManagedHome, type HubHomeStore } from "./home";
@@ -142,13 +142,12 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const liveHub = overrides.liveHub && isHub;
     let reconciler: SessionReconciler | undefined;
     let syncConversation: ReturnType<typeof createConversationSender> | undefined;
+    let catchUpReturns: ReturnType<typeof createStoppedReturnIndexer> | undefined;
     const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,stagingRoot,assignLegacyFirstHomes:false,
       ...(liveHub && {
         onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); },
-        async onBackgroundFeed(peer, continuing) {
-          if (!continuing) await catchUpStoppedReturns(peer.machineId, options);
-          return await syncConversation?.(peer) ?? false;
-        },
+        async onHubCycle() { await catchUpReturns?.(); },
+        async onBackgroundFeed(peer) { return await syncConversation?.(peer) ?? false; },
       }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};
@@ -194,8 +193,11 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       } catch { return []; } // Progress recovery is not a prerequisite for hub admission.
     };
     const operations = createSessionOperations({ clock: localClock, machineLabels, interrupted: interrupted() });
-    if (liveHub) syncConversation = createConversationSender(options, createRelocateJournal(journal, config.machineId), transport, stagingRoot,
-      machineId => operations.hasMoveForPeer(machineId, sessionId => readManagedHome(core.db, sessionId)));
+    if (liveHub) {
+      catchUpReturns = createStoppedReturnIndexer(options);
+      syncConversation = createConversationSender(options, createRelocateJournal(journal, config.machineId), transport, stagingRoot,
+        machineId => operations.hasMoveForPeer(machineId, sessionId => readManagedHome(core.db, sessionId)));
+    }
     // The operation binding and transition must be on the home CAS connection.
     const stopStore = createSessionStopStore(core.db);
     const checkMacSource = (id: SessionId) => checkMacSourceWriters(id, options);

@@ -1,5 +1,5 @@
 // Register the fixture's /proc descriptor adapter before loading the v0 agent.
-import { contextRelocateFixture, id, mac, destination, source } from "./fixtures/stopped-relocate";
+import { contextRelocateFixture, id, mac, destination } from "./fixtures/stopped-relocate";
 import { renameSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -206,7 +206,7 @@ it("a box with a reserved move holder refuses both offers and staged feed RPCs",
   const offer = f.calls.map(call => call.input).find(input => input.kind === "conversation-feed" && input.action === "offer");
   const artifact = f.calls.map(call => call.input).find(input => feedArtifact(input)?.action === "begin");
   if (!offer || !artifact) throw new Error("The fixture needs an active offer and artifact");
-  const lease = staging.acquireTransferLease(join(f.box.root, "roam", "staging"), source, f.config.limits.peerConcurrency, true);
+  const lease = staging.acquireTransferLease(join(f.box.root, "roam", "staging"), mac, f.config.limits.peerConcurrency, true);
   if (!lease) throw new Error("Could not take the move slot");
   try {
     expect(await f.boxCall(artifact)).toMatchObject({ ok: true, value: { wire: { code: 3 } } });
@@ -309,6 +309,59 @@ it("switches scope mid-backfill without losing rows or reporting the old scope a
   expect(search(other).details.map(row => row.snippet).sort()).toEqual(["shared-early needle", "shared-late needle"]);
   expect(search(other).text).not.toMatch(/still syncing/i);
   f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()).toBe(259));
+});
+
+it("skips ready offers but reasserts scope after a lost mode-changing reply", async () => {
+  const f = await away(), other = "other-session";
+  message(f.repo, 1, "own");
+  message(f.repo, 2, "not-yet-shared", other);
+  const position = (session: string) => f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, session));
+  const requests = () => f.calls.filter(({ input }) => input.kind === "conversation-feed" || feedArtifact(input)).length;
+  await syncOnce(f);
+  expect(position(id)).toEqual({ cursor: 1, head: 1, collision: null });
+  const ready = requests();
+  await syncOnce(f);
+  expect(requests()).toBe(ready);
+
+  f.config.shareRepoConversations = true;
+  let lostWide = false;
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (!lostWide && input.kind === "conversation-feed" && input.action === "offer" && input.offer.scope === null) {
+      lostWide = true;
+      throw new Error("fixture lost the reply after the box switched to repo scope");
+    }
+    return reply;
+  });
+  await syncOnce(f);
+  expect(lostWide).toBe(true);
+  expect(position(other)).toEqual({ cursor: 0, head: 2, collision: null });
+
+  f.config.shareRepoConversations = false;
+  await syncOnce(f);
+  expect(position(other)).toBeUndefined();
+  expect(position(id)).toEqual({ cursor: 1, head: 1, collision: null });
+  message(f.repo, 3, "new-own");
+  await syncOnce(f);
+  expect(position(id)).toEqual({ cursor: 3, head: 3, collision: null });
+});
+
+it("does not resolve an unreachable peer again for feed work after store sync", async () => {
+  const f = await away();
+  message(f.repo, 1, "offer-after-reconnect");
+  const resolve = vi.spyOn(f.runtime.options.transport, "resolve");
+  f.hooks((input, run) => {
+    if (input.kind === "data" && input.operation.kind === "stores")
+      return Promise.reject(Object.assign(new Error("fixture link unavailable"), { code: "ECONNREFUSED" }));
+    return run();
+  });
+  expect(await f.runtime.sync.syncBackground(destination)).toMatchObject([{ code: 3 }]);
+  await f.runtime.sync.drain();
+  expect(resolve.mock.calls.filter(([, options]) => options?.timeoutMs === f.config.limits.controlMs)).toEqual([]);
+  expect(f.artifactKinds()).not.toContain("conversation-feed");
+  f.hooks(undefined);
+  await syncOnce(f);
+  expect(f.artifactKinds()).toContain("conversation-feed");
 });
 
 it("widens only when the hub opts into repository sharing", async () => {

@@ -4,7 +4,8 @@ import { storeScope } from "@spider/db-core/roam/codec";
 import { readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { createAgentPorts, handleAgentOperation, handleAgentArtifactRequest, UNSCOPED_BOX_ARTIFACT_REFUSAL } from "../agent";
 import { createStorePort } from "../stores";
-import { acceptsConversationArtifact, receiveConversationFeed } from "../conversation-feed-receive";
+import { ARTIFACT_PEER_SLOT_BUSY } from "../artifacts";
+import { acceptsConversationArtifact, boxConversationPaused, receiveConversationFeed } from "../conversation-feed-receive";
 import { isConversationArtifact, parseConversationFeedRequest, type ConversationFeedRequest } from "../conversation-feed-protocol";
 import { resolveParticipantPi } from "../launcher";
 import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./local";
@@ -14,7 +15,7 @@ import { decodeStopBlocker, type StopMode, type StopObservation } from "./sessio
 import { captureContextSession, installContextArrival, readPreparedCapture, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { fields, parseContextCapture, parseContextPlan, parseHome, parseMoveHome, parseMoveId, parseMoveTarget, parsePlacement, parseStartupRowsProof, parseStoreCuts, isStartupDigest, sessionArtifactForMove } from "./journal";
 import type { Operation, Outcome, Peer, Transport } from "../contracts";
-import { artifactId, kindLimit } from "../staging";
+import { artifactId, conversationStagingRoot, kindLimit } from "../staging";
 import { bulkExportSpace, bulkOffer, bulkStagingCap, isStoreArtifactKind, parseBulkEncoding } from "../bulk-format";
 import { errorDiagnostic, object, text } from "./journal";
 import { MovePeerRefusal } from "../peer-errors";
@@ -398,13 +399,17 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         const args = object(operation.args), conversation = args.kind === "conversation-feed";
         if ((conversation && (options.config.role !== "box" || r.move)) || (!conversation && isConversationArtifact(args.artifactId)))
           return refusal("invalid-arguments", "The conversation artifact does not have an authorized receiving box.");
+        if (conversation && boxConversationPaused(options))
+          return { ok: true, value: { version: 1, wire: { code: 3, reason: ARTIFACT_PEER_SLOT_BUSY } } };
         const bytes = r.bytes === null ? undefined : Buffer.from(r.bytes, "base64");
         if (bytes && (bytes.length > options.limits.chunkBytes || bytes.toString("base64") !== r.bytes))
           return refusal("invalid-arguments", "The artifact bytes exceed the private chunk boundary.");
         const dispatch = async () => {
           const stores = createStorePort(options.config, options.globalDb, { blockedStores: options.cutover?.blockedStores });
           try {
-            const agent = createAgentPorts({ config: options.config, journal: options.journal, root: stagingRoot(options), openStore: stores.openStore });
+            const root = stagingRoot(options);
+            const agent = createAgentPorts({ config: options.config, journal: options.journal,
+              root: conversation ? conversationStagingRoot(root) : root, openStore: stores.openStore });
             const wire = await handleAgentArtifactRequest(r.input,bytes,r.sourceMachine,agent,
               conversation ? id => acceptsConversationArtifact(id, operation.id as string, options) : undefined);
             return { ok: true, value: { version: 1, wire: JSON.parse(wire.toString("utf8")) } } as const;

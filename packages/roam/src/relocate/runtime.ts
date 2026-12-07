@@ -170,7 +170,6 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         finally {outgoing.close();}
       },
     }};
-    if (liveHub) syncConversation = createConversationSender(options, createRelocateJournal(journal, config.machineId), transport, stagingRoot);
     const adapters=createRelocateAdapters(options);
     const relocatePorts = {
       ...adapters.ports,
@@ -195,6 +194,8 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
       } catch { return []; } // Progress recovery is not a prerequisite for hub admission.
     };
     const operations = createSessionOperations({ clock: localClock, machineLabels, interrupted: interrupted() });
+    if (liveHub) syncConversation = createConversationSender(options, createRelocateJournal(journal, config.machineId), transport, stagingRoot,
+      machineId => operations.hasMoveForPeer(machineId, sessionId => readManagedHome(core.db, sessionId)));
     // The operation binding and transition must be on the home CAS connection.
     const stopStore = createSessionStopStore(core.db);
     const checkMacSource = (id: SessionId) => checkMacSourceWriters(id, options);

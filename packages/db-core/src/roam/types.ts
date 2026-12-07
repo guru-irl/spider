@@ -1,13 +1,15 @@
 import type { Db } from "../db";
+import type { SessionRowEntity } from "../session-row-keys";
 
 export type Scope = "global" | "repo" | "worktree";
 export type MachineId = string;
 export type StoreKey = "global" | `repo:${string}` | `worktree:${string}:${string}`;
-export type Entity = "global_memory" | "memory" | "sessions" | "todos" | "runs" | "run_events" | "session_homes";
+export type Entity = "global_memory" | "memory" | "sessions" | "todos" | "runs" | "run_events" | "session_homes" | SessionRowEntity;
 export interface Descriptor {
   scope: Scope;
   table: string;
   key: string;
+  generatedKey?: true;
   columns: readonly string[];
   sessionColumn: string | null;
   immutable: readonly string[];

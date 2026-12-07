@@ -250,13 +250,16 @@ function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter,
   const body = change.body!;
   if (before) {
     const columns = descriptor.columns.filter(column => column !== descriptor.key);
-    const clearProcess = change.entity === "runs" && body.origin_machine !== meta.machine_id
-      ? ", pid = NULL, host_pid = NULL, pid_start_time = NULL, intercom_session = NULL" : "";
-    db.prepare(`UPDATE ${descriptor.table} SET ${columns.map(column => `${column} = ?`).join(", ")}${clearProcess} WHERE ${descriptor.key} = ?`)
+    const clearLocal = change.entity === "runs" && body.origin_machine !== meta.machine_id
+      ? ", pid = NULL, host_pid = NULL, pid_start_time = NULL, intercom_session = NULL"
+      : change.entity === "status_pull_requests" && before.body.generation !== body.generation
+        ? ", title = NULL, state = NULL, last_attempt = NULL, rate_limited = 0" : "";
+    db.prepare(`UPDATE ${descriptor.table} SET ${columns.map(column => `${column} = ?`).join(", ")}${clearLocal} WHERE ${descriptor.key} = ?`)
       .run(...columns.map(column => body[column]), change.rowKey);
   } else {
-    db.prepare(`INSERT INTO ${descriptor.table} (${descriptor.columns.join(", ")}) VALUES (${descriptor.columns.map(() => "?").join(", ")})`)
-      .run(...descriptor.columns.map(column => body[column]));
+    const columns = descriptor.generatedKey ? descriptor.columns.filter(column => column !== descriptor.key) : descriptor.columns;
+    db.prepare(`INSERT INTO ${descriptor.table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`)
+      .run(...columns.map(column => body[column]));
   }
   const after = baseRow(db, descriptor, change.rowKey);
   if (!after) throw new Error("Roaming row was not written");

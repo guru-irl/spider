@@ -3,6 +3,8 @@
 // Fresh stores and existing stores both receive the schema 14 additions in roam/schema.ts.
 // Do not rename. `vectors` (vec0) is created at runtime by Db.loadVec(), not here.
 
+import { sessionRowKeyColumn } from "./session-row-keys";
+
 export const GLOBAL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS projects (
   project_key     TEXT PRIMARY KEY,
@@ -177,7 +179,7 @@ CREATE TABLE IF NOT EXISTS curator_state (
 );
 ${CONVERSATIONS_SCHEMA}`;
 
-// Local to the worktree. Roam does not capture these tables.
+// Worktree rows. Roaming capture is installed separately at activation.
 export const DECISIONS_SCHEMA: string = `
 CREATE TABLE IF NOT EXISTS decisions (
   session_id TEXT NOT NULL,
@@ -200,6 +202,7 @@ CREATE TABLE IF NOT EXISTS decisions (
   answer_seq INTEGER,
   answered_at INTEGER,
   delivered_at INTEGER,
+  ${sessionRowKeyColumn("decisions")},
   PRIMARY KEY (session_id, number)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_decisions_session_answer_seq
@@ -210,6 +213,7 @@ CREATE TABLE IF NOT EXISTS status_reports (
   version INTEGER NOT NULL,
   report_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
+  ${sessionRowKeyColumn("status_reports")},
   PRIMARY KEY (session_id, version)
 );
 
@@ -222,6 +226,7 @@ CREATE TABLE IF NOT EXISTS status_pull_requests (
   state TEXT CHECK (state IN ('open', 'draft')),
   last_attempt INTEGER,
   rate_limited INTEGER NOT NULL DEFAULT 0 CHECK (rate_limited IN (0, 1)),
+  ${sessionRowKeyColumn("status_pull_requests")},
   PRIMARY KEY (session_id, key)
 );
 `;

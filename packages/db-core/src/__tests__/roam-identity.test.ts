@@ -310,11 +310,13 @@ describe("roaming identities", () => {
         global_memory: ["id"], memory: ["id"], sessions: ["imported_from"], todos: ["id"],
         runs: ["pid", "host_pid", "pid_start_time", "intercom_session"],
         run_events: ["id"], session_homes: [],
+        decisions: ["seen_revision"], status_reports: [],
+        status_pull_requests: ["title", "state", "last_attempt", "rate_limited"],
       };
       expect(Object.keys(DESCRIPTORS).sort()).toEqual(Object.keys(omissions).sort());
       for (const entity of Object.keys(omissions) as Entity[]) {
         const descriptor = DESCRIPTORS[entity];
-        const actual = db.prepare(`PRAGMA table_info(${descriptor.table})`).all() as { name: string }[];
+        const actual = db.prepare(`PRAGMA table_xinfo(${descriptor.table})`).all() as { name: string }[];
         expect([...descriptor.columns].sort()).toEqual(actual.map(column => column.name).filter(name => !omissions[entity].includes(name)).sort());
         expect(descriptor.columns).toContain(descriptor.key);
       }

@@ -1,4 +1,11 @@
+import { SESSION_ROW_KEY_COLUMN, SESSION_ROW_KEYS, type SessionRowEntity } from "../session-row-keys";
 import type { Descriptor, Entity } from "./types";
+
+function sessionRow(table: SessionRowEntity, fields: readonly string[]): Descriptor {
+  const identity = [SESSION_ROW_KEY_COLUMN, "session_id", SESSION_ROW_KEYS[table]];
+  return { scope: "worktree", table, key: SESSION_ROW_KEY_COLUMN, generatedKey: true,
+    sessionColumn: "session_id", immutable: identity, columns: [...identity, ...fields] };
+}
 
 export const DESCRIPTORS: Readonly<Record<Entity, Descriptor>> = {
   global_memory: {
@@ -25,6 +32,12 @@ export const DESCRIPTORS: Readonly<Record<Entity, Descriptor>> = {
     scope: "worktree", table: "run_events", key: "uuid", sessionColumn: "session_id", immutable: ["uuid", "session_id"],
     columns: ["uuid", "run_id", "session_id", "ts", "type", "tool", "summary", "payload"],
   },
+  decisions: sessionRow("decisions", [
+    "title", "why", "question", "options_json", "recommended_json", "multi_select", "waiting", "state", "revision",
+    "answer_json", "note", "withdraw_reason", "created_at", "updated_at", "answer_seq", "answered_at", "delivered_at",
+  ]),
+  status_reports: sessionRow("status_reports", ["report_json", "created_at"]),
+  status_pull_requests: sessionRow("status_pull_requests", ["url", "generation"]),
   session_homes: {
     scope: "global", table: "session_homes", key: "session_id", sessionColumn: null, immutable: ["session_id"],
     columns: ["session_id", "machine_id", "epoch", "move_id", "updated_at", "state", "destination"],

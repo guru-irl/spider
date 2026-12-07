@@ -104,8 +104,12 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       let use = cached?.db.raw.open && cached.link.file === link.file && cached.link.dev === link.dev && cached.link.ino === link.ino
         ? cached.db : undefined;
       if (cached && !use) { if (cached.db.raw.open) cached.db.close(); linkedHandles.delete(key); }
+      const reused = use;
       try {
-        use = openLinkedStore(globalDb, link, file => use ?? openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 }));
+        use = openLinkedStore(globalDb, link, file => reused ?? openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 }));
+        // A linked store may receive rows before a local Pi has ever opened it
+        // on this release. Migrate its columns without activating capture.
+        if (scope === "worktree" && !reused) migrate(use, scope, { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
         linkedHandles.set(key, { link, db: use });
         return use;
       } catch (error) {

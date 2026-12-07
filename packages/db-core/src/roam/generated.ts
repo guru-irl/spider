@@ -926,6 +926,395 @@ END;` },
   ],
 };
 
+export const GENERATED_SESSION_ROW_TRIGGERS: readonly GeneratedTrigger[] = [
+  { name: "roam_decisions_frozen_bi", sql: `CREATE TRIGGER roam_decisions_frozen_bi BEFORE INSERT ON decisions
+WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT state FROM roam_sessions WHERE session_id = NEW.session_id)
+		IN ('frozen', 'retired');
+END;` },
+  { name: "roam_decisions_capture_ai", sql: `CREATE TRIGGER roam_decisions_capture_ai AFTER INSERT ON decisions
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = NEW.session_id)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'decisions', NEW.roam_key, 'put', hlc_ms, hlc_count,
+		machine_id, stream_id, NEW.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = NEW.session_id), 14,
+		json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'number', NEW.number,
+			'title', NEW.title, 'why', NEW.why, 'question', NEW.question,
+			'options_json', NEW.options_json, 'recommended_json', NEW.recommended_json, 'multi_select', NEW.multi_select,
+			'waiting', NEW.waiting, 'state', NEW.state, 'revision', NEW.revision,
+			'answer_json', NEW.answer_json, 'note', NEW.note, 'withdraw_reason', NEW.withdraw_reason,
+			'created_at', NEW.created_at, 'updated_at', NEW.updated_at, 'answer_seq', NEW.answer_seq,
+			'answered_at', NEW.answered_at, 'delivered_at', NEW.delivered_at)
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 0
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_decisions_frozen_bu", sql: `CREATE TRIGGER roam_decisions_frozen_bu BEFORE UPDATE ON decisions
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT importing FROM roam_meta WHERE id = 1) = 0
+		AND ((SELECT state FROM roam_sessions WHERE session_id = OLD.session_id) IN ('frozen', 'retired')
+			OR (SELECT state FROM roam_sessions WHERE session_id = NEW.session_id) IN ('frozen', 'retired'));
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.roam_key IS NOT OLD.roam_key;
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.session_id IS NOT OLD.session_id;
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.number IS NOT OLD.number;
+END;` },
+  { name: "roam_decisions_frozen_bd", sql: `CREATE TRIGGER roam_decisions_frozen_bd BEFORE DELETE ON decisions
+WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT state FROM roam_sessions WHERE session_id = OLD.session_id)
+		IN ('frozen', 'retired');
+END;` },
+  { name: "roam_decisions_capture_au", sql: `CREATE TRIGGER roam_decisions_capture_au AFTER UPDATE ON decisions
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = NEW.session_id)
+	AND json_object('roam_key', OLD.roam_key, 'session_id', OLD.session_id, 'number', OLD.number,
+			'title', OLD.title, 'why', OLD.why, 'question', OLD.question,
+			'options_json', OLD.options_json, 'recommended_json', OLD.recommended_json, 'multi_select', OLD.multi_select,
+			'waiting', OLD.waiting, 'state', OLD.state, 'revision', OLD.revision,
+			'answer_json', OLD.answer_json, 'note', OLD.note, 'withdraw_reason', OLD.withdraw_reason,
+			'created_at', OLD.created_at, 'updated_at', OLD.updated_at, 'answer_seq', OLD.answer_seq,
+			'answered_at', OLD.answered_at, 'delivered_at', OLD.delivered_at) IS NOT json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'number', NEW.number,
+			'title', NEW.title, 'why', NEW.why, 'question', NEW.question,
+			'options_json', NEW.options_json, 'recommended_json', NEW.recommended_json, 'multi_select', NEW.multi_select,
+			'waiting', NEW.waiting, 'state', NEW.state, 'revision', NEW.revision,
+			'answer_json', NEW.answer_json, 'note', NEW.note, 'withdraw_reason', NEW.withdraw_reason,
+			'created_at', NEW.created_at, 'updated_at', NEW.updated_at, 'answer_seq', NEW.answer_seq,
+			'answered_at', NEW.answered_at, 'delivered_at', NEW.delivered_at)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'decisions', NEW.roam_key, 'put', hlc_ms, hlc_count,
+		machine_id, stream_id, NEW.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = NEW.session_id), 14,
+		json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'number', NEW.number,
+			'title', NEW.title, 'why', NEW.why, 'question', NEW.question,
+			'options_json', NEW.options_json, 'recommended_json', NEW.recommended_json, 'multi_select', NEW.multi_select,
+			'waiting', NEW.waiting, 'state', NEW.state, 'revision', NEW.revision,
+			'answer_json', NEW.answer_json, 'note', NEW.note, 'withdraw_reason', NEW.withdraw_reason,
+			'created_at', NEW.created_at, 'updated_at', NEW.updated_at, 'answer_seq', NEW.answer_seq,
+			'answered_at', NEW.answered_at, 'delivered_at', NEW.delivered_at)
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 0
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_decisions_capture_ad", sql: `CREATE TRIGGER roam_decisions_capture_ad AFTER DELETE ON decisions
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = OLD.session_id)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'decisions', OLD.roam_key, 'delete', hlc_ms, hlc_count,
+		machine_id, stream_id, OLD.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = OLD.session_id), 14,
+		NULL
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 1
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_status_reports_frozen_bi", sql: `CREATE TRIGGER roam_status_reports_frozen_bi BEFORE INSERT ON status_reports
+WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT state FROM roam_sessions WHERE session_id = NEW.session_id)
+		IN ('frozen', 'retired');
+END;` },
+  { name: "roam_status_reports_capture_ai", sql: `CREATE TRIGGER roam_status_reports_capture_ai AFTER INSERT ON status_reports
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = NEW.session_id)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'status_reports', NEW.roam_key, 'put', hlc_ms, hlc_count,
+		machine_id, stream_id, NEW.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = NEW.session_id), 14,
+		json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'version', NEW.version,
+			'report_json', NEW.report_json, 'created_at', NEW.created_at)
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 0
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_status_reports_frozen_bu", sql: `CREATE TRIGGER roam_status_reports_frozen_bu BEFORE UPDATE ON status_reports
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT importing FROM roam_meta WHERE id = 1) = 0
+		AND ((SELECT state FROM roam_sessions WHERE session_id = OLD.session_id) IN ('frozen', 'retired')
+			OR (SELECT state FROM roam_sessions WHERE session_id = NEW.session_id) IN ('frozen', 'retired'));
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.roam_key IS NOT OLD.roam_key;
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.session_id IS NOT OLD.session_id;
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.version IS NOT OLD.version;
+END;` },
+  { name: "roam_status_reports_frozen_bd", sql: `CREATE TRIGGER roam_status_reports_frozen_bd BEFORE DELETE ON status_reports
+WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT state FROM roam_sessions WHERE session_id = OLD.session_id)
+		IN ('frozen', 'retired');
+END;` },
+  { name: "roam_status_reports_capture_au", sql: `CREATE TRIGGER roam_status_reports_capture_au AFTER UPDATE ON status_reports
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = NEW.session_id)
+	AND json_object('roam_key', OLD.roam_key, 'session_id', OLD.session_id, 'version', OLD.version,
+			'report_json', OLD.report_json, 'created_at', OLD.created_at) IS NOT json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'version', NEW.version,
+			'report_json', NEW.report_json, 'created_at', NEW.created_at)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'status_reports', NEW.roam_key, 'put', hlc_ms, hlc_count,
+		machine_id, stream_id, NEW.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = NEW.session_id), 14,
+		json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'version', NEW.version,
+			'report_json', NEW.report_json, 'created_at', NEW.created_at)
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 0
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_status_reports_capture_ad", sql: `CREATE TRIGGER roam_status_reports_capture_ad AFTER DELETE ON status_reports
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = OLD.session_id)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'status_reports', OLD.roam_key, 'delete', hlc_ms, hlc_count,
+		machine_id, stream_id, OLD.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = OLD.session_id), 14,
+		NULL
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 1
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_status_pull_requests_frozen_bi", sql: `CREATE TRIGGER roam_status_pull_requests_frozen_bi BEFORE INSERT ON status_pull_requests
+WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT state FROM roam_sessions WHERE session_id = NEW.session_id)
+		IN ('frozen', 'retired');
+END;` },
+  { name: "roam_status_pull_requests_capture_ai", sql: `CREATE TRIGGER roam_status_pull_requests_capture_ai AFTER INSERT ON status_pull_requests
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = NEW.session_id)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'status_pull_requests', NEW.roam_key, 'put', hlc_ms, hlc_count,
+		machine_id, stream_id, NEW.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = NEW.session_id), 14,
+		json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'key', NEW.key,
+			'url', NEW.url, 'generation', NEW.generation)
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 0
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_status_pull_requests_frozen_bu", sql: `CREATE TRIGGER roam_status_pull_requests_frozen_bu BEFORE UPDATE ON status_pull_requests
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT importing FROM roam_meta WHERE id = 1) = 0
+		AND ((SELECT state FROM roam_sessions WHERE session_id = OLD.session_id) IN ('frozen', 'retired')
+			OR (SELECT state FROM roam_sessions WHERE session_id = NEW.session_id) IN ('frozen', 'retired'));
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.roam_key IS NOT OLD.roam_key;
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.session_id IS NOT OLD.session_id;
+	SELECT RAISE(ABORT, 'roaming identity cannot change') WHERE NEW.key IS NOT OLD.key;
+END;` },
+  { name: "roam_status_pull_requests_frozen_bd", sql: `CREATE TRIGGER roam_status_pull_requests_frozen_bd BEFORE DELETE ON status_pull_requests
+WHEN (SELECT importing FROM roam_meta WHERE id = 1) = 0
+BEGIN
+	SELECT RAISE(ABORT, 'session is frozen')
+	WHERE (SELECT state FROM roam_sessions WHERE session_id = OLD.session_id)
+		IN ('frozen', 'retired');
+END;` },
+  { name: "roam_status_pull_requests_capture_au", sql: `CREATE TRIGGER roam_status_pull_requests_capture_au AFTER UPDATE ON status_pull_requests
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = NEW.session_id)
+	AND json_object('roam_key', OLD.roam_key, 'session_id', OLD.session_id, 'key', OLD.key,
+			'url', OLD.url, 'generation', OLD.generation) IS NOT json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'key', NEW.key,
+			'url', NEW.url, 'generation', NEW.generation)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'status_pull_requests', NEW.roam_key, 'put', hlc_ms, hlc_count,
+		machine_id, stream_id, NEW.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = NEW.session_id), 14,
+		json_object('roam_key', NEW.roam_key, 'session_id', NEW.session_id, 'key', NEW.key,
+			'url', NEW.url, 'generation', NEW.generation)
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 0
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+  { name: "roam_status_pull_requests_capture_ad", sql: `CREATE TRIGGER roam_status_pull_requests_capture_ad AFTER DELETE ON status_pull_requests
+WHEN (SELECT capture_enabled = 1 AND importing = 0 FROM roam_meta WHERE id = 1)
+	AND EXISTS (SELECT 1 FROM roam_sessions WHERE session_id = OLD.session_id)
+BEGIN
+	UPDATE roam_meta SET (hlc_ms, hlc_count) = (
+		WITH sample(ms) AS (
+			SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)
+		)
+		SELECT max(roam_meta.hlc_ms, sample.ms),
+			CASE WHEN sample.ms > roam_meta.hlc_ms THEN 0 ELSE roam_meta.hlc_count + 1 END
+		FROM sample
+	) WHERE id = 1;
+	INSERT INTO roam_changes (
+		change_id, entity, row_key, op, hlc_ms, hlc_count,
+		origin_machine, origin_stream, writer_session, writer_epoch,
+		schema_version, body_json
+	)
+	SELECT lower(hex(randomblob(16))), 'status_pull_requests', OLD.roam_key, 'delete', hlc_ms, hlc_count,
+		machine_id, stream_id, OLD.session_id,
+		(SELECT epoch FROM roam_sessions WHERE session_id = OLD.session_id), 14,
+		NULL
+	FROM roam_meta WHERE id = 1;
+	INSERT INTO roam_versions
+	SELECT entity, row_key, change_id, hlc_ms, hlc_count,
+		origin_machine, origin_stream, 1
+	FROM roam_changes WHERE seq = last_insert_rowid()
+	ON CONFLICT(entity, row_key) DO UPDATE SET
+		change_id = excluded.change_id, hlc_ms = excluded.hlc_ms,
+		hlc_count = excluded.hlc_count, origin_machine = excluded.origin_machine,
+		origin_stream = excluded.origin_stream, deleted = excluded.deleted;
+END;` },
+];
+
 export const GENERATED_CAPTURE_SQL: Readonly<Record<Scope, string>> = {
   global: GENERATED_TRIGGERS.global.map(trigger => trigger.sql).join("\n"),
   repo: GENERATED_TRIGGERS.repo.map(trigger => trigger.sql).join("\n"),

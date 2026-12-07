@@ -5,6 +5,8 @@ import {
 import type { Stats } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isPullRequestKey, parsePullRequest } from "../pull-request-ref";
+import { isSessionRowEntity, SESSION_ROW_KEYS, type SessionRowEntity } from "../session-row-keys";
 import { DESCRIPTORS } from "./descriptors";
 import { assertClockWithinSkew, assertHlc, validUnicode } from "./hlc";
 import { peerRowSkip } from "./row-authority";
@@ -24,6 +26,12 @@ const BODY_SHAPES: Readonly<Record<Entity, BodyShape>> = {
   todos: { required: ["uuid", "session_id", "seq", "text", "done", "created_at"], integers: ["seq", "done", "created_at", "updated_at"] },
   runs: { required: ["id", "session_id", "agent", "status", "child_mode", "origin_machine"], integers: ["started_at", "ended_at", "step_count", "token_count"] },
   run_events: { required: ["uuid", "session_id", "ts", "type"], integers: ["ts"] },
+  decisions: {
+    required: ["roam_key", "session_id", "number", "title", "why", "question", "options_json", "multi_select", "waiting", "state", "revision", "created_at", "updated_at"],
+    integers: ["number", "multi_select", "waiting", "revision", "created_at", "updated_at", "answer_seq", "answered_at", "delivered_at"],
+  },
+  status_reports: { required: ["roam_key", "session_id", "version", "report_json", "created_at"], integers: ["version", "created_at"] },
+  status_pull_requests: { required: ["roam_key", "session_id", "key", "url", "generation"], integers: [] },
   session_homes: { required: ["session_id", "machine_id", "epoch", "updated_at"], integers: ["epoch", "updated_at"] },
 };
 
@@ -39,6 +47,7 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boo
 function nonempty(value: unknown): value is string { return validUnicode(value) && value.length > 0; }
 export function isRoamUuid(value: unknown): value is string { return typeof value === "string" && UUID.test(value); }
 function nonnegative(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0; }
+function positive(value: unknown): value is number { return nonnegative(value) && value > 0; }
 
 /** JSON.parse accepts duplicate keys, including differently escaped spellings. */
 function assertUniqueJsonKeys(line: string): void {
@@ -133,6 +142,82 @@ export function normalizeHomeProjection(body: JsonObject): JsonObject {
   return exactKeys(body, legacy) ? { ...body, state: null, destination: null } : body;
 }
 
+// These fields are rendered in the receiving session, sometimes without another
+// parse. Validate their stored shape and terminal-safe text, not UI write limits.
+function rowText(value: unknown, singleLine = false): value is string {
+  return validUnicode(value) && !!value.trim() && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(value) &&
+    (!singleLine || !/[\t\n\u2028\u2029]/.test(value));
+}
+
+function rowJson(value: unknown): unknown {
+  if (typeof value !== "string") throw new Error("Invalid roaming session row JSON");
+  try { return parseRoamJson(value); } catch { throw new Error("Invalid roaming session row JSON"); }
+}
+
+function assertDecisionBody(body: Record<string, unknown>): void {
+  if (!rowText(body.title, true) || !rowText(body.why) || !rowText(body.question) ||
+      !positive(body.number) || !positive(body.revision) || !nonnegative(body.created_at) || !nonnegative(body.updated_at) ||
+      (body.waiting !== 0 && body.waiting !== 1) || (body.multi_select !== 0 && body.multi_select !== 1)) {
+    throw new Error("Invalid roaming decision fields");
+  }
+  const options = rowJson(body.options_json);
+  if (!Array.isArray(options) || options.length < 2 || options.length > 4) throw new Error("Invalid roaming decision options");
+  const labels = new Set<string>();
+  for (const option of options) {
+    if (!object(option) || !exactKeys(option, Object.hasOwn(option, "preview") ? ["label", "effect", "preview"] : ["label", "effect"]) ||
+        !rowText(option.label, true) || !rowText(option.effect) || ("preview" in option && !rowText(option.preview)) || labels.has(option.label)) {
+      throw new Error("Invalid roaming decision option");
+    }
+    labels.add(option.label);
+  }
+  if (body.recommended_json !== null) {
+    const recommended = rowJson(body.recommended_json);
+    if (!object(recommended) || !exactKeys(recommended, ["label", "reason"]) ||
+        typeof recommended.label !== "string" || !labels.has(recommended.label) || !rowText(recommended.reason)) {
+      throw new Error("Invalid roaming decision recommendation");
+    }
+  }
+  if (body.state === "answered") {
+    if (!positive(body.answer_seq) || !nonnegative(body.answered_at) || (body.delivered_at !== null && !nonnegative(body.delivered_at)) ||
+        (body.note !== null && !rowText(body.note)) || body.withdraw_reason !== null) throw new Error("Invalid roaming decision answer fields");
+    const answer = rowJson(body.answer_json);
+    if (object(answer)) {
+      if (answer.kind === "custom" && exactKeys(answer, ["kind", "text"]) && rowText(answer.text)) return;
+      if (answer.kind === "options" && exactKeys(answer, ["kind", "labels"]) && Array.isArray(answer.labels) && answer.labels.length > 0 &&
+          (body.multi_select === 1 || answer.labels.length === 1) && new Set(answer.labels).size === answer.labels.length &&
+          answer.labels.every(label => typeof label === "string" && labels.has(label))) return;
+    }
+    throw new Error("Invalid roaming decision answer");
+  }
+  if (body.answer_json !== null || body.answer_seq !== null || body.answered_at !== null || body.delivered_at !== null || body.note !== null ||
+      !(body.state === "open" && body.withdraw_reason === null || body.state === "withdrawn" && rowText(body.withdraw_reason))) {
+    throw new Error("Invalid roaming decision state");
+  }
+}
+
+function assertSessionRowBody(entity: SessionRowEntity, body: Record<string, unknown>): void {
+  switch (entity) {
+    case "decisions":
+      assertDecisionBody(body);
+      break;
+    case "status_reports": {
+      const report = rowJson(body.report_json);
+      const bullets = (value: unknown) => Array.isArray(value) && value.every(item => rowText(item, true));
+      if (!positive(body.version) || !nonnegative(body.created_at) || !object(report) ||
+          !exactKeys(report, Object.hasOwn(report, "risks") ? ["headline", "done", "now", "next", "risks"] : ["headline", "done", "now", "next"]) ||
+          !rowText(report.headline, true) || !bullets(report.done) || !bullets(report.now) || !bullets(report.next) || ("risks" in report && !bullets(report.risks))) {
+        throw new Error("Invalid roaming status report");
+      }
+      break;
+    }
+    case "status_pull_requests": {
+      const pr = parsePullRequest(body.url);
+      if (!pr || pr.url !== body.url || pr.key !== body.key || !rowText(body.generation, true)) throw new Error("Invalid roaming pull request identity");
+      break;
+    }
+  }
+}
+
 /** Validate an entire row projection before it can reach an apply transaction. */
 export function assertRecordChange(value: unknown, key: StoreKey): asserts value is RecordChange {
   if (!object(value) || !exactKeys(value, RECORD_KEYS) || !nonnegative(value.seq) || value.seq === 0 ||
@@ -152,8 +237,16 @@ export function assertRecordChange(value: unknown, key: StoreKey): asserts value
   } else if (!nonempty(value.writerSession) || !nonnegative(value.writerEpoch) || value.writerEpoch === 0) {
     throw new Error("Invalid roaming writer");
   }
+  let sessionRowIdentity: string | undefined;
+  if (isSessionRowEntity(entity)) {
+    const prefix = `${value.writerSession}/`;
+    if (!rowText(value.writerSession, true) || !value.rowKey.startsWith(prefix)) throw new Error("Invalid roaming session row key");
+    sessionRowIdentity = value.rowKey.slice(prefix.length);
+  }
   if (value.op === "delete") {
     if (value.body !== null) throw new Error("Invalid roaming delete body");
+    if (sessionRowIdentity !== undefined && (entity === "status_pull_requests" ? !isPullRequestKey(sessionRowIdentity)
+      : !/^[1-9]\d*$/.test(sessionRowIdentity) || !positive(Number(sessionRowIdentity)))) throw new Error("Invalid roaming session row tombstone key");
     return;
   }
   if (entity === "session_homes" && object(value.body)) value.body = normalizeHomeProjection(value.body as JsonObject);
@@ -173,6 +266,10 @@ export function assertRecordChange(value: unknown, key: StoreKey): asserts value
         throw new Error("Invalid roaming row number");
       }
     } else if (!validUnicode(field)) throw new Error("Invalid roaming row field");
+  }
+  if (isSessionRowEntity(entity)) {
+    if (String(value.body[SESSION_ROW_KEYS[entity]]) !== sessionRowIdentity) throw new Error("Invalid roaming session row key");
+    assertSessionRowBody(entity, value.body);
   }
   if ((entity === "sessions" || entity === "runs") && !isRoamUuid(value.body.origin_machine)) throw new Error("Invalid roaming row origin");
   if ((entity === "global_memory" || entity === "memory") && value.body.machine_id !== null && !isRoamUuid(value.body.machine_id)) {

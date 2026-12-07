@@ -24,7 +24,7 @@ export interface TodoReviewOptions {
 
 type AffectedTodo = { todo: Todo; sessionId: string };
 export type TodoAddOutcome =
-  | (AffectedTodo & { status: "added" | "updated" | "duplicate" })
+  | (AffectedTodo & { status: "added" | "updated" | "duplicate"; targetRejected?: true })
   | (AffectedTodo & { status: "review_skipped"; reviewSkipped: ReviewSkipped })
   | { status: "dropped"; reviewSkipped: ReviewSkipped }
   | { status: "not_actionable" };
@@ -107,5 +107,6 @@ export async function reviewedAddTodo(db: Db, proposal: TodoProposal, opts: Todo
     case "update": decision = { kind: "merge", target: verdict.target, detail: verdict.detail }; break;
   }
   const result = commitTodoReview(db, sessionId, text, decision, assertCanWrite);
-  return result.status === "stale" ? fallback("review context changed") : result;
+  if (result.status === "stale") return fallback("review context changed");
+  return verdict.verdict === "add" && verdict.targetRejected ? { ...result, targetRejected: true } : result;
 }

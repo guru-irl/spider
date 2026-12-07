@@ -49,7 +49,7 @@ describe("todo action", () => {
     expect(added).toMatchObject({ text: "Added #1: Check the manifest", display: "Added #1: Check the manifest" });
     expect(added.details).toEqual({ status: "added", seq: 1, text, done: false, current: true, session: "other" });
     const detail = "Validate trailers";
-    const merged = await todo({ op: "add", text: `Inspect the manifest. ${detail}` }, {
+    const merged = await todo({ op: "add", text: `${text}. ${detail}` }, {
       db, sessionId: "s1", todoReview: () => ({ reviewer: async () => ({ verdict: "update", reason: "new condition", session_id: "other", seq: 1, detail }) }),
     });
     const receipt = "Merged into #1 in another session: Check the manifest\n\nValidate trailers";
@@ -65,7 +65,7 @@ describe("todo action", () => {
     const prefix = "Check manifest ";
     const original = prefix + "x".repeat(2000 - detail.length - 1 - prefix.length);
     await todo({ op: "add", text: original }, { db, sessionId: "other", todoReview: () => ({ reviewer: verdictAdd }) });
-    const result = await todo({ op: "add", text: `Inspect manifest. ${detail}` }, {
+    const result = await todo({ op: "add", text: `${original}. ${detail}` }, {
       db, sessionId: "s1", todoReview: () => ({ reviewer: async () => ({ verdict: "update", reason: "new condition", session_id: "other", seq: 1, detail }) }),
     });
     expect(result.text).toBe(`Rejected as a duplicate of #1 in another session: ${original}`);
@@ -81,11 +81,22 @@ describe("todo action", () => {
     const prefix = "Check manifest ";
     const original = prefix + "x".repeat(2000 - detail.length - 2 - prefix.length);
     await todo({ op: "add", text: original }, { db, sessionId: "s1", todoReview: () => ({ reviewer: verdictAdd }) });
-    const result = await todo({ op: "add", text: `Inspect manifest. ${detail}` }, {
+    const result = await todo({ op: "add", text: `${original}. ${detail}` }, {
       db, sessionId: "s1", todoReview: () => ({ reviewer: async () => ({ verdict: "update", reason: "new condition", session_id: "s1", seq: 1, detail }) }),
     });
     expect(result.details).toMatchObject({ status: "updated", text: `${original}\n\n${detail}` });
     expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual({ todos: [{ seq: 1, text: `${original}\n\n${detail}`, done: false }], done: 0 });
+  });
+
+  it("identifies a rejected reviewer match in the tool outcome", async () => {
+    const db = fixture();
+    const todo = makeTodo();
+    await todo({ op: "add", text: "Check the manifest" }, { db, sessionId: "s1" });
+    const text = "Check the manifest schema before publishing";
+    const result = await todo({ op: "add", text }, {
+      db, sessionId: "s1", todoReview: () => ({ reviewer: async () => ({ verdict: "duplicate", session_id: "s1", seq: 1, reason: "same task" }) }),
+    });
+    expect(result.details).toMatchObject({ status: "added", seq: 2, text, targetRejected: true });
   });
 
   it("does not resolve the port for invalid text", async () => {

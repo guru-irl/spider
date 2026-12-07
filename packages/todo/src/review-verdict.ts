@@ -19,26 +19,34 @@ function taskEvidence(text: string) {
     (_, number: string) => { refs.add(number); return " "; },
   );
   const words = (withoutRefs.match(/[\p{L}\p{M}\p{N}]+(?:[-_][\p{L}\p{M}\p{N}]+)*/gu) ?? [])
-    .filter(word => !glueWords.has(word))
-    .map(word => word === "inspect" ? "check" : word);
+    .filter(word => !glueWords.has(word));
   return { refs, words };
 }
 
-function isSameTask(proposal: string, existing: string): boolean {
+function isDuplicateTask(proposal: string, existing: string): boolean {
+  const withoutFinalPeriod = (text: string) => normalizeTodoText(text).replace(/\.$/u, "");
+  if (withoutFinalPeriod(proposal) === withoutFinalPeriod(existing)) return true;
+
   const a = taskEvidence(proposal);
   const b = taskEvidence(existing);
-  if (a.refs.size !== b.refs.size || [...a.refs].some(ref => !b.refs.has(ref))) return false;
-
-  const [shorter, longer] = a.words.length <= b.words.length ? [a.words, b.words] : [b.words, a.words];
-  if (shorter.length < 2 || shorter[0] === shorter[1] || shorter[0] !== longer[0] || shorter[1] !== longer[1]) return false;
-  if (shorter.every((word, i) => word === longer[i])) return true;
-  if (a.refs.size === 0) return false;
+  if (a.refs.size === 0 || a.refs.size !== b.refs.size || [...a.refs].some(ref => !b.refs.has(ref))) return false;
+  if (a.words.length !== b.words.length) return false;
+  // A repeated word does not count as two clues about the task.
+  if (a.words.length < 2 || a.words[0] === a.words[1] || a.words[0] !== b.words[0] || a.words[1] !== b.words[1]) return false;
 
   // A numbered reference can cover several tasks. Require most of the wording to match too.
-  const distinct = new Set(shorter);
-  const other = new Set(longer);
+  const distinct = new Set(a.words);
+  const other = new Set(b.words);
   const shared = [...distinct].filter(word => other.has(word)).length;
   return 3 * shared >= 2 * Math.max(distinct.size, other.size);
+}
+
+function isUpdateRestatement(beforeDetail: string, existing: string): boolean {
+  const restatement = normalizeTodoText(beforeDetail);
+  const task = normalizeTodoText(existing);
+  if (restatement === task) return true;
+  const sentence = task.endsWith(".") ? task : `${task}.`;
+  return restatement === sentence || restatement.startsWith(`${sentence} `);
 }
 
 function invalidVerdict(): never {
@@ -78,14 +86,16 @@ export function parseTodoVerdict(
   if (targets.length !== 1) invalidVerdict();
   const [target] = targets;
   if (verdict === "duplicate") {
-    return isSameTask(proposal.text, target.text) ? { verdict, reason, target } : unrelatedTarget;
+    return isDuplicateTask(proposal.text, target.text) ? { verdict, reason, target } : unrelatedTarget;
   }
 
   const { detail } = reply;
-  if (typeof detail !== "string" || !detail || detail !== detail.trim() || detail.length > 512 ||
-    !proposal.text.includes(detail)) invalidVerdict();
-  // The detail to append cannot supply evidence that the original tasks match.
-  if (!isSameTask(proposal.text.replaceAll(detail, " "), target.text)) return unrelatedTarget;
+  if (typeof detail !== "string" || !detail || detail !== detail.trim() || detail.length > 512) invalidVerdict();
+  const detailStart = proposal.text.indexOf(detail);
+  if (detailStart < 0) invalidVerdict();
+  // The whole task must already be present before the detail. Don't splice across it.
+  const beforeDetail = /\s/u.test(proposal.text.charAt(detailStart - 1)) ? proposal.text.slice(0, detailStart) : "";
+  if (!isUpdateRestatement(beforeDetail, target.text)) return unrelatedTarget;
   if (normalizeTodoText(target.text).includes(normalizeTodoText(detail))) invalidVerdict();
   if (target.text.length + 2 + detail.length > MAX_ENTRY_LENGTH) return { verdict: "duplicate", reason, target };
   return { verdict, reason, target, detail };

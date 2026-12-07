@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, read, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, read, readSync, type BigIntStats } from "node:fs";
 import { promisify } from "node:util";
 
 const HEADER_BYTES = 1024 * 1024;
@@ -51,6 +51,8 @@ class SessionFile {
   close(): void {
     closeSync(this.fd);
   }
+
+  stat(): BigIntStats { return fstatSync(this.fd, { bigint: true }); }
 
   private readAt(bytes: Buffer, offset: number, start: number): number {
     try {

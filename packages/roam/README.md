@@ -528,6 +528,14 @@ Transport failures with code `1` or `3` back off after 30, 60, and then 120 seco
 
 An unreadable worktree or replica can prevent initial home assignment. Sync retains the responsible machine ID and store kind as read-only evidence. Restore the store, then sync and retry relocation. An ungathered store never counts as proof that no competing origin exists.
 
+## Conversation history on a box
+
+After a context move settles, the Mac hub shares the moved session's indexed conversation with the destination box. The box must support the feed and still hold the moved session in the same proved store. Pages run in background sync; relocation and `spider roam sync` do not wait for the conversation index to finish. The box does not index new conversation history locally. After a stopped return, the hub indexes the verified transcript without starting Pi.
+
+To share every indexed conversation in the repo, set `"shareRepoConversations": true` in the hub's `roam/config.json`. This setting is off by default and is invalid on a box. It applies to repos with an eligible moved session, not to all repos on the hub. Redaction removes recognized secrets, not all confidential text. Turning off the setting stops sharing new repo-wide pages; it does not erase copies already sent.
+
+`spider roam status [session]` reports cached conversation coverage: `syncing`, `ready`, or `not shared`. While the index is behind, search shows a notice but still returns available matches. A conflicting row blocks its page and leaves the cursor at the last committed range. Status shows the conflict and blocked sequence range without printing either row.
+
 ## Intercom pair ID reuse
 
 `intercom-registry.ts` permits a different endpoint identity pair to reuse a

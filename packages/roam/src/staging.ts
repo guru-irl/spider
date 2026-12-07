@@ -1,3 +1,4 @@
+import { CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed";
 import { createHash } from "node:crypto";
 import {
   chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
@@ -222,6 +223,7 @@ export function kindLimit(kind: ArtifactManifest["kind"], limits: Limits): numbe
   switch (kind) {
     case "batch": return limits.hardBatchBytes;
     case "bulk-batch": return bulkWireLimit(limits.bulkMaxBytes);
+    case "conversation-feed": return CONVERSATION_WIRE_BYTES;
     case "session": return limits.sessionBytes;
     case "workspace": return limits.workspaceBytes;
     case "release": case "agent": case "auth": return limits.agentBytes;
@@ -230,6 +232,9 @@ export function kindLimit(kind: ArtifactManifest["kind"], limits: Limits): numbe
 }
 
 /** Validate an untrusted manifest before using any of its identifiers or lengths. */
+export const CONVERSATION_ARTIFACT_CHUNKS = 64;
+export const CONVERSATION_MANIFEST_PAGE_BYTES = 8 * 1024;
+
 export function validateManifest(manifest: ArtifactManifest, limits: Limits): void {
   if (!manifest || typeof manifest !== "object") throw new Error("Invalid artifact manifest");
   artifactId(manifest.id);
@@ -239,6 +244,8 @@ export function validateManifest(manifest: ArtifactManifest, limits: Limits): vo
       typeof manifest.sha256 !== "string" || !HASH.test(manifest.sha256) || !Array.isArray(manifest.chunks)) {
     throw new Error("Invalid artifact size, digest, or limit");
   }
+  if (manifest.kind === "conversation-feed" && manifest.chunks.length > CONVERSATION_ARTIFACT_CHUNKS)
+    throw new Error("Conversation artifact has too many chunks");
   let total = 0;
   for (let index = 0; index < manifest.chunks.length; index++) {
     const chunk = manifest.chunks[index];
@@ -579,7 +586,8 @@ export function validateStagingHeader(header: StagingHeader, limits: Limits): vo
       header.artifact.byteLength < 0 || header.artifact.byteLength > cap ||
       !HASH.test(header.artifact.sha256) || !HASH.test(header.manifestDigest) || !HASH.test(header.head) ||
       !Number.isSafeInteger(header.pageCount) || header.pageCount < 1 ||
-      header.pageCount > Math.max(1, header.artifact.byteLength)) throw new Error("Invalid artifact header");
+      header.pageCount > Math.max(1, header.artifact.byteLength) ||
+      header.artifact.kind === "conversation-feed" && header.pageCount > CONVERSATION_ARTIFACT_CHUNKS) throw new Error("Invalid artifact header");
 }
 
 function verifyTree(path: string): void {

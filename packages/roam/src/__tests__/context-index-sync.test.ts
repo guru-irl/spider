@@ -1,0 +1,198 @@
+// Register the fixture's /proc descriptor adapter before loading the v0 agent.
+import { contextRelocateFixture, id, mac, destination } from "./fixtures/stopped-relocate";
+import { renameSync, writeFileSync, readFileSync } from "node:fs";
+import { setImmediate } from "node:timers/promises";
+import { expect, it } from "vitest";
+import type { Db } from "@spider/db-core";
+import { conversationHits } from "@spider/context";
+import { conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
+import { readConversationCoverage } from "../conversation-feed-status";
+import { parseConfig } from "../config";
+import { DEFAULT_LIMITS } from "../contracts";
+import { handleRelocateAgent } from "../relocate/remote";
+import { validateManifest, validateStagingHeader } from "../staging";
+
+const stamp = "2026-12-01T09:00:00.000Z";
+const isRefusal = (reply: unknown) => !!reply && typeof reply === "object" && "ok" in reply && reply.ok === false;
+function message(db: Db, seq: number, entry: string, sessionId = id as string, body = `${entry} needle`) {
+  db.prepare(`INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,label,text)
+    VALUES(?,?,?,?,?,0,'user',NULL,?)`).run(seq, `${stamp}:${entry}:0`, sessionId, stamp, entry, body);
+}
+async function away() {
+  const f = await contextRelocateFixture({ stopped: true, siblingAgent: true });
+  const result = await f.relocate();
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped" } } });
+  return f;
+}
+async function syncOnce(f: Awaited<ReturnType<typeof away>>) {
+  expect(await f.runtime.services.sync({ machineId: destination })).toMatchObject({ code: 0 });
+  await f.runtime.sync.drain();
+}
+
+it("bounds conversation artifact manifests as well as payload bytes", () => {
+  const sha256 = "a".repeat(64), artifact = {
+    id: "conversation-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", kind: "conversation-feed" as const, sha256, byteLength: 65,
+  };
+  expect(() => validateManifest({ ...artifact, chunks: Array.from({ length: 65 }, (_, index) => ({ index, rawLength: 1, sha256 })) }, DEFAULT_LIMITS)).toThrow();
+  expect(() => validateStagingHeader({ artifact, pageCount: 65, head: sha256, manifestDigest: sha256 }, DEFAULT_LIMITS)).toThrow();
+});
+
+it("allows only a boolean hub opt-in for repo conversations", () => {
+  const hub = { role: "hub", enabled: true, machineId: mac, hubMachineId: mac, peers: [], discoveryRoots: [], coreUnit: "fixture" };
+  expect(parseConfig(hub).shareRepoConversations).not.toBe(true);
+  expect(parseConfig({ ...hub, shareRepoConversations: true }).shareRepoConversations).toBe(true);
+  expect(() => parseConfig({ ...hub, shareRepoConversations: "yes" })).toThrow();
+  expect(() => parseConfig({ ...hub, role: "box", machineId: destination, shareRepoConversations: true })).toThrow();
+});
+
+it("requests one page at a time off the move path and resumes after a lost apply reply", async () => {
+  const f = await away();
+  expect(f.calls.some(call => call.input.kind === "conversation-feed")).toBe(false);
+  message(f.repo, 1, "other", "other-session");
+  for (let seq = 2; seq <= 258; seq++) message(f.repo, seq, `entry-${seq}`);
+  f.repo.prepare("INSERT INTO conversation_sessions(session_id,rev,started_at,name) VALUES(?,259,?,'Shared title')").run(id, stamp);
+  expect((await f.runtime.sync.sync(destination)).every(result => result.code === 0)).toBe(true);
+  expect(f.calls.some(call => call.input.kind === "conversation-feed")).toBe(false);
+  let lost = false;
+  // The fixture shares process.env across machines. A real box can handle
+  // overlapping calls from the regular Stop observer and background round.
+  let boxCalls = Promise.resolve();
+  f.hooks(async (input, run) => {
+    const call = boxCalls.then(run);
+    boxCalls = call.then(() => undefined, () => undefined);
+    const result = await call;
+    if (input.kind === "conversation-feed" && input.action === "apply" && !lost) {
+      lost = true;
+      throw new Error("fixture dropped the reply after commit");
+    }
+    return result;
+  });
+  const scheduled = f.calls.length;
+  f.runtime.sync.start();
+  try {
+    // The fixture puts a zero-delay clock callback in this immediate queue.
+    await setImmediate();
+    await f.runtime.sync.drain();
+  } finally { f.runtime.sync.stop(); }
+  const steps = f.calls.slice(scheduled).map(({ input }) => input.kind === "conversation-feed" ? `${input.kind}:${input.action}` : input.kind);
+  expect(lost, steps.join(", ")).toBe(true);
+  f.withPiStores(true, (_wt, db) => {
+    expect(conversationFeedPosition(db, id)).toEqual({ cursor: 257, head: 259, collision: null });
+    expect(conversationHits(db, { query: "needle", limit: 1 })).toHaveLength(1);
+  });
+  await syncOnce(f);
+  f.withPiStores(true, (_wt, db) => {
+    expect(conversationFeedPosition(db, id)).toEqual({ cursor: 259, head: 259, collision: null });
+    expect(db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()).toBe(257);
+    expect(db.prepare("SELECT count(*) FROM conversation_messages WHERE session_id='other-session'").pluck().get()).toBe(0);
+    expect(conversationHits(db, { query: "entry 258", limit: 10 }).some(hit => hit.id === `conv:${id}:258`)).toBe(true);
+  });
+  expect(f.artifactKinds()).toContain("conversation-feed");
+  const offer = f.calls.map(call => call.input).find(input => input.kind === "conversation-feed" && input.action === "offer");
+  expect(offer).toBeDefined();
+  expect(await handleRelocateAgent({ ...offer, sourceMachine: destination }, f.runtime.options)).toMatchObject({ ok: false });
+  expect(readConversationCoverage(f.hub.db, f.config, id)).toEqual({ sessionId: id, state: "ready", position: { cursor: 259, head: 259, collision: null } });
+  expect(readConversationCoverage(f.box.db, f.target.options.config, id)).toEqual({ sessionId: id, state: "ready", position: { cursor: 259, head: 259, collision: null } });
+});
+
+it("never sends feed data to an agent without the hello capability", async () => {
+  const f = await away();
+  message(f.repo, 1, "own");
+  f.oldBox();
+  await syncOnce(f);
+  expect(f.calls.some(call => call.input.kind === "conversation-feed")).toBe(false);
+  expect(f.artifactKinds()).not.toContain("conversation-feed");
+  f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()).toBe(0));
+});
+
+it("widens only when the hub opts into repository sharing", async () => {
+  const f = await away();
+  message(f.repo, 1, "unrelated", "other-session");
+  message(f.repo, 2, "own");
+  await syncOnce(f);
+  f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT seq FROM conversation_messages").pluck().all()).toEqual([2]));
+  f.config.shareRepoConversations = true;
+  await syncOnce(f);
+  f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT seq FROM conversation_messages ORDER BY seq").pluck().all()).toEqual([1, 2]));
+  f.config.shareRepoConversations = false;
+  message(f.repo, 3, "another unrelated", "other-session");
+  await syncOnce(f);
+  f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT seq FROM conversation_messages ORDER BY seq").pluck().all()).toEqual([1, 2]));
+});
+
+it("rejects a bad digest or oversized expansion without advancing the box cursor", async () => {
+  const f = await away();
+  message(f.repo, 1, "own");
+  let refusedDigest = false, refusedExpansion = false;
+  f.hooks(async (input, run) => {
+    if (input.kind !== "conversation-feed" || input.action !== "apply") return run();
+    const expected = input.rawBytes;
+    input.rawBytes = 1;
+    try { refusedExpansion = isRefusal(await run()); } finally { input.rawBytes = expected; }
+    input.rawSha256 = "0".repeat(64);
+    const result = await run();
+    refusedDigest = isRefusal(result);
+    return result;
+  });
+  await syncOnce(f);
+  expect({ refusedExpansion, refusedDigest }).toEqual({ refusedExpansion: true, refusedDigest: true });
+  f.withPiStores(true, (_wt, db) => {
+    expect(conversationFeedPosition(db, id)).toEqual({ cursor: 0, head: 1, collision: null });
+    expect(db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()).toBe(0);
+  });
+  f.hooks(undefined);
+  await syncOnce(f);
+  f.withPiStores(true, (_wt, db) => expect(conversationHits(db, { query: "needle", limit: 1 })).toHaveLength(1));
+});
+
+it("refuses to apply a staged page after the home or linked stream changes", async () => {
+  const f = await away();
+  message(f.repo, 1, "own");
+  const home = await f.target.homes.read(id);
+  if (!home || home.state !== "stopped") throw new Error("The fixture did not settle the receiving home");
+  const link = f.box.db.prepare("SELECT store_key,stream_id FROM roam_store_links WHERE store_key LIKE 'repo:%'")
+    .get() as { store_key: string; stream_id: string };
+  let refusedHome = false, refusedLink = false;
+  f.hooks(async (input, run) => {
+    if (input.kind !== "conversation-feed" || input.action !== "apply") return run();
+    f.writeBoxHome({ ...home, epoch: home.epoch + 1 });
+    try { refusedHome = isRefusal(await run()); } finally { f.writeBoxHome(home); }
+    const stream = f.box.db.prepare("UPDATE roam_store_links SET stream_id=? WHERE store_key=?");
+    try {
+      stream.run("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", link.store_key);
+      const result = await run();
+      refusedLink = isRefusal(result);
+      return result;
+    } finally { stream.run(link.stream_id, link.store_key); }
+  });
+  await syncOnce(f);
+  expect({ refusedHome, refusedLink }).toEqual({ refusedHome: true, refusedLink: true });
+  f.withPiStores(true, (_wt, db) => {
+    expect(conversationFeedPosition(db, id)).toEqual({ cursor: 0, head: 1, collision: null });
+    expect(db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()).toBe(0);
+  });
+});
+
+it("indexes a verified stopped return on the hub without starting Pi or indexing on the box", async () => {
+  const f = await away();
+  const returned = JSON.stringify({ type: "message", id: "box-entry", parentId: "entry", timestamp: stamp,
+    message: { role: "user", content: "offline unique phrase" } });
+  const newFile = `${f.boxTranscript}.new`;
+  writeFileSync(newFile, readFileSync(f.boxTranscript, "utf8") + returned + "\n", { mode: 0o600, flag: "wx" });
+  renameSync(newFile, f.boxTranscript);
+  // The old indexed prefix must be adopted by row key when the verified return is read.
+  f.repo.prepare(`INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,label,text)
+    VALUES(1,?,?,?,'entry',0,'user',NULL,'same session history')`).run("2020-01-01T00:00:00Z:entry:0", id, "2020-01-01T00:00:00Z");
+  f.repo.prepare("UPDATE conversation_meta SET next_seq=2 WHERE id=1").run();
+  const result = await f.relocate(mac);
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: mac, state: "stopped" } } });
+  expect(f.repo.prepare("SELECT count(*) FROM conversation_messages WHERE entry_id='box-entry'").pluck().get()).toBe(0);
+  expect(f.launches).toEqual([]);
+  await syncOnce(f);
+  expect(conversationHits(f.repo, { query: "offline", limit: 10 }).map(row => row.snippet)).toContain("offline unique phrase");
+  expect(f.repo.prepare("SELECT seq FROM conversation_messages WHERE entry_id='entry'").pluck().all()).toEqual([1]);
+  f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT count(*) FROM conversation_messages WHERE entry_id='box-entry'").pluck().get()).toBe(0));
+  await syncOnce(f);
+  expect(f.repo.prepare("SELECT count(*) FROM conversation_messages WHERE entry_id='box-entry'").pluck().get()).toBe(1);
+  expect(f.launches).toEqual([]);
+});

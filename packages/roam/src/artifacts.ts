@@ -8,7 +8,8 @@ import { artifactLayout, parseArtifactLayout, storedManifestLimits, withArtifact
 import { MovePeerRefusal, peerFailureReason } from "./peer-errors";
 import type { StagingHeader, StagingStore } from "./staging";
 import {
-  acquireBulkArtifactLease, acquireTransferLease, artifactId, defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
+  acquireBulkArtifactLease, acquireTransferLease, artifactId, CONVERSATION_ARTIFACT_CHUNKS, CONVERSATION_MANIFEST_PAGE_BYTES,
+  defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
   privateIncomingArtifact, privateOutgoingArtifact, readPrivate, sourceChunk, syncStagingAncestors,
   validateManifest, validateStagingHeader, verifyStagedFile,
 } from "./staging";
@@ -34,7 +35,7 @@ function pageLimit(limits: Limits): number {
 /** Encode the manifest in individually bounded pages linked by SHA-256. */
 export function createManifestPages(manifest: ArtifactManifest, limits: Limits): ManifestPages {
   validateManifest(manifest, limits);
-  const limit = pageLimit(limits);
+  const limit = Math.min(pageLimit(limits), manifest.kind === "conversation-feed" ? CONVERSATION_MANIFEST_PAGE_BYTES : Infinity);
   const artifact: ArtifactHeader = { id: manifest.id, kind: manifest.kind, byteLength: manifest.byteLength, sha256: manifest.sha256 };
   const groups: Chunk[][] = [];
   let position = 0;
@@ -92,6 +93,8 @@ export function readManifestPages(head: string, pages: Iterable<Buffer>, limits:
           page.artifact.byteLength > kindLimit(page.artifact.kind, limits)) throw new Error("Invalid artifact size");
       header = page.artifact;
     }
+    if (header.kind === "conversation-feed" && (bytes.length > CONVERSATION_MANIFEST_PAGE_BYTES || index >= CONVERSATION_ARTIFACT_CHUNKS ||
+        chunks.length + page.chunks.length > CONVERSATION_ARTIFACT_CHUNKS)) throw new Error("Conversation manifest exceeds its limits");
     for (const chunk of page.chunks) {
       if (!chunk || chunk.index !== chunks.length || !Number.isSafeInteger(chunk.rawLength) || chunk.rawLength <= 0 ||
           chunk.rawLength > limits.chunkBytes || typeof chunk.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(chunk.sha256)) {
@@ -163,50 +166,62 @@ export async function stageArtifact(
       }
       throw new Error("Artifact range is incomplete");
     }
-    const store = openOutgoingStaging(root, limits);
-    try {
-      const { current: previous, pending } = store.inspect(id);
-      const pinned = previous ?? pending;
-      const chunkBytes = pinned?.chunks.reduce((maximum, chunk) => Math.max(maximum, chunk.rawLength), 0) || limits.chunkBytes;
-      if (previous && (previous.kind !== kind || size < previous.byteLength ||
-          kind !== "session" && size !== previous.byteLength)) throw new Error("Conflicting artifact ID");
-      const chunks: { index: number; rawLength: number; sha256: string }[] = [];
-      const whole = createHash("sha256"), prefix = createHash("sha256");
-      let prefixRemaining = previous?.byteLength ?? 0;
-      for (let offset = 0, index = 0; offset < size; index++) {
-        const bytes = readChunk(Math.min(chunkBytes, size - offset), offset);
-        whole.update(bytes);
-        const prefixBytes = Math.min(prefixRemaining, bytes.length);
-        if (prefixBytes) prefix.update(bytes.subarray(0, prefixBytes));
-        prefixRemaining -= prefixBytes;
-        chunks.push({ index, rawLength: bytes.length, sha256: hash(bytes) });
-        offset += bytes.length;
-      }
-      if (previous && (prefixRemaining || prefix.digest("hex") !== previous.sha256)) throw new Error("Artifact prefix changed or conflicts with its ID");
-      const scanned = fstatSync(source);
-      if (scanned.size !== before.size || scanned.mtimeMs !== before.mtimeMs || scanned.ctimeMs !== before.ctimeMs) {
-        throw new Error("Source artifact changed while staging");
-      }
-      const manifest: ArtifactManifest = { id, kind, byteLength: size, sha256: whole.digest("hex"), chunks };
-      validateManifest(manifest, pinned ? storedManifestLimits(pinned, limits) : limits);
-      store.prepare(manifest, previous ? manifestDigest(previous) : null);
-      const version = manifestDigest(manifest);
-      let offset = 0;
-      for (const chunk of chunks) {
-        const bytes = readChunk(chunk.rawLength, offset);
-        if (hash(bytes) !== chunk.sha256) throw new Error("Source artifact changed while staging");
-        store.writeChunk(id, version, chunk, bytes);
-        offset += bytes.length;
-      }
+    const recheck = () => {
       const after = fstatSync(source);
-      if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) {
+      if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs)
         throw new Error("Source artifact changed while staging");
-      }
-      syncStagingAncestors(chunks.length ? join(root, "outgoing", id, "chunks") : join(root, "outgoing"));
-      store.commit(manifest);
-      return manifest;
-    } finally { store.close(); }
+    };
+    return stageSource(root, id, kind, limits, size, readChunk, recheck);
   } finally { closeSync(source); }
+}
+
+/** A bounded page is already in memory. Stage it without an extra plaintext or compressed file. */
+export function stageConversationArtifact(bytes: Buffer, limits: Limits, root: string, id: string): ArtifactManifest {
+  if (bytes.length < 1 || bytes.length > kindLimit("conversation-feed", limits) || Math.ceil(bytes.length / limits.chunkBytes) > CONVERSATION_ARTIFACT_CHUNKS)
+    throw new Error("Conversation artifact exceeds the size or chunk limit");
+  return stageSource(root, artifactId(id), "conversation-feed", limits, bytes.length, (length, at) => bytes.subarray(at, at + length), () => {});
+}
+
+function stageSource(root: string, id: string, kind: ArtifactManifest["kind"], limits: Limits, size: number,
+  readChunk: (length: number, offset: number) => Buffer, recheck: () => void): ArtifactManifest {
+  if (!Number.isSafeInteger(limits.chunkBytes) || limits.chunkBytes < 1) throw new Error("Invalid artifact chunk limit");
+  const store = openOutgoingStaging(root, limits);
+  try {
+    const { current: previous, pending } = store.inspect(id);
+    const pinned = previous ?? pending;
+    const chunkBytes = pinned?.chunks.reduce((maximum, chunk) => Math.max(maximum, chunk.rawLength), 0) || limits.chunkBytes;
+    if (previous && (previous.kind !== kind || size < previous.byteLength ||
+        kind !== "session" && size !== previous.byteLength)) throw new Error("Conflicting artifact ID");
+    const chunks: { index: number; rawLength: number; sha256: string }[] = [];
+    const whole = createHash("sha256"), prefix = createHash("sha256");
+    let prefixRemaining = previous?.byteLength ?? 0;
+    for (let offset = 0, index = 0; offset < size; index++) {
+      const bytes = readChunk(Math.min(chunkBytes, size - offset), offset);
+      whole.update(bytes);
+      const prefixBytes = Math.min(prefixRemaining, bytes.length);
+      if (prefixBytes) prefix.update(bytes.subarray(0, prefixBytes));
+      prefixRemaining -= prefixBytes;
+      chunks.push({ index, rawLength: bytes.length, sha256: hash(bytes) });
+      offset += bytes.length;
+    }
+    if (previous && (prefixRemaining || prefix.digest("hex") !== previous.sha256)) throw new Error("Artifact prefix changed or conflicts with its ID");
+    recheck();
+    const manifest: ArtifactManifest = { id, kind, byteLength: size, sha256: whole.digest("hex"), chunks };
+    validateManifest(manifest, pinned ? storedManifestLimits(pinned, limits) : limits);
+    store.prepare(manifest, previous ? manifestDigest(previous) : null);
+    const version = manifestDigest(manifest);
+    let offset = 0;
+    for (const chunk of chunks) {
+      const bytes = readChunk(chunk.rawLength, offset);
+      if (hash(bytes) !== chunk.sha256) throw new Error("Source artifact changed while staging");
+      store.writeChunk(id, version, chunk, bytes);
+      offset += bytes.length;
+    }
+    recheck();
+    syncStagingAncestors(chunks.length ? join(root, "outgoing", id, "chunks") : join(root, "outgoing"));
+    store.commit(manifest);
+    return manifest;
+  } finally { store.close(); }
 }
 
 export const ARTIFACT_PEER_SLOT_BUSY = "Artifact transfer is waiting for a peer slot";
@@ -309,7 +324,9 @@ export async function handleArtifactRequest(input: unknown, stdin: Buffer | unde
     if (request.action === "page") {
       const index = requestIndex(request.index);
       const bytes = stdin!;
-      if (index >= header.pageCount || bytes.length > ports.store.layoutLimits(operation.id).manifestBytes) throw new Error("Invalid manifest page size or index");
+      const limit = Math.min(ports.store.layoutLimits(operation.id).manifestBytes,
+        header.artifact.kind === "conversation-feed" ? CONVERSATION_MANIFEST_PAGE_BYTES : Infinity);
+      if (index >= header.pageCount || bytes.length > limit) throw new Error("Invalid manifest page size or index");
       let expected: string | null = header.head;
       if (index) {
         const previous = JSON.parse(ports.store.readPage(operation.id, index - 1).toString("utf8")) as ManifestPage;

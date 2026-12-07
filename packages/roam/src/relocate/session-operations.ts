@@ -31,6 +31,7 @@ export interface SessionOperations {
   relocate(request: RelocateRequest, run: (mark: (home: RelocateHome) => void, publish: RelocateProgressObserver) => Promise<SettledRelocateOutcome>,
     read: () => Promise<RelocateHome | null>): Promise<SettledRelocateOutcome>;
   activeMove(id: SessionId): MoveTurn | null;
+  hasMoveForPeer(machineId: string, read: (sessionId: SessionId) => RelocateHome | null): boolean;
   moveProgress(): readonly MoveProgress[];
   observeStopped(home: StoppedHome, status: SessionStatus): void;
 }
@@ -39,7 +40,7 @@ export interface SessionOperations {
 export function createSessionOperations({ clock = realClock, monotonicNow = () => performance.now(), machineLabels, interrupted = [] }: ProgressOptions = {}): SessionOperations {
   const tails = new Map<SessionId, Promise<void>>();
   const moves = new Map<SessionId, MoveTurn>();
-  const pending = new Map<string, MoveProgress>();
+  const pending = new Map<string, { progress: MoveProgress; destinationMachine: string }>();
   const recent = new Map<string, { progress: MoveProgress; expires: number; began: number | null }>();
   const recovered = new Map(interrupted.map(row => [row.sessionId, row]));
 
@@ -75,7 +76,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
         sourceLabel: unknownMachine, destinationLabel: moveMachineLabel(labels()?.get(destinationMachine)), startedAt: null, phase: null,
         phaseStartedAt: null, completedPhases: [], elapsedMs: null, outcome: null, availability: { state: "unknown" },
       };
-      pending.set(requestId, progress);
+      pending.set(requestId, { progress, destinationMachine });
       return enqueue(id, async () => {
         let settle!: (home: RelocateHome | null) => void;
         const move = { source: null as RelocateHome | null, moving: null as MovingHome | null,
@@ -92,7 +93,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
         const publish = (update: Partial<MoveProgress> = {}) => {
           progress = { ...progress, ...update, revision: progress.revision + 1, updatedAt: clock.now(),
             elapsedMs: began === null ? null : Math.min(MOVE_PROGRESS_ELAPSED_MS_LIMIT, Math.floor(Math.max(0, monotonicNow() - began))) };
-          pending.set(requestId, progress);
+          pending.set(requestId, { progress, destinationMachine });
         };
         const clearStep = () => {
           const { step: _step, stepStartedAt: _stepStartedAt, ...rest } = progress;
@@ -164,16 +165,23 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
         } finally {
           try { finish(result); }
           catch { /* Display progress must not mask a move result or error. */ }
-          finally { pending.delete(requestId); }
           // Read before releasing the turn. A later force must not become this move's result.
           try { settle(await read()); }
           catch { settle(null); } // No verified result means no permission to follow the move.
-          finally { moves.delete(id); }
+          finally { pending.delete(requestId); moves.delete(id); }
         }
         return result;
       });
     },
     activeMove: id => moves.get(id) ?? null,
+    hasMoveForPeer(machineId, read) {
+      const involves = (home: RelocateHome | null | undefined) => home?.machineId === machineId || home?.destination === machineId;
+      for (const { progress: { sessionId }, destinationMachine } of pending.values()) {
+        const active = moves.get(sessionId);
+        if (destinationMachine === machineId || involves(active?.source) || involves(active?.moving) || involves(read(sessionId))) return true;
+      }
+      return false;
+    },
     observeStopped(home, status) {
       prune();
       const entry = recent.get(home.sessionId), row = entry?.progress;
@@ -185,8 +193,8 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
     moveProgress() {
       prune();
       const snapshot = new Map<string, MoveProgress>();
-      for (const row of pending.values()) if (row.state === "active") snapshot.set(row.sessionId, row);
-      for (const row of pending.values()) if (!snapshot.has(row.sessionId)) snapshot.set(row.sessionId, row);
+      for (const { progress: row } of pending.values()) if (row.state === "active") snapshot.set(row.sessionId, row);
+      for (const { progress: row } of pending.values()) if (!snapshot.has(row.sessionId)) snapshot.set(row.sessionId, row);
       for (const [id, entry] of [...recent].reverse()) if (!snapshot.has(id)) snapshot.set(id, entry.progress);
       for (const [id, row] of recovered) if (!snapshot.has(id)) snapshot.set(id, row);
       return [...snapshot.values()].slice(0, MOVE_PROGRESS_LIMIT);

@@ -20,6 +20,9 @@ const HASH = /^[a-f0-9]{64}$/;
 /** The one default location for private artifact staging. */
 export function defaultStagingRoot(): string { return join(paths.globalRoot, "roam", "staging"); }
 
+/** Feed I/O must not reserve a move's peer slot or share its quota writer. */
+export function conversationStagingRoot(root: string): string { return join(root, "conversation-feed"); }
+
 /** Locks and quota pools are scoped to the same explicit staging root. */
 export function transferLockRoot(root: string): string {
   if (!isAbsolute(root)) throw new Error("Invalid staging root");
@@ -316,6 +319,11 @@ export function acquireBulkArtifactLease(root: string, id: string): (() => void)
   return db && (() => releaseTransferDatabase(db));
 }
 
+const movePriorityLeases = new Map<string, number>();
+
+/** Other agent processes are fenced by the moving homes in the box catalog. */
+export function movePriorityTransferActive(root: string): boolean { return movePriorityLeases.has(resolve(root)); }
+
 /** Hold a peer and one global slot until the transfer is no longer in flight. */
 export function acquireTransferLease(root: string, peer: string, maximum: number, movePriority = false): (() => void) | null {
   if (!isMachineId(peer) || !Number.isSafeInteger(maximum) || maximum <= 0) throw new Error("Invalid transfer lease");
@@ -331,7 +339,18 @@ export function acquireTransferLease(root: string, peer: string, maximum: number
     for (let index = 0; index < maximum && !slot; index++) slot = lock(`slot-${index}`);
   } catch (error) { peerLock.close(); throw error; }
   if (!slot) { release(peerLock); return null; }
-  return () => { try { release(slot!); } finally { release(peerLock); } };
+  const held = slot;
+  const releaseBoth = () => { try { release(held); } finally { release(peerLock); } };
+  if (!movePriority) return releaseBoth;
+  const key = resolve(root);
+  movePriorityLeases.set(key, (movePriorityLeases.get(key) ?? 0) + 1);
+  return () => {
+    try { releaseBoth(); }
+    finally {
+      const count = movePriorityLeases.get(key)!;
+      if (count === 1) movePriorityLeases.delete(key); else movePriorityLeases.set(key, count - 1);
+    }
+  };
 }
 
 export class MissingStagedArtifactError extends Error {}

@@ -8,22 +8,24 @@ import { encodeConversationArtifact } from "./bulk-transfer";
 import { conversationArtifactJournal, conversationTransferId, parseConversationFeedPosition, type ConversationFeedOffer, type ConversationFeedRequest } from "./conversation-feed-protocol";
 import { cacheConversationCoverage, forgetConversationCoverage } from "./conversation-feed-status";
 import type { Peer, Transport } from "./contracts";
-import { readManagedHome, sameManagedHome } from "./relocate/home";
+import { hasMovingHome, readManagedHome, sameManagedHome } from "./relocate/home";
 import { fields, type createRelocateJournal } from "./relocate/journal";
 import { callV0 } from "./relocate/remote";
 import { assertPinnedMoveLinks } from "./relocate/context-placement";
 import { sameIntercomRoute } from "./relocate/intercom-routes";
 import type { RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./relocate/types";
-import { hash, openOutgoingStaging } from "./staging";
+import { conversationStagingRoot, hash, openOutgoingStaging } from "./staging";
 
 type Feed = { home: SettledHome & { moveId: RelocateId }; source: StoreLink; target: StoreLink; scope: ConversationScope };
 
 export function createConversationSender(options: RelocateAdapterOptions, checkpoints: ReturnType<typeof createRelocateJournal>,
-  transport: Transport, stagingRoot: string) {
+  transport: Transport, stagingRoot: string, hasQueuedOrActiveMove: (machineId: string) => boolean) {
   const { globalDb, config, limits } = options;
+  const feedRoot = conversationStagingRoot(stagingRoot);
   const offset = new Map<string, number>();
   const sharedRepo = () => config.shareRepoConversations === true;
   const enrolled = (peer: Peer) => config.enabled && config.peers.some(current => sameIntercomRoute(current, peer));
+  const mayShare = (peer: Peer) => enrolled(peer) && !hasQueuedOrActiveMove(peer.machineId) && !hasMovingHome(globalDb, peer.machineId);
   async function candidates(peer: Peer): Promise<Feed[]> {
     const rows = globalDb.prepare("SELECT session_id FROM session_homes WHERE machine_id=? AND move_id IS NOT NULL AND state IN ('stopped','running') ORDER BY session_id")
       .pluck().all(peer.machineId) as SessionId[];
@@ -64,7 +66,7 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
   async function share(peer: Peer, feed: Feed): Promise<"ready" | "more" | "finished" | "deferred"> {
     const { home, source, target, scope } = feed;
     const assertCurrent = () => {
-      if (!enrolled(peer) || sharedRepo() !== (scope === null) || !sameManagedHome(readManagedHome(globalDb, home.sessionId), home) ||
+      if (!mayShare(peer) || sharedRepo() !== (scope === null) || !sameManagedHome(readManagedHome(globalDb, home.sessionId), home) ||
           !isDeepStrictEqual(readStoreLink(globalDb, source.key), source)) throw new Error("Conversation feed authorization changed");
     };
     function readSource<T>(run: (db: Db) => T): T {
@@ -85,11 +87,14 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
     const { bytes: raw, through } = readSource(db => exportConversationPage(db, offer, position.cursor));
     const wire = encodeConversationArtifact(raw);
     try {
-      const manifest = stageConversationArtifact(wire, limits, stagingRoot, offer.artifactId);
-      const guardedTransport = { ...transport, exec(...args: Parameters<Transport["exec"]>) { assertCurrent(); return transport.exec(...args); } };
+      const manifest = stageConversationArtifact(wire, limits, feedRoot, offer.artifactId);
+      const guardedTransport: Transport = { ...transport,
+        resolve(...args) { assertCurrent(); return transport.resolve(...args); },
+        exec(...args) { assertCurrent(); return transport.exec(...args); },
+      };
       const received = await transferArtifact(peer, manifest, { transport: guardedTransport, journal: conversationArtifactJournal,
         limits: { ...limits, transferMs: Math.min(limits.transferMs, limits.fileMs), retryDelaysMs: [] },
-        root: stagingRoot, operationId: conversationTransferId(offer.artifactId) });
+        root: feedRoot, operationId: conversationTransferId(offer.artifactId) });
       if (received.code !== 0) return "deferred";
       assertCurrent();
       const applied = readPosition(await call(peer, { ...base, action: "apply", artifactId: offer.artifactId,
@@ -103,20 +108,21 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
       // The next attempt re-exports only what the box still needs. A crashed
       // sender's unreferenced artifact is eligible for the normal staging sweep.
       try {
-        const outgoing = openOutgoingStaging(stagingRoot, limits, false);
+        const outgoing = openOutgoingStaging(feedRoot, limits, false);
         try { outgoing.remove(offer.artifactId); } finally { outgoing.close(); }
       } catch { /* Staging cleanup cannot undo a committed page. */ }
     }
   }
 
   return async function syncConversation(peer: Peer): Promise<boolean> {
-    if (!enrolled(peer) || options.cutover?.globalBlockers.length) return false;
+    if (!mayShare(peer) || options.cutover?.globalBlockers.length) return false;
     const feeds = await candidates(peer);
-    if (!feeds.length || !enrolled(peer)) { offset.delete(peer.machineId); return false; }
+    if (!feeds.length) { offset.delete(peer.machineId); return false; }
+    if (!mayShare(peer)) return false;
     const handle = await options.transport.resolve(peer, { timeoutMs: limits.controlMs });
-    if (!sameIntercomRoute(peer, handle) || !enrolled(handle)) return false;
+    if (!sameIntercomRoute(peer, handle) || !mayShare(handle)) return false;
     const hello = await call(handle, { version: 1, kind: "hello" });
-    if (hello?.version !== 1 || hello.machineId !== peer.machineId) return false;
+    if (!mayShare(handle) || hello?.version !== 1 || hello.machineId !== peer.machineId) return false;
     if (hello.conversationFeedV1 !== 1) {
       for (const feed of feeds) if (sameManagedHome(readManagedHome(globalDb, feed.home.sessionId), feed.home))
         forgetConversationCoverage(globalDb, peer.machineId, feed.source.key, feed.scope);
@@ -124,6 +130,7 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
     }
     const first = (offset.get(peer.machineId) ?? 0) % feeds.length;
     for (let i = 0; i < feeds.length; i++) {
+      if (!mayShare(handle)) return false;
       const index = (first + i) % feeds.length;
       offset.set(peer.machineId, (index + 1) % feeds.length);
       try {

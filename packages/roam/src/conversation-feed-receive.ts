@@ -8,17 +8,22 @@ import {
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readLocalStorePlacement, readStoreLink, withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import { assertPinnedMoveLinks, localContextPlacement } from "./relocate/context-placement";
-import { readManagedHome } from "./relocate/home";
+import { hasMovingHome, readManagedHome } from "./relocate/home";
 import { readLocalArrival } from "./relocate/journal";
 import { assertMoveSpace, readMoveSpaceFloor } from "./relocate/move-policy";
 import type { RelocateAdapterOptions } from "./relocate/types";
 import { readConversationArtifact } from "./bulk-transfer";
 import { conversationTransferId, isConversationArtifact, parseConversationFeedRequest, type ConversationFeedOffer, type ConversationFeedRequest } from "./conversation-feed-protocol";
 import { cacheConversationCoverage } from "./conversation-feed-status";
-import { acquireTransferLease, openStaging } from "./staging";
+import { acquireTransferLease, conversationStagingRoot, movePriorityTransferActive, openStaging } from "./staging";
 
 const activeOffer = "conversation-feed-offer";
 const reserveBytes = 3n * BigInt(CONVERSATION_WIRE_BYTES + CONVERSATION_PAGE_BYTES);
+const moveStagingRoot = (options: RelocateAdapterOptions) => join(options.root, "roam", "staging");
+
+export function boxConversationPaused(options: RelocateAdapterOptions): boolean {
+  return movePriorityTransferActive(moveStagingRoot(options)) || hasMovingHome(options.globalDb, options.config.machineId);
+}
 
 function pending(options: RelocateAdapterOptions): ConversationFeedOffer | undefined {
   const source = options.config.hubMachineId;
@@ -42,7 +47,7 @@ function receivingStore(offer: ConversationFeedOffer, options: RelocateAdapterOp
 
 /** Called under the same peer transfer lease as the offer and the local apply. */
 export function acceptsConversationArtifact(id: unknown, operationId: string, options: RelocateAdapterOptions): boolean {
-  if (!isConversationArtifact(id) || operationId !== conversationTransferId(id)) return false;
+  if (boxConversationPaused(options) || !isConversationArtifact(id) || operationId !== conversationTransferId(id)) return false;
   const saved = pending(options);
   if (saved?.artifactId !== id) return false;
   receivingStore(saved, options);
@@ -52,6 +57,7 @@ export function acceptsConversationArtifact(id: unknown, operationId: string, op
 
 function withReceiver<T>(options: RelocateAdapterOptions, offer: ConversationFeedOffer, run: (db: Db) => T): T {
   return withStoreLinkFence(options.globalDb, () => {
+    if (boxConversationPaused(options)) throw new Error("A move has priority over the conversation feed");
     const { home, link } = receivingStore(offer, options);
     const placement = localContextPlacement(home.sessionId, options);
     const arrival = placement && readLocalArrival(options.journal, home, placement);
@@ -80,7 +86,8 @@ export function receiveConversationFeed(request: ConversationFeedRequest, option
   const { config, globalDb, limits } = options, source = request.sourceMachine;
   if (!config.enabled || config.role !== "box" || source !== config.hubMachineId)
     throw new Error("Only the enrolled hub can share conversation pages");
-  const stagingRoot = join(options.root, "roam", "staging");
+  if (boxConversationPaused(options)) throw new Error("A move has priority over the conversation feed");
+  const stagingRoot = conversationStagingRoot(moveStagingRoot(options));
   const release = acquireTransferLease(stagingRoot, source, limits.peerConcurrency);
   if (!release) throw new Error("Conversation feed transfer is busy");
   try {

@@ -2,7 +2,7 @@ import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { RoamConfig } from "./contracts";
 import { isMachineId } from "./machine-id";
-import { acquireSweepLease, acquireTransferLease, defaultStagingRoot, openOutgoingStaging, openStaging, privateDirectory } from "./staging";
+import { acquireSweepLease, acquireTransferLease, conversationStagingRoot, defaultStagingRoot, openOutgoingStaging, openStaging, privateDirectory } from "./staging";
 import { sweepBatchFiles, type StoreAdapter } from "./stores";
 export interface SweepReferences {
   now: number; root?: string; referenced(value: string): boolean; active(value: string): boolean;
@@ -10,6 +10,13 @@ export interface SweepReferences {
 }
 /** Startup supplies a complete journal-reference check. An unavailable check fails closed. */
 export function sweepStoreArtifacts(stores: StoreAdapter, config: RoamConfig, references: SweepReferences): void {
+  const root = references.root ?? defaultStagingRoot();
+  sweepPool(root, config, references, stores);
+  const feedRoot = conversationStagingRoot(root);
+  if (existsSync(feedRoot)) sweepPool(feedRoot, config, references);
+}
+
+function sweepPool(root: string, config: RoamConfig, references: SweepReferences, stores?: StoreAdapter): void {
   const problem = (entry: string, error: unknown) => {
     if (!references.onProblem) throw error;
     references.onProblem(entry, error);
@@ -19,12 +26,11 @@ export function sweepStoreArtifacts(stores: StoreAdapter, config: RoamConfig, re
     if (typeof referenced !== "boolean" || typeof active !== "boolean") throw new Error("Artifact references are unavailable");
     return referenced || active;
   };
-  const root = references.root ?? defaultStagingRoot();
   let releaseSweep: (() => void) | null = null;
   try {
     releaseSweep = acquireSweepLease(root, config.limits.peerConcurrency);
     if (releaseSweep) {
-      for (const directory of stores.batchDirectories()) {
+      for (const directory of stores?.batchDirectories() ?? []) {
         try { sweepBatchFiles([directory], { now: references.now, maxAgeMs: config.limits.retentionMs,
           referenced: references.referenced, active: references.active }); }
         catch (error) { problem(directory, error); }

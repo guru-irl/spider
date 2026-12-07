@@ -24,7 +24,7 @@ function conversationNotice(repo: Db | undefined, sessionId?: string): string | 
   try {
     const position = conversationFeedPosition(repo, sessionId);
     if (!position) return;
-    if (position.collision !== null) return "Conversation index is still syncing. A row conflict needs repair; see spider roam status.";
+    if (position.collision !== null) return "Conversation index is blocked by a row conflict. A manual repair is needed. See spider roam status for the blocked range.";
     if (position.cursor < position.head) return "Conversation index is still syncing.";
   } catch { /* Coverage is optional; keep any available search results. */ }
 }

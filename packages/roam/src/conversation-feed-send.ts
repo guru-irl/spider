@@ -6,7 +6,7 @@ import { openLinkedStore, readStoreLink, type StoreLink } from "@spider/db-core/
 import { stageConversationArtifact, transferArtifact } from "./artifacts";
 import { encodeConversationArtifact } from "./bulk-transfer";
 import { conversationArtifactJournal, conversationTransferId, parseConversationFeedPosition, type ConversationFeedOffer, type ConversationFeedRequest } from "./conversation-feed-protocol";
-import { cacheConversationCoverage, forgetConversationCoverage } from "./conversation-feed-status";
+import { cacheConversationCoverage, cachedConversationPosition, forgetConversationCoverage } from "./conversation-feed-status";
 import type { Peer, Transport } from "./contracts";
 import { hasMovingHome, readManagedHome, sameManagedHome } from "./relocate/home";
 import { fields, type createRelocateJournal } from "./relocate/journal";
@@ -63,7 +63,7 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
     return parseConversationFeedPosition(row.position, offer.head);
   }
 
-  async function share(peer: Peer, feed: Feed): Promise<"ready" | "more" | "finished" | "deferred"> {
+  async function share(peer: Peer, feed: Feed): Promise<"no-page" | "more" | "finished" | "deferred"> {
     const { home, source, target, scope } = feed;
     const assertCurrent = () => {
       if (!mayShare(peer) || sharedRepo() !== (scope === null) || !sameManagedHome(readManagedHome(globalDb, home.sessionId), home) ||
@@ -77,11 +77,18 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
     const offer: ConversationFeedOffer = { ...readSource(db => conversationFeedHead(db, scope)), scope,
       storeKey: source.key as ConversationFeedOffer["storeKey"], sourceStream: source.streamId, targetStream: target.streamId,
       sessionId: home.sessionId, moveId: home.moveId, epoch: home.epoch, artifactId: `conversation-${randomUUID()}` };
+    const cached = cachedConversationPosition(globalDb, peer.machineId, offer);
+    if (cached?.collision) {
+      // Only a new feed identity or an operator clearing the repaired receipt and
+      // its cached coverage can reopen this range. New rows alone do not fix it.
+      if (cached.head <= offer.head) cacheConversationCoverage(globalDb, peer.machineId, offer, { ...cached, head: offer.head });
+      return "no-page";
+    }
     const base = { version: 1, kind: "conversation-feed", sourceMachine: config.machineId } as const;
     const position = readPosition(await call(peer, { ...base, action: "offer", offer }), offer);
     assertCurrent();
-    cacheConversationCoverage(globalDb, config, peer.machineId, offer, position);
-    if (position.cursor === offer.head) return "ready";
+    cacheConversationCoverage(globalDb, peer.machineId, offer, position);
+    if (position.collision || position.cursor === offer.head) return "no-page";
     // A receiver requests the next range with its own durable cursor. The hub
     // selects the store, scope, generation, bounds and every byte of the page.
     const { bytes: raw, through } = readSource(db => exportConversationPage(db, offer, position.cursor));
@@ -102,8 +109,8 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
       if (applied.collision === null ? applied.cursor !== through : applied.cursor !== position.cursor || applied.collision.through !== through)
         throw new Error("Conversation feed reply does not cover the exact page");
       assertCurrent();
-      cacheConversationCoverage(globalDb, config, peer.machineId, offer, applied);
-      return applied.collision ? "deferred" : applied.cursor < applied.head ? "more" : "finished";
+      cacheConversationCoverage(globalDb, peer.machineId, offer, applied);
+      return !applied.collision && applied.cursor < applied.head ? "more" : "finished";
     } finally {
       // The next attempt re-exports only what the box still needs. A crashed
       // sender's unreferenced artifact is eligible for the normal staging sweep.
@@ -135,7 +142,7 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
       offset.set(peer.machineId, (index + 1) % feeds.length);
       try {
         const result = await share(handle, feeds[index]);
-        if (result !== "ready") return result === "more" || result === "finished" && i + 1 < feeds.length;
+        if (result !== "no-page") return result === "more" || result === "finished" && i + 1 < feeds.length;
       } catch { /* This range can retry without blocking another approved store. */ }
     }
     return false;

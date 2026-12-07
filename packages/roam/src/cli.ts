@@ -775,7 +775,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         for (const home of status.homes) io.out(`Home ${clean(home.sessionId)}: ${clean(home.machineId)} (epoch ${home.epoch}).\n`);
         for (const session of status.sessions) io.out(sessionStatusText(session));
         for (const feed of status.conversationFeeds) {
-          const position = feed.state === "syncing" ? feed.position : undefined;
+          const position = feed.state === "blocked" ? feed.position : undefined;
           const conflict = position?.collision
             ? ` (conflict at sequence ${position.collision.seq}; blocked range ${position.cursor + 1}–${position.collision.through})` : "";
           io.out(`Conversation index ${clean(feed.sessionId)}: ${feed.state}${conflict}.\n`);

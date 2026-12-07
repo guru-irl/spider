@@ -9,7 +9,7 @@ import { MovePeerRefusal, peerFailureReason } from "./peer-errors";
 import type { StagingHeader, StagingStore } from "./staging";
 import {
   acquireBulkArtifactLease, acquireTransferLease, artifactId, CONVERSATION_ARTIFACT_CHUNKS, CONVERSATION_MANIFEST_PAGE_BYTES,
-  defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
+  conversationStagingRoot, defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
   privateIncomingArtifact, privateOutgoingArtifact, readPrivate, sourceChunk, syncStagingAncestors,
   validateManifest, validateStagingHeader, verifyStagedFile,
 } from "./staging";
@@ -434,7 +434,8 @@ function returnedFile(reply: WireReply, header: StagingHeader, peer: Peer): stri
   const result = doneReply(reply as unknown as Record<string, unknown>, header);
   const file = result.file!;
   if (!isAbsolute(peer.globalRoot) || !isAbsolute(file)) throw new TransferPending("Invalid committed artifact path");
-  const suffix = relative(join(peer.globalRoot, "roam", "staging"), file);
+  const root = join(peer.globalRoot, "roam", "staging");
+  const suffix = relative(header.artifact.kind === "conversation-feed" ? conversationStagingRoot(root) : root, file);
   if (!suffix || suffix === ".." || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) throw new TransferPending("Invalid committed artifact path");
   const parts = suffix.split(sep);
   if (parts.length !== 6 || parts[0] !== "incoming" || !isMachineId(parts[1]) || parts[2] !== "artifacts" ||

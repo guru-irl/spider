@@ -82,6 +82,10 @@ export function readManagedHome(db: Db, id: SessionId): RelocateHome | null {
   return result.kind === "present" ? result.home : null;
 }
 
+export function hasMovingHome(db: Db, machineId: string): boolean {
+  return !!db.prepare("SELECT 1 FROM session_homes WHERE state='moving' AND (machine_id=? OR destination=?) LIMIT 1").get(machineId, machineId);
+}
+
 export function sameManagedHome(a: RelocateHome | null, b: RelocateHome): boolean {
   return a !== null && a.sessionId === b.sessionId && a.machineId === b.machineId && a.epoch === b.epoch &&
     a.state === b.state && a.destination === b.destination && a.moveId === b.moveId && a.updatedAt === b.updatedAt;

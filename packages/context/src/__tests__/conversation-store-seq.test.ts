@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { openDbAt, paths, type Db } from "@spider/db-core";
+import { openDbAt, type Db } from "@spider/db-core";
 import { expect, it, onTestFinished } from "vitest";
 import { commitBatch, type Batch } from "../conversations/store.js";
 import type { ConversationRow } from "../conversations/rows.js";
@@ -13,16 +13,19 @@ const batch = (rows: ConversationRow[], expect: number | null, readBytes: number
   progress: { sessionId: session.id, path: "/synthetic/session.jsonl", headerSha256: "header", readBytes, tailSha256: "tail" },
 });
 
-function fixture(): { db: Db; path: string } {
-  const dir = mkdtempSync(join(paths.scratch("worktree", process.cwd()), "conversation-seq-"));
+function fixture(): { db: Db; path: string; close(): void } {
+  const root = join(process.cwd(), ".spider", "scratch");
+  mkdirSync(root, { recursive: true });
+  const dir = mkdtempSync(join(root, "conversation-seq-"));
   let db: Db | undefined;
+  const close = () => { db?.close(); db = undefined; };
   onTestFinished(() => {
-    db?.close();
+    close();
     rmSync(dir, { recursive: true, force: true });
   });
   const path = join(dir, "repo.db");
   db = openDbAt(path, "repo");
-  return { db, path };
+  return { db, path, close };
 }
 
 function importMessage(db: Db, seq: number, entryId: string, text: string): void {
@@ -33,7 +36,7 @@ function importMessage(db: Db, seq: number, entryId: string, text: string): void
 }
 
 it("allocates above imported messages without renumbering or duplicating keys", () => {
-  const { db, path } = fixture();
+  const { db, path, close } = fixture();
   importMessage(db, 1, "old", "original");
   importMessage(db, 10, "high", "imported");
   expect(commitBatch(db, batch([row("old", "changed"), row("new1", "first"), row("new2", "second")], null, 1)))
@@ -45,6 +48,7 @@ it("allocates above imported messages without renumbering or duplicating keys", 
     { seq: 12, entry_id: "new2", text: "second" },
   ]);
   expect(db.prepare("SELECT rev FROM conversation_sessions WHERE session_id = ?").get(session.id)).toEqual({ rev: 13 });
+  close();
   const reopened = openDbAt(path, "repo");
   try {
     expect(reopened.prepare("SELECT next_seq FROM conversation_meta WHERE id = 1").get()).toEqual({ next_seq: 14 });

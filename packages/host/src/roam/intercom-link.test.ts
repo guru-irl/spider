@@ -10,7 +10,7 @@ import { createHostIntercomLink } from "./intercom-link.js";
 const hubId = "11111111-1111-4111-8111-111111111111";
 const boxId = "22222222-2222-4222-8222-222222222222";
 
-function enrolledBox() {
+function enrolledBox(hubAlias = "desk.invalid") {
   const root = mkdtempSync(join(testTmpDir(), "box-link-"));
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
   const agentDir = join(root, "agent");
@@ -20,7 +20,7 @@ function enrolledBox() {
   const write = (file: string, value: unknown) => writeFileSync(join(root, file), JSON.stringify(value), { mode: 0o600 });
   write("roam/config.json", { enabled: true, role: "box", machineId: boxId, hubMachineId: hubId, peers: [], coreUnit: "fixture.service" });
   write("roam/machine.json", { machineId: boxId });
-  write("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: hubId, alias: "desk.invalid" }] });
+  write("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: hubId, alias: hubAlias }] });
   write("herdr/config.json", { mode: "core-only", globalRoot: root, agentDirectory: agentDir, machines: [],
     core: { binary: process.execPath, config: join(root, "core.toml") }, shellRc: join(root, "shell.rc") });
   const link = createHostIntercomLink(root, { id: "box-session", address: { sessionId: "box-session", scopeId: null },
@@ -117,6 +117,30 @@ it.each(["other.invalid/helper", `${otherId}/helper`])("sends to %s using the en
   expect(plan).toMatchObject({ kind: "remote", target: { machineId: otherId, id: "other-session" } });
   if (plan.kind !== "remote") throw new Error("Expected another box");
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
+});
+
+it("retries a correction by exact IDs even when the target machine ID is the local hub alias", async () => {
+  const { link, request } = enrolledBox(otherId);
+  const suggestion = `${otherId}//other-session`;
+  let available = true;
+  request.mockImplementation(async (_agent, frame) => {
+    if (frame.kind === "linkGeneration") return { kind: "linkGeneration", generation: "current" };
+    if (frame.kind !== "submitLink" || frame.operation.kind !== "lookup") throw new Error("Expected a lookup");
+    const op = frame.operation;
+    const result = { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId, for: "lookup" } as const;
+    if (op.toMachineId === "@wrong.invalid") return { kind: "submitted", result: { ...result,
+      outcome: { kind: "refused", code: "no-match", suggestion } } };
+    expect(op).toMatchObject({ toMachineId: `@${otherId}`, selector: { by: "id", value: "other-session" } });
+    return { kind: "submitted", result: { ...result, outcome: available
+      ? { kind: "matches", rows: [{ sessionId: "other-session", endpointEpoch: "other-epoch", pin: { kind: "resident" } }],
+        target: { machineId: otherId, label: "other.invalid", generation: "destination-current" } }
+      : { kind: "refused", code: "no-match" } } };
+  });
+  const miss = await link.prepareLinkTarget("wrong.invalid/helper");
+  if (miss.kind !== "refused" || !miss.suggestion) throw new Error("Missing suggestion");
+  expect(await link.prepareLinkTarget(miss.suggestion)).toMatchObject({ kind: "remote", target: { machineId: otherId, id: "other-session" } });
+  available = false;
+  expect(await link.prepareLinkTarget(miss.suggestion)).toEqual({ kind: "refused", code: "no-match" });
 });
 
 it("replies to the box named in the broker's live grant, not by a new lookup", async () => {

@@ -52,31 +52,35 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
   const refuse = (code: LinkRefusal["code"]): LinkRefusal => ({ kind: "refused", code });
   return {
     async prepareLinkTarget(selector, signal) {
-      const target = selectedTarget(selector);
-      if (target?.kind !== "qualified" || !label(target.machine) || !identifier(target.value)) return refuse("invalid");
+      // A double slash marks an exact address, not an alias/name lookup.
+      const exact = selector.includes("//");
+      const target = selectedTarget(exact ? selector.replace("//", "/") : selector);
+      if (target?.kind !== "qualified" || !label(target.machine) || !identifier(target.value) ||
+          (exact && !isMachineId(target.machine))) return refuse("invalid");
       let routes: ReturnType<typeof readRoutes>;
       try { routes = readRoutes(root); } catch { return refuse("invalid-config"); }
-      const peer = routes.resolvePeer(target.machine);
+      const peer = exact ? routes.peer(target.machine) : routes.resolvePeer(target.machine);
       if (!peer && routes.role !== "box") return refuse("not-configured");
       const from = sourcePin(source, routes.machineId);
       if (!from) return refuse("changed");
       const requestedMachine = peer?.machineId ?? delegatedLookupTarget(target.machine);
       let generation: string | null;
       try { generation = await routes.generation(requestedMachine, signal); } catch { return refuse("unreachable"); }
-      // A missing generation admits no lookup or work, even for a homed target.
-      if (!generation) return refuse("upgrade-required");
+      // Without a link, an unknown qualifier has no configured route. Only
+      // the enrolled hub can resolve additional box routes.
+      if (!generation) return refuse(peer ? "upgrade-required" : "not-configured");
       const header = { from, generation };
       const lookup = async (by: LinkSelector["by"], toMachineId = requestedMachine) => {
         const result = await routes.submit({ ...header, toMachineId, kind: "lookup", operationId: randomUUID(),
           selector: { by, value: target.value } }, signal);
         return result.for === "lookup" ? result.outcome : refuse("incomplete");
       };
-      let found = await lookup(peer ? "id" : "name");
-      if (peer && found.kind === "refused" && found.code === "no-match") found = await lookup("name");
+      let found = await lookup(peer || exact ? "id" : "name");
+      if (!exact && peer && found.kind === "refused" && found.code === "no-match") found = await lookup("name");
       if (found.kind === "refused") {
         // Keep the one-box path and its original error when talking to an
         // older hub. Ask for a suggestion only after a confirmed name miss.
-        if (peer && routes.role === "box" && found.code === "no-match" && !signal?.aborted) {
+        if (!exact && peer && routes.role === "box" && found.code === "no-match" && !signal?.aborted) {
           const checked = await lookup("name", delegatedLookupTarget(peer.machineId)).catch(() => null);
           if (checked?.kind === "refused" && checked.code === "no-match" && checked.suggestion) return checked;
         }
@@ -85,7 +89,8 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
       const [row]: [RosterRow, ...RosterRow[]] = found.rows;
       if (found.rows.length !== 1) return refuse("ambiguous");
       const resolved = peer ? { machineId: peer.machineId, label: intercomPeerLabel(peer.machineId, peer.alias), generation: undefined } : found.target;
-      if (!resolved || !isMachineId(resolved.machineId) || resolved.machineId === routes.machineId) return refuse("incomplete");
+      if (!resolved || !isMachineId(resolved.machineId) || resolved.machineId === routes.machineId ||
+          (exact && (resolved.machineId !== target.machine || row.sessionId !== target.value))) return refuse("incomplete");
       const { machineId: toMachineId, label: machine, generation: targetGeneration } = resolved;
       const pin: PinnedEndpoint = { machineId: toMachineId, scopeId: from.scopeId,
         sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin };

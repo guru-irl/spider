@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { openDbAt, type Db } from "@spider/db-core";
 import { expect, it, onTestFinished } from "vitest";
-import { commitBatch, type Batch } from "../conversations/store.js";
+import { commitBatch, CONVERSATION_FLOOR_SQL, type Batch } from "../conversations/store.js";
 import type { ConversationRow } from "../conversations/rows.js";
 
 const entryAt = "2026-01-01T00:01:00.000Z";
@@ -122,6 +122,6 @@ it("uses the unique sequence index to find the message maximum", () => {
   const seqIndex = indexes.find(index => index.unique === 1 &&
     (db.prepare(`PRAGMA index_info('${index.name}')`).all() as { name: string }[]).map(column => column.name).join(",") === "seq");
   expect(seqIndex).toBeDefined();
-  const plan = db.prepare("EXPLAIN QUERY PLAN SELECT coalesce(max(seq), 0) + 1 AS floor FROM conversation_messages").all() as { detail: string }[];
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${CONVERSATION_FLOOR_SQL}`).all() as { detail: string }[];
   expect(plan.some(step => step.detail.includes(`USING COVERING INDEX ${seqIndex!.name}`))).toBe(true);
 });

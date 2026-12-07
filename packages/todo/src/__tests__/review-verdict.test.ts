@@ -72,7 +72,7 @@ it("updates_take_only_new_verbatim_detail", () => {
 
 it("accepts a paraphrase of the same task with a shared numbered reference", () => {
   const target = { ...snapshots[1], text: "Document rollback directions for operators in PR #431" };
-  const proposal = { ...learner, text: "Document operator rollback instructions in PR 431" };
+  const proposal = { ...learner, text: "Document rollback steps for operators in PR 431" };
   expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "duplicate", target });
 });
 
@@ -86,6 +86,12 @@ it("accepts an update that repeats the task without a numbered reference", () =>
 it("does not use a shared reference alone to match different work", () => {
   const target = { ...snapshots[1], text: "Document rollback instructions for PR #431" };
   const proposal = { ...learner, text: "Remove rollback instructions for PR #431" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it("keeps different work separate under the same numbered reference and action verb", () => {
+  const target = { ...snapshots[1], text: "Update the guide for the default parser options in PR #431" };
+  const proposal = { ...learner, text: "Update the CLI for the default parser options in PR #431" };
   expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
 });
 

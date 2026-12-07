@@ -99,7 +99,10 @@ export async function reviewedAddTodo(db: Db, proposal: TodoProposal, opts: Todo
   let decision: TodoCommitDecision;
   switch (verdict.verdict) {
     case "not_actionable": return { status: "not_actionable" };
-    case "add": decision = { kind: "insert", expected: context.entries }; break;
+    case "add":
+      // An unrelated verdict does not need its shortlist to stay current.
+      decision = verdict.targetRejected ? { kind: "insert" } : { kind: "insert", expected: context.entries };
+      break;
     case "duplicate": decision = { kind: "duplicate", target: verdict.target }; break;
     case "update": decision = { kind: "merge", target: verdict.target, detail: verdict.detail }; break;
   }

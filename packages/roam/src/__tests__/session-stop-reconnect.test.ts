@@ -11,6 +11,7 @@ import * as hc from "@spider/herdr/client/hc";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import * as idLock from "@spider/herdr/sessions/id-lock";
 import { DEFAULT_LIMITS, disabledIntercom, type Clock, type Peer, type RoamConfig, type Transport } from "../contracts";
+import { loadPeerState } from "../peer-state";
 import { revokeMachine } from "../revocation";
 import * as processes from "../relocate/local-process";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
@@ -69,7 +70,7 @@ function manualClock() {
 const observationReply = (observation: StopObservation): V0Result<unknown> => ({ ok: true, value: { version: 1, observation } });
 const unsupported = { ok: false, refusal: { code: "invalid-arguments", message: "Unsupported v0 request", nextStep: "Update agent" } } as const;
 
-function fixture({ online = true, old = false, ownerLive = false, boxEnabled = true } = {}) {
+function fixture({ online = true, old = false, ownerLive = false, boxEnabled = true, syncMs = 120_000 } = {}) {
   const local = createReplica("global", mac), replica = createReplica("global", box);
   const time = manualClock();
   const calls: RelocateAgentRequest[] = [], resolutions: number[] = [], effects: string[] = [], refusedStores: string[] = [];
@@ -136,7 +137,7 @@ function fixture({ online = true, old = false, ownerLive = false, boxEnabled = t
   });
   const peer: Peer = { machineId: box, alias: "peer.invalid", node: "peer", pi: "pi", cli: "spider", core: "core", globalRoot: replica.root };
   const macConfig: RoamConfig = { enabled: true, role: "hub", machineId: mac, hubMachineId: mac, peers: [peer], discoveryRoots: [],
-    coreUnit: "fixture", syncMs: 120_000, limits: { ...DEFAULT_LIMITS, retryDelaysMs: [] }, intercom: disabledIntercom() };
+    coreUnit: "fixture", syncMs, limits: { ...DEFAULT_LIMITS, retryDelaysMs: [] }, intercom: disabledIntercom() };
   const boxConfig: RoamConfig = { ...macConfig, machineId: box, role: "box", enabled: boxEnabled, peers: [] };
   const offline = () => Object.assign(new Error("Offline"), { code: "ENETUNREACH" });
   const unused = async () => { throw new Error("Unexpected transport method"); };
@@ -231,7 +232,8 @@ async function record(f: Fixture, observation: StopObservation) {
 }
 
 it("resumes a saved hard stop after reconnect", async () => {
-  const f = fixture({ online: false, ownerLive: true });
+  // Give the local index cycle a different cadence from the 120 s peer backoff.
+  const f = fixture({ online: false, ownerLive: true, syncMs: 180_000 });
   const retryOffsetsMs: number[] = [];
   async function recordRetry(offset: number) {
     await f.time.waitForTimer(offsets => offsets.includes(offset));
@@ -257,6 +259,7 @@ it("resumes a saved hard stop after reconnect", async () => {
   f.time.advance(1_000);
   f.time.advance(0);
   await recordRetry(120_000);
+  expect(loadPeerState(f.local.db, box, f.macConfig.limits.targetBatchBytes).failures).toBe(3);
   f.online(true);
   f.refuseAfterImport();
   f.time.advance(120_000);
@@ -265,7 +268,9 @@ it("resumes a saved hard stop after reconnect", async () => {
   f.time.advance(0);
   await f.waitForCalls(calls => calls.some(r => r.kind === "ensure-stopped"));
   expect(sends(f).map(r => r.mode)).toEqual(["hard"]);
-  await f.time.waitForTimer(offsets => !offsets.includes(readyMs));
+  // A local index timer can share the contact deadline. Wait for the next Stop poll.
+  const stopPollMs = 10_000;
+  await f.time.waitForTimer(offsets => offsets.includes(stopPollMs));
   expect(retryOffsetsMs).toEqual([30_000, 60_000, 120_000]);
   expect(f.calls.some(r => r.kind === "data" && r.operation.kind === "import" && r.operation.args.storeKey === "global")).toBe(true);
   expect(f.refusedStores).toContain(f.key);
@@ -280,8 +285,7 @@ it("resumes a saved hard stop after reconnect", async () => {
   const exitCheckAt = f.time.clock.now();
   await f.tick();
   expect(f.effects).toEqual(["SIGKILL"]);
-  await f.time.waitForTimer(offsets => offsets.some(ms => ms > 1_000 && ms <= 10_000));
-  f.time.advance(10_000);
+  f.time.advance(stopPollMs - 1);
   await f.waitForRecord(record => record !== null && record.action !== "start" &&
     record.observations.some(observation => observation.evidence.kind === "confirmed"));
   expect(status()).toMatchObject({ status: "stopped", observedAt: exitCheckAt });

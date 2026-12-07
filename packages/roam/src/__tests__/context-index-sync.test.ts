@@ -1,15 +1,19 @@
 // Register the fixture's /proc descriptor adapter before loading the v0 agent.
 import { contextRelocateFixture, id, mac, destination } from "./fixtures/stopped-relocate";
 import { renameSync, writeFileSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { Db } from "@spider/db-core";
 import { conversationHits } from "@spider/context";
 import { conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
 import { readConversationCoverage } from "../conversation-feed-status";
 import { parseConfig } from "../config";
-import { DEFAULT_LIMITS } from "../contracts";
+import { ARTIFACT_PEER_SLOT_BUSY } from "../artifacts";
+import { DEFAULT_LIMITS, type Operation } from "../contracts";
 import { handleRelocateAgent } from "../relocate/remote";
+import type { SessionId } from "../relocate/types";
+import * as staging from "../staging";
 import { validateManifest, validateStagingHeader } from "../staging";
 
 const stamp = "2026-12-01T09:00:00.000Z";
@@ -93,6 +97,112 @@ it("requests one page at a time off the move path and resumes after a lost apply
   expect(await handleRelocateAgent({ ...offer, sourceMachine: destination }, f.runtime.options)).toMatchObject({ ok: false });
   expect(readConversationCoverage(f.hub.db, f.config, id)).toEqual({ sessionId: id, state: "ready", position: { cursor: 259, head: 259, collision: null } });
   expect(readConversationCoverage(f.box.db, f.target.options.config, id)).toEqual({ sessionId: id, state: "ready", position: { cursor: 259, head: 259, collision: null } });
+});
+
+const feedArtifact = (input: Parameters<Awaited<ReturnType<typeof away>>["boxCall"]>[0]) => {
+  const request = input as { kind: string; input?: { action: string; operation: Operation } };
+  return request.kind === "artifact" && request.input?.operation.args.kind === "conversation-feed" ? request.input : undefined;
+};
+
+it("pushes a move transcript while a backfill RPC to the same box is still in flight", async () => {
+  const f = await away(), second = "second-session" as SessionId;
+  await f.addStoppedSession(second);
+  message(f.repo, 1, "first-backfill");
+  const dispatched = Promise.withResolvers<void>(), deliver = Promise.withResolvers<void>(), feedReplied = Promise.withResolvers<void>();
+  const busy: string[] = [];
+  const feedReleased = Promise.withResolvers<void>();
+  f.onClose(deliver.resolve);
+  const hubStaging = join(f.hub.root, "roam", "staging");
+  const acquire = staging.acquireTransferLease;
+  let waiting = false, held = false;
+  vi.spyOn(staging, "acquireTransferLease").mockImplementation((root, peer, max, priority) => {
+    const release = acquire(root, peer, max, priority);
+    if (!release && priority && root === hubStaging && peer === destination) {
+      busy.push(ARTIFACT_PEER_SLOT_BUSY);
+      waiting = true;
+      deliver.resolve();
+    }
+    return !release ? null : () => {
+      release();
+      if (held && !priority && root === hubStaging && peer === destination) feedReleased.resolve();
+    };
+  });
+  const { clock } = f.runtime.options, later = clock.later;
+  vi.spyOn(clock, "later").mockImplementation((ms, fn) => {
+    const cancel = later(ms, fn);
+    if (waiting && ms > 0) {
+      waiting = false;
+      void feedReleased.promise.then(() => f.advance(ms));
+    }
+    return cancel;
+  });
+  let boxCalls = Promise.resolve(), transcriptPushed = false, rejectedFeed: unknown;
+  const serialized = (run: () => Promise<unknown>) => {
+    const call = boxCalls.then(run);
+    boxCalls = call.then(() => undefined, () => undefined);
+    return call;
+  };
+  f.hooks(async (input, run) => {
+    const artifact = feedArtifact(input);
+    if (artifact?.action === "begin" && !held) {
+      held = true;
+      dispatched.resolve();
+      try { return rejectedFeed = await deliver.promise.then(() => serialized(run)); }
+      finally { feedReplied.resolve(); }
+    }
+    if (input.kind === "artifact" && input.move && !input.move.storeKey) {
+      deliver.resolve();
+      await feedReplied.promise;
+      const reply = await serialized(run);
+      if ((reply as { value?: { wire?: { reason?: string; state?: string } } })?.value?.wire?.reason === ARTIFACT_PEER_SLOT_BUSY)
+        busy.push(ARTIFACT_PEER_SLOT_BUSY);
+      if ((reply as { value?: { wire?: { state?: string } } })?.value?.wire?.state === "done") transcriptPushed = true;
+      return reply;
+    }
+    return serialized(run);
+  });
+  const backfill = syncOnce(f);
+  try {
+    expect(await Promise.race([dispatched.promise.then(() => "dispatched"), backfill.then(() => "finished")])).toBe("dispatched");
+    const after = f.calls.length;
+    const moving = f.relocate(destination, second);
+    const result = await moving;
+    expect(busy).toEqual([]);
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { sessionId: second, machineId: destination } } });
+    expect(transcriptPushed).toBe(true);
+    expect(rejectedFeed).toMatchObject({ ok: true, value: { wire: { code: 3 } } });
+    expect(f.calls.slice(after).filter(({ input }) => input.kind === "conversation-feed" || feedArtifact(input))).toEqual([]);
+  } finally { deliver.resolve(); await backfill; }
+});
+
+it("sends no feed traffic to the source of a return queued behind another session operation", async () => {
+  const f = await away();
+  message(f.repo, 1, "backfill");
+  const release = Promise.withResolvers<void>();
+  const held = f.runtime.operations.enqueue(id, () => release.promise);
+  const moving = f.relocate(mac);
+  try {
+    await syncOnce(f);
+    expect(f.calls.filter(({ input }) => input.kind === "conversation-feed" || feedArtifact(input))).toEqual([]);
+  } finally { release.resolve(); await held; await moving; }
+});
+
+it("a box with a reserved move holder refuses both offers and staged feed RPCs", async () => {
+  const f = await away();
+  message(f.repo, 1, "backfill");
+  f.hooks((input, run) => input.kind === "conversation-feed" && input.action === "apply"
+    ? Promise.reject(new Error("fixture drops the apply before it reaches the box")) : run());
+  await syncOnce(f);
+  const offer = f.calls.map(call => call.input).find(input => input.kind === "conversation-feed" && input.action === "offer");
+  const artifact = f.calls.map(call => call.input).find(input => feedArtifact(input)?.action === "begin");
+  if (!offer || !artifact) throw new Error("The fixture needs an active offer and artifact");
+  const lease = staging.acquireTransferLease(join(f.box.root, "roam", "staging"), destination, f.config.limits.peerConcurrency, true);
+  if (!lease) throw new Error("Could not take the move slot");
+  try {
+    expect(await f.boxCall(artifact)).toMatchObject({ ok: true, value: { wire: { code: 3 } } });
+    expect(await f.boxCall(offer)).toMatchObject({ ok: false });
+  } finally { lease(); }
+  expect(await f.boxCall(offer)).toMatchObject({ ok: true, value: { position: { cursor: 0, head: 1 } } });
 });
 
 it("never sends feed data to an agent without the hello capability", async () => {

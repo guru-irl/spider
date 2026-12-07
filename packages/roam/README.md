@@ -532,9 +532,11 @@ An unreadable worktree or replica can prevent initial home assignment. Sync reta
 
 After a context move settles, the Mac hub shares the moved session's indexed conversation with the destination box. The box must support the feed and still hold the moved session in the same proved store. Pages run in background sync; relocation and `spider roam sync` do not wait for the conversation index to finish. The box does not index new conversation history locally. After a stopped return, the hub indexes the verified transcript without starting Pi.
 
-To share every indexed conversation in the repo, set `"shareRepoConversations": true` in the hub's `roam/config.json`. This setting is off by default and is invalid on a box. It applies to repos with an eligible moved session, not to all repos on the hub. Redaction removes recognized secrets, not all confidential text. Turning off the setting stops sharing new repo-wide pages; it does not erase copies already sent.
+To share every indexed conversation in the repo, set `"shareRepoConversations": true` in the hub's `roam/config.json`. This setting is off by default and is invalid on a box. It applies to repos with an eligible moved session, not to all repos on the hub. Redaction removes recognized secrets, not all confidential text.
 
-`spider roam status [session]` reports cached conversation coverage: `syncing`, `ready`, or `not shared`. While the index is behind, search shows a notice but still returns available matches. A conflicting row blocks its page and leaves the cursor at the last committed range. Status shows the conflict and blocked sequence range without printing either row.
+Full rows cross the link even when the box already has a matching copy. Turning off repo-wide sharing stops new repo-wide pages. It does not delete existing copies. Copies also stay on the box after the session returns or moves elsewhere, or after the hub forgets the box.
+
+`spider roam status [session]` reports cached conversation coverage: `syncing`, `ready`, `blocked`, or `not shared`. Search still returns available matches while the feed is behind or blocked. A conflicting row blocks its page and leaves the cursor at the last committed range. This can happen if a rebuilt hub index gives an existing row a different sequence. The box keeps its rows unchanged; the feed needs manual repair. Status shows the blocked range without printing either row.
 
 ## Intercom pair ID reuse
 

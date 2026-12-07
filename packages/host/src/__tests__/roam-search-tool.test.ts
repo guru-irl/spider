@@ -65,8 +65,8 @@ it("session search finds the caller's unroamed history without registration writ
     db.prepare("UPDATE runs SET status='done' WHERE id=?").run(run.id);
     const implicit = await tools.get("spider").execute("test", { action: "search", query: "needle", kinds: ["run"], cwd: elsewhere }, undefined, undefined, { ...ctx, cwd: elsewhere });
     expect(implicit.details).toMatchObject([
-      { id: run.id, snippet: "needle caller run" },
       { id: eventId, snippet: "needle caller history" },
+      { id: run.id, snippet: "needle caller run" },
     ]);
     expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(before);
     expect(existsSync(join(elsewhere, ".spider"))).toBe(false);
@@ -111,8 +111,8 @@ it("finds exact caller run and event hits on the linked store through both tools
     const ctx = { cwd: local, sessionManager: { getSessionId: () => "remote-session" } };
     const result = await tools.get("spider").execute("test", { action: "search", query: "orchid", kinds: ["run"] }, undefined, undefined, ctx);
     const hits = [
-      { id: run.id, kind: "run", snippet: "orchid task" },
       { id: eventId, kind: "run", snippet: "orchid history" },
+      { id: run.id, kind: "run", snippet: "orchid task" },
     ];
     expect(result.details).toMatchObject(hits);
     expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(before);
@@ -185,11 +185,11 @@ it("keeps memory hits when reading the caller's run catalog throws", async ({ on
   const mixed = await tools.get("spider").execute("test", { action: "search", query: "orchid", kinds: ["run", "memory"] }, undefined, undefined, ctx);
   expect(mixed.details).toMatchObject([{ kind: "memory", snippet: "orchid memory" }]);
   expect(mixed.content[0].text.split("\n").at(-1)).toMatch(/^run history unavailable: .+/i);
-  expect(mixed.content[0].text).not.toContain("malformed fixture");
+  expect(mixed.content[0].text).not.toContain("malformed");
 }, 5000);
 
 it("prefers the linked relocate placement to the first catalog store for caller run search", async ({ onTestFinished }) => {
-  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
   const global = createReplica("global", machine);
   onTestFinished(() => global.close());
   setGlobalDbPathForTests(global.db.raw.name);
@@ -209,11 +209,13 @@ it("prefers the linked relocate placement to the first catalog store for caller 
     } finally { db.close(); }
   }
   recordLocation(global.db, { sessionId: "linked", stores: [first, worktreeKey, repoKey], home: null });
+  const tools = new Map<string, any>();
+  spiderExtension(withPiEvents({ registerTool: (tool: any) => tools.set(tool.name, tool), on() {} } as never), hostUnitPorts);
+  // Use parent mode for resolution, but not for unrelated startup probes.
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const history = openSessionHistoryDb(cwd, "linked");
   try { expect(history.dbPath).toBe(worktree.file); }
   finally { history.db.close(); }
-  const tools = new Map<string, any>();
-  spiderExtension(withPiEvents({ registerTool: (tool: any) => tools.set(tool.name, tool), on() {} } as never), hostUnitPorts);
   const ctx = { cwd, sessionManager: { getSessionId: () => "linked" } };
   const result = await tools.get("spider").execute("test", { action: "search", query: "orchid", kinds: ["run"] }, undefined, undefined, ctx);
   expect(result.details).toMatchObject([{ kind: "run", snippet: "orchid placement run" }]);

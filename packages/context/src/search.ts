@@ -80,17 +80,26 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
   }
   if (kinds.includes("run")) {
     const condition = terms.map(() => "instr(lower(search_text), lower(?)) > 0").join(" OR ");
-    const runs = db.prepare(`SELECT id,agent,name,task,result FROM (
-      SELECT id,agent,name,task,result,coalesce(agent,'') || ' ' || coalesce(name,'') || ' ' || coalesce(task,'') || ' ' || coalesce(result,'') || ' ' || status AS search_text
+    // Run IDs are random and event row IDs are local to each replica. Use
+    // timestamps for recency, with local row IDs breaking ties within a table.
+    const runs = db.prepare(`SELECT id,agent,name,task,result,started_at FROM (
+      SELECT rowid,id,agent,name,task,result,started_at,coalesce(agent,'') || ' ' || coalesce(name,'') || ' ' || coalesce(task,'') || ' ' || coalesce(result,'') || ' ' || status AS search_text
       FROM runs WHERE session_id = ?
-    ) WHERE ${condition} LIMIT ?`).all(sessionId, ...terms, limit) as Array<{ id: string; agent: string; name: string | null; task: string | null; result: string | null }>;
-    for (const row of runs) results.push({ key: `run:${row.id}`, kind: "run", id: row.id, title: row.name ?? row.agent, snippet: [row.task, row.result].filter(Boolean).join("\n").slice(0, 300) });
+    ) WHERE ${condition} ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(sessionId, ...terms, limit) as Array<{ id: string; agent: string; name: string | null; task: string | null; result: string | null; started_at: number | null }>;
     const eventId = hasColumn("run_events", "uuid") ? "uuid" : "CAST(id AS TEXT) AS uuid";
-    const events = db.prepare(`SELECT uuid,type,summary,payload FROM (
-      SELECT ${eventId},type,summary,payload,coalesce(type,'') || ' ' || coalesce(tool,'') || ' ' || coalesce(summary,'') || ' ' || coalesce(payload,'') AS search_text
+    const events = db.prepare(`SELECT uuid,type,summary,payload,ts FROM (
+      SELECT id,${eventId},type,summary,payload,ts,coalesce(type,'') || ' ' || coalesce(tool,'') || ' ' || coalesce(summary,'') || ' ' || coalesce(payload,'') AS search_text
       FROM run_events WHERE session_id = ?
-    ) WHERE ${condition} LIMIT ?`).all(sessionId, ...terms, limit) as Array<{ uuid: string; type: string; summary: string | null; payload: string | null }>;
-    for (const row of events) results.push({ key: `run-event:${row.uuid}`, kind: "run", id: row.uuid, title: row.type, snippet: [row.summary, row.payload].filter(Boolean).join("\n").slice(0, 300) });
+    ) WHERE ${condition} ORDER BY ts DESC, id DESC LIMIT ?`).all(sessionId, ...terms, limit) as Array<{ uuid: string; type: string; summary: string | null; payload: string | null; ts: number }>;
+    const hits: { ts: number; hit: SearchResultRow }[] = [
+      ...runs.map(row => ({ ts: row.started_at ?? Number.MIN_SAFE_INTEGER, hit: {
+        key: `run:${row.id}`, kind: "run" as const, id: row.id, title: row.name ?? row.agent, snippet: [row.task, row.result].filter(Boolean).join("\n").slice(0, 300),
+      } })),
+      ...events.map(row => ({ ts: row.ts, hit: {
+        key: `run-event:${row.uuid}`, kind: "run" as const, id: row.uuid, title: row.type, snippet: [row.summary, row.payload].filter(Boolean).join("\n").slice(0, 300),
+      } })),
+    ];
+    results.push(...hits.sort((a, b) => b.ts - a.ts).map(row => row.hit));
   }
   return results.slice(0, limit);
 }

@@ -9,7 +9,7 @@ import { getEnvironmentData, setEnvironmentData, Worker } from "node:worker_thre
 import Database from "better-sqlite3";
 import { expect, test, type TestContext } from "vitest";
 import { backupBeforeMigration, openDb, openDbReadOnly } from "../db";
-import { openSqliteRaw } from "../sqlite-native";
+import { openSqliteRaw, preflightNativeReload } from "../sqlite-native";
 import { stageSqliteDependencies } from "./fixtures/sqlite-test-package";
 
 const HANDOFF = "spider.sqlite-native-pin.v1";
@@ -110,7 +110,7 @@ test("a worker rejects changed proof before loading an addon", async context => 
   renameSync(`${addon}.next`, addon);
   expect(statSync(addon, { bigint: true }).ino).not.toBe(proof.addon.ino);
 
-  expect(await openInWorker(context, root, proof)).toEqual({ opened: false, error: expect.stringMatching(/SQLite .*files changed/i), wrapperLoaded: false, addonLoaded: false });
+  expect(await openInWorker(context, root, proof, { entry, addon })).toEqual({ opened: false, error: expect.stringMatching(/SQLite .*files changed/i), wrapperLoaded: false, addonLoaded: false });
 });
 
 test("a worker uses the proved wrapper and mapped addon", async context => {
@@ -120,7 +120,7 @@ test("a worker uses the proved wrapper and mapped addon", async context => {
   require(addon);
   const proof = makeProof(manifest, addon);
   proof.wrapperFiles.reverse();
-  expect(await openInWorker(context, root, proof)).toEqual({ opened: true, value: 42, wrapperLoaded: true, addonLoaded: true });
+  expect(await openInWorker(context, root, proof, { entry: proof.wrapperEntry, addon })).toEqual({ opened: true, value: 42, wrapperLoaded: true, addonLoaded: true });
 });
 
 test("a refused or unknown managed record cannot fall back to the default addon", context => {
@@ -130,19 +130,49 @@ test("a refused or unknown managed record cannot fall back to the default addon"
   expect(() => openSqliteRaw(":memory:").close()).toThrow("Unknown managed SQLite selection");
 });
 
+test("a worker refuses the refusal sentinel and unknown proof without loading either file", async context => {
+  const root = fixtureRoot(context);
+  const { manifest, addon } = installedFiles();
+  const files = { entry: join(dirname(manifest), "lib", "index.js"), addon };
+  for (const [handoff, reason] of [
+    [{ kind: "refused", reason: "fixture refusal" }, "fixture refusal"],
+    [{ version: 2 }, "Unknown inherited SQLite native proof"],
+  ] as const) {
+    expect(await openInWorker(context, root, handoff, files, 2)).toEqual({
+      opened: false, error: reason, secondError: reason, wrapperLoaded: false, addonLoaded: false,
+    });
+  }
+});
+
+test("requires a restart instead of hot reload on an unsupported platform", context => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  context.onTestFinished(() => { Object.defineProperty(process, "platform", platform); });
+  Object.defineProperty(process, "platform", { value: "win32" });
+  expect(preflightNativeReload()).toEqual({
+    kind: "restart-required", reason: "Hot reload isn't supported on this platform. Restart Pi.",
+  });
+});
+
 const workerJob = `
     const { parentPort, workerData } = require('node:worker_threads');
     (async () => {
-      let opened = false, error, value;
+      let opened = false, error, value, secondError;
+      // Load the selector in a fresh isolate with the cloned environment data.
+      const { openSqliteRaw } = await import(workerData.url);
       try {
-        // Load the selector in a fresh isolate with the cloned environment data.
-        const { openSqliteRaw } = await import(workerData.url);
         const db = openSqliteRaw(':memory:');
         opened = true;
         try { value = db.prepare('SELECT 42 AS value').get().value; }
         finally { db.close(); }
       } catch (cause) { error = cause.message; }
-      parentPort.postMessage({ opened, ...(error && { error }), ...(opened && { value }), wrapperLoaded: !!require.cache[workerData.entry], addonLoaded: !!require.cache[workerData.addon] });
+      if (workerData.attempts === 2) {
+        // The second open consults the worker's latch, not the original handoff.
+        require('node:worker_threads').setEnvironmentData('spider.sqlite-native-pin.v1', undefined);
+        try { openSqliteRaw(':memory:').close(); }
+        catch (cause) { secondError = cause.message; }
+      }
+      parentPort.postMessage({ opened, ...(error && { error }), ...(opened && { value }), ...(workerData.attempts === 2 && { secondError }),
+        wrapperLoaded: !!require.cache[workerData.entry], addonLoaded: !!require.cache[workerData.addon] });
     })();
   `;
 
@@ -193,13 +223,16 @@ console.log(JSON.stringify(result));
   expect(JSON.parse(stdout)).toEqual({ opened: true, value: 42, wrapperLoaded: true, addonLoaded: true });
 });
 
-async function openInWorker(context: TestContext, root: string, proof: ReturnType<typeof makeProof>): Promise<unknown> {
+async function openInWorker(context: TestContext, root: string, handoff: Parameters<typeof setEnvironmentData>[1],
+  files: { entry: string; addon: string }, attempts = 1): Promise<unknown> {
   const selector = join(root, "sqlite-native.mts");
   copyFileSync(source, selector);
   const previous = getEnvironmentData(HANDOFF);
-  context.onTestFinished(() => setEnvironmentData(HANDOFF, previous));
-  setEnvironmentData(HANDOFF, proof);
-  const worker = new Worker(workerJob, { eval: true, execArgv: [], workerData: { url: pathToFileURL(selector).href, entry: proof.wrapperEntry, addon: proof.addon.path } });
+  let worker: Worker;
+  try {
+    setEnvironmentData(HANDOFF, handoff);
+    worker = new Worker(workerJob, { eval: true, execArgv: [], workerData: { url: pathToFileURL(selector).href, ...files, attempts } });
+  } finally { setEnvironmentData(HANDOFF, previous); }
   const result = new Promise<unknown>((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);

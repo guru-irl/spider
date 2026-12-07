@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices,
@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { fauxProvider, InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 
-const { next, nextShim, ready, shim, pointer, release } = JSON.parse(process.env.FIXTURE_PUBLICATION);
+const { next, nextShim, ready, shim, pointer, release, removeA } = JSON.parse(process.env.FIXTURE_PUBLICATION);
 const cwd = process.cwd();
 const agentDir = process.env.PI_CODING_AGENT_DIR;
 const state = globalThis[Symbol.for("spider.test.sqlite-pin-pi")] = { inputs: 0, turns: 0, effects: [], ports: [] };
@@ -68,34 +68,44 @@ try {
   publish(ready, next);
   publish(shim, readFileSync(nextShim));
   publish(pointer, JSON.stringify(release));
+  if (removeA) rmSync(removeA, { recursive: true });
   runner = runtime.session.extensionRunner;
   await runtime.session.reload();
   assert.notEqual(runtime.session.extensionRunner, runner);
-  await acknowledge("both-open", await useA("reader"));
-  await acknowledge("second-closed", await useA("close"));
+  if (removeA) {
+    const tools = runtime.session.extensionRunner.getAllRegisteredTools().map(tool => tool.definition.name);
+    assert.deepEqual(tools.filter(name => name.startsWith("fixture_")), []);
+    assert.deepEqual(state.effects, ["module:a", "factory:a", "factory:a"]);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /^Spider update not loaded: .* Restart Pi /);
+    await acknowledge("refused", state.writer.prepare("SELECT value FROM fixture").pluck().get());
+  } else {
+    await acknowledge("both-open", await useA("reader"));
+    await acknowledge("second-closed", await useA("close"));
 
-  runner = runtime.session.extensionRunner;
-  assert.deepEqual(await runtime.newSession(), { cancelled: false });
-  assert.notEqual(runtime.session.extensionRunner, runner);
-  await useA("read");
+    runner = runtime.session.extensionRunner;
+    assert.deepEqual(await runtime.newSession(), { cancelled: false });
+    assert.notEqual(runtime.session.extensionRunner, runner);
+    await useA("read");
 
-  const other = join(cwd, "different-cwd");
-  mkdirSync(other);
-  const resumed = join(cwd, "resume.jsonl");
-  publish(resumed, JSON.stringify({ type: "session", version: 3, id: "fixture", timestamp: "2026-01-01T00:00:00.000Z", cwd: other }) + "\n");
-  runner = runtime.session.extensionRunner;
-  assert.deepEqual(await runtime.switchSession(resumed), { cancelled: false });
-  assert.equal(runtime.cwd, other);
-  assert.notEqual(runtime.session.extensionRunner, runner);
-  await useA("read");
+    const other = join(cwd, "different-cwd");
+    mkdirSync(other);
+    const resumed = join(cwd, "resume.jsonl");
+    publish(resumed, JSON.stringify({ type: "session", version: 3, id: "fixture", timestamp: "2026-01-01T00:00:00.000Z", cwd: other }) + "\n");
+    runner = runtime.session.extensionRunner;
+    assert.deepEqual(await runtime.switchSession(resumed), { cancelled: false });
+    assert.equal(runtime.cwd, other);
+    assert.notEqual(runtime.session.extensionRunner, runner);
+    await acknowledge("after-switch", await useA("read"));
 
-  assert.deepEqual(state.effects, ["module:a", ...Array(5).fill("factory:a")]);
-  assert.deepEqual(state.ports.slice(2), Array(3).fill(["nextClipboard", "NextEditor", "NextEditor", VERSION]));
+    assert.deepEqual(state.effects, ["module:a", ...Array(5).fill("factory:a")]);
+    assert.deepEqual(state.ports.slice(2), Array(3).fill(["nextClipboard", "NextEditor", "NextEditor", VERSION]));
+    assert.deepEqual(notices, []);
+  }
   assert.equal(state.inputs, 0);
   assert.equal(state.turns, 0);
   assert.equal(provider.state.callCount, 0);
   assert.deepEqual(errors, []);
-  assert.deepEqual(notices, []);
 } finally {
   try { await runtime.dispose(); }
   finally {

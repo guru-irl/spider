@@ -10,6 +10,7 @@ import { createSessionLeases } from '../../src/sessions/lease.js';
 import { readLocal } from '@spider/db-core/roam/local-state';
 import type { PlacementV1 } from '@spider/roam/relocate/types';
 import type { SessionOutcome, SessionStatus } from '../../../roam/src/relocate/session-stop-types.js';
+import { HarnessError } from '../harness/environment.js';
 import { observe, readObserved, type ObservedEvent } from '../harness/pi.js';
 import { identityOf } from '../harness/resources.js';
 import type { InvokeResult, Suite } from '../harness/suite.js';
@@ -222,7 +223,13 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
             const { stdout } = await control('status');
             const { sessions } = JSON.parse(stdout) as { sessions: SessionStatus[] };
             return sessions.find(row => row.sessionId === sessionId);
-          }, row => row?.status === wanted && row.homeEpoch === epoch, ready, { reconcileMs: 750 });
+          }, row => row?.status === wanted && row.homeEpoch === epoch, ready, { reconcileMs: 750 }).catch(error => {
+            if (error instanceof HarnessError && error.code === 'wait-deadline') {
+              const { last } = error.details as { last?: SessionStatus };
+              throw new Error(`${error.message}. Last status: ${JSON.stringify(last ?? null)}`, { cause: error });
+            }
+            throw error;
+          });
           expect(confirmed).toMatchObject({ ...expected, status: wanted, observedAt: expect.any(Number) });
         }
         expect(home()).toMatchObject({ machine_id: machine.id, epoch, state: wanted });

@@ -6,13 +6,13 @@ import { createRequire, stripTypeScriptTypes } from "node:module";
 import { runInNewContext, constants as vmConstants } from "node:vm";
 import { isNativeError } from "node:util/types";
 import ts from "typescript";
-import { accessSync, closeSync, constants as fsConstants, copyFileSync, fstatSync, lstatSync, openSync, writeSync, mkdirSync, mkdtempSync, readSync, readdirSync, writeFileSync, readFileSync, realpathSync, statSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, copyFileSync, fstatSync, lstatSync, openSync, writeSync, mkdirSync, mkdtempSync, readSync, readdirSync, writeFileSync, readFileSync, realpathSync, statSync, renameSync, rmSync, symlinkSync, truncateSync, unlinkSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, resolve, join, relative, isAbsolute, sep } from "node:path";
 
 import { boxPublication, publishFile } from "./fixtures/box-reload";
 import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
-import { macNativeShim } from "./fixtures/mac-native-shim";
+import { boxNativeShim, macNativeShim } from "./fixtures/mac-native-shim";
 
 const require = createRequire(import.meta.url);
 const { extensionShim } = require("../../../../scripts/extension-shim.mjs");
@@ -47,7 +47,7 @@ function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: bo
     .replaceAll("import.meta.url", "shimUrl")
     .replace("export default async function spider", "async function spider");
   const context = {
-    process, pi, URL, Buffer, mkdirSync, openSync, fstatSync, closeSync, writeSync, readSync, readdirSync, createHash, isNativeError, fileURLToPath, resolve, pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
+    process, pi, URL, Buffer, mkdirSync, openSync, fstatSync, closeSync, writeSync, readSync, readdirSync, createHash, isNativeError, fileURLToPath, resolve, homedir: () => options.logRoot ?? "", pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
     shimUrl: shim && pathToFileURL(shim).href,
     setEnvironmentData() {},
     piHost: { getAgentDir: () => dirname(dirname(options.shim!)), ...(options.shim && { VERSION: "1.6.0" }), AssistantMessageComponent: class AssistantMessageComponent {}, ToolExecutionComponent: class ToolExecutionComponent {}, copyToClipboard: async (_text: string) => {} },
@@ -404,11 +404,35 @@ it.each(["legacy mapping", "unreadable inventory"])("refuses Mac first activatio
   const f = macNativeShim(candidate.logRoot, candidate.bundle);
   f.raw.reportThrows = scenario === "unreadable inventory";
   if (!f.raw.reportThrows) f.raw.sharedObjects = [f.addon];
-  await f.activate({ on() {} } as never);
+  const refusal = noticeFixture();
+  await f.activate(refusal.pi);
+  refusal.start("reload");
+  if (scenario === "legacy mapping") {
+    expect(refusal.messages).toEqual(["Spider update not loaded: this Pi started before Spider's SQLite guard. Restart Pi to load this Spider release."]);
+  }
   expect(f.reportSettings, f.warnings.join("")).toEqual([true]);
   expect(f.host.report.excludeNetwork).toBe(false);
   expect(candidate.effects()).toEqual([]);
   expect(f.warnings.join("\n")).toContain("refused activation");
+});
+
+it("admits a native-only addon in the lib/binding slot", async () => {
+  const candidate = addonFixture();
+  const slot = join("lib/binding", `node-v${process.versions.modules}-darwin-${process.arch}`);
+  const f = macNativeShim(candidate.logRoot, candidate.bundle, slot);
+  await f.activate({ on() {} } as never);
+  expect(candidate.effects(), f.warnings.join("")).toEqual(["module", "factory"]);
+  expect(f.preflight(candidate.bundle)).toEqual({ kind: "ok" });
+});
+
+it.each(["wrapper", "addon"] as const)("refuses an oversized SQLite %s before import", async part => {
+  const candidate = addonFixture();
+  const f = macNativeShim(candidate.logRoot, candidate.bundle);
+  // A sparse file exercises the size boundary without writing a large fixture.
+  truncateSync(f[part], 64 * 1024 * 1024 + 1);
+  await f.activate({ on() {} } as never);
+  expect(candidate.effects()).toEqual([]);
+  expect(f.cache[f[part]]).toBeUndefined();
 });
 
 it("rechecks Mac native identity after an asynchronous native import failure", async () => {
@@ -451,9 +475,73 @@ it.each(["legacy mapped inode", "stale ready stamp", "split pointer"].flatMap(sc
     expect(await f.context.load()).toBeUndefined();
     f.start();
     expect(f.notices).toHaveLength(1);
+    if (scenario === "split pointer" || scenario === "stale ready stamp") {
+      expect(f.notices).toEqual(["The Spider release changed while Pi was starting. Restart Pi to load this Spider release."]);
+    }
     expect(candidate.effects()).toEqual([]);
   },
 );
+
+function noticeFixture() {
+  const messages: string[] = [];
+  const hooks: Array<(event: { reason: string }, ctx: { hasUI: boolean; ui: { notify: (text: string) => void } }) => void> = [];
+  return {
+    messages,
+    pi: { on(name: string, hook: typeof hooks[number]) { if (name === "session_start") hooks.push(hook); } } as never,
+    start(reason: string) {
+      for (const hook of hooks) hook({ reason }, { hasUI: true, ui: { notify: text => messages.push(text) } });
+    },
+  };
+}
+
+it("admits a box when Pi canonicalizes a symlinked agent directory", async () => {
+  const candidate = addonFixture();
+  const box = boxPublication(candidate.logRoot);
+  box.install("a", `// ${initial}`, readFileSync(candidate.bundle, "utf8"));
+  box.activate("a");
+  const alias = join(candidate.logRoot, "agent-link");
+  symlinkSync(box.agentDir, alias);
+  const f = boxNativeShim(box, alias);
+  await f.activate({ on() {} } as never);
+  expect(candidate.effects(), f.warnings.join("")).toEqual(["module", "factory"]);
+  const denyPointer = (file: unknown) => file === box.pointer;
+  f.raw.denyOpen = denyPointer;
+  await f.activate({ on() {} } as never);
+  // A pinned rebind verifies A independently of the now unreadable pointer.
+  expect(candidate.effects()).toEqual(["module", "factory", "factory"]);
+});
+
+it("logs an unreadable pointer at the final pin check without showing private paths", async () => {
+  const candidate = addonFixture();
+  const box = boxPublication(candidate.logRoot);
+  box.install("a", `// ${initial}`, readFileSync(candidate.bundle, "utf8"));
+  box.activate("a");
+  const f = boxNativeShim(box);
+  f.raw.denyOpen = file => file === box.pointer && !!f.cache[f.addon];
+  const refusal = noticeFixture();
+  await f.activate(refusal.pi);
+  refusal.start("reload");
+  refusal.start("reload");
+  expect(candidate.effects()).toEqual([]);
+  expect(refusal.messages).toEqual(["Spider update not loaded: could not verify SQLite identity. Restart Pi to load this Spider release."]);
+  expect(f.warnings.join("")).not.toContain(candidate.logRoot);
+  const log = readFileSync(join(box.globalRoot, "logs", "sqlite-guard.log"), "utf8");
+  expect(log).toContain("EACCES");
+  expect(log).toContain(box.pointer);
+  expect(log.trimEnd().split("\n")).toHaveLength(1);
+});
+
+it("refuses an oversized pinned bundle before importing it", async () => {
+  const candidate = addonFixture();
+  const box = boxPublication(candidate.logRoot);
+  box.install("a", `// ${initial}`, readFileSync(candidate.bundle, "utf8"));
+  box.activate("a");
+  const f = boxNativeShim(box);
+  truncateSync(box.bundle("a"), 64 * 1024 * 1024 + 1);
+  let imported = false;
+  await f.activate({ on() {} } as never, async () => { imported = true; return { default() {} }; });
+  expect(imported).toBe(false);
+});
 
 const runChild = promisify(execFile);
 describe.skipIf(process.platform !== "linux")("generated box shim on the child's real Linux maps", () => {

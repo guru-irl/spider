@@ -11,7 +11,7 @@ import {
 import { fauxProvider, InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 import { registerAutoReload } from "../auto-reload.js";
 import { boxReloadFiles, publishFile } from "./fixtures/box-reload.js";
-import { macNativeShim } from "./fixtures/mac-native-shim";
+import { boxNativeShim, macNativeShim } from "./fixtures/mac-native-shim";
 
 const initial = { sha: "aaaaaaa", dirty: false, builtAt: "2026-01-01T00:00:00.000Z", version: "0.1.0" };
 const updated = { sha: "bbbbbbb", dirty: false, builtAt: "2026-01-02T00:00:00.000Z", version: "0.1.0" };
@@ -109,13 +109,13 @@ it("runs the registered command through pi and reloads without input or model tu
 }, 5000);
 
 
-it("reports a box update on A before one same-release Pi rebind", async () => {
+it.each(["unchanged", "changed addon"] as const)("reports a box update on A and preflights a %s same-release rebind", async native => {
   const box = boxReloadFiles(root);
   const banner = (identity: typeof initial) => `// SPIDER_BUILD_ID=${identity.sha}@${identity.builtAt} v${identity.version}\n`;
-  // The watcher reads the real publication, but Pi only binds the fixture factory for A.
   box.install("a", banner(initial));
   box.install("b", banner(updated));
   box.activate("a");
+  const pinned = boxNativeShim(box);
   const provider = fauxProvider({ models: [{ id: "fixture" }], tokensPerSecond: 0 });
   const models = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
     modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
@@ -128,14 +128,15 @@ it("reports a box update on A before one same-release Pi rebind", async () => {
     cwd: root, agentDir: box.agentDir, settingsManager: settings,
     noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
     systemPromptOverride: () => "Local reload test.",
-    extensionFactories: [pi => {
-      registerAutoReload(pi, { identity: initial, url: `${pathToFileURL(box.bundle("a")).href}?build=fixture` },
-        () => true, () => true, () => false);
+    extensionFactories: [async pi => { await pinned.activate(pi, async url => ({ default() {
+      registerAutoReload(pi, { identity: initial, url }, () => true, () => true, () => false, undefined, undefined, pinned.preflight);
       pi.on("session_start", event => { starts.push(event.reason); });
       pi.on("session_shutdown", () => { shutdowns++; });
       pi.on("input", () => { inputs++; });
       pi.on("agent_start", () => { turns++; });
-    }],
+      pi.registerTool({ name: "fixture_box", label: "Fixture", description: "Report the launch release",
+        parameters: { type: "object", properties: {} } as never, execute: async () => ({ content: [], details: initial.sha }) });
+    } })); }],
   });
   await loader.reload();
   expect(loader.getExtensions().errors).toEqual([]);
@@ -167,13 +168,24 @@ it("reports a box update on A before one same-release Pi rebind", async () => {
   expect(starts).toEqual(initialStarts);
 
   box.activate("a");
+  if (native === "changed addon") publishFile(pinned.addon, Buffer.concat([readFileSync(pinned.addon), Buffer.from("changed")]));
   const command = runnerA.getCommand("spider-reload");
   expect(command).toBeDefined();
   await command!.handler("", runnerA.createCommandContext());
-  expect(reloads).toBe(1);
-  expect(shutdowns).toBe(1);
-  expect(starts).toEqual([...initialStarts, "reload"]);
-  expect(session.extensionRunner).not.toBe(runnerA);
+  if (native === "changed addon") {
+    expect(reloads).toBe(0);
+    expect(shutdowns).toBe(0);
+    expect(starts).toEqual(initialStarts);
+    expect(session.extensionRunner).toBe(runnerA);
+    expect(notices.slice(1)).toEqual([{ message: "Spider could not verify its SQLite library. Restart Pi.", type: "info", runner: runnerA }]);
+    const answer = await runnerA.getToolDefinition("fixture_box")!.execute("fixture", {}, undefined, undefined, runnerA.createToolContext("fixture", undefined));
+    expect(answer.details).toBe(initial.sha);
+  } else {
+    expect(reloads).toBe(1);
+    expect(shutdowns).toBe(1);
+    expect(starts).toEqual([...initialStarts, "reload"]);
+    expect(session.extensionRunner).not.toBe(runnerA);
+  }
   expect(session.extensionRunner.getCommand("spider-reload")).toBeDefined();
   expect(inputs).toBe(0);
   expect(turns).toBe(0);
@@ -197,6 +209,7 @@ it.each(["reload", "startup"] as const)("shows the SQLite refusal notice through
     setEnvironmentData(handoff, inherited);
   });
   vi.stubEnv("SPIDER_TEST_SQLITE_MAPS", maps);
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", box.globalRoot);
   const events: string[] = [];
   (globalThis as Record<symbol, unknown>)[reloadBridge] = (event: string) => events.push(event);
   const mark = 'value => globalThis[Symbol.for("spider.test.box-reload")](value)';
@@ -242,10 +255,12 @@ export default pi => {
     publishFile(maps, mappedImage);
     box.activate("b");
     await session.reload();
-    expect(events).toEqual(["shutdown", "Spider update not loaded: an unpinned SQLite image is already mapped. Restart Pi to load this Spider release."]);
+    expect(events).toEqual(["shutdown", "Spider update not loaded: this Pi started before Spider's SQLite guard. Restart Pi to load this Spider release."]);
+    expect(readFileSync(join(box.globalRoot, "logs", "sqlite-guard.log"), "utf8")).toContain("this Pi started before Spider's SQLite guard");
     expect(noticeRunner).not.toBe(oldRunner);
   } else {
     expect(events).toEqual(["Spider could not verify its database library; see the log. Restart Pi to load this Spider release."]);
+    expect(readFileSync(join(box.globalRoot, "logs", "sqlite-guard.log"), "utf8")).toContain("could not verify mapped SQLite images");
   }
   expect(noticeRunner).toBe(session.extensionRunner);
   expect(getEnvironmentData(handoff)).toMatchObject({ kind: "refused" });

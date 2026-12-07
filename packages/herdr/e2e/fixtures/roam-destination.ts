@@ -19,7 +19,8 @@ export async function stageRoamDestination(input: { root: string; sourceAgent: s
   if (!cliPath || cliPath.startsWith('..') || isAbsolute(cliPath)) throw new Error('fixture CLI is outside the release');
   const agent = join(root, 'ba'), wrapper = join(root, 'box-cli.mjs');
   const prefix = join(home, '.local'), sdkLink = join(prefix, 'lib/node_modules/@earendil-works/pi-coding-agent');
-  const stagedRelease = join(prefix, 'spider-releases', 'a'.repeat(64), 'node_modules/@guru-irl/spider');
+  const installedModules = join(prefix, 'spider-releases', 'a'.repeat(64), 'node_modules');
+  const stagedRelease = join(installedModules, '@guru-irl/spider');
   const settings = JSON.parse(await readFile(join(sourceAgent, 'settings.json'), 'utf8')) as { packages?: unknown; [key: string]: unknown };
   if (!Array.isArray(settings.packages)) throw new Error('fixture settings lack packages');
   let matches = 0;
@@ -29,7 +30,14 @@ export async function stageRoamDestination(input: { root: string; sourceAgent: s
   await mkdir(join(box, 'roam'), { recursive: true, mode: 0o700 });
   await mkdir(dirname(sdkLink), { recursive: true, mode: 0o700 });
   await mkdir(dirname(stagedRelease), { recursive: true, mode: 0o700 });
-  await cp(release, stagedRelease, { recursive: true, verbatimSymlinks: true });
+  const sqlitePackages = release === sourceRelease ? ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec'] : [];
+  // Use real SQLite files in the install prefix. The remaining packed links
+  // and a previous release's dependency view are unchanged.
+  const skip = new Set(sqlitePackages.map(name => join(release, 'node_modules', name)));
+  await cp(release, stagedRelease, { recursive: true, verbatimSymlinks: true, filter: file => !skip.has(file) });
+  for (const name of sqlitePackages) {
+    await cp(join(checkout, 'node_modules', name), join(installedModules, name), { recursive: true, dereference: true });
+  }
   await writeFile(join(agent, 'settings.json'), JSON.stringify(settings), { mode: 0o600 });
   await symlink(sdk, sdkLink, 'dir');
   await writeFile(join(box, 'roam/active-release.json'), JSON.stringify(stagedRelease), { mode: 0o600 });

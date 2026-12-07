@@ -9,15 +9,15 @@ import { isNativeError } from "node:util/types";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import ts from "typescript";
 import { stageSqliteDependencies } from "../../../../db-core/src/__tests__/fixtures/sqlite-test-package";
-import { extensionShim, publishFile } from "./box-reload";
+import { boxPublication, extensionShim, publishFile } from "./box-reload";
 
-type FixtureCheck = { kind: "ok" } | { kind: "restart-required"; reason: string };
+import type { NativeReloadCheck } from "@spider/db-core";
 const key: unique symbol = Symbol.for("spider.sqlite-native-pin.v1");
-type FixtureHost = { [key]?: { kind?: string; preflightNativeReload?: (expected?: string) => FixtureCheck } } & {
+type FixtureHost = { [key]?: { kind?: string; preflightNativeReload?: (expected?: string) => NativeReloadCheck } } & {
   platform: string; arch: string; versions: Record<string, string>; report: { excludeNetwork: boolean };
 };
 type FixtureCache = Record<string, { filename: string; loaded: boolean; exports: unknown }>;
-type FixtureReport = { sharedObjects?: string[]; reportThrows?: boolean };
+type FixtureReport = { sharedObjects?: string[]; reportThrows?: boolean; denyOpen?: (file: fs.PathLike) => boolean };
 interface MacNativeFixture {
   shim: string;
   addon: string;
@@ -29,24 +29,39 @@ interface MacNativeFixture {
   warnings: string[];
   reportSettings: boolean[];
   declare(target?: string): void;
-  preflight(expected?: string): FixtureCheck;
+  preflight(expected?: string): NativeReloadCheck;
   activate(pi: Pick<ExtensionAPI, "on">, nativeImport?: (specifier: string) => Promise<unknown>): Promise<unknown>;
 }
 
-export function macNativeShim(root: string, file: string): MacNativeFixture {
-  const shim = path.join(root, "spider.ts");
-  const addon = stageSqliteDependencies(path.join(root, "node_modules"));
-  const manifest = path.join(root, "node_modules", "better-sqlite3", "package.json");
-  const wrapper = path.join(root, "node_modules", "better-sqlite3", "lib", "index.js");
+export function macNativeShim(root: string, file: string, slot?: string): MacNativeFixture {
+  return nativeShimFixture(root, file, path.join(root, "node_modules"), path.join(root, "spider.ts"), { slot });
+}
+
+export function boxNativeShim(box: ReturnType<typeof boxPublication>, agentDir: string = box.agentDir): MacNativeFixture {
+  const modules = path.dirname(path.dirname(box.release("a")));
+  return nativeShimFixture(box.globalRoot, box.bundle("a"), modules, box.shim, { agentDir });
+}
+
+function nativeShimFixture(root: string, file: string, modules: string, shim: string, { slot, agentDir }: { slot?: string; agentDir?: string }): MacNativeFixture {
+  const installedAddon = stageSqliteDependencies(modules);
+  const pkg = path.join(modules, "better-sqlite3");
+  const addon = slot ? path.join(pkg, slot, "better_sqlite3.node") : installedAddon;
+  if (slot) {
+    fs.mkdirSync(path.dirname(addon), { recursive: true });
+    fs.renameSync(installedAddon, addon);
+  }
+  const manifest = path.join(pkg, "package.json");
+  const wrapper = path.join(pkg, "lib", "index.js");
   const binding = { Database: class {}, setErrorConstructor() {} };
   const constructor = class {};
   const cache: FixtureCache = {};
   const warnings: string[] = [];
   const reportSettings: boolean[] = [];
   const raw: FixtureReport = { sharedObjects: [] };
-  const piHost = { VERSION: "1.6.0" };
+  const piHost = { VERSION: "1.6.0", getAgentDir: () => agentDir };
+  let maps = "01000-02000 r--p 00000000 00:00 0 [heap]\n";
   const host = {
-    platform: "darwin", arch: process.arch, versions: { ...process.versions },
+    platform: agentDir ? "linux" : "darwin", arch: process.arch, versions: { ...process.versions }, getuid: process.getuid,
     env: { SPIDER_GLOBAL_ROOT: root }, emitWarning() {}, stderr: { write: (line: string) => warnings.push(line) },
     report: { excludeNetwork: false, getReport() {
       reportSettings.push(host.report.excludeNetwork);
@@ -62,6 +77,12 @@ export function macNativeShim(root: string, file: string): MacNativeFixture {
       // The real kernel suites use real native loading instead of this model.
       if (specifier === addon) {
         raw.sharedObjects?.push(addon);
+        if (agentDir) {
+          const { dev, ino } = fs.statSync(addon, { bigint: true });
+          const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+          const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+          maps += `02000-03000 r-xp 00000000 ${major.toString(16)}:${minor.toString(16)} ${ino} ${addon}\n`;
+        }
         cache[addon] = { filename: addon, loaded: true, exports: binding };
         return binding;
       }
@@ -76,7 +97,7 @@ export function macNativeShim(root: string, file: string): MacNativeFixture {
   declare();
   return {
     shim, addon, wrapper, manifest, cache, host, raw, declare, warnings, reportSettings,
-    preflight(expected?: string): FixtureCheck {
+    preflight(expected?: string): NativeReloadCheck {
       return host[key]?.preflightNativeReload?.(expected) ?? { kind: "restart-required", reason: "missing native proof" };
     },
     async activate(pi: Pick<ExtensionAPI, "on">, nativeImport?: (specifier: string) => Promise<unknown>) {
@@ -86,6 +107,12 @@ export function macNativeShim(root: string, file: string): MacNativeFixture {
         .replace("export default async function spider", "async function spider");
       const run = runInNewContext(source + "\nspider;", {
         ...fs, ...path, fileURLToPath: url.fileURLToPath, pathToFileURL: url.pathToFileURL, fsConstants: fs.constants, constants, createRequire: requireFrom, createHash, homedir, isNativeError,
+        openSync(file: fs.PathLike, flags: number, mode?: number) {
+          if (raw.denyOpen?.(file)) throw Object.assign(new Error(`EACCES: permission denied, open '${file}'`), { code: "EACCES" });
+          return fs.openSync(file, flags, mode);
+        },
+        readFileSync: ((file: fs.PathOrFileDescriptor, options?: unknown) => file === "/proc/self/maps" ? Buffer.from(maps) :
+          Reflect.apply(fs.readFileSync, fs, [file, options])) as typeof fs.readFileSync,
         shimUrl: url.pathToFileURL(shim).href, process: host, TextDecoder, Buffer, URL, piHost, piTui: {}, setEnvironmentData() {},
         runInThisContext: nativeImport ? () => nativeImport : runInThisContext,
       }, { importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER });

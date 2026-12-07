@@ -96,7 +96,8 @@ export async function pin(endpoint: Pick<RelayEndpoint, 'agent' | 'machineId' | 
   const reply = await waitFor('live intercom registration',
     () => requestLinkBroker(endpoint.agent, { kind: 'lookup', scopeId, selector: { by: 'id', value: endpoint.id } }),
     result => result.kind !== 'matches' || result.rows.length > 0, deadline(15_000));
-  expect(reply).toMatchObject({ kind: 'matches', rows: [{ sessionId: endpoint.id }] });
+  expect(reply, reply.kind === 'refused' ? `Broker lookup refused: ${reply.code}` : undefined)
+    .toMatchObject({ kind: 'matches', rows: [{ sessionId: endpoint.id }] });
   if (reply.kind !== 'matches' || reply.rows.length !== 1) throw new Error('Expected exactly one registered endpoint');
   const { endpointEpoch, pin } = reply.rows[0];
   return { machineId: endpoint.machineId, scopeId, sessionId: endpoint.id, endpointEpoch, pin };

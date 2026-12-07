@@ -2155,15 +2155,19 @@ it("verifies offline pi auth, native modules, extension load and exact-session l
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
 }, 5000);
 
-it.each(["missing", "broken"] as const)("marks the extension unready when its package entry is %s", async state => {
-  const f = fixture(); readyExecutables(f);
-  const sdk = join(f.npmPrefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js");
+function installEntryCheckingSdk(sdk: string): void {
   writeFileSync(sdk, `import { pathToFileURL } from 'node:url';
     export class DefaultResourceLoader {
       constructor(options) { this.file = options.additionalExtensionPaths[0]; this.errors = []; }
       async reload() { try { await import(pathToFileURL(this.file).href); } catch (error) { this.errors.push(error); } }
       getExtensions() { return { errors: this.errors, extensions: [{ tools: new Map([['spider', {}]]) }] }; }
     }`, { mode: 0o600 });
+}
+
+it.each(["missing", "broken"] as const)("marks the extension unready when its package entry is %s", async state => {
+  const f = fixture(); readyExecutables(f);
+  const sdk = join(f.npmPrefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js");
+  installEntryCheckingSdk(sdk);
   if (state === "broken") {
     mkdirSync(join(f.releaseRoot, "scripts"), { recursive: true });
     writeFileSync(join(f.releaseRoot, "scripts", "package-extension.ts"), 'throw new Error("bad entry");');
@@ -2171,14 +2175,31 @@ it.each(["missing", "broken"] as const)("marks the extension unready when its pa
   expect((await create!(f.options).verifyPeer()).extensionLoaded).toBe(false);
 }, 5000);
 
-describe("real pi loader", () => {
-  it("loads the bundled extension and exact fixture session with the real pi loader", async () => {
-    expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
-    const f = fixture(); readyExecutables(f);
+function skipMissingIntercomResolver(f: ReturnType<typeof fixture>): void {
+  // These two cases have no switchover script. Return the same failed probe as
+  // the resolver child, without loading Pi's package manager before that failure.
+  const switchover = join(f.releaseRoot, "scripts", "intercom-switchover.mjs");
+  f.launchState.prelude += `{
+    const original = paCp.spawnSync;
+    paCp.spawnSync = function(file, args) {
+      if (file === process.execPath && args[0] === '--input-type=module' && args[1] === '-e' &&
+          args[4] === ${JSON.stringify(switchover)} && !paFs.existsSync(args[4])) {
+        return { status: 1, stdout: '', stderr: '' };
+      }
+      return original.apply(this, arguments);
+    };
+    paSync();
+  }`;
+}
+
+describe("real Pi readiness probes", () => {
+  it("loads the packed extension with the real Pi SDK", async () => {
+    const f = fixture(); readyExecutables(f); skipMissingIntercomResolver(f);
     const moduleRoot = join(process.cwd(), "node_modules", "@earendil-works", "pi-coding-agent", "dist");
     const sdk = join(f.npmPrefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js");
-    unlinkSync(f.peer.pi); unlinkSync(sdk); symlinkSync(process.execPath, f.peer.node);
-    symlinkSync(join(moduleRoot, "bundle", "cli.js"), f.peer.pi); symlinkSync(join(moduleRoot, "index.js"), sdk);
+    // Keep the small get_state executable from readyExecutables for this case.
+    unlinkSync(sdk); symlinkSync(process.execPath, f.peer.node);
+    symlinkSync(join(moduleRoot, "index.js"), sdk);
     // Use the production bundle built by prepare, just like the compiled broker test.
     copyFileSync(join(process.cwd(), "dist", "extension.js"), join(f.releaseRoot, "dist", "extension.js"));
     copyFileSync(join(process.cwd(), "dist", "extension.js.ready"), join(f.releaseRoot, "dist", "extension.js.ready"));
@@ -2189,6 +2210,17 @@ describe("real pi loader", () => {
     expect(verified.extensionLoaded).toBe(true);
     expect(verified.exactSession).toBe(true);
     expect(verified.piSignedIn).toBe(false);
+    expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
+  }, 5000);
+
+  it("confirms the exact fixture session with real Pi RPC", async () => {
+    const f = fixture(); readyExecutables(f); skipMissingIntercomResolver(f);
+    const sdk = join(f.npmPrefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js");
+    installEntryCheckingSdk(sdk);
+    const cli = join(process.cwd(), "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+    unlinkSync(f.peer.pi); symlinkSync(cli, f.peer.pi); symlinkSync(process.execPath, f.peer.node);
+    const verified = await create!(f.options).verifyPeer();
+    expect(verified).toMatchObject({ exactSession: true, extensionLoaded: false, piSignedIn: false });
     expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1"))).toEqual([]);
   }, 5000);
 });
@@ -2227,7 +2259,8 @@ it("activates Spider's own extension after installing filtered settings", async 
   expect(readFileSync(join(extensionDir, "keep.ts"), "utf8")).toBe("existing extension");
 }, 5000);
 
-it.each(["no marker", "marker substring only", "version zero", "no generator", "broken generator", "refuses a v1 rollback target after enabling pins", "pin-aware version", "future version"] as const)(
+// Refuses a v1 rollback target after enabling pins.
+it.each(["no marker", "marker substring only", "version zero", "no generator", "broken generator", "v1 marker", "pin-aware version", "future version"] as const)(
   "checks the guard before switching releases: %s", async scenario => {
     const f = fixture(), adapter = create!(f.options);
     const extensionDir = join(f.agentDir, "extensions"), scripts = join(f.releaseRoot, "scripts");
@@ -2248,7 +2281,7 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
     const marker = {
       "no marker": "// unguarded fixture", "marker substring only": "// copy of // spider sqlite-addon-guard:v1",
       "version zero": "// spider sqlite-addon-guard:v0", "no generator": "", "broken generator": "",
-      "refuses a v1 rollback target after enabling pins": "// spider sqlite-addon-guard:v1",
+      "v1 marker": "// spider sqlite-addon-guard:v1",
       "pin-aware version": "// spider sqlite-addon-guard:v2", "future version": "// spider sqlite-addon-guard:v20",
     }[scenario];
     const source = `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n${marker}\nexport default () => {};\n`;
@@ -2266,7 +2299,7 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
       const setupError = scenario === "no generator" ? "TypeError" : scenario === "broken generator" ? "SyntaxError" : undefined;
       await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject(setupError
         ? { code: "target-setup-load-failed", message: `Could not load the target release's setup code (${setupError}).` }
-        : scenario === "refuses a v1 rollback target after enabling pins"
+        : scenario === "v1 marker"
           ? { code: "sqlite-shim-pin-required", message: "The target release cannot keep live Spider release pins. Choose a pin-aware release." }
           : { code: "sqlite-shim-guard-required", message: "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release" });
       for (const [file, bytes] of prior) expect(readFileSync(file)).toEqual(Buffer.from(bytes));

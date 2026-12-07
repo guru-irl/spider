@@ -1,6 +1,7 @@
-import { mkdtemp, mkdir, readFile, readlink, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { stageRoamDestination } from './roam-destination.js';
@@ -18,12 +19,31 @@ it('prepares an isolated agent and routes the packaged CLI through the destinati
     await writeFile(join(release, 'scripts/extension-shim.mjs'), '');
     await writeFile(join(sdk, 'dist/index.js'), 'fixture sdk');
     await writeFile(cli, 'console.log(JSON.stringify({home:process.env.HOME,agent:process.env.PI_CODING_AGENT_DIR,arg:process.argv[2]}));');
+    for (const name of ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec']) {
+      const pkg = join(checkout, 'node_modules', name);
+      await mkdir(pkg);
+      await writeFile(join(pkg, 'package.json'), JSON.stringify({ name }));
+    }
+    // A locally staged pack may have an ancestor link. It is not installed proof.
+    await mkdir(join(release, 'node_modules'));
+    await symlink(join(checkout, 'node_modules', 'better-sqlite3'), join(release, 'node_modules', 'better-sqlite3'));
+    const turndown = join(checkout, 'node_modules', 'turndown');
+    await mkdir(turndown);
+    await writeFile(join(turndown, 'package.json'), '{"name":"turndown"}');
+    await symlink(turndown, join(release, 'node_modules', 'turndown'));
     const staged = await stageRoamDestination({ root, sourceAgent, box, home, release, checkout, cli });
     const installed = join(home, '.local/spider-releases', 'a'.repeat(64), 'node_modules/@guru-irl/spider');
     expect(staged.agent).not.toBe(sourceAgent);
     expect(JSON.parse(await readFile(join(staged.agent, 'settings.json'), 'utf8'))).toEqual({ packages: [installed] });
     expect(JSON.parse(await readFile(join(box, 'roam/active-release.json'), 'utf8'))).toBe(installed);
     expect(await readFile(join(installed, 'dist/extension.js'), 'utf8')).toBe(await readFile(join(release, 'dist/extension.js'), 'utf8'));
+    const requireInstalled = createRequire(join(installed, 'dist', 'extension.js'));
+    expect(await readlink(join(installed, 'node_modules', 'turndown'))).toBe(turndown);
+    const installModules = await realpath(join(installed, '..', '..'));
+    for (const name of ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec']) {
+      const manifest = requireInstalled.resolve(`${name}/package.json`);
+      expect(await realpath(manifest)).toBe(join(installModules, name, 'package.json'));
+    }
     expect(await readlink(join(home, '.local/lib/node_modules/@earendil-works/pi-coding-agent'))).toBe(sdk);
     await writeFile(cli, "throw new Error('source CLI was used');");
     const run = spawnSync(process.execPath, [staged.cli, 'probe'], { encoding: 'utf8' });

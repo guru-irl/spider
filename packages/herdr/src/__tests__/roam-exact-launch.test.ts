@@ -180,6 +180,35 @@ it('launches an exact session in the destination core after both locks are adopt
   await f.releaseChild();
 }, 5000);
 
+it('carries the previous placement into the launched terminal without overriding roam identity', async () => {
+  const f = await exactFixture();
+  const asked: string[] = [];
+  const ports: ExactSessionLaunchPorts = { ...f.ports, async placementLabels(sessionId) {
+    asked.push(sessionId);
+    return { 'herdr.space': 'sp-1', 'herdr.tab': 'tb-1', 'herdr.close': 'park',
+      'spider.session': 'intruder', 'spider.roam.epoch': '99', 'herdr.seen': '0', where: 'teams / 1' };
+  } };
+  const result = await launchExactSession(f.request, ports);
+  expect(asked).toEqual(['session-1']);
+  expect(f.spawned[0].terminal!.labels).toEqual({ 'herdr.space': 'sp-1', 'herdr.tab': 'tb-1', 'herdr.close': 'park',
+    'spider.kind': 'session', 'spider.session': 'session-1', 'spider.machine': ports.machineId, 'spider.roam.epoch': '2',
+    'spider.roam.move': 'move-1', 'spider.roam.operation': result.operationId });
+  await f.releaseChild();
+}, 5000);
+
+it.each(['throws', 'hangs', 'is unsafe'] as const)('a placement lookup that %s still launches without placement labels', async mode => {
+  const f = await exactFixture();
+  const lookups: Record<typeof mode, ExactSessionLaunchPorts['placementLabels']> = {
+    throws: async () => { throw new Error('hc unavailable'); },
+    hangs: () => new Promise<Record<string, string>>(() => undefined),
+    'is unsafe': async () => ({ 'herdr.space': 'sp 1', 'herdr.tab': 'tb-1' }),
+  };
+  await launchExactSession(f.request, { ...f.ports, placementMs: 20, placementLabels: lookups[mode] });
+  expect(Object.keys(f.spawned[0].terminal!.labels).sort())
+    .toEqual(['spider.kind', 'spider.machine', 'spider.roam.epoch', 'spider.roam.move', 'spider.roam.operation', 'spider.session']);
+  await f.releaseChild();
+}, 5000);
+
 it.each(['missing', 'empty', 'changed', 'replaced', 'symlink'] as const)('empty missing or replaced exact file never launches: %s', async mode => {
   const f = await exactFixture();
   if (mode === 'missing') await unlink(f.file);

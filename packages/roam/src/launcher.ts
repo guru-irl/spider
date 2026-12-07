@@ -11,7 +11,7 @@ import { bootIdChanged, cancelExitedIdLockHandoff, inspectIdLock, inspectRelease
 import { canonicalSessionFile, withProcessLock } from "@spider/herdr/sessions/registry";
 import { launchHandoffPath, removeLaunchHandoff } from "@spider/herdr/sessions/launch-handoff";
 import type { SessionId } from "@spider/herdr";
-import { launchExactSession, provedNoStart } from "@spider/herdr/sessions/launcher";
+import { launchExactSession, provedNoStart, selectPlacementLabels } from "@spider/herdr/sessions/launcher";
 import { launchNotStarted } from "@spider/herdr/roam-placement";
 import type { IdLockObservation } from "@spider/herdr/sessions/id-lock";
 import type { ExactLaunchAdmission, ExactSessionLaunchPorts, ExactSessionLaunchRequest, LaunchEvidence, PiSpawnRequest, SessionLaunchResult } from "@spider/herdr/sessions/launcher";
@@ -31,6 +31,8 @@ export interface LaunchReconcilePorts {
   clock: { now(): number; wait(ms: number, signal: AbortSignal): Promise<void> };
 }
 const CONFIRMATION_BOUND_MS = 250;
+/** Terminals read when a relaunch looks for its previous placement; a session rarely has more. */
+const PLACEMENT_SCAN_LIMIT = 32;
 const unknown = (): LaunchEvidence => ({ receipt: "unknown", terminal: "unknown" });
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f/]/.test(value);
 const time = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -77,6 +79,8 @@ export function createLaunchTracker(input: { journal: Journal; machineId: string
 export interface LocalExactHc {
   coreId(signal: AbortSignal): Promise<string>;
   terminals: LaunchReconcilePorts["terminals"];
+  /** The Herdr placement of this session's previous terminal on this core. Never throws; no placement gives {}. */
+  placementLabels?(sessionId: string, signal: AbortSignal): Promise<Readonly<Record<string, string>>>;
   run(request: PiSpawnRequest, observer: { started(pid: number, startTime: string): void; exited(pid: number): void }): Promise<{ terminal: string }>;
 }
 
@@ -129,6 +133,25 @@ export function createLocalExactHc(input: {
       if (reply.terminals.length && !options.attemptId) throw new HerdrError("invalid-reply", "A launch attempt is required to identify terminals");
       const terminals = reply.terminals.map(value => parseCompactLaunchTerminal(value, options.terminalId));
       return { complete: true, terminals };
+    },
+    async placementLabels(sessionId, signal) {
+      try {
+        if (!text(sessionId)) return {};
+        const listed = object(await input.invoke(["ls", "--all", "--json", "--label", `spider.session=${sessionId}`], signal));
+        if (!Array.isArray(listed.terminals)) return {};
+        // Compact rows omit labels and creation time, so each local terminal is read. A peer's address is qualified and its ids belong to another machine.
+        const sources: { labels: unknown; createdMs: unknown }[] = [];
+        for (const value of listed.terminals.slice(-PLACEMENT_SCAN_LIMIT)) {
+          if (signal.aborted) break;
+          const address = object(value).address;
+          if (!text(address)) continue;
+          try {
+            const detail = object(await input.invoke(["get", address, "--json"], signal));
+            if (detail.address === address) sources.push({ labels: detail.labels, createdMs: detail.created_ms });
+          } catch { /* An unreadable terminal cannot donate its placement. */ }
+        }
+        return selectPlacementLabels(sessionId, sources);
+      } catch { return {}; }
     },
     async run(request, observer) {
       const terminal = request.terminal;
@@ -364,6 +387,7 @@ export function createExactLaunchAdapter(input: {
       let cancelled = false;
       try {
         return await launchExactSession({ ...request, operationId }, { ...base, reconcileLaunch, retainProvedHandoff: request.operationId !== undefined,
+          ...(base.placementLabels || !hc.placementLabels ? {} : { placementLabels: (sessionId: string, options: { signal: AbortSignal }) => hc.placementLabels!(sessionId, options.signal) }),
           ...(beforeSpawn ? { async beforeSpawn() {
             const lock = await inspectIdLock(root, request.sessionId);
             if (!lock || lock.pendingOperationId !== operationId || lock.pendingFile !== request.file || lock.pendingCoreId !== base.core.coreId ||

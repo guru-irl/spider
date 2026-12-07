@@ -321,6 +321,62 @@ it("composes exact Herdr launch with durable local hc process observations", asy
   } finally { await f.release(); }
 }, 5000);
 
+const placedTerminal = (address: string, createdMs: number, labels: Record<string, string>) => ({ address, state: "live", pid: 5, created_ms: createdMs,
+  labels: { "spider.kind": "session", "spider.session": "session-1", ...labels } });
+
+function placementHc(rows: Record<string, unknown>, list: unknown) {
+  const queries: string[][] = [];
+  const local = launcher.createLocalExactHc({
+    coreId: async () => "core-1",
+    async invoke(argv) {
+      queries.push([...argv]);
+      if (argv[0] === "ls") { if (list instanceof Error) throw list; return list; }
+      if (!(argv[1] in rows)) throw new Error("terminal gone");
+      return rows[argv[1]];
+    },
+    async invokeTracked() { throw new Error("A placement lookup must not launch"); },
+  });
+  return { local, queries };
+}
+
+it("reads the newest placed session terminal from the local core, live or finished", async () => {
+  const { local, queries } = placementHc({
+    t1: { ...placedTerminal("t1", 10, { "herdr.space": "sp-old", "herdr.tab": "tb-old" }), state: "finished" },
+    t2: placedTerminal("t2", 20, { "herdr.space": "sp-new", "herdr.tab": "tb-new", "herdr.close": "park", "herdr.seen": "0", where: "teams / 1" }),
+    t3: { ...placedTerminal("t3", 30, { "herdr.space": "sp-view", "herdr.tab": "tb-view" }), labels: { "spider.kind": "view", "spider.session": "session-1", "herdr.space": "sp-view", "herdr.tab": "tb-view" } },
+  }, { terminals: [{ address: "t1", state: "finished" }, { address: "t2", state: "live" }, { address: "t3", state: "live" }, { address: "peer/t9", state: "live" }] });
+  expect(await local.placementLabels!("session-1", new AbortController().signal)).toEqual({ "herdr.space": "sp-new", "herdr.tab": "tb-new", "herdr.close": "park" });
+  expect(queries[0]).toEqual(["ls", "--all", "--json", "--label", "spider.session=session-1"]);
+  expect(queries.slice(1).map(query => query.join(" ")).sort()).toEqual(["get t1 --json", "get t2 --json", "get t3 --json"]);
+}, 5000);
+
+it("a terminal that cannot be read does not hide an older placement", async () => {
+  const { local } = placementHc({ t1: placedTerminal("t1", 10, { "herdr.space": "sp-1", "herdr.tab": "tb-1" }) },
+    { terminals: [{ address: "t1", state: "live" }, { address: "t2", state: "live" }] });
+  expect(await local.placementLabels!("session-1", new AbortController().signal)).toEqual({ "herdr.space": "sp-1", "herdr.tab": "tb-1" });
+}, 5000);
+
+it.each([["the list fails", new Error("core unavailable")], ["the list is malformed", { terminals: "none" }], ["there is no earlier terminal", { terminals: [] }]])(
+  "a placement lookup gives no labels when %s", async (_name, list) => {
+    const { local } = placementHc({}, list);
+    expect(await local.placementLabels!("session-1", new AbortController().signal)).toEqual({});
+  }, 5000);
+
+it("exact launch carries the placement the hc adapter finds, under the roam labels", async () => {
+  const module = await launcherModule(); if (!module) return;
+  const f = await exactFixture();
+  try {
+    const asked: string[] = [];
+    const hc = { ...f.hc, async placementLabels(sessionId: string, _signal: AbortSignal) {
+      asked.push(sessionId); return { "herdr.space": "sp-1", "herdr.tab": "tb-1", "herdr.close": "park" };
+    } };
+    await module.createExactLaunchAdapter({ base: f.base, journal: f.journal, hc, clock: f.clock }).launch(f.request);
+    expect(asked).toEqual(["session-1"]);
+    expect(f.calls[0].terminal?.labels).toMatchObject({ "herdr.space": "sp-1", "herdr.tab": "tb-1", "herdr.close": "park",
+      "spider.session": "session-1", "spider.roam.epoch": "1" });
+  } finally { await f.release(); }
+}, 5000);
+
 it("lost hc reply releases both locks only after a real exit and two absence queries", async () => {
   const module = await launcherModule(); if (!module) return;
   const f = await exactFixture();

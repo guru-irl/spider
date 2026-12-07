@@ -133,6 +133,9 @@ export interface ExactSessionLaunchPorts extends SessionLaunchPorts {
   /** Durable admission after the handoff and final file check, before any spawn. */
   beforeSpawn?(operationId: string): Promise<ExactLaunchAdmission>;
   sessionBytes?: number; launchMs?: number; reconcileMs?: number; retainProvedHandoff?: boolean; now?(): number; wait?(ms: number): Promise<void>;
+  /** The Herdr placement (space, tab, close policy) of this session's previous terminal, so a relaunched agent returns to its place. Only those labels are used. A failure or a timeout launches without them. */
+  placementLabels?(sessionId: string, options: { signal: AbortSignal }): Promise<Readonly<Record<string, string>>>;
+  placementMs?: number;
 }
 
 async function launchEvidence(ports: ExactSessionLaunchPorts, operationId: string): Promise<LaunchEvidence> {
@@ -145,6 +148,44 @@ async function launchEvidence(ports: ExactSessionLaunchPorts, operationId: strin
   } catch { /* An unavailable observation cannot authorize a retry. */ }
   finally { if (timer) clearTimeout(timer); }
   return { receipt: 'unknown', terminal: 'unknown' };
+}
+
+const PLACEMENT_LABELS = { space: HERDR_LABELS.space, tab: HERDR_LABELS.tab, close: 'herdr.close' } as const;
+const PLACEMENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export interface PlacementSource { labels: unknown; createdMs?: unknown }
+/**
+ * The placement a relaunched session returns to: the newest earlier session terminal that Herdr had placed.
+ * Only the space, tab and close policy are carried. App-written labels (seen, where) and roam identity are not.
+ */
+export function selectPlacementLabels(sessionId: string, sources: readonly PlacementSource[]): Record<string, string> {
+  let best: { space: string; tab: string; close?: string; created: number } | undefined;
+  for (const source of sources) {
+    if (!source.labels || typeof source.labels !== 'object') continue;
+    const tags = source.labels as Record<string, unknown>;
+    const space = tags[PLACEMENT_LABELS.space], tab = tags[PLACEMENT_LABELS.tab], close = tags[PLACEMENT_LABELS.close];
+    if (tags[HERDR_LABELS.kind] !== 'session' || tags[HERDR_LABELS.session] !== sessionId) continue;
+    if (typeof space !== 'string' || typeof tab !== 'string' || !PLACEMENT_ID.test(space) || !PLACEMENT_ID.test(tab)) continue;
+    const created = typeof source.createdMs === 'number' && Number.isFinite(source.createdMs) ? source.createdMs : Number.NEGATIVE_INFINITY;
+    if (best && created <= best.created) continue;
+    best = { space, tab, created, ...(close === 'park' || close === 'kill' ? { close } : {}) };
+  }
+  if (!best) return {};
+  return { [PLACEMENT_LABELS.space]: best.space, [PLACEMENT_LABELS.tab]: best.tab, ...(best.close ? { [PLACEMENT_LABELS.close]: best.close } : {}) };
+}
+
+/** Placement is a convenience: a failed, unsafe or slow lookup never blocks a launch. */
+async function carriedPlacement(ports: ExactSessionLaunchPorts, sessionId: string): Promise<Record<string, string>> {
+  const lookup = ports.placementLabels;
+  if (!lookup) return {};
+  const abort = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<null>(resolveTimeout => { timer = setTimeout(() => { abort.abort(); resolveTimeout(null); }, ports.placementMs ?? 5_000); });
+    const found = await Promise.race([Promise.resolve().then(() => lookup.call(ports, sessionId, { signal: abort.signal })), timeout]);
+    if (!found || typeof found !== 'object') return {};
+    return selectPlacementLabels(sessionId, [{ labels: { ...found, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: sessionId } }]);
+  } catch { return {}; }
+  finally { if (timer) clearTimeout(timer); }
 }
 
 async function verifyExactFile(request: ExactSessionLaunchRequest, maximum: number): Promise<{ file: string; device: number; inode: number }> {
@@ -216,6 +257,7 @@ export async function launchExactSession(request: ExactSessionLaunchRequest, por
     let boot = '';
     try { const observed = await ports.bootId(); if (typeof observed === 'string') boot = observed.trim(); } catch { /* An unknown boot identity cannot fence a launch. */ }
     if (!boot) throw new HerdrError('process-identity-unavailable', 'Cannot verify the local boot identity');
+    const placement = await carriedPlacement(ports, request.sessionId);
     const id = await claimIdLock(root, request.sessionId, ports.processIdentity, ports.processInventory.probe,
       { bootId: async () => boot, exclusive: true, ...(recoverPending ? { recoverPending } : {}) });
     let lease: Awaited<ReturnType<SessionLeases['claim']>> | undefined, operationId: string | undefined, handoffFile: string | undefined, starting = false, retainPrepared = false;
@@ -247,7 +289,7 @@ export async function launchExactSession(request: ExactSessionLaunchRequest, por
       for (const key of Object.keys(env)) if (key.startsWith('HC_')) delete env[key];
       Object.assign(env, { HC_SESSION: ports.core.session, HC_SOCKET: ports.core.socket, PI_CODING_AGENT_DIR: agentDirectory });
       const terminal: ExactTerminalLaunch = { background: true, noNotify: true, outliveParent: true, parent: null,
-        labels: { [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: request.sessionId, [HERDR_LABELS.machine]: ports.machineId,
+        labels: { ...placement, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: request.sessionId, [HERDR_LABELS.machine]: ports.machineId,
           'spider.roam.epoch': String(request.epoch), 'spider.roam.move': request.moveId ?? '', 'spider.roam.operation': operationId } };
       const rechecked = await verifyExactFile(request, sessionBytes);
       if (rechecked.device !== verified.device || rechecked.inode !== verified.inode) {

@@ -609,13 +609,38 @@ describe("v0 local runtime",()=>{
   vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[{address:"t7",state:"finished",reason:"exited",signal}]});
   await expect(createLocalIO(f.options).terminals(id)).rejects.toThrow();
  });
+ it("detached exact-file launch carries the previous terminal's placement under the roam labels",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const previous={address:"t7",state:"finished",reason:"exited",exit_code:0,created_ms:5,labels:{"spider.kind":"session","spider.session":id,"spider.roam.epoch":"1","herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park","herdr.seen":"0"}};
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return {terminals:[{address:"t7",state:"finished"}]};
+   if(argv[0]==="get")return previous;
+   runs.push([...argv]);return {address:"selected:t"};});
+  expect(await createLocalIO(f.options).launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
+  expect(runs).toHaveLength(1);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park","spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+ });
+ it("detached exact-file launch without an earlier terminal carries no placement",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")throw new Error("core unavailable");
+   runs.push([...argv]);return {address:"selected:t"};});
+  await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+ });
  it("detached exact-file launch uses the destination environment",async()=>{
   const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi);vi.stubEnv("HC_TERMINAL_ID","inherited");vi.stubEnv("HC_SESSION","foreign");vi.stubEnv("HC_SOCKET","/foreign.sock");vi.stubEnv("SPIDER_HERDR_LEASE_TOKEN","fake-lease");vi.stubEnv("SPIDER_HERDR_HANDOFF_FILE","/foreign-handoff");vi.stubEnv("SPIDER_GLOBAL_ROOT","/foreign-root");vi.stubEnv("AUTH_TOKEN","synthetic-secret");
   vi.stubEnv("SSH_AUTH_SOCK",undefined);
   vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
   const calls:{argv:readonly string[];env:Readonly<NodeJS.ProcessEnv>}[]=[];
-  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv,env)=>{calls.push({argv,env});return {address:"selected:t"};});
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv,env)=>{if(argv[0]==="ls")return {terminals:[]};calls.push({argv,env});return {address:"selected:t"};});
   const io=createLocalIO(f.options);expect(await io.launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
   expect(calls[0].argv).toEqual(["run","--json","--bg","--no-notify","--outlive-parent","--no-parent","--cwd","/mapped/sub","--label","spider.kind=session","--label",`spider.session=${id}`,"--label",`spider.machine=${box}`,"--label","spider.roam.epoch=3","--","/usr/bin/env",`PATH=${calls[0].env.PATH}`,`PI_CODING_AGENT_DIR=${calls[0].env.PI_CODING_AGENT_DIR}`,`SPIDER_GLOBAL_ROOT=${f.options.root}`,"PI_SUBAGENT_CHILD=0",`SPIDER_ROAM_V0_LAUNCH={"sessionId":"${id}","machineId":"${box}","homeEpoch":3}`,pi,"--session","/sessions/exact.jsonl"]);
   expect(calls[0].env).toMatchObject({HC_SESSION:"selected",HC_SOCKET:"/selected.sock",SPIDER_GLOBAL_ROOT:f.options.root});

@@ -167,7 +167,7 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 | `fetch` | Fetch and index URLs. Use `force:true` to skip the cache. |
 | `run` | Start a child task, `tasks`, `chain`, or `pipeline`. |
 | `kill` | Stop a run by ID, prefix, name, or `id:"all"`. |
-| `todo` | `add`, `list`, `toggle`, `remove`, `clear`, `sessions`, or `view`. |
+| `todo` | `add`, `list`, `toggle`, `remove`, `clear`, `sessions`, or `view`. `list` and `view` return open todos only, with a count of the completed ones they leave out. |
 | `skill` | `list`, `view`, `distill`, `add`, `approve`, or `reject`. |
 | `import` | Import local pi session transcripts. |
 | `message` | Send text to a peer session, or steer an RPC child that this session owns. |

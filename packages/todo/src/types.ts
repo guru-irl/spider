@@ -18,3 +18,14 @@ export interface SessionGroup {
   current: boolean;
   todos: Todo[];
 }
+
+/** What the `list` op returns: the open todos, and how many completed todos it leaves out. */
+export interface OpenTodos {
+  todos: Todo[];
+  done: number;
+}
+
+/** One session in a `view` result: its open todos, and how many completed todos it leaves out. */
+export interface OpenGroup extends SessionGroup {
+  done: number;
+}

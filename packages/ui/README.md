@@ -58,7 +58,7 @@ This package does not do the following, by design:
 | `exec.ts` | `renderExecCall` (a standalone call header) and `renderExecResult` (the body for exec, exec_file and batch: command preview, exit status, output preview, and an optional line about indexed output). |
 | `index-fetch.ts` | `renderIndexResult` shows the source, the chunk, embedded and skipped counts, and the indexed targets or URLs. |
 | `message.ts` | `renderMessageResult` shows the delivery status, a direction arrow, and a flattened preview of the body for send, ask, reply and broadcast. |
-| `todo-checklist.ts` | `renderTodoChecklist` shows a scope rule, one `✓/○ #id text` line per item, and an `N/total completed` footer. |
+| `todo-checklist.ts` | `renderTodoChecklist` shows a scope rule, one `✓/○ #id text` line per item, and an `N/total completed` footer. The footer also counts the completed items a list leaves out. |
 
 **`screens/` (renderers for the control screens)**
 

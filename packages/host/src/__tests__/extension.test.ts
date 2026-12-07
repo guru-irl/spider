@@ -293,7 +293,7 @@ describe("spider extension entry", () => {
         const tool = pi._tools.spider as { execute: (...args: any[]) => Promise<any> };
         const run = (args: object) => tool.execute("bad-config", { ...args, cwd }, undefined, undefined, { cwd });
         const todo = await run({ action: "todo", op: "list" });
-        expect(todo.details).toEqual([]);
+        expect(todo.details).toEqual({ todos: [], done: 0 });
         const memory = await run({ action: "remember", category: "insight", content: "fixture note", justification: "Reusable by future agents; fixture-specific; repo scope." });
         expect(memory.details.content).toBe("fixture note");
         const config = await run({ action: "control", command: "config", op: "get" });

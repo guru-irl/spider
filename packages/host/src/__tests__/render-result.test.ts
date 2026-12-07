@@ -344,6 +344,18 @@ describe("todo receipts", () => {
     expect(render("remove", { ...item, current: false }, { session: "session-id" })).toEqual(["    Removed #935 Check the manifest from Release"]);
   });
 
+  it("shows only the open todos of a list, and counts the completed ones it leaves out", () => {
+    expect(render("list", { todos: [{ seq: 6, text: "Run the validation", done: false }], done: 31 }))
+      .toEqual([" ○  #6 Run the validation", "    31/32 completed"]);
+    expect(render("list", { todos: [], done: 5 })).toEqual(["    (no open todos)", "    5/5 completed"]);
+    expect(render("list", { todos: [], done: 0 })).toEqual(["    (no todos)", "    0/0 completed"]);
+  });
+
+  it("counts the completed todos a single-session view leaves out", () => {
+    const group = { name: "docs", current: false, todos: [{ seq: 1, text: "Review docs", done: false }], done: 2 };
+    expect(render("view", [group], { session: "docs" })).toEqual([" ○  #1 Review docs", "    2/3 completed · docs"]);
+  });
+
   it("names only another session in a single-session view, without a section rule", () => {
     const group = { name: "docs", current: false, todos: [{ seq: 1, text: "Review docs", done: false }] };
     expect(render("view", [group], { session: "docs" })).toEqual([" ○  #1 Review docs", "    0/1 completed · docs"]);

@@ -34,6 +34,21 @@ describe("todo checklist renderer", () => {
       .toEqual([`    Removed #935 Check the manifest${suffix}`]);
   });
 
+  it("counts the completed todos a list leaves out in its footer", () => {
+    expect(renderTodoChecklist({ kind: "list", groups: [{ items: [item], hiddenDone: 3 }] }, { theme, width: 40 }))
+      .toEqual([" ○  #935 Check the manifest", "    3/4 completed"]);
+  });
+
+  it("says nothing is open when only completed todos were left out", () => {
+    expect(renderTodoChecklist({ kind: "list", groups: [{ items: [], hiddenDone: 2 }] }, { theme, width: 40 }))
+      .toEqual(["    (no open todos)", "    2/2 completed"]);
+  });
+
+  it("adds up the left-out counts of several groups in one footer", () => {
+    const groups = [{ label: "Release", items: [item], hiddenDone: 1 }, { label: "Build", items: [done], hiddenDone: 2 }];
+    expect(renderTodoChecklist({ kind: "list", groups }, { theme, width: 28 }).at(-1)).toBe("    4/5 completed");
+  });
+
   it("renders an empty checklist without throwing", () => {
     expect(renderTodoChecklist({ kind: "list", groups: [] }, { theme, width: 24 }))
       .toEqual(["    (no todos)", "    0/0 completed"]);

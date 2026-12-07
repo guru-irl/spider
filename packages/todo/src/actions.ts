@@ -12,6 +12,7 @@ import {
 } from "./store";
 import { reviewedAddTodo, type TodoReviewOptions } from "./reviewed-add";
 import { renderTodos, renderSessions, renderView } from "./renderers";
+import type { OpenGroup, OpenTodos, SessionGroup, Todo } from "./types";
 
 export interface TodoDeps {
   projectDb: Db;
@@ -33,6 +34,21 @@ export interface ActionResult {
   isError?: boolean;
 }
 
+/**
+ * `list` and `view` show open work. Completed todos are only counted, so a long
+ * history of finished items does not flood the model's context or the transcript.
+ */
+function openOnly(todos: Todo[]): OpenTodos {
+  const open = todos.filter(t => !t.done);
+  return { todos: open, done: todos.length - open.length };
+}
+
+/** `view all` also drops the sessions with nothing open; a session asked for by name stays. */
+function openGroups(groups: SessionGroup[], all: boolean): OpenGroup[] {
+  const shown = groups.map(g => ({ ...g, ...openOnly(g.todos) }));
+  return all ? shown.filter(g => g.todos.length > 0) : shown;
+}
+
 export function viewCatalogSession(globalDb: Db, selector: string, currentSessionId: string): ActionResult | null {
   if (!globalDb.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'roam_locations'").get()) return null;
   if (!globalDb.prepare("SELECT 1 FROM roam_locations WHERE session_id = ?").get(selector)) return null;
@@ -47,7 +63,8 @@ export function viewCatalogSession(globalDb: Db, selector: string, currentSessio
       const error = `todo view: session "${selector}" has no todos`;
       return { display: error, details: { error }, isError: true };
     }
-    return { display: renderView(groups), details: groups };
+    const shown = openGroups(groups, false);
+    return { display: renderView(shown), details: shown };
   } finally { replica.db.close(); }
 }
 
@@ -137,11 +154,12 @@ export function makeTodo(deps?: TodoDeps) {
         const g = viewSession(db, selector, sessionId);
         if (selector !== "all" && !g.length) return fail(`todo view: session "${selector}" is unresolved or ambiguous`);
         if (selector !== "all" && !g[0].todos.length) return fail(`todo view: session "${g[0].session}" has no todos`);
-        return { display: renderView(g), details: g };
+        const shown = openGroups(g, selector === "all");
+        return { display: renderView(shown), details: shown };
       }
       case "list": {
-        const t = listTodos(db, sessionId);
-        return { display: renderTodos(t), details: t };
+        const open = openOnly(listTodos(db, sessionId));
+        return { display: renderTodos(open.todos), details: open };
       }
       default:
         return fail(`todo: unknown op "${String(op)}"; valid ops: add, list, toggle, remove, clear, sessions, view`);

@@ -268,6 +268,18 @@ it("the roaming bundler refuses pi and keeps native SQLite external", async () =
   expect(bundle).not.toContain("node_modules/better-sqlite3/");
 }, 5000);
 
+it("ordinary artifact transfers do not load the conversation feed implementation", async () => {
+  const result = await buildFixture({
+    stdin: { contents: 'export { transferArtifact } from "@spider/roam/artifacts"; export { handleAgentArtifactRequest } from "@spider/roam/agent";',
+      resolveDir: process.cwd(), sourcefile: "artifact-boundary.ts" },
+    write: false, external: ["better-sqlite3", "sqlite-vec"],
+  });
+  const inputs = Object.keys(result.metafile.inputs);
+  expect(inputs.some(path => path.endsWith("/roam/src/artifacts.ts"))).toBe(true);
+  expect(inputs.some(path => path.endsWith("/roam/src/agent.ts"))).toBe(true);
+  expect(inputs.filter(path => /\/conversation-feed(?:-protocol)?\.ts$/.test(path))).toEqual([]);
+}, 5000);
+
 it("the journal workspace subpath bundles without pi or inlined SQLite", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), outDir = join(root, "dist/roam");
   const factory = (await import(new URL("../../../../vite.roam.config.mjs", import.meta.url).href)).default as

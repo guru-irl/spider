@@ -67,16 +67,22 @@ it.each([
   } finally { reopened.close(); }
 });
 
-it("rolls back a batch on a sequence clash without advancing the reading position", async () => {
+it("rolls back a failed batch without advancing the reading position", async () => {
   const db = fixture.repoDb;
   writeLines(file, [header, userEntry("first", "first message", entryAt)]);
   expect(await catchUp()).toMatchObject({ inserted: 1 });
   const before = stored(db);
   const checkpoint = progress();
-  db.prepare("UPDATE conversation_meta SET next_seq = ?").run(before[0]!.seq);
-  appendLines(file, [userEntry("next", "next message", entryAt)]);
+  db.exec(`
+    CREATE TRIGGER fail_second_message BEFORE INSERT ON conversation_messages
+    WHEN NEW.entry_id = 'fail' AND EXISTS (
+      SELECT 1 FROM conversation_messages WHERE entry_id = 'next'
+    )
+    BEGIN SELECT RAISE(ABORT, 'forced batch failure'); END
+  `);
+  appendLines(file, [userEntry("next", "next message", entryAt), userEntry("fail", "failed message", entryAt)]);
 
-  await expect(catchUp()).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT_UNIQUE" });
+  await expect(catchUp()).rejects.toMatchObject({ code: "SQLITE_CONSTRAINT_TRIGGER", message: "forced batch failure" });
   expect(stored(db)).toEqual(before);
   expect(progress()).toEqual(checkpoint);
 });

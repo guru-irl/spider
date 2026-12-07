@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import type { Db } from "../db";
 import { migrate } from "../migrate";
@@ -20,6 +21,7 @@ import { createReplica, type ReplicaFixture } from "../testutil";
 
 const HUB = "11111111-1111-4111-8111-111111111111";
 const BOX = "22222222-2222-4222-8222-222222222222";
+const THIRD = "33333333-3333-4333-8333-333333333333";
 const HUB_STREAM = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const BOX_STREAM = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const NEXT_GENERATION = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
@@ -408,6 +410,47 @@ it.each([false, true])("moves aside only untracked answers (tracked=%s)", async 
   expect(ledger(db)).toEqual([{ entity: "decisions", row_key: "session-a/2", op: "put" }]);
   const exported = await exportBatch(db, { after: 0, targetBytes: LIMIT, batchId: "after-collision" }, policy);
   expect(rowsOf(exported)).toEqual([owner]);
+});
+
+function relayedDecision(box: ReplicaFixture): { batch: BatchArtifact; owner: RecordChange; before: unknown } {
+  const { db } = box;
+  insertDecision(db, 2);
+  db.prepare("UPDATE decisions SET state='answered', answer_json=?, answer_seq=1, answered_at=3, note='Local evidence'").run(answer);
+  const before = db.prepare("SELECT * FROM decisions WHERE number=1").get();
+  installGroup(db);
+  const owner = { ...boxPut("decisions", 1, { ...decision, number: 2, roam_key: "session-a/2", state: "answered",
+    answer_json: answer, answer_seq: 1, answered_at: 3, delivered_at: 4 }),
+    clock: { ms: NOW, count: 1, machine: THIRD, stream: BOX_STREAM } };
+  const header = { protocol: 1, schema: 14, senderMachine: HUB, senderStream: HUB_STREAM, storeKey: STORE,
+    after: 0, through: 1, count: 1, batchId: "relayed-decision" } as const;
+  const bytes = Buffer.from(`${JSON.stringify(header)}\n${JSON.stringify(owner)}\n`);
+  const file = join(box.root, "relayed-decision.ndjson");
+  writeFileSync(file, bytes, { flag: "wx", mode: 0o600 });
+  return { owner, before, batch: { header, file, byteLength: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex") } };
+}
+
+it("archives an untracked answer when a box receives a third home's decision via the hub", async () => {
+  const box = replica(BOX), { db } = box;
+  const { batch, owner, before } = relayedDecision(box);
+  await accept(box, batch, { ...options, sessionHome: () => ({ ...boxHome, machineId: THIRD }) });
+  expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=?").pluck().get(HUB)).toBe(1);
+  expect(readLocal(db, "decision-answer-collision", owner.changeId)).toEqual(before);
+  expect(db.prepare("SELECT number,answer_seq,delivered_at FROM decisions").all()).toEqual([{ number: 2, answer_seq: 1, delivered_at: 4 }]);
+  const exported = await exportBatch(db, { after: 0, targetBytes: LIMIT, batchId: "after-relayed-collision" }, policy);
+  expect(rowsOf(exported)).toEqual([owner]);
+});
+
+it("fails closed when the receiving box is the decision's home", async () => {
+  const box = replica(BOX), { db } = box;
+  const { batch, owner, before } = relayedDecision(box);
+  const priorLedger = ledger(db);
+  await expect(accept(box, batch, { ...options, sessionHome: () => boxHome })).rejects.toThrow(/collision/i);
+  expect(db.prepare("SELECT * FROM decisions WHERE number=1").get()).toEqual(before);
+  expect(db.prepare("SELECT * FROM decisions WHERE number=2").get()).toBeUndefined();
+  expect(readLocal(db, "decision-answer-collision", owner.changeId)).toBeUndefined();
+  expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=?").get(HUB)).toBeUndefined();
+  expect(ledger(db)).toEqual(priorLedger);
 });
 
 it.each(["decisions", "status_reports", "status_pull_requests"] as const)("only the current home can change an existing %s row", async entity => {

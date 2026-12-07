@@ -7,7 +7,9 @@ import { expect, it, vi } from "vitest";
 import type { Db } from "@spider/db-core";
 import { conversationHits, runSessionSearch } from "@spider/context";
 import { conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
+import { readLocal } from "@spider/db-core/roam/local-state";
 import { readConversationCoverage } from "../conversation-feed-status";
+import { createConversationSender } from "../conversation-feed-send";
 import { parseConfig } from "../config";
 import { ARTIFACT_PEER_SLOT_BUSY } from "../artifacts";
 import { DEFAULT_LIMITS, type Operation } from "../contracts";
@@ -29,6 +31,7 @@ function message(db: Db, seq: number, entry: string, sessionId = id as string, b
 }
 async function away() {
   const f = await contextRelocateFixture({ stopped: true, siblingAgent: true });
+  Object.assign(f.target.options, { readConversationFeedLoad: () => 0 });
   const result = await f.relocate();
   expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: destination, state: "stopped" } } });
   return f;
@@ -247,6 +250,157 @@ it("stops offering a blocked range until the source generation changes", async (
   expect(readConversationCoverage(f.hub.db, f.config, id)).toEqual({ sessionId: id, state: "ready", position: { cursor: 3, head: 3, collision: null } });
   f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT entry_id FROM conversation_messages ORDER BY seq").pluck().all())
     .toEqual(["conflict", "next", "canonical"]));
+});
+
+it("reasserts the session mode after a lost mode-changing offer with a cached collision", async () => {
+  const f = await away(), other = "other-session";
+  message(f.repo, 1, "canonical");
+  f.withPiStores(true, (_wt, db) => message(db, 1, "conflict"), true);
+  const position = (session: string) => f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, session));
+  const offers = () => f.calls.map(call => call.input).filter(input => input.kind === "conversation-feed" && input.action === "offer");
+  await syncOnce(f);
+  expect(position(id)).toEqual({ cursor: 0, head: 1, collision: { seq: 1, through: 1 } });
+
+  f.config.shareRepoConversations = true;
+  let lost = false;
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (!lost && input.kind === "conversation-feed" && input.action === "offer" && input.offer.scope === null) {
+      lost = true;
+      throw new Error("fixture lost the reply after the box switched to repo scope");
+    }
+    return reply;
+  });
+  await syncOnce(f);
+  expect(lost).toBe(true);
+  expect(position(other)).toEqual({ cursor: 0, head: 1, collision: null });
+  const before = offers().length;
+  f.config.shareRepoConversations = false;
+  await syncOnce(f);
+  expect(offers().slice(before).map(input => input.offer.scope)).toEqual([id]);
+  expect(position(other)).toBeUndefined();
+  expect(position(id)).toEqual({ cursor: 0, head: 1, collision: { seq: 1, through: 1 } });
+  expect(readConversationCoverage(f.box.db, f.target.options.config, id)).toMatchObject({ state: "blocked" });
+});
+
+it("keeps a confirmed collision blocked without another offer as the cached head advances", async () => {
+  const f = await away();
+  message(f.repo, 1, "canonical");
+  f.withPiStores(true, (_wt, db) => message(db, 1, "conflict"), true);
+  await syncOnce(f);
+  const feedCalls = () => f.calls.filter(({ input }) => input.kind === "conversation-feed" || feedArtifact(input)).length;
+  const before = feedCalls();
+  expect(readConversationCoverage(f.hub.db, f.config, id)).toMatchObject({ state: "blocked", position: { head: 1 } });
+  message(f.repo, 2, "new-row");
+  await syncOnce(f);
+  expect(feedCalls()).toBe(before);
+  expect(readConversationCoverage(f.hub.db, f.config, id)).toEqual({ sessionId: id, state: "blocked",
+    position: { cursor: 0, head: 2, collision: { seq: 1, through: 1 } } });
+});
+
+it("a fresh sender confirms a cached collision once before shortcutting", async () => {
+  const f = await away();
+  message(f.repo, 1, "canonical");
+  f.withPiStores(true, (_wt, db) => message(db, 1, "conflict"), true);
+  await syncOnce(f);
+  const peer = f.config.peers.find(item => item.machineId === destination);
+  if (!peer) throw new Error("The fixture needs an enrolled box");
+  const send = createConversationSender(f.runtime.options, f.moveJournal, f.runtime.options.transport,
+    join(f.hub.root, "roam", "staging"), () => false);
+  const offers = () => f.calls.map(call => call.input).filter(input => input.kind === "conversation-feed" && input.action === "offer");
+  const before = offers().length;
+  await send(peer);
+  expect(offers().slice(before).map(input => input.offer.scope)).toEqual([id]);
+  expect(f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, id)))
+    .toEqual({ cursor: 0, head: 1, collision: { seq: 1, through: 1 } });
+  await send(peer);
+  expect(offers().length).toBe(before + 1);
+});
+
+it("refuses an offer at load 6 without writing, then accepts it at 5.9", async () => {
+  const f = await away();
+  message(f.repo, 1, "canonical");
+  let load = 6, refused: unknown;
+  Object.assign(f.target.options, { readConversationFeedLoad: () => load });
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (input.kind === "conversation-feed" && input.action === "offer" && load === 6) refused = reply;
+    return reply;
+  });
+  const state = () => ({
+    position: f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, id)),
+    coverage: readConversationCoverage(f.box.db, f.target.options.config, id),
+    pending: readLocal(f.box.db, "conversation-feed-offer", mac),
+    rows: f.withPiStores(true, (_wt, db) => db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()),
+  });
+  const before = state();
+  await syncOnce(f);
+  expect(refused).toMatchObject({ ok: false, refusal: { message: "Conversation feed paused: load 6 is at or above 6" } });
+  expect(state()).toEqual(before);
+  load = 5.9;
+  await syncOnce(f);
+  expect(state().position).toEqual({ cursor: 1, head: 1, collision: null });
+  expect(state().rows).toBe(1);
+});
+
+it("refuses an apply at load 6 without writing, then applies at 5.9", async () => {
+  const f = await away();
+  message(f.repo, 1, "canonical");
+  let load = 5.9, refused: unknown, before: unknown, after: unknown;
+  Object.assign(f.target.options, { readConversationFeedLoad: () => load });
+  const state = () => ({
+    position: f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, id)),
+    coverage: readConversationCoverage(f.box.db, f.target.options.config, id),
+    pending: readLocal(f.box.db, "conversation-feed-offer", mac),
+    rows: f.withPiStores(true, (_wt, db) => db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()),
+  });
+  f.hooks(async (input, run) => {
+    if (input.kind === "conversation-feed" && input.action === "apply" && !refused) {
+      load = 6;
+      before = state();
+      refused = await run();
+      after = state();
+      return refused;
+    }
+    return run();
+  });
+  await syncOnce(f);
+  expect(refused).toMatchObject({ ok: false, refusal: { message: "Conversation feed paused: load 6 is at or above 6" } });
+  expect(before).toMatchObject({ position: { cursor: 0, head: 1, collision: null }, rows: 0 });
+  expect(after).toEqual(before);
+  load = 5.9;
+  await syncOnce(f);
+  expect(state().position).toEqual({ cursor: 1, head: 1, collision: null });
+  expect(state().rows).toBe(1);
+});
+
+it("does not requeue a load-refused feed after one second", async () => {
+  const f = await away();
+  message(f.repo, 1, "canonical");
+  let load = 6, refused: unknown;
+  Object.assign(f.target.options, { readConversationFeedLoad: () => load });
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (input.kind === "conversation-feed" && input.action === "offer" && load === 6) refused = reply;
+    return reply;
+  });
+  const offers = () => f.calls.filter(({ input }) => input.kind === "conversation-feed" && input.action === "offer").length;
+  f.runtime.sync.start();
+  try {
+    await setImmediate();
+    await f.runtime.sync.drain();
+    expect(refused).toMatchObject({ ok: false, refusal: { message: "Conversation feed paused: load 6 is at or above 6" } });
+    const count = offers();
+    expect(count).toBe(1);
+    f.advance(1_000);
+    await f.runtime.sync.drain();
+    expect(offers()).toBe(count);
+    load = 5.9;
+    f.advance(f.config.syncMs);
+    await f.runtime.sync.drain();
+    expect(offers()).toBe(count + 1);
+    expect(f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, id))).toEqual({ cursor: 1, head: 1, collision: null });
+  } finally { f.runtime.sync.stop(); }
 });
 
 it("never sends feed data to an agent without the hello capability", async () => {

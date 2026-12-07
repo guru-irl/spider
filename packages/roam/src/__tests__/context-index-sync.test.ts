@@ -205,6 +205,35 @@ it("a box with a reserved move holder refuses both offers and staged feed RPCs",
   expect(await f.boxCall(offer)).toMatchObject({ ok: true, value: { position: { cursor: 0, head: 1 } } });
 });
 
+it("stops offering a blocked range until the source generation changes", async () => {
+  const f = await away();
+  message(f.repo, 1, "canonical");
+  f.withPiStores(true, (_wt, db) => message(db, 1, "conflict"), true);
+  const feedCalls = () => f.calls.filter(({ input }) => input.kind === "conversation-feed" || feedArtifact(input)).length;
+  await syncOnce(f);
+  const blocked = { sessionId: id, state: "blocked", position: { cursor: 0, head: 1, collision: { seq: 1, through: 1 } } };
+  const initial = readConversationCoverage(f.hub.db, f.config, id);
+  expect(readConversationCoverage(f.box.db, f.target.options.config, id)).toEqual(initial);
+  const calls = feedCalls();
+  expect(calls).toBeGreaterThan(0);
+  message(f.repo, 2, "next");
+  await syncOnce(f);
+  await syncOnce(f);
+  expect(feedCalls()).toBe(calls);
+  expect(initial).toEqual(blocked);
+  expect(readConversationCoverage(f.hub.db, f.config, id)).toMatchObject({ state: "blocked", position: { cursor: 0, head: 2 } });
+
+  f.repo.raw.transaction(() => {
+    f.repo.prepare("UPDATE conversation_meta SET generation=? WHERE id=1").run("a".repeat(32));
+    f.repo.prepare("UPDATE conversation_messages SET seq=3 WHERE seq=1").run();
+  }).immediate();
+  await syncOnce(f);
+  expect(feedCalls()).toBeGreaterThan(calls);
+  expect(readConversationCoverage(f.hub.db, f.config, id)).toEqual({ sessionId: id, state: "ready", position: { cursor: 3, head: 3, collision: null } });
+  f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT entry_id FROM conversation_messages ORDER BY seq").pluck().all())
+    .toEqual(["conflict", "next", "canonical"]));
+});
+
 it("never sends feed data to an agent without the hello capability", async () => {
   const f = await away();
   message(f.repo, 1, "own");

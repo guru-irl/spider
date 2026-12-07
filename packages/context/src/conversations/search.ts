@@ -4,6 +4,8 @@ import type { SearchResultRow } from "../search";
 export const DEFAULT_CONVERSATION_HITS = 3;
 const DEFAULT_REPOSITORY_RANK_CAP = 24_000;
 const DEFAULT_SESSION_RANK_CAP = 6_000;
+const SESSION_ROWID_SPAN = 512;
+const SESSION_ROWID_GAP = 8;
 
 type Message = {
   seq: number;
@@ -97,7 +99,53 @@ function appendNewRows(first: SnippetMessage[], fill: SnippetMessage[], limit: n
   return first.concat(limit < 0 ? additional : additional.slice(0, limit - first.length));
 }
 
-function newestHits(db: Db, match: string, sessionId: string | null, limit: number, width?: number): SnippetMessage[] {
+function newestInRepo(db: Db, match: string, limit: number, width?: number): SnippetMessage[] {
+  return db.prepare(`${selectSnippets}
+    WHERE conversation_fts MATCH ?${width === undefined ? "" : ` AND conversation_fts.rowid >= (
+      SELECT max(id) - ? + 1 FROM conversation_messages
+    )`} ORDER BY conversation_fts.rowid DESC LIMIT ?`)
+    .all(match, ...(width === undefined ? [] : [width]), limit) as SnippetMessage[];
+}
+
+function newestInSession(db: Db, query: string, sessionId: string, limit: number, all?: { query: string; width: number }): SnippetMessage[] {
+  const sessionRows = db.prepare(`SELECT id FROM conversation_messages
+    WHERE session_id = ? ORDER BY seq DESC`);
+  const lookup = db.prepare(`${selectSnippets}
+    WHERE conversation_fts MATCH ? AND conversation_fts.rowid BETWEEN ? AND ? AND m.session_id = ?
+    ORDER BY conversation_fts.rowid DESC LIMIT ?`);
+  const rows: SnippetMessage[] = [];
+  const allRows: SnippetMessage[] = [];
+  let minAll: number | undefined;
+  let high: number | undefined;
+  let low = 0;
+  const scan = (from: number, to: number) => {
+    const allFrom = minAll === undefined ? undefined : Math.max(from, minAll);
+    const checkAll = all && allFrom !== undefined && allFrom <= to;
+    if (!checkAll && rows.length === limit) return true;
+    // Once the OR list is full, one hit is enough to justify an AND lookup.
+    const spanHits = lookup.all(query, from, to, sessionId, limit < 0 ? limit : Math.max(1, limit - rows.length)) as SnippetMessage[];
+    if (rows.length !== limit) rows.push(...spanHits);
+    if (checkAll && spanHits.length) {
+      allRows.push(...lookup.all(all.query, allFrom, to, sessionId, limit < 0 ? limit : limit - allRows.length) as SnippetMessage[]);
+    }
+    return allRows.length === limit || (!checkAll && rows.length === limit);
+  };
+  // commitBatch inserts messages in seq and rowid order. Group nearby
+  // session rows to share an FTS seek without scanning gaps in the session.
+  for (const { id } of sessionRows.iterate(sessionId) as Iterable<{ id: number }>) {
+    if (all) minAll ??= id - all.width + 1;
+    if (high !== undefined && (high - id >= SESSION_ROWID_SPAN || low - id > SESSION_ROWID_GAP)) {
+      if (scan(low, high)) return all ? appendNewRows(allRows, rows, limit) : rows;
+      high = undefined;
+    }
+    high ??= id;
+    low = id;
+  }
+  if (high !== undefined) scan(low, high);
+  return all ? appendNewRows(allRows, rows, limit) : rows;
+}
+
+function newestReceivedHits(db: Db, match: string, sessionId: string | null, limit: number, width?: number): SnippetMessage[] {
   // Walk the sequence index in order. Each FTS lookup uses the corresponding local ID;
   // neither the chronological order nor the recent window depends on that ID.
   const session = sessionId === null ? "" : "m.session_id = @sessionId AND ";
@@ -133,15 +181,19 @@ export function conversationHits(db: Db | undefined, opts: { query: string; limi
         ORDER BY bm25(conversation_fts) LIMIT ?`)
         .all(match, sessionId, sessionId, limit) as SnippetMessage[];
     }
+    // Only feed writes can insert older sequences under newer local row IDs.
+    const fed = hasTables(db, ["conversation_feed"]);
     if (ranked.length) {
       rows = rankHits(db, ranked.join(" OR "), sessionId, limit);
     } else if (common.length > 1) {
-      // Bound the intersection pass to the recent sequence range in this scope.
-      rows = newestHits(db, common.join(" AND "), sessionId, limit, 2 * rankCap);
+      const all = { query: common.join(" AND "), width: 2 * rankCap };
+      if (!fed && sessionId !== null) return newestInSession(db, anyCommon, sessionId, limit, all);
+      rows = fed ? newestReceivedHits(db, all.query, sessionId, limit, all.width) : newestInRepo(db, all.query, limit, all.width);
     }
     if (rows.length === limit) return rows;
     // Fetch up to limit because some of the newest matches may already be shown.
-    const fill = newestHits(db, anyCommon, sessionId, limit);
+    const fill = fed ? newestReceivedHits(db, anyCommon, sessionId, limit)
+      : sessionId === null ? newestInRepo(db, anyCommon, limit) : newestInSession(db, anyCommon, sessionId, limit);
     return appendNewRows(rows, fill, limit);
   })();
   return rows.map(row => result(row, row.snippet));

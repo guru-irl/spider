@@ -97,7 +97,7 @@ export function searchSession(db: Db, sessionId: string, opts: { query: string; 
 
 export async function unifiedSearch(
   ctx: SearchCtx,
-  opts: { query: string; limit?: number; kinds?: SearchKind[]; conversations?: boolean },
+  opts: { query: string; limit?: number; kinds?: SearchKind[]; conversations?: boolean; callerRuns?: SearchResultRow[] },
 ): Promise<SearchResultRow[]> {
   const kinds = opts.kinds ?? (["memory", "content", "session", "todo", "conversation"] as SearchKind[]);
   const limit = opts.limit ?? 10;
@@ -214,6 +214,10 @@ export async function unifiedSearch(
     } catch {
       ftsLists.push([]);
     }
+  }
+
+  if (kinds.includes("run") && opts.callerRuns?.length) {
+    ftsLists.push(opts.callerRuns.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
   }
 
   let vecList: Item[] = [];

@@ -74,7 +74,7 @@ import { HostEmbeddingRuntime } from "./embedding-runtime";
 import { UsageAccounting } from "./usage-accounting";
 import { cwdOf, parentModelOf, sessionIdOf } from "./session-context";
 export { cwdOf, sessionIdOf } from "./session-context";
-import { registerContextActions, runImport, runSessionSearch } from "@spider/context";
+import { callerRunScope, registerContextActions, runImport, runSessionSearch } from "@spider/context";
 import { toToolResult, rethrowWithMessage, repairBlankToolResults } from "./result";
 import { registerStructuredTools, type AdapterTool } from "./structured-results";
 import { piSettingsDoctorLines } from "./pi-settings";
@@ -983,21 +983,29 @@ async function dispatchWithDoctorSnapshot(
       ? scheduler.loop(params as LoopArgs, ctx as ExtensionContext)
       : scheduler.schedule(params as ScheduleArgs, ctx as ExtensionContext);
   }
-  if (params.action === "search" && params.session !== undefined && params.around === undefined) {
+  const sessionId = sessionIdOf(ctx);
+  const runScope = params.action === "search" ? callerRunScope(params) : undefined;
+  function readSessionSearch(callerOnly: boolean) {
     if (params.on !== undefined) throw new Error("Session search does not support remote execution");
+    const args = callerOnly ? { ...params, session: sessionId || undefined, kinds: ["run"] } : params;
+    if (args.session === undefined) return runSessionSearch(args, undefined);
     const global = openGlobalReadOnly();
     let worktree: Db | undefined, repo: Db | undefined;
     try {
-      const sessionId = sessionIdOf(ctx), cwd = String(params.cwd ?? cwdOf(ctx) ?? process.cwd());
+      const sessionCwd = cwdOf(ctx) ?? process.cwd();
+      const cwd = String(params.cwd ?? sessionCwd);
       let project: ProjectInfo | undefined;
       const selectedProject = () => project ??= resolveProject(cwd, { sessionId, explicitCwd: params.cwd !== undefined, mode: "read-only" });
-      const openWorktree = () => worktree = openProjectReadOnly(selectedProject());
-      const openRepoForSearch = globalConfigValue(cwd, "conversations.enabled").value === false
+      const openWorktree = () => worktree = openProjectReadOnly(callerOnly
+        ? resolveSessionRunProject(sessionCwd, sessionId, "read-only") : selectedProject());
+      const openRepoForSearch = callerOnly || globalConfigValue(cwd, "conversations.enabled").value === false
         ? undefined : () => repo = openRepoReadOnly(selectedProject());
-      return runSessionSearch(params, global, openWorktree, openRepoForSearch);
+      return runSessionSearch(args, global, openWorktree, openRepoForSearch);
     } finally { worktree?.close(); repo?.close(); global?.close(); }
   }
-  const sessionId = sessionIdOf(ctx);
+  if (runScope === "only" || (params.action === "search" && params.session !== undefined && params.around === undefined)) {
+    return readSessionSearch(runScope === "only");
+  }
   if (params.action === "todo" && params.op === "view" && typeof params.session === "string" && params.session.trim() !== "all") {
     const global = openGlobalReadOnly();
     try {
@@ -1028,9 +1036,12 @@ async function dispatchWithDoctorSnapshot(
       const apply = Boolean(params.apply);
       return { details: controlMigrate({ apply, cwd, project }) };
     }
+    // Mixed searches use the ordinary cwd/repo context only for non-run kinds.
+    const callerRuns = runScope === "mixed" ? readSessionSearch(true) : undefined;
     const actionCtx = {
       ...buildActionCtx(pi, params, sessionId, cwdOf(ctx), onPartial,
         (ctx as { modelRegistry?: unknown })?.modelRegistry, signal, parentModelOf(ctx)),
+      callerRuns,
       toolCallId,
       memoryApprovalRequester,
       parentSessionFile: params.action === "run"
@@ -1594,7 +1605,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         return (r as { details?: unknown } | undefined)?.details === null ? { ...result, details: null } : result;
       }
       const sessionId = sessionIdOf(ctx);
-      if (action !== "loop" && action !== "schedule" && !(action === "control" && ["doctor", "migrate"].includes(String(args.command))) && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
+      // Usage fallback writes to run history. Caller run searches only read it.
+      if (!(action === "search" && callerRunScope(args)) && action !== "loop" && action !== "schedule" && !(action === "control" && ["doctor", "migrate"].includes(String(args.command))) && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
         try {
           const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId,
             sessionProject && existsSync(sessionProject.projectKey) ? sessionProject : undefined);

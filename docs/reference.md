@@ -183,6 +183,10 @@ Use `/memory` to read notes and `/agents` to inspect child runs. Before non-triv
 
 `/status` shows links under the report headline. Spider reads titles and draft states using `gh` for GitHub and `az` for Azure DevOps. It shows the repository name until it has a title and drops PRs when they merge, close, or are abandoned. Editing the PR list neither creates a report version nor sends a status notification.
 
+### Run search
+
+Include `"run"` in `kinds` to search runs and run events. If you omit `session`, Spider searches the calling session's history, even if you pass a different `cwd`. Other kinds keep their usual project or repository scope. To search another session, pass its ID as `session`.
+
 ### Conversation search
 
 Spider stores text from top-level user and assistant messages, short tool call lines, and visible custom messages. It excludes tool output, private reasoning, images, summaries, and subagent sessions. Credentials are removed before storage.

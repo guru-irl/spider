@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { runInNewContext, constants as vmConstants } from "node:vm";
 import { isNativeError } from "node:util/types";
 import ts from "typescript";
@@ -481,14 +481,13 @@ export default () => { mark("factory"); return "${id}"; };`;
         return stageSqliteDependencies(dirname(dirname(box.release(id))));
       });
       expect(statSync(addonA, { bigint: true }).ino).not.toBe(statSync(addonB, { bigint: true }).ino);
-      const compile = (file: string, fallback: boolean, version: string) => ts.transpile(extensionShim(file), {
-        module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022,
-      }).replace(/^import \* as piHost from .*;$/m, `const piHost = { getAgentDir: () => ${JSON.stringify(box.agentDir)}, VERSION: ${JSON.stringify(version)} };`)
+      // Box shims are outside node_modules, so Node can load their types as-is.
+      const shimFor = (file: string, fallback: boolean, version: string) => extensionShim(file).replace(/^import \* as piHost from .*;$/m, `const piHost = { getAgentDir: () => ${JSON.stringify(box.agentDir)}, VERSION: ${JSON.stringify(version)} };`)
         .replace(/^import \* as piTui from .*;$/m, "const piTui = {};")
         .replace("if (constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER !== undefined)", fallback ? "if (false)" : "if (constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER !== undefined)");
-      publishFile(box.shim, compile(box.bundle("a"), false, "1.6.0"));
+      publishFile(box.shim, shimFor(box.bundle("a"), false, "1.6.0"));
       const nextShim = join(root, "next.ts");
-      publishFile(nextShim, compile(box.bundle("b"), scenario === "changed A", scenario === "changed Pi version" ? "1.7.0" : "1.6.0"));
+      publishFile(nextShim, shimFor(box.bundle("b"), scenario === "changed A", scenario === "changed Pi version" ? "1.7.0" : "1.6.0"));
       box.writePointer("a");
       const probe = join(root, "probe.mjs");
       publishFile(probe, `import { createRequire } from "node:module";
@@ -562,8 +561,9 @@ describe.skipIf(process.platform !== "linux")("Linux non-box entries on the chil
       publishFile(join(pkg, "package.json"), '{"type":"module"}');
       publishFile(file, 'export default () => "first";');
       const addon = stageSqliteDependencies(join(install, "node_modules"));
-      publishFile(shim, ts.transpile(extensionShim(packed ? undefined : file, kind === "DEV"),
-        { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 }).replace(/^import \* as (piHost|piTui) from .*;$/gm, "const $1 = {};"));
+      // Strip types without reformatting the declaration this shim reads back.
+      publishFile(shim, stripTypeScriptTypes(extensionShim(packed ? undefined : file, kind === "DEV"))
+        .replace(/^import \* as (piHost|piTui) from .*;$/gm, "const $1 = {};"));
       const probe = join(root, "probe.mjs");
       publishFile(probe, `import assert from "node:assert/strict";
 import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";

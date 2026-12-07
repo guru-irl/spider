@@ -722,7 +722,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     if (!background || feedWork.has(id)) return;
     feedTimers.get(id)?.(); feedTimers.delete(id);
     // Keep feed I/O out of the peer queue and the store-sync slots used by moves.
-    const job = queueSync(globalDb, () => background(peer), { background: feedSlots })
+    const job = queueSync(globalDb, async () => {
+      if (loadPeerState(globalDb, id, config.limits.targetBatchBytes).failures > 0) return false;
+      return background(peer);
+    }, { background: feedSlots })
       .then(more => {
         if (more && running && config.enabled && config.peers.some(row => row.machineId === id)) {
           feedTimers.set(id, clock.later(1_000, () => { feedTimers.delete(id); if (running) queueFeed(peer); }));

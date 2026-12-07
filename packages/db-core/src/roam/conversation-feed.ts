@@ -128,9 +128,9 @@ const RECEIPT_SCHEMA = `CREATE TABLE IF NOT EXISTS conversation_feed (
   scope TEXT PRIMARY KEY NOT NULL, source_stream TEXT NOT NULL, target_stream TEXT NOT NULL, generation TEXT NOT NULL,
   cursor INTEGER NOT NULL, head INTEGER NOT NULL, collision INTEGER, blocked_through INTEGER, active INTEGER NOT NULL
 )`;
-const receiptColumns = `source_stream AS sourceStream,target_stream AS targetStream,generation,cursor,head,collision,blocked_through AS blockedThrough`;
+const receiptColumns = `source_stream AS sourceStream,target_stream AS targetStream,generation,cursor,head,collision,blocked_through AS blockedThrough,active`;
 type Receipt = Omit<ConversationFeedPosition, "collision"> & {
-  sourceStream: string; targetStream: string; generation: string; collision: number | null; blockedThrough: number | null;
+  sourceStream: string; targetStream: string; generation: string; collision: number | null; blockedThrough: number | null; active: 0 | 1;
 };
 function position({ cursor, head, collision, blockedThrough }: Receipt): ConversationFeedPosition {
   if (collision !== null && blockedThrough === null) throw new Error("Conversation receipt is missing its blocked range");
@@ -153,6 +153,7 @@ export function beginConversationFeed(db: Db, offer: ConversationFeedIdentity): 
     if (same && offer.head < saved.head) throw new Error("Conversation feed head went backwards");
     const next = same ? position({ ...saved, head: offer.head }) : { cursor: 0, head: offer.head, collision: null };
     if (offer.scope !== null) db.prepare("UPDATE conversation_feed SET active=0 WHERE scope='' AND active=1").run();
+    if (same && saved.active === 1 && saved.head === offer.head) return next;
     db.prepare(`INSERT INTO conversation_feed VALUES(?,?,?,?,?,?,?,?,1) ON CONFLICT(scope) DO UPDATE SET
       source_stream=excluded.source_stream,target_stream=excluded.target_stream,generation=excluded.generation,
       cursor=excluded.cursor,head=excluded.head,collision=excluded.collision,blocked_through=excluded.blocked_through,active=1`)

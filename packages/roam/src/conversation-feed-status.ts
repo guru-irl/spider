@@ -29,13 +29,13 @@ export function cacheConversationCoverage(db: Db, machineId: string, offer: Conv
 }
 
 /** A block belongs to this exact feed. A scope change still needs an offer to switch the box's active receipt. */
-export function cachedConversationPosition(db: Db, machineId: string, feed: FeedIdentity): ConversationFeedPosition | undefined {
+export function cachedConversationCoverage(db: Db, machineId: string, feed: FeedIdentity): Observation | undefined {
   const wide = readLocal<Observation>(db, repoCoverage, repoKey(machineId, feed.storeKey));
   if (feed.scope !== null && wide?.targetStream === feed.targetStream) return;
   const saved = feed.scope === null ? wide : readLocal<Observation>(db, sessionCoverage, feed.scope);
   if (saved?.machineId === machineId && saved.storeKey === feed.storeKey && saved.scope === feed.scope &&
       saved.sourceStream === feed.sourceStream && saved.targetStream === feed.targetStream && saved.generation === feed.generation)
-    return parseConversationFeedPosition(saved.position, saved.position.head);
+    return { ...saved, position: parseConversationFeedPosition(saved.position, saved.position.head) };
 }
 
 export function forgetConversationCoverage(db: Db, machineId: string, store: StoreKey, scope: ConversationScope): void {

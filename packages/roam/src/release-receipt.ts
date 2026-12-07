@@ -24,7 +24,7 @@ const RELEASE_NPM_CODES = ["1", "E404", "ELIFECYCLE", "ENOTFOUND", "ETIMEDOUT", 
 export type NpmCode = typeof RELEASE_NPM_CODES[number];
 export type NpmDiagnostic = { step: "pi" | "release"; npmCode: NpmCode | null; packageName: string | null; timedOut?: true } &
   ({ exitCode: number; signal: null } | { exitCode: null; signal: NodeJS.Signals | null });
-export type ReleaseReason = "installer-interrupted" | "release-abandoned" | "release-install-failed" | "command-failed" | "npm-not-found" | "npm-install-failed" | "release-hash-mismatch" | "incomplete-release" | "pi-version-mismatch" | "pi-in-use";
+export type ReleaseReason = "installer-interrupted" | "release-abandoned" | "release-install-failed" | "command-failed" | "npm-not-found" | "npm-install-failed" | "release-hash-mismatch" | "incomplete-release" | "pi-version-mismatch" | "pi-in-use" | "published-release-mismatch" | "release-install-busy";
 type ReleaseUsage = { piUsage?: PiUsage };
 export type ReleaseObservation = { state: "absent" } | { state: "started" } |
   ({ state: "finished"; value: InstalledRelease } | { state: "failed"; reason: ReleaseReason }) & ReleaseUsage;
@@ -62,7 +62,7 @@ export function releaseValue(value: unknown): value is InstalledRelease {
   return (Object.keys(row).length === 3 && !Object.hasOwn(row, "piChanged") || Object.keys(row).length === 4 && row.piChanged === true) && releasePath(row.pi) && releasePath(row.cli) && releasePath(row.supervisor);
 }
 export function releaseReason(value: unknown): value is ReleaseReason {
-  return typeof value === "string" && ["installer-interrupted", "release-abandoned", "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch", "pi-in-use"].includes(value);
+  return typeof value === "string" && ["installer-interrupted", "release-abandoned", "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch", "pi-in-use", "published-release-mismatch", "release-install-busy"].includes(value);
 }
 function releaseNpmCode(value: unknown): value is NpmCode {
   return typeof value === "string" && (RELEASE_NPM_CODES as readonly string[]).includes(value);

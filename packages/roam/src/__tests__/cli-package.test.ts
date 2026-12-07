@@ -1,7 +1,7 @@
 import { writeEnabledConfig } from "./fixtures/enabled-config";
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
@@ -209,6 +209,22 @@ it.each([
   expect(() => assertStrictRoamBundle(root)).toThrow(error);
 }, 5000);
 
+it.each([
+  ['import "@spider/context";', /@spider\/context/],
+  ['export { x } from "@spider/memory";', /@spider\/memory/],
+  ['import("fastembed");', /fastembed/],
+  ['//#region packages/context/src/index.ts\nconst indexSideEffect = 1;', /context\/src\/index/],
+  ['//#region packages/memory/src/embeddings/embedder.ts', /memory\/src\/embeddings/],
+  ['//#region node_modules/fastembed/dist/index.js', /fastembed/],
+])("rejects heavyweight CLI dependencies (%s)", (code, error) => {
+  const { root, directory } = strictRoamBundle();
+  const cli = join(directory, "cli-main.mjs");
+  appendFileSync(cli, '//#region packages/memory/src/tags.ts\n//#region packages/context/src/conversations/catch-up.ts\n');
+  expect(() => assertStrictRoamBundle(root)).not.toThrow();
+  appendFileSync(cli, `${code}\n`);
+  expect(() => assertStrictRoamBundle(root)).toThrow(error);
+}, 5000);
+
 it("the legacy roaming bundle still works only when the helper is optional", () => {
   const root = fixture(), directory = join(root, "dist/roam");
   mkdirSync(directory, { recursive: true });
@@ -346,7 +362,7 @@ it("workspace dependencies and lock metadata resolve the roaming package", () =>
   const workspace = JSON.parse(readFileSync("packages/roam/package.json", "utf8"));
   const host = JSON.parse(readFileSync("packages/host/package.json", "utf8"));
   const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
-  expect(workspace.dependencies).toEqual({ "@spider/db-core": "0.0.0", "@spider/herdr": "0.0.0", "@spider/intercom": "0.0.0", "@spider/memory": "0.0.0" });
+  expect(workspace.dependencies).toEqual({ "@spider/context": "0.0.0", "@spider/db-core": "0.0.0", "@spider/herdr": "0.0.0", "@spider/intercom": "0.0.0", "@spider/memory": "0.0.0" });
   expect(host.dependencies["@spider/roam"]).toBe("0.0.0");
   expect(lock.packages["node_modules/@spider/roam"]).toEqual({ resolved: "packages/roam", link: true });
   expect(lock.packages["packages/roam"]).toMatchObject({ name: "@spider/roam", version: "0.0.0", dependencies: workspace.dependencies });

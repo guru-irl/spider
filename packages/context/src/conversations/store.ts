@@ -35,6 +35,13 @@ export function releaseLease(db: Db, name: string, owner: string): void {
   db.withRetry(() => db.prepare("DELETE FROM conversation_lease WHERE name = ? AND owner = ?").run(name, owner));
 }
 
+export const CONVERSATION_FLOOR_SQL = `
+  SELECT 1 + max(
+    coalesce((SELECT max(seq) FROM conversation_messages), 0),
+    coalesce((SELECT max(rev) FROM conversation_sessions), 0)
+  ) AS floor
+`;
+
 export interface Batch {
   session: { id: string; startedAt: string };
   rows: ConversationRow[];
@@ -52,7 +59,7 @@ export function commitBatch(db: Db, batch: Batch): { inserted: number } | "confl
 
     db.prepare("DELETE FROM conversation_progress WHERE path = ? AND session_id != ?").run(progress.path, session.id);
     const counter = db.prepare("SELECT next_seq FROM conversation_meta WHERE id = 1").get() as { next_seq: number };
-    const floor = db.prepare("SELECT coalesce(max(seq), 0) + 1 AS floor FROM conversation_messages").get() as { floor: number };
+    const floor = db.prepare(CONVERSATION_FLOOR_SQL).get() as { floor: number };
     let next = Math.max(counter.next_seq, floor.floor);
     let inserted = 0;
     if (rows.length) {

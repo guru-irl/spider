@@ -43,6 +43,29 @@ function hasPreferredCopy(path: string, size: number, headerSha256: string): boo
   }
 }
 
+type SourceChecks = Pick<CatchUpOptions, "isMember" | "verifySource"> & { expectedSessionId?: string };
+
+function inspectSource(db: Db, file: string, source: ReturnType<typeof openSessionFile>, options: SourceChecks) {
+  const header = source.readHeader();
+  if (!header || options.expectedSessionId !== undefined && options.expectedSessionId !== header.id) return "header" as const;
+  if (!options.isMember(header.cwd)) return "not-member" as const;
+  const verify = options.verifySource && (() => options.verifySource!(header.id, source.stat()));
+  verify?.();
+  const saved = readProgress(db, header.id);
+  const headerSha256 = sha256(header.line);
+  if (saved && saved.path !== file && hasPreferredCopy(saved.path, source.size, headerSha256)) return "duplicate" as const;
+  return { header, headerSha256, saved, verify };
+}
+
+/** Find deterministic skips with a bounded header read, without opening a writer or scanning entries. */
+export function preflightCatchUpFile(db: Db, file: string, options: SourceChecks): "index" | "header" | "not-member" | "duplicate" {
+  const source = openSessionFile(file, true);
+  try {
+    const inspected = inspectSource(db, file, source, options);
+    return typeof inspected === "string" ? inspected : "index";
+  } finally { source.close(); }
+}
+
 export async function catchUpFile(db: Db, file: string, options: CatchUpOptions): Promise<CatchUpResult> {
   const { batchRows = MAX_BATCH_ROWS, signal, pause = setImmediate } = options;
   if (!Number.isSafeInteger(batchRows) || batchRows < 1) throw new RangeError("batchRows must be a positive integer");
@@ -54,19 +77,12 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
   try {
     retry: while (result.conflicts < MAX_CONFLICTS) {
       if (signal?.aborted) return cancelled();
-      const source = openSessionFile(file);
+      const source = openSessionFile(file, options.verifySource !== undefined);
       try {
-        const header = source.readHeader();
-        if (!header) return skipped("header");
-        if (!options.isMember(header.cwd)) return skipped("not-member");
-        const verify = options.verifySource && (() => options.verifySource!(header.id, source.stat()));
-        verify?.();
+        const inspected = inspectSource(db, file, source, options);
+        if (typeof inspected === "string") return skipped(inspected);
+        const { header, headerSha256, saved, verify } = inspected;
         const session = { id: header.id, startedAt: header.timestamp };
-        const headerSha256 = sha256(header.line);
-        const saved = readProgress(db, session.id);
-        if (saved && saved.path !== file && hasPreferredCopy(saved.path, source.size, headerSha256)) {
-          return skipped("duplicate");
-        }
         let expect = saved?.readBytes ?? null;
         const savedTail = saved && saved.headerSha256 === headerSha256 &&
           saved.readBytes >= header.end && saved.readBytes <= source.size

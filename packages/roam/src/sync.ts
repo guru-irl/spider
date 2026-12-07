@@ -38,8 +38,10 @@ export interface SyncPorts {
     source(home: Home, peer: Peer): Promise<MirrorSource>;
   };
   onPeerSync?(peer: Peer, results: readonly Outcome<ApplyReceipt>[]): void | Promise<void>;
+  /** Hub-local work runs once per periodic or manual cycle, even if there are no peers. */
+  onHubCycle?(): Promise<void>;
   /** Return true after making progress when another conversation page is due. */
-  onBackgroundFeed?(peer: Peer, continuing: boolean): Promise<boolean>;
+  onBackgroundFeed?(peer: Peer): Promise<boolean>;
 }
 export interface SyncAdapter extends SyncService {
   drain(): Promise<void>;
@@ -145,6 +147,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   const timers = new Map<string, () => void>();
   const feedTimers = new Map<string, () => void>();
   const feedWork = new Map<string, Promise<void>>();
+  const feedSlots = { active: 0, capacity: 1 };
+  let hubWork: Promise<void> | undefined;
+  let cancelHubCycle: (() => void) | undefined;
   const requested = new Set<string>();
   const backgroundSlots = { active: 0, capacity: Math.min(2, config.limits.peerConcurrency) };
   function record(id: string, action: string, result: JsonObject): void {
@@ -697,16 +702,30 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (current) void run(current).then(() => { if (running) queueFeed(current); }).catch(() => {});
     }));
   }
-  function queueFeed(peer: Peer, continuing = false): void {
+  function queueHubCycle(): void {
+    const work = ports.onHubCycle;
+    if (!work || hubWork || !config.enabled || config.role !== "hub") return;
+    hubWork = Promise.resolve().then(work).catch(() => { /* Index work is not store sync. */ })
+      .finally(() => { hubWork = undefined; });
+  }
+  function scheduleHubCycle(ms: number): void {
+    if (!ports.onHubCycle || cancelHubCycle) return;
+    cancelHubCycle = clock.later(ms, () => {
+      cancelHubCycle = undefined;
+      if (!running || !config.enabled) return;
+      queueHubCycle();
+      scheduleHubCycle(config.syncMs);
+    });
+  }
+  function queueFeed(peer: Peer): void {
     const background = ports.onBackgroundFeed, id = peer.machineId;
     if (!background || feedWork.has(id)) return;
     feedTimers.get(id)?.(); feedTimers.delete(id);
-    // Moves use their own admission and the existing transfer lease. Never
-    // hold the move's peer queue while hashing a returned transcript.
-    const job = queueSync(globalDb, () => background(peer, continuing), { background: backgroundSlots })
+    // Keep feed I/O out of the peer queue and the store-sync slots used by moves.
+    const job = queueSync(globalDb, () => background(peer), { background: feedSlots })
       .then(more => {
         if (more && running && config.enabled && config.peers.some(row => row.machineId === id)) {
-          feedTimers.set(id, clock.later(1_000, () => { feedTimers.delete(id); if (running) queueFeed(peer, true); }));
+          feedTimers.set(id, clock.later(1_000, () => { feedTimers.delete(id); if (running) queueFeed(peer); }));
         }
       }).catch(() => { /* A feed failure is not a store sync failure. */ })
       .finally(() => { feedWork.delete(id); });
@@ -759,6 +778,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     start() {
       if (!config.enabled || config.role !== "hub") return;
       running = true;
+      scheduleHubCycle(0);
       const peers = config.peers, roster = new Set(peers.map(peer => peer.machineId));
       for (const [machineId, cancel] of timers) if (!roster.has(machineId)) { cancel(); timers.delete(machineId); }
       for (const peer of peers) if (!timers.has(peer.machineId) && !inFlight.has(peer.machineId)) schedule(peer, 0);
@@ -773,13 +793,15 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     stop() {
       running = false;
       for (const queue of [timers, feedTimers]) { for (const cancel of queue.values()) cancel(); queue.clear(); }
+      cancelHubCycle?.(); cancelHubCycle = undefined;
       requested.clear();
     },
     async drain() {
-      while (inFlight.size || scopedInFlight.size || feedWork.size)
-        await Promise.allSettled([...inFlight.values(), ...scopedInFlight, ...feedWork.values()]);
+      while (inFlight.size || scopedInFlight.size || feedWork.size || hubWork)
+        await Promise.allSettled([...inFlight.values(), ...scopedInFlight, ...feedWork.values(), hubWork]);
     },
     async syncBackground(machine) {
+      queueHubCycle();
       const results = await service.sync(machine);
       if (config.enabled && config.role === "hub") for (const peer of config.peers) {
         if (machine === undefined || machine === peer.machineId) queueFeed(peer);

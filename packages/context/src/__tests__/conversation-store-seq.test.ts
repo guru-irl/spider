@@ -81,6 +81,21 @@ it("allocates messages and revisions above an imported session revision across r
   }
 });
 
+it("persists the imported revision floor when a batch inserts nothing", () => {
+  const { db, path, close } = fixture();
+  expect(commitBatch(db, batch([row("old", "original")], null, 1))).toEqual({ inserted: 1 });
+  db.prepare("INSERT INTO conversation_sessions (session_id, rev, started_at) VALUES (?, ?, ?)")
+    .run("imported-session", 50, session.startedAt);
+  expect(commitBatch(db, batch([row("old", "changed")], 1, 2))).toEqual({ inserted: 0 });
+  close();
+  const reopened = openDbAt(path, "repo");
+  try {
+    expect(reopened.prepare("SELECT next_seq FROM conversation_meta WHERE id = 1").get()).toEqual({ next_seq: 51 });
+  } finally {
+    reopened.close();
+  }
+});
+
 it("persists the raised floor when a batch only repeats an existing key", () => {
   const { db } = fixture();
   expect(commitBatch(db, batch([], null, 1))).toEqual({ inserted: 0 });

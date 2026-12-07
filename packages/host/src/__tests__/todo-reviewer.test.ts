@@ -6,11 +6,13 @@ import { openProject, paths, resolveProject, setGlobalDbPathForTests } from "@sp
 import { OrganismWorker, readLastDrainReport, type DrainReport } from "@spider/organism";
 import { addTodo, listTodos, toggleTodo } from "@spider/todo";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { parseTodoVerdict } from "../../../todo/src/review-verdict";
 import { HostOrganismRuntime } from "../organism-runtime";
 import { renderOrganismEntry } from "../render-result";
 import { controlConfig } from "../control";
 import spiderExtension from "../extension";
 import type { ToolResult } from "../result";
+import { todoReviewOptions } from "../todo-reviewer";
 import * as activation from "../roam/activation.js";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events";
 
@@ -20,7 +22,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-const candidateText = "Inspect the manifest\nbefore packaging";
+const candidateText = "Check the manifest\nbefore packaging.";
 const existingText = "Check the manifest before packaging";
 const duplicate = { verdict: "duplicate", session_id: "other", seq: 1, reason: "same task" };
 const add = { verdict: "add", reason: "new task" };
@@ -171,6 +173,23 @@ it("real_tool_uses_the_authenticated_reviewer", async () => {
   expect(listTodos(db, "other")).toEqual(before);
 });
 
+it("accepts the verdicts in the live reviewer's worked examples", async () => {
+  const { project } = fixture();
+  const modelRegistry = registry(async () => message(add));
+  const { reviewer } = todoReviewOptions(project, modelRegistry);
+  const proposal = { source: "tool", sessionId: "current", text: "Check the manifest" } as const;
+  await reviewer!(proposal, [], new AbortController().signal);
+  const prompt = modelRegistry.streamSimple.mock.calls[0][1].systemPrompt ?? "";
+  const examples = [...prompt.matchAll(/^Open (\S+) #(\d+): "([^\n]+)"\nProposal: "([^\n]+)"\nReply: (\{[^\n]+\})$/gm)];
+  expect(examples).toHaveLength(2);
+  for (const [, sessionId, seq, text, candidate, reply] of examples) {
+    const target = { id: 1, uuid: "example", sessionId, seq: Number(seq), text, updatedAt: null };
+    expect(parseTodoVerdict(reply, { ...proposal, text: candidate }, [target])).toMatchObject({
+      verdict: JSON.parse(reply).verdict, target,
+    });
+  }
+});
+
 it.each(["reviewer unavailable", "reviewer disabled"] as const)("stores the original text when %s", async reason => {
   const { db, project, mount } = fixture();
   const modelRegistry = reason === "reviewer disabled" ? registry(async () => message(add)) : undefined;
@@ -212,7 +231,7 @@ it("ownership_is_rechecked_at_commit", async () => {
 });
 
 const detail = "Run after the schema update.";
-const learnerCandidate = `${candidateText}. ${detail}`;
+const learnerCandidate = `${candidateText} ${detail}`;
 const digest = { memory: [], skills: [], todos: [{ text: learnerCandidate }] };
 const merge = { ...duplicate, verdict: "update", detail, reason: "Adds a prerequisite" };
 

@@ -17,7 +17,7 @@ it("resolve_the_exact_pair", () => {
   const expected = { verdict: "update", target: snapshots[1], detail, reason: "new prerequisite" };
   expect(parseTodoVerdict(JSON.stringify(update), learner, snapshots)).toEqual(expected);
   expect(parseTodoVerdict(`\n\`\`\`json\r\n${JSON.stringify(update)}\r\n\`\`\`\n`, learner, snapshots)).toEqual(expected);
-  expect(parseTodoVerdict(duplicate, learner, snapshots)).toEqual({
+  expect(parseTodoVerdict(duplicate, { ...learner, text: "Check the manifest." }, snapshots)).toEqual({
     verdict: "duplicate", target: snapshots[1], reason: "same work",
   });
   expect(() => parseTodoVerdict({ ...duplicate, session_id: "current", seq: 8 }, learner, snapshots)).toThrow();
@@ -67,7 +67,8 @@ it("updates_take_only_new_verbatim_detail", () => {
   expect(parseTodoVerdict({ ...update, detail: long }, longProposal, snapshots)).toMatchObject({ detail: long });
   expect(() => parseTodoVerdict({ ...update, detail: `${long}!` }, longProposal, snapshots)).toThrow();
   const alreadyPresent = [{ ...snapshots[1], text: "Check the manifest. Start\tafter the\nschema check." }];
-  expect(() => parseTodoVerdict(update, learner, alreadyPresent)).toThrow();
+  const repeated = { ...learner, text: `${alreadyPresent[0].text} ${detail}` };
+  expect(() => parseTodoVerdict(update, repeated, alreadyPresent)).toThrow();
 });
 
 it("accepts a paraphrase of the same task with a shared numbered reference", () => {
@@ -101,10 +102,45 @@ it("keeps identical work separate for different numbered references", () => {
   expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
 });
 
+it("rejects a weak wording match even with the same lead and numbered reference", () => {
+  const target = { ...snapshots[1], text: "Update parser guide index, diagrams, examples and glossary for PR #431" };
+  const proposal = { ...learner, text: "Update parser CLI flags, changelog and release notes for PR #431" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it("does not count a repeated opening word as two clues for a numbered match", () => {
+  const target = { ...snapshots[1], text: "Check check fixture state for PR #431" };
+  const proposal = { ...learner, text: "Check check fixture timing for PR #431" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it("keeps a longer proposal with new work even if its opening exactly matches a short target", () => {
+  const target = { ...snapshots[1], text: "Check Lab-3" };
+  const proposal = { ...learner, text: "Check Lab-3 ventilation before the equipment test" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it("does not drop new wording in an extension with a shared numbered reference", () => {
+  const target = { ...snapshots[1], text: "Check outage records for PR #431" };
+  const proposal = { ...learner, text: "Check outage records manually for PR #431" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it.each([
+  ["shared opening", "Fix flaky roam test", "Fix flaky herdr snapshot test", "herdr snapshot test"],
+  ["different task labels", "Dev X talk T1: rehearse slides", "Dev X talk T2: write speaker notes", "T2: write speaker notes"],
+  ["same label and room", "Workshop AV: test the projector in Room A", "Workshop AV: test the mixer in Room A", "test the mixer in Room A"],
+  ["detail inside the task", "Check the manifest", "Check the staging manifest", "staging"],
+])("requires the update to restate the whole target (%s)", (_name, text, candidate, detail) => {
+  const target = { ...snapshots[1], text };
+  const proposal = { ...learner, text: candidate };
+  expect(parseTodoVerdict({ ...update, detail }, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
 it("does not use the proposed update detail as evidence of a match", () => {
   const target = { ...snapshots[1], text: "Label the spare microphones" };
-  const detail = "Label the spare microphones with tape.";
-  const proposal = { ...learner, text: `Repair the audio mixer. ${detail}` };
+  const detail = "Label the spare microphones. Use tape.";
+  const proposal = { ...learner, text: `${detail} Repair the audio mixer.` };
   expect(parseTodoVerdict({ ...update, detail }, proposal, [target])).toMatchObject({ verdict: "add" });
 });
 

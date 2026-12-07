@@ -213,8 +213,22 @@ it.each([
   });
 
   const todo = { seq: 1, text: candidate, done: false };
-  expect(await propose(source, { reviewer }, candidate)).toEqual({ status: "added", sessionId: "current", todo });
+  expect(await propose(source, { reviewer }, candidate)).toEqual({ status: "added", sessionId: "current", todo, targetRejected: true });
   expect(listTodos(db, "current")).toEqual([todo]);
+  expect(listTodos(db, "other")).toEqual([{ seq: 1, text: existing, done: false }]);
+});
+
+it("adds a separate todo instead of appending to a target with the same opening", async () => {
+  const { db, propose } = fixture();
+  const existing = "Fix flaky roam test";
+  const candidate = "Fix flaky herdr snapshot test";
+  addTodo(db, "other", existing);
+  const reviewer = async () => ({
+    verdict: "update", session_id: "other", seq: 1, detail: "herdr snapshot test", reason: "same test",
+  });
+
+  expect(await propose("tool", { reviewer }, candidate)).toMatchObject({ status: "added" });
+  expect(listTodos(db, "current")).toEqual([{ seq: 1, text: candidate, done: false }]);
   expect(listTodos(db, "other")).toEqual([{ seq: 1, text: existing, done: false }]);
 });
 
@@ -230,7 +244,7 @@ it("keeps a learner proposal even if the unrelated target changes during review"
   call.reply.resolve({ verdict: "duplicate", session_id: "other", seq: 1, reason: "same hall" });
 
   const todo = { seq: 1, text: candidate, done: false };
-  expect(await operation).toEqual({ status: "added", sessionId: "current", todo });
+  expect(await operation).toEqual({ status: "added", sessionId: "current", todo, targetRejected: true });
   expect(listTodos(db, "current")).toEqual([todo]);
   expect(listTodos(db, "other")).toEqual([{ seq: 1, text: existing, done: true }]);
 });

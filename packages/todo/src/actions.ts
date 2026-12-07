@@ -103,7 +103,11 @@ export function makeTodo(deps?: TodoDeps) {
         const text = `${labels[status]}: ${todo.text}`;
         return {
           text, display: text,
-          details: { ...todo, status, session, current, ...(status === "review_skipped" ? { reviewSkipped: outcome.reviewSkipped } : {}) },
+          details: {
+            ...todo, status, session, current,
+            ...(status === "review_skipped" ? { reviewSkipped: outcome.reviewSkipped } : {}),
+            ...("targetRejected" in outcome ? { targetRejected: outcome.targetRejected } : {}),
+          },
         };
       }
       case "toggle":

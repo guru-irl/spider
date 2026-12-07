@@ -71,7 +71,7 @@ describe("applyDigest (fail-closed + budget)", () => {
     const original = "Check the manifest";
     const other = "Validate the manifest schema";
     const detail = "Run after the schema rolls out.";
-    const paraphrase = "Check the manifest for errors";
+    const restatement = "Check the manifest.";
     const update = `Validate the manifest schema. ${detail}`;
     const progress = "The manifest is now checked";
     const malformed = "Add a test for the manifest reader";
@@ -84,7 +84,7 @@ describe("applyDigest (fail-closed + budget)", () => {
       reviewed.push(request.text);
       expect(entries.some(r => r.text === followup)).toBe(false);
       switch (request.text) {
-        case paraphrase: return { verdict: "duplicate", session_id: "s1", seq: 1, reason: "Same check" };
+        case restatement: return { verdict: "duplicate", session_id: "s1", seq: 1, reason: "Same check" };
         case update: return { verdict: "update", session_id: "s2", seq: 1, detail, reason: "Adds a prerequisite" };
         case progress: return { verdict: "not_actionable", reason: "Progress only" };
         case malformed: return "not JSON";
@@ -93,9 +93,9 @@ describe("applyDigest (fail-closed + budget)", () => {
     };
     const budget = { max: 0, used: 0 };
     const summary = await applyDigest({ ...deps(repoDb, db), todoReview: { reviewer } },
-      digest(`  ${original}  `, paraphrase, update, progress, malformed, followup, followup), budget);
+      digest(`  ${original}  `, restatement, update, progress, malformed, followup, followup), budget);
     expect(summary).toMatchObject({ todosAdded: 1, todosUpdated: 1, rejected: 4, dropped: 1, todoReviewDropped: 1 });
-    expect(reviewed).toEqual([paraphrase, update, progress, malformed, followup]);
+    expect(reviewed).toEqual([restatement, update, progress, malformed, followup]);
     expect(budget.used).toBe(0);
     expect(listTodos(db, "s1")).toEqual([
       expect.objectContaining({ seq: 1, text: original, done: false }),
@@ -113,7 +113,7 @@ describe("applyDigest (fail-closed + budget)", () => {
     addTodo(db, "s2", original);
     const summary = await applyDigest({ ...deps(repoDb, db), todoReview: {
       reviewer: async () => ({ verdict: "update", session_id: "s2", seq: 1, detail, reason: "Adds a detail" }),
-    } }, digest(`Inspect manifest. ${detail}`), { max: 0, used: 0 });
+    } }, digest(`${original}. ${detail}`), { max: 0, used: 0 });
     expect(summary).toMatchObject({ todosAdded: 0, rejected: 1, dropped: 0 });
     expect(summary.todosUpdated ?? 0).toBe(0);
     expect(listTodos(db, "s1")).toEqual([]);

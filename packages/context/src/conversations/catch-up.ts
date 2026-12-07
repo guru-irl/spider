@@ -1,4 +1,5 @@
 import { setImmediate } from "node:timers/promises";
+import type { BigIntStats } from "node:fs";
 import { type Db } from "@spider/db-core";
 import { entryRows, type ConversationRow } from "./rows.js";
 import { openSessionFile, parseSessionLine, SessionReadError, sha256, TAIL_BYTES, type LineOptions } from "./session-file.js";
@@ -12,6 +13,8 @@ const FIRST_WORDS = 60;
 
 export interface CatchUpOptions extends LineOptions {
   isMember(cwd: string): boolean;
+  /** Optional proof for a stopped-return file. Throw if this exact source is no longer safe to index. */
+  verifySource?(sessionId: string, stat: BigIntStats): void;
   batchRows?: number;
   signal?: AbortSignal;
   pause?(): Promise<void>;
@@ -56,6 +59,8 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
         const header = source.readHeader();
         if (!header) return skipped("header");
         if (!options.isMember(header.cwd)) return skipped("not-member");
+        const verify = options.verifySource && (() => options.verifySource!(header.id, source.stat()));
+        verify?.();
         const session = { id: header.id, startedAt: header.timestamp };
         const headerSha256 = sha256(header.line);
         const saved = readProgress(db, session.id);
@@ -82,6 +87,7 @@ export async function catchUpFile(db: Db, file: string, options: CatchUpOptions)
         let badLines = 0;
         let checkpointChanged = saved?.path !== file || rewritten;
         const flush = (at: typeof checkpoint): boolean => {
+          verify?.();
           const firstWords = cutText(rows.find(row => row.kind === "user")?.text ?? "", FIRST_WORDS) || undefined;
           const committed = commitBatch(db, {
             session, rows, name, firstWords, expect,

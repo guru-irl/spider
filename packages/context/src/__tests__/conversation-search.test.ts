@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { openDbAt, paths, type Db } from "@spider/db-core";
+import { beginConversationFeed } from "@spider/db-core/roam/conversation-feed";
 import { seedConversation } from "./helpers/conversations";
 import { ContentStore } from "../content-store";
 import { conversationHits, readAround } from "../conversations/search";
@@ -123,6 +124,24 @@ describe("conversation search", () => {
       expect(hits("cobalt violet", 7, "target")).toEqual(["cobalt violet old", "violet latest", "cobalt newer"]);
     });
 
+    it.each([undefined, "target"])("orders received hits by canonical sequence, not local ID (session %s)", sessionId => {
+      setup(0);
+      seed("target", ["cobalt violet oldest", "cobalt middle", "violet newer", "cobalt violet newest"]);
+      const db = fixture.repoDb;
+      db.exec(`UPDATE conversation_messages SET id = -id;
+        UPDATE conversation_messages SET id = 5 + id;
+        INSERT INTO conversation_fts(conversation_fts) VALUES('rebuild');`);
+      expect(hits("cobalt violet", 2, sessionId)).toEqual([
+        "cobalt violet newest", "cobalt violet oldest", "violet newer",
+      ]);
+      expect(hits("cobalt", 2, sessionId)).toEqual([
+        "cobalt violet newest", "cobalt middle", "cobalt violet oldest",
+      ]);
+      expect(readAround(db, "conv:target:4", 3).details.map(row => row.id)).toEqual([
+        "conv:target:3", "conv:target:4", "conv:target:5",
+      ]);
+    });
+
     it("fills with recent matches when the only all-word hit is outside the search window", () => {
       setup(0);
       seed("target", ["cobalt violet old", "cobalt first", "violet first", "cobalt earlier", "violet earlier", "cobalt new", "violet latest"]);
@@ -220,6 +239,26 @@ describe("conversation search", () => {
   it("says when nothing is stored", async () => {
     setup(0);
     expect((await runSearch({ query: "x", kinds: ["conversation"] }, actionCtx())).text).toBe("No conversations stored for this repository yet.");
+  });
+
+  it("reports a syncing conversation index and keeps available rows", async () => {
+    setup(0);
+    const db = fixture.repoDb;
+    const targetStream = db.prepare("SELECT stream_id FROM roam_meta WHERE id=1").pluck().get() as string;
+    beginConversationFeed(db, { sourceStream: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", targetStream,
+      generation: "b".repeat(32), scope: "moved", head: 10 });
+    const args = { query: "needle", kinds: ["conversation"] };
+    const empty = await runSearch(args, actionCtx());
+    expect(empty.text).toMatch(/conversation index is still syncing/i);
+    expect(empty.text).not.toContain("No conversations stored");
+    seedConversation(db, { sessionId: "moved", startedAt: date, messages: [
+      { entryAt: date, entryId: "partial", part: 0, kind: "user", text: "needle from the shared prefix" },
+    ] });
+    const partial = runSessionSearch({ ...args, session: "moved" }, undefined, fixture.db, db);
+    expect(partial.details).toMatchObject([{ kind: "conversation", snippet: "needle from the shared prefix" }]);
+    expect(partial.text).toMatch(/still syncing/i);
+    expect((await runSearch({ ...args, kinds: ["memory"] }, actionCtx())).text).not.toMatch(/still syncing/i);
+    expect((await runSearch({ ...args, session: "not-moved" }, actionCtx())).text).not.toMatch(/still syncing/i);
   });
 
   it("finds a session that exists only in stored conversations", () => {

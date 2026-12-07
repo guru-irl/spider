@@ -2,6 +2,7 @@ import type { Db } from "@spider/db-core";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { StoreProofError } from "@spider/db-core/roam/store-links";
+import { conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
 import { searchSession, unifiedSearch, type SearchResultRow } from "../search";
 import { conversationHits, DEFAULT_CONVERSATION_HITS, readAround } from "../conversations/search";
 
@@ -18,6 +19,19 @@ interface SearchResult { text: string; details: SearchResultRow[] }
 interface SessionSearchResult extends SearchResult { unavailable?: true; notice?: string }
 
 const hasAround = (around: unknown): around is string => typeof around === "string" && around.length > 0;
+
+function conversationNotice(repo: Db | undefined, sessionId?: string): string | undefined {
+  try {
+    const position = conversationFeedPosition(repo, sessionId);
+    if (!position) return;
+    if (position.collision !== null) return "Conversation index is still syncing. A row conflict needs repair; see spider roam status.";
+    if (position.cursor < position.head) return "Conversation index is still syncing.";
+  } catch { /* Coverage is optional; keep any available search results. */ }
+}
+
+function withNotice(result: SearchResult, notice: string | undefined): SearchResult {
+  return notice ? { ...result, text: `${result.text}\n${notice}` } : result;
+}
 
 export function callerRunScope(args: Record<string, unknown>): "only" | "mixed" | undefined {
   if (args.session !== undefined || hasAround(args.around) || !Array.isArray(args.kinds) || !args.kinds.includes("run")) return;
@@ -54,18 +68,18 @@ export function runSessionSearch(args: any, globalDb: Db | undefined, worktreeDb
   try {
     const kinds = args.kinds as string[] | undefined;
     const limit = Number.isSafeInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 100) : 10;
-    const conversations = !kinds || kinds.includes("conversation")
-      ? conversationHits(typeof repoDb === "function" ? repoDb() : repoDb, { query: String(args.query ?? ""), limit: kinds ? limit : DEFAULT_CONVERSATION_HITS, sessionId })
-      : [];
+    const repo = !kinds || kinds.includes("conversation") ? (typeof repoDb === "function" ? repoDb() : repoDb) : undefined;
+    const feedNotice = conversationNotice(repo, sessionId);
+    const conversations = repo ? conversationHits(repo, { query: String(args.query ?? ""), limit: kinds ? limit : DEFAULT_CONVERSATION_HITS, sessionId }) : [];
     const found = db && (replica || db.prepare(`SELECT 1 FROM sessions WHERE id=?
       UNION ALL SELECT 1 FROM todos WHERE session_id=? UNION ALL SELECT 1 FROM runs WHERE session_id=?
       UNION ALL SELECT 1 FROM run_events WHERE session_id=? LIMIT 1`).get(sessionId, sessionId, sessionId, sessionId));
-    if (!db || !found) return conversations.length ? renderRows(conversations) : { text: "session not found", details: [] };
+    if (!db || !found) return conversations.length ? withNotice(renderRows(conversations), feedNotice) : { text: feedNotice ?? "session not found", details: [] };
     const machineDb = replica ? globalDb! : db;
     const localMachineId = hasTable(machineDb, "roam_meta")
       ? (machineDb.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id: string } | undefined)?.machine_id : undefined;
-    const result = renderRows([...searchSession(db, sessionId, { query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, localMachineId }), ...conversations]);
-    return notice ? { ...result, text: `${result.text}\n${notice}`, notice } : result;
+    const result = withNotice(renderRows([...searchSession(db, sessionId, { query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, localMachineId }), ...conversations]), feedNotice);
+    return notice ? { ...withNotice(result, notice), notice } : result;
   } finally { replica?.close(); }
 }
 
@@ -76,16 +90,16 @@ export async function runSearch(args: any, ctx: SearchActionCtx): Promise<Search
   const callerRuns = runScope ? ctx.callerRuns : undefined;
   if (runScope && !callerRuns) throw new Error("Caller run search requires host-provided history");
   if (runScope === "only" && callerRuns) return callerRuns;
+  const feedNotice = ctx.conversations !== false && (!args.kinds || args.kinds.includes("conversation")) ? conversationNotice(ctx.repoDb) : undefined;
   if (args.kinds?.length === 1 && args.kinds[0] === "conversation" && ctx.conversations !== false) {
     const hasMessages = ctx.repoDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_messages'").get()
       && ctx.repoDb.prepare("SELECT 1 FROM conversation_messages LIMIT 1").get();
-    if (!hasMessages) return { text: "No conversations stored for this repository yet.", details: [] };
+    if (!hasMessages) return { text: feedNotice ?? "No conversations stored for this repository yet.", details: [] };
   }
-  const result = renderRows(await unifiedSearch({ worktreeDb: ctx.db, repoDb: ctx.repoDb }, {
+  const result = withNotice(renderRows(await unifiedSearch({ worktreeDb: ctx.db, repoDb: ctx.repoDb }, {
     query: String(args.query ?? ""), limit: args.limit, kinds: args.kinds, conversations: ctx.conversations, callerRuns: callerRuns?.details,
-  }));
-  const notice = callerRuns?.unavailable ? callerRuns.text : callerRuns?.notice;
-  return notice ? { ...result, text: `${result.text}\n${notice}` } : result;
+  })), feedNotice);
+  return withNotice(result, callerRuns?.unavailable ? callerRuns.text : callerRuns?.notice);
 }
 
 export function registerSearchAction(

@@ -3,7 +3,8 @@ import { closeSync, constants, createReadStream, createWriteStream, openSync, st
 import { dirname, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { createGunzip, createGzip } from "node:zlib";
+import { createGunzip, createGzip, gunzipSync, gzipSync } from "node:zlib";
+import { CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed";
 import type { Db } from "@spider/db-core";
 import { InvalidBulkPayload, type RawBulkFile } from "@spider/db-core/roam/bulk-codec";
 import { openPrivateBatch } from "@spider/db-core/roam/codec";
@@ -11,7 +12,24 @@ import { exportBatch, exportBulkRows } from "@spider/db-core/roam/export";
 import type { ExportPolicy } from "@spider/db-core/roam/types";
 import { BULK_MAX_RATIO, bulkExportSpace, bulkOffer, bulkStagingCap, bulkWireLimit, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
 import type { ArtifactManifest, Limits } from "./contracts";
-import { acquireTransferLease, CorruptStagedArtifactError, syncStagingDirectory, type StagingStore } from "./staging";
+import { acquireTransferLease, CorruptStagedArtifactError, hash, readPrivate, syncStagingDirectory, type StagingStore } from "./staging";
+
+export function encodeConversationArtifact(raw: Buffer): Buffer {
+  if (raw.length < 1 || raw.length > CONVERSATION_PAGE_BYTES) throw new InvalidBulkPayload("Invalid conversation page size");
+  const wire = gzipSync(raw, { level: 1 });
+  if (wire.length > CONVERSATION_WIRE_BYTES) throw new InvalidBulkPayload("Conversation artifact exceeds its wire limit");
+  return wire;
+}
+
+export function readConversationArtifact(file: string, proof: { byteLength: number; sha256: string; rawBytes: number; rawSha256: string }): Buffer {
+  const wire = readPrivate(file, CONVERSATION_WIRE_BYTES);
+  if (wire.length !== proof.byteLength || hash(wire) !== proof.sha256) throw new InvalidBulkPayload("Conversation artifact digest or length does not match");
+  if (!Number.isSafeInteger(proof.rawBytes) || proof.rawBytes < 1 || proof.rawBytes > CONVERSATION_PAGE_BYTES)
+    throw new InvalidBulkPayload("Invalid conversation page size");
+  const raw = gunzipSync(wire, { maxOutputLength: proof.rawBytes });
+  if (raw.length !== proof.rawBytes || hash(raw) !== proof.rawSha256) throw new InvalidBulkPayload("Conversation page digest or length does not match");
+  return raw;
+}
 
 export function bulkApplyLease(root: string, sender: string, limits: Limits, movePriority = false): <T>(merge: () => T) => T {
   return <T>(merge: () => T): T => {

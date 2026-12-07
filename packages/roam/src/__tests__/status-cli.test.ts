@@ -89,6 +89,35 @@ it("reports real cached status and leaves stores, sidecars, journal and config u
   } finally { project.close(); global.close(); }
 }, 5000);
 
+it("shows cached conversation coverage and the blocked sequence range without opening a repo", async () => {
+  const root = fixture(); configure(root);
+  const db = openDb(join(root, "spider.db"));
+  try {
+    migrate(db, "global", { machineId: HUB, globalRoot: root });
+    const observed = { machineId: BOX, epoch: 3, moveId: "v0-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", storeKey: "repo:fixture-repo",
+      targetStream: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" };
+    for (const scope of ["partial", "caught-up", "not-offered", "outdated"]) {
+      db.prepare(`INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination)
+        VALUES (?,?,?,?,100,'stopped',NULL)`).run(scope, BOX, scope === "outdated" ? 4 : 3, observed.moveId);
+      if (scope !== "not-offered") writeLocal(db, "conversation-feed-coverage", scope, { ...observed, scope,
+        position: scope === "partial" ? { cursor: 3, head: 8, collision: { seq: 5, through: 6 } } : { cursor: 3, head: 3, collision: null } });
+    }
+  } finally { db.close(); }
+  const before = snapshot(root), out: string[] = [], err: string[] = [];
+  const io = { out: (text: string) => out.push(text), err: (text: string) => err.push(text) };
+  expect(await main(["roam", "status", "partial", "--json"], io)).toBe(0);
+  expect(JSON.parse(out.join("")).conversationFeeds).toEqual([{ sessionId: "partial", state: "syncing", position: { cursor: 3, head: 8, collision: { seq: 5, through: 6 } } }]);
+  out.length = 0;
+  expect(await main(["roam", "status"], io)).toBe(0);
+  const text = out.join("");
+  expect(text).toContain("Conversation index partial: syncing (conflict at sequence 5; blocked range 4–6).");
+  expect(text).toContain("Conversation index caught-up: ready.");
+  expect(text).toContain("Conversation index not-offered: not shared.");
+  expect(text).toContain("Conversation index outdated: not shared.");
+  expect(err).toEqual([]);
+  expect(snapshot(root)).toEqual(before);
+});
+
 it("recognizes a historical provision before a writable journal open repairs it", async () => {
   const root = fixture(); configure(root);
   const db = openDb(join(root, "spider.db"));

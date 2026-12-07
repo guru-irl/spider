@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fchmodSync, fsyncSync, fstatSync, linkSync, lstatSync, openSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
+import { open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { Home, Probe, Segment } from "@spider/db-core/roam/types";
 import type { Journal, Limits, SessionManifest } from "./contracts";
@@ -723,6 +724,43 @@ function arrivalNote(input: ArrivalNoteInput): { id: string; bytes: Buffer } {
 /** The leaf is part of the serialized entry and must be included in pre-commit budgeting. */
 export function arrivalNoteBytes(input: ArrivalNoteInput): number {
   return arrivalNote(input).bytes.length;
+}
+
+export function sameTranscriptStat(a: BigIntStats, b: BigIntStats): boolean {
+  return a.isFile() && b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs;
+}
+
+/** Prove the finalized stopped bytes, without acquiring a move or launch lock. */
+export async function verifyStoppedArrivalTranscript(input: ArrivalNoteTarget, limits: Limits): Promise<BigIntStats> {
+  const { manifest, file } = input;
+  const note = arrivalNote({ ...input, leaf: manifest.leaf }).bytes;
+  const size = manifest.size + note.length;
+  if (!Number.isSafeInteger(size) || manifest.size < 1 || size > limits.sessionBytes || !isAbsolute(file) || resolve(file) !== file)
+    throw new Error("Invalid stopped arrival size or path");
+  const dir = openArrivalDirectory(dirname(file));
+  try {
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await handle.stat({ bigint: true });
+      if (before.size !== BigInt(size) || before.nlink !== 1n || process.platform !== "win32" &&
+          (before.mode & 0o7777n) !== 0o600n || !arrivalRegular(file) || !sameTranscriptStat(before, lstatSync(file, { bigint: true })))
+        throw new Error("The stopped arrival is not the expected private file");
+      const digest = createHash("sha256"), buffer = Buffer.allocUnsafe(256 * 1024);
+      for (let at = 0; at < manifest.size;) {
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, manifest.size - at), at);
+        if (!bytesRead) throw new Error("Stopped arrival was truncated");
+        digest.update(buffer.subarray(0, bytesRead));
+        at += bytesRead;
+      }
+      const tail = Buffer.allocUnsafe(note.length);
+      const { bytesRead } = await handle.read(tail, 0, tail.length, manifest.size);
+      checkArrivalDirectory(dirname(file), dir);
+      if (digest.digest("hex") !== manifest.sha256 || bytesRead !== note.length || !note.equals(tail) ||
+          !sameTranscriptStat(before, lstatSync(file, { bigint: true }))) throw new Error("Stopped arrival bytes changed");
+      return before;
+    } finally { await handle.close(); }
+  } finally { closeSync(dir); }
 }
 
 /** Open an existing directory without creating a missing path or accepting symlinks. */

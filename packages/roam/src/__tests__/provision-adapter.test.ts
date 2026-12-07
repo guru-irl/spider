@@ -167,10 +167,49 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 
 function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: { stage: "global" | "release"; file: string; fail: boolean }, piVersion = "1.2.0") {
   const log = join(f.root, "npm-calls");
-  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log(${JSON.stringify(piVersion)});\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,'fixture',{mode:0o600});}}\n`;
+  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log(${JSON.stringify(piVersion)});\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ['dist/extension.js','dist/extension.js.ready','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,file==='dist/extension.js'||file==='dist/extension.js.ready'?${JSON.stringify('// SPIDER_BUILD_ID=abcdef1@2026-01-01T00:00:00.000Z v1.2.3\n')}: 'fixture',{mode:0o600});}}\n`;
   writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
   return log;
 }
+
+const releaseBuildHeader = "// SPIDER_BUILD_ID=abcdef1@2026-01-01T00:00:00.000Z v1.2.3\n";
+
+it("reuses a published release without rewriting its files", async () => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  const bundle = join(f.releaseRoot, "dist/extension.js"), before = lstatSync(bundle);
+  const next = create!({ ...f.options, operationId: "op-2" });
+  await expect(next.installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  const after = lstatSync(bundle);
+  expect([after.ino, after.mtimeMs, after.ctimeMs]).toEqual([before.ino, before.mtimeMs, before.ctimeMs]);
+  const commands = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).args as string[]);
+  expect(commands.filter(args => !args.includes("--global"))).toHaveLength(1);
+});
+
+it("refuses a mismatched published release without touching it", async () => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  const bundle = join(f.releaseRoot, "dist/extension.js"), ready = bundle + ".ready";
+  writeFileSync(ready, "mismatched\n");
+  const before = [readFileSync(bundle), readFileSync(ready), lstatSync(bundle).ctimeMs];
+  const next = create!({ ...f.options, operationId: "op-2" });
+  await expect(next.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "published-release-mismatch" });
+  expect([readFileSync(bundle), readFileSync(ready), lstatSync(bundle).ctimeMs]).toEqual(before);
+  const commands = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).args as string[]);
+  expect(commands.filter(args => !args.includes("--global"))).toHaveLength(1);
+});
+
+it("completes an unpublished partial release and reuses it on the next attempt", async () => {
+  const f = fixture(), stderr = join(f.root, "npm-error"), log = releaseNpm(f, false, { stage: "release", file: stderr, fail: true });
+  writeFileSync(stderr, "npm ERR! code E404\n");
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
+  releaseNpm(f);
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  await expect(create!({ ...f.options, operationId: "op-3" }).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  const commands = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).args as string[]);
+  expect(commands.filter(args => !args.includes("--global"))).toHaveLength(2);
+  expect(readFileSync(join(f.releaseRoot, "dist/extension.js.ready"), "utf8")).toBe(releaseBuildHeader);
+});
 
 it.each([
   { name: "enrollment process", running: 1, enabled: false, override: false, same: false, refused: true },
@@ -342,7 +381,7 @@ if(args.includes('--global')) {
 } else {
   const root=path.join(prefix,'node_modules/@guru-irl/spider');
   write(path.join(root,'package.json'),JSON.stringify({name:'@guru-irl/spider',version:'0.1.0'}));
-  for(const name of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']) write(path.join(root,name),'fixture');
+  for(const name of ['dist/extension.js','dist/extension.js.ready','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']) write(path.join(root,name),name==='dist/extension.js'||name==='dist/extension.js.ready'?${JSON.stringify('// SPIDER_BUILD_ID=abcdef1@2026-01-01T00:00:00.000Z v1.2.3\n')}: 'fixture');
 }\n`;
   writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
   return log;

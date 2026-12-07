@@ -1000,9 +1000,11 @@ it("live hub resolves the first peer without restarting its listener", async () 
   try {
     await expect(client.sync({ machineId: box })).resolves.toMatchObject({ code: 2, reason: "machine-not-enrolled" });
     expect(calls).toEqual([]);
+    // The local index runs even without peers. Enrollment must add just one peer sync.
+    const alreadyScheduled = new Set(ticks.keys());
     writeConfig({ ...config, peers: [peer] });
     tickConfig(); tickConfig();
-    expect([...ticks.values()].filter(ms => ms === 0)).toEqual([0]);
+    expect([...ticks].filter(([fn, ms]) => !alreadyScheduled.has(fn) && ms === 0)).toHaveLength(1);
     await expect(client.sync({ machineId: box })).resolves.toMatchObject({ reason: "Synchronization needs attention" });
     expect(calls).toEqual(["identity", "stores"]);
     expect(lstatSync(listener).ino).toBe(inode);

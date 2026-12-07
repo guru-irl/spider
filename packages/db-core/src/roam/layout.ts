@@ -1,6 +1,7 @@
 import type { Db } from "../db";
+import { isSessionRowEntity, SESSION_ROW_ENTITIES, SESSION_ROW_KEYS, sessionRowKeyIndex } from "../session-row-keys";
 import { DESCRIPTORS } from "./descriptors";
-import { GENERATED_TRIGGERS } from "./generated";
+import { GENERATED_SESSION_ROW_TRIGGERS, GENERATED_TRIGGERS, type GeneratedTrigger } from "./generated";
 import { isRoamUuid, storeScope } from "./codec";
 import { FENCE_MACHINE, FENCE_STREAM } from "./apply";
 import type { MachineId, Scope, StoreKey } from "./types";
@@ -31,6 +32,10 @@ const LOCAL_COLUMNS: Record<Scope, Record<string, readonly string[]>> = {
     roam_seed_progress: ["session_id", "entity", "last_key", "complete"],
   },
 };
+
+const SESSION_ROW_LOCAL_COLUMNS = {
+  decisions: ["seen_revision"], status_reports: [], status_pull_requests: ["title", "state", "last_attempt", "rate_limited"],
+} as const;
 
 const PRIMARY_KEYS: Record<string, readonly string[]> = {
   roam_meta: ["id"], roam_changes: ["seq"], roam_versions: ["entity", "row_key"],
@@ -65,12 +70,13 @@ interface IndexColumn { name: string | null; coll: string; desc: number }
 interface Trigger { name: string; sql: string; tbl_name: string }
 
 function columns(db: Db, table: string, required: readonly string[]): void {
-  const actual = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string; pk: number }>;
+  const pragma = isSessionRowEntity(table) ? "table_xinfo" : "table_info";
+  const actual = db.prepare(`PRAGMA ${pragma}(${table})`).all() as Array<{ name: string; pk: number }>;
   const names = new Set(actual.map(column => column.name));
   for (const column of required) {
     if (!names.has(column)) throw new Error(`Missing core data column ${table}.${column}`);
   }
-  const expectedKey = PRIMARY_KEYS[table];
+  const expectedKey = isSessionRowEntity(table) ? ["session_id", SESSION_ROW_KEYS[table]] : PRIMARY_KEYS[table];
   if (expectedKey) {
     const key = actual.filter(column => column.pk > 0).sort((a, b) => a.pk - b.pk).map(column => column.name);
     if (key.length !== expectedKey.length || key.some((name, i) => name !== expectedKey[i])) {
@@ -109,6 +115,18 @@ function requireIndex(db: Db, table: string, name: string, expected: readonly st
   if (!indexPresent(db, table, name, expected)) throw new Error(`Missing core index ${name}`);
 }
 
+function triggerSql(trigger: GeneratedTrigger): readonly [string, string] {
+  return [trigger.name, trigger.sql.trim().replace(/;$/, "")];
+}
+const OPTIONAL_SESSION_ROW_SQL = new Map(GENERATED_SESSION_ROW_TRIGGERS.map(triggerSql));
+
+/** The exact installed group is the activation marker, not a separate flag. */
+export function sessionRowsActive(db: Db): boolean {
+  const actual = db.prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger'
+    AND tbl_name IN (${SESSION_ROW_ENTITIES.map(() => "?").join(", ")})`).all(...SESSION_ROW_ENTITIES) as Trigger[];
+  return actual.length === OPTIONAL_SESSION_ROW_SQL.size && actual.every(trigger => OPTIONAL_SESSION_ROW_SQL.get(trigger.name) === trigger.sql);
+}
+
 type LayoutStatus = { captureSafe: boolean; diagnostic: string | null };
 
 /** Validate replicated data on open without repairing indexes or triggers. */
@@ -118,7 +136,7 @@ export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): Layo
   for (const [table, required] of Object.entries(COMMON_COLUMNS)) columns(db, table, required);
   for (const [table, required] of Object.entries(LOCAL_COLUMNS[scope])) columns(db, table, required);
   for (const descriptor of Object.values(DESCRIPTORS)) {
-    if (descriptor.scope === scope) columns(db, descriptor.table, descriptor.columns);
+    if (descriptor.scope === scope && !isSessionRowEntity(descriptor.table)) columns(db, descriptor.table, descriptor.columns);
   }
   for (const [table, key] of [...COMMON_UNIQUE, ...LOCAL_UNIQUE[scope]]) requireUnique(db, table, key);
   const rows = db.prepare("SELECT id, machine_id, stream_id, store_key, hlc_ms, hlc_count, capture_enabled, importing, roamable, problem FROM roam_meta").all() as Meta[];
@@ -142,11 +160,21 @@ export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): Layo
   }
 
   const actual = db.prepare("SELECT name, sql, tbl_name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as Trigger[];
-  const expected = new Map(GENERATED_TRIGGERS[scope].map(trigger => [trigger.name, trigger.sql.trim().replace(/;$/, "")]));
+  const expected = new Map(GENERATED_TRIGGERS[scope].map(triggerSql));
   const found = new Map(actual.map(trigger => [trigger.name, trigger.sql]));
+  const hasSessionRows = scope === "worktree" && [...OPTIONAL_SESSION_ROW_SQL.keys()].some(name => found.has(name));
+  if (hasSessionRows) for (const [name, sql] of OPTIONAL_SESSION_ROW_SQL) expected.set(name, sql);
   const drift = new Set<string>();
   for (const [name, sql] of expected) if (found.get(name) !== sql) drift.add(name);
   for (const { name } of actual) if (!expected.has(name)) drift.add(name);
+  // Read-only inspections may precede the additive migration on an inactive store.
+  if (hasSessionRows && drift.size === 0) {
+    for (const entity of SESSION_ROW_ENTITIES) {
+      const descriptor = DESCRIPTORS[entity];
+      columns(db, entity, [...descriptor.columns, ...SESSION_ROW_LOCAL_COLUMNS[entity]]);
+      requireIndex(db, entity, sessionRowKeyIndex(entity), [descriptor.key]);
+    }
+  }
   let diagnostic = meta.problem;
   let needsWrite = false;
   if (drift.size > 0) {

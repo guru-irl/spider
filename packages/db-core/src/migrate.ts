@@ -1,6 +1,7 @@
 import { backupBeforeMigration, type Db } from "./db";
 import { paths } from "./paths";
 import { CONVERSATIONS_SCHEMA, DECISIONS_SCHEMA, GLOBAL_SCHEMA, REPO_SCHEMA, WORKTREE_SCHEMA } from "./schema";
+import { SESSION_ROW_ENTITIES, SESSION_ROW_KEY_COLUMN, sessionRowKeyColumn, sessionRowKeyIndex, type SessionRowEntity } from "./session-row-keys";
 import { loadMachineIdentity } from "./roam/machine";
 import { indexPresent, validateRoamLayout } from "./roam/layout";
 import { GENERATED_TRIGGERS } from "./roam/generated";
@@ -199,6 +200,27 @@ function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree", abort
   }
 }
 
+function hasSessionRowKey(db: Db, entity: SessionRowEntity): boolean {
+  const column = db.prepare('SELECT type, hidden, "notnull" FROM pragma_table_xinfo(?) WHERE name = ?')
+    .get(entity, SESSION_ROW_KEY_COLUMN) as { type: string; hidden: number; notnull: number } | undefined;
+  if (!column) return false;
+  if (column.type !== "TEXT" || column.hidden !== 2 || column.notnull !== 1)
+    throw new Error(`Invalid roaming key column ${entity}.${SESSION_ROW_KEY_COLUMN}`);
+  return true;
+}
+
+const DECISION_SCHEMA_OBJECTS = [...SESSION_ROW_ENTITIES, ...SESSION_ROW_ENTITIES.map(sessionRowKeyIndex), "idx_decisions_session_answer_seq"];
+
+function ensureDecisionsSchema(db: Db): void {
+  db.exec(DECISIONS_SCHEMA);
+  for (const entity of SESSION_ROW_ENTITIES) {
+    // Adding a VIRTUAL column gives existing and new rows the same key without
+    // rewriting the row or preventing an older writer from inserting it.
+    if (!hasSessionRowKey(db, entity)) db.exec(`ALTER TABLE ${entity} ADD COLUMN ${sessionRowKeyColumn(entity)}`);
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${sessionRowKeyIndex(entity)} ON ${entity}(${SESSION_ROW_KEY_COLUMN})`);
+  }
+}
+
 export function migrate(
   db: Db,
   scope: "global" | "repo" | "worktree" | "project",
@@ -212,11 +234,11 @@ export function migrate(
   if (observed > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${observed}`);
   const needsHomeV0 = () => actualScope === "global" &&
     !(db.prepare("PRAGMA table_info(session_homes)").all() as Array<{ name: string }>).some(column => column.name === "state");
+  // An old table cannot have its named key index before the key column exists.
   const needsDecisions = () => actualScope === "worktree" && db.prepare(`
-    SELECT count(*) FROM sqlite_master
-    WHERE (type = 'table' AND name IN ('decisions', 'status_reports', 'status_pull_requests'))
-       OR (type = 'index' AND name = 'idx_decisions_session_answer_seq' AND tbl_name = 'decisions')
-  `).pluck().get() !== 4;
+    SELECT count(*) FROM sqlite_master WHERE type IN ('table', 'index')
+      AND name IN (${DECISION_SCHEMA_OBJECTS.map(() => "?").join(", ")})
+  `).pluck().get(...DECISION_SCHEMA_OBJECTS) !== DECISION_SCHEMA_OBJECTS.length;
   const needsConversations = () => actualScope === "repo" && (db.prepare(`
     SELECT count(*) FROM sqlite_master
     WHERE (type = 'table' AND name IN ('conversation_meta', 'conversation_sessions', 'conversation_messages',
@@ -255,7 +277,7 @@ export function migrate(
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (current === SCHEMA_VERSION) {
         if (needsHomeV0()) migrateHomeV0(db);
-        if (needsDecisions()) db.exec(DECISIONS_SCHEMA);
+        if (needsDecisions()) ensureDecisionsSchema(db);
         if (needsConversations()) db.exec(CONVERSATIONS_SCHEMA);
         validateRoamLayout(db, actualScope);
         ensureQueryIndexes(db, actualScope, behavior?.abortOnIndexBusy);
@@ -315,8 +337,8 @@ export function migrate(
         }
       }
       if (current === 0) addRoamSchema(db, actualScope, machineId);
-      else if (actualScope === "worktree") db.exec(DECISIONS_SCHEMA);
-      else if (actualScope === "repo") db.exec(CONVERSATIONS_SCHEMA);
+      if (actualScope === "worktree") ensureDecisionsSchema(db);
+      else if (actualScope === "repo" && current !== 0) db.exec(CONVERSATIONS_SCHEMA);
       if (!hadRoamSchema) {
         const existingTrigger = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ? COLLATE NOCASE");
         for (const trigger of GENERATED_TRIGGERS[actualScope]) {

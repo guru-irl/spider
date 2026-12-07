@@ -1,3 +1,4 @@
+import { isSessionRowEntity, SESSION_ROW_ENTITIES } from "../session-row-keys";
 import { DESCRIPTORS } from "./descriptors";
 import type { Descriptor, Entity, Scope } from "./types";
 
@@ -177,7 +178,12 @@ function entityTriggers(entity: Entity, descriptor: Descriptor): string[] {
 export function captureSql(scope: Scope): string {
   const triggers = clockGuards();
   for (const [entity, descriptor] of Object.entries(DESCRIPTORS) as Array<[Entity, Descriptor]>) {
-    if (descriptor.scope === scope) triggers.push(...entityTriggers(entity, descriptor));
+    if (descriptor.scope === scope && !isSessionRowEntity(entity)) triggers.push(...entityTriggers(entity, descriptor));
   }
   return triggers.join("\n");
+}
+
+/** Kept out of the canonical store until session row replication is activated. */
+export function sessionRowsCaptureSql(): string {
+  return SESSION_ROW_ENTITIES.flatMap(entity => entityTriggers(entity, DESCRIPTORS[entity])).join("\n");
 }

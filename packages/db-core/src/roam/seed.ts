@@ -1,11 +1,12 @@
 import type { Db } from "../db";
+import { isSessionRowEntity, SESSION_ROW_ENTITIES, type SessionRowEntity } from "../session-row-keys";
 import { DESCRIPTORS } from "./descriptors";
-import { repairTodoSequenceIndex, validateRoamLayout } from "./layout";
+import { repairTodoSequenceIndex, sessionRowsActive, validateRoamLayout } from "./layout";
 import type { Descriptor, Entity, Scope, StoreKey } from "./types";
 
-type SessionEntity = Extract<Entity, "sessions" | "todos" | "runs" | "run_events">;
-const SESSION_ENTITIES: readonly SessionEntity[] = ["sessions", "todos", "runs", "run_events"];
-const BULK_ENTITIES: readonly SessionEntity[] = ["runs", "run_events", "sessions", "todos"];
+type SessionEntity = "sessions" | "todos" | "runs" | "run_events" | SessionRowEntity;
+const SESSION_ENTITIES: readonly SessionEntity[] = ["sessions", "todos", "runs", "run_events", ...SESSION_ROW_ENTITIES];
+const BULK_ENTITIES: readonly SessionEntity[] = ["runs", "run_events", "sessions", "todos", ...SESSION_ROW_ENTITIES];
 const HARD_BATCH_BYTES = 16 * 1024 * 1024;
 const RECENT_CANCELLATION_MS = 10 * 60 * 1000;
 const DUPLICATE = "Duplicate todo sequence for row IDs ";
@@ -40,14 +41,20 @@ function seedCandidates(db: Db, entity: SessionEntity, sessionId: string, recent
     ORDER BY source.rowid`).iterate(...params) as IterableIterator<SeedCandidate>;
 }
 
-function hasUnversionedRows(db: Db, sessionId: string): boolean {
-  return SESSION_ENTITIES.some(entity => {
+function hasUnversionedRows(db: Db, sessionId: string, entities: readonly SessionEntity[]): boolean {
+  return entities.some(entity => {
     const descriptor = DESCRIPTORS[entity];
     return Boolean(db.prepare(`SELECT 1 FROM ${descriptor.table} AS source
       WHERE source.${descriptor.sessionColumn} = ? AND NOT EXISTS (
         SELECT 1 FROM roam_versions AS version WHERE version.entity = ? AND version.row_key = source.${descriptor.key}
       ) LIMIT 1`).get(sessionId, entity));
   });
+}
+
+function markProgress(db: Db, sessionId: string, entities: readonly SessionEntity[], complete: boolean): void {
+  db.prepare(`INSERT INTO roam_seed_progress (session_id, entity, complete) VALUES ${entities.map(() => "(?, ?, ?)").join(", ")}
+    ON CONFLICT(session_id, entity) DO UPDATE SET last_key = NULL, complete = excluded.complete`)
+    .run(...entities.flatMap(entity => [sessionId, entity, Number(complete)]));
 }
 
 function checkKey(key: StoreKey, scope: Scope): void {
@@ -111,6 +118,9 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
       const problem = checkLayout(db, "worktree");
       if (problem) return { error: problem } as const;
       enableStore(db, key);
+      const optionalActive = sessionRowsActive(db);
+      const captured = (entity: SessionEntity) => optionalActive || !isSessionRowEntity(entity);
+      const sessionEntities = SESSION_ENTITIES.filter(captured);
       const state = db.prepare("SELECT epoch, state FROM roam_sessions WHERE session_id = ?").get(sessionId) as { epoch: number; state: string } | undefined;
       if (state && (state.epoch !== epoch || state.state !== "active")) throw new Error("Session membership is not active at the requested epoch");
       if (!state) db.prepare("INSERT INTO roam_sessions (session_id, epoch, state) VALUES (?, ?, 'active')").run(sessionId, epoch);
@@ -119,7 +129,7 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
         const recentSince = Date.now() - RECENT_CANCELLATION_MS;
         let bytes = 0;
         const candidates: Array<{ entity: SessionEntity; rowKey: string }> = [];
-        for (const entity of SESSION_ENTITIES) {
+        for (const entity of sessionEntities) {
           for (const row of seedCandidates(db, entity, sessionId, recentSince)) {
             bytes += row.bytes;
             if (bytes > HARD_BATCH_BYTES) throw new SessionTooBusy();
@@ -129,15 +139,14 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
         for (const { entity, rowKey } of candidates) {
           appendSeed(db, entity, DESCRIPTORS[entity], rowKey, sessionId, epoch);
         }
-        const complete = !hasUnversionedRows(db, sessionId);
-        const progress = db.prepare("INSERT INTO roam_seed_progress (session_id, entity, complete) VALUES (?, ?, ?)");
-        for (const entity of SESSION_ENTITIES) progress.run(sessionId, entity, complete ? 1 : 0);
+        const complete = !hasUnversionedRows(db, sessionId, sessionEntities);
+        markProgress(db, sessionId, sessionEntities, complete);
         return { complete, through: through(db) } as const;
       }
       const target = Math.min(limit, HARD_BATCH_BYTES);
       let bytes = 0;
       const candidates: Array<{ entity: SessionEntity; rowKey: string }> = [];
-      select: for (const entity of BULK_ENTITIES) {
+      select: for (const entity of BULK_ENTITIES.filter(captured)) {
         for (const row of seedCandidates(db, entity, sessionId)) {
           if (row.bytes > HARD_BATCH_BYTES) throw new Error(`Roaming row ${entity}/${row.row_key} exceeds the hard seed limit`);
           if (candidates.length > 0 && bytes + row.bytes > target) break select;
@@ -149,9 +158,8 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
       for (const { entity, rowKey } of candidates) {
         appendSeed(db, entity, DESCRIPTORS[entity], rowKey, sessionId, epoch);
       }
-      const complete = !hasUnversionedRows(db, sessionId);
-      db.prepare("UPDATE roam_seed_progress SET last_key = NULL, complete = ? WHERE session_id = ?")
-        .run(complete ? 1 : 0, sessionId);
+      const complete = !hasUnversionedRows(db, sessionId, sessionEntities);
+      markProgress(db, sessionId, sessionEntities, complete);
       return { complete, through: through(db) } as const;
     }).immediate();
   } catch (error) {

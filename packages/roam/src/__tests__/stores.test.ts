@@ -339,6 +339,26 @@ it("orphan sweeps retain active and journal-referenced snapshots", () => {
 }, 5000);
 
 
+it("replication migrates a linked pre-O worktree without activating session rows", () => {
+  const global = createReplica("global", HUB); fixtures.push(global);
+  const project = createReplica("worktree", HUB); fixtures.push(project);
+  project.db.exec(`DROP TABLE status_reports;
+    CREATE TABLE status_reports (session_id TEXT NOT NULL, version INTEGER NOT NULL,
+      report_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (session_id, version));
+    INSERT INTO status_reports VALUES ('session-a',2,'{}',1);`);
+  const file = project.db.raw.name, stat = lstatSync(file, { bigint: true });
+  const streamId = project.db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+  linkVerifiedStore(global.db, { key: project.storeKey, file, storage: "native", machineId: HUB,
+    streamId, dev: String(stat.dev), ino: String(stat.ino) });
+  const config = { enabled: true, role: "hub" as const, machineId: HUB, hubMachineId: HUB, peers: [], discoveryRoots: [],
+    coreUnit: "core", syncMs: 120_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
+  const stores = createStorePort(config, global.db); fixtures.push(stores);
+  const opened = stores.openStore(project.storeKey).db;
+  expect(opened.prepare("SELECT roam_key FROM status_reports").pluck().get()).toBe("session-a/2");
+  expect(opened.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='status_reports'").all()).toEqual([]);
+  expect(opened.prepare("SELECT count(*) FROM roam_versions").pluck().get()).toBe(0);
+});
+
 it("replication re-proves a native link before using its cached writable handle", () => {
   const { global, stores } = fixture();
   const repo = createReplica("repo", HUB); fixtures.push(repo);

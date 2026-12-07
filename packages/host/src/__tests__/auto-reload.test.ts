@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { boxReloadFiles, publishBoxShim, publishFile } from "./fixtures/box-reload.js";
-import { paths } from "@spider/db-core";
+import { paths, preflightNativeReload } from "@spider/db-core";
+import * as dbCore from "@spider/db-core";
+import type { NativeReloadCheck } from "@spider/db-core";
+import { macNativeShim } from "./fixtures/mac-native-shim";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -57,6 +60,9 @@ function hostForCommand(options: { sendUserMessage?: (text: string) => void; onR
     },
   });
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  // These host cases isolate activity/admission. Native compatibility has separate real-shim cases.
+  const preflight = vi.spyOn(dbCore, "preflightNativeReload").mockReturnValue({ kind: "ok" });
+  onTestFinished(() => preflight.mockRestore());
   spiderExtension(pi as never, { ...hostUnitPorts, piVersion: options.piVersion });
   shutdowns.push(async () => { for (const handler of [...(hooks.get("session_shutdown") ?? [])]) await handler({ reason: "quit" }); });
   return { commands, hooks };
@@ -346,7 +352,7 @@ type ExtensionMode = ExtensionContext["mode"];
 type Command = { handler: (args: string, context: ExtensionCommandContext) => Promise<void> };
 type Hook = (event: unknown, context: ExtensionContext) => unknown;
 
-function fixtureHarness(directory: string, loaded: typeof initial = initial, query = "?build=fixture", busy: () => boolean = () => false, boxBundle?: string) {
+function fixtureHarness(directory: string, loaded: typeof initial = initial, query = "?build=fixture", busy: () => boolean = () => false, boxBundle?: string, nativeReload: (expected?: string) => NativeReloadCheck = () => ({ kind: "ok" })) {
   const file = boxBundle ?? join(directory, "extension.js");
   if (!boxBundle) installReadyBuild(file, loaded);
   const hooks = new Map<string, Hook[]>();
@@ -385,7 +391,7 @@ function fixtureHarness(directory: string, loaded: typeof initial = initial, que
     },
   } as unknown as ExtensionAPI;
   const bundle = { identity: loaded, url: `${pathToFileURL(file).href}${query}` };
-  const registration = registerAutoReload(pi, bundle, () => state.enabled, () => state.admitted, reloadWouldInterrupt, busy);
+  const registration = registerAutoReload(pi, bundle, () => state.enabled, () => state.admitted, reloadWouldInterrupt, busy, undefined, nativeReload);
   const emit = async (name: string, event: unknown = { type: name }) => {
     for (const handler of hooks.get(name) ?? []) await handler(event, context);
   };
@@ -1442,3 +1448,66 @@ describe("box update watcher", () => {
     expect(pending(old)).toBeUndefined();
   });
 });
+
+it.each(["addon", "wrapper", "after queue", "changed declaration", "missing proof"] as const)(
+  "skips a Mac reload when the addon or wrapper changed: %s", async change => {
+    const scratch = join(process.cwd(), ".spider", "scratch");
+    mkdirSync(scratch, { recursive: true });
+    const directory = realpathSync(mkdtempSync(join(scratch, "native-reload-")));
+    let harness: ReturnType<typeof fixtureHarness> | undefined;
+    onTestFinished(async () => {
+      try { await harness?.emit("session_shutdown"); }
+      finally {
+        rmSync(directory, { recursive: true, force: true });
+        vi.useRealTimers();
+        delete (globalThis as Record<symbol, unknown>)[Symbol.for("spider.auto-reload.v1")];
+      }
+    });
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    vi.useFakeTimers();
+    const file = join(directory, "extension.js");
+    const mac = macNativeShim(directory, file);
+    const old = harness = fixtureHarness(directory, initial, "?build=fixture", () => false, undefined, change === "missing proof" ? preflightNativeReload : mac.preflight);
+    await mac.activate({ on() {} } as never, async () => ({ default() {} }));
+    await old.emit("session_start", { reason: "startup" });
+    publishFile(file, banner(updated));
+    publishFile(`${file}.ready`, banner(updated));
+    const fileToChange = change === "addon" ? mac.addon : mac.wrapper;
+    const unchanged = readFileSync(fileToChange);
+    if (change === "after queue") {
+      old.state.dispatch = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(old.sent).toHaveLength(1);
+      publishFile(fileToChange, Buffer.concat([unchanged, Buffer.from("\n// changed\n")]));
+      await old.dispatchQueued();
+    } else {
+      if (change === "changed declaration") {
+        const other = join(directory, "other.js");
+        publishFile(other, banner(updated));
+        mac.declare(other);
+      } else if (change !== "missing proof") publishFile(fileToChange, Buffer.concat([unchanged, Buffer.from("\n// changed\n")]));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(old.notify).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(30_000);
+    }
+    const notice = ["Spider update ready. Restart required.", "info"];
+    expect(old.notify.mock.calls).toEqual([notice]);
+    expect(old.reload).not.toHaveBeenCalled();
+    expect(old.sent).toHaveLength(change === "after queue" ? 1 : 0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(old.notify.mock.calls).toEqual([notice]);
+    expect(old.sent).toHaveLength(change === "after queue" ? 1 : 0);
+    if (change !== "changed declaration") {
+      await old.commands.get("spider-reload")!.handler("", old.context);
+      expect(old.reload).not.toHaveBeenCalled();
+      expect(old.notify.mock.calls).toEqual([notice, notice]);
+      if (change === "missing proof") return;
+      publishFile(fileToChange, unchanged);
+      old.state.dispatch = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      // Refusal did not consume this generation or replace the loaded selection.
+      expect(old.reload).toHaveBeenCalledOnce();
+    }
+    expect(old.errors).toEqual([]);
+  },
+);

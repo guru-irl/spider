@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -8,6 +10,7 @@ import Database from "better-sqlite3";
 import { expect, test, type TestContext } from "vitest";
 import { backupBeforeMigration, openDb, openDbReadOnly } from "../db";
 import { openSqliteRaw } from "../sqlite-native";
+import { stageSqliteDependencies } from "./fixtures/sqlite-test-package";
 
 const HANDOFF = "spider.sqlite-native-pin.v1";
 const key = Symbol.for(HANDOFF);
@@ -127,13 +130,7 @@ test("a refused or unknown managed record cannot fall back to the default addon"
   expect(() => openSqliteRaw(":memory:").close()).toThrow("Unknown managed SQLite selection");
 });
 
-async function openInWorker(context: TestContext, root: string, proof: ReturnType<typeof makeProof>): Promise<unknown> {
-  const selector = join(root, "sqlite-native.mts");
-  copyFileSync(source, selector);
-  const previous = getEnvironmentData(HANDOFF);
-  context.onTestFinished(() => setEnvironmentData(HANDOFF, previous));
-  setEnvironmentData(HANDOFF, proof);
-  const worker = new Worker(`
+const workerJob = `
     const { parentPort, workerData } = require('node:worker_threads');
     (async () => {
       let opened = false, error, value;
@@ -147,7 +144,62 @@ async function openInWorker(context: TestContext, root: string, proof: ReturnTyp
       } catch (cause) { error = cause.message; }
       parentPort.postMessage({ opened, ...(error && { error }), ...(opened && { value }), wrapperLoaded: !!require.cache[workerData.entry], addonLoaded: !!require.cache[workerData.addon] });
     })();
-  `, { eval: true, execArgv: [], workerData: { url: pathToFileURL(selector).href, entry: proof.wrapperEntry, addon: proof.addon.path } });
+  `;
+
+test("native-only worker accepts a byte-identical inode swap", async context => {
+  const root = fixtureRoot(context);
+  const addon = stageSqliteDependencies(join(root, "node_modules"));
+  const pkg = join(root, "node_modules", "better-sqlite3");
+  const entry = join(pkg, "lib/index.js");
+  writeFileSync(entry, readFileSync(entry, "utf8") + `
+module.exports = new Proxy(module.exports, { construct(target, args) {
+  if (!args[1]?.nativeBinding || args[1].nativeBinding !== require.cache[${JSON.stringify(addon)}]?.exports) {
+    throw new Error("Selection did not pass the proved addon object");
+  }
+  return Reflect.construct(target, args);
+}});
+`);
+  const proof = { ...makeProof(join(pkg, "package.json"), addon), filePolicy: "native-only" };
+  const selector = join(root, "sqlite-native.mts");
+  copyFileSync(source, selector);
+  const serialized = JSON.stringify(proof, (_key, value) => typeof value === "bigint" ? String(value) : value);
+  const probe = join(root, "probe.mjs");
+  writeFileSync(probe, `import assert from "node:assert/strict";
+import { once } from "node:events";
+import { copyFileSync, renameSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { setEnvironmentData, Worker } from "node:worker_threads";
+const proof = JSON.parse(${JSON.stringify(serialized)}, (key, value) => key === "dev" || key === "ino" ? BigInt(value) : value);
+const addon = proof.addon.path, load = createRequire(import.meta.url);
+assert.equal(typeof load(addon).Database, "function");
+for (const { path, ino } of [proof.addon, proof.wrapperManifest, ...proof.wrapperFiles]) {
+  copyFileSync(path, path + ".next");
+  renameSync(path + ".next", path);
+  assert.notEqual(statSync(path, { bigint: true }).ino, ino);
+}
+setEnvironmentData(${JSON.stringify(HANDOFF)}, proof);
+const worker = new Worker(${JSON.stringify(workerJob)}, { eval: true, execArgv: [],
+  workerData: { url: ${JSON.stringify(pathToFileURL(selector).href)}, entry: proof.wrapperEntry, addon } });
+const exit = once(worker, "exit");
+const [result] = await once(worker, "message");
+assert.equal((await exit)[0], 0);
+console.log(JSON.stringify(result));
+`);
+  const controller = new AbortController();
+  const run = promisify(execFile)(process.execPath, [probe], { cwd: root, env: { HOME: root }, signal: controller.signal });
+  const closed = new Promise<void>(resolve => run.child.once("close", () => resolve()));
+  context.onTestFinished(async () => { controller.abort(); await closed; });
+  const { stdout } = await run;
+  expect(JSON.parse(stdout)).toEqual({ opened: true, value: 42, wrapperLoaded: true, addonLoaded: true });
+});
+
+async function openInWorker(context: TestContext, root: string, proof: ReturnType<typeof makeProof>): Promise<unknown> {
+  const selector = join(root, "sqlite-native.mts");
+  copyFileSync(source, selector);
+  const previous = getEnvironmentData(HANDOFF);
+  context.onTestFinished(() => setEnvironmentData(HANDOFF, previous));
+  setEnvironmentData(HANDOFF, proof);
+  const worker = new Worker(workerJob, { eval: true, execArgv: [], workerData: { url: pathToFileURL(selector).href, entry: proof.wrapperEntry, addon: proof.addon.path } });
   const result = new Promise<unknown>((resolve, reject) => {
     worker.once("message", resolve);
     worker.once("error", reject);

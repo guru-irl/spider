@@ -39,7 +39,9 @@ export function imageIdentity({ dev, ino }: FileIdentity): string {
   return [...device(dev), ino].join(":");
 }
 
-export function observeSqlite(pid: number, db: string) {
+type SqliteObservation = { files: FileIdentity[]; images: string[]; locks: LockState[] };
+
+export function observeSqlite(pid: number, db: string): SqliteObservation {
   const maps = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(`/proc/${pid}/maps`));
   if (!maps.endsWith("\n")) throw new Error("Incomplete writer maps");
   const images = new Set<string>();
@@ -55,7 +57,15 @@ export function observeSqlite(pid: number, db: string) {
   return { files, images: [...images].sort(), locks: [lockState(locks, pid, files[0], shared), lockState(locks, pid, files[2], dms)] };
 }
 
-export function startWriter(script: URL, args: string[], options: ForkOptions) {
+interface WriterProbe {
+  pid: number;
+  closed: Promise<number | null>;
+  stop(): Promise<void>;
+  receive(phase: string, evidence?: Record<string, unknown>): Promise<void>;
+  ack(phase: string): void;
+}
+
+export function startWriter(script: URL, args: string[], options: ForkOptions): WriterProbe {
   const child = fork(script, args, { ...options, execArgv: [], stdio: ["ignore", "ignore", "inherit", "ipc"] });
   const closed = new Promise<number | null>(resolve => child.once("close", resolve));
   const messages = on(child, "message", { close: ["disconnect"] });

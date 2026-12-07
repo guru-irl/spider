@@ -34,10 +34,11 @@ function bind(session) {
 }
 
 async function useA(phase) {
-  const tools = runtime.session.getAllTools().map(tool => tool.name);
+  const runner = runtime.session.extensionRunner;
+  const tools = runner.getAllRegisteredTools().map(tool => tool.definition.name);
   assert.deepEqual(tools, ["fixture_a"], `Expected release A (${phase}), got ${JSON.stringify({ tools, notices, effects: state.effects })}`);
-  const tool = runtime.session.extensionRunner.getToolDefinition("fixture_a");
-  const { details } = await tool.execute("fixture", { phase });
+  const tool = runner.getToolDefinition("fixture_a");
+  const { details } = await tool.execute("fixture", { phase }, undefined, undefined, runner.createToolContext("fixture", undefined));
   assert.deepEqual(details, { pid: process.pid, row: 41 });
   return details.row;
 }

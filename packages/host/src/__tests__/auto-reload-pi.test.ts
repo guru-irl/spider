@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
 import { paths } from "@spider/db-core";
@@ -11,6 +11,7 @@ import {
 import { fauxProvider, InMemoryCredentialStore, InMemoryModelsStore } from "@earendil-works/pi-ai";
 import { registerAutoReload } from "../auto-reload.js";
 import { boxReloadFiles, publishFile } from "./fixtures/box-reload.js";
+import { macNativeShim } from "./fixtures/mac-native-shim";
 
 const initial = { sha: "aaaaaaa", dirty: false, builtAt: "2026-01-01T00:00:00.000Z", version: "0.1.0" };
 const updated = { sha: "bbbbbbb", dirty: false, builtAt: "2026-01-02T00:00:00.000Z", version: "0.1.0" };
@@ -72,7 +73,7 @@ it("runs the registered command through pi and reloads without input or model tu
     noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
     systemPromptOverride: () => "Local reload test.",
     extensionFactories: [pi => {
-      registerAutoReload(pi, { identity: loaded, url: `${pathToFileURL(file).href}?build=fixture` }, () => true, () => true, () => false);
+      registerAutoReload(pi, { identity: loaded, url: `${pathToFileURL(file).href}?build=fixture` }, () => true, () => true, () => false, undefined, undefined, () => ({ kind: "ok" }));
       pi.on("input", () => { inputs++; });
       pi.on("agent_start", () => { turns++; });
     }],
@@ -254,3 +255,77 @@ export default pi => {
   expect(session.getAllTools().map(tool => tool.name)).not.toContain("spider_fixture");
   expect(provider.state.callCount).toBe(0);
 });
+
+it.each(["Mac preflight keeps the old runner", "Mac stock reload refuses unproved identity", "Mac JS-only preflight rebinds"] as const)(
+  "%s", async scenario => {
+    const file = join(root, "extension.js");
+    const marker = (identity: typeof initial) => `// SPIDER_BUILD_ID=${identity.sha}@${identity.builtAt} v${identity.version}\n`;
+    publishFile(file, marker(initial)); publishFile(`${file}.ready`, marker(initial));
+    const mac = macNativeShim(root, file);
+    const provider = fauxProvider({ models: [{ id: "fixture" }], tokensPerSecond: 0 });
+    const models = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
+      modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+    models.registerNativeProvider(provider.provider);
+    const settings = SettingsManager.inMemory({ packages: [], compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: "off" });
+    const events: string[] = [], errors: string[] = [], notices: string[] = [];
+    const loader = new DefaultResourceLoader({
+      cwd: root, agentDir: join(root, "agent"), settingsManager: settings,
+      noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
+      systemPromptOverride: () => "Local reload test.",
+      extensionFactories: [async pi => { await mac.activate(pi, async url => {
+        const identity = readFileSync(file, "utf8") === marker(initial) ? initial : updated;
+        return { default() {
+          registerAutoReload(pi, { identity, url }, () => true, () => true, () => false, undefined, undefined, mac.preflight);
+          pi.on("session_shutdown", () => { events.push("shutdown"); });
+          pi.on("input", () => { events.push("input"); });
+          pi.on("agent_start", () => { events.push("model turn"); });
+          pi.registerTool({ name: "fixture_native", label: "Fixture", description: "Read fixture build identity",
+            parameters: { type: "object", properties: {} } as never, execute: async () => ({ content: [], details: identity.sha }) });
+        } };
+      }); }],
+    });
+    await loader.reload();
+    expect(loader.getExtensions().errors).toEqual([]);
+    ({ session } = await createAgentSession({ cwd: root, agentDir: join(root, "agent"), resourceLoader: loader,
+      modelRuntime: models, model: provider.getModel(), settingsManager: settings, sessionManager: SessionManager.inMemory(), noTools: "builtin" }));
+    const actions = { reload: () => { reloading = session!.reload(); return reloading; } } as ExtensionCommandContextActions;
+    const ui = { notify: (message: string) => notices.push(message), getEditorText: () => "", onTerminalInput: () => () => {} } as unknown as ExtensionUIContext;
+    vi.useFakeTimers();
+    await session.bindExtensions({ mode: "tui", uiContext: ui, commandContextActions: actions, onError: error => errors.push(error.error) });
+    const old = session.extensionRunner;
+    const answer = async () => (await session!.extensionRunner.getToolDefinition("fixture_native")?.execute("fixture", {}, undefined, undefined,
+      session!.extensionRunner.createToolContext("fixture", undefined)))?.details;
+    expect(await answer()).toBe(initial.sha);
+    publishFile(file, marker(updated)); publishFile(`${file}.ready`, marker(updated));
+    if (scenario === "Mac stock reload refuses unproved identity") {
+      mac.raw.sharedObjects = undefined;
+      await session.reload();
+      expect(session.extensionRunner).not.toBe(old);
+      expect(await answer()).toBeUndefined();
+      expect(session.extensionRunner.getAllRegisteredTools()).toEqual([]);
+      expect(events).toEqual(["shutdown"]);
+      expect(notices).toEqual([expect.stringMatching(/^Spider update not loaded: .*Restart Pi/)]);
+    } else {
+      if (scenario === "Mac preflight keeps the old runner") publishFile(mac.wrapper, readFileSync(mac.wrapper, "utf8") + "\n// changed\n");
+      await vi.advanceTimersByTimeAsync(60_000);
+      await reloading;
+      if (scenario === "Mac preflight keeps the old runner") {
+        expect(session.extensionRunner).toBe(old);
+        expect(await answer()).toBe(initial.sha);
+        expect(events).toEqual([]);
+        expect(notices).toEqual(["Spider update ready. Restart required."]);
+        await old.getCommand("spider-reload")!.handler("", old.createCommandContext());
+        expect(session.extensionRunner).toBe(old);
+        expect(notices).toEqual(Array(2).fill("Spider update ready. Restart required."));
+      } else {
+        expect(session.extensionRunner).not.toBe(old);
+        expect(await answer()).toBe(updated.sha);
+        expect(events).toEqual(["shutdown"]);
+        expect(notices).toEqual(["Spider updated to bbbbbbb."]);
+      }
+    }
+    expect(errors).toEqual([]);
+    expect(loader.getExtensions().errors).toEqual([]);
+    expect(provider.state.callCount).toBe(0);
+  }, 5000,
+);

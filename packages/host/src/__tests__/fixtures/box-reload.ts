@@ -5,7 +5,8 @@ import { dirname, join } from "node:path";
 import { onTestFinished, vi } from "vitest";
 
 const require = createRequire(import.meta.url);
-export const { extensionShim }: { extensionShim: (bundle: string | undefined, dev?: boolean, options?: { testSqliteMaps?: boolean }) => string } = require("../../../../../scripts/extension-shim.mjs");
+export const extensionShim: (bundle: string | undefined, dev?: boolean, options?: { testSqliteMaps?: boolean }) => string =
+  require("../../../../../scripts/extension-shim.mjs").extensionShim;
 
 type ReleaseId = "a" | "b" | "c";
 interface BoxReloadFiles {

@@ -3,17 +3,18 @@ import { readFileSync } from "node:fs";
 import { expect, it, onTestFinished } from "vitest";
 import type { Db } from "../db";
 import { migrate } from "../migrate";
-import { applyBatch } from "../roam/apply";
+import { applyBatch, readPeerRowSkips } from "../roam/apply";
 import { batchRecord, parseRoamJson, validateBatch, writePrivateBatch } from "../roam/codec";
 import { createReplicaEffects } from "../roam/effects";
 import { ensureScopedStartupIndex, exportBatch, exportBulkRows, exportScopedExchange } from "../roam/export";
 import * as generated from "../roam/generated";
 import { validateRoamLayout } from "../roam/layout";
+import { readLocal } from "../roam/local-state";
 import { validateScopedFrame } from "../roam/scoped-codec";
 import { readScopedStoreIdentity } from "../roam/scoped-prefix";
 import type { ScopedIntent } from "../roam/scoped-types";
 import { seedSession } from "../roam/seed";
-import type { BatchArtifact, ExportPolicy, RecordChange } from "../roam/types";
+import type { BatchArtifact, BatchRecord, ExportPolicy, JsonObject, RecordChange } from "../roam/types";
 import { openSqliteRaw } from "../sqlite-native";
 import { createReplica, type ReplicaFixture } from "../testutil";
 
@@ -102,10 +103,10 @@ function completeStartup(fixture: ReplicaFixture, startup: boolean) {
   const frame = exportScopedExchange(fixture.db, intent, policy, LIMIT);
   return validateScopedFrame(frame, intent, LIMIT).records.map(row => [row.entity, row.rowKey]);
 }
-function rowsOf(artifact: BatchArtifact): RecordChange[] {
+function rowsOf<T extends BatchRecord = RecordChange>(artifact: Pick<BatchArtifact, "file">): T[] {
   const bytes = readFileSync(artifact.file, "utf8");
   expect(bytes.endsWith("\n")).toBe(true);
-  return bytes.trimEnd().split("\n").slice(1).map(line => JSON.parse(line) as RecordChange);
+  return bytes.trimEnd().split("\n").slice(1).map(line => JSON.parse(line) as T);
 }
 async function accept(dest: ReplicaFixture, artifact: BatchArtifact, applyOptions = options): Promise<void> {
   const batch = await validateBatch(artifact, { storeKey: STORE, senderMachine: artifact.header.senderMachine,
@@ -333,9 +334,157 @@ it.each([false, true])("applies activated changes to a frozen receiver without r
   ]);
   expect(box.db.prepare("SELECT state FROM roam_sessions WHERE session_id=?").pluck().get(SESSION)).toBe("frozen");
   expect(box.db.prepare("SELECT 1 FROM roam_changes WHERE origin_machine=?").get(BOX)).toBeUndefined();
-  if (!activated) {
-    expect(rowTriggers(box.db)).toEqual([]);
-    await expect(exportBatch(box.db, { after: 1, targetBytes: LIMIT, batchId: "blocked" }, policy)).rejects.toThrow(/activation/i);
-    await expect(exportBulkRows(box.db, { after: 1, cutoffBytes: 1, maxBytes: LIMIT, batchId: "blocked-bulk" }, policy)).rejects.toThrow(/activation/i);
+  if (!activated) expect(rowTriggers(box.db)).toEqual([]);
+});
+
+it.each([true, false] as const)("exports a decision imported by an inactive box (relay refs=%s)", async relayRefs => {
+  const hub = replica(), box = replica(BOX);
+  seed(hub);
+  installGroup(hub.db);
+  insertDecision(hub.db);
+  const outgoing = await exportBatch(hub.db, { after: 0, targetBytes: LIMIT, batchId: "decision" }, policy);
+  expect(outgoing.header.count).toBe(1);
+  await accept(box, outgoing);
+  expect(rowTriggers(box.db)).toEqual([]);
+
+  const request = { after: 0, batchId: "reply", ...(relayRefs ? { relayRefs } : {}) };
+  const reply = await exportBatch(box.db, { ...request, targetBytes: LIMIT }, policy);
+  const bulk = await exportBulkRows(box.db, { ...request, cutoffBytes: 1, maxBytes: LIMIT, batchId: "bulk-reply" }, policy);
+  if (!bulk) throw new Error("Expected a bulk export of the same ledger row");
+  const [original] = rowsOf(outgoing);
+  const expected = relayRefs ? { seq: 1, relayedChangeId: original.changeId } : original;
+  expect(rowsOf<BatchRecord>(reply)).toEqual([expected]);
+  expect(rowsOf<BatchRecord>(bulk)).toEqual([expected]);
+  await accept(hub, reply);
+  expect(readPeerRowSkips(hub.db).get(BOX)).toEqual({ relayed: 1, home: 0, unauthorized: 0 });
+});
+
+const answer = '{"kind":"options","labels":["Test"]}';
+const boxHome = { sessionId: SESSION, machineId: BOX, epoch: 1, moveId: null, updatedAt: 1 };
+const fromBox = { ...options, sessionHome: () => boxHome };
+const afterReturn = { ...options, sessionHome: () => ({ ...boxHome, machineId: HUB, epoch: 2 }) };
+
+function boxPut(entity: SessionRow, seq: number, body: JsonObject & { roam_key: string } = bodies[entity]): RecordChange {
+  return { ...record(entity), seq, rowKey: body.roam_key, body, changeId: `box-put-${seq}`,
+    clock: { ms: NOW, count: seq, machine: BOX, stream: BOX_STREAM } };
+}
+function boxBatch(hub: ReplicaFixture, row: RecordChange): BatchArtifact {
+  const header = { protocol: 1, schema: 14, senderMachine: BOX, senderStream: BOX_STREAM, storeKey: STORE,
+    after: row.seq - 1, through: row.seq, count: 1, batchId: `box-batch-${row.seq}` } as const;
+  const bytes = Buffer.from(`${JSON.stringify(header)}\n${JSON.stringify(row)}\n`);
+  return { header, file: writePrivateBatch(hub.root, bytes), byteLength: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+}
+
+it.each([false, true])("moves aside only untracked answers (tracked=%s)", async tracked => {
+  const hub = replica(), { db } = hub;
+  // Install capture after the legacy rows to test that an apply emits no local tombstone.
+  insertDecision(db, 2);
+  db.prepare(`UPDATE decisions SET state='answered', answer_json=?, answer_seq=1, answered_at=3, note='Local evidence'`).run(answer);
+  db.prepare(`INSERT INTO decisions(session_id,number,title,why,question,options_json,state,answer_json,answer_seq,answered_at,created_at,updated_at)
+    SELECT session_id,2,title,why,question,options_json,'answered',answer_json,2,3,1,1 FROM decisions`).run();
+  seed(hub);
+  installGroup(db);
+  if (tracked) seed(hub);
+  const before = db.prepare("SELECT * FROM decisions WHERE number=1").get();
+  const priorLedger = ledger(db);
+  const owner = boxPut("decisions", 1, { ...decision, number: 2, roam_key: "session-a/2", state: "answered", answer_json: answer,
+    answer_seq: 1, answered_at: 3, delivered_at: 4 });
+  const batch = boxBatch(hub, owner);
+  if (tracked) {
+    await expect(accept(hub, batch, fromBox)).rejects.toThrow(/collision/i);
+    expect(ledger(db)).toEqual(priorLedger);
+    expect(db.prepare("SELECT * FROM decisions WHERE number=1").get()).toEqual(before);
+    expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=?").get(BOX)).toBeUndefined();
+    expect(readLocal(db, "decision-answer-collision", owner.changeId)).toBeUndefined();
+    return;
   }
+  await accept(hub, batch, fromBox);
+  expect(db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=?").pluck().get(BOX)).toBe(1);
+  expect(readLocal(db, "decision-answer-collision", owner.changeId)).toEqual(before);
+  expect(db.prepare("SELECT number,answer_seq,delivered_at FROM decisions").all()).toEqual([{ number: 2, answer_seq: 1, delivered_at: 4 }]);
+  // A transcript receipt can exist without a DB acknowledgement. This answer
+  // must not become pending under a new sequence.
+  expect(db.prepare("SELECT number FROM decisions WHERE session_id=? AND state='answered' AND delivered_at IS NULL").all(SESSION)).toEqual([]);
+  expect(ledger(db)).toEqual([{ entity: "decisions", row_key: "session-a/2", op: "put" }]);
+  const exported = await exportBatch(db, { after: 0, targetBytes: LIMIT, batchId: "after-collision" }, policy);
+  expect(rowsOf(exported)).toEqual([owner]);
+});
+
+it.each(["decisions", "status_reports", "status_pull_requests"] as const)("only the current home can change an existing %s row", async entity => {
+  const hub = replica(), { db } = hub;
+  const answered = { ...decision, state: "answered", answer_json: answer, answer_seq: 1, answered_at: 3, delivered_at: 4 };
+  const initial = boxPut(entity, 1, entity === "decisions" ? answered : bodies[entity]);
+  await accept(hub, boxBatch(hub, initial), fromBox);
+  const current = boxPut(entity, 2, entity === "decisions" ? { ...answered, delivered_at: 5 } : bodies[entity]);
+  await accept(hub, boxBatch(hub, current), fromBox);
+  expect(db.prepare("SELECT change_id FROM roam_versions WHERE entity=?").pluck().get(entity)).toBe(current.changeId);
+  const before = db.prepare(`SELECT * FROM ${entity}`).get();
+
+  // Use a new batch at the next cursor to exercise change-ID replay, not batch-receipt replay.
+  await accept(hub, boxBatch(hub, { ...current, seq: 3 }), afterReturn);
+  expect(readPeerRowSkips(db).get(BOX)).toBeUndefined();
+  const stale = boxPut(entity, 4, entity === "decisions" ? { ...answered, delivered_at: null } : bodies[entity]);
+  await accept(hub, boxBatch(hub, stale), afterReturn);
+  expect(readPeerRowSkips(db).get(BOX)?.unauthorized).toBe(1);
+  expect(db.prepare(`SELECT * FROM ${entity}`).get()).toEqual(before);
+  await accept(hub, boxBatch(hub, { ...stale, seq: 5, changeId: "box-delete", op: "delete", body: null,
+    clock: { ...stale.clock, count: 5 } }), afterReturn);
+  expect(readPeerRowSkips(db).get(BOX)?.unauthorized).toBe(2);
+  expect(db.prepare(`SELECT * FROM ${entity}`).get()).toEqual(before);
+});
+
+it.each([
+  ["title", { title: "a".repeat(61) }],
+  ...["a".repeat(61), "Other", "TYPE SOMETHING.", "Next", "test"].map(label => ["label", {
+    options_json: JSON.stringify([{ label, effect: "Use this approach for the build." }, { label: "Test", effect: "Run the tests against the new inputs." }]),
+  }] as const),
+] as const)("rejects a decision %s that the local writer would reject (%j)", (_field, patch) => {
+  const change = record("decisions");
+  expect(batchRecord(change, STORE)).toEqual(change);
+  expect(() => batchRecord({ ...change, body: { ...decision, ...patch } }, STORE)).toThrow(/decision/i);
+});
+
+it("accepts the local writer's 60-code-point boundary for title and label", () => {
+  const text = "😀".repeat(60);
+  const change = { ...record("decisions"), body: { ...decision, title: text,
+    options_json: JSON.stringify([{ label: text, effect: "Run the build against the new inputs." }, { label: "Test", effect: "Run the tests against the new inputs." }]) } };
+  expect(batchRecord(change, STORE)).toEqual(change);
+});
+
+it("rejects ambiguous session row keys with a slash in the writer session", () => {
+  const writerSession = "session-a/alias", rowKey = `${writerSession}/${pr.key}`;
+  const change = { ...record("status_pull_requests"), writerSession, rowKey };
+  expect(() => batchRecord({ ...change, body: { ...pr, roam_key: rowKey, session_id: writerSession } }, STORE)).toThrow(/session row key/);
+  expect(() => batchRecord({ ...change, op: "delete", body: null }, STORE)).toThrow(/session row key/);
+});
+
+it.each([
+  ["ado:example/mixedproject/mixedrepo/42", "https://dev.azure.com/example/MixedProject/_git/MixedRepo/pullrequest/42"],
+  ["ado:example/team%20alpha/mixed%20repo/42", "https://dev.azure.com/example/Team%20Alpha/_git/Mixed%20Repo/pullrequest/42"],
+])("accepts canonical ADO URL and tombstone for %s", (key, url) => {
+  const rowKey = `${SESSION}/${key}`;
+  const change = { ...record("status_pull_requests"), rowKey, body: { ...pr, roam_key: rowKey, key, url } };
+  expect(batchRecord(change, STORE)).toEqual(change);
+  const removed = { ...change, op: "delete", body: null };
+  expect(batchRecord(removed, STORE)).toEqual(removed);
+});
+
+it.each([
+  "https://example.visualstudio.com/Project/_git/Repo/pullrequest/42",
+  "https://dev.azure.com/example/Project/_git/Repo/pullrequest/42/",
+  "https://dev.azure.com/example/Project/_git/Repo/pullrequest/42?view=1",
+  "https://dev.azure.com/example/%50roject/_git/Repo/pullrequest/42",
+  "https://dev.azure.com/example/Project/_git/Re%2Fpo/pullrequest/42",
+])("rejects a noncanonical ADO row URL: %s", url => {
+  const key = "ado:example/project/repo/42", rowKey = `${SESSION}/${key}`;
+  expect(() => batchRecord({ ...record("status_pull_requests"), rowKey, body: { ...pr, roam_key: rowKey, key, url } }, STORE)).toThrow(/identity/);
+});
+
+it.each([
+  ["unknown recommendation", { recommended_json: '{"label":"Ship","reason":"Review is complete."}' }],
+  ["multi-option single-select answer", { state: "answered", answer_seq: 1, answered_at: 3, answer_json: '{"kind":"options","labels":["Build","Test"]}' }],
+  ["withdraw reason on answered row", { state: "answered", answer_seq: 1, answered_at: 3, answer_json: answer, withdraw_reason: "Canceled" }],
+  ["answer sequence on open row", { answer_seq: 1 }],
+] as const)("rejects an invalid decision with %s", (_field, patch) => {
+  expect(() => batchRecord({ ...record("decisions"), body: { ...decision, ...patch } }, STORE)).toThrow(/decision/i);
 });

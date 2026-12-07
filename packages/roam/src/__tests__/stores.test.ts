@@ -339,7 +339,7 @@ it("orphan sweeps retain active and journal-referenced snapshots", () => {
 }, 5000);
 
 
-it("replication migrates a linked pre-O worktree without activating session rows", () => {
+it("replication migrates a linked pre-O worktree outside the catalog fence without activating session rows", () => {
   const global = createReplica("global", HUB); fixtures.push(global);
   const project = createReplica("worktree", HUB); fixtures.push(project);
   project.db.exec(`DROP TABLE status_reports;
@@ -353,7 +353,16 @@ it("replication migrates a linked pre-O worktree without activating session rows
   const config = { enabled: true, role: "hub" as const, machineId: HUB, hubMachineId: HUB, peers: [], discoveryRoots: [],
     coreUnit: "core", syncMs: 120_000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
   const stores = createStorePort(config, global.db); fixtures.push(stores);
+  const writer = openDb(global.db.raw.name, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
+  fixtures.push(writer);
+  const migrate = dbApi.migrate;
+  vi.spyOn(dbApi, "migrate").mockImplementationOnce((...args) => {
+    // Try a real write from a separate SQLite handle while migration is on the stack.
+    writeLocal(writer, "fixture", "writer", true);
+    return migrate(...args);
+  });
   const opened = stores.openStore(project.storeKey).db;
+  expect(localEntries(global.db, "fixture")).toMatchObject([{ key: "writer", value: true }]);
   expect(opened.prepare("SELECT roam_key FROM status_reports").pluck().get()).toBe("session-a/2");
   expect(opened.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='status_reports'").all()).toEqual([]);
   expect(opened.prepare("SELECT count(*) FROM roam_versions").pluck().get()).toBe(0);

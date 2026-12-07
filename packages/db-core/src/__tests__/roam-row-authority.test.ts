@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "../roam/row-authority";
 
 const hub = "hub", box = "box", other = "other";
-const todo = { op: "put", writerSession: "session" } as const;
+const todo = { entity: "todos", op: "put", writerSession: "session" } as const;
 const removeTodo = { ...todo, op: "delete" } as const;
-const memory = { op: "delete", writerSession: null } as const;
+const memory = { entity: "memory", op: "delete", writerSession: null } as const;
 
 describe("roaming row authority", () => {
   it("ignores copies not authored by the sending peer", () => {
@@ -39,6 +39,15 @@ describe("roaming row authority", () => {
     const existing = { author: box, sessionId: todo.writerSession };
     expect(peerMayWrite(box, todo, existing, null)).toBe(true);
     expect(peerMayWrite(box, removeTodo, existing, null)).toBe(true);
+  });
+
+  it.each(["decisions", "status_reports", "status_pull_requests"] as const)("requires a known home for a new %s row", entity => {
+    const put = { ...todo, entity };
+    expect(peerMayWrite(box, put, null, null)).toBe(false);
+    expect(peerMayWrite(box, put, null, "unknown")).toBe(false);
+    expect(peerMayWrite(box, put, null, { machineId: other })).toBe(false);
+    expect(peerMayWrite(box, put, null, { machineId: box })).toBe(true);
+    expect(peerMayWrite(box, { ...put, op: "delete" }, null, { machineId: box })).toBe(false);
   });
 
   it("does not give a peer write access to hub or third-machine memory", () => {

@@ -143,7 +143,7 @@ export function normalizeHomeProjection(body: JsonObject): JsonObject {
 }
 
 // These fields are rendered in the receiving session, sometimes without another
-// parse. Validate their stored shape and terminal-safe text, not UI write limits.
+// parse. Validate the stored shape and terminal-safe text here.
 function rowText(value: unknown, singleLine = false): value is string {
   return validUnicode(value) && !!value.trim() && !/[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(value) &&
     (!singleLine || !/[\t\n\u2028\u2029]/.test(value));
@@ -154,8 +154,10 @@ function rowJson(value: unknown): unknown {
   try { return parseRoamJson(value); } catch { throw new Error("Invalid roaming session row JSON"); }
 }
 
+const RESERVED_DECISION_LABELS = new Set(["other", "type something.", "next"]);
+
 function assertDecisionBody(body: Record<string, unknown>): void {
-  if (!rowText(body.title, true) || !rowText(body.why) || !rowText(body.question) ||
+  if (!rowText(body.title, true) || [...body.title.trim()].length > 60 || !rowText(body.why) || !rowText(body.question) ||
       !positive(body.number) || !positive(body.revision) || !nonnegative(body.created_at) || !nonnegative(body.updated_at) ||
       (body.waiting !== 0 && body.waiting !== 1) || (body.multi_select !== 0 && body.multi_select !== 1)) {
     throw new Error("Invalid roaming decision fields");
@@ -163,11 +165,15 @@ function assertDecisionBody(body: Record<string, unknown>): void {
   const options = rowJson(body.options_json);
   if (!Array.isArray(options) || options.length < 2 || options.length > 4) throw new Error("Invalid roaming decision options");
   const labels = new Set<string>();
+  const foldedLabels = new Set<string>();
   for (const option of options) {
     if (!object(option) || !exactKeys(option, Object.hasOwn(option, "preview") ? ["label", "effect", "preview"] : ["label", "effect"]) ||
-        !rowText(option.label, true) || !rowText(option.effect) || ("preview" in option && !rowText(option.preview)) || labels.has(option.label)) {
+        !rowText(option.label, true) || [...option.label.trim()].length > 60 || !rowText(option.effect) || ("preview" in option && !rowText(option.preview))) {
       throw new Error("Invalid roaming decision option");
     }
+    const folded = option.label.trim().toLowerCase();
+    if (RESERVED_DECISION_LABELS.has(folded) || foldedLabels.has(folded)) throw new Error("Invalid roaming decision option label");
+    foldedLabels.add(folded);
     labels.add(option.label);
   }
   if (body.recommended_json !== null) {
@@ -240,7 +246,7 @@ export function assertRecordChange(value: unknown, key: StoreKey): asserts value
   let sessionRowIdentity: string | undefined;
   if (isSessionRowEntity(entity)) {
     const prefix = `${value.writerSession}/`;
-    if (!rowText(value.writerSession, true) || !value.rowKey.startsWith(prefix)) throw new Error("Invalid roaming session row key");
+    if (!rowText(value.writerSession, true) || value.writerSession.includes("/") || !value.rowKey.startsWith(prefix)) throw new Error("Invalid roaming session row key");
     sessionRowIdentity = value.rowKey.slice(prefix.length);
   }
   if (value.op === "delete") {

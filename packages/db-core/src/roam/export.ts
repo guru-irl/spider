@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
-import { isSessionRowEntity, SESSION_ROW_ENTITIES } from "../session-row-keys";
+import { SESSION_ROW_ENTITIES } from "../session-row-keys";
 import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
 import { HARD_BULK_BYTES, HARD_BULK_ROWS, HARD_BULK_APPLY_ROWS } from "./bulk-codec";
 import { sessionRowsActive } from "./layout";
@@ -72,7 +72,6 @@ function assertExportPosition(db: Db, request: ExportPosition, policy: ExportPol
 function openExport(db: Db, request: ExportPosition) {
   const meta = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1").get() as Meta | undefined;
   if (!meta || meta.store_key === null || meta.roamable !== 1 || meta.problem !== null) throw new Error("Roaming store is not ready for export");
-  const optionalActive = storeScope(meta.store_key) === "worktree" && sessionRowsActive(db);
   const head = headAtCursor(db, request.after);
   const sender = { storeKey: meta.store_key, machineId: meta.machine_id, stream: meta.stream_id };
   const header: BatchHeader = {
@@ -81,12 +80,9 @@ function openExport(db: Db, request: ExportPosition) {
   };
   assertBatchHeader(header);
   if (encodedHeader(header).length > HARD_BATCH_BYTES) throw new Error("Roaming batch header exceeds the hard limit");
-  return { head, sender, header, optionalActive };
+  return { head, sender, header };
 }
-function encodedChange(row: ChangeRow, header: BatchHeader, sender: ScopedStream, policy: ExportPolicy, optionalActive: boolean, relayRefs?: true) {
-  // An inactive receiver can have imported rows in its own ledger. A full
-  // export cannot omit them without punching a hole in the contiguous stream.
-  if (!optionalActive && isSessionRowEntity(row.entity)) throw new Error("Session row activation is required to export this roaming range");
+function encodedChange(row: ChangeRow, header: BatchHeader, sender: ScopedStream, policy: ExportPolicy, relayRefs?: true) {
   const { record, cache } = relayRefs === true && peerRowSkip(sender.machineId, row.origin_machine, row.entity) === "relayed"
     ? { record: { seq: row.seq, relayedChangeId: row.change_id }, cache: null }
     : project(row, sender, policy);
@@ -107,7 +103,7 @@ export async function exportBatch(
   if (!Number.isSafeInteger(request.targetBytes) || request.targetBytes < 1) throw new Error("Invalid roaming export request");
   const target = Math.min(request.targetBytes, HARD_BATCH_BYTES);
   const snapshot = db.raw.transaction(() => {
-    const { sender, header: initial, optionalActive } = openExport(db, request);
+    const { sender, header: initial } = openExport(db, request);
     let header = initial;
     const records: Buffer[] = [];
     const caches = new Map<number, string>();
@@ -116,7 +112,7 @@ export async function exportBatch(
     const rows = changeRows(db, sender.storeKey, "seq > ?").iterate(request.after) as IterableIterator<ChangeRow>;
     for (const row of rows) {
       if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
-      const { line, cache } = encodedChange(row, header, sender, policy, optionalActive, request.relayRefs);
+      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
       const next: BatchHeader = { ...header, through: row.seq, count: records.length + 1 };
       const size = encodedHeader(next).length + recordBytes + line.length;
       if (cache !== null) caches.set(row.seq, cache);
@@ -145,10 +141,10 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
     throw new Error("Invalid roaming bulk export limits");
   if (cutoffBytes >= maxBytes) return null;
   // Ledger rows are append-only. Later writers may add rows, but not to this prefix.
-  const { sender, header, optionalActive, end, headerBytes } = db.raw.transaction(() => {
-    const { head, sender, header, optionalActive } = openExport(db, request);
+  const { sender, header, end, headerBytes } = db.raw.transaction(() => {
+    const { head, sender, header } = openExport(db, request);
     const end = Math.min(head, header.after + HARD_BULK_ROWS);
-    return { sender, header, optionalActive, end, headerBytes: encodedHeader({ ...header, through: end, count: end - header.after }).length };
+    return { sender, header, end, headerBytes: encodedHeader({ ...header, through: end, count: end - header.after }).length };
   }).deferred();
   const statement = changeRows(db, sender.storeKey, "seq > ? AND seq <= ?");
   let through = header.after, recordBytes = 0;
@@ -157,7 +153,7 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
     let last = through, bytes = 0, capped = false;
     for (const row of statement.iterate(through, end) as IterableIterator<ChangeRow>) {
       if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
-      const { line, cache } = encodedChange(row, header, sender, policy, optionalActive, request.relayRefs);
+      const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
       if (headerBytes + recordBytes + bytes + line.length > maxBytes) { capped = true; break; }
       if (lines.length && bytes + line.length > HARD_BATCH_BYTES) break;
       if (cache !== null) caches.set(row.seq, cache);

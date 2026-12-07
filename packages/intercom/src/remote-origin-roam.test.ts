@@ -261,6 +261,15 @@ it("refuses replyTo on a remote send and accepts the same text without it", asyn
   expect(deliveries).toEqual(["new update"]);
 });
 
+it("puts a wrong-machine suggestion in the tool error without sending", async () => {
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async () => ({ kind: "refused", code: "no-match", suggestion: "other.invalid/helper" }), reply: noOutbound,
+  }));
+  const result = await f.execute({ action: "send", to: "mac/helper", message: "check" });
+  expect(result.content[0].text).toContain("other.invalid/helper");
+  expect(result.details).toMatchObject({ error: true, code: "no-match" });
+});
+
 it.each(["send", "ask"] as const)("names every unsupported option on a remote %s", async action => {
   const dispatched: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({

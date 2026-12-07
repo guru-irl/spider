@@ -236,6 +236,22 @@ describe("negotiated intercom wire contract", () => {
     }
   });
 
+  it("keeps cross-box routing metadata on the leg that uses it", () => {
+    const selected = { kind: "result", ...responseHeader, for: "lookup", outcome: { kind: "matches", rows: [row],
+      target: { machineId: "machine-b", label: "Box B", generation: "generation-2" } } };
+    const suggested = { ...selected, outcome: { kind: "refused", code: "no-match", suggestion: "box-b.invalid/Recipient" } };
+    expect(decodeHubToBoxLinkOperation(selected)).toEqual(selected);
+    expect(decodeHubToBoxLinkOperation(suggested)).toEqual(suggested);
+    expect(decodeLinkOperation(selected)).toBeNull();
+    expect(decodeLinkOperation(suggested)).toBeNull();
+    expect(decodeHubToBoxLinkOperation({ ...suggested, outcome: { ...suggested.outcome, code: "changed" } })).toBeNull();
+    const relayed = { ...delivery, targetGeneration: "generation-2" };
+    expect(decodeLinkOperation(relayed)).toEqual(relayed);
+    expect(decodeLinkOperation({ ...relayed, targetGeneration: "" })).toBeNull();
+    expect(decodeLinkOperation({ ...relayed, delivery: "reply", replyTo: "ask" })).toBeNull();
+    expect(decodeHubToBoxLinkOperation({ ...relayed, originLabel: "Box A" })).toBeNull();
+  });
+
   it("carries grouped partial rosters without adding fields to rows", () => {
     const listed = { kind: "result", ...responseHeader, for: "roster", outcome: { kind: "roster",
       groups: [{ machineId: "machine-b", label: "Box B", rows: [row] }],

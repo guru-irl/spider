@@ -1,7 +1,7 @@
 import net from "node:net";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { decodeBoxToHubLinkOperation, decodeHubLinkDelivery, INTERCOM_LINK_FEATURE,
+import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeHubLinkDelivery, INTERCOM_LINK_FEATURE,
   label, type HubLinkDelivery, type LinkLookup, type LinkDelivery, type LinkResult, type LinkOutcome, type PinnedEndpoint, type RosterRow,
 } from "../roam-link.js";
 import { V0_ASK_MAX_MS, V0_INTERCOM_BYTES, V0_INTERCOM_MS, v0TextFits } from "../roam-v0.js";
@@ -133,7 +133,7 @@ function privateReply(value: unknown, request: Exclude<LinkBrokerRequest, { kind
   if (request.kind === "linkGeneration" && value.kind === "linkGeneration" && exact(value, [...base, "generation"]) &&
       (value.generation === null || isLinkIdentifier(value.generation))) return { kind: "linkGeneration", generation: value.generation };
   if (request.kind === "submitLink" && value.kind === "submitted" && exact(value, [...base, "result"])) {
-    const op = request.operation, result = decodeBoxToHubLinkOperation(value.result);
+    const op = request.operation, result = decodeHubToBoxLinkOperation(value.result);
     if (result?.kind === "result" && correlatesSubmission(result, { hubId: request.hubId, generation: op.generation },
       op.operationId, op.kind, op.kind === "deliver" ? op.message.id : null)) return { kind: "submitted", result };
   }

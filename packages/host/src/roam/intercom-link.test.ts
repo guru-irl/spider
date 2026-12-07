@@ -95,8 +95,56 @@ it("routes a hub alias on the hub to the enrolled box", async () => {
   expect(operations.map(op => [op.kind, op.toMachineId])).toEqual([["lookup", boxId], ["lookup", boxId], ["deliver", boxId]]);
 });
 
-it("does not contact the broker for an unrelated machine qualifier", async () => {
+const otherId = "33333333-3333-4333-8333-333333333333";
+
+it.each(["other.invalid/helper", `${otherId}/helper`])("sends to %s using the enrolled hub's poll", async selector => {
   const { link, request } = enrolledBox();
-  expect(await link.prepareLinkTarget("unrelated.invalid/observer")).toEqual({ kind: "refused", code: "not-configured" });
-  expect(request).not.toHaveBeenCalled();
+  request.mockImplementation(async (_agent, frame) => {
+    if (frame.kind === "linkGeneration") return { kind: "linkGeneration", generation: "current" };
+    if (frame.kind !== "submitLink" || frame.hubId !== hubId) throw new Error("Expected the enrolled hub's poll");
+    const op = frame.operation;
+    expect(op.generation).toBe("current");
+    const result = { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId } as const;
+    if (op.kind === "lookup") return { kind: "submitted", result: { ...result, for: "lookup", outcome: op.selector.by === "id"
+      ? { kind: "refused", code: "no-match" }
+      : { kind: "matches", rows: [{ sessionId: "other-session", name: "helper", endpointEpoch: "other-epoch", pin: { kind: "resident" } }],
+        target: { machineId: otherId, label: "other.invalid", generation: "destination-current" } } } };
+    expect(op).toMatchObject({ delivery: "send", toMachineId: otherId, targetGeneration: "destination-current",
+      target: { machineId: otherId, sessionId: "other-session", endpointEpoch: "other-epoch" } });
+    return { kind: "submitted", result: { ...result, for: "deliver", outcome: { kind: "socket_delivered", id: op.message.id } } };
+  });
+  const plan = await link.prepareLinkTarget(selector);
+  expect(plan).toMatchObject({ kind: "remote", target: { machineId: otherId, id: "other-session" } });
+  if (plan.kind !== "remote") throw new Error("Expected another box");
+  expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
+});
+
+it("replies to the box named in the broker's live grant, not by a new lookup", async () => {
+  const { link, request } = enrolledBox();
+  request.mockImplementation(async (_agent, frame) => {
+    if (frame.kind === "linkGeneration") return { kind: "linkGeneration", generation: "current" };
+    if (frame.kind === "getReplyGrant") return { kind: "replyGrant", generation: "current", remainingMs: 10_000,
+      recipient: frame.recipient, asker: { machineId: otherId, sessionId: "asker", scopeId: null, endpointEpoch: "other", pin: { kind: "resident" } } };
+    if (frame.kind !== "submitLink" || frame.hubId !== hubId || frame.operation.kind !== "deliver") throw new Error("Expected a reply on the hub's poll");
+    const op = frame.operation;
+    expect(op).toMatchObject({ delivery: "reply", replyTo: "ask", toMachineId: otherId, generation: "current", target: { sessionId: "asker" } });
+    return { kind: "submitted", result: { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId,
+      for: "deliver", outcome: { kind: "socket_delivered", id: op.message.id } } };
+  });
+  expect(await link.reply("ask", { id: "answer", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "answer" });
+});
+
+
+it("returns the hub's correction for a name miss without retargeting the message", async () => {
+  const { link, request } = enrolledBox();
+  request.mockImplementation(async (_agent, frame) => {
+    if (frame.kind === "linkGeneration") return { kind: "linkGeneration", generation: "current" };
+    if (frame.kind !== "submitLink" || frame.hubId !== hubId || frame.operation.kind !== "lookup")
+      throw new Error("Expected only lookups on the enrolled hub's poll");
+    const op = frame.operation;
+    return { kind: "submitted", result: { kind: "result", machineId: hubId, generation: op.generation, operationId: op.operationId,
+      for: "lookup", outcome: { kind: "refused", code: "no-match",
+        ...(op.toMachineId === `@${hubId}` && { suggestion: "other.invalid/helper" }) } } };
+  });
+  expect(await link.prepareLinkTarget("desk.invalid/helper")).toEqual({ kind: "refused", code: "no-match", suggestion: "other.invalid/helper" });
 });

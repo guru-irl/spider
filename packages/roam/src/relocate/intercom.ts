@@ -2,6 +2,7 @@ import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeLinkFra
   type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkLookupOutcome, type LinkOperation, type LinkOutcome, type LinkRefusalCode, type LinkResult, type PinnedEndpoint,
 } from "@spider/intercom/roam-link";
 import { linkThreadOf, requestLinkBroker, samePinnedEndpoint, waitForLinkReply, type LinkAskOutcome, type LinkBrokerReply } from "@spider/intercom/broker/roam-link-client";
+import { qualifiedLinkSessionId } from "@spider/intercom/host-api";
 import { submissionFailure } from "@spider/intercom/broker/relay-links";
 import type { ManagedIntercomLinks, NegotiatedLink } from "./relay-service";
 import { readPeerRevocation } from "../revocation";
@@ -786,6 +787,10 @@ export async function runIntercomLinkReceive(root: string, relayId: string, inst
     : refuse(result.kind === "refused" ? result.code : "incomplete");
 }
 
+// An @-qualified lookup asks the hub to resolve the machine. Older hubs see
+// a non-hub destination and refuse it without losing the poll generation.
+export const delegatedLookupTarget = (machine: string): string => `@${machine}`;
+
 export interface LinkDispatcher {
   forward(origin: PolledOrigin, operation: LinkOperation, signal: AbortSignal): Promise<LinkResult>;
   local(operation: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult>;
@@ -799,6 +804,7 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
   // A broker failure after handoff must not make its still-live grant reusable.
   const spentReplies = new WeakMap<NegotiatedLink, Set<string>>();
   const repliesInFlight = new Set<string>();
+  const suggesting = new Set<string>();
   async function dispatch(origin: PolledOrigin | null, op: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult> {
     const pickedAt = performance.now();
     const refuse = (code: LinkRefusalCode) => linkFailure(hubId, op, code);
@@ -808,23 +814,31 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     let config: RoamConfig;
     try { config = readLocalIdentity(root); } catch { return refuse("invalid-config"); }
     if (config.machineId !== hubId || config.role !== "hub" || hubId !== config.hubMachineId || !config.enabled || config.intercom.enabled ||
-        fromMachineId !== op.from.machineId || (origin ? op.toMachineId !== hubId : op.toMachineId === hubId)) return refuse("unauthorized");
+        fromMachineId !== op.from.machineId || fromMachineId === op.toMachineId) return refuse("unauthorized");
     if (op.kind === "deliver") {
       if (!linkDeliveryFits(op)) return refuse("invalid");
       if (op.target.machineId !== op.toMachineId || op.target.scopeId !== op.from.scopeId) return refuse("unauthorized");
       if (op.target.sessionId === op.from.sessionId) return refuse("self");
     }
-    const boxId = origin ? fromMachineId : op.toMachineId;
-    const link = ports.currentLink(boxId);
+    const source = origin ? ports.currentLink(fromMachineId) : null;
+    const destination = op.toMachineId === hubId ? null : ports.currentLink(op.toMachineId);
+    const link = origin ? source : destination;
     if (!link || link.generation !== op.generation || origin && origin.generation !== op.generation) return refuse("changed");
-    const active = () => !signal.aborted && ports.currentLink(boxId) === link;
-    const route = () => readManagedIntercomRoutes(root, readLocalIdentity(root)).find(peer => sameIntercomRoute(link.peer, peer));
-    let peer: Peer | undefined;
-    try { peer = route(); } catch { return refuse("invalid-config"); }
-    if (!peer) return refuse("unauthorized");
+    if (op.toMachineId !== hubId && !destination) return refuse("unreachable");
+    const relayed = !!source && !!destination;
+    if (op.kind === "deliver" && (relayed && op.delivery !== "reply"
+      ? op.targetGeneration !== destination.generation : op.targetGeneration !== undefined)) return refuse("changed");
+    const active = () => !signal.aborted && (!source || ports.currentLink(fromMachineId) === source) &&
+      (!destination || ports.currentLink(op.toMachineId) === destination);
+    const routesCurrent = () => {
+      const routes = readManagedIntercomRoutes(root, readLocalIdentity(root));
+      return (!source || routes.some(peer => sameIntercomRoute(source.peer, peer))) &&
+        (!destination || routes.some(peer => sameIntercomRoute(destination.peer, peer)));
+    };
+    try { if (!routesCurrent()) return refuse("unauthorized"); } catch { return refuse("invalid-config"); }
     // New boxes resolve the ID against their own table. Previous-release
     // boxes display this machine ID until they update.
-    const originLabel = intercomPeerLabel(fromMachineId, origin ? peer.alias : undefined);
+    const originLabel = intercomPeerLabel(fromMachineId, source?.peer.alias);
     if (!label(originLabel)) return refuse("invalid-config");
     const endpoints = op.kind === "deliver" ? [op.from, op.target] : [op.from];
     let release: (() => void) | null = null, attempted = false;
@@ -842,7 +856,8 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
         if (!release) return refuse("rate-limited");
         signal.addEventListener("abort", release, { once: true });
       }
-      if (!await ports.checkCurrent(link) || !active() || !route()) return refuse("changed");
+      const checks = relayed ? [ports.checkCurrent(source), ports.checkCurrent(destination)] : [ports.checkCurrent(link)];
+      if (!(await Promise.all(checks)).every(Boolean) || !active() || !routesCurrent()) return refuse("changed");
       const { agentDir } = readV0Routes(root, config);
       let fromName: string | undefined;
       if (!origin) {
@@ -853,7 +868,7 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
         if (rechecked.rows.length !== 1 || !samePinnedEndpoint(op.from, { ...op.from, sessionId: row.sessionId,
           pin: row.pin, endpointEpoch: row.endpointEpoch })) return refuse("changed");
         fromName = row.name;
-        if (!active() || !route()) return refuse("changed");
+        if (!active() || !routesCurrent()) return refuse("changed");
       }
       const stale = checkLinkHomes(root, config, endpoints);
       if (stale) return refuse(stale);
@@ -876,9 +891,13 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
           askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
         }
       }
-      if (origin) {
+      if (!destination) {
         // Rewrite the broker-facing machine from the independently polled route.
-        let delivery: HubLinkDelivery | null = op.kind === "deliver" ? { ...op, from: { ...op.from, machineId: fromMachineId }, originLabel } : null;
+        let delivery: HubLinkDelivery | null = null;
+        if (op.kind === "deliver") {
+          const { targetGeneration: _targetGeneration, ...message } = op;
+          delivery = { ...message, from: { ...op.from, machineId: fromMachineId }, originLabel };
+        }
         if (delivery?.delivery === "ask") {
           const timeoutMs = Math.floor(askUntil - performance.now());
           if (timeoutMs <= 0) return refuse("asker-no-longer-waiting");
@@ -894,19 +913,24 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
           : result.kind === "refused" ? refuse(result.code) : unknown();
         return checkedLookup(op, lookupOutcome(result));
       }
-      let outbound: LinkLookup | HubLinkDelivery = op as LinkLookup;
+      // Generations belong to individual links. The box checks its own, and
+      // the result sent to the source stays correlated with the original poll.
+      const carrier = { generation: destination.generation, operationId: relayed ? randomUUID() : op.operationId };
+      let outbound: LinkLookup | HubLinkDelivery;
       if (op.kind === "deliver") {
-        const { fromName: _callerName, ...delivery } = op;
-        outbound = { ...delivery, originLabel, ...(fromName === undefined ? {} : { fromName }) };
-      }
+        const { fromName: registeredName, targetGeneration: _targetGeneration, ...delivery } = op;
+        const name = origin ? registeredName : fromName;
+        outbound = { ...delivery, ...carrier, from: { ...op.from, machineId: fromMachineId }, originLabel,
+          ...(name === undefined ? {} : { fromName: name }) };
+      } else outbound = { ...op, ...carrier };
       const body = Buffer.from(`${JSON.stringify(outbound)}\n`);
       let refusedAtHandoff: LinkRefusalCode = "unreachable";
       let output: Buffer;
       try {
-        output = await ports.exec(link.pin.handle, ["roam", "agent", "--v0", "intercom-link", "receive", hubId, link.brokerInstanceId], {
+        output = await ports.exec(destination.pin.handle, ["roam", "agent", "--v0", "intercom-link", "receive", hubId, destination.brokerInstanceId], {
           signal, timeoutMs: V0_INTERCOM_MS, maxBytes: V0_INTERCOM_BYTES, postReserveMs: POST_CHECK_MS,
           stdinForTimeout() {
-            refusedAtHandoff = !active() || !route() ? "changed" : checkLinkHomes(root, config, endpoints) ?? "unreachable";
+            refusedAtHandoff = !active() || !routesCurrent() ? "changed" : checkLinkHomes(root, config, endpoints) ?? "unreachable";
             if (refusedAtHandoff !== "unreachable") throw new Error("Intercom route or endpoint changed");
             if (replyThread && performance.now() >= askUntil) {
               refusedAtHandoff = "changed";
@@ -938,9 +962,9 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
         });
       } catch { return attempted ? unknown() : refuse(refusedAtHandoff); }
       const result = decodeLinkFrame(output, decodeBoxToHubLinkOperation);
-      if (!active() || !result || result.kind !== "result" || !resultMatches(result, boxId, op)) return unknown();
+      if (!active() || !routesCurrent() || !result || result.kind !== "result" || !resultMatches(result, destination.peer.machineId, outbound)) return unknown();
       if (op.kind === "lookup" && result.for === "lookup") return checkedLookup(op, result.outcome);
-      return { ...result, machineId: hubId };
+      return { ...result, ...linkHeader(hubId, op) };
     } catch { return attempted ? unknown() : refuse("unreachable"); }
     finally {
       if (release) { signal.removeEventListener("abort", release); release(); }
@@ -960,13 +984,77 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
           if (code) return refuse(code);
         }
       }
-      return { ...linkHeader(hubId, request), for: "lookup", outcome };
+      // A receiving box supplies rows only. Never trust its route metadata or suggestions.
+      return { ...linkHeader(hubId, request), for: "lookup", outcome: outcome.kind === "refused"
+        ? { kind: "refused", code: outcome.code }
+        : { kind: "matches", rows: outcome.rows, ...(relayed && { target: {
+            machineId: op.toMachineId, label: intercomPeerLabel(op.toMachineId, destination.peer.alias), generation: destination.generation,
+          } }) } };
     }
   }
+  async function lookup(origin: PolledOrigin | null, request: LinkLookup, signal: AbortSignal): Promise<LinkResult> {
+    const from = origin?.machineId ?? hubId;
+    const delegated = origin && request.toMachineId.startsWith("@");
+    if (origin && request.toMachineId !== hubId && !delegated) return linkFailure(hubId, request, "unauthorized");
+    let to = request.toMachineId;
+    if (delegated) {
+      const qualifier = to.slice(1).toLowerCase();
+      if (!label(qualifier)) return linkFailure(hubId, request, "invalid");
+      try {
+        const source = ports.currentLink(from);
+        const peers = readManagedIntercomRoutes(root, readLocalIdentity(root));
+        if (request.from.machineId !== from || !source || source.generation !== origin.generation ||
+            source.generation !== request.generation || !peers.some(peer => sameIntercomRoute(source.peer, peer)))
+          return linkFailure(hubId, request, "unauthorized");
+        if (qualifier === hubId) to = hubId;
+        else {
+          const peer = isMachineId(qualifier) ? peers.find(peer => peer.machineId === qualifier)
+            : peers.find(peer => peer.alias.toLowerCase() === qualifier);
+          if (!peer) return linkFailure(hubId, request, "not-configured");
+          to = peer.machineId;
+        }
+      } catch { return linkFailure(hubId, request, "invalid-config"); }
+    }
+    const op = { ...request, toMachineId: to };
+    if (delegated && to !== hubId && op.selector.by === "name") {
+      // Try the exact ID first, without resolving the alias again on a miss.
+      const selected = ports.currentLink(to);
+      const exact = await dispatch(origin, { ...op, selector: { ...op.selector, by: "id" } }, signal);
+      if (exact.for !== "lookup" || exact.outcome.kind !== "refused" || exact.outcome.code !== "no-match") return exact;
+      if (ports.currentLink(to) !== selected) return linkFailure(hubId, op, "changed");
+    }
+    const result = await dispatch(origin, op, signal);
+    // Old boxes never send delegated lookups and keep their original reply shape.
+    if (origin && !delegated || op.selector.by !== "name" || result.for !== "lookup" ||
+        result.outcome.kind !== "refused" || result.outcome.code !== "no-match" || signal.aborted ||
+        suggesting.has(from) || suggesting.size >= 4) return result;
+    suggesting.add(from);
+    try {
+      const peers = readManagedIntercomRoutes(root, readLocalIdentity(root));
+      const alternatives = peers.filter(peer => peer.machineId !== from && peer.machineId !== to && ports.currentLink(peer.machineId))
+        .map(peer => ({ id: peer.machineId, label: /^(mac|hub)$/i.test(peer.alias) || isMachineId(peer.alias.toLowerCase())
+          ? peer.machineId : intercomPeerLabel(peer.machineId, peer.alias) }));
+      if (hubId !== from && hubId !== to) alternatives.push({ id: hubId, label: "hub" });
+      if (alternatives.length > 8) return result;
+      const search = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+      const matches = (await Promise.all(alternatives.map(async peer => {
+        // These are read-only same-scope lookups, never a fallback delivery.
+        const alternate = await dispatch(origin, { ...op, toMachineId: peer.id,
+          generation: origin ? op.generation : ports.currentLink(peer.id)?.generation ?? "" }, search);
+        if (alternate.for === "lookup" && alternate.outcome.kind === "matches" && alternate.outcome.rows[0].name)
+          return qualifiedLinkSessionId(peer.label, alternate.outcome.rows[0].name);
+      }))).filter(match => match !== undefined);
+      return !search.aborted && matches.length === 1 ? { ...result, outcome: { ...result.outcome, suggestion: matches[0] } } : result;
+    } catch { return result; }
+    finally { suggesting.delete(from); }
+  }
   return { forward(origin: PolledOrigin, operation: LinkOperation, signal: AbortSignal) {
-    if (operation.kind === "deliver" || operation.kind === "lookup") return dispatch(origin, operation, signal);
+    if (operation.kind === "lookup") return lookup(origin, operation, signal);
+    if (operation.kind === "deliver") return dispatch(origin, operation, signal);
     return Promise.resolve(submissionFailure(hubId, origin.generation, operation.operationId, "roster", null, "unsupported"));
-  }, local(operation: LinkDispatchOperation, signal: AbortSignal) { return dispatch(null, operation, signal); } };
+  }, local(operation: LinkDispatchOperation, signal: AbortSignal) {
+    return operation.kind === "lookup" ? lookup(null, operation, signal) : dispatch(null, operation, signal);
+  } };
 }
 
 

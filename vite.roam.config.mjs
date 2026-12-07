@@ -2,6 +2,7 @@ import { defineConfig } from "vite";
 import { builtinModules } from "node:module";
 import entries from "./scripts/roam-entries.json" with { type: "json" };
 import { isExactBoxPiPin } from "./scripts/build-id.mjs";
+import { forbiddenRoamDependency } from "./scripts/check-roam-bundle.mjs";
 import manifest from "./package.json" with { type: "json" };
 import { archiveMaps, sourcemap } from "./scripts/selection/build-maps.mjs";
 
@@ -19,10 +20,11 @@ export default defineConfig(({ mode }) => {
       "import.meta.spiderBoxPiPin": JSON.stringify(`spider-box-pi-pin:${piPin}`),
     },
     plugins: [{
-      name: "roam-no-pi-imports",
+      name: "roam-dependency-boundary",
       enforce: "pre",
       resolveId(source, importer) {
         if (source.startsWith("@earendil-works/pi-")) throw new Error(`Roaming cannot import pi packages: ${source} from ${importer}`);
+        if (forbiddenRoamDependency(source)) throw new Error(`Roaming cannot import ${source} from ${importer}`);
       },
     }, ...archiveMaps('roam')],
     ssr: { target: "node", noExternal: true },

@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { builtinModules } from "node:module";
 import ts from "typescript";
 import { readEmbeddedBoxPiPin } from "./build-id.mjs";
@@ -13,7 +13,11 @@ function checkImports(code, path) {
   // The visitor does not use node.parent and supplies the source file to getText.
   const tree = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
   if (tree.parseDiagnostics.length) throw new Error(`invalid roaming JavaScript: ${path}`);
+  const cliMain = basename(path) === "cli-main.mjs";
   const visit = node => {
+    if (cliMain && ts.isStringLiteralLike(node) && forbiddenRoamDependency(node.text)) {
+      throw new Error(`heavyweight dependency ${node.text} in roaming entry: ${path}`);
+    }
     if (ts.isStringLiteralLike(node) && node.text.trim() === "A runtime request file is required") {
       throw new Error(`unexpected remote runtime main in roaming entry: ${path}`);
     }
@@ -33,6 +37,21 @@ function checkImports(code, path) {
   };
   visit(tree);
   if (code.includes("node_modules/@earendil-works/pi-")) throw new Error(`pi import in roaming entry: ${path}`);
+  if (cliMain) {
+    // Unminified builds retain source paths in their module banners.
+    for (const [, module] of code.matchAll(/^\/\/\s*(?:#region\s+)?(\S+)\s*$/gm)) {
+      if (/(?:^|\/)packages\/context\/src\/index\.ts$/.test(module) ||
+          /(?:^|\/)packages\/memory\/src\/(?!(?:scanner|tags)\.ts$)/.test(module) ||
+          /(?:^|\/)node_modules\/fastembed(?:\/|$)/.test(module)) {
+        throw new Error(`heavyweight bundled module ${module} in roaming entry: ${path}`);
+      }
+    }
+  }
+}
+
+export function forbiddenRoamDependency(id) {
+  return /^(?:fastembed|@spider\/(?:context|memory))(?:\/|$)/.test(id) &&
+    id !== "@spider/context/conversations/catch-up" && id !== "@spider/memory/tags" && id !== "@spider/memory/scanner";
 }
 
 function checkHelper(code, path) {

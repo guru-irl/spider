@@ -1,6 +1,6 @@
 import { lstatSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { catchUpFile } from "@spider/context";
+import { catchUpFile } from "@spider/context/conversations/catch-up";
 import { openDb, openDbReadOnly } from "@spider/db-core";
 import { isConversationGeneration } from "@spider/db-core/roam/conversation-feed";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";

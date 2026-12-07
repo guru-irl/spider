@@ -165,7 +165,7 @@ it("A's shutdown preserves B's todo handler in two overlapping activations", asy
   }
   const result = await b.tools.get("spider")!.execute("b-todo", { action: "todo", op: "list" }, undefined, undefined, toolCtx("b"));
   expect(result.isError).toBe(false);
-  expect(result.details).toEqual([]);
+  expect(result.details).toEqual({ todos: [], done: 0 });
   await b.emit("session_shutdown");
   expect(getAction("todo")).toBeUndefined();
 });
@@ -203,7 +203,7 @@ it.each(["A", "B"])("overlapping activations dispatch their own closures when %s
   await slash(survivor, "survivor", `${remaining}:5`);
   const todo = await survivor.tools.get("spider")!.execute("survivor-todo", { action: "todo", op: "list" }, undefined, undefined, toolCtx("survivor"));
   expect(todo.isError).toBe(false);
-  expect(todo.details).toEqual([]);
+  expect(todo.details).toEqual({ todos: [], done: 0 });
 });
 
 it("does not borrow another activation's handler for an action absent from its own map", async () => {

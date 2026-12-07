@@ -238,7 +238,25 @@ function clearTodoCollision(
   effects.winning(before, null, { ...change, rowKey: collision.uuid, op: "delete", body: null });
 }
 
-function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter, sessionHome: SessionHome, peer: MachineId | null): void {
+function clearDecisionCollision(db: Db, change: Change, localMachine: MachineId, sessionHome: SessionHome, sender: MachineId): void {
+  if (change.entity !== "decisions" || change.op !== "put" || !change.body || change.body.answer_seq === null) return;
+  const sessionId = change.writerSession!;
+  const collision = db.prepare("SELECT * FROM decisions WHERE session_id = ? AND answer_seq = ? AND roam_key <> ?")
+    .get(sessionId, change.body.answer_seq, change.rowKey) as ({ roam_key: string } & JsonObject) | undefined;
+  if (!collision) return;
+  const tracked = db.prepare(`SELECT 1 FROM roam_changes WHERE entity = 'decisions' AND row_key = ?
+    UNION ALL SELECT 1 FROM roam_versions WHERE entity = 'decisions' AND row_key = ? LIMIT 1`).get(collision.roam_key, collision.roam_key);
+  const home = tracked ? null : sessionHome(sessionId);
+  if (!home || typeof home !== "object" || home.sessionId !== sessionId || home.machineId !== sender || sender === localMachine) {
+    throw new Error(`Roaming decision answer collision between ${collision.roam_key} and ${change.rowKey}`);
+  }
+  // Keep the whole legacy row locally, including its original delivery identity.
+  // Renumbering can make an answer already in the transcript look undelivered.
+  writeLocal(db, "decision-answer-collision", change.changeId, collision);
+  db.prepare("DELETE FROM decisions WHERE roam_key = ?").run(collision.roam_key);
+}
+
+function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter, sessionHome: SessionHome, sender: MachineId, peer: MachineId | null): void {
   const descriptor = DESCRIPTORS[change.entity];
   const before = baseRow(db, descriptor, change.rowKey);
   if (change.op === "delete") {
@@ -247,6 +265,7 @@ function writeWinner(db: Db, change: Change, meta: Meta, effects: ReplicaWriter,
     return;
   }
   clearTodoCollision(db, change, meta.machine_id, effects, sessionHome, peer);
+  clearDecisionCollision(db, change, meta.machine_id, sessionHome, sender);
   const body = change.body!;
   if (before) {
     const columns = descriptor.columns.filter(column => column !== descriptor.key);
@@ -374,7 +393,7 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
       change.clock.machine, change.clock.stream, change.writerSession, change.writerEpoch, change.schema,
       change.body === null ? null : JSON.stringify(change.body));
     if (comparison > 0) {
-      writeWinner(db, change, meta, writer, options.sessionHome, peer);
+      writeWinner(db, change, meta, writer, options.sessionHome, sender, peer);
       version.run(change.entity, change.rowKey, change.changeId, change.clock.ms, change.clock.count,
         change.clock.machine, change.clock.stream, change.op === "delete" ? 1 : 0);
       changed = true;

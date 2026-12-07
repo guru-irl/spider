@@ -1,3 +1,4 @@
+import { isSessionRowEntity } from "../session-row-keys";
 import type { Change, Entity, Home, JsonObject, MachineId } from "./types";
 
 /** An enrolled peer may publish its own changes, but never home changes. */
@@ -11,9 +12,12 @@ export function hubMayPublishHome(hub: MachineId, sender: MachineId, author: Mac
 }
 
 interface Ownership { author: MachineId | null; sessionId: string | null }
-export function peerMayWrite(sender: MachineId, change: Pick<Change, "op" | "writerSession">,
+export function peerMayWrite(sender: MachineId, change: Pick<Change, "entity" | "op" | "writerSession">,
   existing: Ownership | null, home: Pick<Home, "machineId"> | null | "unknown"): boolean {
   const ownsSession = change.writerSession !== null && home !== null && home !== "unknown" && home.machineId === sender;
+  if (isSessionRowEntity(change.entity)) {
+    return ownsSession && (existing ? existing.sessionId === change.writerSession : change.op === "put");
+  }
   if (existing) return existing.sessionId === change.writerSession && (existing.author === sender || ownsSession);
   return change.op === "put" && (change.writerSession === null || home === null || ownsSession);
 }

@@ -93,10 +93,10 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
   function openStore(key: StoreKey) {
     const scope = storeScope(key);
     if (key === "global") return { db: globalDb, effects, policy };
-    const db = withStoreLinkFence(globalDb, () => {
+    const { db, link, reused } = withStoreLinkFence(globalDb, () => {
       const link = readStoreLink(globalDb, key);
       if (!link && options.blockedStores?.includes(key)) throw new Error("legacy-record-unconverted: store mapping");
-      if (!link) return openLegacyStore(key, scope);
+      if (!link) return { db: openLegacyStore(key, scope), link: null, reused: false };
       if (link.storage === "native" && readRoamMachineRole(globalDb, dirname(globalDb.raw.name)) === "box") throw new Error("A box cannot open a native store link for replication");
       const legacy = handles.get(link.file);
       if (legacy) { handles.delete(link.file); legacy.close(); }
@@ -107,17 +107,21 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       const reused = use;
       try {
         use = openLinkedStore(globalDb, link, file => reused ?? openDb(file, { fileMustExist: true, checkpointOnClose: false, maxCoreSchemaVersion: 14 }));
-        // A linked store may receive rows before a local Pi has ever opened it
-        // on this release. Migrate its columns without activating capture.
-        if (scope === "worktree" && !reused) migrate(use, scope, { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
-        linkedHandles.set(key, { link, db: use });
-        return use;
+        return { db: use, link, reused: reused !== undefined };
       } catch (error) {
         if (use?.raw.open) use.close();
         linkedHandles.delete(key);
         throw error;
       }
     });
+    if (link && !reused) {
+      try {
+        // Match Pi's open order: prove the link under the catalog fence, then
+        // migrate the worktree without blocking other catalog writers.
+        if (scope === "worktree") migrate(db, scope, { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
+        linkedHandles.set(key, { link, db });
+      } catch (error) { db.close(); throw error; }
+    }
     if (config.enabled && config.role === "hub" && scope !== "worktree" &&
         (db.prepare("SELECT capture_enabled FROM roam_meta WHERE id=1").get() as { capture_enabled: number }).capture_enabled === 0) enableMemoryCapture(db, key);
     return { db, effects, policy };

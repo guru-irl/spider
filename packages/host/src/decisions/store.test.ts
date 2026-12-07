@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { openDbAt, paths, type Db } from "@spider/db-core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { createReplica } from "@spider/db-core/testutil";
+import { assertRecordChange } from "@spider/db-core/roam/codec";
+import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
+import { portableEnvelope, type ScopedLedgerRow } from "@spider/db-core/roam/scoped-prefix";
+import { seedSession } from "@spider/db-core/roam/seed";
+import { parsePullRequest } from "./pull-requests";
 import { openDecisionStore } from "./store";
 import type { AnswerDraft, DecisionFields, DecisionId, StatusReport } from "./types";
 
@@ -106,4 +112,52 @@ describe("decision store", () => {
     expect(store.answer({ ...draft("D1"), answer: { kind: "custom", text: "  Pilot first.\nThen compare.  " } }).answer)
       .toEqual({ kind: "custom", text: "Pilot first.\nThen compare." });
   });
+});
+
+it("validates each portable change captured from the local decision store", () => {
+  const fixture = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
+  onTestFinished(() => fixture.close());
+  const { db, storeKey } = fixture;
+  db.raw.pragma("synchronous = OFF");
+  seedSession(db, "session-a", 1, storeKey, 4096);
+  db.raw.transaction(() => {
+    for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(trigger.sql);
+  }).immediate();
+  const store = openDecisionStore(db, "session-a", () => date);
+  const pr = parsePullRequest("https://dev.azure.com/example/Mixed%20Project/_git/MixedRepo/pullrequest/42");
+  if (!pr) throw new Error("Invalid fixture pull request");
+  const ledger = db.prepare("SELECT *, body_json AS portable_json FROM roam_changes WHERE seq > ? ORDER BY seq");
+  let through = 0;
+  function validateNew(expected: string[]) {
+    const rows = (ledger.all(through) as ScopedLedgerRow[]).map(portableEnvelope);
+    expect(rows.map(({ entity, op }) => `${entity}:${op}`)).toEqual(expected);
+    for (const row of rows) assertRecordChange(row, storeKey);
+    through = rows.at(-1)?.seq ?? through;
+  }
+  const first = store.post({ ...fields, recommended: { label: "Write-through", reason: "Fresher counts." } });
+  validateNew(["decisions:put"]);
+  const updated = store.update(first.id, { question: "Should writes update cache?" });
+  validateNew(["decisions:put"]);
+  store.markSeen(first.id, updated.revision);
+  validateNew([]);
+  store.answer(draft(first.id, updated.revision));
+  validateNew(["decisions:put"]);
+  store.markDelivered(first.id);
+  validateNew(["decisions:put"]);
+  const second = store.post(fields);
+  validateNew(["decisions:put"]);
+  store.withdraw(second.id, "No longer needed.");
+  validateNew(["decisions:put"]);
+  for (let n = 0; n < 5; n++) {
+    store.setStatus(report);
+    validateNew(["status_reports:put"]);
+  }
+  store.setStatus(report);
+  validateNew(["status_reports:put", "status_reports:delete"]);
+  const [tracked] = store.editPullRequests([pr], []);
+  validateNew(["status_pull_requests:put"]);
+  store.savePullRequestResult(tracked, { kind: "open", title: "Local refresh" }, date);
+  validateNew([]);
+  store.editPullRequests([], [pr]);
+  validateNew(["status_pull_requests:delete"]);
 });

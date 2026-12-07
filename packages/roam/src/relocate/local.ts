@@ -22,7 +22,7 @@ import { inspectIdLock, claimIdLock, bootIdChanged, localBootId, type IdLockObse
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
-import { safeLaunchEnvironment, type PiSpawnRequest } from "@spider/herdr/sessions/launcher";
+import { carryPlacement, safeLaunchEnvironment, type PiSpawnRequest } from "@spider/herdr/sessions/launcher";
 import { HERDR_KINDS, type CoreIdentity, type SessionId as HerdrSessionId } from "@spider/herdr/contracts";
 import { invokeCli, observeCoreIdentity } from "@spider/herdr/client/hc";
 import { hubCoreSelection } from "../launchd";
@@ -245,7 +245,7 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
       const core = await observeCoreIdentity(binary,env,{timeoutMs:options.limits.controlMs});
       const launchEnv: NodeJS.ProcessEnv = {...env,HC_SESSION:core.sessionNamespace,HC_SOCKET:core.socket};
       const launch = { sessionId: home.sessionId, machineId: home.machineId, homeEpoch: home.epoch };
-      const carried = await hc.placementLabels?.(home.sessionId, AbortSignal.timeout(5_000)) ?? {};
+      const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, Math.min(5_000,options.limits.controlMs));
       const request: PiSpawnRequest = {sessionId:home.sessionId as unknown as HerdrSessionId,sessionFile:placement.file,cwd:placement.cwd,environment:{agentDirectory:launchEnv.PI_CODING_AGENT_DIR!,extensionArguments:[]},argv:piLaunchArgv(pi,placement.file,launchEnv,launch),env:launchEnv,terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{...carried,"spider.kind":"session","spider.session":home.sessionId,"spider.machine":home.machineId,"spider.roam.epoch":String(home.epoch)}}};
       await beforeSpawn?.();
       return hc.run(request,{started(){},exited(){}});

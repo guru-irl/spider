@@ -634,6 +634,18 @@ describe("v0 local runtime",()=>{
   await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
   expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
  });
+ it("detached exact-file launch does not wait for a placement lookup that never answers",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return new Promise<never>(()=>undefined);
+   runs.push([...argv]);return {address:"selected:t"};});
+  const io=createLocalIO({...f.options,limits:{...f.options.limits,controlMs:20}});
+  expect(await io.launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+ });
  it("detached exact-file launch uses the destination environment",async()=>{
   const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi);vi.stubEnv("HC_TERMINAL_ID","inherited");vi.stubEnv("HC_SESSION","foreign");vi.stubEnv("HC_SOCKET","/foreign.sock");vi.stubEnv("SPIDER_HERDR_LEASE_TOKEN","fake-lease");vi.stubEnv("SPIDER_HERDR_HANDOFF_FILE","/foreign-handoff");vi.stubEnv("SPIDER_GLOBAL_ROOT","/foreign-root");vi.stubEnv("AUTH_TOKEN","synthetic-secret");

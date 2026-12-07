@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, it } from 'vitest';
-import { selectPlacementLabels } from '../sessions/launcher.js';
+import { carryPlacement, selectPlacementLabels } from '../sessions/launcher.js';
 
 const session = (labels: Record<string, string>, createdMs?: number) =>
   ({ labels: { 'spider.kind': 'session', 'spider.session': 'session-1', ...labels }, createdMs });
@@ -57,4 +57,25 @@ it('prefers a known creation time over an unknown one, and the first of equal ti
 
 it.each([[[]], [[{ labels: null }, { labels: 'text' }, { labels: undefined }]]])('returns nothing without usable terminals: %j', sources => {
   expect(selectPlacementLabels('session-1', sources)).toEqual({});
+});
+
+it('carryPlacement keeps only the placement labels a lookup returns', async () => {
+  expect(await carryPlacement(async () => ({ 'herdr.space': 'sp-1', 'herdr.tab': 'tb-1', 'herdr.close': 'kill', 'spider.session': 'other', where: 'teams / 1' }), 'session-1'))
+    .toEqual({ 'herdr.space': 'sp-1', 'herdr.tab': 'tb-1', 'herdr.close': 'kill' });
+});
+
+it.each([
+  ['throws', async () => { throw new Error('hc unavailable'); }],
+  ['never answers', () => new Promise<Record<string, string>>(() => undefined)],
+  ['returns unsafe ids', async () => ({ 'herdr.space': 'sp 1', 'herdr.tab': 'tb-1' })],
+  ['returns nothing usable', async () => null as unknown as Record<string, string>],
+  ['is missing', undefined],
+])('carryPlacement gives no labels when the lookup %s', async (_name, lookup) => {
+  expect(await carryPlacement(lookup, 'session-1', 10)).toEqual({});
+});
+
+it('carryPlacement aborts a lookup that outlives its time', async () => {
+  let aborted = false;
+  await carryPlacement((_sessionId, { signal }) => new Promise<Record<string, string>>(() => { signal.addEventListener('abort', () => { aborted = true; }); }), 'session-1', 10);
+  expect(aborted).toBe(true);
 });

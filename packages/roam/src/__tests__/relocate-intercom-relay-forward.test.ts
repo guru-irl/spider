@@ -709,12 +709,17 @@ it("bounds parallel wrong-address searches even when a transport ignores cancell
   }
 });
 
-it("suggests the same-scope live name on the right box without delivering", async () => {
+it("suggests the checked session even when its name is another session's ID", async () => {
   const f = await twoBoxFixture();
   try {
-    expect(await f.submit(f.lookup(`@${f.hub.id}`, "observer", "name"))).toMatchObject({
-      outcome: { kind: "refused", code: "no-match", suggestion: "target.invalid/observer" },
-    });
+    const collision = await f.resident(f.d.machine, "observer", SCOPE, "different-name");
+    const result = await f.submit(f.lookup(`@${f.hub.id}`, "observer", "name"));
+    expect(result.outcome).toEqual({ kind: "refused", code: "no-match", suggestion: `${TARGET}//${f.d.pin.sessionId}` });
+    if (!("suggestion" in result.outcome) || !result.outcome.suggestion) throw new Error("Missing suggestion");
+    const [machine, sessionId] = result.outcome.suggestion.split("//").map(decodeURIComponent);
+    const retried = await f.submit(f.lookup(`@${machine}`, sessionId, "id"));
+    expect(retried.outcome).toMatchObject({ kind: "matches", target: { machineId: f.d.pin.machineId },
+      rows: [{ sessionId: f.d.pin.sessionId, endpointEpoch: f.d.pin.endpointEpoch, pin: f.d.pin.pin }] });
     expect((await f.submit(f.lookup(`@${f.hub.id}`, "private-session", "name"))).outcome).toEqual({
       kind: "refused", code: "no-match",
     });
@@ -722,6 +727,13 @@ it("suggests the same-scope live name on the right box without delivering", asyn
     expect(privateResult).toMatchObject({ outcome: { kind: "refused", code: "no-match" } });
     expect(privateResult?.outcome).not.toHaveProperty("suggestion");
     expect(await f.received()).toEqual([]);
+    if (retried.for !== "lookup" || retried.outcome.kind !== "matches" || !retried.outcome.target) throw new Error("Missing retry target");
+    const [row] = retried.outcome.rows;
+    const target = { ...f.d.pin, sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin };
+    const send = { ...f.delivery(f.boxPin, target, "retry-suggestion"), targetGeneration: retried.outcome.target.generation };
+    expect(await f.submit(send)).toMatchObject({ outcome: { kind: "socket_delivered" } });
+    await collision.listSessions();
+    expect(await f.received()).toEqual([{ id: "retry-suggestion", origin: ORIGIN }]);
   } finally { f.active.abort(); }
 });
 

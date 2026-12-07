@@ -2,7 +2,6 @@ import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeLinkFra
   type HubLinkDelivery, type LinkDelivery, type LinkLookup, type LinkLookupOutcome, type LinkOperation, type LinkOutcome, type LinkRefusalCode, type LinkResult, type PinnedEndpoint,
 } from "@spider/intercom/roam-link";
 import { linkThreadOf, requestLinkBroker, samePinnedEndpoint, waitForLinkReply, type LinkAskOutcome, type LinkBrokerReply } from "@spider/intercom/broker/roam-link-client";
-import { qualifiedLinkSessionId } from "@spider/intercom/host-api";
 import { submissionFailure } from "@spider/intercom/broker/relay-links";
 import type { ManagedIntercomLinks, NegotiatedLink } from "./relay-service";
 import { readPeerRevocation } from "../revocation";
@@ -1033,21 +1032,23 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     const deadline = performance.now() + SUGGESTION_BUDGET_MS;
     try {
       const peers = readManagedIntercomRoutes(root, readLocalIdentity(root));
-      const alternatives = peers.filter(peer => peer.machineId !== from && peer.machineId !== to && ports.currentLink(peer.machineId))
-        .map(peer => ({ id: peer.machineId, label: /^(mac|hub)$/i.test(peer.alias) || isMachineId(peer.alias.toLowerCase())
-          ? peer.machineId : intercomPeerLabel(peer.machineId, peer.alias) }));
-      if (hubId !== from && hubId !== to) alternatives.push({ id: hubId, label: "hub" });
+      const alternatives = peers.map(peer => peer.machineId).filter(id => id !== from && id !== to && ports.currentLink(id));
+      if (hubId !== from && hubId !== to) alternatives.push(hubId);
       if (alternatives.length > 8) return result;
-      const matches = await bounded(deadline, signal, async search => (await Promise.all(alternatives.map(async peer => {
+      const matches = await bounded(deadline, signal, async search => (await Promise.all(alternatives.map(async id => {
         // These are read-only same-scope lookups, never a fallback delivery.
-        const alternate = await dispatch(origin, { ...op, toMachineId: peer.id,
-          generation: origin ? op.generation : ports.currentLink(peer.id)?.generation ?? "" }, search);
+        const alternate = await dispatch(origin, { ...op, toMachineId: id,
+          generation: origin ? op.generation : ports.currentLink(id)?.generation ?? "" }, search);
         // dispatch rejects an ambiguous lookup before returning its checked row.
-        if (alternate.for === "lookup" && alternate.outcome.kind === "matches" && alternate.outcome.rows[0].name)
-          return qualifiedLinkSessionId(peer.label, alternate.outcome.rows[0].name);
+        if (alternate.for === "lookup" && alternate.outcome.kind === "matches")
+          return { machineId: id, sessionId: alternate.outcome.rows[0].sessionId };
       }))).filter(match => match !== undefined));
-      return !signal.aborted && performance.now() < deadline && matches.length === 1
-        ? { ...result, outcome: { ...result.outcome, suggestion: matches[0] } } : result;
+      if (signal.aborted || performance.now() >= deadline || matches.length !== 1) return result;
+      const [{ machineId, sessionId }] = matches;
+      const encodedId = encodeURIComponent(sessionId);
+      if (!selectedTarget(`${machineId}/${encodedId}`)) return result;
+      // A double slash asks the sender to use both IDs without alias or name fallback.
+      return { ...result, outcome: { ...result.outcome, suggestion: `${machineId}//${encodedId}` } };
     } catch { return result; }
     finally { suggesting.delete(from); }
   }

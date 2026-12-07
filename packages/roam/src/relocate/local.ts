@@ -53,6 +53,16 @@ function finishedTerminal(terminal: string, row: Record<string,unknown>): LocalT
   // finished row cannot identify a live owner, even if it still has a PID.
   return {terminal,state:"finished",pid:null};
 }
+const shellNames = new Set(["sh","bash","zsh","dash","fish","ksh"]);
+const shellFlags = new Set(["-l","-i","--login","--interactive"]);
+const shellName = (value: unknown): boolean => typeof value === "string" && shellNames.has(basename(value).replace(/^-/,""));
+/** A plain shell that runs nothing: it is the terminal's program and its foreground job, with no command or session file. */
+function idleShell(detail: Record<string,unknown> | undefined): boolean {
+  if (!detail) return false;
+  const {argv,foreground,pid} = detail, front = foreground && typeof foreground === "object" ? foreground as Record<string,unknown> : undefined;
+  return Array.isArray(argv) && shellName(argv[0]) && argv.slice(1).every(arg => typeof arg === "string" && shellFlags.has(arg)) &&
+    Number.isSafeInteger(pid) && (pid as number) > 0 && front !== undefined && front.pid === pid && shellName(front.name);
+}
 type ShutdownResult = { delivered: boolean; code?: number; reason?: string; transport?: Diagnostic };
 type StopTrace = { shutdown?: ShutdownResult; fallback?: "delivered" | "ESRCH" | { code: Diagnostic["code"] } };
 type StopCheckDiagnostic = Diagnostic & StopTrace & { substep: string; at: number; pid: number | null; startIdentity: string | null };
@@ -200,6 +210,9 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
           }
           if (pid !== null && (!Number.isSafeInteger(pid) || (pid as number) <= 0)) throw new Error("Unknown terminal process");
           if (pidFilter !== undefined && pid !== pidFilter) return null;
+          // After a core restart a kept terminal returns as a plain shell in its last folder. It still carries the
+          // session labels but runs no program, so it holds no session. Pi ownership comes from the ID lock and the process inventory.
+          if (idleShell(detail)) return null;
           const terminal: LocalTerminal = {terminal:row.address,state:"live",pid:pid as number|null};
           if (includeLaunch && labelled) terminal.labelled = true;
           if (labels && typeof labels === "object") {

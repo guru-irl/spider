@@ -1,6 +1,5 @@
 import { openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
-import { conversationArtifactJournal } from "./conversation-feed-protocol";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
 import { moveFailureCause, moveFailureDetail } from "./move-failure";
 import { moveOperationStep } from "./cause-codes";
@@ -511,7 +510,7 @@ export async function handleAgentArtifactRequest(
       return reply(2, "There is no matching conversation feed offer");
     const store = openStaging(ports.root, sourceMachine, ports.config.limits);
     try {
-      const response = await handleArtifactRequest(input, stdin, { store, journal: conversation ? conversationArtifactJournal : ports.journal,
+      const response = await handleArtifactRequest(input, stdin, { store, journal: ports.journal,
         machineId: ports.config.machineId, limits: ports.config.limits });
       const decoded = JSON.parse(response.toString("utf8")) as { code?: unknown; reason?: unknown };
       if (decoded.code === 1 && typeof decoded.reason === "string" && decoded.reason.startsWith("Staging full (quota) at ")) {

@@ -1,9 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db";
+import { CONVERSATION_PAGE_BYTES } from "./conversation-feed-limits";
 import { validUnicode } from "./hlc";
 
-export const CONVERSATION_PAGE_BYTES: number = 1024 * 1024;
-export const CONVERSATION_WIRE_BYTES: number = CONVERSATION_PAGE_BYTES + 1024;
 const PAGE_ROWS = 256;
 
 // null denotes repository scope; an empty session ID is never valid.

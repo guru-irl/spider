@@ -6,7 +6,7 @@ import { createAgentPorts, handleAgentOperation, handleAgentArtifactRequest, UNS
 import { createStorePort } from "../stores";
 import { ARTIFACT_PEER_SLOT_BUSY } from "../artifacts";
 import { acceptsConversationArtifact, boxConversationPaused, receiveConversationFeed } from "../conversation-feed-receive";
-import { isConversationArtifact, parseConversationFeedRequest, type ConversationFeedRequest } from "../conversation-feed-protocol";
+import { conversationArtifactJournal, isConversationArtifact, parseConversationFeedRequest, type ConversationFeedRequest } from "../conversation-feed-protocol";
 import { resolveParticipantPi } from "../launcher";
 import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./local";
 import { readinessDeadline } from "./local-stop";
@@ -408,7 +408,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           const stores = createStorePort(options.config, options.globalDb, { blockedStores: options.cutover?.blockedStores });
           try {
             const root = stagingRoot(options);
-            const agent = createAgentPorts({ config: options.config, journal: options.journal,
+            const agent = createAgentPorts({ config: options.config, journal: conversation ? conversationArtifactJournal : options.journal,
               root: conversation ? conversationStagingRoot(root) : root, openStore: stores.openStore });
             const wire = await handleAgentArtifactRequest(r.input,bytes,r.sourceMachine,agent,
               conversation ? id => acceptsConversationArtifact(id, operation.id as string, options) : undefined);

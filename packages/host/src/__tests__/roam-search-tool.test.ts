@@ -2,15 +2,18 @@ import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { bindSession, openDbAt, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { bindSession, openDbAt, openRepo, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
-import { catalogReplica } from "@spider/db-core/roam/catalog";
+import { catalogReplica, recordLocation, replicaPath } from "@spider/db-core/roam/catalog";
+import { writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
-import { storeFixture, worktreeKey } from "../../../db-core/src/__tests__/fixtures/store-links";
+import { registerLinkedFolder, repoKey, storeFixture, worktreeKey } from "../../../db-core/src/__tests__/fixtures/store-links";
+import { addMemory } from "@spider/memory";
 import { addTodo } from "@spider/todo";
 import { RunStore } from "../../../subagents/src/run-store";
 import { emitLog } from "../../../subagents/src/run-events";
 import { Value } from "typebox/value";
+import { openSessionHistoryDb } from "../session-run-db";
 import { registerStructuredTools } from "../structured-results";
 import spiderExtension from "../extension";
 
@@ -153,11 +156,66 @@ it("keeps cwd-scoped hits but never substitutes local history for a missing link
   spiderExtension(withPiEvents({ registerTool: (tool: any) => tools.set(tool.name, tool), on() {} } as never), hostUnitPorts);
   const ctx = { cwd, sessionManager: { getSessionId: () => "linked" } };
   const search = { action: "search", query: "orchid", kinds: ["todo", "run"], cwd };
+  recordLocation(global.db, { sessionId: "linked", stores: [worktreeKey, "worktree:fixture-repo:second"], home: null });
   const mixed = await tools.get("spider").execute("test", search, undefined, undefined, ctx);
   expect(mixed.details.map((hit: { snippet: string }) => hit.snippet).sort()).toEqual(["orchid linked run", "orchid local todo"]);
+  expect.soft(mixed.content[0].text).toMatch(/only the first worktree store was searched/i);
 
   renameSync(link.file, `${link.file}.missing`);
   const missing = await tools.get("spider").execute("test", search, undefined, undefined, ctx);
   expect(missing.details).toMatchObject([{ kind: "todo", snippet: "orchid local todo" }]);
   expect(missing.content[0].text).toMatch(/history unavailable/i);
+}, 5000);
+
+it("keeps memory hits when reading the caller's run catalog throws", async ({ onTestFinished }) => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  const global = createReplica("global", machine);
+  onTestFinished(() => global.close());
+  setGlobalDbPathForTests(global.db.raw.name);
+  const cwd = join(global.root, "local");
+  mkdirSync(cwd);
+  const repo = openRepo(resolveProject(cwd));
+  try { addMemory(repo, "repo", { category: "insight", content: "orchid memory" }); }
+  finally { repo.close(); }
+  recordLocation(global.db, { sessionId: "caller", stores: [worktreeKey], home: null });
+  global.db.prepare("UPDATE roam_locations SET stores_json=? WHERE session_id='caller'").run("malformed fixture\nsecond line");
+  const tools = new Map<string, any>();
+  spiderExtension(withPiEvents({ registerTool: (tool: any) => tools.set(tool.name, tool), on() {} } as never), hostUnitPorts);
+  const ctx = { cwd, sessionManager: { getSessionId: () => "caller" } };
+  const mixed = await tools.get("spider").execute("test", { action: "search", query: "orchid", kinds: ["run", "memory"] }, undefined, undefined, ctx);
+  expect(mixed.details).toMatchObject([{ kind: "memory", snippet: "orchid memory" }]);
+  expect(mixed.content[0].text.split("\n").at(-1)).toMatch(/^run history unavailable: .+/i);
+  expect(mixed.content[0].text).not.toContain("malformed fixture");
+}, 5000);
+
+it("prefers the linked relocate placement to the first catalog store for caller run search", async ({ onTestFinished }) => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const global = createReplica("global", machine);
+  onTestFinished(() => global.close());
+  setGlobalDbPathForTests(global.db.raw.name);
+  const cwd = join(global.root, "arrival");
+  mkdirSync(cwd);
+  const { worktree } = registerLinkedFolder(global.db, cwd);
+  writeLocal(global.db, "relocate-managed", "linked", { version: 1, sessionId: "linked", machineId: machine, cwd, stores: [worktreeKey, repoKey] });
+  const first = "worktree:fixture-repo:older";
+  for (const [key, file, task] of [
+    [first, replicaPath(global.db, first), "orchid catalog run"],
+    [worktreeKey, worktree.file, "orchid placement run"],
+  ] as const) {
+    const db = openDbAt(file, "worktree", { allowRoamStoreCreation: true });
+    try {
+      db.prepare("UPDATE roam_meta SET store_key = ? WHERE id = 1").run(key);
+      new RunStore(db).create({ sessionId: "linked", agent: "worker", task });
+    } finally { db.close(); }
+  }
+  recordLocation(global.db, { sessionId: "linked", stores: [first, worktreeKey, repoKey], home: null });
+  const history = openSessionHistoryDb(cwd, "linked");
+  try { expect(history.dbPath).toBe(worktree.file); }
+  finally { history.db.close(); }
+  const tools = new Map<string, any>();
+  spiderExtension(withPiEvents({ registerTool: (tool: any) => tools.set(tool.name, tool), on() {} } as never), hostUnitPorts);
+  const ctx = { cwd, sessionManager: { getSessionId: () => "linked" } };
+  const result = await tools.get("spider").execute("test", { action: "search", query: "orchid", kinds: ["run"] }, undefined, undefined, ctx);
+  expect(result.details).toMatchObject([{ kind: "run", snippet: "orchid placement run" }]);
+  expect(result.content[0].text).not.toMatch(/only the first worktree store was searched/i);
 }, 5000);

@@ -161,10 +161,10 @@ class SessionFile {
 
 // Keep one descriptor for header, tail and entries. An atomic replacement of
 // the path cannot splice entries from the new file into a read of the old one.
-export function openSessionFile(file: string): SessionFile {
+export function openSessionFile(file: string, noFollow = false): SessionFile {
   let fd: number | undefined;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | (noFollow ? constants.O_NOFOLLOW : 0));
     const stat = fstatSync(fd);
     if (!stat.isFile()) throw new Error("Not a regular file");
     return new SessionFile(fd, stat.size);

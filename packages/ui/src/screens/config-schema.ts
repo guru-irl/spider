@@ -61,6 +61,7 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	]},
 	{ id: "reload", label: "Reload", fields: [
 		{ key: "reload.auto", label: "Automatic reload", type: "boolean", default: true, description: "Reload idle interactive sessions after an update. Changes apply live." },
+		{ key: "reload.idleRestart", label: "Box idle restart", type: "boolean", default: false, scope: "global", description: "Opt in to the planned restart checks for idle box sessions. A restart still requires supervisor support." },
 	]},
 	{ id: "tools", label: "Tools", fields: [
 		{ key: "tools.structured", label: "Structured results", type: "boolean", default: false, restart: true, description: "Register optional typed search, recall and exec adapters after reload. Leaves the interactive spider tool unchanged." },

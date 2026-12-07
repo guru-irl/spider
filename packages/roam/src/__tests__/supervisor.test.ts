@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
@@ -9,8 +9,9 @@ import { localHostingWarningDiagnostics } from "../local-diagnostics";
 import { validHostingWarnings, type HostingWarning } from "../hosting-warning";
 import type { HostIntent } from "../contracts";
 import type { IntentState, IntentStore, VersionedIntent } from "../intent";
-import { LEGACY_AUTOMATIC_READ_SUSPENSION } from "../intent";
-import { createDurableLaunchPort, type SupervisorPorts } from "../supervisor";
+import { createIntentStore, LEGACY_AUTOMATIC_READ_SUSPENSION } from "../intent";
+import { createDurableLaunchPort, createSupervisor, type SupervisorPorts } from "../supervisor";
+import type { BoxRestartOffer } from "../planned-restart";
 
 const local = "10e674f6-9567-4109-a66c-a6870586c3e1";
 const remote = "cc675f62-57b4-4c33-9a9d-cd2d3e711fa3";
@@ -27,7 +28,7 @@ async function supervisorModule() {
   return module;
 }
 
-function fixture() {
+function fixture(intentStore?: IntentStore) {
   let now = 1_000_000;
   const timers: Array<{ at: number; delay: number; fn(): void; cancelled: boolean }> = [];
   const clock = { now: () => now, later(delay: number, fn: () => void) {
@@ -35,7 +36,7 @@ function fixture() {
   } };
   const rows = new Map<string, VersionedIntent>();
   rows.set(intent.sessionId, { version: 1, value: { intent: { ...intent }, failures: [], supervision: { kind: "idle", nextAttemptAt: null } } });
-  const intents: IntentStore = {
+  const intents: IntentStore = intentStore ?? {
     async list() { return [...rows.keys()].sort(); },
     async get(id) { return structuredClone(rows.get(id) ?? null); },
     async update(id, expected, next) {
@@ -97,6 +98,167 @@ function fixture() {
     state: async (): Promise<IntentState> => (await intents.get(intent.sessionId))!.value,
   };
 }
+
+function plannedFixture(intentStore?: IntentStore) {
+  const f = fixture(intentStore);
+  const digest = "a".repeat(64);
+  const offer: BoxRestartOffer = { version: 1, sessionId: intent.sessionId, homeEpoch: intent.epoch,
+    owner: { bootId: "boot-1", pid: 91, startTime: "before-update" },
+    target: { digest, release: `/fixture/prefix/spider-releases/${digest}/node_modules/@guru-irl/spider`, key: "verified-target" } };
+  const successor = { bootId: "boot-1", pid: 92, startTime: "after-update" };
+  const signals = { current: true, offered: true, exited: false, ready: false, loseReply: false };
+  const events: string[] = [];
+  const launches: Array<{ intent: HostIntent; target: BoxRestartOffer["target"] | undefined }> = [];
+  f.setOwner({ kind: "live", identity: offer.owner });
+  f.ports.plannedRestart = {
+    async enabled() { return true; },
+    async operationId() { return "launch-1-restart-1"; },
+    async offer() { return signals.offered ? offer : undefined; },
+    async recheck() { return signals.current ? "current" : "cancelled"; },
+    async prepareExit(plan) { expect(plan).toEqual(offer); events.push("flushed"); return "flushed"; },
+    async confirmExit(plan) { expect(plan.owner).toEqual(offer.owner); return signals.exited; },
+    async readiness(plan, identity) { expect(plan).toEqual(offer); expect(identity).toEqual(successor); return signals.ready; },
+  };
+  const restart = vi.fn(async () => {});
+  f.ports.restart = restart;
+  f.ports.launch = createDurableLaunchPort({ intents: f.intents,
+    async authorize(value) { return value.desired === "running" && (await f.ports.inspect(intent.sessionId)).owner.kind === "absent"; },
+    async authorizePlanned(plan) { return plan.target.key === offer.target.key && signals.current && signals.exited; },
+    async invoke(request) {
+      events.push(request.mode);
+      if (request.mode === "initial") {
+        if (await request.beforeSpawn() !== "admitted") throw new Error("Expected a reserved exact launch");
+        launches.push({ intent: request.intent, target: request.plannedRestart?.target });
+        f.setOwner({ kind: "live", identity: successor });
+        if (signals.loseReply) throw new Error("Fixture lost launch reply");
+      }
+      const operationId = request.reservation.operationId;
+      return { code: 0, reason: "ready", operationId, home: null, epoch: intent.epoch, repairCommand: null,
+        value: { ...ready, opId: operationId } };
+    },
+  });
+  return { ...f, successor, offer, signals, events, launches, restart };
+}
+
+it("keeps the acknowledged plan until exact exit proof and successor readiness, without counting a crash", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("planned-restart")), "planned-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const f = plannedFixture(createIntentStore(root));
+  const supervisor = createSupervisor(f.ports);
+  await supervisor.reconcile(); // Observe the old owner.
+  const row = (await f.intents.get(intent.sessionId))!;
+  await f.intents.update(intent.sessionId, row.version, { ...row.value, failures: [f.now() - 10] });
+  await supervisor.reconcile(); // Make the offer durable.
+  expect((await f.state()).plannedRestart).toEqual({ offer: f.offer, phase: "offered" });
+  expect(f.events).toEqual([]);
+  await supervisor.reconcile(); // Prepare the Pi while it is still alive.
+  expect((await f.state()).plannedRestart).toEqual({ offer: f.offer, phase: "acknowledged" });
+  expect(f.events).toEqual(["flushed"]);
+  expect(f.launches).toEqual([]);
+  f.setOwner({ kind: "absent" });
+  await supervisor.reconcile(); // A missing ownership lock is not proof of old-birth exit.
+  expect(f.launches).toEqual([]);
+  f.signals.exited = true;
+  f.signals.loseReply = true;
+  await supervisor.reconcile(); // The launch runs, but its reply never arrives.
+  expect(f.launches).toEqual([{ intent, target: f.offer.target }]);
+  expect((await f.state()).plannedRestart).toBeDefined();
+  const reopened = createIntentStore(root);
+  expect((await reopened.get(intent.sessionId))?.value.plannedRestart).toEqual({ offer: f.offer, phase: "acknowledged" });
+  const restarted = createSupervisor({ ...f.ports, intents: reopened });
+  await restarted.reconcile(); // Adopt the same launch; external readiness is still pending.
+  expect(f.events).toEqual(["flushed", "initial", "reconcile"]);
+  expect((await f.state()).plannedRestart).toBeDefined();
+  f.signals.ready = true;
+  await restarted.reconcile();
+  await restarted.reconcile();
+  expect(f.launches).toHaveLength(1);
+  expect(f.restart).not.toHaveBeenCalled();
+  expect(await f.state()).toEqual({ intent, failures: [f.now() - 10],
+    supervision: { kind: "live", identity: f.successor, stableSince: f.now() } });
+});
+
+it("cancels an offer when the target rolls back before Pi is asked to exit", async () => {
+  const f = plannedFixture(), supervisor = createSupervisor(f.ports);
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  expect((await f.state()).plannedRestart).toBeDefined();
+  f.signals.current = false;
+  f.signals.offered = false;
+  await supervisor.reconcile();
+  expect(f.events).toEqual([]);
+  expect(f.launches).toEqual([]);
+  expect(await f.state()).toEqual({ intent, failures: [], supervision: { kind: "live", identity: f.offer.owner, stableSince: f.now() } });
+});
+
+it("does not grant a second spawn even if the owner is absent after an uncertain invocation", async () => {
+  const f = plannedFixture(), supervisor = createSupervisor(f.ports);
+  const requests: string[] = [];
+  f.ports.launch = createDurableLaunchPort({ intents: f.intents, async authorize() { return true; }, async authorizePlanned() { return true; },
+    async invoke(request) {
+      // The first attempt was admitted but never produced an observable owner or a definitive reply.
+      requests.push(`${request.mode}:${await request.beforeSpawn()}`);
+      return { code: 3, reason: "launch-pending", operationId: request.reservation.operationId, home: null,
+        epoch: intent.epoch, repairCommand: null, value: null };
+    },
+  });
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  f.setOwner({ kind: "absent" });
+  f.signals.exited = true;
+  await supervisor.reconcile();
+  await createSupervisor(f.ports).reconcile();
+  expect(requests).toEqual(["initial:admitted", "reconcile:pending"]);
+});
+
+it("holds an acknowledged exit after rollback without a successor or crash count", async () => {
+  const f = plannedFixture(), supervisor = createSupervisor(f.ports);
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  expect((await f.state()).plannedRestart?.phase).toBe("acknowledged");
+  f.setOwner({ kind: "absent" });
+  f.signals.exited = true;
+  f.signals.current = false;
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  expect((await f.state()).plannedRestart).toBeUndefined();
+  expect(await f.state()).toMatchObject({ intent: { desired: "running", suspended: expect.any(String) }, failures: [] });
+  expect(f.restart).not.toHaveBeenCalled();
+  expect(f.launches).toEqual([]);
+});
+
+it("does not leave a reserved planned launch after an authoritative Stop", async () => {
+  const f = plannedFixture(), supervisor = createSupervisor(f.ports);
+  const adapter = f.ports.plannedRestart!;
+  adapter.operationId = async () => {
+    f.setAuthoritative({ ...intent, desired: "stopped" });
+    return "launch-1-restart-1";
+  };
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  f.setOwner({ kind: "absent" });
+  f.signals.exited = true;
+  await supervisor.reconcile();
+  expect(f.launches).toEqual([]);
+  expect(await f.state()).toEqual({ intent: { ...intent, desired: "stopped" }, failures: [],
+    supervision: { kind: "idle", nextAttemptAt: null } });
+});
+
+it("does not excuse a crash while an offer is still unacknowledged", async () => {
+  const f = plannedFixture(), supervisor = createSupervisor(f.ports);
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  expect((await f.state()).plannedRestart).toBeDefined();
+  f.setOwner({ kind: "absent" });
+  await supervisor.reconcile();
+  expect(f.events).toEqual([]);
+  expect(f.launches).toEqual([]);
+  expect(f.restart).toHaveBeenCalledOnce();
+  expect(await f.state()).toEqual({ intent, failures: [f.now()], supervision: { kind: "idle", nextAttemptAt: f.now() + 5_000 } });
+});
 
 it.each([1, 2, 0])("retries a reserved launch after a hosting read fails at inspection %s", async failureAt => {
   const module = await supervisorModule(); if (!module) return;

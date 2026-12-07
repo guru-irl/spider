@@ -1167,7 +1167,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   let scheduler: SessionScheduler | undefined;
   const autoReload = registerAutoReload(pi as unknown as ExtensionAPI, loadedBundle, cwd => controlConfig("get", cwd, "reload.auto") !== false, ordinaryWorkAllowed, reloadWouldInterrupt,
-    () => activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity, preflightNativeReload);
+    () => activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity, preflightNativeReload,
+    cwd => controlConfig("get", cwd, "reload.idleRestart") === true);
   const setForHost = <T>(map: WeakMap<object, T>, value: T) => { map.set(hostPi, value); map.set(pi, value); };
   const clearForHost = <T>(map: WeakMap<object, T>, value: T) => { for (const key of [hostPi, pi]) if (map.get(key) === value) map.delete(key); };
   const staleShim = ports.piVersion === undefined ? { notice: STALE_SHIM_NOTICE } : undefined;

@@ -8,6 +8,7 @@ import { LEGACY_AUTOMATIC_READ_SUSPENSION } from "./intent";
 import { HOSTING_WARNING_CODE, safeLaunchExit, type HostingCheck, type HostingWarning, type LaunchExit } from "./hosting-warning";
 import { safeCauseCode } from "./cause-codes";
 import { isMachineId } from "./machine-id";
+import { isBoxRestartOffer, sameOwner, type BoxRestartOffer } from "./planned-restart";
 
 export interface SupervisorReconnectPorts {
   machineId: MachineId;
@@ -48,11 +49,26 @@ export interface LaunchReservation { operationId: string }
 export type SupervisorLaunchOutcome = Outcome<HubOperationReadiness> & { launchExit?: LaunchExit };
 export interface LaunchInvocation {
   intent: HostIntent; mode: "initial" | "reconcile"; reservation: LaunchReservation;
+  plannedRestart?: BoxRestartOffer;
   /** Called only after the exact handoff is durable, immediately before spawn. */
   beforeSpawn(): Promise<ExactLaunchAdmission>;
 }
 export type SupervisorLaunch = { intent: HostIntent; mode: "fresh" } |
   { intent: HostIntent; mode: "reconcile"; reservation: LaunchReservation };
+export interface PlannedRestartPorts {
+  enabled(intent: HostIntent): Promise<boolean>;
+  offer(intent: HostIntent, owner: Readonly<Extract<Probe, { kind: "live" }>["identity"]>): Promise<unknown>;
+  /** Verify the exact target and local prerequisites. Only a definite invalidation cancels. */
+  recheck(offer: BoxRestartOffer, intent: HostIntent): Promise<"current" | "cancelled" | "unknown">;
+  /** Fence new work and flush without exiting. Pi must recheck authority after reading the durable acknowledgement. */
+  prepareExit(offer: BoxRestartOffer): Promise<"flushed" | "defer" | "cancelled">;
+  /** The old kernel birth must be gone; a missing session lock alone is not exit proof. */
+  confirmExit(offer: BoxRestartOffer): Promise<boolean>;
+  /** Return the exact launch lineage's next operation ID. Must be stable across an interrupted reservation. */
+  operationId(offer: BoxRestartOffer, intent: HostIntent): Promise<string>;
+  /** Prove target identity, per-store locks, broker reach and session placement for this successor. */
+  readiness(offer: BoxRestartOffer, owner: Readonly<Extract<Probe, { kind: "live" }>["identity"]>, ready: HubOperationReadiness): Promise<boolean>;
+}
 export interface SupervisorPorts {
   clock: Clock;
   journal: Journal;
@@ -62,6 +78,7 @@ export interface SupervisorPorts {
   connection?: SupervisorReconnectPorts & { handshake(): Promise<SyncHandshake> };
   inspect(sessionId: string): Promise<SupervisorObservation>;
   launch(request: SupervisorLaunch): Promise<SupervisorLaunchOutcome>;
+  plannedRestart?: PlannedRestartPorts;
   stop(sessionId: string): Promise<Probe>;
   cancelStop?(sessionId: string): void;
   restart?(intent: HostIntent, previous: IntentState["supervision"]): Promise<void>;
@@ -77,10 +94,18 @@ function sameAuthority(a: HostIntent, b: HostIntent): boolean {
   return a.sessionId === b.sessionId && a.epoch === b.epoch && a.desired === b.desired &&
     a.file === b.file && a.cwd === b.cwd && a.moveId === b.moveId;
 }
-/** Reserve before any call; a persisted reservation can only enter the reconciliation path. */
+function clearPlan(state: IntentState): IntentState {
+  const { plannedRestart: _plan, ...rest } = state;
+  return rest;
+}
+const validOperationId = (id: string): boolean => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id);
+
+/** Reserve before any call; an invoking reservation can only enter the reconciliation path. */
 export function createDurableLaunchPort(input: {
   intents: IntentStore;
   authorize(intent: HostIntent): Promise<boolean>;
+  /** Independently recheck planned exit proof and the target under the exact launch fence. */
+  authorizePlanned?(offer: BoxRestartOffer, intent: HostIntent): Promise<boolean>;
   invoke(request: LaunchInvocation): Promise<SupervisorLaunchOutcome>;
   operationId?: (intent: HostIntent) => string;
 }): SupervisorPorts["launch"] {
@@ -93,11 +118,11 @@ export function createDurableLaunchPort(input: {
     if (!row) return result(intent, "launch-intent-unavailable");
     if (request.mode === "fresh") {
       if (row.value.supervision.kind === "launching") return result(intent, "launch-reservation-exists", row.value.supervision.operationId);
-      if (row.value.supervision.kind !== "idle" || !sameIntent(row.value.intent, intent) || intent.desired !== "running" || intent.suspended !== null) {
+      if (row.value.plannedRestart || row.value.supervision.kind !== "idle" || !sameIntent(row.value.intent, intent) || intent.desired !== "running" || intent.suspended !== null) {
         return result(intent, "launch-intent-stale");
       }
       const operationId = input.operationId ? input.operationId(intent) : randomUUID();
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(operationId)) throw new Error("Invalid launch operation ID");
+      if (!validOperationId(operationId)) throw new Error("Invalid launch operation ID");
       const reserved: IntentState = { ...row.value, supervision: { kind: "launching", operationId, phase: "reserved" } };
       if ((await input.intents.update(intent.sessionId, row.version, reserved)).kind !== "updated") return result(intent, "launch-intent-stale", operationId);
       row = await input.intents.get(intent.sessionId);
@@ -111,20 +136,26 @@ export function createDurableLaunchPort(input: {
     if (pending.kind !== "launching" || !sameIntent(row.value.intent, intent) || intent.desired !== "running" || intent.suspended !== null) {
       return result(intent, "launch-intent-stale");
     }
+    const offer = row.value.plannedRestart?.offer;
+    if (offer && (!input.authorizePlanned || row.value.plannedRestart?.phase !== "acknowledged")) {
+      return result(intent, "launch-intent-stale", pending.operationId);
+    }
+    const authorize = async () => await input.authorize(intent) && (!offer || await input.authorizePlanned?.(offer, intent) === true);
     let mode: LaunchInvocation["mode"] = "reconcile";
     if (pending.phase === "reserved") {
-      if (await input.authorize(intent)) {
+      if (await authorize()) {
         // A returned callback needs reconciliation even when spawn was not admitted.
         if (completedInvocations.get(intent.sessionId) !== pending.operationId) mode = "initial";
-      } else if (request.mode === "fresh") return result(intent, "launch-pending", pending.operationId);
+      } else if (request.mode === "fresh" || offer) return result(intent, "launch-pending", pending.operationId);
       // A live owner forbids another spawn, not recovery of the reserved operation.
       const current = await input.intents.get(intent.sessionId);
       if (!current || current.version !== row.version) return result(intent, "launch-intent-stale", pending.operationId);
     }
     const admitted = row;
     const outcome = await input.invoke({ intent, mode,
-      reservation: { operationId: pending.operationId }, async beforeSpawn() {
-        if (!await input.authorize(intent)) return "cancelled";
+      reservation: { operationId: pending.operationId }, ...(offer ? { plannedRestart: offer } : {}), async beforeSpawn() {
+        if (offer && mode === "reconcile") return "pending";
+        if (!await authorize()) return "cancelled";
         const next: IntentState = { ...admitted.value, supervision: { ...pending, phase: "invoking" } };
         return (await input.intents.update(intent.sessionId, admitted.version, next)).kind === "updated" ? "admitted" : "pending";
       } });
@@ -193,7 +224,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     unpublishedWarnings.delete(id);
   }
   async function recordCrash(id: string, current: VersionedIntent, attempt: { check: HostingCheck }, stableSince?: number): Promise<boolean> {
-    const state = current.value, now = ports.clock.now();
+    const state = clearPlan(current.value), now = ports.clock.now();
     if (stableSince !== undefined && now < stableSince || state.failures.some(at => at > now)) {
       await suspend(id, current, "Cannot verify the crash history clock"); return false;
     }
@@ -214,6 +245,73 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
     if (updated) retryAt(id, nextAttemptAt);
     return updated;
   }
+  function plannedAuthority(observation: SupervisorObservation, intent: HostIntent): boolean {
+    const { home } = observation;
+    return !!home && typeof home === "object" && home.moveId === intent.moveId &&
+      observation.states.every(state => state.moveId === intent.moveId) &&
+      sameIntent(intent, observation.intent) && !observation.unfinishedFreeze &&
+      !observation.diagnostics.some(row => row.severity === "block") && permitted(observation, intent.sessionId);
+  }
+
+  /** False means the planned path owns this pass. Never fall through from an acknowledged exit to crash recovery. */
+  async function advancePlan(current: VersionedIntent, observed: SupervisorObservation): Promise<boolean> {
+    const state = current.value, plan = state.plannedRestart, adapter = ports.plannedRestart;
+    const { intent, supervision } = state, id = intent.sessionId;
+    if (!plan) {
+      if (!adapter || supervision.kind !== "live" || observed.owner.kind !== "live" ||
+          !sameOwner(supervision.identity, observed.owner.identity) || !plannedAuthority(observed, intent) || !await adapter.enabled(intent)) return true;
+      const offer = await adapter.offer(intent, observed.owner.identity);
+      if (!isBoxRestartOffer(offer) || offer.sessionId !== id || offer.homeEpoch !== intent.epoch || !sameOwner(offer.owner, observed.owner.identity)) return true;
+      await save(id, current, { ...state, plannedRestart: { phase: "offered", offer } });
+      return false;
+    }
+    if (!adapter) return false;
+    const { offer } = plan;
+    // A spawn may already have happened. Reconcile it even if the setting or release changed since dispatch.
+    if (supervision.kind === "launching" && supervision.phase === "invoking") return true;
+    const oldLive = observed.owner.kind === "live" && sameOwner(observed.owner.identity, offer.owner);
+    const cancel = async (countCrash = false): Promise<false> => {
+      const next = clearPlan(state);
+      if (plan.phase === "acknowledged") {
+        // An exit may be committed. Never reinterpret it as a crash or launch the rolled-back target.
+        next.intent = { ...intent, suspended: "Planned restart cancelled; check session ownership" };
+        if (supervision.kind === "launching") next.supervision = { kind: "idle", nextAttemptAt: null };
+      }
+      if (await save(id, current, next)) {
+        if (next.intent !== intent) await ports.notify(id, next.intent.suspended!);
+        if (countCrash) requested = true;
+      }
+      return false;
+    };
+    if (!plannedAuthority(observed, intent) || !await adapter.enabled(intent)) return cancel();
+    if (plan.phase === "offered" && !oldLive) return cancel(observed.owner.kind === "absent");
+    const target = await adapter.recheck(offer, intent);
+    if (target === "cancelled") return cancel();
+    if (target !== "current") return false;
+    if (plan.phase === "offered") {
+      const prepared = await adapter.prepareExit(offer);
+      if (prepared === "cancelled") return cancel();
+      if (prepared !== "flushed") return false;
+      const checked = await ports.inspect(id), authoritative = await ports.runningIntents.get(id);
+      if (!authoritative || !sameIntent(authoritative, intent) || !plannedAuthority(checked, intent) ||
+          checked.owner.kind !== "live" || !sameOwner(checked.owner.identity, offer.owner) || !await adapter.enabled(intent)) return cancel(checked.owner.kind === "absent");
+      const targetAfterFlush = await adapter.recheck(offer, intent);
+      if (targetAfterFlush === "cancelled") return cancel();
+      if (targetAfterFlush === "current") await save(id, current, { ...state, plannedRestart: { phase: "acknowledged", offer } });
+      return false;
+    }
+    if (observed.owner.kind === "live" && !oldLive) return cancel();
+    if (observed.owner.kind !== "absent" || await adapter.confirmExit(offer) !== true) return false;
+    if (supervision.kind === "launching") return true;
+    const operationId = await adapter.operationId(offer, intent);
+    if (!validOperationId(operationId)) return cancel();
+    const latest = await ports.runningIntents.get(id);
+    if (!latest) return false;
+    if (!sameIntent(latest, intent)) { requested = true; return false; }
+    if (await save(id, current, { ...state, supervision: { kind: "launching", operationId, phase: "reserved" } })) requested = true;
+    return false;
+  }
+
   async function visit(id: string, attempt: { check: HostingCheck; launchResolved: boolean; earlyExit?: LaunchExit }): Promise<void> {
     const authoritative = await ports.runningIntents.get(id);
     if (!authoritative || authoritative.sessionId !== id) return;
@@ -237,7 +335,13 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
             observed.diagnostics.some(row => row.severity === "block") || !permitted(observed, id)) return;
         next = { intent: authoritative, failures: [], supervision: { kind: "idle", nextAttemptAt: null } };
       } else {
-        next = { ...current.value, intent: { ...authoritative, suspended: previous.suspended ?? authoritative.suspended } };
+        // Stop remains authoritative. A changed running contract cannot inherit a stale offer.
+        const { plannedRestart: plan, supervision } = current.value;
+        const keep = plan && supervision.kind === "launching" && supervision.phase === "invoking";
+        next = { ...(keep ? current.value : clearPlan(current.value)),
+          supervision: !keep && plan?.phase === "acknowledged" ? { kind: "idle", nextAttemptAt: null } : supervision,
+          intent: { ...authoritative, suspended: previous.suspended ?? authoritative.suspended ??
+            (plan?.phase === "acknowledged" && authoritative.desired === "running" ? "Planned restart authority changed" : null) } };
       }
       if (!await save(id, current, next)) return;
       current = await ports.intents.get(id);
@@ -263,6 +367,7 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
           await save(id, current, { ...state, intent: { ...state.intent, suspended: null } })) requested = true;
       return;
     }
+    if (!await advancePlan(current, observation)) return;
     if (observation.unfinishedFreeze) { await suspend(id, current, "An unfinished freeze needs review"); return; }
     if (observation.owner.kind === "uncertain") { await suspend(id, current, "Cannot prove the session owner absent"); return; }
     if (observation.diagnostics.some(item => item.severity === "block")) { await suspend(id, current, "Hosting prerequisites need review"); return; }
@@ -321,7 +426,15 @@ export function createSupervisor(ports: SupervisorPorts): { reconcile(): Promise
       const authorityAfter = await ports.runningIntents.get(id);
       if (authorityAfter && authorityAfter.suspended === null && after.intent.suspended === null && sameAuthority(latest.value.intent, authorityAfter) && after.owner.kind === "live" && sameAuthority(latest.value.intent, after.intent) && permitted(after, id) &&
           !after.unfinishedFreeze && !after.diagnostics.some(item => item.severity === "block")) {
-        if (await save(id, latest, { ...latest.value, supervision: { kind: "live", identity: after.owner.identity, stableSince: ports.clock.now() } })) attempt.launchResolved = true;
+        const plan = latest.value.plannedRestart;
+        if (plan) {
+          if (!ports.plannedRestart || sameOwner(after.owner.identity, plan.offer.owner) ||
+              !plannedAuthority(after, state.intent) || await ports.plannedRestart.readiness(plan.offer, after.owner.identity, outcome.value) !== true) return;
+          const final = await ports.inspect(id), finalIntent = await ports.runningIntents.get(id);
+          if (!finalIntent || !sameIntent(finalIntent, state.intent) || !plannedAuthority(final, state.intent) ||
+              final.owner.kind !== "live" || !sameOwner(final.owner.identity, after.owner.identity)) return;
+        }
+        if (await save(id, latest, { ...clearPlan(latest.value), supervision: { kind: "live", identity: after.owner.identity, stableSince: ports.clock.now() } })) attempt.launchResolved = true;
       }
     }
   }

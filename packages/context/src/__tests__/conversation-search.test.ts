@@ -261,6 +261,18 @@ describe("conversation search", () => {
     expect((await runSearch({ ...args, session: "not-moved" }, actionCtx())).text).not.toMatch(/still syncing/i);
   });
 
+  it("shows available rows and a manual repair notice when a feed is blocked", async () => {
+    const { repoDb: db } = setup(1, "moved");
+    const targetStream = db.prepare("SELECT stream_id FROM roam_meta WHERE id=1").pluck().get() as string;
+    beginConversationFeed(db, { sourceStream: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", targetStream,
+      generation: "b".repeat(32), scope: "moved", head: 8 });
+    db.prepare("UPDATE conversation_feed SET cursor=2,collision=5,blocked_through=6").run();
+    const result = await runSearch({ query: "needle", kinds: ["conversation"] }, actionCtx());
+    expect(result.details).toMatchObject([{ snippet: "needle message 1" }]);
+    expect(result.text).toMatch(/blocked.*manual repair.*spider roam status/i);
+    expect(result.text).not.toMatch(/still syncing/i);
+  });
+
   it("finds a session that exists only in stored conversations", () => {
     setup();
     const result = runSessionSearch({ query: "needle", session: "session-alpha" }, undefined, fixture.db, fixture.repoDb);

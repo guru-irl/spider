@@ -537,7 +537,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     kind: "deliver", delivery: "send", from, target, toMachineId: target.machineId, generation: link.generation,
     operationId: `operation-${id}`, message: { id, text: "Negotiated text", timestamp: 1 },
   } satisfies LinkDelivery);
-  return { hub, box, destination, hubPin, boxPin, hubSession, boxSession, hubClock, link, context, active, state, delivery, waitForMessage, waitForHubCalls,
+  return { hub, box, destination, hubPin, boxPin, hubSession, boxSession, hubClock, link, context, active, state, delivery, resident, waitForMessage, waitForHubCalls,
     forward: (op: LinkDelivery | LinkLookup, ctx = context) => dispatch?.forward(ctx, op, active.signal),
     localDispatch: (op: LinkDelivery | LinkLookup) => dispatch?.local(op, active.signal),
     local: (op: LinkDelivery | LinkLookup) => dispatch ? submitHubLinkOperation(hub.root, hub.id, op, active.signal) : undefined,
@@ -619,6 +619,94 @@ it("forwards send, ask and reply across two distinct hub link generations", asyn
     expect(f.state.directHubHelperCalls).toBe(0);
     expect(f.state.hubCalls).toBe(0);
   } finally { f.active.abort(); await waiting; }
+});
+
+it("refuses unknown, stale and direct box lookup routes before contacting a box", async () => {
+  const f = await twoBoxFixture();
+  try {
+    expect(await f.forward(f.lookup("@nope.invalid", "observer", "name")))
+      .toMatchObject({ outcome: { kind: "refused", code: "not-configured" } });
+    expect(await f.forward({ ...f.lookup("@target.invalid", "observer", "name"), generation: "retired" }))
+      .toMatchObject({ outcome: { kind: "refused", code: "unauthorized" } });
+    expect(await f.forward(f.lookup(TARGET, "observer", "name")))
+      .toMatchObject({ outcome: { kind: "refused", code: "unauthorized" } });
+    expect(f.state.boxCalls).toBe(0);
+  } finally { f.active.abort(); }
+});
+
+it("does not suggest a name shared by two sessions on the same box", async () => {
+  const f = await twoBoxFixture();
+  try {
+    await f.resident(f.d.machine, "second-observer", SCOPE, "OBSERVER");
+    expect(await f.submit(f.lookup("@target.invalid", "observer", "name")))
+      .toMatchObject({ outcome: { kind: "refused", code: "ambiguous" } });
+    expect((await f.submit(f.lookup(`@${f.hub.id}`, "observer", "name"))).outcome)
+      .toEqual({ kind: "refused", code: "no-match" });
+    expect(await f.received()).toEqual([]);
+  } finally { f.active.abort(); }
+});
+
+it("bounds parallel wrong-address searches even when a transport ignores cancellation", async () => {
+  const hub = machine(HUB), origin = machine(ORIGIN), target = machine(TARGET), other = machine(RELAY);
+  const boxes = [origin, target, other];
+  writeFileSync(join(hub.root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: hub.id,
+    hubMachineId: hub.id, peers: boxes.map(peer), discoveryRoots: [], coreUnit: "core.service", intercom: {} }));
+  configure(hub, { sendTo: boxes.map(peer) });
+  writeHome(hub, "unrelated", hub, 1);
+  const links = new Map<string, NegotiatedLink>(boxes.map(box => [box.id, { peer: peer(box), pin: { handle: peer(box), coreId: "core" },
+    generation: `generation-${box.id}`, hubBrokerInstanceId: "hub-broker", brokerInstanceId: "box-broker" } satisfies NegotiatedLink]));
+  const from: PinnedEndpoint = { machineId: HUB, scopeId: SCOPE, sessionId: "sender", endpointEpoch: "sender-epoch", pin: { kind: "resident" } };
+  const calls: string[] = [];
+  let started!: () => void, releaseFast!: () => void, releaseSlow!: () => void;
+  const bothStarted = new Promise<void>(resolve => { started = resolve; });
+  const fast = new Promise<void>(resolve => { releaseFast = resolve; });
+  const slow = new Promise<void>(resolve => { releaseSlow = resolve; });
+  const observed: { signal?: AbortSignal; result?: LinkResult } = {};
+  const dispatcher = intercom.createLinkDispatcher(hub.root, {
+    currentLink: id => links.get(id) ?? null,
+    checkCurrent: async () => true,
+    retireLink: () => {},
+    async broker(_dir, request) {
+      if (request.kind !== "lookup") throw new Error("Unexpected broker request");
+      return { kind: "matches", rows: [{ sessionId: "sender", name: "sender", endpointEpoch: "sender-epoch", pin: { kind: "resident" } }] };
+    },
+    async exec(handle, _argv, options) {
+      const input = options.stdinForTimeout?.(options.timeoutMs) ?? options.stdin;
+      if (!input) throw new Error("Missing lookup frame");
+      const op = JSON.parse(input.toString()) as LinkLookup;
+      calls.push(handle.machineId);
+      if (calls.length === 3) started();
+      if (handle.machineId === origin.id) await fast;
+      if (handle.machineId === other.id) { observed.signal = options.signal; await slow; }
+      const outcome = handle.machineId === origin.id
+        ? { kind: "matches", rows: [{ sessionId: "other-session", name: "missing", endpointEpoch: "other-epoch", pin: { kind: "resident" } }] }
+        : { kind: "refused", code: "no-match" };
+      return Buffer.from(`${JSON.stringify({ kind: "result", machineId: handle.machineId, generation: op.generation,
+        operationId: op.operationId, for: "lookup", outcome })}\n`);
+    },
+  });
+  const request: LinkLookup = { kind: "lookup", from, toMachineId: target.id, generation: links.get(target.id)!.generation,
+    operationId: "missing-name", selector: { by: "name", value: "missing" } };
+  const abort = new AbortController();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  onTestFinished(() => { abort.abort(); releaseFast(); releaseSlow(); vi.useRealTimers(); });
+  const pending = dispatcher.local(request, abort.signal).then(result => { observed.result = result; return result; });
+  try {
+    await Promise.race([bothStarted, pending.then(result => { throw new Error(`Lookup ended before both searches: ${JSON.stringify(result)}`); })]);
+    expect(calls[0]).toBe(target.id);
+    expect(calls.slice(1).sort()).toEqual([origin.id, other.id].sort());
+    releaseFast();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(observed.result?.outcome).toEqual({ kind: "refused", code: "no-match" });
+    expect(observed.signal?.aborted).toBe(true);
+    expect(calls).toHaveLength(3);
+  } finally {
+    abort.abort();
+    releaseFast();
+    releaseSlow();
+    vi.useRealTimers();
+    await pending;
+  }
 });
 
 it("suggests the same-scope live name on the right box without delivering", async () => {

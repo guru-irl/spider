@@ -52,7 +52,8 @@ export function commitBatch(db: Db, batch: Batch): { inserted: number } | "confl
 
     db.prepare("DELETE FROM conversation_progress WHERE path = ? AND session_id != ?").run(progress.path, session.id);
     const counter = db.prepare("SELECT next_seq FROM conversation_meta WHERE id = 1").get() as { next_seq: number };
-    let next = counter.next_seq;
+    const floor = db.prepare("SELECT coalesce(max(seq), 0) + 1 AS floor FROM conversation_messages").get() as { floor: number };
+    let next = Math.max(counter.next_seq, floor.floor);
     let inserted = 0;
     if (rows.length) {
       const message = db.prepare(`

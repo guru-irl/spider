@@ -6,7 +6,7 @@ import { openLinkedStore, readStoreLink, type StoreLink } from "@spider/db-core/
 import { stageConversationArtifact, transferArtifact } from "./artifacts";
 import { encodeConversationArtifact } from "./bulk-transfer";
 import { conversationArtifactJournal, conversationTransferId, parseConversationFeedPosition, type ConversationFeedOffer, type ConversationFeedRequest } from "./conversation-feed-protocol";
-import { cacheConversationCoverage, cachedConversationPosition, forgetConversationCoverage } from "./conversation-feed-status";
+import { cacheConversationCoverage, cachedConversationCoverage, forgetConversationCoverage } from "./conversation-feed-status";
 import type { Peer, Transport } from "./contracts";
 import { hasMovingHome, readManagedHome, sameManagedHome } from "./relocate/home";
 import { fields, type createRelocateJournal } from "./relocate/journal";
@@ -23,6 +23,9 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
   const { globalDb, config, limits } = options;
   const feedRoot = conversationStagingRoot(stagingRoot);
   const offset = new Map<string, number>();
+  // A timed-out offer may have switched the box's scope. Trust ready
+  // coverage only after this sender has confirmed the active mode.
+  const confirmedRepoMode = new Map<string, boolean>();
   const sharedRepo = () => config.shareRepoConversations === true;
   const enrolled = (peer: Peer) => config.enabled && config.peers.some(current => sameIntercomRoute(current, peer));
   const mayShare = (peer: Peer) => enrolled(peer) && !hasQueuedOrActiveMove(peer.machineId) && !hasMovingHome(globalDb, peer.machineId);
@@ -77,17 +80,25 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
     const offer: ConversationFeedOffer = { ...readSource(db => conversationFeedHead(db, scope)), scope,
       storeKey: source.key as ConversationFeedOffer["storeKey"], sourceStream: source.streamId, targetStream: target.streamId,
       sessionId: home.sessionId, moveId: home.moveId, epoch: home.epoch, artifactId: `conversation-${randomUUID()}` };
-    const cached = cachedConversationPosition(globalDb, peer.machineId, offer);
-    if (cached?.collision) {
+    const cached = cachedConversationCoverage(globalDb, peer.machineId, offer);
+    const prior = cached?.position;
+    const sameHome = cached !== undefined && cached.sessionId === home.sessionId && cached.epoch === home.epoch && cached.moveId === home.moveId;
+    if (prior?.collision) {
       // Only a new feed identity or an operator clearing the repaired receipt and
       // its cached coverage can reopen this range. New rows alone do not fix it.
-      if (cached.head <= offer.head) cacheConversationCoverage(globalDb, peer.machineId, offer, { ...cached, head: offer.head });
+      if (!sameHome || prior.head < offer.head)
+        cacheConversationCoverage(globalDb, peer.machineId, offer, { ...prior, head: Math.max(prior.head, offer.head) });
       return "no-page";
     }
+    const modeKey = `${peer.machineId}:${target.streamId}`, repoMode = scope === null;
+    if (sameHome && prior?.cursor === offer.head && prior.head === offer.head && confirmedRepoMode.get(modeKey) === repoMode)
+      return "no-page";
+    confirmedRepoMode.delete(modeKey);
     const base = { version: 1, kind: "conversation-feed", sourceMachine: config.machineId } as const;
     const position = readPosition(await call(peer, { ...base, action: "offer", offer }), offer);
     assertCurrent();
     cacheConversationCoverage(globalDb, peer.machineId, offer, position);
+    confirmedRepoMode.set(modeKey, repoMode);
     if (position.collision || position.cursor === offer.head) return "no-page";
     // A receiver requests the next range with its own durable cursor. The hub
     // selects the store, scope, generation, bounds and every byte of the page.

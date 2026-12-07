@@ -1,17 +1,17 @@
 // Register the fixture's /proc descriptor adapter before loading the v0 agent.
-import { contextRelocateFixture, id, mac, destination } from "./fixtures/stopped-relocate";
+import { contextRelocateFixture, id, mac, destination, source } from "./fixtures/stopped-relocate";
 import { renameSync, writeFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import type { Db } from "@spider/db-core";
-import { conversationHits } from "@spider/context";
+import { conversationHits, runSessionSearch } from "@spider/context";
 import { conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
 import { readConversationCoverage } from "../conversation-feed-status";
 import { parseConfig } from "../config";
 import { ARTIFACT_PEER_SLOT_BUSY } from "../artifacts";
 import { DEFAULT_LIMITS, type Operation } from "../contracts";
-import { handleRelocateAgent } from "../relocate/remote";
+import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import type { SessionId } from "../relocate/types";
 import * as staging from "../staging";
 import { validateManifest, validateStagingHeader } from "../staging";
@@ -49,7 +49,7 @@ it("allows only a boolean hub opt-in for repo conversations", () => {
   expect(() => parseConfig({ ...hub, role: "box", machineId: destination, shareRepoConversations: true })).toThrow();
 });
 
-it("requests one page at a time off the move path and resumes after a lost apply reply", async () => {
+it("resumes a committed page after a lost apply reply", async () => {
   const f = await away();
   expect(f.calls.some(call => call.input.kind === "conversation-feed")).toBe(false);
   message(f.repo, 1, "other", "other-session");
@@ -99,10 +99,11 @@ it("requests one page at a time off the move path and resumes after a lost apply
   expect(readConversationCoverage(f.box.db, f.target.options.config, id)).toEqual({ sessionId: id, state: "ready", position: { cursor: 259, head: 259, collision: null } });
 });
 
-const feedArtifact = (input: Parameters<Awaited<ReturnType<typeof away>>["boxCall"]>[0]) => {
-  const request = input as { kind: string; input?: { action: string; operation: Operation } };
-  return request.kind === "artifact" && request.input?.operation.args.kind === "conversation-feed" ? request.input : undefined;
-};
+function feedArtifact(input: RelocateAgentRequest) {
+  if (input.kind !== "artifact") return;
+  const artifact = input.input as { action: string; operation: Operation };
+  return artifact.operation.args.kind === "conversation-feed" ? artifact : undefined;
+}
 
 it("pushes a move transcript while a backfill RPC to the same box is still in flight", async () => {
   const f = await away(), second = "second-session" as SessionId;
@@ -175,16 +176,25 @@ it("pushes a move transcript while a backfill RPC to the same box is still in fl
   } finally { deliver.resolve(); await backfill; }
 });
 
-it("sends no feed traffic to the source of a return queued behind another session operation", async () => {
+it("pauses manual and scheduled feed continuations for the source of a queued return", async () => {
   const f = await away();
-  message(f.repo, 1, "backfill");
+  for (let seq = 1; seq <= 257; seq++) message(f.repo, seq, `entry-${seq}`);
   const release = Promise.withResolvers<void>();
-  const held = f.runtime.operations.enqueue(id, () => release.promise);
-  const moving = f.relocate(mac);
+  f.runtime.sync.start();
   try {
-    await syncOnce(f);
-    expect(f.calls.filter(({ input }) => input.kind === "conversation-feed" || feedArtifact(input))).toEqual([]);
-  } finally { release.resolve(); await held; await moving; }
+    await setImmediate();
+    await f.runtime.sync.drain();
+    f.withPiStores(true, (_wt, db) => expect(conversationFeedPosition(db, id)).toMatchObject({ cursor: 256, head: 257 }));
+    const after = f.calls.length;
+    const held = f.runtime.operations.enqueue(id, () => release.promise);
+    const moving = f.relocate(mac);
+    try {
+      f.advance(1_000);
+      await f.runtime.sync.drain();
+      await syncOnce(f);
+      expect(f.calls.slice(after).filter(({ input }) => input.kind === "conversation-feed" || feedArtifact(input))).toEqual([]);
+    } finally { f.runtime.sync.stop(); release.resolve(); await held; await moving; }
+  } finally { f.runtime.sync.stop(); }
 });
 
 it("a box with a reserved move holder refuses both offers and staged feed RPCs", async () => {
@@ -196,7 +206,7 @@ it("a box with a reserved move holder refuses both offers and staged feed RPCs",
   const offer = f.calls.map(call => call.input).find(input => input.kind === "conversation-feed" && input.action === "offer");
   const artifact = f.calls.map(call => call.input).find(input => feedArtifact(input)?.action === "begin");
   if (!offer || !artifact) throw new Error("The fixture needs an active offer and artifact");
-  const lease = staging.acquireTransferLease(join(f.box.root, "roam", "staging"), destination, f.config.limits.peerConcurrency, true);
+  const lease = staging.acquireTransferLease(join(f.box.root, "roam", "staging"), source, f.config.limits.peerConcurrency, true);
   if (!lease) throw new Error("Could not take the move slot");
   try {
     expect(await f.boxCall(artifact)).toMatchObject({ ok: true, value: { wire: { code: 3 } } });
@@ -242,6 +252,63 @@ it("never sends feed data to an agent without the hello capability", async () =>
   expect(f.calls.some(call => call.input.kind === "conversation-feed")).toBe(false);
   expect(f.artifactKinds()).not.toContain("conversation-feed");
   f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()).toBe(0));
+});
+
+it("resumes after a lost offer and picks up a session revision above the first head", async () => {
+  const f = await away();
+  for (let seq = 1; seq <= 258; seq++) message(f.repo, seq, `entry-${seq}`);
+  f.repo.prepare("INSERT INTO conversation_sessions(session_id,rev,started_at,name) VALUES(?,259,?,'Original title')").run(id, stamp);
+  let lost = false;
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (!lost && input.kind === "conversation-feed" && input.action === "offer") {
+      lost = true;
+      throw new Error("fixture dropped the reply after accepting the offer");
+    }
+    return reply;
+  });
+  const position = () => f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, id));
+  await syncOnce(f);
+  expect(lost).toBe(true);
+  expect(f.artifactKinds()).not.toContain("conversation-feed");
+  expect(position()).toEqual({ cursor: 0, head: 259, collision: null });
+  await syncOnce(f);
+  expect(position()).toEqual({ cursor: 256, head: 259, collision: null });
+  f.repo.prepare("UPDATE conversation_sessions SET rev=260,name='Revised title' WHERE session_id=?").run(id);
+  await syncOnce(f);
+  expect(position()).toEqual({ cursor: 260, head: 260, collision: null });
+  f.withPiStores(true, (_wt, db) => {
+    expect(db.prepare("SELECT count(*) FROM conversation_messages WHERE session_id=?").pluck().get(id)).toBe(258);
+    expect(db.prepare("SELECT rev,name FROM conversation_sessions WHERE session_id=?").get(id)).toEqual({ rev: 260, name: "Revised title" });
+  });
+});
+
+it("switches scope mid-backfill without losing rows or reporting the old scope as syncing", async () => {
+  const f = await away(), other = "other-session";
+  message(f.repo, 1, "shared-early", other);
+  for (let seq = 2; seq <= 258; seq++) message(f.repo, seq, `entry-${seq}`);
+  message(f.repo, 259, "shared-late", other);
+  const search = (session: string) => f.withPiStores(true, (wt, db) =>
+    runSessionSearch({ session, query: "needle", kinds: ["conversation"] }, undefined, wt, db));
+  const position = () => f.withPiStores(true, (_wt, db) => conversationFeedPosition(db, id));
+  f.config.shareRepoConversations = true;
+  await syncOnce(f);
+  expect(position()).toEqual({ cursor: 256, head: 259, collision: null });
+  expect(search(other).text).toMatch(/still syncing/i);
+
+  f.config.shareRepoConversations = false;
+  await syncOnce(f);
+  expect(position()).toEqual({ cursor: 257, head: 258, collision: null });
+  expect(search(id).text).toMatch(/still syncing/i);
+  expect(search(other)).toMatchObject({ details: [{ snippet: "shared-early needle" }] });
+  expect(search(other).text).not.toMatch(/still syncing/i);
+
+  f.config.shareRepoConversations = true;
+  await syncOnce(f);
+  expect(position()).toEqual({ cursor: 259, head: 259, collision: null });
+  expect(search(other).details.map(row => row.snippet).sort()).toEqual(["shared-early needle", "shared-late needle"]);
+  expect(search(other).text).not.toMatch(/still syncing/i);
+  f.withPiStores(true, (_wt, db) => expect(db.prepare("SELECT count(*) FROM conversation_messages").pluck().get()).toBe(259));
 });
 
 it("widens only when the hub opts into repository sharing", async () => {

@@ -128,6 +128,9 @@ describe("conversation search", () => {
       setup(0);
       seed("target", ["cobalt violet oldest", "cobalt middle", "violet newer", "cobalt violet newest"]);
       const db = fixture.repoDb;
+      const targetStream = db.prepare("SELECT stream_id FROM roam_meta WHERE id=1").pluck().get() as string;
+      beginConversationFeed(db, { sourceStream: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", targetStream,
+        generation: "b".repeat(32), scope: "target", head: 5 });
       db.exec(`UPDATE conversation_messages SET id = -id;
         UPDATE conversation_messages SET id = 5 + id;
         INSERT INTO conversation_fts(conversation_fts) VALUES('rebuild');`);
@@ -140,6 +143,36 @@ describe("conversation search", () => {
       expect(readAround(db, "conv:target:4", 3).details.map(row => row.id)).toEqual([
         "conv:target:3", "conv:target:4", "conv:target:5",
       ]);
+    });
+
+    it.each([undefined, "target"])("keeps the hub's rowid window despite gaps in sequence allocation (session %s)", sessionId => {
+      setup(0);
+      seed("target", ["cobalt first", "cobalt violet within row window", "violet earlier", "cobalt newer", "violet newest"]);
+      fixture.repoDb.exec("UPDATE conversation_messages SET seq = 100 * seq");
+      expect(hits("cobalt violet", 2, sessionId)).toEqual([
+        "cobalt violet within row window", "violet newest", "cobalt newer",
+      ]);
+    });
+
+    it("drives a hub common-term intersection from FTS postings", () => {
+      const { repoDb: db } = setup(0);
+      db.exec(`WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<12000)
+        INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,text)
+        SELECT 4*n,'row-'||n,'hub','2026-10-02T17:27:00.000Z','entry-'||n,0,'user',
+          CASE WHEN n=11998 THEN 'cobalt violet overlap' WHEN n%2=0 THEN 'cobalt' ELSE 'violet' END FROM ids;
+        INSERT INTO conversation_fts(conversation_fts) VALUES('rebuild');`);
+      const prepare = vi.spyOn(db, "prepare");
+      try {
+        expect(conversationHits(db, { query: "cobalt violet", limit: 1, cap: 128 }).map(row => row.snippet))
+          .toEqual(["cobalt violet overlap"]);
+        const sql = prepare.mock.calls.map(([statement]) => statement).find(statement =>
+          statement.includes("snippet(conversation_fts") && statement.includes("max(") && statement.includes(" DESC LIMIT"));
+        if (!sql) throw new Error("Expected a bounded newest lookup");
+        const match = '"cobalt" AND "violet"';
+        const binding = sql.includes("@match") ? [{ match, width: 256, limit: 1 }] : [match, 256, 1];
+        const plan = db.raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...binding) as { detail: string }[];
+        expect(plan[0]?.detail).toMatch(/^SCAN conversation_fts VIRTUAL TABLE INDEX/);
+      } finally { prepare.mockRestore(); }
     });
 
     it("fills with recent matches when the only all-word hit is outside the search window", () => {

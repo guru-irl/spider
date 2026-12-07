@@ -90,6 +90,7 @@ import { ContentStore } from "@spider/context";
 import { enqueueEmbed } from "@spider/memory";
 import * as models from "@spider/models";
 import { resolveProject, openGlobal, openGlobalReadOnly, openProject, openRepo, openRepoReadOnly, openProjectReadOnly, paths, readRoamMachineRole, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import {
   stageWrite, reviewedWrite, recall, listPending, approvePending, rejectPending, forgetMemory,
   PeerMemoryApprovalError, type MemoryApprovalRequester,
@@ -998,6 +999,12 @@ async function dispatchWithDoctorSnapshot(
       const selectedProject = () => project ??= resolveProject(cwd, { sessionId, explicitCwd: params.cwd !== undefined, mode: "read-only" });
       const openWorktree = () => worktree = openProjectReadOnly(callerOnly
         ? resolveSessionRunProject(sessionCwd, sessionId, "read-only") : selectedProject());
+      // Match openSessionHistoryDb: a linked placement takes priority over
+      // the catalog's first store. Proof errors must not fall back to it.
+      if (callerOnly && global && readLocalStorePlacement(global, sessionId)?.kind === "linked") {
+        const linked = openWorktree();
+        return linked ? runSessionSearch(args, undefined, linked) : runSessionSearch(args, global);
+      }
       const openRepoForSearch = callerOnly || globalConfigValue(cwd, "conversations.enabled").value === false
         ? undefined : () => repo = openRepoReadOnly(selectedProject());
       return runSessionSearch(args, global, openWorktree, openRepoForSearch);
@@ -1036,8 +1043,17 @@ async function dispatchWithDoctorSnapshot(
       const apply = Boolean(params.apply);
       return { details: controlMigrate({ apply, cwd, project }) };
     }
-    // Mixed searches use the ordinary cwd/repo context only for non-run kinds.
-    const callerRuns = runScope === "mixed" ? readSessionSearch(true) : undefined;
+    // Run history is optional for a mixed search. Keep the ordinary cwd/repo hits if its read fails.
+    let callerRuns: ReturnType<typeof runSessionSearch> | undefined;
+    if (runScope === "mixed") {
+      try { callerRuns = readSessionSearch(true); }
+      catch (error) {
+        // JSON parse errors can quote the damaged record itself.
+        const reason = error instanceof SyntaxError ? "invalid roaming catalog data"
+          : stripVTControlCharacters(safeError(error)).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ").trim() || "could not read the run store";
+        callerRuns = { text: `run history unavailable: ${reason}`, details: [], unavailable: true };
+      }
+    }
     const actionCtx = {
       ...buildActionCtx(pi, params, sessionId, cwdOf(ctx), onPartial,
         (ctx as { modelRegistry?: unknown })?.modelRegistry, signal, parentModelOf(ctx)),
@@ -1605,7 +1621,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         return (r as { details?: unknown } | undefined)?.details === null ? { ...result, details: null } : result;
       }
       const sessionId = sessionIdOf(ctx);
-      // Usage fallback writes to run history. Caller run searches only read it.
+      // Defer usage accounting to the next eligible call so caller run searches stay read-only.
       if (!(action === "search" && callerRunScope(args)) && action !== "loop" && action !== "schedule" && !(action === "control" && ["doctor", "migrate"].includes(String(args.command))) && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
         try {
           const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId,

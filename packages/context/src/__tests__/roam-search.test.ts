@@ -15,7 +15,7 @@ import { addTodo } from "@spider/todo";
 import { addMemory } from "@spider/memory";
 import { RunStore } from "../../../subagents/src/run-store";
 import { emitLog } from "../../../subagents/src/run-events";
-import { runSearch } from "../actions/search";
+import { runSearch, runSessionSearch } from "../actions/search";
 import { seedConversation } from "./helpers/conversations";
 
 const machine = "11111111-1111-4111-8111-111111111111";
@@ -98,9 +98,17 @@ it("keeps the newest run and event when the run history exceeds the limit", asyn
   run.run("run-z", "needle oldest run", 10);
   run.run("run-a", "needle newest run", 30);
   run.run("run-b", "needle middle run", 20);
-  store.db.prepare("INSERT INTO run_events(run_id,session_id,ts,type,summary) VALUES ('run-a','caller',40,'log','needle newest event')").run();
-  const result = await runSearch({ query: "needle", session: "caller", kinds: ["run"], limit: 2 }, { db: store.db, repoDb: store.db, cwd: store.root });
-  expect(result.details.map(hit => hit.snippet)).toEqual(["needle newest event", "needle newest run"]);
+  const event = store.db.prepare("INSERT INTO run_events(run_id,session_id,ts,type,summary) VALUES ('run-a','caller',?,'log',?)");
+  event.run(40, "needle newest event");
+  event.run(25, "needle old event");
+  event.run(15, "needle oldest event");
+  const args = { query: "needle", limit: 2 };
+  const ctx = { db: store.db, repoDb: store.db, cwd: store.root };
+  const callerRuns = runSessionSearch({ ...args, session: "caller", kinds: ["run"] }, undefined, store.db);
+  const expected = ["needle newest event", "needle newest run"];
+  expect(callerRuns.details.map(hit => hit.snippet)).toEqual(expected);
+  const mixed = await runSearch({ ...args, kinds: ["run", "memory"] }, { ...ctx, callerRuns });
+  expect(mixed.details.map(hit => hit.snippet)).toEqual(expected);
 }, 5000);
 
 it("session search excludes memory and content", async () => {
@@ -179,8 +187,8 @@ it("searches real schema-13 local history without migration or a roaming catalog
 it("ranks only the caller's runs alongside ordinary worktree and repo hits", async () => {
   const f = setup();
   new RunStore(f.local.db).create({ sessionId: "selected", agent: "worker", task: "needle stale run" });
-  const ctx = { ...f.ctx, sessionId: "selected" };
   const args = { query: "needle", kinds: ["run", "session", "memory"] };
+  const ctx = { ...f.ctx, callerRuns: runSessionSearch({ query: args.query, session: "selected", kinds: ["run"] }, f.global.db) };
   const result = await runSearch(args, ctx);
   expect(result.details).toHaveLength(4);
   expect(result.details).toEqual(expect.arrayContaining([
@@ -199,8 +207,10 @@ it("does not substitute local runs when the caller's known replica is missing", 
   recordLocation(f.global.db, { sessionId: "selected", stores: ["worktree:fixture-repo:missing"], home: null });
   new RunStore(f.local.db).create({ sessionId: "selected", agent: "worker", task: "needle stale caller" });
   new RunStore(f.local.db).create({ sessionId: "local", agent: "worker", task: "needle unrelated run" });
-  const ctx = { ...f.ctx, sessionId: "selected" };
-  const runs = await runSearch({ query: "needle", kinds: ["run"] }, ctx);
+  const args = { query: "needle", kinds: ["run"] };
+  const callerRuns = runSessionSearch({ ...args, session: "selected" }, f.global.db);
+  const ctx = { ...f.ctx, callerRuns };
+  const runs = await runSearch(args, ctx);
   expect(runs.details).toEqual([]);
   expect(runs.text).toMatch(/history unavailable/i);
   const mixed = await runSearch({ query: "needle", kinds: ["run", "memory"] }, ctx);
@@ -214,7 +224,7 @@ it("honors around before an explicit session or caller run lookup", async () => 
   seedConversation(f.repo.db, { sessionId: "indexed", startedAt: date, messages: [
     { entryAt: date, entryId: "entry", part: 0, kind: "user", text: "needle conversation" },
   ] });
-  const result = await runSearch({ around: "conv:indexed:2", session: "other", query: "needle", kinds: ["run"] }, { ...f.ctx, sessionId: "selected" });
+  const result = await runSearch({ around: "conv:indexed:2", session: "other", query: "needle", kinds: ["run"] }, f.ctx);
   expect(result.details).toMatchObject([{ id: "conv:indexed:2", kind: "conversation", snippet: "needle conversation" }]);
 });
 

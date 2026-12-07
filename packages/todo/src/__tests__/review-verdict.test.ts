@@ -70,6 +70,45 @@ it("updates_take_only_new_verbatim_detail", () => {
   expect(() => parseTodoVerdict(update, learner, alreadyPresent)).toThrow();
 });
 
+it("accepts a paraphrase of the same task with a shared numbered reference", () => {
+  const target = { ...snapshots[1], text: "Document rollback directions for operators in PR #431" };
+  const proposal = { ...learner, text: "Document operator rollback instructions in PR 431" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "duplicate", target });
+});
+
+it("accepts an update that repeats the task without a numbered reference", () => {
+  const target = { ...snapshots[1], text: "Label the spare microphones" };
+  const detail = "Use removable tape.";
+  const proposal = { ...learner, text: `${target.text}. ${detail}` };
+  expect(parseTodoVerdict({ ...update, detail }, proposal, [target])).toMatchObject({ verdict: "update", target, detail });
+});
+
+it("does not use a shared reference alone to match different work", () => {
+  const target = { ...snapshots[1], text: "Document rollback instructions for PR #431" };
+  const proposal = { ...learner, text: "Remove rollback instructions for PR #431" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it("keeps identical work separate for different numbered references", () => {
+  const target = { ...snapshots[1], text: "Document rollback instructions for PR #431" };
+  const proposal = { ...learner, text: "Document rollback instructions for PR #432" };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it("does not use the proposed update detail as evidence of a match", () => {
+  const target = { ...snapshots[1], text: "Label the spare microphones" };
+  const detail = "Label the spare microphones with tape.";
+  const proposal = { ...learner, text: `Repair the audio mixer. ${detail}` };
+  expect(parseTodoVerdict({ ...update, detail }, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
+it("does not drop an unrelated update even when an append would be too long", () => {
+  const target = { ...snapshots[1], text: `Archive the workshop notes ${"x".repeat(1_970)}` };
+  const detail = "Book room 12 for the afternoon session.";
+  const proposal = { ...learner, text: `Schedule the next workshop. ${detail}` };
+  expect(parseTodoVerdict({ ...update, detail }, proposal, [target])).toMatchObject({ verdict: "add" });
+});
+
 it("not_actionable_is_learner_only", () => {
   const reply = { verdict: "not_actionable", reason: "work already under way" };
   expect(parseTodoVerdict(reply, learner, [])).toEqual(reply);

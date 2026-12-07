@@ -198,6 +198,43 @@ it.each(sources)("stale_reply_is_not_applied: %s", async source => {
   expect(listTodos(db, "current")).toEqual(source === "tool" ? [{ seq: 1, text: candidate, done: false }] : []);
 });
 
+it.each([
+  ["tool", "duplicate"], ["tool", "update"],
+  ["learner", "duplicate"], ["learner", "update"],
+] as const)("keeps unrelated work when the reviewer tells %s to %s it", async (source, verdict) => {
+  const { db, propose } = fixture();
+  const existing = "Draft the lesson plan for the summer workshop in Room A and post the agenda.";
+  const detail = "Bring a spare HDMI cable.";
+  const candidate = `Check the projector and audio for the summer workshop in Room A. ${detail}`;
+  addTodo(db, "other", existing);
+  const reviewer = async () => ({
+    verdict, session_id: "other", seq: 1, reason: "same workshop",
+    ...(verdict === "update" ? { detail } : {}),
+  });
+
+  const todo = { seq: 1, text: candidate, done: false };
+  expect(await propose(source, { reviewer }, candidate)).toEqual({ status: "added", sessionId: "current", todo });
+  expect(listTodos(db, "current")).toEqual([todo]);
+  expect(listTodos(db, "other")).toEqual([{ seq: 1, text: existing, done: false }]);
+});
+
+it("keeps a learner proposal even if the unrelated target changes during review", async () => {
+  const { db, propose, gate } = fixture();
+  const existing = "Repair the projector in the west hall";
+  const candidate = "Hang the curtains in the west hall";
+  addTodo(db, "other", existing);
+  const call = gate();
+  const operation = propose("learner", { reviewer: call.reviewer }, candidate);
+  await call.wait(operation);
+  toggleTodo(db, "other", 1);
+  call.reply.resolve({ verdict: "duplicate", session_id: "other", seq: 1, reason: "same hall" });
+
+  const todo = { seq: 1, text: candidate, done: false };
+  expect(await operation).toEqual({ status: "added", sessionId: "current", todo });
+  expect(listTodos(db, "current")).toEqual([todo]);
+  expect(listTodos(db, "other")).toEqual([{ seq: 1, text: existing, done: true }]);
+});
+
 it("fallback_rechecks_exact", async () => {
   const { db, propose, gate, rival } = fixture();
   const other = rival();

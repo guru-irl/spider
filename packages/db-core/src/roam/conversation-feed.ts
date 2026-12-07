@@ -164,7 +164,11 @@ export function beginConversationFeed(db: Db, offer: ConversationFeedIdentity): 
 }
 
 class Collision extends Error {
-  constructor(readonly seq: number) { super("Conversation feed row collision"); }
+  readonly seq: number;
+  constructor(seq: number) {
+    super("Conversation feed row collision");
+    this.seq = seq;
+  }
 }
 
 /** If a page collides, report only its sequence. The savepoint rolls back both rows and FTS. */

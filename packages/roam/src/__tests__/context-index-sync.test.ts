@@ -18,6 +18,11 @@ import { validateManifest, validateStagingHeader } from "../staging";
 
 const stamp = "2026-12-01T09:00:00.000Z";
 const isRefusal = (reply: unknown) => !!reply && typeof reply === "object" && "ok" in reply && reply.ok === false;
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 function message(db: Db, seq: number, entry: string, sessionId = id as string, body = `${entry} needle`) {
   db.prepare(`INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,label,text)
     VALUES(?,?,?,?,?,0,'user',NULL,?)`).run(seq, `${stamp}:${entry}:0`, sessionId, stamp, entry, body);
@@ -109,9 +114,9 @@ it("pushes a move transcript while a backfill RPC to the same box is still in fl
   const f = await away(), second = "second-session" as SessionId;
   await f.addStoppedSession(second);
   message(f.repo, 1, "first-backfill");
-  const dispatched = Promise.withResolvers<void>(), deliver = Promise.withResolvers<void>(), feedReplied = Promise.withResolvers<void>();
+  const dispatched = gate(), deliver = gate(), feedReplied = gate();
   const busy: string[] = [];
-  const feedReleased = Promise.withResolvers<void>();
+  const feedReleased = gate();
   f.onClose(deliver.resolve);
   const hubStaging = join(f.hub.root, "roam", "staging");
   const acquire = staging.acquireTransferLease;
@@ -179,7 +184,7 @@ it("pushes a move transcript while a backfill RPC to the same box is still in fl
 it("pauses manual and scheduled feed continuations for the source of a queued return", async () => {
   const f = await away();
   for (let seq = 1; seq <= 257; seq++) message(f.repo, seq, `entry-${seq}`);
-  const release = Promise.withResolvers<void>();
+  const release = gate();
   f.runtime.sync.start();
   try {
     await setImmediate();

@@ -83,14 +83,14 @@ export function createConversationSender(options: RelocateAdapterOptions, checkp
     const cached = cachedConversationCoverage(globalDb, peer.machineId, offer);
     const prior = cached?.position;
     const sameHome = cached !== undefined && cached.sessionId === home.sessionId && cached.epoch === home.epoch && cached.moveId === home.moveId;
-    if (prior?.collision) {
+    const modeKey = `${peer.machineId}:${target.streamId}`, repoMode = scope === null;
+    if (prior?.collision && confirmedRepoMode.get(modeKey) === repoMode) {
       // Only a new feed identity or an operator clearing the repaired receipt and
       // its cached coverage can reopen this range. New rows alone do not fix it.
       if (!sameHome || prior.head < offer.head)
         cacheConversationCoverage(globalDb, peer.machineId, offer, { ...prior, head: Math.max(prior.head, offer.head) });
       return "no-page";
     }
-    const modeKey = `${peer.machineId}:${target.streamId}`, repoMode = scope === null;
     if (sameHome && prior?.cursor === offer.head && prior.head === offer.head && confirmedRepoMode.get(modeKey) === repoMode)
       return "no-page";
     confirmedRepoMode.delete(modeKey);

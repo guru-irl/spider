@@ -1,12 +1,14 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { loadavg } from "node:os";
 import { openDb, type Db } from "@spider/db-core";
 import { applyConversationPage, beginConversationFeed, decodeConversationPage, type ConversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
-import { CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
+import { CONVERSATION_FEED_MAX_LOAD, CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readLocalStorePlacement, readStoreLink, withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import { assertPinnedMoveLinks, localContextPlacement } from "./relocate/context-placement";
 import { hasMovingHome, readManagedHome } from "./relocate/home";
+import { MoveRefusal } from "./relocate/logical-path";
 import { readLocalArrival } from "./relocate/journal";
 import { assertMoveSpace, readMoveSpaceFloor } from "./relocate/move-policy";
 import type { RelocateAdapterOptions } from "./relocate/types";
@@ -78,12 +80,15 @@ function withReceiver<T>(options: RelocateAdapterOptions, offer: ConversationFee
   });
 }
 
-export function receiveConversationFeed(request: ConversationFeedRequest, options: RelocateAdapterOptions): {
+export function receiveConversationFeed(request: ConversationFeedRequest, options: RelocateAdapterOptions & { readConversationFeedLoad?: () => number }): {
   artifactId: string; position: ConversationFeedPosition;
 } {
   const { config, globalDb, limits } = options, source = request.sourceMachine;
   if (!config.enabled || config.role !== "box" || source !== config.hubMachineId)
     throw new Error("Only the enrolled hub can share conversation pages");
+  const load = options.readConversationFeedLoad?.() ?? loadavg()[0];
+  if (load >= CONVERSATION_FEED_MAX_LOAD)
+    throw new MoveRefusal("sync-failed", `Conversation feed paused: load ${load} is at or above ${CONVERSATION_FEED_MAX_LOAD}`);
   if (boxConversationPaused(options)) throw new Error("A move has priority over the conversation feed");
   const stagingRoot = conversationStagingRoot(moveStagingRoot(options));
   const release = acquireTransferLease(stagingRoot, source, limits.peerConcurrency);

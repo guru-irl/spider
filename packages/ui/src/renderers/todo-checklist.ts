@@ -25,7 +25,8 @@ export function renderTodoChecklist(details: TodoChecklistDetails, { theme, widt
       const manyGroups = details.groups.length > 1;
       const rows: string[] = [];
       let done = 0;
-      let total = 0;
+      let shown = 0;
+      let leftOut = 0; // completed todos the list does not show
       for (const [i, group] of details.groups.entries()) {
         if (manyGroups) {
           if (i > 0) rows.push("");
@@ -34,12 +35,13 @@ export function renderTodoChecklist(details: TodoChecklistDetails, { theme, widt
         for (const item of group.items) {
           rows.push(itemRow(item));
           if (item.done) done++;
-          total++;
+          shown++;
         }
+        leftOut += group.hiddenDone ?? 0;
       }
-      if (!total) rows.push(indent + theme.fg("dim", "(no todos)"));
+      if (!shown) rows.push(indent + theme.fg("dim", leftOut ? "(no open todos)" : "(no todos)"));
       const singleOther = details.groups.length === 1 && details.groups[0].current === false ? details.groups[0].label : undefined;
-      rows.push(indent + theme.fg("muted", `${done}/${total} completed${singleOther ? ` · ${singleOther}` : ""}`));
+      rows.push(indent + theme.fg("muted", `${done + leftOut}/${shown + leftOut} completed${singleOther ? ` · ${singleOther}` : ""}`));
       return fit(rows);
     }
   }

@@ -653,6 +653,8 @@ function toMessageDetails(args: any, details: any, sessionTargetName?: SessionTa
 function toTodoDetails(args: any, details: any, expanded: boolean): TodoChecklistDetails {
   const item = (x: any) => ({ id: Number(x?.seq ?? x?.id ?? 0), text: nonblankLines(String(x?.text ?? "")).join(expanded ? "\n" : " "), done: x?.done === true });
   const label = (x: any) => x?.name || (x?.current ? "Current session" : "Unnamed session");
+  // How many completed todos a list or view left out. Results saved before that carry no count.
+  const leftOut = (x: any): number => Number.isSafeInteger(x?.done) && x.done > 0 ? x.done : 0;
   const rows: any[] = Array.isArray(details) ? details : [];
   switch (args?.op) {
     case "add":
@@ -665,11 +667,14 @@ function toTodoDetails(args: any, details: any, expanded: boolean): TodoChecklis
     case "clear":
       return { kind: "cleared", removed: details?.removed ?? 0, kept: details?.kept };
     case "view":
-      return { kind: "list", groups: rows.map(group => ({ label: label(group), current: group.current, items: (group.todos ?? []).map(item) })) };
+      return { kind: "list", groups: rows.map(group => ({ label: label(group), current: group.current, items: (group.todos ?? []).map(item), hiddenDone: leftOut(group) })) };
     case "sessions":
       return { kind: "sessions", sessions: rows.map(session => ({ label: label(session), done: session.done, total: session.total, current: session.current === true })) };
-    default:
-      return { kind: "list", groups: [{ items: rows.map(item) }] };
+    default: {
+      // `list` returns { todos, done }. Results saved before that were a bare array of todos.
+      const todos: any[] = Array.isArray(details) ? details : Array.isArray(details?.todos) ? details.todos : [];
+      return { kind: "list", groups: [{ items: todos.map(item), hiddenDone: leftOut(details) }] };
+    }
   }
 }
 

@@ -38,7 +38,7 @@ describe("todo action", () => {
     expect(duplicate.text).toBe("Rejected as a duplicate of #1: write plan");
     expect(duplicate.details).toEqual({ status: "duplicate", seq: 1, text: "write plan", done: false, current: true, session: "s1" });
     expect(duplicate.isError).not.toBe(true);
-    expect((await actions.todo({ action: "todo", op: "list" }, {})).details).toEqual([{ seq: 1, text: "write plan", done: false }]);
+    expect((await actions.todo({ action: "todo", op: "list" }, {})).details).toEqual({ todos: [{ seq: 1, text: "write plan", done: false }], done: 0 });
   });
 
   it("reports a reviewed add and a cross-session merge using the affected row", async () => {
@@ -55,7 +55,7 @@ describe("todo action", () => {
     const receipt = "Merged into #1 in another session: Check the manifest\n\nValidate trailers";
     expect(merged).toMatchObject({ text: receipt, display: receipt });
     expect(merged.details).toEqual({ status: "updated", seq: 1, text: `${text}\n\n${detail}`, done: false, current: false, session: "other" });
-    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual([]);
+    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual({ todos: [], done: 0 });
   });
 
   it("treats a merge that exceeds the shortlist limit as a duplicate", async () => {
@@ -70,8 +70,8 @@ describe("todo action", () => {
     });
     expect(result.text).toBe(`Rejected as a duplicate of #1 in another session: ${original}`);
     expect(result.details).toMatchObject({ status: "duplicate", seq: 1, text: original, session: "other", current: false });
-    expect((await todo({ op: "list" }, { db, sessionId: "other" })).details).toEqual([{ seq: 1, text: original, done: false }]);
-    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual([]);
+    expect((await todo({ op: "list" }, { db, sessionId: "other" })).details).toEqual({ todos: [{ seq: 1, text: original, done: false }], done: 0 });
+    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual({ todos: [], done: 0 });
   });
 
   it("allows a merge exactly at the shortlist limit", async () => {
@@ -85,7 +85,7 @@ describe("todo action", () => {
       db, sessionId: "s1", todoReview: () => ({ reviewer: async () => ({ verdict: "update", reason: "new condition", session_id: "s1", seq: 1, detail }) }),
     });
     expect(result.details).toMatchObject({ status: "updated", text: `${original}\n\n${detail}` });
-    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual([{ seq: 1, text: `${original}\n\n${detail}`, done: false }]);
+    expect((await todo({ op: "list" }, { db, sessionId: "s1" })).details).toEqual({ todos: [{ seq: 1, text: `${original}\n\n${detail}`, done: false }], done: 0 });
   });
 
   it("does not resolve the port for invalid text", async () => {

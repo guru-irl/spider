@@ -37,7 +37,9 @@ From `types.ts`:
 | --- | --- |
 | `Todo` | One todo: `seq`, `text`, `done`. |
 | `SessionSummary` | A session's todo and done counts, its name, and whether it is the current session. |
-| `SessionGroup` | A session's `Todo[]` plus its name and current-session flag. The `view` op uses it. |
+| `SessionGroup` | A session's `Todo[]` plus its name and current-session flag. `viewSession` returns it. |
+| `OpenTodos` | The result of the `list` op. It holds the open todos and `done`, the count of completed todos the result leaves out. |
+| `OpenGroup` | A `SessionGroup` that holds only the session's open todos, plus `done`, the count of completed todos it leaves out. The `view` op returns these. |
 
 From `store.ts`:
 
@@ -95,6 +97,8 @@ From `index.ts` directly:
 ## Notes
 
 To remove an obsolete item, use `op: "remove", id: <seq>`. `clear` only removes done items unless `force: true` is set, and it always works on the current session. It rejects session selectors. Its result reports the removed count and the count of open items it kept.
+
+- **Open work only.** The `list` and `view` ops return the open todos and leave the completed ones out, so a long history of finished items does not fill the model's context or the transcript. `list` returns `{ todos, done }`. `view` returns one group per session, with the same `done` count. `done` is the number of completed todos the result leaves out. `view` with `session: "all"` also skips sessions that have nothing open. A named session that has todos but none open comes back with an empty `todos` list, and a named session with no todos at all is still an error. `sessions` still counts every todo. The `/todos` overlay and the store functions still show and return completed todos.
 
 - **Per-session scope.** Every todo belongs to one `session_id`. `seq` numbers restart at 1 for each session (`COALESCE(MAX(seq), 0) + 1`, scoped by `session_id`). They are not numbered across the project. The `toggle` and `remove` ops match their `id` argument against `seq`, not the underlying database row id. This matters only if someone calls the action directly with a raw row id instead of the `#seq` value the renderers show. The ops accept numeric ids and displayed ids such as `"#2"`, and reject boolean and non-numeric ids. If you remove the highest item, the next add can reuse its seq, so a stale id can refer to a different item. Both ops accept `session` as an exact id, a unique prefix, or a unique name in this project DB. They default to the current session and reject `session: "all"`. A missing or unknown id, or a selector that is unresolved or ambiguous, returns an error instead of silently doing nothing.
 - **Per-project scope.** All sessions in a project share one `todos` table in that project's database. `sessionSummaries` and `viewSession("all", ...)` return the todos of every session in the current project. There is no view across projects, because each project has its own database file. `resolveSession` accepts an exact session id, a session name, or a session id prefix. A name or prefix works only if it identifies exactly one session. A blank, ambiguous or unmatched selector returns `null`. A name and an id prefix that match different sessions are ambiguous, and so is a name or prefix that collides with an exact id.

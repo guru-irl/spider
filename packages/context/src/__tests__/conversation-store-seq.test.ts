@@ -61,6 +61,26 @@ it("allocates above imported messages without renumbering or duplicating keys", 
   }
 });
 
+it("allocates messages and revisions above an imported session revision across reopen", () => {
+  const { db, path, close } = fixture();
+  importMessage(db, 10, "imported", "existing message");
+  db.prepare("INSERT INTO conversation_sessions (session_id, rev, started_at) VALUES (?, ?, ?)")
+    .run("imported-session", 50, session.startedAt);
+
+  expect(commitBatch(db, batch([row("new", "new message")], null, 1))).toEqual({ inserted: 1 });
+  expect(db.prepare("SELECT seq FROM conversation_messages WHERE entry_id = 'new'").get()).toEqual({ seq: 51 });
+  expect(db.prepare("SELECT rev FROM conversation_sessions WHERE session_id = ?").get(session.id)).toEqual({ rev: 52 });
+  close();
+  const reopened = openDbAt(path, "repo");
+  try {
+    expect(reopened.prepare("SELECT next_seq FROM conversation_meta WHERE id = 1").get()).toEqual({ next_seq: 53 });
+    expect(commitBatch(reopened, batch([row("later", "later message")], 1, 2))).toEqual({ inserted: 1 });
+    expect(reopened.prepare("SELECT seq FROM conversation_messages WHERE entry_id = 'later'").get()).toEqual({ seq: 53 });
+  } finally {
+    reopened.close();
+  }
+});
+
 it("persists the raised floor when a batch only repeats an existing key", () => {
   const { db } = fixture();
   expect(commitBatch(db, batch([], null, 1))).toEqual({ inserted: 0 });

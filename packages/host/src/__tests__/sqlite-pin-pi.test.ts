@@ -1,6 +1,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
+import { pathToFileURL } from "node:url";
 import { fileIdentity, imageIdentity, observeSqlite, startWriter } from "../../../db-core/src/__tests__/fixtures/sqlite-lock-observer";
 import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
 import { boxPublication, extensionShim, publishFile } from "./fixtures/box-reload";
@@ -8,8 +9,8 @@ import { boxPublication, extensionShim, publishFile } from "./fixtures/box-reloa
 const initial = "SPIDER_BUILD_ID=aaaaaaa@2026-01-01T00:00:00.000Z v0.1.0\n";
 const next = "SPIDER_BUILD_ID=bbbbbbb@2026-01-02T00:00:00.000Z v0.1.0\n";
 
-function bundle(id: string, db: string) {
-  return `import { openSqliteRaw } from "./sqlite-native.mts";
+function bundle(id: string, db: string, selector: URL) {
+  return `import { openSqliteRaw } from ${JSON.stringify(selector.href)};
 const state = globalThis[Symbol.for("spider.test.sqlite-pin-pi")];
 state.effects.push("module:${id}");
 export default function (pi, ports) {
@@ -52,14 +53,18 @@ describe.skipIf(process.platform !== "linux")("pinned SQLite through Pi rebinds 
     });
     const box = boxPublication(root);
     const db = join(root, "store.db");
-    box.install("a", `// ${initial}`, bundle("a", db));
-    // B's stamp is written only when B is published.
-    mkdirSync(dirname(box.bundle("b")), { recursive: true });
-    publishFile(box.bundle("b"), `// ${next}${bundle("b", db)}`);
     const [addonA, addonB] = (["a", "b"] as const).map(id => {
+      const file = box.bundle(id), modules = dirname(dirname(box.release(id)));
+      // Node type-strips exact .mts files outside node_modules only. Keep the
+      // selector with the archive, next to the provisioned dependency tree.
+      const selector = pathToFileURL(join(dirname(modules), "sqlite-native.mts"));
+      mkdirSync(dirname(file), { recursive: true });
+      copyFileSync(new URL("../../../db-core/src/sqlite-native.ts", import.meta.url), selector);
       publishFile(join(box.release(id), "package.json"), '{"type":"module"}\n');
-      copyFileSync(new URL("../../../db-core/src/sqlite-native.ts", import.meta.url), join(dirname(box.bundle(id)), "sqlite-native.mts"));
-      return stageSqliteDependencies(dirname(dirname(box.release(id))));
+      publishFile(file, `// ${id === "a" ? initial : next}${bundle(id, db, selector)}`);
+      // B's stamp is written only when B is published.
+      if (id === "a") publishFile(box.ready(id), initial);
+      return stageSqliteDependencies(modules);
     });
     expect(fileIdentity(addonB)).not.toEqual(fileIdentity(addonA));
     box.activate("a");

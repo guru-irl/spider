@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { paths } from "@spider/db-core";
+import { paths, preflightNativeReload } from "@spider/db-core";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
@@ -170,6 +170,7 @@ export function registerAutoReload(
   wouldInterrupt: (sessionId: string) => boolean,
   busy: () => boolean = () => false,
   interactive: InteractiveReloadActivity = { busy, commandActive: busy, overlayActive: () => false },
+  preflight: typeof preflightNativeReload = preflightNativeReload,
 ): { isAutomaticReload: () => boolean; activity: ReloadActivity; pendingBoxUpdate: () => PendingBoxUpdate | undefined } {
   let automaticReload = false;
   let pendingBox: PendingBoxUpdate | undefined;
@@ -242,6 +243,7 @@ export function registerAutoReload(
     notice?: ReloadTarget;
     active?: { stop: () => void };
     boxNotices?: { loadedKey: string; announced: Set<string> };
+    nativeNotices?: Set<string>;
   };
   const box = loadedBoxBundle(bundle.url);
   const { attempted } = shared;
@@ -285,6 +287,17 @@ export function registerAutoReload(
       announced?.add(target.key);
       ctx.ui.notify(restartNotice, "info");
     }
+  };
+  const nativeReady = (ctx: ExtensionContext, target?: ReloadTarget): boolean => {
+    try {
+      if (preflight(target ? fileURLToPath(bundle.url) : undefined).kind === "ok") return true;
+    } catch { /* No proof means restart instead of shutdown. */ }
+    const notices = shared.nativeNotices ??= new Set();
+    if (!target || !notices.has(target.key)) {
+      if (target) notices.add(target.key);
+      ctx.ui.notify(restartNotice, "info");
+    }
+    return false;
   };
   const stop = () => {
     clearInterval(timer); timer = undefined;
@@ -341,6 +354,9 @@ export function registerAutoReload(
           if (readTarget()?.key !== target.key) { previous = undefined; return; }
         } catch { previous = undefined; return; }
         if (attempted.has(target.key)) return;
+      }
+      if (!nativeReady(ctx, target)) return;
+      if (target) {
         attempted.add(target.key);
         shared.notice = target;
       }
@@ -412,7 +428,7 @@ export function registerAutoReload(
         const { key } = target;
         const confirmed = key === previous;
         previous = key;
-        if (confirmed && !attempted.has(key) && !pending && ready(ctx)) {
+        if (confirmed && !attempted.has(key) && !pending && ready(ctx) && nativeReady(ctx, target)) {
           pending = { ...target, token: randomUUID() };
           try { pi.sendUserMessage(`/spider-reload ${AUTO_RELOAD_ARG}${pending.token}`, { expandPromptTemplates: true }); }
           catch { pending = undefined; }

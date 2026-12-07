@@ -6,26 +6,26 @@ import { createRequire } from "node:module";
 import { runInNewContext, constants as vmConstants } from "node:vm";
 import { isNativeError } from "node:util/types";
 import ts from "typescript";
-import { accessSync, closeSync, constants as fsConstants, copyFileSync, fstatSync, lstatSync, openSync, writeSync, mkdirSync, mkdtempSync, readSync, readdirSync, writeFileSync, readFileSync, realpathSync, statSync, renameSync, rmSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, copyFileSync, fstatSync, lstatSync, openSync, writeSync, mkdirSync, mkdtempSync, readSync, readdirSync, writeFileSync, readFileSync, realpathSync, statSync, renameSync, rmSync, unlinkSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, resolve, join, relative, isAbsolute, sep } from "node:path";
 
 import { boxPublication, publishFile } from "./fixtures/box-reload";
 import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
+import { macNativeShim } from "./fixtures/mac-native-shim";
 
 const require = createRequire(import.meta.url);
 const { extensionShim } = require("../../../../scripts/extension-shim.mjs");
 
 const emptyMaps = "01000-02000 r--p 00000000 00:00 0 [heap]\n";
 
-function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: boolean; compileError?: Error; importThrows?: boolean; importRejects?: boolean; factoryThrows?: boolean; warnings?: unknown[][]; nativeError?: unknown; nativeImport?: (url: string) => Promise<unknown>; bundle?: string; maps?: string | Error; macReport?: () => { sharedObjects: unknown };
-  logRoot?: string; shim?: string; cache?: NodeJS.Require["cache"]; activated?: () => void } = {}) {
+function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: boolean; compileError?: Error; importThrows?: boolean; importRejects?: boolean; factoryThrows?: boolean; warnings?: unknown[][]; nativeError?: unknown; nativeImport?: (url: string) => Promise<unknown>; bundle?: string; maps?: string | Error;
+  logRoot?: string; shim?: string } = {}) {
   const forwarded: { receiver: unknown; args: unknown[] }[] = [];
   const original = function(this: unknown, ...args: unknown[]) { forwarded.push({ receiver: this, args }); };
   const warnings: string[] = [];
-  const process = { emitWarning: original, platform: options.macReport ? "darwin" : "linux", arch: globalThis.process.arch,
-    getuid: () => globalThis.process.getuid!(), env: { SPIDER_GLOBAL_ROOT: options.logRoot }, versions: globalThis.process.versions, stderr: { write: (line: string) => warnings.push(line) },
-    report: { excludeNetwork: false, getReport: options.macReport } };
+  const process = { emitWarning: original, platform: options.maps === undefined ? "win32" : "linux", arch: globalThis.process.arch,
+    getuid: () => globalThis.process.getuid!(), env: { SPIDER_GLOBAL_ROOT: options.logRoot }, versions: globalThis.process.versions, stderr: { write: (line: string) => warnings.push(line) } };
   const notices: string[] = [];
   const startContext = { hasUI: true, ui: { notify: (text: string) => notices.push(text) } };
   const startHooks: Array<(event: { reason: string }, ctx: typeof startContext) => void> = [];
@@ -33,28 +33,27 @@ function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: bo
   let wrapped = false;
   let deferredRestored = false;
   let received: unknown;
-  const namespace = { default: (_pi: unknown, ports: unknown) => { received = ports; options.activated?.(); if (options.factoryThrows) throw new Error("factory failed"); return "native"; } };
+  const namespace = { default: (_pi: unknown, ports: unknown) => { received = ports; if (options.factoryThrows) throw new Error("factory failed"); return "native"; } };
   const warn = () => {
     wrapped = process.emitWarning !== original;
     for (const args of options.warnings ?? []) process.emitWarning.apply(process, args);
   };
-  const source = ts.transpile(extensionShim(options.bundle ?? "data:text/javascript,export default () => 'fallback'", options.dev), { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })
+  const generated = extensionShim(options.bundle ?? "data:text/javascript,export default () => 'fallback'", options.dev);
+  const shim = options.shim ?? (options.maps !== undefined && options.bundle ? join(dirname(options.bundle), "shim.ts") : undefined);
+  if (shim && !options.shim) publishFile(shim, generated);
+  const source = ts.transpile(generated, { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })
     .replace(/^import .*;$/gm, "")
     .replace('const process = createRequire(import.meta.url)("node:process");', "")
     .replaceAll("import.meta.url", "shimUrl")
     .replace("export default async function spider", "async function spider");
   const context = {
     process, pi, URL, Buffer, mkdirSync, openSync, fstatSync, closeSync, writeSync, readSync, readdirSync, createHash, isNativeError, fileURLToPath, resolve, pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
-    shimUrl: options.shim && pathToFileURL(options.shim).href,
+    shimUrl: shim && pathToFileURL(shim).href,
     setEnvironmentData() {},
     piHost: { getAgentDir: () => dirname(dirname(options.shim!)), ...(options.shim && { VERSION: "1.6.0" }), AssistantMessageComponent: class AssistantMessageComponent {}, ToolExecutionComponent: class ToolExecutionComponent {}, copyToClipboard: async (_text: string) => {} },
     piTui: { Markdown: class Markdown {}, Spacer: class Spacer {} },
     statSync: options.bundle && isAbsolute(options.bundle) ? statSync : () => ({ mtimeNs: 1n, size: 2n }),
-    accessSync, fsConstants, lstatSync, createRequire: (filename: string) => {
-      const localRequire = createRequire(filename);
-      if (options.cache) localRequire.cache = options.cache;
-      return localRequire;
-    }, realpathSync, basename, dirname, join, relative, isAbsolute, sep, TextDecoder,
+    accessSync, fsConstants, lstatSync, createRequire, realpathSync, basename, dirname, join, relative, isAbsolute, sep, TextDecoder,
     readFileSync: (path: string | number, encoding?: BufferEncoding) => {
       if (path !== "/proc/self/maps") return encoding ? readFileSync(path, encoding) : readFileSync(path);
       if (options.maps instanceof Error) throw options.maps;
@@ -279,10 +278,6 @@ export default () => mark("factory");
   }
   return {
     bundle, manifest, logRoot: dir,
-    replaceAddon(path: string) {
-      writeFileSync(path + ".new", "Replacement addon that also cannot load.");
-      renameSync(path + ".new", path);
-    },
     effects: () => {
       try { return readFileSync(effects, "utf8").trim().split("\n"); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; return []; }
@@ -311,20 +306,15 @@ it("keeps exactly one stable bundle line for the release watcher", () => {
     .toEqual(['  const bundle = "/release/extension.js";']);
 });
 
-it("loads on Linux with a verified empty inventory even without package metadata", async () => {
-  const f = fixture({ maps: emptyMaps });
-  expect(await f.context.load()).toBe("native");
+it("does not import on Linux when no SQLite package can be resolved", async () => {
+  const candidate = addonFixture();
+  rmSync(join(candidate.logRoot, "node_modules"), { recursive: true });
+  const f = fixture({ bundle: candidate.bundle, maps: emptyMaps, nativeImport: url => import(/* @vite-ignore */ url) });
+  await f.context.load();
+  f.start();
+  expect(candidate.effects()).toEqual([]);
+  expect(f.notices).toHaveLength(1);
 });
-
-it.each(["build/Release", `lib/binding/node-v${process.versions.modules}-linux-${process.arch}`])(
-  "reuses a matching Linux image with repeated segments in %s", async slot => {
-    const candidate = addonFixture();
-    const path = candidate.addon(slot);
-    const f = fixture({ bundle: candidate.bundle, maps: mapsRow(path) + mapsRow(path, { range: "02000-03000" }), missing: true });
-    await f.context.load();
-    expect(candidate.effects()).toEqual(["module", "factory"]);
-  },
-);
 
 it.each(["deleted inode", "wrong device", "multiple images", "malformed row", "empty read", "failed read", "missing addon", "ambiguous slots"].flatMap(scenario =>
   ["native", "fallback"].map(mode => [scenario, mode] as const)))(
@@ -348,109 +338,89 @@ it.each(["deleted inode", "wrong device", "multiple images", "malformed row", "e
   },
 );
 
-function cachedAddon(path: string): NodeJS.Module {
-  return { id: path, filename: path, path: dirname(path), loaded: true, exports: {}, children: [], paths: [],
-    parent: null, require: createRequire(path), isPreloading: false };
-}
-
-it.each(["same path and version", "changed path", "changed version", "missing cache proof", "changed before baseline"])(
-  "reports macOS SQLite identity without refusing: %s", async scenario => {
+it.each(["identical addon and wrapper swap", "changed path", "changed version", "changed ABI", "changed addon bytes",
+  "changed wrapper JS", "missing cache", "missing inventory", "duplicate image paths", "ambiguous slots"] as const)(
+  "checks Mac native compatibility before rebind: %s", async scenario => {
     const candidate = addonFixture();
-    const path = candidate.addon();
-    let mapped: string[] = [];
-    const cache: NodeJS.Require["cache"] = {};
-    const f = fixture({ bundle: candidate.bundle, logRoot: candidate.logRoot, macReport: () => ({ sharedObjects: mapped }), cache,
-      nativeImport: url => import(/* @vite-ignore */ url) });
-    await f.context.load();
-    expect(candidate.effects()).toEqual(["module", "factory"]);
-    expect(f.warnings).toEqual([]);
-    if (scenario === "changed before baseline") candidate.replaceAddon(path);
-    mapped = [path];
-    cache[path] = cachedAddon(path);
-    f.start();
-
+    const f = macNativeShim(candidate.logRoot, candidate.bundle);
+    const notices: Array<(event: { reason: string }, ctx: unknown) => void> = [];
+    const pi = { on(name: string, handler: typeof notices[number]) { if (name === "session_start") notices.push(handler); } } as never;
+    await f.activate(pi);
+    expect(candidate.effects(), f.warnings.join("")).toEqual(["module", "factory"]);
+    expect(f.preflight(candidate.bundle)).toEqual({ kind: "ok" });
+    const bytes = readFileSync(f.addon);
     switch (scenario) {
-      case "same path and version": {
-        const before = statSync(path, { bigint: true }).ino;
-        candidate.replaceAddon(path);
-        expect(statSync(path, { bigint: true }).ino).not.toBe(before);
+      case "identical addon and wrapper swap":
+        for (const path of [f.addon, f.manifest, f.wrapper]) {
+          const before = statSync(path, { bigint: true }).ino;
+          publishFile(path, readFileSync(path));
+          expect(statSync(path, { bigint: true }).ino).not.toBe(before);
+        }
+        break;
+      case "changed path": {
+        const other = join(dirname(dirname(f.addon)), "Debug", "better_sqlite3.node");
+        mkdirSync(dirname(other));
+        publishFile(other, bytes);
+        unlinkSync(f.addon);
         break;
       }
-      case "changed path":
-        rmSync(path);
-        candidate.addon("build/Debug");
+      case "changed version": {
+        const pkg = JSON.parse(readFileSync(f.manifest, "utf8"));
+        publishFile(f.manifest, JSON.stringify({ ...pkg, version: "99.0.0" }));
         break;
-      case "changed version": candidate.manifest("12.12.0"); break;
-      case "missing cache proof": delete cache[path]; break;
+      }
+      case "changed ABI": f.host.versions.modules = "0"; break;
+      case "changed addon bytes": publishFile(f.addon, Buffer.concat([bytes, Buffer.from("changed")])); break;
+      case "changed wrapper JS": publishFile(f.wrapper, readFileSync(f.wrapper, "utf8") + "\n// changed\n"); break;
+      case "missing cache": delete f.cache[f.addon]; break;
+      case "missing inventory": f.raw.sharedObjects = undefined; break;
+      case "duplicate image paths": f.raw.sharedObjects = [f.addon, f.addon]; break;
+      case "ambiguous slots": {
+        const other = join(dirname(dirname(f.addon)), "Debug", "better_sqlite3.node");
+        mkdirSync(dirname(other));
+        publishFile(other, bytes);
+        break;
+      }
     }
-    await f.context.load();
-    expect(candidate.effects()).toEqual(["module", "factory", "factory"]);
-    expect(f.warnings).toEqual([]);
-    const log = join(candidate.logRoot, "logs", "sqlite-guard.log");
-    if (scenario === "same path and version") expect(() => readFileSync(log)).toThrow(/ENOENT/);
-    else expect(readFileSync(log, "utf8")).toContain("macOS SQLite guard would refuse");
+    const admit = scenario === "identical addon and wrapper swap";
+    expect(f.preflight(candidate.bundle).kind).toBe(admit ? "ok" : "restart-required");
+    await f.activate(pi);
+    expect(candidate.effects()).toEqual(admit ? ["module", "factory", "factory"] : ["module", "factory"]);
+    expect(notices).toHaveLength(admit ? 0 : 1);
+    if (scenario === "changed addon bytes") {
+      publishFile(f.addon, bytes);
+      await f.activate(pi);
+      expect(candidate.effects()).toEqual(["module", "factory"]);
+      expect(f.preflight(candidate.bundle).kind).toBe("restart-required");
+    }
+    expect(f.reportSettings.length).toBeGreaterThan(0);
+    expect(f.reportSettings.every(setting => setting)).toBe(true);
+    expect(f.host.report.excludeNetwork).toBe(false);
   },
 );
 
-it.each(["legacy mapping", "unreadable inventory"])("reports macOS %s without refusing", async scenario => {
+it.each(["legacy mapping", "unreadable inventory"])("refuses Mac first activation with %s", async scenario => {
   const candidate = addonFixture();
-  const path = candidate.addon();
-  const f = fixture({ bundle: candidate.bundle, logRoot: candidate.logRoot,
-    macReport: () => {
-      if (scenario === "unreadable inventory") throw new Error("report unavailable");
-      return { sharedObjects: [path] };
-    },
-    cache: { [path]: cachedAddon(path) }, nativeImport: url => import(/* @vite-ignore */ url) });
-  await f.context.load();
-  f.start();
-  expect(f.warnings).toEqual([]);
-  expect(f.notices).toEqual([]);
-  expect(readFileSync(join(candidate.logRoot, "logs", "sqlite-guard.log"), "utf8")).toContain("macOS SQLite guard would refuse");
-  expect(candidate.effects()).toEqual(["module", "factory"]);
+  const f = macNativeShim(candidate.logRoot, candidate.bundle);
+  f.raw.reportThrows = scenario === "unreadable inventory";
+  if (!f.raw.reportThrows) f.raw.sharedObjects = [f.addon];
+  await f.activate({ on() {} } as never);
+  expect(f.reportSettings, f.warnings.join("")).toEqual([true]);
+  expect(f.host.report.excludeNetwork).toBe(false);
+  expect(candidate.effects()).toEqual([]);
+  expect(f.warnings.join("\n")).toContain("refused activation");
 });
 
-it("records a macOS image mapped by the factory before session start", async () => {
+it("rechecks Mac native identity after an asynchronous native import failure", async () => {
   const candidate = addonFixture();
-  const path = candidate.addon();
-  const mapped: string[] = [];
-  const cache: NodeJS.Require["cache"] = {};
-  const f = fixture({ bundle: candidate.bundle, logRoot: candidate.logRoot, macReport: () => ({ sharedObjects: mapped }), cache,
-    activated: () => { mapped[0] = path; cache[path] = cachedAddon(path); } });
-  await f.context.load();
-  await f.context.load();
-  expect(f.warnings).toEqual([]);
-  expect(f.received()).toHaveProperty("copyButtons");
-  delete cache[path];
-  await f.context.load();
-  expect(f.warnings).toEqual([]);
-  expect(readFileSync(join(candidate.logRoot, "logs", "sqlite-guard.log"), "utf8")).toContain("macOS SQLite guard would refuse");
-});
-
-it.each(["success", "throw"])("excludes network details during the macOS report and restores the setting after %s", async outcome => {
-  const candidate = addonFixture();
-  const observed: boolean[] = [];
-  const f = fixture({ logRoot: candidate.logRoot, macReport: () => {
-    observed.push(f.context.process.report.excludeNetwork);
-    if (outcome === "throw") throw new Error("report unavailable");
-    return { sharedObjects: [] };
-  } });
-  expect(await f.context.load()).toBe("native");
-  expect(observed).toEqual([true]);
-  expect(f.context.process.report.excludeNetwork).toBe(false);
-});
-
-it.each(["full log", "unwritable log"])("continues macOS activation silently with a %s", async scenario => {
-  const candidate = addonFixture();
-  const log = join(candidate.logRoot, "logs", "sqlite-guard.log");
-  const full = Buffer.alloc(64 * 1024, 0x61);
-  if (scenario === "full log") {
-    mkdirSync(dirname(log));
-    writeFileSync(log, full);
-  } else mkdirSync(log, { recursive: true });
-  const f = fixture({ logRoot: candidate.logRoot, macReport: () => { throw new Error("report unavailable"); } });
-  expect(await f.context.load()).toBe("native");
-  expect(f.warnings).toEqual([]);
-  if (scenario === "full log") expect(readFileSync(log)).toEqual(full);
+  const f = macNativeShim(candidate.logRoot, candidate.bundle);
+  await f.activate({ on() {} } as never, async () => {
+    publishFile(f.wrapper, readFileSync(f.wrapper, "utf8") + "\n// changed\n");
+    throw Object.assign(new Error("fixture loader failure"), { code: "ERR_MODULE_NOT_FOUND" });
+  });
+  expect(candidate.effects()).toEqual([]);
+  expect(f.preflight(candidate.bundle).kind).toBe("restart-required");
+  expect(f.warnings.join("")).toContain("refused activation");
 });
 
 it("keeps the maps fixture input out of every production shim", () => {
@@ -564,6 +534,65 @@ if (scenario.startsWith("unpinned")) {
         nextShim, pointer: box.pointer, releaseB: box.release("b"), fileA: box.bundle("a") })], {
         cwd: root, env: { HOME: root, SPIDER_GLOBAL_ROOT: box.globalRoot }, signal: controller.signal,
       });
+      closed = new Promise<void>(resolve => promise.child.once("close", () => resolve()));
+      await promise;
+    },
+  );
+});
+
+describe.skipIf(process.platform !== "linux")("Linux non-box entries on the child's real maps", () => {
+  it.each(["DEV", "linked STABLE", "installed STABLE", "PACKAGE in a codespace"] as const)(
+    "admits an identical inode swap and refuses new bytes for %s", async kind => {
+      const scratch = resolve(".spider/scratch");
+      mkdirSync(scratch, { recursive: true });
+      const root = realpathSync(mkdtempSync(join(scratch, "native-shim-")));
+      const controller = new AbortController();
+      let closed: Promise<void> | undefined;
+      onTestFinished(async () => {
+        controller.abort();
+        try { await closed; } finally { rmSync(root, { recursive: true, force: true }); }
+      });
+      const packed = kind === "PACKAGE in a codespace";
+      const install = join(root, packed ? "workspaces/project" : kind === "installed STABLE" ? "opt" : "checkout");
+      const pkg = packed ? join(install, "node_modules", "@guru-irl", "spider") : install;
+      // Import the transpiled shim as JavaScript. Pi's actual .ts bridge under
+      // node_modules is covered separately through Pi's Jiti loader.
+      const file = join(pkg, "dist", "extension.js"), shim = packed ? join(pkg, "scripts", "package-extension.mjs") : join(root, "linked.mjs");
+      mkdirSync(dirname(file), { recursive: true }); mkdirSync(dirname(shim), { recursive: true });
+      publishFile(join(pkg, "package.json"), '{"type":"module"}');
+      publishFile(file, 'export default () => "first";');
+      const addon = stageSqliteDependencies(join(install, "node_modules"));
+      publishFile(shim, ts.transpile(extensionShim(packed ? undefined : file, kind === "DEV"),
+        { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 }).replace(/^import \* as (piHost|piTui) from .*;$/gm, "const $1 = {};"));
+      const probe = join(root, "probe.mjs");
+      publishFile(probe, `import assert from "node:assert/strict";
+import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { getEnvironmentData } from "node:worker_threads";
+const [addon, file, shim] = process.argv.slice(2);
+const key = Symbol.for("spider.sqlite-native-pin.v1");
+const load = async query => (await import(pathToFileURL(shim).href + query)).default({ on() {} });
+const publish = (file, value) => { writeFileSync(file + ".next", value); renameSync(file + ".next", file); };
+assert.equal(await load("?first"), "first");
+const pin = process[key];
+assert.deepEqual(pin.preflightNativeReload(file), { kind: "ok" });
+assert.equal(await load("?rebind"), "first");
+const before = statSync(addon, { bigint: true });
+const bytes = readFileSync(addon);
+publish(addon, bytes);
+assert.notEqual(statSync(addon, { bigint: true }).ino, before.ino);
+assert.ok(readFileSync("/proc/self/maps", "utf8").includes("/better_sqlite3.node (deleted)"));
+assert.deepEqual(process[key].preflightNativeReload(file), { kind: "ok" });
+publish(file, 'export default () => "updated JS";');
+assert.equal(await load("?sameBytes"), "updated JS");
+assert.equal(process[key].binding, pin.binding);
+publish(addon, Buffer.concat([bytes, Buffer.from("changed")]));
+assert.equal(process[key].preflightNativeReload(file).kind, "restart-required");
+publish(file, 'throw new Error("the incompatible bundle ran");');
+assert.equal(await load("?newBytes"), undefined);
+assert.equal(getEnvironmentData(Symbol.keyFor(key)).kind, "refused");
+`);
+      const promise = runChild(process.execPath, [probe, addon, file, shim], { cwd: root, env: { HOME: root }, signal: controller.signal });
       closed = new Promise<void>(resolve => promise.child.once("close", () => resolve()));
       await promise;
     },

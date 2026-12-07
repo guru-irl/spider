@@ -60,7 +60,7 @@ async function fixture(custom: (...args: any[]) => Promise<unknown> = async () =
   const registration = localIntercom(activity.pi);
   registerAutoReload(activity.pi, { identity: { sha: 'aaaaaaa', dirty: false, builtAt: '2026-01-01T00:00:00.000Z', version: '0.1.0' },
     url: new URL('../../../../dist/extension.js', import.meta.url).href }, () => true, () => true, () => false,
-    () => activity.busy() || registration.hasPendingInboundAsks());
+    () => activity.busy() || registration.hasPendingInboundAsks(), undefined, () => ({ kind: "ok" }));
   const emit = async (name: string, event: unknown = {}) => { for (const handler of hooks.get(name) ?? []) await handler(event, ctx); };
   await emit('session_start', { reason: 'startup' });
   const session = await vi.waitFor(async () => {

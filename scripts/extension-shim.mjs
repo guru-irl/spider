@@ -89,28 +89,6 @@ function resolveSqliteAddon(bundle: string, platform: string, install?: string) 
   }
 }
 
-function linuxSqliteRefusal(bundle: string, mapsPath: string): string | undefined {
-  const image = inspectLinuxSqlite(mapsPath);
-  if (image === "none") return;
-  if (image === "unknown") return "could not verify mapped SQLite images";
-  const addon = resolveSqliteAddon(bundle, "linux");
-  if (!addon) return "could not resolve a unique SQLite addon";
-  try {
-    const { dev, ino } = statSync(addon.path, { bigint: true });
-    // Linux dev_t in struct stat uses split major and minor fields.
-    const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
-    const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
-    if (image.major === major && image.minor === minor && image.ino === ino) return;
-    return "candidate would use a different SQLite image";
-  } catch {
-    return "could not stat the candidate SQLite addon";
-  }
-}
-
-const macBaselineKey = Symbol.for("spider.sqlite-addon.mac-baseline.v1");
-type MacBaseline = Readonly<{ path: string; version: string; digest: string }>;
-const macState = globalThis as typeof globalThis & { [macBaselineKey]?: MacBaseline };
-
 function inspectMacSqlite(): string[] | undefined {
   const report = process.report as typeof process.report & { excludeNetwork: boolean };
   const excludeNetwork = report.excludeNetwork;
@@ -118,89 +96,11 @@ function inspectMacSqlite(): string[] | undefined {
     report.excludeNetwork = true;
     const { sharedObjects } = report.getReport() as { sharedObjects?: unknown };
     if (!Array.isArray(sharedObjects) || sharedObjects.some(path => typeof path !== "string")) return;
-    return [...new Set<string>(sharedObjects.filter(path => basename(path) === sqliteAddonName))];
+    return sharedObjects.filter(path => basename(path) === sqliteAddonName);
   } catch {
     // A failed diagnostic report is not evidence of an empty inventory.
   } finally {
     report.excludeNetwork = excludeNetwork;
-  }
-}
-
-function logMacSqliteObservation(): void {
-  try {
-    // Match paths.logs("global") without importing the bundle or opening a store.
-    const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
-    if (!isAbsolute(root)) return;
-    const dir = join(root, "logs");
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const { O_WRONLY, O_APPEND, O_CREAT, O_NOFOLLOW, O_NONBLOCK } = fsConstants;
-    const fd = openSync(join(dir, "sqlite-guard.log"), O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600);
-    try {
-      const stat = fstatSync(fd);
-      const record = Buffer.from(new Date().toISOString() + " Spider: macOS SQLite guard would refuse; mapped addon path or version could not be verified.\n");
-      if (stat.isFile() && stat.nlink === 1 && stat.size + record.length <= 64 * 1024) writeSync(fd, record);
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    // An unavailable log must not affect activation or spill into Pi's UI.
-  }
-}
-
-function cachedMacAddon(path: string): boolean {
-  const cached = createRequire(path).cache[path];
-  return cached?.loaded === true && cached.filename === path;
-}
-
-function macFileIdentity(path: string): string {
-  const stat = statSync(path, { bigint: true });
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-}
-
-function macSnapshot(path: string): { identity: string; digest: string } | undefined {
-  try {
-    const identity = macFileIdentity(path);
-    const digest = createHash("sha256").update(readFileSync(path)).digest("hex");
-    if (identity === macFileIdentity(path)) return { identity, digest };
-  } catch {
-    // Do not record an addon whose bytes and identity cannot be verified.
-  }
-}
-
-function observeMacSqlite(bundle: string, pi: ExtensionAPI): (() => void) | undefined {
-  const images = inspectMacSqlite();
-  const addon = resolveSqliteAddon(bundle, "darwin");
-  const baseline = macState[macBaselineKey];
-  if (images?.length === 0) {
-    if (!addon || baseline) return;
-    const snapshot = macSnapshot(addon.path);
-    if (!snapshot) return;
-    const record = (): boolean => {
-      const images = inspectMacSqlite();
-      if (images?.length === 0) return false;
-      if (images?.length === 1 && images[0] === addon.path && cachedMacAddon(addon.path) && !macState[macBaselineKey]) {
-        const current = macSnapshot(addon.path);
-        if (current?.identity === snapshot.identity && current?.digest === snapshot.digest) {
-          macState[macBaselineKey] = Object.freeze({ ...addon, digest: snapshot.digest });
-        }
-      }
-      return true;
-    };
-    return () => {
-      if (record()) return;
-      let observed = false;
-      pi.on("session_start", () => {
-        if (observed) return;
-        observed = true;
-        record();
-      });
-    };
-  }
-  if (images?.length !== 1 || !addon || !baseline || images[0] !== baseline.path
-    || addon.path !== baseline.path || addon.version !== baseline.version || !cachedMacAddon(baseline.path)) {
-    // Mac deployments before the guard cannot supply a baseline. Until enforcement
-    // is rolled out separately, keep loading and report what the guard would do.
-    logMacSqliteObservation();
   }
 }
 
@@ -211,10 +111,13 @@ type FileProof = Readonly<{ path: string; dev: bigint; ino: bigint; sha256: stri
 type NativeProofV1 = Readonly<{
   version: 1; nodeVersion: string; abi: string; platform: string; arch: string;
   wrapperEntry: string; wrapperVersion: string; wrapperManifest: FileProof; wrapperFiles: readonly FileProof[]; addon: FileProof;
+  filePolicy?: "native-only";
 }>;
 type BoxLaunchPinV1 = Readonly<{ release: string; digest: string; bundle: FileProof; ready: string; url: string; piVersion: string }>;
 type NativeExports = { Database: Function; setErrorConstructor: Function };
-type Selected = Readonly<{ kind: "selected"; proof: NativeProofV1; wrapper: Function; binding: NativeExports; box?: BoxLaunchPinV1 }>;
+type NativeReloadCheck = { kind: "ok" } | { kind: "restart-required"; reason: string };
+type Selected = Readonly<{ kind: "selected"; proof: NativeProofV1; wrapper: Function; binding: NativeExports; box?: BoxLaunchPinV1;
+  preflightNativeReload?: (expectedBundle?: string) => NativeReloadCheck }>;
 type Refused = Readonly<{ kind: "refused"; reason: string; box?: BoxLaunchPinV1 }>;
 const pinHost = process as typeof process & { [nativePin]?: Selected | Refused };
 
@@ -283,8 +186,8 @@ function snapshotFile(path: string, boxMode?: "owned" | "private", limit?: numbe
   } finally { closeSync(fd); }
 }
 
-function sameFile(first: FileProof, next: FileProof): boolean {
-  return first.path === next.path && first.sha256 === next.sha256 && first.dev === next.dev && first.ino === next.ino;
+function sameFile(first: FileProof, next: FileProof, strict = true): boolean {
+  return first.path === next.path && first.sha256 === next.sha256 && (!strict || (first.dev === next.dev && first.ino === next.ino));
 }
 
 function readShimTarget(entry: string, boxMode?: "owned" | "private") {
@@ -363,11 +266,11 @@ function sqliteProof(file: string, layout?: BoxLayout): NativeProofV1 {
     addon: snapshotFile(candidate.path, mode).proof });
 }
 
-function sameNative(first: NativeProofV1, next: NativeProofV1): boolean {
-  return first.nodeVersion === next.nodeVersion && first.abi === next.abi && first.platform === next.platform && first.arch === next.arch &&
+function sameNative(first: NativeProofV1, next: NativeProofV1, strict = true): boolean {
+  return first.version === next.version && first.nodeVersion === next.nodeVersion && first.abi === next.abi && first.platform === next.platform && first.arch === next.arch &&
     first.wrapperEntry === next.wrapperEntry && first.wrapperVersion === next.wrapperVersion &&
-    sameFile(first.wrapperManifest, next.wrapperManifest) && sameFile(first.addon, next.addon) &&
-    first.wrapperFiles.length === next.wrapperFiles.length && first.wrapperFiles.every((file, i) => sameFile(file, next.wrapperFiles[i]));
+    sameFile(first.wrapperManifest, next.wrapperManifest, strict) && sameFile(first.addon, next.addon, strict) &&
+    first.wrapperFiles.length === next.wrapperFiles.length && first.wrapperFiles.every((file, i) => sameFile(file, next.wrapperFiles[i], strict));
 }
 
 function matchesLinuxImage(image: ReturnType<typeof inspectLinuxSqlite>, { dev, ino }: FileProof): boolean {
@@ -430,6 +333,58 @@ function selectFirstBox(file: string, entry: string, kind: ShimKind, layout: Box
   return selected;
 }
 
+function nativeOnlyTarget(file: string): string {
+  const canonical = realpathSync(file);
+  if (!statSync(canonical).isFile() || (process.platform === "linux" && (boxLayout(file) || boxLayout(canonical)))) {
+    throw new Error("could not verify a native-only Spider bundle");
+  }
+  return canonical;
+}
+
+function verifyNativeOnly(selected: Selected, file: string, mapsPath: string, firstLoad = false): void {
+  if (selected.proof.filePolicy !== "native-only" || !sameNative(selected.proof, sqliteProof(file), firstLoad)) {
+    throw new Error("SQLite files or runtime changed");
+  }
+  const addon = selected.proof.addon;
+  if (process.platform === "linux") {
+    // The running image retains the original inode even after an identical file is renamed into place.
+    if (!matchesLinuxImage(inspectLinuxSqlite(mapsPath), addon)) throw new Error("could not verify the mapped SQLite image");
+  } else {
+    const images = inspectMacSqlite();
+    if (images?.length !== 1 || images[0] !== addon.path) throw new Error("could not verify the mapped SQLite image");
+  }
+  verifyExports(selected);
+}
+
+function selectNativeOnly(file: string, entry: string, kind: ShimKind, mapsPath: string, prior?: Selected) {
+  const shim = readShimTarget(entry);
+  if (shim.kind !== kind || shim.file !== file) throw new Error("Spider shim changed during activation");
+  const canonical = nativeOnlyTarget(file);
+  let selected = prior;
+  if (!selected) {
+    const empty = process.platform === "linux" ? inspectLinuxSqlite(mapsPath) === "none" : inspectMacSqlite()?.length === 0;
+    if (!empty) throw new Error("could not prove an empty SQLite image inventory before activation");
+    const proof = Object.freeze({ ...sqliteProof(canonical), filePolicy: "native-only" as const });
+    selected = loadNativeSelection(proof);
+  }
+  verifyNativeOnly(selected, canonical, mapsPath, !prior);
+  if (!sameFile(shim.proof, readShimTarget(entry).proof)) throw new Error("Spider shim changed during activation");
+  const established = selected;
+  function preflightNativeReload(expectedBundle?: string): NativeReloadCheck {
+    try {
+      const next = readShimTarget(entry);
+      const candidate = nativeOnlyTarget(next.file);
+      if (expectedBundle !== undefined && candidate !== expectedBundle) throw new Error("the confirmed Spider bundle is no longer selected");
+      verifyNativeOnly(established, candidate, mapsPath);
+      if (!sameFile(next.proof, readShimTarget(entry).proof)) throw new Error("Spider shim changed during preflight");
+      return { kind: "ok" };
+    } catch (error) {
+      return { kind: "restart-required", reason: isNativeError(error) ? error.message : "could not verify SQLite identity" };
+    }
+  }
+  return { file: canonical, selected: Object.freeze({ ...established, preflightNativeReload }) };
+}
+
 function publishSelection(record: Selected | Refused): void {
   pinHost[nativePin] = record;
   setEnvironmentData(nativePinKey, record.kind === "selected" ? record.proof : { kind: record.kind, reason: record.reason });
@@ -465,7 +420,7 @@ import * as piHost from "@earendil-works/pi-coding-agent";
 import * as piTui from "@earendil-works/pi-tui";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -534,7 +489,6 @@ ${testSqliteMaps ? '  const testMaps = process.env.VITEST ? process.env.SPIDER_T
   const prior = pinHost[nativePin];
   let bundle: string;
   let pinnedUrl: string | undefined;
-  let finishMacObservation: (() => void) | undefined;
   try {
     if (nativePin in pinHost && prior?.kind !== "selected") throw new Error("unverified SQLite selection");
     if (prior?.box) {
@@ -543,18 +497,21 @@ ${testSqliteMaps ? '  const testMaps = process.env.VITEST ? process.env.SPIDER_T
       pinnedUrl = box.url;
     } else {
       bundle = declaredBundle();
-      if (${testSqliteMaps ? 'testMaps || ' : ''}process.platform === "linux") {
+      const linux = ${testSqliteMaps ? '!!testMaps || ' : ''}process.platform === "linux";
+      if (linux || process.platform === "darwin") {
         // Do not let a symlink into an archive bypass the box policy.
-        const layout = boxLayout(resolve(bundle)) ?? (isAbsolute(bundle) ? boxLayout(realpathSync(bundle)) : undefined);
+        const layout = linux ? boxLayout(resolve(bundle)) ?? boxLayout(realpathSync(bundle)) : undefined;
+        const entry = fileURLToPath(import.meta.url);
         if (layout) {
-          const selected = selectFirstBox(bundle, fileURLToPath(import.meta.url), "${kind}", layout, mapsPath, piVersion);
+          const selected = selectFirstBox(bundle, entry, "${kind}", layout, mapsPath, piVersion);
           publishSelection(selected);
           pinnedUrl = selected.box!.url;
         } else {
-          const refusal = linuxSqliteRefusal(bundle, mapsPath);
-          if (refusal) throw new Error(refusal);
+          const native = selectNativeOnly(bundle, entry, "${kind}", mapsPath, prior);
+          bundle = native.file;
+          publishSelection(native.selected);
         }
-      } else if (process.platform === "darwin") finishMacObservation = observeMacSqlite(bundle, pi);
+      }
     }
   } catch (error) {
     refuseActivation(pi, error, prior);
@@ -573,6 +530,16 @@ ${testSqliteMaps ? '  const testMaps = process.env.VITEST ? process.env.SPIDER_T
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       if (typeof code !== "string" || !loaderErrorCodes.has(code)) throw error;
+      // A failed native import may have yielded while the install changed.
+      const current = pinHost[nativePin];
+      try {
+        if (current?.kind === "refused") throw new Error(current.reason);
+        if (current?.box) verifyBoxPin(current, mapsPath, piVersion);
+        else if (current) verifyNativeOnly(current, bundle, mapsPath);
+      } catch (refusal) {
+        refuseActivation(pi, refusal, current);
+        return;
+      }
       mod = await fallbackImport(bundle, error);
     }
   } else {
@@ -609,12 +576,8 @@ ${testSqliteMaps ? '  const testMaps = process.env.VITEST ? process.env.SPIDER_T
     },
   } : undefined;
   // The guard:v2 family keeps these activation ports compatible with a pinned bundle.
-  const activated = mod.default(pi, { ...(copyButtons ? { copyButtons } : {}), ...(inputBand ? { inputBand } : {}),
+  return mod.default(pi, { ...(copyButtons ? { copyButtons } : {}), ...(inputBand ? { inputBand } : {}),
     ...(runView ? { runView } : {}), ...(piVersion === undefined ? {} : { piVersion }) });
-  if (!finishMacObservation) return activated;
-  const result = await activated;
-  finishMacObservation();
-  return result;
 }
 `;
 }

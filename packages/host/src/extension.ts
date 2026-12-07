@@ -42,7 +42,7 @@ import { RemoteRuntimeError } from '@spider/herdr/remote/runtime';
 import { reviewerThinkingDiagnostic } from "./reviewer-thinking";
 import { skillReviewOptions, piLoadedSkills } from "./skill-reviewer";
 import { persistReviewError, scrubSecrets } from "@spider/memory";
-import { commandEnv, THINKING_LEVELS } from "@spider/db-core";
+import { commandEnv, preflightNativeReload, THINKING_LEVELS } from "@spider/db-core";
 import { flushLeft, icon, isAbsolutePathList, isToolSelectorList } from "@spider/ui";
 // packages/host/src/extension.ts
 // THE single spider pi extension entry. Composes the whole surface:
@@ -1167,7 +1167,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   let scheduler: SessionScheduler | undefined;
   const autoReload = registerAutoReload(pi as unknown as ExtensionAPI, loadedBundle, cwd => controlConfig("get", cwd, "reload.auto") !== false, ordinaryWorkAllowed, reloadWouldInterrupt,
-    () => activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity);
+    () => activity.busy() || !!intercom?.hasPendingInboundAsks() || !!scheduler?.blocksReload() || organism.blocksReload(), activity, preflightNativeReload);
   const setForHost = <T>(map: WeakMap<object, T>, value: T) => { map.set(hostPi, value); map.set(pi, value); };
   const clearForHost = <T>(map: WeakMap<object, T>, value: T) => { for (const key of [hostPi, pi]) if (map.get(key) === value) map.delete(key); };
   const staleShim = ports.piVersion === undefined ? { notice: STALE_SHIM_NOTICE } : undefined;

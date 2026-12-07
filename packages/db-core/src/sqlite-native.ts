@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { getEnvironmentData } from "node:worker_threads";
@@ -19,6 +19,8 @@ export type NativeProofV1 = Readonly<{
   wrapperManifest: FileProof;
   wrapperFiles: readonly FileProof[];
   addon: FileProof;
+  /** Omitted for box proofs, which keep strict file identity. */
+  filePolicy?: "native-only";
 }>;
 
 export type BoxLaunchPinV1 = Readonly<{
@@ -36,11 +38,13 @@ type NativeBinding = Readonly<{ Database: Function; setErrorConstructor: Functio
 // The runtime accepts native exports as well as a filename. @types only lists the filename.
 type SqliteWrapper = new (file: string, options?: RawOptions & { nativeBinding?: NativeBinding }) => BetterSqlite3.Database;
 type Selection = Readonly<{ wrapper: SqliteWrapper; binding: NativeBinding }>;
-type Refused = Readonly<{ kind: "refused"; reason: string }>;
+type Refused = Readonly<{ kind: "refused"; reason: string; box?: BoxLaunchPinV1 }>;
+export type NativeReloadCheck = { kind: "ok" } | { kind: "restart-required"; reason: string };
 export type ManagedNativeSelection = (Selection & Readonly<{
   kind: "selected";
   proof: NativeProofV1;
   box?: BoxLaunchPinV1;
+  preflightNativeReload?: (expectedBundle?: string) => NativeReloadCheck;
 }>) | Refused;
 
 export const SQLITE_NATIVE_HANDOFF = "spider.sqlite-native-pin.v1";
@@ -64,7 +68,7 @@ function isFileProof(value: unknown): value is FileProof {
 
 function isNativeProof(value: unknown): value is NativeProofV1 {
   return isRecord(value) && value.version === 1 && typeof value.nodeVersion === "string" &&
-    typeof value.abi === "string" && typeof value.platform === "string" && typeof value.arch === "string" &&
+    (value.filePolicy === undefined || value.filePolicy === "native-only") && typeof value.abi === "string" && typeof value.platform === "string" && typeof value.arch === "string" &&
     typeof value.wrapperEntry === "string" && isAbsolute(value.wrapperEntry) &&
     typeof value.wrapperVersion === "string" && value.wrapperVersion.length > 0 &&
     isFileProof(value.wrapperManifest) && basename(value.wrapperManifest.path) === "package.json" &&
@@ -95,15 +99,15 @@ function loadBinding(file: string): NativeBinding {
   return binding;
 }
 
-function readProvedFile(proof: FileProof): Buffer {
+function readProvedFile(proof: FileProof, strict: boolean): Buffer {
   if (realpathSync(proof.path) !== proof.path) throw new Error("Non-canonical SQLite file");
   const fd = openSync(proof.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
-    if (!before.isFile() || before.dev !== proof.dev || before.ino !== proof.ino) throw new Error("SQLite file identity changed");
+    if (!before.isFile() || (strict && (before.dev !== proof.dev || before.ino !== proof.ino))) throw new Error("SQLite file identity changed");
     const bytes = readFileSync(fd);
-    const after = statSync(proof.path, { bigint: true });
-    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+    const after = lstatSync(proof.path, { bigint: true });
+    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
       before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
       createHash("sha256").update(bytes).digest("hex") !== proof.sha256) {
       throw new Error("SQLite file contents changed");
@@ -114,19 +118,21 @@ function readProvedFile(proof: FileProof): Buffer {
 
 function assertProofFiles(proof: NativeProofV1): void {
   try {
-    const pkg = JSON.parse(readProvedFile(proof.wrapperManifest).toString("utf8"));
+    const strict = proof.filePolicy !== "native-only";
+    const pkg = JSON.parse(readProvedFile(proof.wrapperManifest, strict).toString("utf8"));
     if (pkg.name !== "better-sqlite3" || pkg.version !== proof.wrapperVersion) throw new Error("SQLite wrapper version changed");
     const lib = join(dirname(proof.wrapperManifest.path), "lib");
-    const inventory = readdirSync(lib, { recursive: true, withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.endsWith(".js"))
+    const entries = readdirSync(lib, { recursive: true, withFileTypes: true });
+    if (entries.some(entry => entry.isSymbolicLink())) throw new Error("Unexpected link in the SQLite wrapper");
+    const inventory = entries.filter(entry => entry.isFile() && entry.name.endsWith(".js"))
       .map(entry => join(entry.parentPath, entry.name)).sort();
     const files = [...proof.wrapperFiles].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
     if (proof.wrapperEntry !== join(lib, "index.js") || !inventory.includes(proof.wrapperEntry) ||
       inventory.length !== files.length || files.some((file, i) => file.path !== inventory[i])) {
       throw new Error("SQLite wrapper inventory changed");
     }
-    for (const file of files) readProvedFile(file);
-    readProvedFile(proof.addon);
+    for (const file of files) readProvedFile(file, strict);
+    readProvedFile(proof.addon, strict);
   } catch (cause) { throw new Error("SQLite native proof files changed or could not be verified", { cause }); }
 }
 
@@ -212,6 +218,15 @@ function defaultSelection(): Selection {
   const binding = loadBinding(addon);
   const wrapper = loadWrapper(requireFromHere(entry));
   return host[unmanagedKey] = Object.freeze({ wrapper, binding, abi: process.versions.modules });
+}
+
+/** The installed shim owns the check. A direct import or legacy shim cannot authorize reload. */
+export function preflightNativeReload(expectedBundle?: string): NativeReloadCheck {
+  const selected = host[pin];
+  if (isRecord(selected) && selected.kind === "selected" && typeof selected.preflightNativeReload === "function") {
+    return selected.preflightNativeReload(expectedBundle);
+  }
+  return { kind: "restart-required", reason: "Could not verify the running SQLite selection" };
 }
 
 /** Open lazily so imports and artifact handshakes do not select or open SQLite. */

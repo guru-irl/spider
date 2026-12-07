@@ -420,6 +420,56 @@ describe("automatic reload", () => {
     delete (globalThis as Record<symbol, unknown>)[Symbol.for("spider.auto-reload.v1")];
   });
 
+  it("asks for a restart on a manual reload with no update and no SQLite proof", async () => {
+    harness = fixtureHarness(directory, initial, "?build=fixture", () => false, undefined, preflightNativeReload);
+    await harness.commands.get("spider-reload")!.handler("", harness.context);
+    expect(harness.reload).not.toHaveBeenCalled();
+    expect(harness.notify).toHaveBeenCalledExactlyOnceWith("Spider could not verify its SQLite library. Restart Pi.", "info");
+  });
+
+  it("skips five watcher checks after a refusal until the proof files change", async () => {
+    const mac = macNativeShim(directory, harness.file);
+    const preflight = vi.fn(mac.preflight);
+    harness = fixtureHarness(directory, initial, "?build=fixture", () => false, undefined, preflight);
+    await mac.activate({ on() {} } as never, async () => ({ default() {} }));
+    await harness.emit("session_start", { reason: "startup" });
+    const proved = readFileSync(mac.addon);
+    publishFile(mac.addon, Buffer.concat([proved, Buffer.from("changed")]));
+    publishFile(harness.file, banner(updated));
+    publishFile(`${harness.file}.ready`, banner(updated));
+    harness.state.dispatch = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(preflight).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(5 * 30_000);
+    expect(preflight).toHaveBeenCalledOnce();
+    expect(harness.notify).toHaveBeenCalledExactlyOnceWith("Spider update ready. Restart required.", "info");
+    expect(harness.sent).toEqual([]);
+
+    publishFile(mac.addon, proved);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(preflight).toHaveBeenCalledTimes(2);
+    expect(harness.sent).toHaveLength(1);
+    await harness.dispatchQueued();
+    expect(preflight).toHaveBeenCalledTimes(3);
+    expect(harness.reload).toHaveBeenCalledOnce();
+  });
+
+  it("rechecks an unavailable SQLite inventory even with unchanged proof files", async () => {
+    const mac = macNativeShim(directory, harness.file);
+    harness = fixtureHarness(directory, initial, "?build=fixture", () => false, undefined, mac.preflight);
+    await mac.activate({ on() {} } as never, async () => ({ default() {} }));
+    await harness.emit("session_start", { reason: "startup" });
+    installReadyBuild(harness.file, updated);
+    mac.raw.reportThrows = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(harness.sent).toEqual([]);
+    expect(harness.notify).toHaveBeenCalledOnce();
+
+    mac.raw.reportThrows = false;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(harness.reload).toHaveBeenCalledOnce();
+  });
+
   it.each(["missing", "malformed", "mismatched"] as const)("waits for a %s ready stamp and restarts the two-read confirmation", async state => {
     installReadyBuild(harness.file, updated);
     const stamp = `${harness.file}.ready`;

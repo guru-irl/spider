@@ -188,13 +188,15 @@
         "packages/*/src/**/*.ts",
         "packages/*/src/**/*.tsx",
         "packages/*/src/**/*.js",
-        "packages/*/src/**/*.mjs"
+        "packages/*/src/**/*.mjs",
+        "packages/*/src/**/*.{cts,mts,cjs,jsx}"
       ],
       "tests": [
-        "packages/host/src/__tests__/config-reader-guard.test.ts"
+        "packages/host/src/__tests__/config-reader-guard.test.ts",
+        "packages/db-core/src/__tests__/sqlite-native-imports.test.ts"
       ],
       "related": [],
-      "reason": "The source-text configuration guard parses production files from disk."
+      "reason": "The configuration and SQLite guards parse production files from disk."
     },
     {
       "id": "runtime-compiler-smoke",

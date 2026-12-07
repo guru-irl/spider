@@ -53,6 +53,7 @@ type ReloadTarget = { key: string; identity: BuildIdentity };
 export type PendingBoxUpdate = Readonly<{ release: string; digest: string; key: string; identity: Readonly<BuildIdentity> }>;
 type BoxObservation = { kind: "same" } | { kind: "different"; target: PendingBoxUpdate } | { kind: "unverified" };
 const restartNotice = "Spider update ready. Restart required.";
+const unverifiedSqliteNotice = "Spider could not verify its SQLite library. Restart Pi.";
 
 function releaseLayout(release: string): { prefix: string; digest: string } | undefined {
   if (!isAbsolute(release) || resolve(release) !== release) return;
@@ -229,6 +230,7 @@ export function registerAutoReload(
     }
     return pending.length > 0;
   };
+  // The idle restart workflow will read this target and revalidate it before acting.
   const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => pendingBox, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
@@ -261,6 +263,7 @@ export function registerAutoReload(
   let stopInput: (() => void) | undefined;
   let previous: string | undefined;
   let pending: ReloadTarget & { token: string } | undefined;
+  let nativeRefusal: { key: string; unchanged: () => boolean } | undefined;
   let lastActivity = Date.now();
   const activity = () => { lastActivity = Date.now(); };
   const eligible = (ctx: ExtensionContext) =>
@@ -288,15 +291,19 @@ export function registerAutoReload(
       ctx.ui.notify(restartNotice, "info");
     }
   };
-  const nativeReady = (ctx: ExtensionContext, target?: ReloadTarget): boolean => {
+  const nativeReady = (ctx: ExtensionContext, expected?: string, update?: ReloadTarget, automatic = false): boolean => {
+    if (automatic) nativeRefusal = undefined;
     try {
-      if (preflight(target ? fileURLToPath(bundle.url) : undefined).kind === "ok") return true;
+      const check = preflight(expected);
+      if (check.kind === "ok") return true;
+      if (automatic && update && check.unchanged) nativeRefusal = { key: update.key, unchanged: check.unchanged };
     } catch { /* No proof means restart instead of shutdown. */ }
-    const notices = shared.nativeNotices ??= new Set();
-    if (!target || !notices.has(target.key)) {
-      if (target) notices.add(target.key);
-      ctx.ui.notify(restartNotice, "info");
+    if (automatic && update) {
+      const notices = shared.nativeNotices ??= new Set();
+      if (notices.has(update.key)) return false;
+      notices.add(update.key);
     }
+    ctx.ui.notify(update ? restartNotice : unverifiedSqliteNotice, "info");
     return false;
   };
   const stop = () => {
@@ -304,6 +311,7 @@ export function registerAutoReload(
     stopInput?.(); stopInput = undefined;
     clearBoxObservation();
     pending = undefined;
+    nativeRefusal = undefined;
     promptDepth = 0;
     pendingBash.length = 0;
     consumedBashResults.clear();
@@ -326,8 +334,10 @@ export function registerAutoReload(
           // The release can change on disk while Pi checks that the session is idle.
           observation = readBoxObservation(box, loadedKey);
         }
-        if (observation.kind === "same") await ctx.reload();
-        else if (observation.kind === "different") {
+        if (observation.kind === "same") {
+          if (nativeReady(ctx, box.file)) await ctx.reload();
+        } else if (observation.kind === "different") {
+          // A manual observation never counts as the first of the two polls.
           if (previous !== observation.target.key) previous = undefined;
           if (eligible(ctx) && eligibleAdmission()) reportBoxUpdate(ctx, observation.target, true);
           else {
@@ -355,7 +365,11 @@ export function registerAutoReload(
         } catch { previous = undefined; return; }
         if (attempted.has(target.key)) return;
       }
-      if (!nativeReady(ctx, target)) return;
+      let update: ReloadTarget | undefined = target;
+      if (!internal) {
+        try { update = readTarget(); } catch { /* No verified update to announce. */ }
+      }
+      if (!nativeReady(ctx, target ? fileURLToPath(bundle.url) : undefined, update, internal)) return;
       if (target) {
         attempted.add(target.key);
         shared.notice = target;
@@ -424,11 +438,13 @@ export function registerAutoReload(
           return;
         }
         const target = readTarget();
-        if (!target) { previous = undefined; return; }
+        if (!target) { previous = undefined; nativeRefusal = undefined; return; }
         const { key } = target;
         const confirmed = key === previous;
         previous = key;
-        if (confirmed && !attempted.has(key) && !pending && ready(ctx) && nativeReady(ctx, target)) {
+        if (nativeRefusal?.key !== key) nativeRefusal = undefined;
+        if (confirmed && !attempted.has(key) && !pending && ready(ctx) && !nativeRefusal?.unchanged() &&
+            nativeReady(ctx, fileURLToPath(bundle.url), target, true)) {
           pending = { ...target, token: randomUUID() };
           try { pi.sendUserMessage(`/spider-reload ${AUTO_RELOAD_ARG}${pending.token}`, { expandPromptTemplates: true }); }
           catch { pending = undefined; }

@@ -43,7 +43,10 @@ export default function (pi, ports) {
 }
 
 describe.skipIf(process.platform !== "linux")("pinned SQLite through Pi rebinds on Linux", () => {
-  it("retains A through Pi reload after publishing B", async () => {
+  it.each([
+    { name: "retains A through Pi reload after publishing B", removeLaunch: false },
+    { name: "refuses a Pi rebind after A is deleted without dropping its WAL locks", removeLaunch: true },
+  ])("$name", async ({ removeLaunch }) => {
     const scratch = resolve(".spider/scratch");
     mkdirSync(scratch, { recursive: true });
     const root = realpathSync(mkdtempSync(join(scratch, "pin-pi-")));
@@ -75,10 +78,11 @@ describe.skipIf(process.platform !== "linux")("pinned SQLite through Pi rebinds 
     child = startWriter(new URL("./fixtures/sqlite-pin-pi-writer.mjs", import.meta.url), [], {
       cwd: root,
       env: { HOME: root, PI_CODING_AGENT_DIR: box.agentDir, SPIDER_GLOBAL_ROOT: box.globalRoot,
-        FIXTURE_PUBLICATION: JSON.stringify({ next, nextShim, ready: box.ready("b"), shim: box.shim, pointer: box.pointer, release: box.release("b") }) },
+        FIXTURE_PUBLICATION: JSON.stringify({ next, nextShim, ready: box.ready("b"), shim: box.shim, pointer: box.pointer, release: box.release("b"),
+          removeA: removeLaunch ? dirname(dirname(dirname(box.release("a")))) : undefined }) },
     });
     const image = imageIdentity(fileIdentity(addonA));
-    const phases = ["baseline", "both-open", "second-closed"] as const;
+    const phases = removeLaunch ? ["baseline", "refused"] : ["baseline", "both-open", "second-closed", "after-switch"];
     let files: ReturnType<typeof observeSqlite>["files"] | undefined;
     for (const phase of phases) {
       await child.receive(phase, { firstOpen: true, row: 41 });

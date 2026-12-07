@@ -53,7 +53,9 @@ function fixture() {
       role: "assistant", provider: "github-copilot", model: "gpt-6.1-sol", usage: { input: 100, output: 10, cacheRead: 20, cacheWrite: 30 } } }),
   ].join("\n") + "\n");
   const registry = new Database(join(root, "spider.db")); registry.exec("CREATE TABLE projects(project_key TEXT, db_path TEXT)"); registry.close();
-  const shim = join(root, "shim.mjs"); writeFileSync(shim, ts.transpile(extensionShim(bundle), { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }));
+  // The guard reads the installed declaration back from this file. Node strips
+  // the types in place; transpiling would reindent the declaration it verifies.
+  const shim = join(root, "shim.ts"); writeFileSync(shim, extensionShim(bundle));
   const launcher = join(root, "launcher.mjs");
   const helper = readFileSync(resolve('packages/host/src/__tests__/fixtures/pi-events.ts'), 'utf8');
   writeFileSync(join(root, 'pi-events.mjs'), ts.transpile(helper, { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext }));

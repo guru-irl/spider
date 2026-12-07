@@ -1,11 +1,11 @@
 import fs from "node:fs";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync, statSync } from "node:fs";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Worker } from "node:worker_threads";
-import Database from "better-sqlite3";
+const require = createRequire(import.meta.url);
 const [mode, bundle, root, shim] = process.argv.slice(2);
 const startedAt = performance.now();
 const phases = [];
@@ -31,33 +31,55 @@ for (const [api, names] of [[fs, ["openSync", "readFileSync", "statSync", "exist
     restores.push(() => { api[name] = original; });
   }
 }
-for (const name of ["prepare", "exec", "pragma"]) {
-  const original = Database.prototype[name];
-  Database.prototype[name] = function(...args) { accesses.push(`db:${name}`); return original.apply(this, args); };
-  restores.push(() => { Database.prototype[name] = original; });
-}
+// Trap opens at the native constructor. Loading the wrapper or opening a
+// positive-control database here would invalidate the fresh shim's proof.
+const dlopen = process.dlopen;
+process.dlopen = function (module, file, ...flags) {
+  const result = Reflect.apply(dlopen, this, [module, file, ...flags]);
+  if (basename(file) === "better_sqlite3.node") {
+    const binding = module.exports, constructor = binding.Database;
+    binding.Database = new Proxy(constructor, {
+      construct(target, args, newTarget) {
+        accesses.push("db:open");
+        return Reflect.construct(target, args, newTarget);
+      },
+    });
+    restores.push(() => { binding.Database = constructor; });
+  }
+  return result;
+};
+restores.push(() => { process.dlopen = dlopen; });
 syncBuiltinESMExports();
-// Positive controls prove both traps fire before the import under test.
-fs.existsSync(roots.ledgerFile);
-const control = new Database(":memory:");
-try { control.prepare("SELECT 1").get(); } finally { control.close(); }
-assert(accesses.some(a => a.startsWith("fs:")) && accesses.some(a => a.startsWith("db:")), "inert-import traps must be active");
-accesses.length = 0;
 const url = pathToFileURL(bundle);
-if (mode === "shim") {
-  const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
-  const loaded = await discoverAndLoadExtensions([shim], root, process.env.PI_CODING_AGENT_DIR);
-  assert.deepEqual(loaded.errors, []);
-  assert.equal(loaded.extensions.length, 1);
-  const stat = statSync(bundle, { bigint: true });
-  url.searchParams.set("build", stat.mtimeNs.toString() + "-" + stat.size.toString());
+let mod, Database;
+try {
+  if (mode === "shim") {
+    const { discoverAndLoadExtensions } = await import("@earendil-works/pi-coding-agent");
+    if (process.platform === "linux") {
+      assert.doesNotMatch(fs.readFileSync("/proc/self/maps", "utf8"), /\/better_sqlite3\.node(?: \(deleted\))?$/m,
+        "the fixture must not map SQLite before Pi loads the shim");
+    }
+    const loaded = await discoverAndLoadExtensions([shim], root, process.env.PI_CODING_AGENT_DIR);
+    assert.deepEqual(loaded.errors, []);
+    assert.equal(loaded.extensions.length, 1);
+    assert(loaded.extensions[0].tools.has("spider"), "the shim must activate the actual Spider bundle");
+    const stat = statSync(bundle, { bigint: true });
+    url.searchParams.set("build", stat.mtimeNs.toString() + "-" + stat.size.toString());
+  }
+  phase("bundle-import-start");
+  mod = await import(url.href);
+  phase("bundle-import-end");
+  assert.deepEqual(accesses, [], "import/registration touched fixture filesystem or SQLite on the main thread");
+  // Run the positive controls with the traps still installed, after activation.
+  fs.existsSync(roots.ledgerFile);
+  Database = require("better-sqlite3");
+  const control = new Database(":memory:");
+  try { control.prepare("SELECT 1").get(); } finally { control.close(); }
+  assert(accesses.includes("fs:existsSync") && accesses.includes("db:open"), "inert-import traps must be active");
+} finally {
+  for (const restore of restores.reverse()) restore();
+  syncBuiltinESMExports();
 }
-phase("bundle-import-start");
-const mod = await import(url.href);
-phase("bundle-import-end");
-assert.deepEqual(accesses, [], "import/registration touched fixture filesystem or SQLite on the main thread");
-for (const restore of restores) restore();
-syncBuiltinESMExports();
 assert.equal(typeof mod.default, "function");
 assert.equal(existsSync(roots.ledgerFile), false, "import/registration must be inert");
 assert.equal(typeof mod.UsageRuntime, "function", "packaged usage runtime missing");

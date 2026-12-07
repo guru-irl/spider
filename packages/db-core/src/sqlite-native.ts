@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { getEnvironmentData } from "node:worker_threads";
@@ -39,7 +39,12 @@ type NativeBinding = Readonly<{ Database: Function; setErrorConstructor: Functio
 type SqliteWrapper = new (file: string, options?: RawOptions & { nativeBinding?: NativeBinding }) => BetterSqlite3.Database;
 type Selection = Readonly<{ wrapper: SqliteWrapper; binding: NativeBinding }>;
 type Refused = Readonly<{ kind: "refused"; reason: string; box?: BoxLaunchPinV1 }>;
-export type NativeReloadCheck = { kind: "ok" } | { kind: "restart-required"; reason: string };
+export type NativeReloadCheck = { kind: "ok" } | {
+  kind: "restart-required";
+  reason: string;
+  /** The watcher may skip a repeat refusal while these file observations are unchanged. */
+  unchanged?: () => boolean;
+};
 export type ManagedNativeSelection = (Selection & Readonly<{
   kind: "selected";
   proof: NativeProofV1;
@@ -51,6 +56,7 @@ export const SQLITE_NATIVE_HANDOFF = "spider.sqlite-native-pin.v1";
 const pin = Symbol.for(SQLITE_NATIVE_HANDOFF);
 const unmanagedKey = Symbol.for("spider.sqlite-native-unmanaged.v1");
 const addonName = "better_sqlite3.node";
+const MAX_PROOF_FILE_BYTES = 64 * 1024 * 1024;
 const requireFromHere = createRequire(import.meta.url);
 // Use Node's process object without initializing stdio through its named ESM exports.
 const process: NodeJS.Process = requireFromHere("node:process");
@@ -105,9 +111,17 @@ function readProvedFile(proof: FileProof, strict: boolean): Buffer {
   try {
     const before = fstatSync(fd, { bigint: true });
     if (!before.isFile() || (strict && (before.dev !== proof.dev || before.ino !== proof.ino))) throw new Error("SQLite file identity changed");
-    const bytes = readFileSync(fd);
+    if (before.size > BigInt(MAX_PROOF_FILE_BYTES)) throw new Error("SQLite proof file exceeds the size limit");
+    const buffer = Buffer.alloc(Number(before.size) + 1);
+    let used = 0;
+    while (used < buffer.length) {
+      const count = readSync(fd, buffer, used, buffer.length - used, used);
+      if (!count) break;
+      used += count;
+    }
+    const bytes = buffer.subarray(0, used);
     const after = lstatSync(proof.path, { bigint: true });
-    if (!after.isFile() || before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+    if (BigInt(used) !== before.size || !after.isFile() || before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
       before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
       createHash("sha256").update(bytes).digest("hex") !== proof.sha256) {
       throw new Error("SQLite file contents changed");
@@ -222,6 +236,9 @@ function defaultSelection(): Selection {
 
 /** The installed shim owns the check. A direct import or legacy shim cannot authorize reload. */
 export function preflightNativeReload(expectedBundle?: string): NativeReloadCheck {
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    return { kind: "restart-required", reason: "Hot reload isn't supported on this platform. Restart Pi." };
+  }
   const selected = host[pin];
   if (isRecord(selected) && selected.kind === "selected" && typeof selected.preflightNativeReload === "function") {
     return selected.preflightNativeReload(expectedBundle);

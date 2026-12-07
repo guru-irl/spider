@@ -1617,7 +1617,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       details: { error: true, code: plan.code },
     };
     if (!link) return { content: [{ type: "text" as const, text: V0_REFUSAL_TEXT[plan.code as V0Code] }], details: { error: true, code: plan.code } };
-    return v0RouteRefusal(plan, true);
+    const result = v0RouteRefusal(plan, true);
+    if (plan.code === "no-match" && "suggestion" in plan && plan.suggestion) {
+      result.content[0].text += `\nTry \`${plan.suggestion}\`. Nothing was sent.`;
+    }
+    return result;
   }
   async function sendRoutedReply(connectedClient: IntercomClient, ctx: ExtensionContext, generation: number, askId: string,
     message: V0Text, signal?: AbortSignal, linkAsk = false): Promise<V0RouteResult> {

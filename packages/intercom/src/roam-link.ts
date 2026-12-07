@@ -36,6 +36,8 @@ export type LinkDelivery = LinkRequestHeader & {
   from: PinnedEndpoint;
   target: PinnedEndpoint;
   fromName?: string;
+  // The decoder only accepts this on box-to-hub sends and asks.
+  targetGeneration?: string;
   message: LinkMessage;
 } & (
   | { delivery: "send" }
@@ -57,12 +59,13 @@ const refusalCodes = [
 ] as const;
 export type LinkRefusalCode = typeof refusalCodes[number];
 const refusals: ReadonlySet<unknown> = new Set(refusalCodes);
-export type LinkRefusal = { kind: "refused"; code: LinkRefusalCode };
+export type LinkRefusal = { kind: "refused"; code: LinkRefusalCode; suggestion?: string };
 export type LinkOutcome =
   | { kind: "socket_delivered"; id: string }
   | { kind: "unknown"; id: string }
   | { kind: "refused"; id: string; code: LinkRefusalCode };
-export type LinkLookupOutcome = LinkRefusal | { kind: "matches"; rows: [RosterRow, ...RosterRow[]] };
+export type LinkLookupOutcome = LinkRefusal | { kind: "matches"; rows: [RosterRow, ...RosterRow[]];
+  target?: { machineId: string; label: string; generation: string } };
 export interface LinkMachineGroup { machineId: string; label: string; rows: RosterRow[] }
 export type LinkRosterIssueReason = LinkRefusalCode | "topology-unavailable" | "box-route-to-hub";
 export interface LinkRosterIssue { machine: string; reason: LinkRosterIssueReason }
@@ -191,9 +194,17 @@ function result(value: Record<string, unknown>): value is Record<string, unknown
   switch (value.for) {
     case "deliver":
       return deliveryOutcome(outcome);
-    case "lookup":
-      return refusal(outcome) || outcome.kind === "matches" && fields(outcome, ["kind", "rows"])
-        && Array.isArray(outcome.rows) && outcome.rows.length > 0 && outcome.rows.every(rosterRow);
+    case "lookup": {
+      const { target } = outcome;
+      const hasTarget = Object.hasOwn(outcome, "target");
+      return refusal(outcome) || outcome.kind === "refused" && outcome.code === "no-match" &&
+        // A percent-encoded 255-unit label and 256-unit name plus the slash.
+        fields(outcome, ["kind", "code", "suggestion"]) && identifier(outcome.suggestion, 9 * (255 + 256) + 1)
+        || outcome.kind === "matches" && fields(outcome, ["kind", "rows", ...(hasTarget ? ["target"] : [])])
+        && Array.isArray(outcome.rows) && outcome.rows.length > 0 && outcome.rows.every(rosterRow)
+        && (!hasTarget || record(target) && fields(target, ["machineId", "label", "generation"])
+          && identifier(target.machineId) && label(target.label) && identifier(target.generation));
+    }
     case "roster":
       return refusal(outcome) || outcome.kind === "page" && fields(outcome, ["kind", "rows", "nextCursor", "complete"])
         && Array.isArray(outcome.rows) && outcome.rows.every(rosterRow)
@@ -213,7 +224,7 @@ function result(value: Record<string, unknown>): value is Record<string, unknown
 }
 function delivery(value: Record<string, unknown>): value is Record<string, unknown> & LinkDelivery {
   if (value.kind !== "deliver" || !linkDeliveryFits(value)) return false;
-  const name = Object.hasOwn(value, "fromName");
+  const name = Object.hasOwn(value, "fromName"), destination = Object.hasOwn(value, "targetGeneration");
   let extra: string[];
   switch (value.delivery) {
     case "send": extra = []; break;
@@ -222,9 +233,11 @@ function delivery(value: Record<string, unknown>): value is Record<string, unkno
     default: return false;
   }
   if (!fields(value, ["kind", "toMachineId", "generation", "operationId", "from", "target", "delivery", "message",
-    ...(name ? ["fromName"] : []), ...extra]) || !requestHeader(value) || !endpoint(value.from) || !endpoint(value.target)
+    ...(name ? ["fromName"] : []), ...(destination ? ["targetGeneration"] : []), ...extra])
+    || !requestHeader(value) || !endpoint(value.from) || !endpoint(value.target)
     || value.target.machineId !== value.toMachineId || value.from.scopeId !== value.target.scopeId
-    || name && !identifier(value.fromName) || !message(value.message)) return false;
+    || name && !identifier(value.fromName) || destination && (value.delivery === "reply" || !identifier(value.targetGeneration))
+    || !message(value.message)) return false;
   return value.delivery === "send"
     || value.delivery === "ask" && positive(value.timeoutMs) && value.timeoutMs <= V0_ASK_MAX_MS
     || value.delivery === "reply" && identifier(value.replyTo);
@@ -260,7 +273,7 @@ function decodeOperationShape(raw: unknown): LinkOperation | null {
 }
 
 function hubDelivery(raw: Record<string, unknown>): raw is Record<string, unknown> & HubLinkDelivery {
-  if (!withinFrame(raw) || !label(raw.originLabel)) return false;
+  if (!withinFrame(raw) || !label(raw.originLabel) || Object.hasOwn(raw, "targetGeneration")) return false;
   const { originLabel: _label, ...operation } = raw;
   return decodeOperationShape(operation)?.kind === "deliver";
 }
@@ -272,8 +285,11 @@ export function decodeHubLinkDelivery(raw: unknown): HubLinkDelivery | null {
 /** Validate an operation received from the box on a hub-owned link. */
 export function decodeBoxToHubLinkOperation(raw: unknown): BoxToHubLinkOperation | null {
   const operation = decodeOperationShape(raw);
-  if (!operation || operation.kind === "fence" || operation.kind === "unfence"
-      || operation.kind === "result" && operation.for === "roster" && operation.outcome.kind === "roster") return null;
+  if (!operation || operation.kind === "fence" || operation.kind === "unfence") return null;
+  if (operation.kind === "result") {
+    if (operation.for === "roster" && operation.outcome.kind === "roster") return null;
+    if (operation.for === "lookup" && ("target" in operation.outcome || "suggestion" in operation.outcome)) return null;
+  }
   return operation;
 }
 /** Validate an operation received by the box from the hub. */

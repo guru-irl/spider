@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
 import { qualifiedLinkSessionId, type LinkSessionPort } from "@spider/intercom/host-api";
-import { identifier, type LinkDelivery, type LinkOutcome, type LinkRefusal, type LinkSelector, type PinnedEndpoint, type RosterRow } from "@spider/intercom/roam-link";
+import { identifier, label, type LinkDelivery, type LinkOutcome, type LinkRefusal, type LinkSelector, type PinnedEndpoint, type RosterRow } from "@spider/intercom/roam-link";
 import type { LocalSessionInfo } from "@spider/intercom/types";
-import { selectedTarget, submitLinkAsk, type LinkDispatchOperation } from "@spider/roam/relocate/intercom";
+import { delegatedLookupTarget, selectedTarget, submitLinkAsk, type LinkDispatchOperation } from "@spider/roam/relocate/intercom";
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation, submitHubLinkOperation } from "@spider/roam/relocate/intercom-relay-route";
 import { intercomPeerLabel, readV0Routes, sameIntercomRoute } from "@spider/roam/relocate/intercom-routes";
 import { readLocalIdentity } from "@spider/roam/runtime";
+import { isMachineId } from "@spider/roam/machine-id";
 
 function readRoutes(root: string) {
   const config = readLocalIdentity(root);
@@ -18,7 +19,7 @@ function readRoutes(root: string) {
     : [{ machineId: hubMachineId, alias: routes.acceptFrom.find(peer => peer.machineId === hubMachineId)?.alias }];
   const peer = (id: string) => peers.find(candidate => candidate.machineId === id);
   return {
-    machineId, agentDir: routes.agentDir, peer, peers,
+    machineId, role, agentDir: routes.agentDir, peer, peers,
     resolvePeer(qualifier: string) {
       const lower = qualifier.toLowerCase();
       // Accept addresses copied from older transcripts.
@@ -52,32 +53,43 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
   return {
     async prepareLinkTarget(selector, signal) {
       const target = selectedTarget(selector);
-      if (target?.kind !== "qualified" || !identifier(target.value)) return refuse("invalid");
+      if (target?.kind !== "qualified" || !label(target.machine) || !identifier(target.value)) return refuse("invalid");
       let routes: ReturnType<typeof readRoutes>;
       try { routes = readRoutes(root); } catch { return refuse("invalid-config"); }
       const peer = routes.resolvePeer(target.machine);
-      if (!peer) return refuse("not-configured");
+      if (!peer && routes.role !== "box") return refuse("not-configured");
       const from = sourcePin(source, routes.machineId);
       if (!from) return refuse("changed");
-      const toMachineId = peer.machineId;
+      const requestedMachine = peer?.machineId ?? delegatedLookupTarget(target.machine);
       let generation: string | null;
-      try { generation = await routes.generation(toMachineId, signal); } catch { return refuse("unreachable"); }
+      try { generation = await routes.generation(requestedMachine, signal); } catch { return refuse("unreachable"); }
       // A missing generation admits no lookup or work, even for a homed target.
       if (!generation) return refuse("upgrade-required");
-      const header = { from, toMachineId, generation };
-      const lookup = async (by: LinkSelector["by"]) => {
-        const result = await routes.submit({ ...header, kind: "lookup", operationId: randomUUID(), selector: { by, value: target.value } }, signal);
+      const header = { from, generation };
+      const lookup = async (by: LinkSelector["by"], toMachineId = requestedMachine) => {
+        const result = await routes.submit({ ...header, toMachineId, kind: "lookup", operationId: randomUUID(),
+          selector: { by, value: target.value } }, signal);
         return result.for === "lookup" ? result.outcome : refuse("incomplete");
       };
-      let found = await lookup("id");
-      if (found.kind === "refused" && found.code === "no-match") found = await lookup("name");
-      if (found.kind === "refused") return found;
+      let found = await lookup(peer ? "id" : "name");
+      if (peer && found.kind === "refused" && found.code === "no-match") found = await lookup("name");
+      if (found.kind === "refused") {
+        // Keep the one-box path and its original error when talking to an
+        // older hub. Ask for a suggestion only after a confirmed name miss.
+        if (peer && routes.role === "box" && found.code === "no-match" && !signal?.aborted) {
+          const checked = await lookup("name", delegatedLookupTarget(peer.machineId)).catch(() => null);
+          if (checked?.kind === "refused" && checked.code === "no-match" && checked.suggestion) return checked;
+        }
+        return found;
+      }
       const [row]: [RosterRow, ...RosterRow[]] = found.rows;
       if (found.rows.length !== 1) return refuse("ambiguous");
+      const resolved = peer ? { machineId: peer.machineId, label: intercomPeerLabel(peer.machineId, peer.alias), generation: undefined } : found.target;
+      if (!resolved || !isMachineId(resolved.machineId) || resolved.machineId === routes.machineId) return refuse("incomplete");
+      const { machineId: toMachineId, label: machine, generation: targetGeneration } = resolved;
       const pin: PinnedEndpoint = { machineId: toMachineId, scopeId: from.scopeId,
         sessionId: row.sessionId, endpointEpoch: row.endpointEpoch, pin: row.pin };
-      const delivery = { ...header, target: pin, kind: "deliver" } as const;
-      const machine = intercomPeerLabel(peer.machineId, peer.alias);
+      const delivery = { ...header, toMachineId, target: pin, kind: "deliver", ...(targetGeneration && { targetGeneration }) } as const;
       return {
         kind: "remote",
         label: qualifiedLinkSessionId(machine, row.sessionId),
@@ -96,7 +108,9 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
       const grant = await requestLinkBroker(routes.agentDir, { kind: "getReplyGrant", askId, recipient: from }, signal);
       if (grant.kind !== "replyGrant") return refused(grant.kind === "refused" ? grant.code : "changed");
       const toMachineId = grant.asker.machineId;
-      if (!routes.peer(toMachineId)) return refused("not-configured");
+      // On a box the grant pins the recipient and original remote asker.
+      // The enrolled hub is the only authority that can route that reply.
+      if (routes.role === "hub" ? !routes.peer(toMachineId) : !isMachineId(toMachineId)) return refused("not-configured");
       let current: string | null;
       try { current = await routes.generation(toMachineId, signal); } catch { return refused("unreachable"); }
       if (current !== grant.generation) return refused("changed");

@@ -26,6 +26,7 @@ type _Limits = Assert<Equal<Limits, {
 type _RoamConfig = Assert<Equal<RoamConfig, {
   enabled: boolean; role: "hub" | "box"; machineId: MachineId; hubMachineId: MachineId; peers: readonly Peer[];
   discoveryRoots: readonly string[]; coreUnit: string; syncMs: number; limits: Limits; intercom: IntercomConfig;
+  shareRepoConversations?: boolean;
 }>>;
 type _Operation = Assert<Equal<Operation, { id: string; machineId: MachineId; expectedEpoch: number | null; kind: string; args: JsonObject }>>;
 type _Outcome = Assert<Equal<Outcome<{ ok: boolean }>, {
@@ -52,7 +53,8 @@ type _Journal = Assert<Equal<Journal, {
   read(id: string): readonly { action: string; result: JsonObject }[];
 }>>;
 type _ArtifactManifest = Assert<Equal<ArtifactManifest, {
-  id: string; kind: "batch" | "bulk-batch" | "session" | "workspace" | "release" | "agent" | "auth"; byteLength: number; sha256: string;
+  id: string; kind: "batch" | "bulk-batch" | "conversation-feed" | "session" | "workspace" | "release" | "agent" | "auth";
+  byteLength: number; sha256: string;
   chunks: readonly { index: number; rawLength: number; sha256: string }[];
 }>>;
 type _AgentPorts = Assert<Equal<AgentPorts, {

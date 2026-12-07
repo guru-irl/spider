@@ -42,6 +42,7 @@ export interface V0IntercomDeps {
 
 const ASK_REPLY_RESERVE_MS = 10_000;
 const REMOTE_ASK_STARTUP_MS = 9500;
+const SUGGESTION_BUDGET_MS = 1500;
 
 /** A present but invalid file opts in and fails closed rather than falling back to federation. */
 export function hasV0IntercomConfig(root: string): boolean {
@@ -1029,6 +1030,7 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
         result.outcome.kind !== "refused" || result.outcome.code !== "no-match" || signal.aborted ||
         suggesting.has(from) || suggesting.size >= 4) return result;
     suggesting.add(from);
+    const deadline = performance.now() + SUGGESTION_BUDGET_MS;
     try {
       const peers = readManagedIntercomRoutes(root, readLocalIdentity(root));
       const alternatives = peers.filter(peer => peer.machineId !== from && peer.machineId !== to && ports.currentLink(peer.machineId))
@@ -1036,15 +1038,16 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
           ? peer.machineId : intercomPeerLabel(peer.machineId, peer.alias) }));
       if (hubId !== from && hubId !== to) alternatives.push({ id: hubId, label: "hub" });
       if (alternatives.length > 8) return result;
-      const search = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-      const matches = (await Promise.all(alternatives.map(async peer => {
+      const matches = await bounded(deadline, signal, async search => (await Promise.all(alternatives.map(async peer => {
         // These are read-only same-scope lookups, never a fallback delivery.
         const alternate = await dispatch(origin, { ...op, toMachineId: peer.id,
           generation: origin ? op.generation : ports.currentLink(peer.id)?.generation ?? "" }, search);
+        // dispatch rejects an ambiguous lookup before returning its checked row.
         if (alternate.for === "lookup" && alternate.outcome.kind === "matches" && alternate.outcome.rows[0].name)
           return qualifiedLinkSessionId(peer.label, alternate.outcome.rows[0].name);
-      }))).filter(match => match !== undefined);
-      return !search.aborted && matches.length === 1 ? { ...result, outcome: { ...result.outcome, suggestion: matches[0] } } : result;
+      }))).filter(match => match !== undefined));
+      return !signal.aborted && performance.now() < deadline && matches.length === 1
+        ? { ...result, outcome: { ...result.outcome, suggestion: matches[0] } } : result;
     } catch { return result; }
     finally { suggesting.delete(from); }
   }

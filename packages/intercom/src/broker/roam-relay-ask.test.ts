@@ -204,6 +204,7 @@ describe("negotiated waiter", () => {
       const reply: HubLinkDelivery = { ...linkDelivery(asker, "matching-reply", recipient), delivery: "reply", replyTo: "match-pins", generation };
       for (const candidate of [
         { ...reply, generation: "retired-generation" },
+        { ...reply, from: { ...recipient, machineId: "33333333-3333-4333-8333-333333333333" } },
         { ...reply, from: { ...recipient, endpointEpoch: "same-id-new-registration" } },
         { ...reply, from: { ...recipient, pin: { kind: "homed", homeEpoch: 5 } as const } },
         { ...reply, from: { ...recipient, scopeId: "other-scope" } },

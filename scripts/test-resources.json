@@ -155,6 +155,18 @@
       "reason": "Fixture paths are computed by helpers, including cross-package Herdr readers."
     },
     {
+      "id": "sqlite-lock-observer",
+      "inputs": [
+        "packages/db-core/src/__tests__/fixtures/sqlite-lock-observer.ts"
+      ],
+      "tests": [
+        "packages/db-core/src/__tests__/sqlite-addon-locks.test.ts",
+        "packages/host/src/__tests__/sqlite-pin-pi.test.ts"
+      ],
+      "related": [],
+      "reason": "Both Linux suites use the same external SQLite lock observer."
+    },
+    {
       "id": "intercom-policy",
       "required": true,
       "inputs": [

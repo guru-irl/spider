@@ -99,7 +99,7 @@ function safeReason(error: unknown): string {
     "installer-interrupted", "release-abandoned", "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch",
     "chunk-mismatch", "cli-aborted", "cli-exit", "invalid-chunk", "invalid-chunks", "invalid-file", "invalid-providers", "invalid-provision-reply",
     "invalid-release", "invalid-release-receipt", "invalid-request", "invalid-switchover-journal", "machine-not-enrolled", "missing-hc",
-    "missing-switchover-backup", "sqlite-shim-guard-required", "peer-invalidated", "process-identity-unavailable", "release-launch-uncertain", "reply-too-large", "selection-not-allowed",
+    "missing-switchover-backup", "sqlite-shim-guard-required", "sqlite-shim-pin-required", "peer-invalidated", "process-identity-unavailable", "release-launch-uncertain", "reply-too-large", "selection-not-allowed",
     "spawn-error", "stdin-error", "too-large", "unresolved-peer", "unsafe-context", "unsafe-path", "unsafe-release", "unsafe-staging", "invalid-operation",
     "invalid-provision-options", "invalid-provision-request", "staging-cleanup-pending", "invalid-bootstrap-reply", "invalid-bootstrap-request", "invalid-bootstrap-kind",
     "invalid-byte-limit", "invalid-cli-deadline", "invalid-reply", "bootstrap-probe-failed", "agent-directory-probe-failed", "provision-transport-failed", "provision-enrollment-conflict", "provision-peer-publication-unconfirmed", "provision-lock-unavailable", "machine-revoked", "invalid-release-request",

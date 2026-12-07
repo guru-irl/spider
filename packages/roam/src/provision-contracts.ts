@@ -8,6 +8,7 @@ import type { ProvisionLook } from "./look-values";
 
 export const TARGET_SETUP_LOAD_FAILED = "target-setup-load-failed";
 export const SQLITE_SHIM_GUARD_REQUIRED_MESSAGE = "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release";
+export const SQLITE_SHIM_PIN_REQUIRED_MESSAGE = "The target release cannot keep live Spider release pins. Choose a pin-aware release.";
 
 export const MISSING_NODE_TYPE_STRIPPING_MESSAGE = "Node's stripTypeScriptTypes feature is unavailable; provisioning needs a Node version that provides it.";
 

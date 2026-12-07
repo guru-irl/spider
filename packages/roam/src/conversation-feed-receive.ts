@@ -102,8 +102,8 @@ export function receiveConversationFeed(request: ConversationFeedRequest, option
           try { staging.discard(saved.artifactId, () => true); } finally { staging.close(); }
         }
         const position = beginConversationFeed(db, offer);
-        writeLocal(globalDb, activeOffer, source, position.cursor < position.head ? offer : undefined);
-        cacheConversationCoverage(globalDb, config, config.machineId, offer, position);
+        writeLocal(globalDb, activeOffer, source, position.collision === null && position.cursor < position.head ? offer : undefined);
+        cacheConversationCoverage(globalDb, config.machineId, offer, position);
         return position;
       });
       return { artifactId: offer.artifactId, position };
@@ -121,7 +121,7 @@ export function receiveConversationFeed(request: ConversationFeedRequest, option
       const page = decodeConversationPage(raw, offer, request.after);
       const position = withReceiver(options, offer, db => {
         const position = applyConversationPage(db, offer, page);
-        cacheConversationCoverage(globalDb, config, config.machineId, offer, position);
+        cacheConversationCoverage(globalDb, config.machineId, offer, position);
         return position;
       });
       try {

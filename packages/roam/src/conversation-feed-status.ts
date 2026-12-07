@@ -8,23 +8,34 @@ import { readManagedHome } from "./relocate/home";
 import type { SessionId } from "./relocate/types";
 import { parseConversationFeedPosition, type ConversationFeedOffer } from "./conversation-feed-protocol";
 
-type Observation = Pick<ConversationFeedOffer, "epoch" | "moveId" | "sessionId" | "scope" | "storeKey" | "targetStream"> & {
+type FeedIdentity = Pick<ConversationFeedOffer, "scope" | "storeKey" | "sourceStream" | "targetStream" | "generation">;
+type Observation = FeedIdentity & Pick<ConversationFeedOffer, "epoch" | "moveId" | "sessionId"> & {
   machineId: string; position: ConversationFeedPosition;
 };
 export type ConversationCoverage = { sessionId: string } & (
-  { state: "not shared" } | { state: "ready" | "syncing"; position: ConversationFeedPosition }
+  { state: "not shared" } | { state: "ready" | "syncing" | "blocked"; position: ConversationFeedPosition }
 );
 const sessionCoverage = "conversation-feed-coverage", repoCoverage = "conversation-feed-repo-coverage";
 const repoKey = (machine: string, store: StoreKey) => `${machine}:${store}`;
 
-export function cacheConversationCoverage(db: Db, config: RoamConfig, machineId: string, offer: ConversationFeedOffer, position: ConversationFeedPosition): void {
-  const { sessionId, epoch, moveId, scope, storeKey, targetStream } = offer;
-  const value: Observation = { sessionId, machineId, epoch, moveId, scope, storeKey, targetStream, position };
+export function cacheConversationCoverage(db: Db, machineId: string, offer: ConversationFeedOffer, position: ConversationFeedPosition): void {
+  const { sessionId, epoch, moveId, scope, storeKey, sourceStream, targetStream, generation } = offer;
+  const value: Observation = { sessionId, machineId, epoch, moveId, scope, storeKey, sourceStream, targetStream, generation, position };
   if (scope === null) writeLocal(db, repoCoverage, repoKey(machineId, storeKey), value);
   else {
     writeLocal(db, sessionCoverage, sessionId, value);
-    if (config.role === "box") writeLocal(db, repoCoverage, repoKey(machineId, storeKey), undefined);
+    writeLocal(db, repoCoverage, repoKey(machineId, storeKey), undefined);
   }
+}
+
+/** A block belongs to this exact feed. A scope change still needs an offer to switch the box's active receipt. */
+export function cachedConversationPosition(db: Db, machineId: string, feed: FeedIdentity): ConversationFeedPosition | undefined {
+  const wide = readLocal<Observation>(db, repoCoverage, repoKey(machineId, feed.storeKey));
+  if (feed.scope !== null && wide?.targetStream === feed.targetStream) return;
+  const saved = feed.scope === null ? wide : readLocal<Observation>(db, sessionCoverage, feed.scope);
+  if (saved?.machineId === machineId && saved.storeKey === feed.storeKey && saved.scope === feed.scope &&
+      saved.sourceStream === feed.sourceStream && saved.targetStream === feed.targetStream && saved.generation === feed.generation)
+    return parseConversationFeedPosition(saved.position, saved.position.head);
 }
 
 export function forgetConversationCoverage(db: Db, machineId: string, store: StoreKey, scope: ConversationScope): void {
@@ -51,7 +62,7 @@ export function readConversationCoverage(db: Db, config: RoamConfig, sessionId: 
         continue;
       if (box && (store !== active.storeKey || readStoreLink(db, active.storeKey)?.streamId !== active.targetStream)) continue;
       const position = parseConversationFeedPosition(active.position, active.position.head);
-      return { sessionId, state: position.cursor === position.head && position.collision === null ? "ready" : "syncing", position };
+      return { sessionId, state: position.collision !== null ? "blocked" : position.cursor === position.head ? "ready" : "syncing", position };
     }
     return unavailable;
   } catch { return unavailable; }

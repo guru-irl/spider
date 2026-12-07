@@ -50,6 +50,7 @@ import { PeerRouteJournalError, readWithheldManagedRouteAliases } from "./peer-p
 import { linkManagerStartFailed } from "./relocate/relay-service";
 import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
 import { readManagedHome } from "./relocate/home";
+import { readConversationCoverage } from "./conversation-feed-status";
 import { invalidStopRecordRows } from "./relocate/local-records";
 import { readCachedSessionStatus } from "./relocate/session-stop-store";
 import { lookupExactRelocateSession } from "./relocate/session-catalog";
@@ -1042,6 +1043,7 @@ export function runLocalStatus(input: { root: string; now?: number; sessionId?: 
         status.diagnostics.push({ severity: "warning", repairCommand: "spider roam doctor", reason: "Cannot read all managed session statuses." });
       }
       status.sessions = sessions;
+      status.conversationFeeds = sessions.map(session => readConversationCoverage(globalDb, local.config, session.sessionId));
     }
     if (globalDb) try {
       const safe = (value: string) => value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 256);

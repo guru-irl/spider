@@ -38,9 +38,13 @@ export interface SyncPorts {
     source(home: Home, peer: Peer): Promise<MirrorSource>;
   };
   onPeerSync?(peer: Peer, results: readonly Outcome<ApplyReceipt>[]): void | Promise<void>;
+  /** Return true after making progress when another conversation page is due. */
+  onBackgroundFeed?(peer: Peer, continuing: boolean): Promise<boolean>;
 }
 export interface SyncAdapter extends SyncService {
   drain(): Promise<void>;
+  /** The public sync command may schedule index work; the move-facing sync method never does. */
+  syncBackground(machine?: string): Promise<readonly Outcome<ApplyReceipt>[]>;
   /** Exchange the saved streams until the receiving cursors cover their cuts. */
   syncMoveCuts(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
   syncGlobal(peer: Peer): Promise<void>;
@@ -139,6 +143,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     finally { scopedInFlight.delete(task); }
   }
   const timers = new Map<string, () => void>();
+  const feedTimers = new Map<string, () => void>();
+  const feedWork = new Map<string, Promise<void>>();
   const requested = new Set<string>();
   const backgroundSlots = { active: 0, capacity: Math.min(2, config.limits.peerConcurrency) };
   function record(id: string, action: string, result: JsonObject): void {
@@ -688,8 +694,23 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       timers.delete(peer.machineId);
       if (!running || !config.enabled) return;
       const current = config.peers.find(candidate => candidate.machineId === peer.machineId);
-      if (current) void run(current).catch(() => {});
+      if (current) void run(current).then(() => { if (running) queueFeed(current); }).catch(() => {});
     }));
+  }
+  function queueFeed(peer: Peer, continuing = false): void {
+    const background = ports.onBackgroundFeed, id = peer.machineId;
+    if (!background || feedWork.has(id)) return;
+    feedTimers.get(id)?.(); feedTimers.delete(id);
+    // Moves use their own admission and the existing transfer lease. Never
+    // hold the move's peer queue while hashing a returned transcript.
+    const job = queueSync(globalDb, () => background(peer, continuing), { background: backgroundSlots })
+      .then(more => {
+        if (more && running && config.enabled && config.peers.some(row => row.machineId === id)) {
+          feedTimers.set(id, clock.later(1_000, () => { feedTimers.delete(id); if (running) queueFeed(peer, true); }));
+        }
+      }).catch(() => { /* A feed failure is not a store sync failure. */ })
+      .finally(() => { feedWork.delete(id); });
+    feedWork.set(id, job);
   }
   let inventoryRound: Promise<Map<string, JsonObject | Error>> | undefined;
   let localUngathered: UngatheredStore[] = [];
@@ -749,8 +770,22 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (inFlight.has(machineId)) requested.add(machineId);
       else schedule(peer, 0);
     },
-    stop() { running = false; for (const cancel of timers.values()) cancel(); timers.clear(); requested.clear(); },
-    async drain() { while (inFlight.size || scopedInFlight.size) await Promise.allSettled([...inFlight.values(), ...scopedInFlight]); },
+    stop() {
+      running = false;
+      for (const queue of [timers, feedTimers]) { for (const cancel of queue.values()) cancel(); queue.clear(); }
+      requested.clear();
+    },
+    async drain() {
+      while (inFlight.size || scopedInFlight.size || feedWork.size)
+        await Promise.allSettled([...inFlight.values(), ...scopedInFlight, ...feedWork.values()]);
+    },
+    async syncBackground(machine) {
+      const results = await service.sync(machine);
+      if (config.enabled && config.role === "hub") for (const peer of config.peers) {
+        if (machine === undefined || machine === peer.machineId) queueFeed(peer);
+      }
+      return results;
+    },
     async sync(machine) {
       if (!config.enabled || config.role !== "hub") return [outcome(1, "Hub synchronization is disabled", "")];
       const peers = machine ? config.peers.filter(peer => peer.machineId === machine) : config.peers;

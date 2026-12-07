@@ -86,6 +86,8 @@ export interface RoamConfig {
   enabled: boolean; role: "hub" | "box"; machineId: MachineId; hubMachineId: MachineId;
   peers: readonly Peer[]; discoveryRoots: readonly string[]; coreUnit: string; syncMs: number; limits: Limits;
   intercom: IntercomConfig;
+  /** Hub only. When absent, share only the conversation of a moved session. */
+  shareRepoConversations?: boolean;
 }
 export interface Operation { id: string; machineId: MachineId; expectedEpoch: number | null; kind: string; args: JsonObject }
 export interface Outcome<T> {
@@ -121,7 +123,7 @@ export interface Journal {
   read(id: string): readonly { action: string; result: JsonObject }[];
 }
 export interface ArtifactManifest {
-  id: string; kind: "batch" | "bulk-batch" | "session" | "workspace" | "release" | "agent" | "auth"; byteLength: number; sha256: string;
+  id: string; kind: "batch" | "bulk-batch" | "conversation-feed" | "session" | "workspace" | "release" | "agent" | "auth"; byteLength: number; sha256: string;
   chunks: readonly { index: number; rawLength: number; sha256: string }[];
 }
 export interface AgentPorts {

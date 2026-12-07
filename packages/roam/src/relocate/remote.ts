@@ -4,6 +4,8 @@ import { storeScope } from "@spider/db-core/roam/codec";
 import { readStoreLink, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { createAgentPorts, handleAgentOperation, handleAgentArtifactRequest, UNSCOPED_BOX_ARTIFACT_REFUSAL } from "../agent";
 import { createStorePort } from "../stores";
+import { acceptsConversationArtifact, receiveConversationFeed } from "../conversation-feed-receive";
+import { isConversationArtifact, parseConversationFeedRequest, type ConversationFeedRequest } from "../conversation-feed-protocol";
 import { resolveParticipantPi } from "../launcher";
 import { createLocalRuntime, relocationStopTimeout, requestLocalStop } from "./local";
 import { readinessDeadline } from "./local-stop";
@@ -105,6 +107,7 @@ type ContextPlanRequest = { version: 1; hubMachineId: MachineId; plan: ContextRe
 export type RelocateAgentRequest =
   | {version:1;kind:"data";operation:Operation;move?:MoveTransportScope}
   | {version:1;kind:"hello"}
+  | ConversationFeedRequest
   | {version:1;kind:"locate"|"home"|"owner";sessionId:SessionId}
   | {version:1;kind:"source";hubMachineId:MachineId;moveId:RelocateId;source:SettledHome;logicalPath?:LogicalPath;preparedTail?:1}
   | {version:1;kind:"destination";hubMachineId:MachineId;target:MoveTargetRequest}
@@ -137,6 +140,7 @@ export function parseAgentRequest(input: unknown): RelocateAgentRequest {
   switch(r.kind) {
     case "data":parseDataOperation(r.operation);if(r.move!==undefined)parseMoveScope(r.move);break;
     case "hello":break;
+    case "conversation-feed":return parseConversationFeedRequest(input);
     case "locate":case "home":case "owner":text(r.sessionId);break;
     case "source":
       fields(r, "version", "kind", "hubMachineId", "moveId", "source", ...(Object.hasOwn(r, "logicalPath") ? ["logicalPath"] : []), ...(Object.hasOwn(r, "preparedTail") ? ["preparedTail"] : []));
@@ -259,7 +263,12 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
   try {
     switch(r.kind) {
       // The hello bulk cap is diagnostic. Sync negotiates from the store inventory and cursor.
-      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1}};
+      case "hello":return {ok:true,value:{version:1,machineId:options.config.machineId,pi:!!resolveParticipantPi(),spider:true,sessionStopVersion:1,contextOnlyMove:1,projectConfigCheck:2,startupRows:1,startupRowPages:1,bulkStoreV1:options.limits.bulkMaxBytes,preparedTail:1,
+        ...(options.config.role === "box" && options.config.enabled && { conversationFeedV1: 1 })}};
+      case "conversation-feed":
+        if (options.config.role !== "box" || !enrolledSender(r.sourceMachine) || boxReplicationDisabled())
+          return refusal("invalid-arguments", "Only an enabled box can receive conversation feed pages from its enrolled hub.");
+        return { ok: true, value: { version: 1, ...receiveConversationFeed(r, options) } };
       case "review-config": {
         if (options.config.role !== "box" || !enrolledSender(r.sourceMachine))
           return refusal("invalid-arguments", "Only the enrolled hub can send config review requests to this box.", "Run spider roam start on the Mac.");
@@ -381,26 +390,29 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
       }
       case "artifact":{
         if (!enrolledSender(r.sourceMachine)) return refusal("invalid-arguments", "The artifact sender is not an enrolled v0 peer.");
-        const bytes = r.bytes === null ? undefined : Buffer.from(r.bytes, "base64");
-        if (bytes && (bytes.length > options.limits.chunkBytes || bytes.toString("base64") !== r.bytes))
-          return refusal("invalid-arguments", "The artifact bytes exceed the private chunk boundary.");
         const operation = object(object(r.input).operation);
         if (operation.machineId !== options.config.machineId || operation.expectedEpoch !== null || operation.kind !== "artifact-transfer")
           return { ok: true, value: { version: 1, wire: { code: 2, reason: "Invalid artifact operation" } } };
         artifactId(operation.id);
         if (boxReplicationDisabled()) return { ok: true, value: { version: 1, wire: { code: 1, reason: "roaming-disabled" } } };
+        const args = object(operation.args), conversation = args.kind === "conversation-feed";
+        if ((conversation && (options.config.role !== "box" || r.move)) || (!conversation && isConversationArtifact(args.artifactId)))
+          return refusal("invalid-arguments", "The conversation artifact does not have an authorized receiving box.");
+        const bytes = r.bytes === null ? undefined : Buffer.from(r.bytes, "base64");
+        if (bytes && (bytes.length > options.limits.chunkBytes || bytes.toString("base64") !== r.bytes))
+          return refusal("invalid-arguments", "The artifact bytes exceed the private chunk boundary.");
         const dispatch = async () => {
           const stores = createStorePort(options.config, options.globalDb, { blockedStores: options.cutover?.blockedStores });
           try {
             const agent = createAgentPorts({ config: options.config, journal: options.journal, root: stagingRoot(options), openStore: stores.openStore });
-            const wire = await handleAgentArtifactRequest(r.input,bytes,r.sourceMachine,agent);
+            const wire = await handleAgentArtifactRequest(r.input,bytes,r.sourceMachine,agent,
+              conversation ? id => acceptsConversationArtifact(id, operation.id as string, options) : undefined);
             return { ok: true, value: { version: 1, wire: JSON.parse(wire.toString("utf8")) } } as const;
           } finally { stores.close(); }
         };
-        const args = object(operation.args);
         const storeKind = isStoreArtifactKind(args.kind) ? args.kind : undefined;
         if (!r.move) {
-          if (options.config.role === "box" && !storeKind)
+          if (options.config.role === "box" && !storeKind && !conversation)
             return refusal("invalid-arguments", UNSCOPED_BOX_ARTIFACT_REFUSAL);
           return await dispatch();
         }

@@ -774,6 +774,12 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         io.out(`Roaming is ${status.enabled ? "enabled" : "disabled"}. Status is cached${status.complete ? "" : " and incomplete or unavailable"}.\n`);
         for (const home of status.homes) io.out(`Home ${clean(home.sessionId)}: ${clean(home.machineId)} (epoch ${home.epoch}).\n`);
         for (const session of status.sessions) io.out(sessionStatusText(session));
+        for (const feed of status.conversationFeeds) {
+          const position = feed.state === "syncing" ? feed.position : undefined;
+          const conflict = position?.collision
+            ? ` (conflict at sequence ${position.collision.seq}; blocked range ${position.cursor + 1}–${position.collision.through})` : "";
+          io.out(`Conversation index ${clean(feed.sessionId)}: ${feed.state}${conflict}.\n`);
+        }
         for (const session of status.homeConflicts) io.out(`Home conflict: ${clean(session)}.\n`);
         for (const peer of status.peers) io.out(`Peer ${clean(peer.alias)} (${clean(peer.machineId)}): ${peer.connected === null ? "connection unknown" : peer.connected ? "connected" : "disconnected"}; last sync ${timestamp(peer.lastSyncAt)}; observation age ${number(peer.observationAgeMs)} ms; backlog ${number(peer.backlog)}${peer.failure ? `; ${clean(peer.failure)}` : ""}.\n`);
         for (const store of status.stores) {

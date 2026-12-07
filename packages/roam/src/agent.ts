@@ -1,5 +1,6 @@
 import { openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
+import { conversationArtifactJournal } from "./conversation-feed-protocol";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
 import { moveFailureCause, moveFailureDetail } from "./move-failure";
 import { moveOperationStep } from "./cause-codes";
@@ -484,6 +485,7 @@ export async function dispatchArtifactCommand(
 /** The source identity comes from the authenticated caller, never the request body. */
 export async function handleAgentArtifactRequest(
   input: unknown, stdin: Buffer | undefined, sourceMachine: string, ports: AgentPorts,
+  acceptConversation?: (id: unknown) => boolean,
 ): Promise<Buffer> {
   const reply = (code: 1 | 2 | 3, reason: string) => artifactFailure(ports, code, reason);
   if (!input || typeof input !== "object" || Array.isArray(input) || !enrolledSource(sourceMachine, ports)) {
@@ -504,9 +506,13 @@ export async function handleAgentArtifactRequest(
       release = acquireTransferLease(ports.root, sourceMachine, ports.config.limits.peerConcurrency);
       if (!release) return reply(3, ARTIFACT_PEER_SLOT_BUSY);
     }
+    const conversation = operation.args?.kind === "conversation-feed";
+    if (conversation && (ports.config.role !== "box" || !acceptConversation?.(operation.args.artifactId)))
+      return reply(2, "There is no matching conversation feed offer");
     const store = openStaging(ports.root, sourceMachine, ports.config.limits);
     try {
-      const response = await handleArtifactRequest(input, stdin, { store, journal: ports.journal, machineId: ports.config.machineId, limits: ports.config.limits });
+      const response = await handleArtifactRequest(input, stdin, { store, journal: conversation ? conversationArtifactJournal : ports.journal,
+        machineId: ports.config.machineId, limits: ports.config.limits });
       const decoded = JSON.parse(response.toString("utf8")) as { code?: unknown; reason?: unknown };
       if (decoded.code === 1 && typeof decoded.reason === "string" && decoded.reason.startsWith("Staging full (quota) at ")) {
         return reply(3, decoded.reason);

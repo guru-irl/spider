@@ -4,8 +4,6 @@ import type { SearchResultRow } from "../search";
 export const DEFAULT_CONVERSATION_HITS = 3;
 const DEFAULT_REPOSITORY_RANK_CAP = 24_000;
 const DEFAULT_SESSION_RANK_CAP = 6_000;
-const SESSION_ROWID_SPAN = 512;
-const SESSION_ROWID_GAP = 8;
 
 type Message = {
   seq: number;
@@ -99,42 +97,19 @@ function appendNewRows(first: SnippetMessage[], fill: SnippetMessage[], limit: n
   return first.concat(limit < 0 ? additional : additional.slice(0, limit - first.length));
 }
 
-function newestInSession(db: Db, query: string, sessionId: string, limit: number, all?: { query: string; width: number }): SnippetMessage[] {
-  const sessionRows = db.prepare(`SELECT id FROM conversation_messages
-    WHERE session_id = ? ORDER BY seq DESC`);
-  const lookup = db.prepare(`${selectSnippets}
-    WHERE conversation_fts MATCH ? AND conversation_fts.rowid BETWEEN ? AND ? AND m.session_id = ?
-    ORDER BY conversation_fts.rowid DESC LIMIT ?`);
-  const rows: SnippetMessage[] = [];
-  const allRows: SnippetMessage[] = [];
-  let minAll: number | undefined;
-  let high: number | undefined;
-  let low = 0;
-  const scan = (from: number, to: number) => {
-    const allFrom = minAll === undefined ? undefined : Math.max(from, minAll);
-    const checkAll = all && allFrom !== undefined && allFrom <= to;
-    if (!checkAll && rows.length === limit) return true;
-    // Once the OR list is full, one hit is enough to justify an AND lookup.
-    const spanHits = lookup.all(query, from, to, sessionId, limit < 0 ? limit : Math.max(1, limit - rows.length)) as SnippetMessage[];
-    if (rows.length !== limit) rows.push(...spanHits);
-    if (checkAll && spanHits.length) {
-      allRows.push(...lookup.all(all.query, allFrom, to, sessionId, limit < 0 ? limit : limit - allRows.length) as SnippetMessage[]);
-    }
-    return allRows.length === limit || (!checkAll && rows.length === limit);
-  };
-  // commitBatch inserts messages in seq and rowid order. Group nearby
-  // session rows to share an FTS seek without scanning gaps in the session.
-  for (const { id } of sessionRows.iterate(sessionId) as Iterable<{ id: number }>) {
-    if (all) minAll ??= id - all.width + 1;
-    if (high !== undefined && (high - id >= SESSION_ROWID_SPAN || low - id > SESSION_ROWID_GAP)) {
-      if (scan(low, high)) return all ? appendNewRows(allRows, rows, limit) : rows;
-      high = undefined;
-    }
-    high ??= id;
-    low = id;
-  }
-  if (high !== undefined) scan(low, high);
-  return all ? appendNewRows(allRows, rows, limit) : rows;
+function newestHits(db: Db, match: string, sessionId: string | null, limit: number, width?: number): SnippetMessage[] {
+  // Walk the sequence index in order. Each FTS lookup uses the corresponding local ID;
+  // neither the chronological order nor the recent window depends on that ID.
+  const session = sessionId === null ? "" : "m.session_id = @sessionId AND ";
+  const window = width === undefined ? "" : `AND m.seq >= (
+    SELECT max(seq) - @width + 1 FROM conversation_messages${sessionId === null ? "" : " WHERE session_id = @sessionId"}
+  )`;
+  return db.prepare(`SELECT m.id AS rowid, m.seq, m.session_id, m.entry_at, m.kind, m.label, m.text, s.name, s.first_words,
+    snippet(conversation_fts, 0, '', '', '…', 32) AS snippet
+    FROM conversation_messages m CROSS JOIN conversation_fts ON conversation_fts.rowid = m.id
+    LEFT JOIN conversation_sessions s ON s.session_id = m.session_id
+    WHERE ${session}conversation_fts MATCH @match ${window}
+    ORDER BY m.seq DESC LIMIT @limit`).all({ match, sessionId, limit, width }) as SnippetMessage[];
 }
 
 export function conversationHits(db: Db | undefined, opts: { query: string; limit: number; sessionId?: string; cap?: number }): SearchResultRow[] {
@@ -149,11 +124,6 @@ export function conversationHits(db: Db | undefined, opts: { query: string; limi
   const rows = db.raw.transaction(() => {
     const { ranked, common } = splitPhrases(db, quoted.map(match => match[0]), rankCap);
     const anyCommon = common.join(" OR ");
-    const newest = (match: string, width?: number) => db.prepare(`${selectSnippets}
-      WHERE conversation_fts MATCH ?${width === undefined ? "" : ` AND conversation_fts.rowid >= (
-        SELECT max(id) - ? + 1 FROM conversation_messages
-      )`} ORDER BY conversation_fts.rowid DESC LIMIT ?`)
-      .all(match, ...(width === undefined ? [] : [width]), limit) as SnippetMessage[];
     let rows: SnippetMessage[] = [];
     if (!common.length) {
       const match = ranked.join(" OR ");
@@ -166,15 +136,12 @@ export function conversationHits(db: Db | undefined, opts: { query: string; limi
     if (ranked.length) {
       rows = rankHits(db, ranked.join(" OR "), sessionId, limit);
     } else if (common.length > 1) {
-      // A rare intersection could otherwise walk the full common posting lists.
-      // Anchor the bounded AND pass at the newest row in the search scope.
-      const all = { query: common.join(" AND "), width: 2 * rankCap };
-      if (sessionId !== null) return newestInSession(db, anyCommon, sessionId, limit, all);
-      rows = newest(all.query, all.width);
+      // Bound the intersection pass to the recent sequence range in this scope.
+      rows = newestHits(db, common.join(" AND "), sessionId, limit, 2 * rankCap);
     }
     if (rows.length === limit) return rows;
     // Fetch up to limit because some of the newest matches may already be shown.
-    const fill = sessionId === null ? newest(anyCommon) : newestInSession(db, anyCommon, sessionId, limit);
+    const fill = newestHits(db, anyCommon, sessionId, limit);
     return appendNewRows(rows, fill, limit);
   })();
   return rows.map(row => result(row, row.snippet));

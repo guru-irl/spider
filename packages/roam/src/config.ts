@@ -178,10 +178,12 @@ export function withoutWorkspaceLimit(input: unknown, warn = false): unknown {
 /** Parse untrusted configuration without including its values in diagnostics. */
 export function parseConfig(input: unknown): RoamConfig {
   const value = object(input, "expected an object");
-  keys(value, ["enabled", "role", "machineId", "hubMachineId", "peers", "discoveryRoots", "coreUnit", "syncMs", "limits", "intercom"], "config");
+  keys(value, ["enabled", "role", "machineId", "hubMachineId", "peers", "discoveryRoots", "coreUnit", "syncMs", "limits", "intercom", "shareRepoConversations"], "config");
   const enabled = value.enabled === undefined ? false : value.enabled;
   if (typeof enabled !== "boolean") throw new Error("Invalid roaming config: enabled");
   if (value.role !== "hub" && value.role !== "box") throw new Error("Invalid roaming config: role");
+  if (Object.hasOwn(value, "shareRepoConversations") && (value.role !== "hub" || typeof value.shareRepoConversations !== "boolean"))
+    throw new Error("Invalid roaming config: shareRepoConversations is a hub-only boolean");
   const machineId = machineIdentity(value.machineId);
   const hubMachineId = machineIdentity(value.hubMachineId);
   if ((value.role === "hub") !== (machineId === hubMachineId)) throw new Error("Invalid roaming config: hub identity");
@@ -205,6 +207,7 @@ export function parseConfig(input: unknown): RoamConfig {
     syncMs: value.syncMs === undefined ? 120_000 : positiveInteger(value.syncMs, "sync period"),
     limits: readLimits(value.limits),
     intercom: readIntercom(value.intercom, value.role, machineId, hubMachineId),
+    ...(typeof value.shareRepoConversations === "boolean" && { shareRepoConversations: value.shareRepoConversations }),
   };
 }
 

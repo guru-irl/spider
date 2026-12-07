@@ -11,6 +11,8 @@ import { openJournal } from "../journal";
 import { forgottenDestinationRefusal, isRevoked } from "../revocation";
 import { createTransport } from "../transport";
 import { createSync } from "../sync";
+import { createConversationSender } from "../conversation-feed-send";
+import { catchUpStoppedReturns } from "../conversation-return";
 import type { Clock, GitPorts, Transport } from "../contracts";
 import { openOutgoingStaging } from "../staging";
 import { createHomeStore, readManagedHome, type HubHomeStore } from "./home";
@@ -31,7 +33,7 @@ import { createV0SyncTransport, createV0ArtifactTransport, dispatchRelocateAgent
   refusal, type RelocateAgentRequest } from "./remote";
 import { lowerBoxDeparturePriority } from "./box-departure-priority";
 import { checkMacSourceWriters, exactHome, localHerdrConnection } from "./local";
-import { parseCaptured, pendingRelocateCheckpoints } from "./journal";
+import { createRelocateJournal, parseCaptured, pendingRelocateCheckpoints } from "./journal";
 import { resolveVerifiedArtifact } from "./transfer";
 import { observeLinkManagerStartup, startManagedIntercomLinks, type ManagedIntercomLinks } from "./relay-service";
 import { createHomeSupervisor } from "./supervisor";
@@ -100,6 +102,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const config = {
       ...core.config,
       get enabled() { return currentConfig()?.enabled === true; },
+      get shareRepoConversations() { return currentConfig()?.shareRepoConversations === true; },
       get peers() {
         try { return (currentConfig()?.peers ?? []).filter(peer => !forgotten(peer.machineId)); }
         catch { return []; } // An unavailable revocation check cannot authorize a peer.
@@ -138,8 +141,15 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const isHub = config.role === "hub" && config.machineId === config.hubMachineId;
     const liveHub = overrides.liveHub && isHub;
     let reconciler: SessionReconciler | undefined;
+    let syncConversation: ReturnType<typeof createConversationSender> | undefined;
     const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,stagingRoot,assignLegacyFirstHomes:false,
-      ...(liveHub && { onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); } }),
+      ...(liveHub && {
+        onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); },
+        async onBackgroundFeed(peer, continuing) {
+          if (!continuing) await catchUpStoppedReturns(peer.machineId, options);
+          return await syncConversation?.(peer) ?? false;
+        },
+      }),
     });
     const git:GitPorts={run:overrides.gitRun ?? runGit,journal,limits:core.config.limits,scratch:join(root,"roam","staging"),worktreeCommand:null};
     const options:RelocateAdapterOptions={root,config,cutover:core.cutover,globalDb:core.db,homes,journal,sync,transport:raw,clock:localClock,git,limits:core.config.limits,workspaceImport:{...git,
@@ -160,6 +170,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         finally {outgoing.close();}
       },
     }};
+    if (liveHub) syncConversation = createConversationSender(options, createRelocateJournal(journal, config.machineId), transport, stagingRoot);
     const adapters=createRelocateAdapters(options);
     const relocatePorts = {
       ...adapters.ports,
@@ -283,7 +294,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           if (forgotten(machineId)) return syncRefusal(1, "machine-revoked");
           if (config.peers.filter(peer => peer.machineId === machineId).length !== 1) return syncRefusal(2, "machine-not-enrolled");
         }
-        return summarizeSync(await sync.sync(machineId));
+        return summarizeSync(await sync.syncBackground(machineId));
       },
       async relocate(request) {
         const outcome = await operations.relocate(request, async (mark, progress) => {

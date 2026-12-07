@@ -408,6 +408,7 @@ function digest(bytes: Buffer): string { return createHash("sha256").update(byte
 // A pre-existing tree without our installation marker may have been published by
 // an older installer, so it is never repaired or installed over.
 const installingMarker = ".spider-installing.json", publishedMarker = ".spider-published.json";
+const installTemporary = /^\.spider-roam-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp$/;
 function markerBytes(directory: string, name: string): Buffer | null {
   const file = join(directory, name);
   if (!exists(file)) return null;
@@ -439,32 +440,35 @@ function verifyPublishedRelease(installPrefix: string, sha: string, maximum: num
     }
   } catch { bad("published-release-mismatch"); }
 }
-function verifyInstallState(lockDir: string, sha: string): void {
+function verifyInstallState(lockDir: string, sha: string): "creating" | "ready" {
   try {
     const bytes = markerBytes(lockDir, "install-state.json");
     if (!bytes) bad("published-release-mismatch");
     const value = JSON.parse(bytes.toString("utf8"));
-    if (Object.keys(value).sort().join() !== "sha256,version" || value.version !== 1 || value.sha256 !== sha) bad("published-release-mismatch");
-  } catch { bad("published-release-mismatch"); }
+    if (value.version !== 1 || value.sha256 !== sha) bad("published-release-mismatch");
+    if (Object.keys(value).sort().join() === "sha256,version") return "ready";
+    if (Object.keys(value).sort().join() === "phase,sha256,version" && value.phase === "creating") return "creating";
+    return bad("published-release-mismatch");
+  } catch { return bad("published-release-mismatch"); }
 }
 function checkReleasePublication(release: string, maximum: number): void {
   const installPrefix = resolve(release, "..", "..", "..");
   const sha = basename(installPrefix), lockDir = join(dirname(installPrefix), ".locks", sha);
   if (!exists(join(lockDir, "install-state.json")) && !exists(join(installPrefix, installingMarker)) && !exists(join(installPrefix, publishedMarker))) return; // Legacy release.
   if (!/^[a-f0-9]{64}$/.test(sha) || release !== join(installPrefix, "node_modules", "@guru-irl", "spider")) bad("published-release-mismatch");
-  verifyInstallState(lockDir, sha);
+  if (verifyInstallState(lockDir, sha) !== "ready") bad("published-release-mismatch");
   verifyPublishedRelease(installPrefix, sha, maximum);
 }
-function verifyInstallingRelease(installPrefix: string, sha: string): void {
+function verifyInstallingRelease(installPrefix: string, sha: string, phase: "running" | "retryable" = "retryable"): void {
   try {
     const bytes = markerBytes(installPrefix, installingMarker);
     if (!bytes) bad("published-release-mismatch");
     const value = JSON.parse(bytes.toString("utf8"));
-    if (Object.keys(value).sort().join() !== "phase,sha256,version" || value.version !== 1 || value.sha256 !== sha || value.phase !== "retryable") bad("published-release-mismatch");
+    if (Object.keys(value).sort().join() !== "phase,sha256,version" || value.version !== 1 || value.sha256 !== sha || value.phase !== phase) bad("published-release-mismatch");
   } catch { bad("published-release-mismatch"); }
 }
-function setInstallPhase(installPrefix: string, sha: string, phase: "running" | "retryable", exclusive = false): void {
-  atomicWrite(join(installPrefix, installingMarker), Buffer.from(JSON.stringify({ version: 1, sha256: sha, phase })), 0o600, exclusive);
+function setInstallPhase(installPrefix: string, sha: string, phase: "running" | "retryable"): void {
+  atomicWrite(join(installPrefix, installingMarker), Buffer.from(JSON.stringify({ version: 1, sha256: sha, phase })), 0o600, false);
 }
 function decode(value: unknown, maximum: number): Buffer {
   if (typeof value !== "string" || value.length > Math.ceil(maximum / 3) * 4 + 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) bad("invalid-chunk");
@@ -1004,19 +1008,34 @@ async function run(): Promise<unknown> {
       const existed = exists(installPrefix), stateExists = exists(join(lockDir, "install-state.json"));
       if (!stateExists) {
         if (existed) bad("published-release-mismatch");
-        atomicWrite(join(lockDir, "install-state.json"), Buffer.from(JSON.stringify({ version: 1, sha256: sha })), 0o600, true);
+        atomicWrite(join(lockDir, "install-state.json"), Buffer.from(JSON.stringify({ version: 1, sha256: sha, phase: "creating" })), 0o600, true);
       }
-      verifyInstallState(lockDir, sha);
-      if (!existed) {
-        // Exclusive creation never claims a directory made by another installer.
-        try { mkdirSync(installPrefix, { mode: 0o700 }); } catch { bad("published-release-mismatch"); }
+      const creating = verifyInstallState(lockDir, sha) === "creating";
+      if (creating) {
+        // The creating state is durable before mkdir, and is cleared before npm.
+        // Only our pre-npm marker and its temporary files can be resumed.
+        if (!existed) {
+          try { mkdirSync(installPrefix, { mode: 0o700 }); } catch { bad("published-release-mismatch"); }
+        }
+        const entries = readdirSync(installPrefix);
+        if (entries.some(entry => entry !== installingMarker && !installTemporary.test(entry))) bad("published-release-mismatch");
+        const markerExists = exists(join(installPrefix, installingMarker));
+        if (markerExists) verifyInstallingRelease(installPrefix, sha, "running");
+        const temporaries = entries.filter(entry => installTemporary.test(entry));
+        for (const entry of temporaries) {
+          const file = join(installPrefix, entry), info = lstatSync(file);
+          if (!info.isFile() || info.isSymbolicLink() || !own(info) || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600) bad("published-release-mismatch");
+          unlinkSync(file);
+        }
+        if (temporaries.length) syncDirectory(installPrefix);
         const stat = lstatSync(installPrefix);
         atomicWrite(join(roam, installerReceipt(roam, installPrefix)), Buffer.from(JSON.stringify({ version: 1, root: installPrefix, dev: stat.dev, ino: stat.ino, uid: stat.uid })), 0o600, false);
-        setInstallPhase(installPrefix, sha, "running", true);
-      }
+        if (!markerExists) setInstallPhase(installPrefix, sha, "running");
+        atomicWrite(join(lockDir, "install-state.json"), Buffer.from(JSON.stringify({ version: 1, sha256: sha })), 0o600, false);
+      } else if (!existed) bad("published-release-mismatch");
       const published = exists(join(installPrefix, publishedMarker));
       if (published) verifyPublishedRelease(installPrefix, sha, maximum);
-      else if (existed) { verifyInstallingRelease(installPrefix, sha); setInstallPhase(installPrefix, sha, "running"); }
+      else if (!creating) { verifyInstallingRelease(installPrefix, sha); setInstallPhase(installPrefix, sha, "running"); }
       const release = join(installPrefix, "node_modules", "@guru-irl", "spider");
       const expectedCli = join(release, "dist", "roam", "cli.mjs"), expectedSupervisor = join(release, "dist", "roam", "supervisor.mjs");
       if (cli !== expectedCli || supervisor !== expectedSupervisor || text("pi") !== join(npmPrefix, "bin", "pi")) bad("invalid-release");
@@ -1026,22 +1045,24 @@ async function run(): Promise<unknown> {
       const timeout = Number.isSafeInteger(request.timeout) && request.timeout > 0 ? request.timeout : 600_000;
       // Never run npm in a published tree, even when the archive digest matches.
       if (!published) {
+        let identity: { marker: string; bundleSha256: string };
         try {
           await npmCommand("release", npm, ["install", "--prefix", installPrefix, "--no-audit", "--no-fund", archive], env, timeout);
+          installWalk(installPrefix, true);
+          for (const file of RELEASE_ENTRIES.map(entry => join(release, entry))) {
+            const info = lstatSync(file); if (!info.isFile() || info.isSymbolicLink() || !own(info)) bad("incomplete-release");
+          }
+          identity = releaseBundle(release, maximum);
+          // Remove retry permission before publishing. A crash in this gap is a
+          // refusal, never permission to install over a once-published tree.
+          unlinkSync(join(installPrefix, installingMarker));
         } catch (error) {
-          // npmCommand has observed its child's exit. An abruptly killed installer
-          // leaves "running" instead: its detached npm may still be alive.
-          setInstallPhase(installPrefix, sha, "retryable");
+          // npmCommand settles only after its child exits. A killed installer
+          // leaves "running" because its detached npm may still be alive. Do
+          // not restore retry permission once the marker has been removed.
+          if (exists(join(installPrefix, installingMarker))) setInstallPhase(installPrefix, sha, "retryable");
           throw error;
         }
-        installWalk(installPrefix, true);
-        for (const file of RELEASE_ENTRIES.map(entry => join(release, entry))) {
-          const info = lstatSync(file); if (!info.isFile() || info.isSymbolicLink() || !own(info)) bad("incomplete-release");
-        }
-        const identity = releaseBundle(release, maximum);
-        // Remove retry permission before publishing. A crash in this gap is a
-        // refusal, never permission to install over a once-published tree.
-        unlinkSync(join(installPrefix, installingMarker));
         syncDirectory(installPrefix);
         atomicWrite(join(installPrefix, publishedMarker), Buffer.from(JSON.stringify({ version: 1, sha256: sha, ...identity })), 0o600, true);
         verifyPublishedRelease(installPrefix, sha, maximum);

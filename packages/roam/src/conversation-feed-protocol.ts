@@ -1,7 +1,5 @@
-import {
-  CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES, isConversationGeneration,
-  type ConversationFeedIdentity, type ConversationFeedPosition,
-} from "@spider/db-core/roam/conversation-feed";
+import { CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
+import { isConversationGeneration, type ConversationFeedIdentity, type ConversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import type { Journal } from "./contracts";
 import { fields, object, parseMoveId, text } from "./relocate/journal";

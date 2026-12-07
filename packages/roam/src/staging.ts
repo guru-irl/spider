@@ -1,4 +1,4 @@
-import { CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed";
+import { CONVERSATION_ARTIFACT_CHUNKS, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
 import { createHash } from "node:crypto";
 import {
   chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync,
@@ -234,8 +234,6 @@ export function kindLimit(kind: ArtifactManifest["kind"], limits: Limits): numbe
   }
 }
 
-export const CONVERSATION_ARTIFACT_CHUNKS = 64;
-export const CONVERSATION_MANIFEST_PAGE_BYTES: number = 8 * 1024;
 
 /** Validate an untrusted manifest before using any of its identifiers or lengths. */
 export function validateManifest(manifest: ArtifactManifest, limits: Limits): void {

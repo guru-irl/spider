@@ -2,13 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { CONVERSATION_ARTIFACT_CHUNKS, CONVERSATION_MANIFEST_PAGE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
 import { DEFAULT_LIMITS, type ArtifactManifest, type Clock, type Journal, type Limits, type Operation, type Outcome, type Peer, type Transport } from "./contracts";
 import { isMachineId } from "./machine-id";
 import { artifactLayout, parseArtifactLayout, storedManifestLimits, withArtifactLayout } from "./artifact-layout";
 import { MovePeerRefusal, peerFailureReason } from "./peer-errors";
 import type { StagingHeader, StagingStore } from "./staging";
 import {
-  acquireBulkArtifactLease, acquireTransferLease, artifactId, CONVERSATION_ARTIFACT_CHUNKS, CONVERSATION_MANIFEST_PAGE_BYTES,
+  acquireBulkArtifactLease, acquireTransferLease, artifactId,
   conversationStagingRoot, defaultStagingRoot, hash, kindLimit, manifestDigest, openOutgoingStaging, openStaging,
   privateIncomingArtifact, privateOutgoingArtifact, readPrivate, sourceChunk, syncStagingAncestors,
   validateManifest, validateStagingHeader, verifyStagedFile,

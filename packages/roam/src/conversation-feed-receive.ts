@@ -1,10 +1,8 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openDb, type Db } from "@spider/db-core";
-import {
-  applyConversationPage, beginConversationFeed, CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES, decodeConversationPage,
-  type ConversationFeedPosition,
-} from "@spider/db-core/roam/conversation-feed";
+import { applyConversationPage, beginConversationFeed, decodeConversationPage, type ConversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
+import { CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readLocalStorePlacement, readStoreLink, withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import { assertPinnedMoveLinks, localContextPlacement } from "./relocate/context-placement";

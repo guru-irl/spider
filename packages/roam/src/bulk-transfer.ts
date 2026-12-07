@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip, gunzipSync, gzipSync } from "node:zlib";
-import { CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed";
+import { CONVERSATION_PAGE_BYTES, CONVERSATION_WIRE_BYTES } from "@spider/db-core/roam/conversation-feed-limits";
 import type { Db } from "@spider/db-core";
 import { InvalidBulkPayload, type RawBulkFile } from "@spider/db-core/roam/bulk-codec";
 import { openPrivateBatch } from "@spider/db-core/roam/codec";

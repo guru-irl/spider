@@ -106,7 +106,8 @@ interface ContextRelocateFixture {
   oldBox(): void;
   hooks(next: BoxHook | undefined): void;
   onClose(close: () => void | Promise<void>): void;
-  relocate(machineId?: string): ReturnType<V0Runtime["services"]["relocate"]>;
+  addStoppedSession(sessionId: SessionId): Promise<void>;
+  relocate(machineId?: string, sessionId?: SessionId): ReturnType<V0Runtime["services"]["relocate"]>;
   artifactKinds(): string[];
   arrivalExists(): boolean;
 }
@@ -305,7 +306,8 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
   // Use the real hub adapter and directory checks. Double only the subprocess and broker socket.
   const brokerInstanceId = "fixture-hub-broker";
   let brokerReady = false;
-  let residentFence: string | undefined;
+  const nativeSessions = new Set([id]);
+  const residentFences = new Map<SessionId, string>();
   vi.spyOn(brokerSpawn, "spawnBrokerIfNeeded").mockImplementation(async (_command, _args, options) => {
     if (options?.agentDir !== hubAgent || options.env?.SPIDER_GLOBAL_ROOT !== hub.root)
       throw new Error("Unexpected context move broker root");
@@ -315,10 +317,12 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
     if (!brokerReady || agentDir !== hubAgent) return { kind: "refused", code: "unreachable" };
     if (request.kind === "ready") return { kind: "ready", brokerInstanceId };
     if ((request.kind !== "fenceResident" && request.kind !== "unfenceResident") ||
-        request.sessionId !== id || request.expectedBrokerInstanceId !== brokerInstanceId)
+        !nativeSessions.has(request.sessionId as SessionId) || request.expectedBrokerInstanceId !== brokerInstanceId)
       return { kind: "refused", code: "incomplete" };
-    const ok = request.kind === "fenceResident" || residentFence === request.fenceId;
-    if (ok) residentFence = request.kind === "fenceResident" ? request.fenceId : undefined;
+    const sessionId = request.sessionId as SessionId;
+    const ok = request.kind === "fenceResident" || residentFences.get(sessionId) === request.fenceId;
+    if (ok && request.kind === "fenceResident") residentFences.set(sessionId, request.fenceId);
+    else if (ok) residentFences.delete(sessionId);
     return { kind: "residentFence", sessionId: request.sessionId, fenceId: request.fenceId, ok };
   });
   vi.spyOn(processes, "locklessPiInCheckout").mockResolvedValue([]);
@@ -398,7 +402,7 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
         }
         return withBoxEnv(async () => {
           if (observeArrival && input.kind === "session-observation" && input.home.machineId === destination &&
-              (await target.homes.read(id))?.state === "stopped") {
+              (await target.homes.read(input.sessionId))?.state === "stopped") {
             await target.adapters.stop.enforceLocal(input.home);
           }
           const reply = await handleRelocateAgent(input, target.options);
@@ -483,15 +487,25 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
   const runtime = make(hub, config, true);
   const stopStore = createSessionStopStore(hub.db);
 
+  async function stopNative(sessionId: SessionId, operationId: string) {
+    seedSession(project, sessionId, 1, key, DEFAULT_LIMITS.hardBatchBytes);
+    await runtime.homes.initialize(sessionId, mac);
+    const stop = await runtime.stopSession({ sessionId, operationId, machineId: mac, homeEpoch: 1, mode: 'graceful' });
+    expect(stop).toMatchObject({ outcome: 'complete', homeState: 'stopped' });
+  }
   if (stopped) {
     // A native session can already have a stopped home and frozen capture
     // before acquiring a folder association. Keep both files in place.
     project.prepare("UPDATE roam_meta SET store_key=?").run(key);
     repo.prepare("UPDATE roam_meta SET store_key=?").run(`repo:${repoKey}`);
-    seedSession(project, id, 1, key, DEFAULT_LIMITS.hardBatchBytes);
-    await runtime.homes.initialize(id, mac);
-    const stop = await runtime.stopSession({ sessionId: id, operationId: 'native-stop', machineId: mac, homeEpoch: 1, mode: 'graceful' });
-    expect(stop).toMatchObject({ outcome: 'complete', homeState: 'stopped' });
+    await stopNative(id, 'native-stop');
+  }
+  async function addStoppedSession(sessionId: SessionId) {
+    nativeSessions.add(sessionId);
+    writeWhole(join(dirname(file), `first_${sessionId}.jsonl`), JSON.stringify({ type: "session", version: 3, id: sessionId, cwd, timestamp: stamp }) + "\n" + body);
+    project.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, mac);
+    hub.db.prepare("INSERT INTO session_bindings VALUES (?,?,1)").run(sessionId, bound);
+    await stopNative(sessionId, `native-stop-${sessionId}`);
   }
 
   function withPiStores<T>(onBox: boolean, read: (wt: Db, repo: Db) => T, writable = false): T {
@@ -559,7 +573,8 @@ export async function contextRelocateFixture({ stopped = false, baseline, native
     withPiStores, boxStore, boxCall, writeBoxMemory, oldBox() { oldBox = true; }, hooks(next) { hook = next; },
     runBoxAgent(input) { return withBoxEnv(() => runV0Agent(input, box.root)); },
     onClose(close) { cleanup.push(close); },
-    relocate(machineId = destination) { return runtime.services.relocate({ sessionId: id, destinationMachine: machineId }); },
+    addStoppedSession,
+    relocate(machineId = destination, sessionId = id) { return runtime.services.relocate({ sessionId, destinationMachine: machineId }); },
     artifactKinds() {
       return [...new Set(calls.flatMap(({ input }) => {
         if (input.kind !== 'artifact') return [];

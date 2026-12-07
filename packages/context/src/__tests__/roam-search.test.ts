@@ -91,6 +91,18 @@ it("session search returns only that session's rows", async () => {
   } finally { f.remote.close(); }
 }, 5000);
 
+it("keeps the newest run and event when the run history exceeds the limit", async ({ onTestFinished }) => {
+  const store = createReplica("worktree", machine);
+  onTestFinished(() => store.close());
+  const run = store.db.prepare("INSERT INTO runs(id,session_id,agent,status,task,started_at) VALUES (?,'caller','worker','done',?,?)");
+  run.run("run-z", "needle oldest run", 10);
+  run.run("run-a", "needle newest run", 30);
+  run.run("run-b", "needle middle run", 20);
+  store.db.prepare("INSERT INTO run_events(run_id,session_id,ts,type,summary) VALUES ('run-a','caller',40,'log','needle newest event')").run();
+  const result = await runSearch({ query: "needle", session: "caller", kinds: ["run"], limit: 2 }, { db: store.db, repoDb: store.db, cwd: store.root });
+  expect(result.details.map(hit => hit.snippet)).toEqual(["needle newest event", "needle newest run"]);
+}, 5000);
+
 it("session search excludes memory and content", async () => {
   const f = setup();
   try {

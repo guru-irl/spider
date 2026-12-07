@@ -36,11 +36,13 @@ export interface SessionOperations {
   observeStopped(home: StoppedHome, status: SessionStatus): void;
 }
 
+type PendingProgress = MoveProgress & { sessionId: SessionId };
+
 /** In-memory hub admission order. Mutation bodies still take the session process lock. */
 export function createSessionOperations({ clock = realClock, monotonicNow = () => performance.now(), machineLabels, interrupted = [] }: ProgressOptions = {}): SessionOperations {
   const tails = new Map<SessionId, Promise<void>>();
   const moves = new Map<SessionId, MoveTurn>();
-  const pending = new Map<string, { progress: MoveProgress; destinationMachine: string }>();
+  const pending = new Map<string, { progress: PendingProgress; destinationMachine: string }>();
   const recent = new Map<string, { progress: MoveProgress; expires: number; began: number | null }>();
   const recovered = new Map(interrupted.map(row => [row.sessionId, row]));
 
@@ -71,7 +73,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
     enqueue,
     relocate({ sessionId: id, destinationMachine }, run, read) {
       const requestId = randomUUID();
-      let progress: MoveProgress = {
+      let progress: PendingProgress = {
         sessionId: id, requestId, moveId: null, state: "queued", revision: 1, updatedAt: clock.now(),
         sourceLabel: unknownMachine, destinationLabel: moveMachineLabel(labels()?.get(destinationMachine)), startedAt: null, phase: null,
         phaseStartedAt: null, completedPhases: [], elapsedMs: null, outcome: null, availability: { state: "unknown" },
@@ -90,7 +92,7 @@ export function createSessionOperations({ clock = realClock, monotonicNow = () =
         const prior = recent.get(id);
         let sourceMachine: string | undefined;
         let cancelHeartbeat: (() => void) | undefined;
-        const publish = (update: Partial<MoveProgress> = {}) => {
+        const publish = (update: Partial<PendingProgress> = {}) => {
           progress = { ...progress, ...update, revision: progress.revision + 1, updatedAt: clock.now(),
             elapsedMs: began === null ? null : Math.min(MOVE_PROGRESS_ELAPSED_MS_LIMIT, Math.floor(Math.max(0, monotonicNow() - began))) };
           pending.set(requestId, { progress, destinationMachine });

@@ -30,15 +30,8 @@ function isDuplicateTask(proposal: string, existing: string): boolean {
   const a = taskEvidence(proposal);
   const b = taskEvidence(existing);
   if (a.refs.size === 0 || a.refs.size !== b.refs.size || [...a.refs].some(ref => !b.refs.has(ref))) return false;
-  if (a.words.length !== b.words.length) return false;
-  // A repeated word does not count as two clues about the task.
-  if (a.words.length < 2 || a.words[0] === a.words[1] || a.words[0] !== b.words[0] || a.words[1] !== b.words[1]) return false;
-
-  // A numbered reference can cover several tasks. Require most of the wording to match too.
-  const distinct = new Set(a.words);
-  const other = new Set(b.words);
-  const shared = [...distinct].filter(word => other.has(word)).length;
-  return 3 * shared >= 2 * Math.max(distinct.size, other.size);
+  // A shared reference is not enough: scope words and their order must match.
+  return a.words.length > 0 && a.words.length === b.words.length && a.words.every((word, i) => word === b.words[i]);
 }
 
 function isUpdateRestatement(beforeDetail: string, existing: string): boolean {

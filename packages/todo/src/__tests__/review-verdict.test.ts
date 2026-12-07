@@ -71,9 +71,19 @@ it("updates_take_only_new_verbatim_detail", () => {
   expect(() => parseTodoVerdict(update, repeated, alreadyPresent)).toThrow();
 });
 
-it("accepts a paraphrase of the same task with a shared numbered reference", () => {
-  const target = { ...snapshots[1], text: "Document rollback directions for operators in PR #431" };
-  const proposal = { ...learner, text: "Document rollback steps for operators in PR 431" };
+it.each([
+  ["different scopes", "Review rollout instructions for Linux in PR #431", "Review rollout instructions for Windows in PR #431"],
+  ["opposite directions", "Move parser from staging to production for PR #431", "Move parser from production to staging for PR #431"],
+  ["word substitutions", "Document rollback directions for operators in PR #431", "Document rollback steps for operators in PR 431"],
+])("adds a new todo for %s under the same numbered reference", (_name, text, candidate) => {
+  const target = { ...snapshots[1], text };
+  const proposal = { ...learner, text: candidate };
+  expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "add", targetRejected: true });
+});
+
+it("accepts the same short task with or without the PR number sign", () => {
+  const target = { ...snapshots[1], text: "Review PR #431" };
+  const proposal = { ...learner, text: "Review PR 431" };
   expect(parseTodoVerdict(duplicate, proposal, [target])).toMatchObject({ verdict: "duplicate", target });
 });
 

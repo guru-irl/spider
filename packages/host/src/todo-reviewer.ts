@@ -15,7 +15,7 @@ For a learner proposal, decide whether it is actionable first. It must say what 
 
 Compare the proposal with the open entries. Check the action, the work item, and any conditions. A common opening, project, or numbered reference is not enough. Prefer a matching entry in the proposing session when several entries cover the same work.
 
-Return duplicate only if the proposal adds no fact. Without a shared numbered reference, require the same wording. If the numbered references match, minor word substitutions are allowed. Require the same opening task words and most of the same wording. Do not treat a shorter opening as evidence that an entry covers the full proposal.
+Return duplicate only if the proposal adds no fact. Without a shared numbered reference, require the same wording. If the numbered references match, require the same task words in the same order. Ignore differences in case, punctuation, reference formatting, and glue words only if they do not change the task. Do not accept substitutions or use a shorter opening as evidence of a match.
 
 Return update only if the proposal starts with the entire open entry and then adds a concrete fact. Keep the task wording intact. Set detail to a single verbatim span after that wording, at most 512 characters. Do not replace the task, change its scope, or invent information. If there is no clear match, return add.
 

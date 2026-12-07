@@ -309,6 +309,7 @@ it.each([
 });
 
 it.each([
+  [{ error: "sqlite-shim-pin-required" }, "The target release cannot keep live Spider release pins. Choose a pin-aware release."],
   [{ error: "sqlite-shim-guard-required" }, "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release"],
   [{ error: "target-setup-load-failed", cause: { name: "SyntaxError" } }, "Could not load the target release's setup code (SyntaxError)."],
   [{ error: "target-setup-load-failed", cause: { errno: "EACCES" } }, "Could not load the target release's setup code (EACCES)."],

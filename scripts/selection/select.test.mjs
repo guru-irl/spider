@@ -287,6 +287,13 @@ test('selects raw, URL and inline readers recorded with Vite suffixes', async ()
   assertSelected(await fixture({ ...options, changes: [changed(config, 'D')] }), payload);
 });
 
+test('selects both kernel suites when only the SQLite lock observer changes', async () => {
+  const locks = 'packages/db-core/src/__tests__/sqlite-addon-locks.test.ts';
+  const pi = 'packages/host/src/__tests__/sqlite-pin-pi.test.ts';
+  const file = 'packages/db-core/src/__tests__/fixtures/sqlite-lock-observer.ts';
+  assertSelected(await fixture({ inventory: [locks, pi], records: { [locks]: row(), [pi]: row() }, changes: [changed(file)] }), locks, pi);
+});
+
 test('uses static importers for a source not present in the map', async () => {
   const file = 'packages/one/src/new.ts';
   assertSelected(await fixture({ changes: [changed(file, 'A')], unmapped: { [file]: [b, d] } }), b, d);

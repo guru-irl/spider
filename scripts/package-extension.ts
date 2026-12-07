@@ -1,17 +1,19 @@
 // spider PACKAGE shim, generated from scripts/extension-shim.mjs.
-// spider sqlite-addon-guard:v1
+// spider sqlite-addon-guard:v2
 // Rebuilt files load fresh on /reload; unchanged files reuse their module instance.
 import * as piHost from "@earendil-works/pi-coding-agent";
 import * as piTui from "@earendil-works/pi-tui";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeSync } from "node:fs";
+import { accessSync, closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { constants, runInThisContext } from "node:vm";
 import { isNativeError } from "node:util/types";
+import { setEnvironmentData } from "node:worker_threads";
+const process: NodeJS.Process = createRequire(import.meta.url)("node:process");
 const sqliteAddonName = "better_sqlite3.node";
 type LinuxImage = { major: bigint; minor: bigint; ino: bigint };
 
@@ -36,10 +38,11 @@ function inspectLinuxSqlite(mapsPath: string): LinuxImage | "none" | "unknown" {
   }
 }
 
-function resolveSqliteAddon(bundle: string, platform: string): { path: string; version: string } | undefined {
+function resolveSqliteAddon(bundle: string, platform: string, install?: string) {
   try {
     const requireFromBundle = createRequire(realpathSync(bundle));
     const manifest = realpathSync(requireFromBundle.resolve("better-sqlite3/package.json"));
+    if (install && !containsPath(install, manifest)) return;
     const root = dirname(manifest);
     const pkg = JSON.parse(readFileSync(manifest, "utf8"));
     const wrapper = requireFromBundle.resolve("better-sqlite3");
@@ -59,6 +62,7 @@ function resolveSqliteAddon(bundle: string, platform: string): { path: string; v
     }
     const requireFromDatabase = createRequire(database);
     const bindingsManifest = realpathSync(requireFromDatabase.resolve("bindings/package.json"));
+    if (install && !containsPath(install, bindingsManifest)) return;
     const bindings = JSON.parse(readFileSync(bindingsManifest, "utf8"));
     if (bindings.name !== "bindings" || bindings.version !== "1.5.0"
       || requireFromDatabase.resolve("bindings") !== join(dirname(bindingsManifest), "bindings.js")) return;
@@ -92,7 +96,7 @@ function resolveSqliteAddon(bundle: string, platform: string): { path: string; v
       accessSync(path, fsConstants.R_OK);
       addon = path;
     }
-    if (addon) return { path: addon, version: pkg.version };
+    if (addon) return { path: addon, version: pkg.version as string, manifest, wrapper };
   } catch {
     // Unreadable, ambiguous, or unexpected package layout is not proof of reuse.
   }
@@ -213,6 +217,253 @@ function observeMacSqlite(bundle: string, pi: ExtensionAPI): (() => void) | unde
   }
 }
 
+// The shim and db-core share this wire key and the cloneable proof shape.
+const nativePinKey = "spider.sqlite-native-pin.v1";
+const nativePin = Symbol.for(nativePinKey);
+type FileProof = Readonly<{ path: string; dev: bigint; ino: bigint; sha256: string }>;
+type NativeProofV1 = Readonly<{
+  version: 1; nodeVersion: string; abi: string; platform: string; arch: string;
+  wrapperEntry: string; wrapperVersion: string; wrapperManifest: FileProof; wrapperFiles: readonly FileProof[]; addon: FileProof;
+}>;
+type BoxLaunchPinV1 = Readonly<{ release: string; digest: string; bundle: FileProof; ready: string; url: string; piVersion: string }>;
+type NativeExports = { Database: Function; setErrorConstructor: Function };
+type Selected = Readonly<{ kind: "selected"; proof: NativeProofV1; wrapper: Function; binding: NativeExports; box?: BoxLaunchPinV1 }>;
+type Refused = Readonly<{ kind: "refused"; reason: string; box?: BoxLaunchPinV1 }>;
+const pinHost = process as typeof process & { [nativePin]?: Selected | Refused };
+
+type BoxLayout = { release: string; install: string; digest: string };
+type ShimKind = "STABLE" | "DEV" | "PACKAGE";
+const shimSuffix = " shim, generated from scripts/extension-shim.mjs.";
+const bundleDeclaration = "  const bundle = ";
+const relativeBundle = 'fileURLToPath(new URL("../dist/extension.js", import.meta.url))';
+
+function containsPath(root: string, file: string): boolean {
+  const part = relative(root, file);
+  return !!part && part !== ".." && !part.startsWith(".." + sep) && !isAbsolute(part);
+}
+
+function boxLayout(file: string): BoxLayout | undefined {
+  const release = dirname(dirname(file));
+  const match = /^(\/.+\/spider-releases\/([a-f0-9]{64}))\/node_modules\/@guru-irl\/spider$/.exec(release);
+  if (match && file === join(release, "dist", "extension.js")) return { release, install: match[1], digest: match[2] };
+}
+
+function verifyBoxDirectory(path: string): void {
+  const uid = process.getuid?.();
+  if (uid === undefined || realpathSync(path) !== path) throw new Error("unsafe box release directory");
+  const chain = [path];
+  for (let parent = dirname(path); parent !== chain.at(-1); parent = dirname(parent)) chain.push(parent);
+  let privateAncestor = false;
+  for (const component of chain.reverse()) {
+    const stat = lstatSync(component);
+    if (!stat.isDirectory() || (stat.uid !== uid && stat.uid !== 0) || (!privateAncestor && (stat.mode & 0o022))) {
+      throw new Error("unsafe box release directory");
+    }
+    if (stat.uid === uid && (stat.mode & 0o077) === 0) privateAncestor = true;
+  }
+}
+
+function snapshotFile(path: string, boxMode?: "owned" | "private", limit?: number) {
+  if (realpathSync(path) !== path) throw new Error("file path is not canonical");
+  if (boxMode) verifyBoxDirectory(dirname(path));
+  const fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile() || (limit !== undefined && before.size > BigInt(limit)) ||
+      (boxMode && (before.uid !== BigInt(process.getuid!()) || before.nlink !== 1n ||
+        (boxMode === "private" ? (before.mode & 0o7777n) !== 0o600n : (before.mode & 0o7022n) !== 0n)))) {
+      throw new Error("unsafe SQLite or release file");
+    }
+    let bytes: Buffer;
+    if (limit === undefined) bytes = readFileSync(fd);
+    else {
+      const buffer = Buffer.alloc(Number(before.size) + 1);
+      let used = 0;
+      while (used < buffer.length) {
+        const count = readSync(fd, buffer, used, buffer.length - used, used);
+        if (!count) break;
+        used += count;
+      }
+      bytes = buffer.subarray(0, used);
+    }
+    const after = lstatSync(path, { bigint: true });
+    if (BigInt(bytes.length) !== before.size || !after.isFile() || before.dev !== after.dev || before.ino !== after.ino ||
+      before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
+      throw new Error("file changed while verifying it");
+    }
+    return { proof: Object.freeze({ path, dev: before.dev, ino: before.ino, sha256: createHash("sha256").update(bytes).digest("hex") }),
+      bytes, key: before.mtimeNs.toString() + "-" + before.size.toString() };
+  } finally { closeSync(fd); }
+}
+
+function sameFile(first: FileProof, next: FileProof): boolean {
+  return first.path === next.path && first.sha256 === next.sha256 && first.dev === next.dev && first.ino === next.ino;
+}
+
+function readShimTarget(entry: string, boxMode?: "owned" | "private") {
+  const { bytes, proof } = snapshotFile(entry, boxMode, 64 * 1024);
+  const lines = new TextDecoder("utf-8", { fatal: true }).decode(bytes).split("\n");
+  const kind = (["STABLE", "DEV", "PACKAGE"] as const).find(kind => lines[0] === "// spider " + kind + shimSuffix);
+  const declarations = lines.filter(line => line.startsWith(bundleDeclaration));
+  if (!kind || !/^\/\/ spider sqlite-addon-guard:v(?:[2-9]|[1-9][0-9]+)$/.test(lines[1]) ||
+      declarations.length !== 1 || !declarations[0].endsWith(";")) throw new Error("could not verify the installed Spider shim");
+  const declaration = declarations[0].slice(bundleDeclaration.length, -1);
+  if (kind === "PACKAGE") {
+    if (declaration !== relativeBundle) throw new Error("unexpected packaged Spider bundle declaration");
+    return { kind, file: join(dirname(dirname(entry)), "dist", "extension.js"), proof };
+  }
+  const file: unknown = JSON.parse(declaration);
+  if (typeof file !== "string" || !isAbsolute(file) || resolve(file) !== file || JSON.stringify(file) !== declaration) {
+    throw new Error("unexpected linked Spider bundle declaration");
+  }
+  return { kind, file, proof };
+}
+
+function buildMarker(bytes: Buffer): string {
+  const end = bytes.subarray(0, 4096).indexOf(10);
+  if (end < 0) throw new Error("incomplete Spider build marker");
+  const line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end));
+  const match = /^(?:\/\/ )?(SPIDER_BUILD_ID=(?:unknown|[a-f0-9]{7,40})(?:-dirty)?@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(line);
+  if (!match || new Date(match[2]).toISOString() !== match[2]) throw new Error("invalid Spider build marker");
+  return match[1];
+}
+
+function readBoxBundle(file: string) {
+  const loaded = snapshotFile(file, "owned");
+  const ready = buildMarker(snapshotFile(file + ".ready", "owned", 4096).bytes);
+  if (ready !== buildMarker(loaded.bytes)) throw new Error("Spider bundle and ready stamp disagree");
+  return { bundle: loaded.proof, ready, url: buildUrl(file, loaded.key) };
+}
+
+function buildUrl(file: string, key: string): string {
+  const url = pathToFileURL(file);
+  url.searchParams.set("build", key);
+  return url.href;
+}
+
+function readBoxPublication(file: string, entry: string, kind: ShimKind, layout: BoxLayout, piVersion: string | undefined) {
+  if (!piVersion) throw new Error("could not verify the running Pi version");
+  const expectedEntry = kind === "PACKAGE" ? join(layout.release, "scripts", "package-extension.ts") :
+    join(piHost.getAgentDir(), "extensions", "spider.ts");
+  if (kind === "DEV" || entry !== expectedEntry) throw new Error("unexpected box entry path");
+  const shim = readShimTarget(entry, kind === "PACKAGE" ? "owned" : "private");
+  if (shim.kind !== kind || shim.file !== file) throw new Error("box shim changed during activation");
+  // The staged PACKAGE entry is exercised before the installation is active.
+  const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
+  const pointer = kind === "PACKAGE" ? undefined : snapshotFile(join(root, "roam", "active-release.json"), "private", 4096);
+  if (pointer && JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(pointer.bytes)) !== layout.release) {
+    throw new Error("box shim and active release disagree");
+  }
+  return { shim: shim.proof, pointer: pointer?.proof, pin: Object.freeze({ release: layout.release, digest: layout.digest,
+    ...readBoxBundle(file), piVersion }) };
+}
+
+function sqliteProof(file: string, layout?: BoxLayout): NativeProofV1 {
+  const candidate = resolveSqliteAddon(file, process.platform, layout?.install);
+  if (!candidate) throw new Error("could not resolve a unique SQLite addon and wrapper");
+  const mode = layout ? "owned" : undefined;
+  const manifest = snapshotFile(candidate.manifest, mode);
+  const pkg = JSON.parse(manifest.bytes.toString("utf8"));
+  if (pkg.name !== "better-sqlite3" || pkg.version !== candidate.version) throw new Error("SQLite wrapper changed during resolution");
+  const lib = join(dirname(candidate.manifest), "lib");
+  const entries = readdirSync(lib, { recursive: true, withFileTypes: true });
+  if (entries.some(entry => entry.isSymbolicLink())) throw new Error("unexpected link in the SQLite wrapper");
+  const paths = entries.filter(entry => entry.isFile() && entry.name.endsWith(".js")).map(entry => join(entry.parentPath, entry.name)).sort();
+  if (!paths.includes(candidate.wrapper) || !paths.includes(join(lib, "database.js"))) throw new Error("incomplete SQLite wrapper");
+  return Object.freeze({ version: 1, nodeVersion: process.versions.node, abi: process.versions.modules,
+    platform: process.platform, arch: process.arch, wrapperEntry: candidate.wrapper, wrapperVersion: candidate.version,
+    wrapperManifest: manifest.proof, wrapperFiles: Object.freeze(paths.map(path => snapshotFile(path, mode).proof)),
+    addon: snapshotFile(candidate.path, mode).proof });
+}
+
+function sameNative(first: NativeProofV1, next: NativeProofV1): boolean {
+  return first.nodeVersion === next.nodeVersion && first.abi === next.abi && first.platform === next.platform && first.arch === next.arch &&
+    first.wrapperEntry === next.wrapperEntry && first.wrapperVersion === next.wrapperVersion &&
+    sameFile(first.wrapperManifest, next.wrapperManifest) && sameFile(first.addon, next.addon) &&
+    first.wrapperFiles.length === next.wrapperFiles.length && first.wrapperFiles.every((file, i) => sameFile(file, next.wrapperFiles[i]));
+}
+
+function matchesLinuxImage(image: ReturnType<typeof inspectLinuxSqlite>, { dev, ino }: FileProof): boolean {
+  if (typeof image === "string") return false;
+  // Linux dev_t in struct stat uses split major and minor fields.
+  const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+  const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+  return image.major === major && image.minor === minor && image.ino === ino;
+}
+
+function verifyExports(selected: Selected): void {
+  const cache = createRequire(selected.proof.wrapperEntry).cache;
+  const addon = cache[selected.proof.addon.path], wrapper = cache[selected.proof.wrapperEntry];
+  if (addon?.loaded !== true || addon.filename !== selected.proof.addon.path || addon.exports !== selected.binding ||
+    wrapper?.loaded !== true || wrapper.filename !== selected.proof.wrapperEntry || wrapper.exports !== selected.wrapper) {
+    throw new Error("could not verify cached SQLite exports");
+  }
+}
+
+function loadNativeSelection(proof: NativeProofV1, box?: BoxLaunchPinV1): Selected {
+  const load = createRequire(proof.wrapperEntry);
+  if ([proof.addon, ...proof.wrapperFiles].some(file => load.cache[file.path])) {
+    throw new Error("SQLite dependencies were loaded without a native pin");
+  }
+  const binding = load(proof.addon.path) as NativeExports;
+  const wrapper = load(proof.wrapperEntry) as unknown;
+  if (typeof binding?.Database !== "function" || typeof binding.setErrorConstructor !== "function" || typeof wrapper !== "function") {
+    throw new Error("unexpected SQLite exports");
+  }
+  return Object.freeze({ kind: "selected", proof, wrapper, binding, ...(box && { box }) });
+}
+
+function verifyBoxPin(selected: Selected, mapsPath: string, piVersion: string | undefined): BoxLaunchPinV1 {
+  const box = selected.box!;
+  const file = box.bundle.path;
+  const layout = boxLayout(file);
+  if (!layout || layout.release !== box.release || layout.digest !== box.digest || piVersion !== box.piVersion ||
+      !sameNative(selected.proof, sqliteProof(file, layout)) || !matchesLinuxImage(inspectLinuxSqlite(mapsPath), selected.proof.addon)) {
+    throw new Error("could not verify the pinned Spider release or its SQLite image");
+  }
+  const current = readBoxBundle(file);
+  if (!sameFile(box.bundle, current.bundle) || box.ready !== current.ready || box.url !== current.url) {
+    throw new Error("pinned Spider bundle changed");
+  }
+  verifyExports(selected);
+  return box;
+}
+
+function selectFirstBox(file: string, entry: string, kind: ShimKind, layout: BoxLayout, mapsPath: string, piVersion: string | undefined): Selected {
+  const image = inspectLinuxSqlite(mapsPath);
+  if (image !== "none") throw new Error(image === "unknown" ? "could not verify mapped SQLite images" : "an unpinned SQLite image is already mapped");
+  const first = readBoxPublication(file, entry, kind, layout, piVersion);
+  const selected = loadNativeSelection(sqliteProof(file, layout), first.pin);
+  verifyBoxPin(selected, mapsPath, piVersion);
+  const current = readBoxPublication(file, entry, kind, layout, piVersion);
+  if (!sameFile(first.shim, current.shim) || (first.pointer && (!current.pointer || !sameFile(first.pointer, current.pointer))) ||
+      !sameFile(first.pin.bundle, current.pin.bundle) || first.pin.ready !== current.pin.ready || first.pin.url !== current.pin.url) {
+    throw new Error("box release publication changed during activation");
+  }
+  return selected;
+}
+
+function publishSelection(record: Selected | Refused): void {
+  pinHost[nativePin] = record;
+  setEnvironmentData(nativePinKey, record.kind === "selected" ? record.proof : { kind: record.kind, reason: record.reason });
+}
+
+function refuseActivation(pi: ExtensionAPI, error: unknown, prior: Selected | Refused | undefined): void {
+  const reason = prior?.kind === "refused" ? prior.reason : isNativeError(error) ? error.message : "could not verify SQLite identity";
+  publishSelection(Object.freeze({ kind: "refused", reason, ...(prior?.box && { box: prior.box }) }));
+  process.stderr.write("Spider: SQLite guard refused activation; " + reason + ".\n");
+  let notified = false;
+  pi.on("session_start", (event, ctx) => {
+    if (notified) return;
+    notified = true;
+    const message = event.reason === "startup" && !prior?.box ? "Spider could not verify its database library; see the log." :
+      "Spider update not loaded: " + reason + ".";
+    const notice = message + " Restart Pi to load this Spider release.";
+    if (ctx.hasUI) ctx.ui.notify(notice, "warning");
+    else process.stderr.write(notice + "\n");
+  });
+}
+
 
 function withLoaderWarningSuppressed<T>(fn: () => T): T {
   const original = process.emitWarning;
@@ -263,34 +514,53 @@ if (constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER !== undefined) {
     nativeSetupError = error;
   }
 }
-export default async function spider(pi: ExtensionAPI): Promise<unknown> {
+function declaredBundle(): string {
   const bundle = fileURLToPath(new URL("../dist/extension.js", import.meta.url));
-  if (process.platform === "linux") {
-    const refusal = linuxSqliteRefusal(bundle, "/proc/self/maps");
-    if (refusal) {
-      process.stderr.write("Spider: SQLite guard refused activation; " + refusal + ".\n");
-      let notified = false;
-      pi.on("session_start", (event, ctx) => {
-        if (notified) return;
-        notified = true;
-        const prefix = event.reason === "reload" || event.reason === "resume" ? "Spider update not loaded" : "Spider did not start";
-        const message = prefix + ": " + refusal + ". Restart Pi to load this Spider release.";
-        if (ctx.hasUI) ctx.ui.notify(message, "warning");
-        else process.stderr.write(message + "\n");
-      });
-      return;
+  return bundle;
+}
+
+export default async function spider(pi: ExtensionAPI): Promise<unknown> {
+  const piVersion = typeof piHost.VERSION === "string" ? piHost.VERSION : undefined;
+  const mapsPath = "/proc/self/maps";
+  const prior = pinHost[nativePin];
+  let bundle: string;
+  let pinnedUrl: string | undefined;
+  let finishMacObservation: (() => void) | undefined;
+  try {
+    if (nativePin in pinHost && prior?.kind !== "selected") throw new Error("unverified SQLite selection");
+    if (prior?.box) {
+      const box = verifyBoxPin(prior, mapsPath, piVersion);
+      bundle = box.bundle.path;
+      pinnedUrl = box.url;
+    } else {
+      bundle = declaredBundle();
+      if (process.platform === "linux") {
+        // Do not let a symlink into an archive bypass the box policy.
+        const layout = boxLayout(resolve(bundle)) ?? (isAbsolute(bundle) ? boxLayout(realpathSync(bundle)) : undefined);
+        if (layout) {
+          const selected = selectFirstBox(bundle, fileURLToPath(import.meta.url), "PACKAGE", layout, mapsPath, piVersion);
+          publishSelection(selected);
+          pinnedUrl = selected.box!.url;
+        } else {
+          const refusal = linuxSqliteRefusal(bundle, mapsPath);
+          if (refusal) throw new Error(refusal);
+        }
+      } else if (process.platform === "darwin") finishMacObservation = observeMacSqlite(bundle, pi);
     }
+  } catch (error) {
+    refuseActivation(pi, error, prior);
+    return;
   }
-  const finishMacObservation = process.platform === "darwin" ? observeMacSqlite(bundle, pi) : undefined;
   let mod;
   if (nativeImport) {
-    const stat = statSync(bundle, { bigint: true });
-    const url = pathToFileURL(bundle);
-    url.searchParams.set("build", stat.mtimeNs.toString() + "-" + stat.size.toString());
+    const url = pinnedUrl ?? (() => {
+      const stat = statSync(bundle, { bigint: true });
+      return buildUrl(bundle, stat.mtimeNs.toString() + "-" + stat.size.toString());
+    })();
     try {
       // Node emits the experimental warning synchronously on the first import call.
       // Restore before awaiting so unrelated asynchronous work is never filtered.
-      mod = await withLoaderWarningSuppressed(() => nativeImport!(url.href));
+      mod = await withLoaderWarningSuppressed(() => nativeImport!(url));
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       if (typeof code !== "string" || !loaderErrorCodes.has(code)) throw error;
@@ -315,7 +585,6 @@ export default async function spider(pi: ExtensionAPI): Promise<unknown> {
     SkillInvocationMessageComponent: piHost.SkillInvocationMessageComponent,
     Markdown, Box: piTui.Box, Text: piTui.Text, Spacer, TruncatedText: piTui.TruncatedText,
   } : undefined;
-  const piVersion = typeof piHost.VERSION === "string" ? piHost.VERSION : undefined;
   const built = inputBand && {
     AssistantMessageComponent, ToolExecutionComponent, CustomEditor: piHost.CustomEditor,
     BashExecutionComponent: piHost.BashExecutionComponent, CustomMessageComponent: piHost.CustomMessageComponent,
@@ -330,6 +599,7 @@ export default async function spider(pi: ExtensionAPI): Promise<unknown> {
       return { hideThinking: settings.getHideThinkingBlock(), outputPad: settings.getOutputPad() };
     },
   } : undefined;
+  // The guard:v2 family keeps these activation ports compatible with a pinned bundle.
   const activated = mod.default(pi, { ...(copyButtons ? { copyButtons } : {}), ...(inputBand ? { inputBand } : {}),
     ...(runView ? { runView } : {}), ...(piVersion === undefined ? {} : { piVersion }) });
   if (!finishMacObservation) return activated;

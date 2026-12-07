@@ -33,7 +33,7 @@ import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { describeSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
 import { AuthError, previewPiAuthBytes } from "./auth";
 import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, provisionReservationAbandoned, type ProvisionPreview,
-  SQLITE_SHIM_GUARD_REQUIRED_MESSAGE, type ProvisionFailureReason, type ProvisionResult, type ProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
+  SQLITE_SHIM_GUARD_REQUIRED_MESSAGE, SQLITE_SHIM_PIN_REQUIRED_MESSAGE, type ProvisionFailureReason, type ProvisionResult, type ProvisionSuccessReason, type ProvisionTerminalReceipt } from "./provision-contracts";
 import { isPermissionTighteningCount, MAX_PERMISSION_TIGHTENINGS, isAgentModeRepairs, isAgentModeRefusal } from "./provision-permissions";
 
 declare global {
@@ -854,6 +854,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
     if (result.code === 1 && disposition === "terminal" && result.reason === "consent-refused") reportDeclinedProvision(enrollment, io.err);
     else {
       const message = result.reason === "sqlite-shim-guard-required" ? SQLITE_SHIM_GUARD_REQUIRED_MESSAGE
+        : result.reason === "sqlite-shim-pin-required" ? SQLITE_SHIM_PIN_REQUIRED_MESSAGE
         : isAgentModeRefusal(result.reason)
           ? result.reason.replace(/then reprovision\.$/, `then retry ${enrollment ? "enrollment" : "the upgrade"}.`) : result.reason;
       (result.code === 0 ? io.out : io.err)(`${safe(message)}\n`);

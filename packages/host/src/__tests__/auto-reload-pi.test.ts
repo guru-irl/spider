@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { getEnvironmentData, setEnvironmentData } from "node:worker_threads";
 import { paths } from "@spider/db-core";
 import { pathToFileURL } from "node:url";
 import {
@@ -13,7 +14,6 @@ import { boxReloadFiles, publishFile } from "./fixtures/box-reload.js";
 
 const initial = { sha: "aaaaaaa", dirty: false, builtAt: "2026-01-01T00:00:00.000Z", version: "0.1.0" };
 const updated = { sha: "bbbbbbb", dirty: false, builtAt: "2026-01-02T00:00:00.000Z", version: "0.1.0" };
-const emptySqliteMaps = "01000-02000 r--p 00000000 00:00 0 [heap]\n";
 const reloadBridge = Symbol.for("spider.test.box-reload");
 let root: string;
 let session: AgentSession | undefined;
@@ -186,7 +186,15 @@ it.each(["reload", "startup"] as const)("shows the SQLite refusal notice through
   const box = boxReloadFiles(root, { testSqliteMaps: true });
   const maps = join(root, "sqlite-maps.txt");
   const mappedImage = "01000-02000 r-xp 00000000 08:01 123 /old release/better_sqlite3.node (deleted)\n";
-  publishFile(maps, phase === "reload" ? emptySqliteMaps : "unreadable maps\n");
+  publishFile(maps, "unreadable maps\n");
+  const handoff = "spider.sqlite-native-pin.v1";
+  const key = Symbol.for(handoff);
+  const host = process as typeof process & { [key]?: unknown };
+  const prior = Object.getOwnPropertyDescriptor(host, key), inherited = getEnvironmentData(handoff);
+  onTestFinished(() => {
+    if (prior) Object.defineProperty(host, key, prior); else delete host[key];
+    setEnvironmentData(handoff, inherited);
+  });
   vi.stubEnv("SPIDER_TEST_SQLITE_MAPS", maps);
   const events: string[] = [];
   (globalThis as Record<symbol, unknown>)[reloadBridge] = (event: string) => events.push(event);
@@ -198,7 +206,9 @@ export default pi => {
     parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }) });
 };`);
   box.install("b", "", `(${mark})("candidate evaluated"); export default () => (${mark})("candidate activated");`);
-  box.activate(phase === "reload" ? "a" : "b");
+  box.activate("b");
+  // A legacy runner has no proof. It must not be adopted even if it used the same addon.
+  if (phase === "reload") publishFile(box.shim, `export { default } from ${JSON.stringify(box.bundle("a"))};`);
 
   const provider = fauxProvider({ models: [{ id: "fixture" }], tokensPerSecond: 0 });
   const models = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
@@ -231,12 +241,13 @@ export default pi => {
     publishFile(maps, mappedImage);
     box.activate("b");
     await session.reload();
-    expect(events).toEqual(["shutdown", "Spider update not loaded: candidate would use a different SQLite image. Restart Pi to load this Spider release."]);
+    expect(events).toEqual(["shutdown", "Spider update not loaded: an unpinned SQLite image is already mapped. Restart Pi to load this Spider release."]);
     expect(noticeRunner).not.toBe(oldRunner);
   } else {
-    expect(events).toEqual(["Spider did not start: could not verify mapped SQLite images. Restart Pi to load this Spider release."]);
+    expect(events).toEqual(["Spider could not verify its database library; see the log. Restart Pi to load this Spider release."]);
   }
   expect(noticeRunner).toBe(session.extensionRunner);
+  expect(getEnvironmentData(handoff)).toMatchObject({ kind: "refused" });
   expect(warnings).toEqual(["warning"]);
   expect(errors).toEqual([]);
   expect(loader.getExtensions().errors).toEqual([]);

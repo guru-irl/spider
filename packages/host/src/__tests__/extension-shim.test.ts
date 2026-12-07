@@ -6,9 +6,12 @@ import { createRequire } from "node:module";
 import { runInNewContext, constants as vmConstants } from "node:vm";
 import { isNativeError } from "node:util/types";
 import ts from "typescript";
-import { accessSync, closeSync, constants as fsConstants, copyFileSync, fstatSync, lstatSync, openSync, writeSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, realpathSync, statSync, renameSync, rmSync, symlinkSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { accessSync, closeSync, constants as fsConstants, copyFileSync, fstatSync, lstatSync, openSync, writeSync, mkdirSync, mkdtempSync, readSync, readdirSync, writeFileSync, readFileSync, realpathSync, statSync, renameSync, rmSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, resolve, join, relative, isAbsolute, sep } from "node:path";
+
+import { boxPublication, publishFile } from "./fixtures/box-reload";
+import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
 
 const require = createRequire(import.meta.url);
 const { extensionShim } = require("../../../../scripts/extension-shim.mjs");
@@ -16,12 +19,12 @@ const { extensionShim } = require("../../../../scripts/extension-shim.mjs");
 const emptyMaps = "01000-02000 r--p 00000000 00:00 0 [heap]\n";
 
 function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: boolean; compileError?: Error; importThrows?: boolean; importRejects?: boolean; factoryThrows?: boolean; warnings?: unknown[][]; nativeError?: unknown; nativeImport?: (url: string) => Promise<unknown>; bundle?: string; maps?: string | Error; macReport?: () => { sharedObjects: unknown };
-  logRoot?: string; cache?: NodeJS.Require["cache"]; activated?: () => void } = {}) {
+  logRoot?: string; shim?: string; cache?: NodeJS.Require["cache"]; activated?: () => void } = {}) {
   const forwarded: { receiver: unknown; args: unknown[] }[] = [];
   const original = function(this: unknown, ...args: unknown[]) { forwarded.push({ receiver: this, args }); };
   const warnings: string[] = [];
   const process = { emitWarning: original, platform: options.macReport ? "darwin" : "linux", arch: globalThis.process.arch,
-    env: { SPIDER_GLOBAL_ROOT: options.logRoot }, versions: globalThis.process.versions, stderr: { write: (line: string) => warnings.push(line) },
+    getuid: () => globalThis.process.getuid!(), env: { SPIDER_GLOBAL_ROOT: options.logRoot }, versions: globalThis.process.versions, stderr: { write: (line: string) => warnings.push(line) },
     report: { excludeNetwork: false, getReport: options.macReport } };
   const notices: string[] = [];
   const startContext = { hasUI: true, ui: { notify: (text: string) => notices.push(text) } };
@@ -37,10 +40,14 @@ function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: bo
   };
   const source = ts.transpile(extensionShim(options.bundle ?? "data:text/javascript,export default () => 'fallback'", options.dev), { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })
     .replace(/^import .*;$/gm, "")
+    .replace('const process = createRequire(import.meta.url)("node:process");', "")
+    .replaceAll("import.meta.url", "shimUrl")
     .replace("export default async function spider", "async function spider");
   const context = {
-    process, pi, URL, Buffer, mkdirSync, openSync, fstatSync, closeSync, writeSync, createHash, isNativeError, pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
-    piHost: { AssistantMessageComponent: class AssistantMessageComponent {}, ToolExecutionComponent: class ToolExecutionComponent {}, copyToClipboard: async (_text: string) => {} },
+    process, pi, URL, Buffer, mkdirSync, openSync, fstatSync, closeSync, writeSync, readSync, readdirSync, createHash, isNativeError, fileURLToPath, resolve, pathToFileURL: (path: string) => isAbsolute(path) ? pathToFileURL(path) : new URL(path),
+    shimUrl: options.shim && pathToFileURL(options.shim).href,
+    setEnvironmentData() {},
+    piHost: { getAgentDir: () => dirname(dirname(options.shim!)), ...(options.shim && { VERSION: "1.6.0" }), AssistantMessageComponent: class AssistantMessageComponent {}, ToolExecutionComponent: class ToolExecutionComponent {}, copyToClipboard: async (_text: string) => {} },
     piTui: { Markdown: class Markdown {}, Spacer: class Spacer {} },
     statSync: options.bundle && isAbsolute(options.bundle) ? statSync : () => ({ mtimeNs: 1n, size: 2n }),
     accessSync, fsConstants, lstatSync, createRequire: (filename: string) => {
@@ -48,7 +55,7 @@ function fixture(options: { dev?: boolean; missing?: boolean; compileThrows?: bo
       if (options.cache) localRequire.cache = options.cache;
       return localRequire;
     }, realpathSync, basename, dirname, join, relative, isAbsolute, sep, TextDecoder,
-    readFileSync: (path: string, encoding?: BufferEncoding) => {
+    readFileSync: (path: string | number, encoding?: BufferEncoding) => {
       if (path !== "/proc/self/maps") return encoding ? readFileSync(path, encoding) : readFileSync(path);
       if (options.maps instanceof Error) throw options.maps;
       return Buffer.from(options.maps ?? emptyMaps);
@@ -455,55 +462,110 @@ it("keeps the maps fixture input out of every production shim", () => {
   expect(extensionShim(path, false, { testSqliteMaps: true })).toContain("SPIDER_TEST_SQLITE_MAPS");
 });
 
-const runChild = promisify(execFile);
-describe.skipIf(process.platform !== "linux")("generated shim on the child's real Linux maps", () => {
-  it.each(["first load", "same image", "copied image"] as const)("checks %s before importing the bundle", async scenario => {
+const initial = "SPIDER_BUILD_ID=aaaaaaa@2026-01-01T00:00:00.000Z v0.1.0\n";
+const next = "SPIDER_BUILD_ID=bbbbbbb@2026-01-02T00:00:00.000Z v0.1.0\n";
+
+it.each(["legacy mapped inode", "stale ready stamp", "split pointer"].flatMap(scenario =>
+  ["native", "fallback"].map(route => [scenario, route] as const)))(
+  "refuses first box admission on %s before the %s route", async (scenario, route) => {
     const candidate = addonFixture();
-    const addon = realpathSync(require.resolve("better-sqlite3/build/Release/better_sqlite3.node"));
-    const selected = candidate.addon();
-    if (scenario === "copied image") {
-      copyFileSync(addon, selected);
-      expect(statSync(selected, { bigint: true }).ino).not.toBe(statSync(addon, { bigint: true }).ino);
-    } else {
-      // Resolve the real package and addon without importing the JS wrapper.
-      const deps = join(candidate.logRoot, "node_modules");
-      rmSync(deps, { recursive: true });
-      symlinkSync(resolve("node_modules"), deps, "dir");
-    }
-    const target = scenario === "copied image" ? selected : addon;
-    writeFileSync(candidate.bundle, `import { createRequire } from "node:module";
-const require = createRequire(import.meta.url);
-export default () => typeof require(${JSON.stringify(target)}).Database;
-`);
-    const shim = join(candidate.logRoot, "shim.mjs");
-    // Only stub Pi's host exports; the generated guard, builtins, loader and bundle are real.
-    writeFileSync(shim, ts.transpile(extensionShim(candidate.bundle), { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 })
-      .replace(/^import \* as (piHost|piTui) from .*;$/gm, "const $1 = {};"));
-    const probe = join(candidate.logRoot, "probe.mjs");
-    writeFileSync(probe, `import { createRequire } from "node:module";
-import { readFileSync } from "node:fs";
+    const box = boxPublication(candidate.logRoot);
+    box.install("a", `// ${initial}`, readFileSync(candidate.bundle, "utf8"));
+    const addon = stageSqliteDependencies(dirname(dirname(box.release("a"))));
+    box.activate("a");
+    if (scenario === "stale ready stamp") publishFile(box.ready("a"), next);
+    if (scenario === "split pointer") box.writePointer("b");
+    const f = fixture({ bundle: box.bundle("a"), shim: box.shim, logRoot: box.globalRoot,
+      maps: scenario === "legacy mapped inode" ? mapsRow(addon) : emptyMaps, missing: route === "fallback",
+      nativeImport: url => import(/* @vite-ignore */ url) });
+    expect(await f.context.load()).toBeUndefined();
+    f.start();
+    expect(f.notices).toHaveLength(1);
+    expect(candidate.effects()).toEqual([]);
+  },
+);
+
+const runChild = promisify(execFile);
+describe.skipIf(process.platform !== "linux")("generated box shim on the child's real Linux maps", () => {
+  it.each(["first and same release", "unpinned same inode", "unpinned copied inode", "missing A", "changed A", "changed Pi version"] as const)(
+    "checks %s before importing the bundle", async scenario => {
+      const scratch = resolve(".spider/scratch");
+      mkdirSync(scratch, { recursive: true });
+      const root = realpathSync(mkdtempSync(join(scratch, "box-shim-")));
+      const controller = new AbortController();
+      let closed: Promise<void> | undefined;
+      onTestFinished(async () => {
+        controller.abort();
+        try { await closed; } finally { rmSync(root, { recursive: true, force: true }); }
+      });
+      const box = boxPublication(root);
+      const effects = join(root, "effects");
+      const bundle = (id: string) => `import {appendFileSync} from "node:fs";
+const mark = phase => appendFileSync(${JSON.stringify(effects)}, phase + " ${id}\\n");
+mark("module");
+export default () => { mark("factory"); return "${id}"; };`;
+      box.install("a", `// ${initial}`, bundle("A"));
+      box.install("b", `// ${next}`, bundle("B"));
+      const [addonA, addonB] = (["a", "b"] as const).map(id => {
+        publishFile(join(box.release(id), "package.json"), '{"type":"module"}');
+        return stageSqliteDependencies(dirname(dirname(box.release(id))));
+      });
+      expect(statSync(addonA, { bigint: true }).ino).not.toBe(statSync(addonB, { bigint: true }).ino);
+      const compile = (file: string, fallback: boolean, version: string) => ts.transpile(extensionShim(file), {
+        module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022,
+      }).replace(/^import \* as piHost from .*;$/m, `const piHost = { getAgentDir: () => ${JSON.stringify(box.agentDir)}, VERSION: ${JSON.stringify(version)} };`)
+        .replace(/^import \* as piTui from .*;$/m, "const piTui = {};")
+        .replace("if (constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER !== undefined)", fallback ? "if (false)" : "if (constants?.USE_MAIN_CONTEXT_DEFAULT_LOADER !== undefined)");
+      publishFile(box.shim, compile(box.bundle("a"), false, "1.6.0"));
+      const nextShim = join(root, "next.ts");
+      publishFile(nextShim, compile(box.bundle("b"), scenario === "changed A", scenario === "changed Pi version" ? "1.7.0" : "1.6.0"));
+      box.writePointer("a");
+      const probe = join(root, "probe.mjs");
+      publishFile(probe, `import { createRequire } from "node:module";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { getEnvironmentData } from "node:worker_threads";
 import assert from "node:assert/strict";
-import activate from "./shim.mjs";
-const [scenario, addon] = process.argv.slice(2);
-const mapped = () => readFileSync("/proc/self/maps", "utf8").includes("/better_sqlite3.node");
-assert.equal(mapped(), false);
-if (scenario !== "first load") {
-  assert.equal(typeof createRequire(import.meta.url)(addon).Database, "function");
-  assert.equal(mapped(), true);
+const { scenario, addonA, addonB, effects, shim, nextShim, pointer, releaseB, fileA } = JSON.parse(process.argv[2]);
+const key = Symbol.for("spider.sqlite-native-pin.v1"), load = async query => (await import(pathToFileURL(shim).href + query)).default({ on() {} });
+assert.equal(readFileSync("/proc/self/maps", "utf8").includes("/better_sqlite3.node"), false);
+if (scenario.startsWith("unpinned")) {
+  const file = scenario === "unpinned same inode" ? addonA : addonB;
+  assert.equal(typeof createRequire(import.meta.url)(file).Database, "function");
+  assert.equal(await load("?first"), undefined);
+  assert.equal(process[key].box, undefined);
+  assert.equal(getEnvironmentData(Symbol.keyFor(key)).kind, "refused");
+  assert.throws(() => readFileSync(effects), { code: "ENOENT" });
+} else {
+  assert.equal(await load("?first"), "A");
+  const pin = process[key].box;
+  assert.equal(pin.bundle.path, fileA);
+  assert.ok(getEnvironmentData(Symbol.keyFor(key)).addon.path === addonA);
+  if (scenario === "first and same release") {
+    assert.equal(await load("?rebind"), "A");
+    assert.equal(process[key].box, pin);
+    assert.equal(readFileSync(effects, "utf8"), "module A\\nfactory A\\nfactory A\\n");
+  } else {
+    writeFileSync(pointer + ".next", JSON.stringify(releaseB), { mode: 0o600 });
+    renameSync(nextShim, shim);
+    renameSync(pointer + ".next", pointer);
+    if (scenario === "missing A") unlinkSync(fileA);
+    if (scenario === "changed A") {
+      writeFileSync(fileA + ".next", '// changed'), renameSync(fileA + ".next", fileA);
+    }
+    assert.equal(await load("?rebind"), undefined);
+    assert.equal(getEnvironmentData(Symbol.keyFor(key)).kind, "refused");
+    assert.equal(process[key].box, pin);
+    assert.equal(readFileSync(effects, "utf8"), "module A\\nfactory A\\n");
+  }
 }
-const result = await activate({ on() {} });
-assert.equal(mapped(), true);
-console.log(result === undefined ? "refused" : result);
 `);
-    const controller = new AbortController();
-    const result = runChild(process.execPath, [probe, scenario, addon], {
-      env: { HOME: candidate.logRoot }, signal: controller.signal,
-    });
-    const closed = new Promise<void>(resolve => result.child.once("close", () => resolve()));
-    onTestFinished(async () => { controller.abort(); await closed; });
-    const { stdout, stderr } = await result;
-    expect(stdout.trim()).toBe(scenario === "copied image" ? "refused" : "function");
-    if (scenario === "copied image") expect(stderr).toContain("candidate would use a different SQLite image");
-    else expect(stderr).toBe("");
-  });
+      const promise = runChild(process.execPath, [probe, JSON.stringify({ scenario, addonA, addonB, effects, shim: box.shim,
+        nextShim, pointer: box.pointer, releaseB: box.release("b"), fileA: box.bundle("a") })], {
+        cwd: root, env: { HOME: root, SPIDER_GLOBAL_ROOT: box.globalRoot }, signal: controller.signal,
+      });
+      closed = new Promise<void>(resolve => promise.child.once("close", () => resolve()));
+      await promise;
+    },
+  );
 });

@@ -59,7 +59,7 @@ const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-r
     "invalid-request", "invalid-staging-name", "unsafe-path", "unsafe-staging", "invalid-chunk", "invalid-chunks",
     "chunk-mismatch", "too-large", "command-failed", "unsafe-context", "machine-mismatch", "invalid-limits", "invalid-file",
     "invalid-release", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch",
-    "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "sqlite-shim-guard-required", TARGET_SETUP_LOAD_FAILED, "unknown-provision-action", "provision-failed",
+    "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "sqlite-shim-guard-required", "sqlite-shim-pin-required", TARGET_SETUP_LOAD_FAILED, "unknown-provision-action", "provision-failed",
     "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth", "provider-unavailable",
     "unsupported-credential-command", "invalid-release-request", "invalid-release-receipt", "release-arguments-changed",
@@ -1104,6 +1104,7 @@ async function run(): Promise<unknown> {
     const marker = checkedShim.split("\n", 2)[1] ?? "";
     const version = marker.slice(prefix.length);
     if (!marker.startsWith(prefix) || !/^[1-9]/.test(version) || /[^0-9]/.test(version)) bad("sqlite-shim-guard-required");
+    if (version === "1") bad("sqlite-shim-pin-required");
     const switchover = await import(pathToFileURL(join(release, "scripts", "intercom-switchover.mjs")).href);
     const activeFile = join(roam, "active-release.json"), extensionDir = join(agentDir, "extensions"), shim = join(extensionDir, "spider.ts");
     ensurePrivate(home, extensionDir, false, true);

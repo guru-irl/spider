@@ -7,6 +7,7 @@ import { PACKED_ENTRIES, verifyPackedRoot } from "../../../herdr/e2e/harness/pac
 import { RELEASE_ENTRIES } from "../../../roam/src/release-request.js";
 import { pathToFileURL } from "node:url";
 import { paths } from "@spider/db-core";
+import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
 
 const require = createRequire(import.meta.url);
 const { extensionShim } = require("../../../../scripts/extension-shim.mjs");
@@ -37,15 +38,20 @@ it("validates staged packages and exposes the pi-facing bridge separately from t
   expect(packed.extensionEntry).toBe(join(dir, "scripts/package-extension.ts"));
 });
 
-it.each(["package", "linked"])("passes pi's actual bundled classes through the %s entry", kind => {
+it.each(["package", "linked", "staged package"])("passes pi's actual bundled classes through the %s entry", kind => {
   mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(root, "case-")); dirs.push(dir);
-  mkdirSync(join(dir, "scripts")); mkdirSync(join(dir, "dist"));
-  const bundle = join(dir, "dist/extension.js");
-  writeFileSync(join(dir, "package.json"), '{"type":"module"}');
-  writeFileSync(bundle, "export default (_pi, ports) => ports;\n");
-  const entry = join(dir, "scripts/entry.ts");
-  writeFileSync(entry, kind === "package" ? readFileSync(resolve("scripts/package-extension.ts"), "utf8") : extensionShim(bundle));
+  const install = kind === "staged package" ? join(dir, "spider-releases", "a".repeat(64)) : dir;
+  const pkg = kind === "staged package" ? join(install, "node_modules", "@guru-irl", "spider") : dir;
+  mkdirSync(join(pkg, "scripts"), { recursive: true }); mkdirSync(join(pkg, "dist"));
+  const bundle = join(pkg, "dist/extension.js");
+  const banner = "SPIDER_BUILD_ID=aaaaaaa@2026-01-01T00:00:00.000Z v0.1.0\n";
+  writeFileSync(join(pkg, "package.json"), '{"type":"module"}');
+  writeFileSync(bundle, `// ${banner}export default (_pi, ports) => ports;\n`);
+  writeFileSync(`${bundle}.ready`, banner);
+  stageSqliteDependencies(join(install, "node_modules"));
+  const entry = join(pkg, "scripts", kind === "linked" ? "entry.ts" : "package-extension.ts");
+  writeFileSync(entry, kind === "linked" ? extensionShim(bundle) : readFileSync(resolve("scripts/package-extension.ts"), "utf8"));
   const chunks = resolve("node_modules/@earendil-works/pi-coding-agent/dist/bundle/chunks");
   const one = (prefix: string) => {
     const found = readdirSync(chunks).filter(name => name.startsWith(prefix) && name.endsWith(".js"));
@@ -60,6 +66,10 @@ it.each(["package", "linked"])("passes pi's actual bundled classes through the %
     const load = createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tryNative: false });
     const factory = await load.import(${JSON.stringify(entry)}, { default: true });
     const result = await factory({ on: () => () => {} });
+    if (${kind === "staged package"} && process.platform === 'linux') {
+      const pin = process[Symbol.for('spider.sqlite-native-pin.v1')]?.box;
+      if (pin?.release !== ${JSON.stringify(pkg)} || pin?.digest !== 'a'.repeat(64)) throw new Error('staged package was not pinned');
+    }
     const pi = VIRTUAL_MODULES['@earendil-works/pi-coding-agent'];
     const tui = VIRTUAL_MODULES['@earendil-works/pi-tui'];
     if (result?.copyButtons?.host?.AssistantMessageComponent !== pi.AssistantMessageComponent ||
@@ -83,5 +93,5 @@ it.each(["package", "linked"])("passes pi's actual bundled classes through the %
   `;
   const probe = join(dir, "probe.mjs");
   writeFileSync(probe, script);
-  expect(() => execFileSync(process.execPath, [probe], { stdio: "pipe" })).not.toThrow();
+  expect(() => execFileSync(process.execPath, [probe], { cwd: dir, stdio: "pipe", env: { HOME: dir, PI_CODING_AGENT_DIR: join(dir, "agent"), SPIDER_GLOBAL_ROOT: join(dir, "global") } })).not.toThrow();
 });

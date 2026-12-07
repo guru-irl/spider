@@ -19,6 +19,7 @@ import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { startTestBroker, stopTestBroker } from "@spider/intercom/test-support";
 import * as adapterModule from "../provision-adapter";
 import { UnsupportedProvisioningNodeError } from "../provision-remote-script";
+import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
 
 const roots: string[] = [];
 type Factory = (input: unknown) => {
@@ -2180,6 +2181,8 @@ describe("real pi loader", () => {
     symlinkSync(join(moduleRoot, "bundle", "cli.js"), f.peer.pi); symlinkSync(join(moduleRoot, "index.js"), sdk);
     // Use the production bundle built by prepare, just like the compiled broker test.
     copyFileSync(join(process.cwd(), "dist", "extension.js"), join(f.releaseRoot, "dist", "extension.js"));
+    copyFileSync(join(process.cwd(), "dist", "extension.js.ready"), join(f.releaseRoot, "dist", "extension.js.ready"));
+    stageSqliteDependencies(join(f.releaseRoot, "node_modules"));
     mkdirSync(join(f.releaseRoot, "scripts"), { recursive: true });
     copyFileSync(join(process.cwd(), "scripts", "package-extension.ts"), join(f.releaseRoot, "scripts", "package-extension.ts"));
     const verified = await create!(f.options).verifyPeer();
@@ -2224,7 +2227,7 @@ it("activates Spider's own extension after installing filtered settings", async 
   expect(readFileSync(join(extensionDir, "keep.ts"), "utf8")).toBe("existing extension");
 }, 5000);
 
-it.each(["no marker", "marker substring only", "version zero", "no generator", "broken generator", "future version"] as const)(
+it.each(["no marker", "marker substring only", "version zero", "no generator", "broken generator", "refuses a v1 rollback target after enabling pins", "pin-aware version", "future version"] as const)(
   "checks the guard before switching releases: %s", async scenario => {
     const f = fixture(), adapter = create!(f.options);
     const extensionDir = join(f.agentDir, "extensions"), scripts = join(f.releaseRoot, "scripts");
@@ -2238,13 +2241,15 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
     copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
     const prior = [
       [join(f.agentDir, "settings.json"), '{ "packages": ["npm:pi-intercom"] }\n'],
-      [join(extensionDir, "spider.ts"), "// Prior shim\n"],
+      [join(extensionDir, "spider.ts"), "// Prior shim\n// spider sqlite-addon-guard:v2\n"],
       [join(f.globalRoot, "roam", "active-release.json"), JSON.stringify(join(f.npmPrefix, "current"))],
     ] as const;
     for (const [file, bytes] of prior) writeFileSync(file, bytes, { mode: 0o600 });
     const marker = {
       "no marker": "// unguarded fixture", "marker substring only": "// copy of // spider sqlite-addon-guard:v1",
-      "version zero": "// spider sqlite-addon-guard:v0", "no generator": "", "broken generator": "", "future version": "// spider sqlite-addon-guard:v20",
+      "version zero": "// spider sqlite-addon-guard:v0", "no generator": "", "broken generator": "",
+      "refuses a v1 rollback target after enabling pins": "// spider sqlite-addon-guard:v1",
+      "pin-aware version": "// spider sqlite-addon-guard:v2", "future version": "// spider sqlite-addon-guard:v20",
     }[scenario];
     const source = `// spider STABLE shim, generated from scripts/extension-shim.mjs.\n${marker}\nexport default () => {};\n`;
     writeFileSync(join(scripts, "extension-shim.mjs"), scenario === "no generator" ? "export {};" : scenario === "broken generator" ? "export function" : `
@@ -2253,7 +2258,7 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
         if (++calls !== 1 || bundle !== ${JSON.stringify(bundle)}) throw Error("Unexpected shim generation");
         return ${JSON.stringify(source)};
       }`, { mode: 0o600 });
-    if (scenario === "future version") {
+    if (scenario === "pin-aware version" || scenario === "future version") {
       await expect(adapter.switchover(f.peer, "op-1")).resolves.toMatchObject({ status: "migration-pending" });
       expect(readFileSync(prior[1][0], "utf8")).toBe(source);
       expect(JSON.parse(readFileSync(prior[2][0], "utf8"))).toBe(f.releaseRoot);
@@ -2261,7 +2266,9 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
       const setupError = scenario === "no generator" ? "TypeError" : scenario === "broken generator" ? "SyntaxError" : undefined;
       await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject(setupError
         ? { code: "target-setup-load-failed", message: `Could not load the target release's setup code (${setupError}).` }
-        : { code: "sqlite-shim-guard-required", message: "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release" });
+        : scenario === "refuses a v1 rollback target after enabling pins"
+          ? { code: "sqlite-shim-pin-required", message: "The target release cannot keep live Spider release pins. Choose a pin-aware release." }
+          : { code: "sqlite-shim-guard-required", message: "sqlite-shim-guard-required: the target release predates the SQLite guard; switch to a guarded release" });
       for (const [file, bytes] of prior) expect(readFileSync(file)).toEqual(Buffer.from(bytes));
       expect(existsSync(join(f.globalRoot, "roam", "switchover-op-1.json"))).toBe(false);
       expect(readdirSync(extensionDir)).toEqual(["spider.ts"]);
@@ -2281,9 +2288,28 @@ it("uses the existing switchover transaction and retains old package files", asy
   const legacy = join(f.agentDir, "npm", "node_modules", "pi-intercom"); mkdirSync(legacy, { recursive: true, mode: 0o700 });
   const old = join(legacy, "index.ts"); writeFileSync(old, "legacy client", { mode: 0o600 });
   writeFileSync(join(f.agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-intercom", "npm:other"] }), { mode: 0o600 });
+  const prefixA = join(f.npmPrefix, "spider-releases", "a".repeat(64));
+  const releaseA = join(prefixA, "node_modules", "@guru-irl", "spider");
+  const sentinels = [join(releaseA, "dist", "extension.js"), join(releaseA, "dist", "extension.js.ready"),
+    join(releaseA, "dist", "usage-worker.js"), join(prefixA, "node_modules", "better-sqlite3", "lib", "index.js"),
+    join(prefixA, "node_modules", "better-sqlite3", "build", "Release", "better_sqlite3.node")];
+  const originals = sentinels.map((file, index) => {
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const text = `retained file ${index}`;
+    writeFileSync(file, text, { mode: 0o600 });
+    const { dev, ino } = lstatSync(file, { bigint: true });
+    return { dev, ino, text };
+  });
+  const active = join(f.globalRoot, "roam", "active-release.json");
+  writeFileSync(active, JSON.stringify(releaseA), { mode: 0o600 });
   const receipt = await adapter.switchover(f.peer, "op-1");
   expect(receipt.status).toBe("migration-pending");
   expect(JSON.parse(readFileSync(join(f.agentDir, "settings.json"), "utf8"))).toEqual({ packages: ["npm:other"] });
+  expect(JSON.parse(readFileSync(active, "utf8"))).toBe(f.releaseRoot);
+  expect(sentinels.map(file => {
+    const { dev, ino } = lstatSync(file, { bigint: true });
+    return { dev, ino, text: readFileSync(file, "utf8") };
+  })).toEqual(originals);
   expect(readFileSync(old, "utf8")).toBe("legacy client");
   expect(existsSync(join(f.agentDir, "extensions", "spider.ts"))).toBe(true);
 }, 5000);

@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { join, posix } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it, onTestFinished } from 'vitest';
 import { pChecks as checks } from './fixtures/release-p-kit.js';
 import type { EndpointEvidence, FleetPin, MachineReceipt, PostInstall, Preflight, TarMember } from './fixtures/release-p-kit.js';
 import { fleetFixture, hash, installedFixture, machineFixture, MiB, oChecks, oldMarker, preflightFixture, sealPaneFixture, tarFixture } from './fixtures/release-p-kit-data.js';
@@ -61,7 +67,7 @@ const postInstallHolds: [string, (proof: PostInstall) => void, string][] = [
   ['the previous pushed package drops an entry from both observations and the receipt', proof => {
     for (const side of ['before', 'after'] as const) {
       const view = proof.endpoint[side]!;
-      const entry = `packages/${view.previousPackage!.digest}/dist/herdr/viewer-pi.mjs`;
+      const entry = posix.join('packages', view.previousPackage!.digest, 'dist', 'herdr', 'viewer-pi.mjs');
       view.artifacts = view.artifacts.filter(([name]) => name !== entry);
       sealPaneFixture(view);
       proof.endpoint.receipt[side] = { ...view.snapshot };
@@ -90,7 +96,9 @@ const postInstallHolds: [string, (proof: PostInstall) => void, string][] = [
   ['the package publication receipt names different installed files', proof => {
     proof.build.publication!.filesSha256 = hash('other file set');
   }, 'publication-unproved'],
-  ['the selected CLI resolves to an older release', proof => { proof.build.selectedCli = '/fixture/old/dist/roam/cli.mjs'; }, 'installed-build-unproved'],
+  ['the selected CLI resolves to an older release', proof => {
+    proof.build.selectedCli = posix.join('/fixture/old', 'dist', 'roam', 'cli.mjs');
+  }, 'installed-build-unproved'],
 ];
 
 describe('final install proof', () => {
@@ -171,6 +179,69 @@ it('pins the O journal refusal separately for size and ordinary-write drift', ()
   expect(oChecks.install(machine, proof)).toBeNull();
   proof.journal.after.ordinaryWrites++;
   expect(oChecks.install(machine, proof)).toBe('old-journal-refused');
+});
+
+const backupWorker = fileURLToPath(new URL('./fixtures/release-p-sqlite-backup.py', import.meta.url));
+const sqliteOutputs = [['catalog', 'spider.sqlite'], ['usage', 'usage.sqlite'],
+  ['journal', 'roam-journal.sqlite'], ['worktree', 'linked-worktree.sqlite']] as const;
+
+function backupFixture(control: 'online' | 'wrong-store' | 'unsafe-source' | 'unsafe-tar') {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'backup-fixture-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const child = spawnSync('/usr/bin/python3', ['-I', backupWorker, control], {
+    cwd: root, env: { PATH: '/usr/bin:/bin', HOME: root }, encoding: 'utf8',
+  });
+  if (child.error) throw child.error;
+  return { root, backups: join(root, 'backups'), child };
+}
+
+function privateFile(file: string) {
+  const info = lstatSync(file);
+  expect(info.isFile()).toBe(true);
+  expect({ mode: info.mode & 0o7777, uid: info.uid, links: info.nlink }).toEqual({ mode: 0o600, uid: process.getuid!(), links: 1 });
+  const bytes = readFileSync(file); // Only finished fixture outputs, never the source or sidecars.
+  expect(info.size).toBe(bytes.length);
+  return { file: posix.basename(file), mode: 0o600, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+describe('SQLite-only backup', () => {
+  it('publishes individual store-bound snapshots with committed WAL content and a separate metadata archive', () => {
+    const { backups, child } = backupFixture('online');
+    expect(child.status, child.stderr).toBe(0);
+    expect(readdirSync(backups)).toEqual(['fixture-install']);
+    const completed = join(backups, 'fixture-install');
+    expect(readdirSync(completed).sort()).toEqual(['metadata.tar', 'receipt.json', ...sqliteOutputs.map(([, file]) => file)].sort());
+    expect(lstatSync(completed).mode & 0o7777).toBe(0o700);
+
+    const expected = { version: 1, kind: 'sqlite-online-backup', machineId: '00000000-0000-4000-8000-000000000002', operationId: 'fixture-install' };
+    const stores = sqliteOutputs.map(([key, file]) => {
+      const path = join(completed, file);
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        expect(db.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+        expect(db.prepare('SELECT * FROM binding').all()).toEqual([{ machine: expected.machineId, store: key, stream: `stream-${key}` }]);
+        expect(db.prepare('SELECT value FROM facts').all()).toEqual([{ value: `committed-in-wal:${key}` }]);
+      } finally { db.close(); }
+      return { storeKey: key, streamId: `stream-${key}`, quickCheck: 'ok', ...privateFile(path) };
+    });
+    const archive = privateFile(join(completed, 'metadata.tar'));
+    const members = execFileSync('/usr/bin/tar', ['-tf', join(completed, archive.file)], {
+      cwd: completed, env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8',
+    }).trimEnd().split('\n');
+    expect(members).toEqual(['global/roam/active-release.json', 'global/roam/move-policy.sha256']);
+    const receiptFile = join(completed, 'receipt.json');
+    privateFile(receiptFile);
+    expect(JSON.parse(readFileSync(receiptFile, 'utf8'))).toEqual({ ...expected, stores, metadata: { ...archive, members } });
+  });
+
+  it.each([['wrong-store', 'backup-store-unproved'], ['unsafe-source', 'backup-source-unproved'],
+    ['unsafe-tar', 'tar-database-member']] as const)('holds %s without publishing a completed operation', (control, reason) => {
+    const { backups, child } = backupFixture(control);
+    expect(child.status, child.stderr).toBe(1);
+    expect(child.stderr.trim()).toBe(`HOLD (fixture only): ${reason}`);
+    expect(existsSync(join(backups, 'fixture-install'))).toBe(false);
+    if (control !== 'unsafe-tar') expect(existsSync(backups)).toBe(false);
+  });
 });
 
 it('pins the O archive filter: exempt content stays in global but store and staging subtrees are excluded', () => {

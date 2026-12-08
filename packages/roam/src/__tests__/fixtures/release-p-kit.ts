@@ -151,8 +151,9 @@ const sha256 = /^[0-9a-f]{64}$/;
 const gitSha = /^[0-9a-f]{40}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const diskFloor = 60 * 1024 ** 3;
-const panePackageFiles = ['package.json', 'dist/herdr/pane-endpoint.mjs', 'dist/herdr/viewer.mjs',
-  'dist/herdr/viewer-pi.mjs', 'dist/herdr/remote-runtime.mjs'];
+const paneEntry = (filename: string) => posix.join('dist', 'herdr', filename);
+const paneEndpoint = paneEntry('pane-endpoint.mjs');
+const panePackageFiles = ['package.json', paneEndpoint, ...['viewer.mjs', 'viewer-pi.mjs', 'remote-runtime.mjs'].map(paneEntry)];
 
 function opaque(value: string): boolean {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value);
@@ -225,7 +226,7 @@ export function verifyInstalled(pin: MachinePin, proof: InstalledBuild): string 
   const build = verifyCandidate(pin, proof);
   if (build) return build;
   if (!absolute(pin.releaseRoot) || proof.activeRoot !== pin.releaseRoot ||
-      proof.selectedCli !== `${pin.releaseRoot}/dist/roam/cli.mjs`) return 'installed-build-unproved';
+      proof.selectedCli !== posix.join(pin.releaseRoot, 'dist', 'roam', 'cli.mjs')) return 'installed-build-unproved';
   const { archiveSha256: sha, marker, bundleSha256, filesSha256 } = pin.build;
   const publication: Publication | null = pin.role === 'box' ? { version: 1, sha256: sha, marker, bundleSha256, filesSha256 } : null;
   return isDeepStrictEqual(proof.publication, publication) ? null : 'publication-unproved';
@@ -248,7 +249,7 @@ export function verifyEndpointBaseline(pin: MachinePin, view: PaneObservation | 
   function keepPackage(pkg: PushedPackage, endpointDigest: string | null): boolean {
     if (!sha256.test(pkg.digest) || pkg.root !== `${packages}/${pkg.digest}`) return false;
     for (const file of panePackageFiles) {
-      expected.set(`packages/${pkg.digest}/${file}`, file === 'dist/herdr/pane-endpoint.mjs' ? endpointDigest : null);
+      expected.set(`packages/${pkg.digest}/${file}`, file === paneEndpoint ? endpointDigest : null);
     }
     return true;
   }

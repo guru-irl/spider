@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
 import type {
   Artifact, EndpointEvidence, FleetPin, KitChecks, MachinePin, MachineReceipt, PaneObservation, PostInstall, Preflight, TarMember,
 } from './release-p-kit.js';
@@ -40,10 +41,8 @@ export function machineFixture(index: number): MachinePin {
   };
 }
 
-const paneFiles = [
-  'package.json', 'dist/herdr/pane-endpoint.mjs', 'dist/herdr/viewer.mjs',
-  'dist/herdr/viewer-pi.mjs', 'dist/herdr/remote-runtime.mjs',
-];
+const paneFiles = ['package.json', ...['pane-endpoint.mjs', 'viewer.mjs', 'viewer-pi.mjs', 'remote-runtime.mjs']
+  .map(filename => posix.join('dist', 'herdr', filename))];
 
 function paneArtifacts(pin: MachinePin, name: string): {
   digest: string; file: string; package: { root: string; digest: string }; artifacts: Artifact[];
@@ -118,7 +117,7 @@ export function installedFixture(pin: MachinePin, shape?: 'advanced' | 'pushed' 
   const { archiveSha256: sha256, marker, bundleSha256, filesSha256 } = pin.build;
   return {
     build: {
-      ...pin.build, activeRoot: pin.releaseRoot, selectedCli: `${pin.releaseRoot}/dist/roam/cli.mjs`,
+      ...pin.build, activeRoot: pin.releaseRoot, selectedCli: posix.join(pin.releaseRoot, 'dist', 'roam', 'cli.mjs'),
       publication: pin.role === 'box' ? { version: 1, sha256, marker, bundleSha256, filesSha256 } : null,
     },
     endpoint: paneEvidence(pin, shape),

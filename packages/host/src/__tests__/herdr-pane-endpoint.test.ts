@@ -17,7 +17,9 @@ import { createProcessPresence } from '../../../herdr/src/sessions/presence.js';
 import { createTerminalRegistry, writePrivateJson } from '../../../herdr/src/sessions/registry.js';
 import { withHcOperation } from '../../../herdr/src/client/operation.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
-import type { CoreIdentity, Owner, SessionFeed } from '../../../herdr/src/contracts.js';
+import type { CoreIdentity, HcClient, Owner, SessionFeed } from '../../../herdr/src/contracts.js';
+import { parseHerdrConfig } from '../../../herdr/src/config.js';
+import { createPaneSourceEffects } from '../herdr/pane-source.js';
 import type { PaneTerminalFacts } from '../../../herdr/src/panes/types.js';
 import { createSourcePaneFolderPorts, handleRemotePaneRequest, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../herdr/pane-endpoint.js';
 import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation } from '../herdr/pane-installation.js';
@@ -86,6 +88,118 @@ test('bulk discovery rechecks the surviving processes after reading their feeds'
     afterFeed ? { kind: 'absent' as const } : { kind: 'live' as const, startIdentity: presence.startIdentity }]));
   const p = { ...source(), probeMany, async readFeed() { afterFeed = true; return feed; } };
   expect(await readPaneSourceInventory(null, p)).toMatchObject({ complete: false, rows: [] });
+});
+// Wire the real source effects to the inventory, as the production endpoint does.
+function consoleInventory(options: { changedFinal?: boolean; staleValidation?: boolean; configured?: boolean; failDiscovery?: boolean } = {}) {
+  const owners = Array.from({ length: 7 }, (_, i) => ({
+    ...owner, sessionId: `session-${i + 1}` as Owner['sessionId'], sessionFile: `/home/example/session-${i + 1}.jsonl`,
+    terminal: { ...owner.terminal, terminalId: `t${i + 1}` as Owner['terminal']['terminalId'], address: `t${i + 1}` as Owner['terminal']['address'] },
+  }));
+  const records = owners.map((item, i) => ({ ...presence, pid: i + 1, sessionId: item.sessionId, sessionFile: item.sessionFile, hcAddress: item.terminal.address }));
+  const mappings = owners.map(item => ({ version: 1 as const, owner: item, recordedAt: 1, coreStartedAt: 1, environment: { agentDirectory: '/home/example', extensionArguments: [] } }));
+  const feedReads = new Map<string, number>();
+  const readFeed = vi.fn(async (id: Owner['sessionId']) => {
+    const item = owners.find(value => value.sessionId === id)!;
+    const count = (feedReads.get(id) ?? 0) + 1; feedReads.set(id, count);
+    if (options.failDiscovery && count === 4) throw new Error('console feed unavailable');
+    return { ...feed, sessionId: id, owner: item, generation: options.staleValidation && count === 3 ? 'changed-generation' as Owner['generation'] : item.generation, runs: { ...feed.runs, rows: [] } };
+  });
+  const readTerminal = vi.fn(async (item: Owner) => ({ ...facts, terminal: { ...facts.terminal, address: item.terminal.address } }));
+  const probe = vi.fn(async () => ({ kind: 'live' as const, startIdentity: presence.startIdentity }));
+  let batches = 0;
+  const probeMany: NonNullable<PaneSourceInventoryPorts['probeMany']> = vi.fn(async (pids: readonly number[]) => {
+    batches++;
+    return new Map(pids.map(pid => [pid, { kind: 'live' as const, startIdentity: options.changedFinal && batches > 1 ? 'reused-pid' : presence.startIdentity }]));
+  });
+  const p: PaneSourceInventoryPorts = { ...source(), listPresence: async () => records, listMappings: async () => mappings, readFeed, readTerminal, probe, probeMany };
+  const config = parseHerdrConfig({ mode: 'core-only', core: { binary: '/owned/hc', config: '/owned/core.toml' }, globalRoot: '/owned', agentDirectory: '/owned/agent', shellRc: '/owned/shellrc', machines: options.configured ? [{ name: 'machine-x.invalid', paneSource: true, runtime: { directory: '/owned/runtime', commands: {} } }] : [] });
+  const machines = vi.fn(async () => []);
+  const hc = { machines } as unknown as HcClient;
+  const effects = createPaneSourceEffects({ config, hc, source: p, resolveOwner: (id, generation) => resolvePaneSourceOwner(id, generation, p), packageRoot: '/owned', env: { HC_SOCKET: resolve('.spider/scratch/unused.sock'), HC_SESSION: 'fixture' } });
+  p.readConsoles = effects.readConsoles;
+  const list = (cores?: readonly string[]) => withHcOperation(() => readPaneSourceInventory(null, p, true, cores));
+  return { list, probe, probeMany, readFeed, readTerminal, machines, effects };
+}
+
+test('no configured console machine validates no owner a second time', async () => {
+  const oldOrder = consoleInventory({ configured: true });
+  const expected = await oldOrder.list(['core-x']);
+  expect(expected.complete).toBe(true); expect(expected.rows).toHaveLength(7);
+  expect(oldOrder.probe).toHaveBeenCalledTimes(7);
+  const f = consoleInventory();
+  const page = await f.list();
+  expect(page.rows).toEqual(expected.rows); expect(page.complete).toBe(true);
+  expect(f.probe).toHaveBeenCalledTimes(0); expect(f.probeMany).toHaveBeenCalledTimes(2);
+});
+test('a non-empty console scope validates no owner when no console machine is configured', async () => {
+  const oldOrder = consoleInventory({ configured: true });
+  const expected = await oldOrder.list(['core-x']);
+  expect(expected.complete).toBe(true); expect(expected.rows).toHaveLength(7);
+  expect(oldOrder.probe).toHaveBeenCalledTimes(7);
+  const f = consoleInventory();
+  const page = await f.list(['core-x']);
+  expect(page.rows).toEqual(expected.rows); expect(page.complete).toBe(true);
+  expect(f.probe).toHaveBeenCalledTimes(0); expect(f.probeMany).toHaveBeenCalledTimes(2);
+});
+test('a configured console machine still validates the owner first', async () => {
+  const f = consoleInventory({ configured: true });
+  const page = await f.list(['core-x']);
+  expect(page.complete).toBe(true); expect(page.rows).toHaveLength(7);
+  expect(f.probe).toHaveBeenCalledTimes(7); expect(f.probeMany).toHaveBeenCalledTimes(4);
+  expect(f.machines).toHaveBeenCalledTimes(7);
+  expect(f.probe.mock.invocationCallOrder[0]).toBeLessThan(f.machines.mock.invocationCallOrder[0]);
+});
+test('findConsole still refuses when no console machine is configured', async () => {
+  const f = consoleInventory();
+  const request = { version: 1, op: 'open-console', sessionId: owner.sessionId, generation: owner.generation, machineKey: 'core-x', consoleId: ('console-' + '1'.repeat(64)) as import('../../../herdr/src/contracts.js').ConsoleId, leaseId: 'lease-1' } as const;
+  await expect(withHcOperation(() => f.effects.openConsole(owner, request))).rejects.toMatchObject({ code: 'console-identity-mismatch' });
+});
+test('an owner that exits during the read still cannot grant a target when no console machine is configured', async () => {
+  const f = consoleInventory({ changedFinal: true });
+  const page = await f.list(['core-x']);
+  expect(page.complete).toBe(false); expect(page.rows).toEqual([]);
+});
+
+test('an empty console scope validates no owner a second time', async () => {
+  const oldOrder = consoleInventory({ configured: true });
+  const expected = await oldOrder.list(['core-x']);
+  expect(expected.complete).toBe(true);
+  expect(expected.rows).toHaveLength(7);
+  expect(oldOrder.probe).toHaveBeenCalledTimes(7);
+  const fast = consoleInventory();
+  const page = await fast.list([]);
+  expect(page).toEqual(expected);
+  expect(fast.probe).toHaveBeenCalledTimes(0);
+  expect(fast.probeMany).toHaveBeenCalledTimes(2);
+  expect(fast.readFeed).toHaveBeenCalledTimes(7);
+  expect(fast.readTerminal).toHaveBeenCalledTimes(7);
+});
+test('an unknown console scope still validates the owner', async () => {
+  const f = consoleInventory({ configured: true, failDiscovery: true });
+  const page = await f.list();
+  expect(page.complete).toBe(false); expect(page.rows).toHaveLength(7);
+  expect(f.probe).toHaveBeenCalledTimes(7); expect(f.probeMany).toHaveBeenCalledTimes(4);
+  expect(f.readFeed).toHaveBeenCalledTimes(28); expect(f.readTerminal).toHaveBeenCalledTimes(7);
+});
+test('a non-empty console scope still validates the owner', async () => {
+  const f = consoleInventory({ configured: true });
+  const page = await f.list(['core-x']);
+  expect(page.complete).toBe(true); expect(page.rows).toHaveLength(7);
+  expect(f.probe).toHaveBeenCalledTimes(7); expect(f.probeMany).toHaveBeenCalledTimes(4);
+  expect(f.readFeed).toHaveBeenCalledTimes(21); expect(f.readTerminal).toHaveBeenCalledTimes(7);
+});
+test('an owner that exits during the read still cannot grant a target with an empty console scope', async () => {
+  const f = consoleInventory({ changedFinal: true });
+  const page = await f.list([]);
+  expect(page.complete).toBe(false); expect(page.rows).toEqual([]);
+});
+test('a stale owner between the outer check and the console read does not make the page incomplete when the scope is empty', async () => {
+  const oldOrder = consoleInventory({ staleValidation: true, configured: true });
+  expect((await oldOrder.list(['core-x'])).complete).toBe(false);
+  const f = consoleInventory({ staleValidation: true });
+  const page = await f.list([]);
+  expect(page.complete).toBe(true); expect(page.rows).toHaveLength(7);
+  expect(f.probe).not.toHaveBeenCalled(); expect(f.probeMany).toHaveBeenCalledTimes(2);
 });
 test('a process that exits during discovery grants no target authority', async () => {
   const p = source(); p.probe = vi.fn().mockResolvedValueOnce({ kind: 'live', startIdentity: 'start-1' }).mockResolvedValue({ kind: 'absent' });

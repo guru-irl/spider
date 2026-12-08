@@ -60,7 +60,11 @@ type Pair = { target: BackfillPin; sourceCut: Cut; undos: readonly Undo[] };
 /** Hub projection of a finalized departure and its proved store pair, not CLI input. */
 export type BackfillDeparture = { scope: BackfillSessionScope; repo: Pair; worktree: Pair;
   content: { sourceCut: Cut; recipientsDigest: BackfillDigest } | null };
+export type BackfillUndoManifestEntry = Undo & { sessionId: SessionId; stores: { project: Store; repo: Store };
+  previousEntryId: string | null };
 export type BackfillApproval = { hubMachineId: MachineId; releaseId: string; manifestDigest: BackfillDigest;
+  /** B2 projects this complete list after verifying the release manifest and its pinned step 0 bytes. */
+  undoEvidence: { manifestDigest: BackfillDigest; entries: readonly BackfillUndoManifestEntry[] };
   historicalCandidates?: readonly SessionId[] };
 type Held = { status: "held"; code: HoldCode; feed?: FeedHold };
 export interface BackfillPorts {
@@ -154,6 +158,42 @@ function validUndos(undos: readonly Undo[]): boolean {
       (undo.format === 1 || undo.format === 2) && isDigest(undo.sha256));
 }
 
+const undoRef = ({ entryId, format, sha256 }: Undo): Undo => ({ entryId, format, sha256 });
+
+function manifestHistory(approval: BackfillApproval): Map<SessionId, BackfillUndoManifestEntry[]> | null {
+  const evidence = approval.undoEvidence;
+  if (evidence?.manifestDigest !== approval.manifestDigest || !Array.isArray(evidence.entries) ||
+      evidence.entries.length > MAX_SCOPES) return null;
+  const sessions = new Map<SessionId, BackfillUndoManifestEntry[]>(), ids = new Set<string>();
+  for (const entry of evidence.entries) {
+    if (!entry || !isSession(entry.sessionId) || !validUndos([undoRef(entry)]) || ids.has(entry.entryId) ||
+        !entry.stores?.project || !entry.stores.repo || entry.previousEntryId !== null && !isRoamUuid(entry.previousEntryId)) return null;
+    const { project, repo } = entry.stores;
+    if (!isRoamUuid(project.machineId) || repo.machineId !== project.machineId ||
+        !isRoamUuid(project.streamId) || !isRoamUuid(repo.streamId)) return null;
+    try { parseMoveStores([project.storeKey, repo.storeKey]); }
+    catch { return null; }
+    ids.add(entry.entryId);
+    const group = sessions.get(entry.sessionId) ?? [];
+    group.push(entry);
+    sessions.set(entry.sessionId, group);
+  }
+  for (const [session, group] of sessions) {
+    // Previous-entry links specify attempt order without comparing IDs or clocks.
+    const byPrevious = new Map(group.map(entry => [entry.previousEntryId, entry]));
+    if (byPrevious.size !== group.length) return null;
+    const ordered: BackfillUndoManifestEntry[] = [];
+    let item = byPrevious.get(null);
+    while (item && ordered.length < group.length) {
+      ordered.push(item);
+      item = byPrevious.get(item.entryId);
+    }
+    if (item || ordered.length !== group.length) return null;
+    sessions.set(session, ordered);
+  }
+  return sessions;
+}
+
 async function awayHomes(hub: MachineId, homes: BackfillPorts["homes"]): Promise<AwayHome[] | Held> {
   const away: AwayHome[] = [], seen = new Set<SessionId>();
   for (const { sessionId, machineId, epoch, moveId, state } of await homes.list()) {
@@ -172,7 +212,8 @@ async function awayHomes(hub: MachineId, homes: BackfillPorts["homes"]): Promise
 type InspectionWork = { target: BackfillPin; basis: BackfillBasis; families: readonly Family[]; undos: readonly Undo[] };
 function groupKey(target: BackfillPin, sourceCut: Cut): string { return canonical([target, sourceCut]); }
 
-async function enumerateWork(hub: MachineId, roster: readonly AwayHome[], ports: BackfillPorts): Promise<InspectionWork[] | Held> {
+async function enumerateWork(hub: MachineId, roster: readonly AwayHome[], history: ReadonlyMap<SessionId, readonly BackfillUndoManifestEntry[]>,
+  ports: BackfillPorts): Promise<InspectionWork[] | Held> {
   const work: InspectionWork[] = [], pins = new Map<string, BackfillPin>();
   const content = new Map<string, { target: BackfillPin; sourceCut: Cut; recipientsDigest: BackfillDigest;
     homes: Array<readonly [Home, BackfillDigest]> }>();
@@ -194,10 +235,15 @@ async function enumerateWork(hub: MachineId, roster: readonly AwayHome[], ports:
     }
     try { parseMoveStores([worktree.target.storeKey, repo.target.storeKey]); }
     catch { return held("store-changed"); }
+    const entries = history.get(home.sessionId) ?? [];
+    const pair = { repo: storeRef(repo.target), project: storeRef(worktree.target) };
+    if (entries.some(entry => !same(entry.stores, pair))) return held("undo-unverified");
+    const undos = entries.map(undoRef), expected = sortedSet(undos);
+    if (!same(sortedSet(repo.undos), expected) || !same(sortedSet(worktree.undos), expected)) return held("undo-unverified");
     // Construct the wire scope from the current home and proved departure, not a caller object.
     const session: BackfillSessionScope = { kind: "session", home, departureDigest: scope.departureDigest };
-    work.push({ target: repo.target, basis: { scope: session, sourceCut: repo.sourceCut }, families: ["conversation"], undos: sortedSet(repo.undos) },
-      { target: worktree.target, basis: { scope: session, sourceCut: worktree.sourceCut }, families: worktreeFamilies, undos: sortedSet(worktree.undos) });
+    work.push({ target: repo.target, basis: { scope: session, sourceCut: repo.sourceCut }, families: ["conversation"], undos },
+      { target: worktree.target, basis: { scope: session, sourceCut: worktree.sourceCut }, families: worktreeFamilies, undos });
 
     if (departure.content !== null) {
       const { sourceCut, recipientsDigest } = departure.content;
@@ -671,9 +717,11 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
   try {
     if (!isRoamUuid(approval.hubMachineId) || !isRoamUuid(approval.releaseId) || !isDigest(approval.manifestDigest)) return held("authority-stale");
     if (!isSeq(pageLimit) || pageLimit === 0 || pageLimit > MAX_PAGE_ITEMS) return held("limit-exceeded");
+    const history = manifestHistory(approval);
+    if (!history) return held("undo-unverified");
     const roster = await awayHomes(approval.hubMachineId, ports.homes);
     if (!Array.isArray(roster)) return roster;
-    const work = await enumerateWork(approval.hubMachineId, roster, ports);
+    const work = await enumerateWork(approval.hubMachineId, roster, history, ports);
     if (!Array.isArray(work)) return work;
     const scopes: PlannedScope[] = [], pinned = new Set<string>();
     let remaining = MAX_PAGES;
@@ -727,7 +775,8 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
       groups.set(key, group);
     }
     const proved = new Set(roster.map(home => home.sessionId));
-    const unprovedCandidates = [...new Set(approval.historicalCandidates?.filter(id => isSession(id) && !proved.has(id)))].sort();
+    const candidates = new Set([...history.keys(), ...(approval.historicalCandidates ?? [])]);
+    const unprovedCandidates = [...candidates].filter(id => isSession(id) && !proved.has(id)).sort();
     return { status: "planned", planDigest: digest("plan", { manifestDigest: approval.manifestDigest, scopes: ordered }),
       scopes: ordered, groups: [...groups.values()], unprovedCandidates };
   } catch { return held("coverage-unproved"); }

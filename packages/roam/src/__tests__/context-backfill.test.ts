@@ -106,14 +106,15 @@ function fixture(fixedVector = false) {
       const projectionDigest = fixedVector && isRepo ? approvedInspect.request.basis.sourceCut.projectionDigest
         : withStore(binding.source, true, db => sourceProjection(db, scope, isRepo));
       return { target: binding.target, sourceCut: { source: binding.source, through, projectionDigest },
-        undos: fixedVector && isRepo && scope === primary ? [approvedInspect.request.undo!] : [] };
+        undos: fixedVector && scope === primary ? [approvedInspect.request.undo!] : [] };
     }
     const contentCut = { source: repo.source, through, projectionDigest: withStore(repo.source, true, db => digest(db.prepare("SELECT id AS ordinal, chunk FROM content ORDER BY id").all())) };
     departures.set(scope.home.moveId!, { scope, repo: pair(repo, true), worktree: pair(worktree, false),
       content: content ? { sourceCut: contentCut, recipientsDigest: digest("approved recipient set") } : null });
   }
   addHome(primary);
-  const approval: BackfillApproval = { hubMachineId, manifestDigest, releaseId };
+  const approval: BackfillApproval = { hubMachineId, manifestDigest, releaseId,
+    undoEvidence: { manifestDigest, entries: fixedVector ? [manifestUndo] : [] } };
   const ports: BackfillPorts = {
     homes: { async list() { return [...homes]; } },
     async readDeparture(moveId) { return departures.get(moveId) ?? null; },
@@ -139,13 +140,18 @@ function fixture(fixedVector = false) {
       return withStore(requested, true, db => {
         db.exec("BEGIN");
         try {
-          return inspectBackfill(args, { pin, db, readProof(request) {
+          // The frozen contract vector exercises envelope agreement, not legacy
+          // parsing. Its digest sentinels do not name a real file.
+          const observed = inspectBackfill(fixedVector ? { ...args, request: { ...args.request, undo: null } } : args, { pin, db, readProof(request) {
             const { basis, page } = request;
             const items = rows(db, page.family, basis.scope).map(row => ({ keyDigest: digest(row.ordinal),
               ordinal: Number(row.ordinal), rowFingerprint: digest(row), state: "present" as const, evidence: "sql" as const }));
             return { departureProofDigest: basis.scope.kind === "session" ? departures.get(basis.scope.home.moveId!)!.scope.departureDigest : basis.scope.homesDigest,
               schemaDigest: digest("inactive fixture schema"), projectionDigest: digest(items), nextAfter: null, items };
           } });
+          return fixedVector && observed.status === "observed" && args.request.undo
+            ? { ...observed, proof: { ...observed.proof, undo: { ...args.request.undo, through: 1, tail: "complete" } } }
+            : observed;
         } finally { db.exec("ROLLBACK"); }
       });
     },
@@ -508,6 +514,47 @@ it("reports a historical candidate absent from the runtime roster without using 
   expect(f.snapshot()).toEqual(before);
 });
 
+const manifestUndo = {
+  ...approvedInspect.request.undo!, sessionId: primary.home.sessionId, previousEntryId: null,
+  stores: {
+    repo: { machineId: boxRepo.machineId, storeKey: boxRepo.storeKey, streamId: boxRepo.streamId },
+    project: { machineId: boxWorktree.machineId, storeKey: boxWorktree.storeKey, streamId: boxWorktree.streamId },
+  },
+};
+
+it.each(["omitted", "replaced hash", "wrong approved stream", "mismatched manifest", "unlinked attempt"])(
+  "holds %s manifest evidence before sending an inspect", async kind => {
+    const f = fixture(), id = primary.home.moveId!, departure = f.departures.get(id)!;
+    let entry: Omit<typeof manifestUndo, "previousEntryId"> & { previousEntryId: string | null } = manifestUndo;
+    let manifest = manifestDigest;
+    const ref = approvedInspect.request.undo!;
+    let undos = [ref];
+    switch (kind) {
+      case "omitted": undos = []; break;
+      case "replaced hash": undos = [{ ...ref, sha256: digest("different approved ledger bytes") }]; break;
+      case "wrong approved stream": entry = { ...manifestUndo, stores: { ...manifestUndo.stores,
+        project: { ...manifestUndo.stores.project, streamId: uuid(210) } } }; break;
+      case "mismatched manifest": manifest = digest("another release manifest"); break;
+      case "unlinked attempt": entry = { ...manifestUndo, previousEntryId: uuid(211) }; break;
+    }
+    f.departures.set(id, { ...departure, repo: { ...departure.repo, undos }, worktree: { ...departure.worktree, undos } });
+    const approval = { ...f.approval, undoEvidence: { manifestDigest: manifest, entries: [entry] } };
+    const before = f.snapshot();
+    const result = await planContextBackfill(approval, f.ports, 16);
+    expect({ result, requests: f.argsSent.length }).toEqual({ result: { status: "held", code: "undo-unverified" }, requests: 0 });
+    expect(f.snapshot()).toEqual(before);
+  });
+
+it("reports manifest sessions outside the away roster without inspecting them", async () => {
+  const f = fixture(), sessionId = "synthetic-off-roster" as SessionId;
+  const approval = { ...f.approval, undoEvidence: { manifestDigest, entries: [{ ...manifestUndo, sessionId }] } };
+  const baseline = await f.plan(), attempts = f.argsSent.length;
+  expect(baseline).toMatchObject({ status: "planned" });
+  expect(await planContextBackfill(approval, f.ports, 16)).toEqual({ ...baseline, unprovedCandidates: [sessionId] });
+  expect(f.argsSent).toHaveLength(2 * attempts);
+  expect(f.argsSent.every(args => args.request.undo === null)).toBe(true);
+});
+
 it("groups repo content once per approved pair and cut, not conversations across sessions", async () => {
   const f = fixture();
   const prior = f.departures.get(primary.home.moveId!)!;
@@ -575,23 +622,30 @@ it.each([1, 2] as const)("proves format %i from a private ledger and actual scop
   expect(JSON.stringify(first)).not.toMatch(/report_json|synthetic\/|heading|markup/);
 });
 
-it("plans both approved ledgers through separate requests and holds if either becomes unavailable", async () => {
+it("reads both approved ledgers in continuation order and holds when one is unavailable", async () => {
   const history = legacyLedgerFixture(1, ledgerStores), f = fixture(), id = primary.home.moveId!;
-  const first = history.publish([history.header, ...history.committed]);
-  const second = history.publish([history.header, { prepare: [history.laterReport] }, { commit: true }, { done: true }], "", uuid(101));
+  beginConversationFeed(history.repo, { scope: primary.home.sessionId, sourceStream: hubRepo.streamId,
+    targetStream: boxRepo.streamId, generation: fixedFeed.generation, head: fixedFeed.head });
+  const first = history.publish([history.header, ...history.committed], "", uuid(199));
+  const second = history.publish([history.header, { prepare: [history.laterReport] }, { commit: true }, { done: true }], "", uuid(99));
   const entries = [first.entry, second.entry], previous = f.departures.get(id)!;
-  f.departures.set(id, { ...previous, worktree: { ...previous.worktree, undos: [second.undo, first.undo] } });
-  const ordinary = f.ports.inspect;
+  f.approval.undoEvidence = { manifestDigest, entries: [
+    { ...manifestUndo, ...second.undo, previousEntryId: first.undo.entryId },
+    { ...manifestUndo, ...first.undo },
+  ] };
+  const undos = [second.undo, first.undo];
+  f.departures.set(id, { ...previous, repo: { ...previous.repo, undos }, worktree: { ...previous.worktree, undos } });
   f.ports.inspect = async args => {
-    if (args.target.storeKey !== boxWorktree.storeKey) return ordinary(args);
     f.argsSent.push(args);
-    return inspectLedger(history, first, { args, entries });
+    return inspectLedger(history, first, { args, entries, family: args.request.page.family });
   };
   const before = f.snapshot(), plan = await f.plan();
   expect(plan).toMatchObject({ status: "planned" });
-  const status = f.argsSent.filter(args => args.request.page.family === "status_reports");
-  expect(status.map(args => args.request.undo)).toEqual([first.undo, second.undo]);
-  expect(status.every(args => args.target.instanceDigest === boxWorktree.instanceDigest)).toBe(true);
+  for (const family of ["conversation", "decisions", "status_reports", "status_pull_requests"]) {
+    expect(f.argsSent.filter(args => args.request.page.family === family).map(args => args.request.undo)).toEqual([first.undo, second.undo]);
+  }
+  expect(f.argsSent.filter(args => args.request.page.family === "status_reports")
+    .every(args => args.target.instanceDigest === boxWorktree.instanceDigest)).toBe(true);
   expect(f.snapshot()).toEqual(before);
   unlinkSync(second.file);
   expect(await f.plan()).toEqual({ status: "held", code: "undo-unverified" });

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, it, vi } from 'vitest';
-import { FEED_DISCONNECT_MS, FEED_REFRESH_MS } from '../../assets/shared/feed.js';
+import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, requestPaneService } from '../../assets/shared/feed.js';
 import { indexPaneNavigation } from '../../assets/shared/navigation.js';
+import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 import { createPaneServiceState, disableUnavailableRemoteActions } from '../../assets/shared/pane-service-state.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -193,4 +194,100 @@ it('recovers if an in-flight refresh promise is orphaned without firing its time
   await third;
   expect(h.state.state().snapshot).toBe(thirdSnap);
   expect(h.timers.size).toBe(0);
+});
+
+
+const childKey = { sessionId: 'session-one', generation: 'gen-one', runId: 'run-one', coreId: 'core-one', terminalId: 'owner', createdMs: 42 };
+function openFixture() {
+  const timers = new Set<{ fire: () => void }>();
+  const changed = vi.fn(), refresh = vi.fn();
+  const timer = { after(_ms: number, fire: () => void) { const item = { fire }; timers.add(item); return { cancel() { timers.delete(item); } }; } };
+  const create = (paneServiceState as any).createSubagentOpenState;
+  expect(create).toBeTypeOf('function');
+  const state = create({ timer, changed, refresh });
+  return { state, timers, changed, refresh };
+}
+
+it('drops a late opening result for a replaced owner', async ({ onTestFinished }) => {
+  const h = openFixture();
+  onTestFinished(() => h.state.close());
+  let release!: (value: unknown) => void;
+  let calls = 0;
+  const pending = h.state.open(childKey, () => { calls++; return new Promise((resolve: (value: unknown) => void) => { release = resolve; }); });
+  expect(h.state.state({ ...childKey })).toEqual({ kind: 'opening' });
+  h.state.reconcile((_key: typeof childKey) => 'replaced');
+  const successor = { ...childKey, createdMs: 43 };
+  const next = h.state.open(successor, async () => { calls++; return { status: 'pending', reason: 'operation-in-progress' }; });
+  release({ status: 'pending', reason: 'destination-missing' });
+  await Promise.all([pending, next]);
+  expect(h.state.state(childKey)).toBeNull();
+  expect(h.state.state(successor)).toEqual({ kind: 'opening' });
+  expect(calls).toBe(2);
+  let afterClose!: (value: unknown) => void;
+  const other = h.state.open({ ...childKey, runId: 'other-run' }, () => new Promise((resolve: (value: unknown) => void) => { afterClose = resolve; }));
+  const callbacks = [...h.timers];
+  h.state.close();
+  const notices = h.changed.mock.calls.length;
+  callbacks.forEach(item => item.fire());
+  afterClose({ status: 'complete', reason: 'presented', presentation: null });
+  await other;
+  expect(h.timers.size).toBe(0);
+  expect(h.changed).toHaveBeenCalledTimes(notices);
+  expect(h.refresh).toHaveBeenCalledTimes(1);
+});
+
+it('times out observation without replaying the open', async ({ onTestFinished }) => {
+  vi.useFakeTimers();
+  let release!: (value: any) => void;
+  const changed = vi.fn(), refresh = vi.fn();
+  const state = paneServiceState.createSubagentOpenState({
+    timer: { after(ms: number, fire: () => void) { const id = setTimeout(fire, ms); return { cancel() { clearTimeout(id); } }; } },
+    changed, refresh,
+  });
+  onTestFinished(() => { state.close(); release?.({ status: 'complete', reason: 'presented', presentation: null }); vi.useRealTimers(); });
+  const request = vi.fn(() => new Promise<any>((resolve: (value: any) => void) => { release = resolve; }));
+  const pending = state.open(childKey, request);
+  await state.open({ ...childKey }, request);
+  vi.advanceTimersByTime(29999);
+  expect(state.state(childKey)).toEqual({ kind: 'opening' });
+  vi.advanceTimersByTime(1);
+  expect(state.state(childKey)).toEqual({ kind: 'error', reason: 'Viewer not confirmed. Try again.' });
+  expect(request).toHaveBeenCalledTimes(1);
+  release({ status: 'complete', reason: 'presented', presentation: null });
+  await pending;
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(state.state(childKey)).toEqual({ kind: 'error', reason: 'Viewer not confirmed. Try again.' });
+  state.reconcile((_key: typeof childKey) => 'open');
+  expect(state.state(childKey)).toBeNull();
+});
+
+for (const [reason, message] of [
+  ['view-unplaced', 'No viewer pane is available.'],
+  ['inventory-unavailable', 'The source is unavailable. Try again.'],
+  ['transport', 'Could not open the viewer.'],
+  ['constructor', 'Could not open the viewer.'],
+] as const) {
+  it(`shows ${reason} on the child and permits a retry`, async ({ onTestFinished }) => {
+    const h = openFixture(); onTestFinished(() => h.state.close());
+    await h.state.open(childKey, async () => { throw new Error(reason); });
+    expect(h.state.state(childKey)).toEqual({ kind: 'error', reason: message });
+    await h.state.open(childKey, async () => ({ status: 'complete', reason: 'presented' }));
+    expect(h.state.state(childKey)).toEqual({ kind: 'opening' });
+    expect(h.refresh).toHaveBeenCalledTimes(1);
+  });
+}
+
+it('accepts a pending result only for opted-in subagent requests', async () => {
+  const exec = vi.fn(async (_program: string, _args: string[], _options?: { timeout: number }) => ({ code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-in-progress' } }) }));
+  const config = { nodePath: 'node', cliPath: 'cli' };
+  const request = { op: 'open-auxiliary', sessionId: 'session-one', generation: 'gen-one', view: { kind: 'subagent', runId: 'run-one' } } as const;
+  await expect((requestPaneService as any)(config, exec, request, { allowInProgress: true })).resolves.toEqual({ status: 'pending', reason: 'operation-in-progress' });
+  const wire = JSON.parse(exec.mock.calls[0]![1].at(-1)!);
+  expect(wire).not.toHaveProperty('allowInProgress');
+  await expect(requestPaneService(config, exec, request as any)).rejects.toThrow('operation-in-progress');
+  await expect((requestPaneService as any)(config, exec, { ...request, view: { kind: 'console', consoleId: 'console-one' } }, { allowInProgress: true })).rejects.toThrow('operation-in-progress');
+  await expect((requestPaneService as any)(config, exec, { ...request, mode: 'automatic' }, { allowInProgress: true })).rejects.toThrow('operation-in-progress');
+  await expect((requestPaneService as any)(config, exec, { op: 'open-existing', sessionId: 'session-one', generation: 'gen-one', slot: null }, { allowInProgress: true })).rejects.toThrow('operation-in-progress');
+  exec.mockResolvedValueOnce({ code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'view-unplaced' } }) });
+  await expect((requestPaneService as any)(config, exec, request, { allowInProgress: true })).rejects.toThrow('view-unplaced');
 });

@@ -5,11 +5,12 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { openDbReadOnly, openSqliteRaw, parsePullRequest, SCHEMA_VERSION, type Db } from "@spider/db-core";
-import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
+import { assertRecordChange, isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import {
   applyConversationPage, decodeConversationPage, isConversationGeneration,
   type ConversationFeedHead, type ConversationFeedPosition,
 } from "@spider/db-core/roam/conversation-feed";
+import { DESCRIPTORS } from "@spider/db-core/roam/descriptors";
 import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import { withStoreLinkFence } from "@spider/db-core/roam/store-links";
@@ -18,7 +19,7 @@ import { parseMoveStores } from "./relocate/folder-registry";
 import { parseMoveId } from "./relocate/journal";
 import type { HomeStore, RelocateId, SessionId } from "./relocate/types";
 
-// The inspect slice of the approved B-P-v1.1 contract. B2 owns wire parsing,
+// The inactive backfill slice of the approved B-P-v1.2 contract. B2 owns wire parsing,
 // authenticated route admission, and the checked transport port.
 export type BackfillDigest = string & { readonly __backfillDigest: unique symbol };
 type LinkedKey = Exclude<StoreKey, "global">;
@@ -87,8 +88,31 @@ type StatusFrame = { family: "status_reports"; rows: readonly StatusAction[] };
 type StatusFact = readonly [version: number, fingerprint: BackfillDigest | null];
 /** Only frame travels on the wire. Before and pruned are evidence for the private plan. */
 export type BackfillStatusBatch = { frame: StatusFrame; before: readonly StatusFact[]; pruned: readonly number[] };
+type DecisionRow = { session_id: SessionId; number: number; title: string; why: string; question: string;
+  options_json: string; recommended_json: string | null; multi_select: 0 | 1; waiting: 0 | 1;
+  state: "open" | "answered" | "withdrawn"; revision: number; answer_json: string | null; note: string | null;
+  withdraw_reason: string | null; created_at: number; updated_at: number; answer_seq: number | null;
+  answered_at: number | null; delivered_at: number | null };
+type StoredDecision = DecisionRow & { seen_revision: number };
+type PullRequestRow = { session_id: SessionId; key: string; url: string; generation: string };
+type MembershipSource = { decisions: readonly StoredDecision[]; pullRequests: readonly PullRequestRow[] };
+/** The source adapter proves the exact answer in the physical transcript, including off-branch receipts.
+ * A timestamp or matching D<number>:<answerSeq> alone is not that proof. */
+export type BackfillDeliveredDecision = { number: number; rowFingerprint: BackfillDigest; transcriptProofDigest: BackfillDigest };
+/** Private receiver admission. A verified complete history proves each exact historical membership was
+ * never copied or removed up to this cut. Empty SQL and an empty legacy ledger do not imply coverage. */
+export type BackfillPrAbsence = { basis: SessionBasis; target: BackfillPin; rows: readonly PullRequestRow[]; coverageDigest: BackfillDigest };
+type DecisionConflict = { number: number; displacedFingerprint: BackfillDigest } & (
+  | { reason: "owner-wins" | "owner-removed"; winner: Item }
+  | { reason: "delivery-unproved"; winner: null });
+type DecisionFrame = { family: "decisions"; rows: readonly DecisionRow[] };
+type PullRequestFrame = { family: "status_pull_requests"; rows: readonly PullRequestRow[] };
+export type BackfillDecisionBatch = { frame: DecisionFrame; before: readonly Item[];
+  conflicts: readonly DecisionConflict[]; deliveries: readonly BackfillDeliveredDecision[] };
+export type BackfillPullRequestBatch = { frame: PullRequestFrame; before: readonly Item[] };
 type SourceObservation = { status: "observed"; cut: Cut; conversation: ConversationFeedHead | null;
-  content?: readonly ContentFrame[]; statusReports?: readonly BackfillStatusRow[] };
+  content?: readonly ContentFrame[]; statusReports?: readonly BackfillStatusRow[];
+  membership?: MembershipSource; decisionDeliveries?: readonly BackfillDeliveredDecision[] };
 type ContentSource = SourceObservation & { conversation: null; content: readonly ContentFrame[] };
 
 export interface BackfillPorts {
@@ -97,7 +121,7 @@ export interface BackfillPorts {
   /** Validate the finalized checkpoint, installed links and cut before projecting them. */
   readDeparture(moveId: RelocateId): Promise<BackfillDeparture | null>;
   /** Recompute history and check trigger absence in the pinned hub read snapshot.
-   * Bind the conversation offer or worktree status rows in that same snapshot. */
+   * Bind the conversation offer or worktree rows and delivery proof in that same snapshot. */
   readSourceCut(basis: BackfillBasis): Promise<SourceObservation | Held>;
   /** B2's checked inspect-only caller on the existing enrolled hub route. */
   inspect(args: BackfillInspectionArgs): Promise<BackfillInspectionResult>;
@@ -106,7 +130,7 @@ type SqlKey = string | number;
 type ReadSqlite = { prepare(sql: string): { get(...params: SqlKey[]): unknown; all(...params: SqlKey[]): unknown[] } };
 type InspectionStore = { pin: BackfillPin; db: ReadSqlite; readProof(request: Inspect): Omit<BackfillInspection, "feed" | "undo">;
   undoEvidence?: { manifestDigest: BackfillDigest; entries: readonly BackfillUndoEntry[] };
-  contentApproval?: BackfillContentAdmission };
+  contentApproval?: BackfillContentAdmission; prAbsence?: BackfillPrAbsence };
 type ConversationPage = ReturnType<typeof decodeConversationPage>;
 type BackfillBinding = { releaseId: string; manifestDigest: BackfillDigest; target: BackfillPin;
   basis: BackfillBasis; planDigest: BackfillDigest };
@@ -130,6 +154,9 @@ type ConversationWork = BackfillBinding & { basis: SessionBasis;
   backupReceiptDigest: BackfillDigest; feed: Feed; frame: { family: "conversation"; generation: string; page: ConversationPage } };
 type ContentWork = BackfillBinding & { basis: ContentBasis; backupReceiptDigest: BackfillDigest; batch: BackfillContentBatch };
 type StatusWork = BackfillBinding & { basis: SessionBasis; backupReceiptDigest: BackfillDigest; batch: BackfillStatusBatch };
+type DecisionWork = BackfillBinding & { basis: SessionBasis; backupReceiptDigest: BackfillDigest; batch: BackfillDecisionBatch };
+type PullRequestWork = BackfillBinding & { basis: SessionBasis; backupReceiptDigest: BackfillDigest; batch: BackfillPullRequestBatch };
+type DecisionArchiveWork = DecisionWork & { owner: BackfillPin }; // target is the hub, not the away owner
 type WriteStore<Work> = BackupStore & { catalog: Db;
   /** Check exact frame and work admission under the current catalog and local owner fences. */
   withVerifiedWrite<T>(work: Work, run: (db: Db) => T): T | Held };
@@ -137,6 +164,8 @@ type PlannedScope = { target: BackfillPin; basis: BackfillBasis; destinationProj
 type WorkGroup = { target: BackfillPin; sourceCut: Cut; scopes: readonly PlannedScope[] };
 export type ContextBackfillPlan = Held | { status: "planned"; planDigest: BackfillDigest;
   scopes: readonly PlannedScope[]; groups: readonly WorkGroup[]; unprovedCandidates: readonly SessionId[];
+  /** Private conflict records may be staged, but the scope cannot verify for activation. */
+  unresolvedDecisions?: number;
   /** Zero-based positions in the supplied hint list. Unsafe IDs are not echoed. */
   invalidCandidatePositions?: readonly number[] };
 
@@ -587,9 +616,9 @@ function scanUndo(entry: BackfillUndoEntry, wants: (record: LegacyRecord) => boo
 }
 
 type LegacyScalar = SqlKey | null;
-function legacyRowReader(db: ReadSqlite, table: LegacyTable, sessionId: string) {
+function legacyRowReader(db: ReadSqlite, table: LegacyTable, sessionId: string, cols = legacyTables[table].fields.split(" ")) {
   const spec = legacyTables[table];
-  const cols = spec.fields.split(" "), fields = cols.map(quoteColumn);
+  const fields = cols.map(quoteColumn);
   const where = spec.key.map(column => `${quoteColumn(column)}=?`);
   const extra = table === "content" ? [] : [sessionId];
   if (extra.length) where.push(table === "sessions_fts" ? '"id"=?' : '"session_id"=?');
@@ -712,7 +741,7 @@ const statusFingerprint = ({ session_id, report_json, created_at }: BackfillStat
 const statusShiftKey = (sessionId: SessionId, version: number) => digest("status-shift-key", [sessionId, version]);
 const statusKey = (sessionId: SessionId, version: number) => digest("history-key", ["status_reports", [sessionId, version]]);
 
-function checkStatusTarget(target: BackfillPin, basis: SessionBasis): void {
+function checkWorktreeTarget(target: BackfillPin, basis: SessionBasis): void {
   refuseUnless(basis.scope.kind === "session" && isSession(basis.scope.home.sessionId), "coverage-unproved");
   refuseUnless(storeScope(target.storeKey) === "worktree" && target.storeKey === basis.sourceCut.source.storeKey &&
     target.machineId === basis.scope.home.machineId, "store-changed");
@@ -1156,6 +1185,184 @@ export function planBackfillStatus(sessionId: SessionId, source: readonly Backfi
   } catch (error) { return held(problemCode(error, "coverage-unproved")); }
 }
 
+type MembershipFamily = "decisions" | "status_pull_requests";
+const membershipFamily = (family: Family): family is MembershipFamily => family === "decisions" || family === "status_pull_requests";
+const storedDecisionColumns = legacyTables.decisions.fields.split(" ");
+const decisionColumns = DESCRIPTORS.decisions.columns.filter(column => column !== "roam_key");
+const prColumns = DESCRIPTORS.status_pull_requests.columns.filter(column => column !== "roam_key");
+const columnValues = <T extends object>(row: T, columns: readonly string[]) =>
+  columns.map(column => (row as Record<string, LegacyScalar>)[column]);
+const displacedFingerprint = (row: StoredDecision) => legacyFingerprint(columnValues(row, storedDecisionColumns));
+const decisionFingerprint = (row: DecisionRow) => legacyFingerprint(columnValues(row, decisionColumns));
+const prFingerprint = (row: PullRequestRow) => legacyFingerprint(columnValues(row, prColumns));
+const rowKey = (session: SessionId, key: SqlKey) => `${session}/${key}`;
+const membershipKey = (table: MembershipFamily, session: SessionId, key: SqlKey) => digest("history-key", [table, [session, key]]);
+// The ordinal addresses the decision. The separate digest identifies the unique answer_seq slot,
+// including a collision with a different decision number, without transmitting the answer or sequence.
+const decisionSlot = (row: DecisionRow) => row.answer_seq === null ? membershipKey("decisions", row.session_id, row.number)
+  : digest("decision-answer-slot", [row.session_id, row.answer_seq]);
+
+function checkStoredDecision(row: unknown, session: SessionId): asserts row is StoredDecision {
+  refuseUnless(exactObject(row, ...storedDecisionColumns) && row.session_id === session && positiveKey(row.number) &&
+    [row.title, row.why, row.question, row.options_json].every(validUnicode) &&
+    [row.recommended_json, row.answer_json, row.note, row.withdraw_reason].every(nullableText) &&
+    [row.created_at, row.updated_at, row.seen_revision].every(isSeq) && positiveKey(row.revision) &&
+    (row.answer_seq === null || positiveKey(row.answer_seq)) && [row.answered_at, row.delivered_at].every(value => value === null || isSeq(value)) &&
+    (row.multi_select === 0 || row.multi_select === 1) && (row.waiting === 0 || row.waiting === 1) &&
+    (row.state === "open" || row.state === "answered" || row.state === "withdrawn"), "nonportable-row");
+}
+function checkPrRow(row: unknown, session: SessionId): asserts row is PullRequestRow {
+  refuseUnless(exactObject(row, "session_id", "key", "url", "generation") && row.session_id === session &&
+    validUnicode(row.key) && Buffer.byteLength(row.key) <= 512 && validUnicode(row.generation) && !!row.generation.trim() &&
+    Buffer.byteLength(row.generation) <= 512 && !/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(row.generation), "nonportable-row");
+  const parsed = parsePullRequest(row.url);
+  refuseUnless(parsed && parsed.url === row.url && parsed.key === row.key, "nonportable-row");
+}
+function smallRowKeys(db: ReadSqlite, family: MembershipFamily, session: SessionId): SqlKey[] {
+  const key = quoteColumn(legacyTables[family].key[1]);
+  const keys = db.prepare(`SELECT CASE WHEN length(CAST(${key} AS BLOB))<=512 THEN ${key} END AS key
+    FROM main.${family} WHERE session_id=? ORDER BY ${key} COLLATE BINARY LIMIT ?`)
+    .all(session, MAX_PAGE_ITEMS + 1) as { key: SqlKey | null }[];
+  refuseUnless(keys.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  return keys.map(({ key }) => { refuseUnless(key !== null, "nonportable-row"); return key; });
+}
+function decisionReader(db: ReadSqlite, session: SessionId) {
+  const read = legacyRowReader(db, "decisions", session);
+  return (number: SqlKey): StoredDecision => {
+    const values = read([session, number]);
+    refuseUnless(values, "nonportable-row");
+    const row = Object.fromEntries(storedDecisionColumns.map((column, i) => [column, values[i]]));
+    checkStoredDecision(row, session);
+    return row;
+  };
+}
+function readDecisionRows(db: ReadSqlite, session: SessionId): StoredDecision[] {
+  return smallRowKeys(db, "decisions", session).map(decisionReader(db, session));
+}
+function readPrRows(db: ReadSqlite, session: SessionId): PullRequestRow[] {
+  const read = legacyRowReader(db, "status_pull_requests", session, prColumns);
+  return smallRowKeys(db, "status_pull_requests", session).map(key => {
+    const values = read([session, key]);
+    refuseUnless(values, "nonportable-row");
+    const row = Object.fromEntries(prColumns.map((column, i) => [column, values[i]]));
+    checkPrRow(row, session);
+    return row;
+  });
+}
+
+/** B2 includes these private rows in its same-snapshot source cut. PR caches never enter it. */
+export function readBackfillMembershipSource(db: Db, pin: BackfillPin, session: SessionId): MembershipSource | Held {
+  try {
+    refuseUnless(db.raw.readonly && storeScope(pin.storeKey) === "worktree", "store-changed");
+    refuseUnless(isSession(session), "coverage-unproved");
+    return db.raw.transaction(() => {
+      checkBackfillIdentity(db, pin);
+      backfillSchemaDigest(db, pin);
+      return { decisions: readDecisionRows(db, session), pullRequests: readPrRows(db, session) };
+    }).deferred();
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+function checkMembershipChange(family: MembershipFamily, key: SqlKey, target: BackfillPin, home: Home, row?: DecisionRow | PullRequestRow): void {
+  const identity = rowKey(home.sessionId, key);
+  try {
+    // Reuse core's row validation without creating a change or installing a trigger.
+    assertRecordChange({ seq: 1, changeId: "history-proof", schema: SCHEMA_VERSION, entity: family, rowKey: identity,
+      op: row ? "put" : "delete", clock: { ms: 0, count: 0, machine: target.machineId, stream: target.streamId },
+      writerSession: home.sessionId, writerEpoch: home.homeEpoch, body: row ? { ...row, roam_key: identity } : null }, target.storeKey);
+  } catch { throw new BackfillRefusal("nonportable-row"); }
+}
+function membershipVersions(db: ReadSqlite, family: MembershipFamily, session: SessionId) {
+  const prefix = `${session}/`;
+  const versions = db.prepare(`SELECT CASE WHEN length(CAST(v.row_key AS BLOB))<=? THEN v.row_key END AS key,
+    deleted,origin_machine,origin_stream FROM main.roam_versions v
+    WHERE entity=? AND v.row_key>=? AND v.row_key<? ORDER BY v.row_key LIMIT ?`)
+    .all(prefix.length + 512, family, prefix, `${session}0`, MAX_PAGE_ITEMS + 1) as
+    { key: string | null; deleted: 0 | 1; origin_machine: string; origin_stream: string }[];
+  refuseUnless(versions.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  return new Map(versions.map(row => {
+    refuseUnless(row.key !== null && (row.deleted === 0 || row.deleted === 1), "coverage-unproved");
+    return [row.key.slice(prefix.length), row];
+  }));
+}
+function currentMembership(db: ReadSqlite, target: BackfillPin, home: Home, family: MembershipFamily) {
+  const { sessionId } = home;
+  const items = new Map<SqlKey, Item>(), versions = membershipVersions(db, family, sessionId);
+  const decisions = family === "decisions" ? readDecisionRows(db, sessionId) : [];
+  for (const row of decisions) items.set(row.number, { keyDigest: decisionSlot(row), ordinal: row.number,
+    rowFingerprint: decisionFingerprint(row), state: "present", evidence: "sql" });
+  if (family === "status_pull_requests") for (const row of readPrRows(db, sessionId)) items.set(row.key, {
+    keyDigest: membershipKey(family, sessionId, row.key), ordinal: 0, rowFingerprint: prFingerprint(row), state: "present", evidence: "sql" });
+  for (const [key, version] of versions) {
+    if (version.deleted !== 1) continue;
+    const identity = family === "decisions" ? Number(key) : key;
+    if (items.has(identity)) continue; // A current owner re-add stays authoritative.
+    refuseUnless(String(identity) === key && version.origin_machine === target.machineId && version.origin_stream === target.streamId,
+      "coverage-unproved");
+    checkMembershipChange(family, identity, target, home);
+    items.set(identity, { keyDigest: membershipKey(family, sessionId, identity), ordinal: family === "decisions" ? Number(identity) : 0,
+      rowFingerprint: null, state: "deleted", evidence: "sql" });
+  }
+  refuseUnless(items.size <= MAX_PAGE_ITEMS, "limit-exceeded");
+  return { items, versions, decisions };
+}
+function priorChange(db: ReadSqlite, family: MembershipFamily) {
+  const read = db.prepare("SELECT 1 FROM main.roam_changes WHERE entity=? AND row_key=? LIMIT 1");
+  return (key: string) => Boolean(read.get(family, key));
+}
+function orderedMembership(items: Map<SqlKey, Item>): [SqlKey, Item][] {
+  return [...items].sort(([a], [b]) => typeof a === "number" ? a - Number(b) : a < b ? -1 : a > b ? 1 : 0);
+}
+function inspectMembershipPage(db: ReadSqlite, target: BackfillPin, basis: SessionBasis, page: Page & { family: MembershipFamily },
+  entry: BackfillUndoEntry | null, prAbsence?: BackfillPrAbsence) {
+  const { home } = basis.scope, { sessionId } = home, { family, after, limit } = page;
+  refuseUnless(positiveKey(limit) && limit <= MAX_PAGE_ITEMS, "limit-exceeded");
+  refuseUnless(after === null || (family === "decisions" ? isSeq(after) : validUnicode(after)), "coverage-unproved");
+  const { items, versions, decisions } = currentMembership(db, target, home, family);
+  const tracked = priorChange(db, family);
+  let undo: BackfillInspection["undo"] = null, history: readonly LegacyRecord[] = [];
+  if (entry) {
+    try {
+      const scan = scanUndo(entry, record => record.table === family, performance.now() + PROOF_ALLOWANCE_MS);
+      proveUndoTail(db, target, sessionId, scan.tail);
+      history = [...scan.selected.values()];
+      const evidence = entry.format === 1 ? "undo-1" : "undo-2";
+      const originals = new Map(decisions.map(row => [row.number, displacedFingerprint(row)]));
+      for (const { key: [, key], fingerprint } of history) {
+        const present = items.get(key);
+        if (present) {
+          if (present.state === "present" && originals.get(Number(key)) === fingerprint) items.set(key, { ...present, evidence });
+          continue; // The owner's current value need not still match a committed copy.
+        }
+        // A complete copy proves that this missing PR cannot be a never-copied gap. A missing
+        // decision stays unresolved; a record of insertion does not establish its current delivery.
+        checkMembershipChange(family, key, target, home);
+        items.set(key, { keyDigest: membershipKey(family, sessionId, key), ordinal: family === "decisions" ? Number(key) : 0,
+          rowFingerprint: fingerprint, state: family === "decisions" ? "absent" : "deleted", evidence });
+      }
+      undo = { ...undoRef(entry), through: scan.through, tail: scan.tail ? "sql-proved" : "complete" };
+    } catch (error) { throw new BackfillRefusal(problemCode(error, "undo-unverified")); }
+  }
+  let coverage: BackfillDigest | null = null;
+  if (family === "status_pull_requests" && prAbsence) {
+    refuseUnless(same(prAbsence.target, target) && same(prAbsence.basis, basis) && isDigest(prAbsence.coverageDigest), "coverage-unproved");
+    refuseUnless(prAbsence.rows.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+    const proved = new Set<string>();
+    for (const row of prAbsence.rows) {
+      checkPrRow(row, sessionId);
+      refuseUnless(!proved.has(row.key), "coverage-unproved");
+      proved.add(row.key);
+      if (!items.has(row.key) && !versions.has(row.key) && !tracked(rowKey(sessionId, row.key))) items.set(row.key, {
+        keyDigest: membershipKey(family, sessionId, row.key), ordinal: 0, rowFingerprint: prFingerprint(row), state: "absent", evidence: "sql" });
+    }
+    coverage = prAbsence.coverageDigest;
+  }
+  refuseUnless(items.size <= MAX_PAGE_ITEMS, "limit-exceeded");
+  const all = orderedMembership(items), remaining = all.filter(([key]) => after === null || key > after);
+  return { items: remaining.slice(0, limit).map(([, item]) => item), nextAfter: remaining.length > limit ? remaining[limit - 1][0] : null,
+    undo, projectionDigest: digest("membership-inspection", [family, all.map(([, item]) => item), history, coverage]) };
+}
+
 /** B2 must pass a proved read-only store and a proof reader in the same read snapshot. */
 export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionStore): BackfillInspectionResult {
   const target = storeRef(args.target);
@@ -1182,11 +1389,13 @@ export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionS
     let proof: BackfillInspection = { departureProofDigest, schemaDigest: observedSchema, projectionDigest, items, nextAfter, feed, undo: null };
     const entry = args.request.undo === null ? null : approvedUndo(args, store, args.request.undo,
       sessionId => sessionId === scope.home.sessionId && scope.home.machineId === target.machineId);
-    if (page.family === "status_reports") {
-      checkStatusTarget(store.pin, { scope, sourceCut });
+    if (page.family === "status_reports" || membershipFamily(page.family)) {
+      checkWorktreeTarget(store.pin, { scope, sourceCut });
       checkBackfillIdentity(store.db, store.pin);
-      const schemaDigest = entry ? backfillSchemaDigest(store.db, store.pin) : observedSchema;
-      proof = { ...proof, ...inspectStatusPage(store.db, store.pin, scope, page, entry), schemaDigest };
+      const schemaDigest = backfillSchemaDigest(store.db, store.pin);
+      const history = page.family === "status_reports" ? inspectStatusPage(store.db, store.pin, scope, page, entry) :
+        inspectMembershipPage(store.db, store.pin, { scope, sourceCut }, { ...page, family: page.family }, entry, store.prAbsence);
+      proof = { ...proof, ...history, schemaDigest };
     } else if (entry) {
       if ((page.family === "conversation") !== (storeKind(store.pin) === "repo"))
         return refuse("coverage-unproved");
@@ -1243,6 +1452,133 @@ function mergeContentInspection(base: Item[], observed: readonly Item[]): Held |
   return null;
 }
 
+function currentMembershipFacts(items: Iterable<Item>) {
+  return sortedSet([...items].filter(row => row.state === "present" || row.state === "deleted" && row.evidence === "sql")
+    .map(({ keyDigest, ordinal, rowFingerprint, state }) => ({ keyDigest, ordinal, rowFingerprint, state })));
+}
+function membershipIndex(family: MembershipFamily, items: readonly Item[]): Map<SqlKey, Item> {
+  refuseUnless(items.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  const index = new Map<SqlKey, Item>();
+  let last = 0;
+  for (const item of items) {
+    const { ordinal, keyDigest, rowFingerprint, state, evidence } = item;
+    const key = family === "decisions" ? ordinal : keyDigest;
+    refuseUnless(isDigest(keyDigest) && !index.has(key) && (family === "decisions" ? positiveKey(ordinal) && ordinal > last : ordinal === 0) &&
+      (evidence === "sql" || evidence === "undo-1" || evidence === "undo-2") &&
+      (state === "present" && isDigest(rowFingerprint) || state === "deleted" &&
+        (evidence === "sql" ? rowFingerprint === null : family === "status_pull_requests" && isDigest(rowFingerprint)) ||
+        state === "absent" && isDigest(rowFingerprint) && (evidence === "sql") === (family === "status_pull_requests")), "coverage-unproved");
+    last = ordinal;
+    index.set(key, item);
+  }
+  return index;
+}
+function mergeMembershipInspection(family: MembershipFamily, previous: readonly Item[], observed: readonly Item[]): Item[] {
+  refuseUnless(same(currentMembershipFacts(previous), currentMembershipFacts(observed)), "cut-changed");
+  const base = membershipIndex(family, previous), next = membershipIndex(family, observed);
+  for (const key of new Set([...base.keys(), ...next.keys()])) {
+    const a = base.get(key), b = next.get(key);
+    if (a?.state === "present") {
+      if (a.evidence === "sql" && b?.state === "present" && b.evidence !== "sql") base.set(key, b);
+      continue;
+    }
+    // An acknowledged copy outranks a never-copied claim, even across attempts.
+    if (a?.state === "deleted") continue;
+    if (b?.state === "deleted") { base.set(key, b); continue; }
+    if (a?.evidence === "sql" || b?.evidence === "sql") refuseUnless(a && b && same(a, b), "cut-changed");
+    else if (!a && b) base.set(key, b);
+    else if (a && b) refuseUnless(a.rowFingerprint === b.rowFingerprint, "undo-unverified");
+  }
+  const merged = orderedMembership(base).map(([, item]) => item);
+  membershipIndex(family, merged);
+  return merged;
+}
+
+/** Preserve live decisions and prove safe historical fills without using the local seen marker. */
+export function planBackfillDecisions(session: SessionId, source: readonly StoredDecision[], destination: readonly Item[],
+  proved: readonly BackfillDeliveredDecision[] = []): BackfillDecisionBatch | Held {
+  try {
+    refuseUnless(isSession(session), "coverage-unproved");
+    refuseUnless(source.length <= MAX_PAGE_ITEMS && proved.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+    const owner = membershipIndex("decisions", destination), slots = new Map<BackfillDigest, Item>();
+    for (const item of destination) if (item.state === "present") {
+      refuseUnless(!slots.has(item.keyDigest), "coverage-unproved");
+      slots.set(item.keyDigest, item);
+    }
+    const delivery = new Map<number, BackfillDeliveredDecision>();
+    for (const proof of proved) {
+      refuseUnless(positiveKey(proof.number) && !delivery.has(proof.number) && isDigest(proof.rowFingerprint) &&
+        isDigest(proof.transcriptProofDigest), "coverage-unproved");
+      delivery.set(proof.number, proof);
+    }
+    const rows: DecisionRow[] = [], conflicts: DecisionConflict[] = [], deliveries: BackfillDeliveredDecision[] = [];
+    let last = 0;
+    for (const stored of source) {
+      checkStoredDecision(stored, session);
+      const { seen_revision: _, ...row } = stored;
+      const { number } = row;
+      refuseUnless(number > last, "coverage-unproved");
+      last = number;
+      const local = owner.get(number), slot = slots.get(decisionSlot(row));
+      const original = { number, displacedFingerprint: displacedFingerprint(stored) };
+      if (local?.state === "present" && local.rowFingerprint === decisionFingerprint(row)) {
+        refuseUnless(local.keyDigest === decisionSlot(row), "coverage-unproved");
+        continue;
+      }
+      if (local?.state === "present" || slot) conflicts.push({ ...original, reason: "owner-wins", winner: local?.state === "present" ? local : slot! });
+      else if (local?.state === "deleted") conflicts.push({ ...original, reason: "owner-removed", winner: local });
+      else {
+        const proof = delivery.get(number);
+        if (local || row.state === "open" || row.state === "answered" && (row.delivered_at === null || proof?.rowFingerprint !== original.displacedFingerprint))
+          conflicts.push({ ...original, reason: "delivery-unproved", winner: null });
+        else {
+          rows.push(row);
+          if (row.state === "answered") deliveries.push(proof!);
+        }
+      }
+    }
+    refuseUnless(destination.length + rows.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+    return { frame: { family: "decisions", rows }, before: [...destination], conflicts, deliveries };
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+export function planBackfillPullRequests(session: SessionId, source: readonly PullRequestRow[],
+  destination: readonly Item[]): BackfillPullRequestBatch | Held {
+  try {
+    refuseUnless(isSession(session), "coverage-unproved");
+    refuseUnless(source.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+    const byKey = membershipIndex("status_pull_requests", destination), rows: PullRequestRow[] = [];
+    let last = "";
+    for (const row of source) {
+      checkPrRow(row, session);
+      refuseUnless(row.key > last, "coverage-unproved");
+      last = row.key;
+      const local = byKey.get(membershipKey("status_pull_requests", session, row.key));
+      if (local?.state === "present" || local?.state === "deleted") continue;
+      refuseUnless(local?.state === "absent" && local.rowFingerprint === prFingerprint(row), "coverage-unproved");
+      rows.push({ ...row });
+    }
+    return { frame: { family: "status_pull_requests", rows }, before: [...destination] };
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+function checkMembershipFrame(frame: DecisionFrame | PullRequestFrame, target: BackfillPin, home: Home): void {
+  refuseUnless(exactObject(frame, "family", "rows") && membershipFamily(frame.family) && Array.isArray(frame.rows), "nonportable-row");
+  refuseUnless(frame.rows.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  let bytes = Buffer.byteLength(canonical({ family: frame.family, rows: [] })), last = frame.family === "decisions" ? 0 : "";
+  for (const [index, row] of frame.rows.entries()) {
+    const key = "number" in row ? row.number : row.key;
+    refuseUnless(key > last, "nonportable-row");
+    last = key;
+    if (frame.family === "status_pull_requests") checkPrRow(row, home.sessionId);
+    checkMembershipChange(frame.family, key, target, home, row);
+    const size = Buffer.byteLength(canonical(row));
+    refuseUnless(size <= MAX_FRAME_ROW_BYTES, "limit-exceeded");
+    bytes += size + (index ? 1 : 0);
+    refuseUnless(bytes <= MAX_PAGE_BYTES, "limit-exceeded");
+  }
+}
+
 function mergeStatusInspection(base: readonly Item[], observed: readonly Item[]): Item[] | Held {
   if (!same(statusFacts(base), statusFacts(observed))) return held("cut-changed");
   const joined = new Map(base.map(item => [item.ordinal, item]));
@@ -1273,7 +1609,7 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
     const work = await enumerateWork(approval.hubMachineId, roster, history, ports);
     if (!Array.isArray(work)) return work;
     const scopes: PlannedScope[] = [], pinned = new Set<string>();
-    let remaining = MAX_PAGES;
+    let remaining = MAX_PAGES, unresolvedDecisions = 0;
     for (const item of work) {
       const { target, basis, families } = item;
       const source = await ports.readSourceCut(basis);
@@ -1282,6 +1618,7 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
       const content = basis.scope.kind === "repo-content";
       if (content && !source.content) return held("coverage-unproved");
       let inventory: Item[] | undefined, statusInventory: Item[] | undefined;
+      const membership = new Map<MembershipFamily, readonly Item[]>();
       const projections: BackfillDigest[] = [], facts: BackfillDigest[] = [];
       const pin = canonical(target);
       let schema: BackfillDigest | undefined;
@@ -1290,7 +1627,7 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
         let feed: Feed | null | undefined;
         for (const undo of item.undos.length ? item.undos : [null]) {
           const observed: Item[] = [];
-          let statusProjection: BackfillDigest | undefined;
+          let familyProjection: BackfillDigest | undefined;
           do {
             if (remaining-- === 0) return held("limit-exceeded");
             const page: Page = { family, after, limit: pageLimit };
@@ -1310,9 +1647,9 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
               if (proof.items.some(row => row.evidence !== "sql" && (!undo || row.evidence !== `undo-${undo.format}`)))
                 return held("undo-unverified");
               observed.push(...proof.items);
-            } else if (family === "status_reports") {
-              if (statusProjection !== undefined && statusProjection !== proof.projectionDigest) return held("cut-changed");
-              statusProjection = proof.projectionDigest;
+            } else if (family === "status_reports" || membershipFamily(family)) {
+              if (familyProjection !== undefined && familyProjection !== proof.projectionDigest) return held("cut-changed");
+              familyProjection = proof.projectionDigest;
               if (observed.length + proof.items.length > MAX_PAGE_ITEMS) return held("limit-exceeded");
               if (proof.items.some(row => row.evidence !== "sql" && (!undo || row.evidence !== `undo-${undo.format}`)))
                 return held("undo-unverified");
@@ -1338,6 +1675,9 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
             if (!Array.isArray(merged)) return merged;
             if (merged.length > MAX_PAGE_ITEMS) return held("limit-exceeded");
             statusInventory = merged;
+          } else if (membershipFamily(family)) {
+            const prior = membership.get(family);
+            membership.set(family, prior ? mergeMembershipInspection(family, prior, observed) : observed);
           }
         }
       }
@@ -1346,6 +1686,18 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
         const statusWork = planBackfillStatus(basis.scope.home.sessionId, source.statusReports, statusInventory);
         if ("status" in statusWork) return statusWork;
         facts.push(digest("status-work", [source.statusReports.map(statusValues), statusWork]));
+        const decisions = membership.get("decisions"), prs = membership.get("status_pull_requests");
+        if (!decisions || !prs || !source.membership) return held("coverage-unproved");
+        const { home } = basis.scope;
+        const decisionWork = planBackfillDecisions(home.sessionId, source.membership.decisions, decisions, source.decisionDeliveries);
+        if ("status" in decisionWork) return decisionWork;
+        const prWork = planBackfillPullRequests(home.sessionId, source.membership.pullRequests, prs);
+        if ("status" in prWork) return prWork;
+        checkMembershipFrame(decisionWork.frame, target, home);
+        checkMembershipFrame(prWork.frame, target, home);
+        unresolvedDecisions += decisionWork.conflicts.filter(conflict => conflict.reason === "delivery-unproved").length;
+        facts.push(digest("decision-work", [source.membership.decisions.map(displacedFingerprint), decisionWork]),
+          digest("pr-work", [source.membership.pullRequests.map(prFingerprint), prWork]));
       }
       if (content) {
         const frames = source.content;
@@ -1376,8 +1728,8 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
     const unprovedCandidates = [...unproved].filter(id => !proved.has(id)).sort();
     return { status: "planned", planDigest: digest("plan", { manifestDigest: approval.manifestDigest, scopes: ordered }),
       scopes: ordered, groups: [...groups.values()], unprovedCandidates,
-      ...(invalidCandidatePositions.length ? { invalidCandidatePositions } : {}) };
-  } catch { return held("coverage-unproved"); }
+      ...(invalidCandidatePositions.length ? { invalidCandidatePositions } : {}), ...(unresolvedDecisions ? { unresolvedDecisions } : {}) };
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
 }
 
 function backupBinding(args: BackfillBackupArgs): BackfillBinding {
@@ -1484,15 +1836,31 @@ function flushArtifact(path: string, flags = 0): void {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-/** One private, receipted SQLite copy for a plan, target pin and source cut.
- * The caller already admitted the exact action through the release port. */
-export async function backupBackfill(args: BackfillBackupArgs, store: BackupStore): Promise<BackfillBackupResult> {
+/** One private, receipted SQLite copy for a plan, target pin and source cut. */
+export function backupBackfill(args: BackfillBackupArgs, store: BackupStore): Promise<BackfillBackupResult> {
+  return backupBoundTarget(args, store, false);
+}
+
+/** Local controller only, not an admitted box action. The store guard proves the exact
+ * hub archive work and its away owner before opening even a read-only handle. */
+export function backupBackfillDecisionArchive(args: BackfillBackupArgs, store: BackupStore): Promise<BackfillBackupResult> {
+  return backupBoundTarget(args, store, true);
+}
+
+function isHubArchiveTarget(target: BackfillPin, basis: BackfillBasis, hub: MachineId): basis is SessionBasis {
+  return basis.scope.kind === "session" && isRoamUuid(hub) && isRoamUuid(basis.scope.home.machineId) &&
+    basis.scope.home.machineId !== hub && isSession(basis.scope.home.sessionId) &&
+    positiveKey(basis.scope.home.homeEpoch) && storeScope(target.storeKey) === "worktree" &&
+    validCut(basis.sourceCut, hub) && same(target, basis.sourceCut.source);
+}
+
+async function backupBoundTarget(args: BackfillBackupArgs, store: BackupStore, localArchive: boolean): Promise<BackfillBackupResult> {
   const binding = backupBinding(args), { target, basis } = binding;
   const base: BackupBase = { version: 1, action: "backup-backfill", releaseId: args.releaseId, requestDigest: args.requestDigest };
   const deadline = performance.now() + PROOF_ALLOWANCE_MS;
   try {
     refuseUnless(validBackupRequest(args), "step-conflict");
-    refuseUnless(target.storeKey === basis.sourceCut.source.storeKey &&
+    refuseUnless(localArchive ? isHubArchiveTarget(target, basis, args.hubMachineId) : target.storeKey === basis.sourceCut.source.storeKey &&
       (basis.scope.kind === "session" ? basis.scope.home.machineId === target.machineId : storeScope(target.storeKey) === "worktree"), "store-changed");
     checkCurrent(store, binding);
     const directory = backupPath(binding, store), file = join(directory, "snapshot.db");
@@ -1637,7 +2005,7 @@ type CheckedStatus = { status: "checked"; statusOrderDigest: BackfillDigest; rea
 export function applyBackfillStatusBatch(work: StatusWork, store: WriteStore<StatusWork>): Held | CheckedStatus {
   try {
     const { target, basis, batch: { frame, before, pruned } } = work;
-    checkStatusTarget(target, basis);
+    checkWorktreeTarget(target, basis);
     const { sessionId } = basis.scope.home;
     checkStatusFrame(frame, sessionId);
     // Adopted and pruned history needs only read-back, not a writable handle.
@@ -1692,6 +2060,243 @@ export function applyBackfillStatusBatch(work: StatusWork, store: WriteStore<Sta
   } catch (error) { return held(problemCode(error, "coverage-unproved")); }
 }
 
+const decisionArchiveTable = "roam_history_decision_archive_v1";
+const decisionConflictTable = "roam_history_decision_conflicts_v1";
+type DecisionEvidenceTable = typeof decisionArchiveTable | typeof decisionConflictTable;
+const decisionEvidenceSchema = (table: DecisionEvidenceTable) => `CREATE TABLE ${table} (
+  archive_key TEXT PRIMARY KEY,
+  binding_json TEXT NOT NULL,${table === decisionArchiveTable ? "\n  row_json TEXT NOT NULL,\n  delivery_json TEXT NOT NULL," : ""}
+  receipt_digest TEXT NOT NULL
+) STRICT, WITHOUT ROWID`;
+function hasDecisionEvidence(db: ReadSqlite, name: DecisionEvidenceTable): boolean {
+  const table = db.prepare("SELECT type,sql FROM main.sqlite_schema WHERE name=? COLLATE NOCASE").get(name) as
+    { type: string; sql: string | null } | undefined;
+  if (!table) return false;
+  refuseUnless(table.type === "table" && table.sql === decisionEvidenceSchema(name) && !db.prepare(`SELECT 1 FROM main.sqlite_schema
+    WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1`).get(name), "archive-mismatch");
+  return true;
+}
+function decisionReceipt(work: DecisionWork, owner: BackfillPin, conflict: DecisionConflict) {
+  const { basis, manifestDigest, planDigest } = work, { source } = basis.sourceCut;
+  const { sessionId, homeEpoch } = basis.scope.home;
+  const key = rowKey(sessionId, conflict.number);
+  const archiveKey = digest("decision-archive-key", [source, owner, sessionId, homeEpoch, key, conflict.displacedFingerprint,
+    conflict.winner?.rowFingerprint ?? null]);
+  // The archive identity survives a retry. The receipt certifies these exact admitted
+  // facts, including the proved winner and the source cut, for one approved plan.
+  const binding = { archiveKey, key, owner, basis, manifestDigest, planDigest, conflict };
+  return { archiveKey, bindingJson: canonical(binding), receiptDigest: digest("receipt", binding) };
+}
+const originalDelivery = (row: StoredDecision) => row.answer_seq === null ? null :
+  { id: `D${row.number}`, answerSeq: row.answer_seq, deliveredAt: row.delivered_at };
+type DecisionReceipt = ReturnType<typeof decisionReceipt>;
+type DecisionEvidence = DecisionReceipt & { rowJson?: string; deliveryJson?: string };
+function decisionEvidenceReader(db: ReadSqlite, table: DecisionEvidenceTable) {
+  const archive = table === decisionArchiveTable;
+  const boundedText = (column: string, max: number) =>
+    `CASE WHEN length(CAST(${column} AS BLOB))<=${max} THEN CAST(${column} AS BLOB) END AS ${column}`;
+  const columns = [boundedText("binding_json", 8192), boundedText("receipt_digest", 64),
+    ...(archive ? [boundedText("row_json", MAX_UNDO_LINE_BYTES * 6 + 4096), boundedText("delivery_json", 256)] : [])];
+  const read = db.prepare(`SELECT ${columns.join(",")} FROM main.${table} WHERE archive_key=?`);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  return (key: BackfillDigest): DecisionEvidence | undefined => {
+    const row = read.get(key) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    function text(column: string): string {
+      const bytes = row![column];
+      refuseUnless(bytes instanceof Uint8Array, "archive-mismatch");
+      try { return decoder.decode(bytes); } catch { throw new BackfillRefusal("archive-mismatch"); }
+    }
+    const receiptDigest = text("receipt_digest");
+    refuseUnless(isDigest(receiptDigest), "archive-mismatch");
+    return { archiveKey: key, bindingJson: text("binding_json"), receiptDigest,
+      ...(archive ? { rowJson: text("row_json"), deliveryJson: text("delivery_json") } : {}) };
+  };
+}
+function saveDecisionEvidence(db: Db, table: DecisionEvidenceTable, records: readonly DecisionEvidence[]): void {
+  if (!records.length) return;
+  if (!hasDecisionEvidence(db, table)) db.exec(decisionEvidenceSchema(table));
+  const read = decisionEvidenceReader(db, table), archive = table === decisionArchiveTable;
+  const insert = db.prepare(`INSERT INTO main.${table} (archive_key,binding_json,receipt_digest${archive ? ",row_json,delivery_json" : ""})
+    VALUES (?,?,?${archive ? ",?,?" : ""})`);
+  for (const record of records) {
+    if (!read(record.archiveKey)) insert.run(record.archiveKey, record.bindingJson, record.receiptDigest,
+      ...(archive ? [record.rowJson, record.deliveryJson] : []));
+    refuseUnless(same(read(record.archiveKey), record), "archive-mismatch");
+  }
+}
+
+function decisionAfter(work: DecisionWork): Item[] {
+  const { batch, target, basis: { scope: { home } } } = work;
+  const { before, conflicts, deliveries, frame } = batch;
+  refuseUnless(frame.family === "decisions", "nonportable-row");
+  checkMembershipFrame(frame, target, home);
+  const items = membershipIndex("decisions", before), slots = new Set(before.filter(item => item.state === "present").map(item => item.keyDigest));
+  const byNumber = new Map(deliveries.map(proof => [proof.number, proof]));
+  refuseUnless(byNumber.size === deliveries.length && deliveries.length === frame.rows.filter(row => row.state === "answered").length &&
+    conflicts.length <= MAX_PAGE_ITEMS && items.size + frame.rows.length <= MAX_PAGE_ITEMS, "coverage-unproved");
+  let last = 0;
+  for (const conflict of conflicts) {
+    const { number, displacedFingerprint, winner, reason } = conflict;
+    refuseUnless(positiveKey(number) && number > last && isDigest(displacedFingerprint), "coverage-unproved");
+    refuseUnless(reason === "delivery-unproved" ? winner === null : winner !== null &&
+      (reason === "owner-wins" ? winner.state === "present" : reason === "owner-removed" && winner.state === "deleted") &&
+      same(items.get(winner.ordinal), winner), "coverage-unproved");
+    last = number;
+  }
+  const excluded = new Set(conflicts.map(conflict => conflict.number));
+  for (const row of frame.rows) {
+    const { number } = row, proof = byNumber.get(number), slot = decisionSlot(row);
+    refuseUnless(!items.has(number) && !excluded.has(number) && !slots.has(slot) && (row.state === "withdrawn" ||
+      row.state === "answered" && row.delivered_at !== null && proof && isDigest(proof.rowFingerprint) &&
+      isDigest(proof.transcriptProofDigest)), "coverage-unproved");
+    slots.add(slot);
+    items.set(number, { keyDigest: slot, ordinal: number, rowFingerprint: decisionFingerprint(row), state: "present", evidence: "sql" });
+  }
+  return orderedMembership(items).map(([, item]) => item);
+}
+
+/** Writes fills and private conflict evidence in the owner store, never a new pending answer. */
+export function applyBackfillDecisionBatch(work: DecisionWork, store: WriteStore<DecisionWork>) {
+  try {
+    const { target, basis, batch } = work, { home } = basis.scope, { sessionId } = home;
+    checkWorktreeTarget(target, basis);
+    const expected = currentMembershipFacts(decisionAfter(work));
+    refuseUnless(batch.frame.rows.length || batch.conflicts.length, "coverage-unproved");
+    return withBackfillWrite(work, store, db => {
+      const current = () => currentMembershipFacts(currentMembership(db, target, home, "decisions").items.values());
+      const { items, versions } = currentMembership(db, target, home, "decisions");
+      refuseUnless(same(currentMembershipFacts(items.values()), currentMembershipFacts(batch.before)), "cut-changed");
+      const tracked = priorChange(db, "decisions");
+      const insert = db.prepare(`INSERT INTO main.decisions (${decisionColumns.map(quoteColumn).join(",")})
+        VALUES (${decisionColumns.map(() => "?").join(",")})`);
+      for (const row of batch.frame.rows) {
+        refuseUnless(!versions.has(String(row.number)) && !tracked(rowKey(sessionId, row.number)), "cut-changed");
+        insert.run(...columnValues(row, decisionColumns));
+      }
+      const records = batch.conflicts.map(conflict => decisionReceipt(work, target, conflict));
+      saveDecisionEvidence(db, decisionConflictTable, records);
+      const after = current();
+      refuseUnless(same(after, expected), "cut-changed");
+      return { status: "checked" as const, readBackDigest: digest("decision-read-back", [after, records.map(row => row.receiptDigest)]) };
+    });
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+function checkDecisionArchiveWork(work: DecisionArchiveWork): void {
+  checkWorktreeTarget(work.owner, work.basis);
+  refuseUnless(validPin(work.owner, work.basis.scope.home.machineId) &&
+    isHubArchiveTarget(work.target, work.basis, work.target.machineId), "store-changed");
+}
+
+function checkHubDecisions(db: ReadSqlite, work: DecisionArchiveWork, expectedOwner: readonly Item[]): void {
+  const { sessionId } = work.basis.scope.home;
+  const owner = new Map(expectedOwner.filter(item => item.state === "present").map(item => [item.ordinal, item.rowFingerprint]));
+  const conflicts = new Map(work.batch.conflicts.map(row => [row.number, row.displacedFingerprint]));
+  for (const row of readDecisionRows(db, sessionId)) {
+    refuseUnless(owner.get(row.number) === decisionFingerprint(row) || conflicts.get(row.number) === displacedFingerprint(row), "cut-changed");
+  }
+}
+
+type CheckedArchive = { status: "checked"; archiveReceiptDigests: readonly BackfillDigest[] };
+/** In-process hub effect only. The caller obtained the current owner proof over the
+ * checked route and rechecks admission under the local fences. No network in SQL. */
+export function archiveBackfillDecisions(work: DecisionArchiveWork, store: WriteStore<DecisionArchiveWork>,
+  ownerProof: readonly Item[]): Held | CheckedArchive {
+  try {
+    checkDecisionArchiveWork(work);
+    const expected = decisionAfter(work);
+    membershipIndex("decisions", ownerProof);
+    refuseUnless(same(currentMembershipFacts(ownerProof), currentMembershipFacts(work.batch.before)), "cut-changed");
+    const { sessionId } = work.basis.scope.home;
+    refuseUnless(work.batch.conflicts.length, "coverage-unproved");
+    return withBackfillWrite(work, store, db => {
+      checkHubDecisions(db, work, expected);
+      const read = decisionReader(db, sessionId);
+      const records = work.batch.conflicts.map(conflict => {
+        let row: StoredDecision;
+        try { row = read(conflict.number); } catch { throw new BackfillRefusal("cut-changed"); }
+        refuseUnless(displacedFingerprint(row) === conflict.displacedFingerprint, "cut-changed");
+        const receipt = decisionReceipt(work, work.owner, conflict);
+        return { ...receipt, rowJson: canonical({ ...row, roam_key: rowKey(sessionId, row.number) }), deliveryJson: canonical(originalDelivery(row)) };
+      });
+      saveDecisionEvidence(db, decisionArchiveTable, records);
+      return { status: "checked" as const, archiveReceiptDigests: sortedSet(records.map(row => row.receiptDigest)) };
+    });
+  } catch (error) { return held(problemCode(error, "archive-mismatch")); }
+}
+
+/** Verify the actual archived row and its original delivery even after the owner's
+ * seed has replaced the hub base row. The owner proof must be fresh, not a saved reply. */
+export function verifyBackfillDecisionArchives(work: DecisionArchiveWork, store: Pick<BackupStore, "openReadOnly" | "checkCurrent">,
+  ownerProof: readonly Item[]): Held | CheckedArchive {
+  try {
+    checkDecisionArchiveWork(work);
+    const expected = decisionAfter(work);
+    membershipIndex("decisions", ownerProof);
+    refuseUnless(same(currentMembershipFacts(ownerProof), currentMembershipFacts(expected)), "cut-changed");
+    checkCurrent(store, work);
+    if (work.batch.conflicts.some(conflict => conflict.reason === "delivery-unproved")) return held("coverage-unproved");
+    const db = openBackfillRead(store, work.target), { sessionId } = work.basis.scope.home;
+    try {
+      return db.raw.transaction(() => {
+        checkBackfillIdentity(db, work.target);
+        checkHubDecisions(db, work, expected);
+        if (!work.batch.conflicts.length) return { status: "checked" as const, archiveReceiptDigests: [] };
+        refuseUnless(hasDecisionEvidence(db, decisionArchiveTable), "archive-mismatch");
+        const read = decisionEvidenceReader(db, decisionArchiveTable);
+        const receipts = work.batch.conflicts.map(conflict => {
+          const receipt = decisionReceipt(work, work.owner, conflict), saved = read(receipt.archiveKey);
+          refuseUnless(saved && saved.bindingJson === receipt.bindingJson && saved.receiptDigest === receipt.receiptDigest && saved.rowJson,
+            "archive-mismatch");
+          try {
+            const parsed = parseRoamJson(saved.rowJson);
+            refuseUnless(exactObject(parsed, "roam_key", ...storedDecisionColumns), "archive-mismatch");
+            const { roam_key, ...row } = parsed;
+            checkStoredDecision(row, sessionId);
+            refuseUnless(roam_key === rowKey(sessionId, conflict.number) && row.number === conflict.number &&
+              displacedFingerprint(row) === conflict.displacedFingerprint && saved.deliveryJson === canonical(originalDelivery(row)) &&
+              saved.rowJson === canonical(parsed), "archive-mismatch");
+          } catch { throw new BackfillRefusal("archive-mismatch"); }
+          return receipt.receiptDigest;
+        });
+        return { status: "checked" as const, archiveReceiptDigests: sortedSet(receipts) };
+      }).deferred();
+    } finally { db.close(); }
+  } catch (error) { return held(problemCode(error, "archive-mismatch")); }
+}
+
+/** Fills only admitted never-copied PR rows, with the schema's local cache defaults.
+ * The owner fence rechecks complete absence coverage, including uncaptured history. */
+export function applyBackfillPullRequestBatch(work: PullRequestWork, store: WriteStore<PullRequestWork>) {
+  try {
+    const { basis, target, batch } = work, { home } = basis.scope, { sessionId } = home;
+    checkWorktreeTarget(target, basis);
+    const { frame, before } = batch;
+    refuseUnless(frame.family === "status_pull_requests" && frame.rows.length, "coverage-unproved");
+    checkMembershipFrame(frame, target, home);
+    const expected = membershipIndex("status_pull_requests", before);
+    for (const row of frame.rows) {
+      const key = membershipKey("status_pull_requests", sessionId, row.key), claim = expected.get(key);
+      refuseUnless(claim?.state === "absent" && claim.rowFingerprint === prFingerprint(row), "coverage-unproved");
+      expected.set(key, { ...claim, state: "present" });
+    }
+    return withBackfillWrite(work, store, db => {
+      const family = "status_pull_requests", { items, versions } = currentMembership(db, target, home, family);
+      refuseUnless(same(currentMembershipFacts(items.values()), currentMembershipFacts(before)), "cut-changed");
+      const tracked = priorChange(db, family);
+      const insert = db.prepare("INSERT INTO main.status_pull_requests (session_id,key,url,generation) VALUES (?,?,?,?)");
+      for (const row of frame.rows) {
+        refuseUnless(!versions.has(row.key) && !tracked(rowKey(sessionId, row.key)), "cut-changed");
+        insert.run(...columnValues(row, prColumns));
+      }
+      const after = currentMembershipFacts(currentMembership(db, target, home, family).items.values());
+      refuseUnless(same(after, currentMembershipFacts(expected.values())), "cut-changed");
+      return { status: "checked" as const, prMembershipDigest: digest("pr-membership", after) };
+    });
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
 /** One page of already admitted work. No offer reset, parallel cursor, or release receipt. */
 export function applyBackfillConversationPage(work: ConversationWork, store: WriteStore<ConversationWork>):
   Held | { status: "received"; position: ConversationFeedPosition } {
@@ -1730,5 +2335,7 @@ export function applyBackfillConversationPage(work: ConversationWork, store: Wri
 export async function applyContextBackfill(approval: BackfillApproval, ports: BackfillPorts, planDigest: string, pageLimit?: number): Promise<Held> {
   if (!isDigest(planDigest)) return held("coverage-unproved");
   const current = await planContextBackfill(approval, ports, pageLimit);
-  return current.status === "held" ? current : held(current.planDigest === planDigest ? "not-prepared" : "cut-changed");
+  if (current.status === "held") return current;
+  if (current.planDigest !== planDigest) return held("cut-changed");
+  return held(current.unresolvedDecisions ? "coverage-unproved" : "not-prepared");
 }

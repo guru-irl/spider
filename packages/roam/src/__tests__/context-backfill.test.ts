@@ -184,8 +184,8 @@ function fixture(fixedVector = false) {
         const statusReports = !repo && basis.scope.kind === "session"
           ? db.prepare(selectStatus).all(basis.scope.home.sessionId) as unknown as readonly BackfillStatusRow[] : undefined;
         const membership = !repo && basis.scope.kind === "session" ? {
-          decisions: db.prepare(selectDecisions).all(basis.scope.home.sessionId) as ReturnType<typeof decisionRow>[],
-          pullRequests: db.prepare(selectPrs).all(basis.scope.home.sessionId) as ReturnType<typeof prRow>[],
+          decisions: db.prepare(selectDecisions).all(basis.scope.home.sessionId) as unknown as ReturnType<typeof decisionRow>[],
+          pullRequests: db.prepare(selectPrs).all(basis.scope.home.sessionId) as unknown as ReturnType<typeof prRow>[],
         } : undefined;
         return { status: "observed", conversation, statusReports, membership, cut: { source, through,
           projectionDigest: fixedVector && basis.scope.kind === "session" && source.storeKey === hubRepo.storeKey
@@ -1458,6 +1458,9 @@ it("adopts the ledger's delivered decision and archives the full displaced D1 be
     ]);
   } finally { read.close(); }
   expect(decisions(f.hub)).toEqual([decisionRow(1, "A"), delivered]);
+  // Model the later seed's result without running activation in this test.
+  f.hub.prepare("UPDATE decisions SET answer_json=? WHERE session_id=? AND number=1").run(live.answer_json, live.session_id);
+  expect(verifyBackfillDecisionArchives(work, hub.store, f.items("decisions"))).toEqual(saved);
   expect(decisions(f.owner)).toEqual([live, delivered]);
   expect(f.owner.prepare("SELECT entity,row_key,op FROM roam_changes ORDER BY seq").all()).toEqual(journal);
 });
@@ -1470,6 +1473,10 @@ it.each(["changed hub value", "changed winner", "changed archive body", "wrong e
       f.hub.prepare("UPDATE decisions SET note='New source note' WHERE number=1").run();
       expect(archiveBackfillDecisions(work, hub.store, before)).toEqual({ status: "held", code: "cut-changed" });
       expect(f.hub.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_history_decision_archive_v1'").get()).toBeUndefined();
+      f.hub.prepare("UPDATE decisions SET note=NULL WHERE number=1").run();
+      expect(archiveBackfillDecisions(work, hub.store, before)).toMatchObject({ status: "checked" });
+      f.hub.prepare("UPDATE decisions SET note='New source note' WHERE number=1").run();
+      expect(verifyBackfillDecisionArchives(work, hub.store, f.items("decisions"))).toEqual({ status: "held", code: "cut-changed" });
       return;
     }
     expect(archiveBackfillDecisions(work, hub.store, before)).toMatchObject({ status: "checked" });

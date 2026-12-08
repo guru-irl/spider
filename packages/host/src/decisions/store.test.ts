@@ -182,14 +182,22 @@ it.each(["unreadable", "unattributed", "invalid identity"] as const)("does not a
   const existing = local.post(fields);
   const receipt = mode === "unattributed"
     ? transcript.appendCustomMessageEntry("spider.decision", "Unknown answer", true, { id: "D1", answerSeq: 1 })
-    : appendReceipt(transcript, "D1", mode === "invalid identity" ? 1.5 : 1);
+    : appendReceipt(transcript, "D8", mode === "invalid identity" ? 1.5 : 4);
+  let unreadable = mode === "unreadable";
   Object.assign(target.manager, windowedHistory(() => transcript.getEntries(), () => transcript.getLeafId(), {
-    readBody(row) { if (mode === "unreadable" && row.id === receipt) throw Error("Fixture receipt unreadable"); },
+    readBody(row) { if (unreadable && row.id === receipt) throw Error("Fixture receipt unreadable"); },
   }));
   const session = target.start();
   expect(() => session.store.post(fields)).toThrow(/history.*unavailable/i);
   expect(() => session.submit(draft(existing.id))).toThrow(/history.*unavailable/i);
   expect(session.store.list()).toEqual([existing]);
+  if (mode === "unreadable") {
+    unreadable = false;
+    const reopened = target.start();
+    expect(reopened.submit(draft(existing.id))).toMatchObject({ id: "D1", answerSeq: 5, deliveredAt: null });
+    const next = reopened.store.post(fields);
+    expect(reopened.submit(draft(next.id))).toMatchObject({ id: "D9", answerSeq: 6, deliveredAt: null });
+  }
 });
 
 it("validates each portable change captured from the local decision store", () => {

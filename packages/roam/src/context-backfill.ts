@@ -1753,11 +1753,11 @@ function checkBackupSpace(store: BackupStore, bytes: number, deadline: number): 
   const { bavail, bsize } = statfsSync(store.backup.directory, { bigint: true });
   refuseUnless(bavail * bsize >= BigInt(bytes) + BigInt(store.backup.minFreeBytes), "resource-hold");
 }
-function checkCurrent(store: BackupStore, binding: BackfillBinding): void {
+function checkCurrent(store: Pick<BackupStore, "checkCurrent">, binding: BackfillBinding): void {
   const problem = store.checkCurrent(binding);
   if (problem) throw new BackfillRefusal(problem.code);
 }
-function openBackfillRead(store: BackupStore, target: BackfillPin): Db {
+function openBackfillRead(store: Pick<BackupStore, "openReadOnly">, target: BackfillPin): Db {
   const { db, pin } = store.openReadOnly(target);
   try {
     refuseUnless(db.raw.readonly && !db.raw.inTransaction && same(pin, target), "store-changed");
@@ -2157,7 +2157,8 @@ function decisionAfter(work: DecisionWork): Item[] {
 }
 
 /** Writes fills and private conflict evidence in the owner store, never a new pending answer. */
-export function applyBackfillDecisionBatch(work: DecisionWork, store: WriteStore<DecisionWork>) {
+export function applyBackfillDecisionBatch(work: DecisionWork, store: WriteStore<DecisionWork>):
+  Held | { status: "checked"; readBackDigest: BackfillDigest } {
   try {
     const { target, basis, batch } = work, { home } = basis.scope, { sessionId } = home;
     checkWorktreeTarget(target, basis);
@@ -2268,7 +2269,8 @@ export function verifyBackfillDecisionArchives(work: DecisionArchiveWork, store:
 
 /** Fills only admitted never-copied PR rows, with the schema's local cache defaults.
  * The owner fence rechecks complete absence coverage, including uncaptured history. */
-export function applyBackfillPullRequestBatch(work: PullRequestWork, store: WriteStore<PullRequestWork>) {
+export function applyBackfillPullRequestBatch(work: PullRequestWork, store: WriteStore<PullRequestWork>):
+  Held | { status: "checked"; prMembershipDigest: BackfillDigest } {
   try {
     const { basis, target, batch } = work, { home } = basis.scope, { sessionId } = home;
     checkWorktreeTarget(target, basis);

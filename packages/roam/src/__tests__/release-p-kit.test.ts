@@ -182,8 +182,14 @@ it('pins the O journal refusal separately for size and ordinary-write drift', ()
 });
 
 const backupWorker = fileURLToPath(new URL('./fixtures/release-p-sqlite-backup.py', import.meta.url));
-const sqliteOutputs = [['catalog', 'spider.sqlite'], ['usage', 'usage.sqlite'],
-  ['journal', 'roam-journal.sqlite'], ['worktree', 'linked-worktree.sqlite']] as const;
+const sqliteOutputs = [
+  ['catalog', 'spider.sqlite', 'global/spider.db'],
+  ['usage', 'usage.sqlite', 'global/usage.db'],
+  ['journal', 'roam-journal.sqlite', 'global/roam/journal.db'],
+  ['worktree', 'linked-worktree.sqlite', 'global/roam/stores/worktree.db'],
+  ['repo', 'linked-repo.sqlite', 'global/roam/stores/repo.db'],
+  ['intercom', 'intercom.sqlite', 'global/roam/intercom/queue.db'],
+] as const;
 
 function backupFixture(control: 'online' | 'wrong-store' | 'unsafe-source' | 'unsafe-tar') {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'backup-fixture-'));
@@ -206,7 +212,7 @@ function privateFile(file: string) {
 
 describe('SQLite-only backup', () => {
   it('publishes individual store-bound snapshots with committed WAL content and a separate metadata archive', () => {
-    const { backups, child } = backupFixture('online');
+    const { root, backups, child } = backupFixture('online');
     expect(child.status, child.stderr).toBe(0);
     expect(readdirSync(backups)).toEqual(['fixture-install']);
     const completed = join(backups, 'fixture-install');
@@ -214,7 +220,7 @@ describe('SQLite-only backup', () => {
     expect(lstatSync(completed).mode & 0o7777).toBe(0o700);
 
     const expected = { version: 1, kind: 'sqlite-online-backup', machineId: '00000000-0000-4000-8000-000000000002', operationId: 'fixture-install' };
-    const stores = sqliteOutputs.map(([key, file]) => {
+    const stores = sqliteOutputs.map(([key, file, sourceName]) => {
       const path = join(completed, file);
       const db = new DatabaseSync(path, { readOnly: true });
       try {
@@ -222,7 +228,16 @@ describe('SQLite-only backup', () => {
         expect(db.prepare('SELECT * FROM binding').all()).toEqual([{ machine: expected.machineId, store: key, stream: `stream-${key}` }]);
         expect(db.prepare('SELECT value FROM facts').all()).toEqual([{ value: `committed-in-wal:${key}` }]);
       } finally { db.close(); }
-      return { storeKey: key, streamId: `stream-${key}`, quickCheck: 'ok', ...privateFile(path) };
+      const sourcePath = join(root, sourceName);
+      const { dev, ino } = lstatSync(sourcePath, { bigint: true });
+      const source = new DatabaseSync(sourcePath, { readOnly: true });
+      try {
+        expect(source.prepare('SELECT value FROM facts').all()).toEqual([
+          { value: `committed-in-wal:${key}` }, { value: 'after-backup' },
+        ]);
+      } finally { source.close(); }
+      return { storeKey: key, streamId: `stream-${key}`, source: { name: sourceName, dev: String(dev), ino: String(ino) },
+        quickCheck: 'ok', ...privateFile(path) };
     });
     const archive = privateFile(join(completed, 'metadata.tar'));
     const members = execFileSync('/usr/bin/tar', ['-tf', join(completed, archive.file)], {
@@ -241,6 +256,7 @@ describe('SQLite-only backup', () => {
     expect(child.stderr.trim()).toBe(`HOLD (fixture only): ${reason}`);
     expect(existsSync(join(backups, 'fixture-install'))).toBe(false);
     if (control !== 'unsafe-tar') expect(existsSync(backups)).toBe(false);
+    else expect(existsSync(join(backups, 'fixture-install.partial', 'receipt.json'))).toBe(false);
   });
 });
 

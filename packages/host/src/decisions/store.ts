@@ -19,14 +19,17 @@ export class DecisionDatabaseError extends Error {}
 
 export const DECISION_MESSAGE_TYPE = "spider.decision";
 export type DecisionReceiptHistory = Pick<ExtensionContext["sessionManager"], "getSessionId" | "getEntries">;
-type ReceiptIdentity = { id: DecisionId; number: number; answerSeq: number };
+export type DecisionReceipt = {
+  id: DecisionId; number: number; answerSeq: number;
+  content: unknown; title: unknown; answer: unknown; note: unknown;
+};
 
 export function readDecisionReceipts<T>(manager: DecisionReceiptHistory, sessionId: string,
-  consume: (receipts: Iterable<ReceiptIdentity>) => T): T {
-  function* receipts(entries: Iterable<SessionEntry>): Iterable<ReceiptIdentity> {
+  consume: (receipts: Iterable<DecisionReceipt>) => T): T {
+  function* receipts(entries: Iterable<SessionEntry>): Iterable<DecisionReceipt> {
     for (const entry of entries) {
       if (entry.type !== "custom_message" || entry.customType !== DECISION_MESSAGE_TYPE) continue;
-      const details = entry.details as { sessionId?: unknown; id?: unknown; answerSeq?: unknown } | null | undefined;
+      const details = entry.details as Record<string, unknown> | null | undefined;
       if (typeof details?.sessionId !== "string" || !details.sessionId) throw Error("Unattributed decision receipt");
       // A Pi fork inherits entries but not the original session's decisions.
       if (details.sessionId !== sessionId) continue;
@@ -37,7 +40,8 @@ export function readDecisionReceipts<T>(manager: DecisionReceiptHistory, session
           typeof answerSeq !== "number" || !Number.isSafeInteger(answerSeq) || answerSeq < 1) {
         throw Error("Invalid decision receipt identity");
       }
-      yield { id: canonicalId, number, answerSeq };
+      const { title, answer, note } = details;
+      yield { id: canonicalId, number, answerSeq, content: entry.content, title, answer, note };
     }
   }
   try {

@@ -464,6 +464,8 @@ describe("decision delivery", () => {
         const first = store.answer(draft("D1"));
         store.post(fields);
         const second = store.answer(draft("D2"));
+        store.post(fields);
+        store.answer(draft("D3"));
         const original = makeDecisionMessage(first);
         if (mismatch === "duplicate") {
           manager.appendCustomMessageEntry(original.customType, original.content, original.display, original.details);
@@ -472,6 +474,8 @@ describe("decision delivery", () => {
           mismatch === "note" ? { note: "Check the write count." } :
           mismatch === "title" ? { title: "Compare latency" } :
           mismatch === "question" ? { question: "Which write path?" } :
+          // Same rendered answer as D1, but a different saved answer kind.
+          mismatch === "answer" ? { answer: { kind: "custom", text: "Write-through" } } :
           { answer: { kind: "options", labels: ["No cache"] } }
         ) });
         const fork = manager.getLeafId()!;
@@ -487,9 +491,10 @@ describe("decision delivery", () => {
         live.emit("agent_settled");
         await nextTick();
         expect(live.sent).toEqual([]);
-        expect(live.active().store.pendingAnswers()).toMatchObject([{
-          id: "D1", answerSeq: 1, deliveredAt: null, answer: { kind: "options", labels: ["Write-through"] },
-        }]);
+        expect(live.active().store.pendingAnswers()).toMatchObject([
+          { id: "D1", answerSeq: 1, deliveredAt: null, answer: { kind: "options", labels: ["Write-through"] } },
+          { id: "D3", deliveredAt: null },
+        ]);
         expect(live.active().store.list()[1]).toMatchObject({ id: "D2", deliveredAt: 12345 });
         expect(loggedWarnings(manager.getSessionId(), "decisions")).toContainEqual(expect.stringMatching(/D1.*receipt.*conflict/i));
         live.emit("session_shutdown", "quit");
@@ -501,6 +506,10 @@ describe("decision delivery", () => {
   it.each(["conflict", "unreadable", "matching"] as const)("rechecks %s history before retrying an interrupted send", async mode => {
     const manager = persisted();
     const live = controlled(manager, "tui", false);
+    let unreadableId: string | undefined;
+    if (mode === "unreadable") Object.assign(live.manager, windowedHistory(() => manager.getEntries(), () => manager.getLeafId(), {
+      readBody(row) { if (row.id === unreadableId) throw Error("Fixture receipt unreadable"); },
+    }));
     live.emit("session_start", "startup");
     live.active().store.post(fields);
     const saved = live.active().submit(draft("D1"));
@@ -510,10 +519,7 @@ describe("decision delivery", () => {
     live.emit("agent_settled"); // The first attempt did not append a receipt.
 
     const evidence = makeDecisionMessage(mode === "conflict" ? { ...saved, note: "Different answer note." } : saved);
-    const receipt = manager.appendCustomMessageEntry(evidence.customType, evidence.content, evidence.display, evidence.details);
-    if (mode === "unreadable") Object.assign(live.manager, windowedHistory(() => manager.getEntries(), () => manager.getLeafId(), {
-      readBody(row) { if (row.id === receipt) throw Error("Fixture receipt unreadable"); },
-    }));
+    unreadableId = manager.appendCustomMessageEntry(evidence.customType, evidence.content, evidence.display, evidence.details);
     expect(live.emit("before_agent_start", undefined, { messageType: "user" })).toEqual([undefined]);
     expect(live.active().store.pendingAnswers().map(row => row.id)).toEqual(mode === "matching" ? [] : ["D1"]);
     if (mode !== "matching") expect(loggedWarnings(manager.getSessionId(), "decisions")).toContainEqual(expect.stringMatching(

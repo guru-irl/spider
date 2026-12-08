@@ -7,6 +7,11 @@ import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { expect, onTestFinished, test } from 'vitest';
 import { PANE_ENDPOINT_BOOTSTRAP } from '../herdr/pane-installation.js';
+import { createProductionPaneEndpointPorts } from '../herdr/bin/pane-endpoint.js';
+import { createPaneRemoteRequest } from '../herdr/pane-transport.js';
+import { HerdrError } from '../../../herdr/src/client/parse.js';
+import type { CoreId, HcByteOptions } from '../../../herdr/src/contracts.js';
+import { paneEndpointNeedsSetup } from '../../../herdr/src/panes/bootstrap.js';
 import { createPaneReleaseFixture } from '../../../herdr/src/__tests__/fixtures/pane-release-layout.js';
 
 const legacy = readFileSync(new URL('./fixtures/pane-bootstrap-legacy.cjs.txt', import.meta.url), 'utf8');
@@ -130,4 +135,126 @@ test.each(cases)('managed link or invalid member never imports: %s', (kind: type
   expect(result.status, result.stderr).toBe(1);
   expect(JSON.parse(result.stderr).code).toBe(kind === 'wrong SHA' ? 'pane-endpoint-build-mismatch' : 'pane-installation-unsafe');
   expect(() => readFileSync(f.sentinel)).toThrow();
+});
+
+
+const nativeSource = String.raw`/** @param {string} digest */
+export function createProductionPaneEndpointPorts(digest) { return {protocol:1, buildDigest:digest}; }
+/** @param {string[]} argv */
+export async function runPaneEndpointCli(argv) {
+  const request = JSON.parse(argv[1]);
+  if (request.op === 'handshake') return argv[1];
+  const names = ['better-sqlite3', 'better-sqlite3/package.json', 'sqlite-vec'];
+  const paths = names.map(/** @param {string} name */ (name) => import.meta.resolve(name));
+  await import('better-sqlite3');
+  return JSON.stringify({version:1, op:'list', paths});
+}
+`;
+
+async function nativeFixture(layout: 'hoisted' | 'nested') {
+  const f = fixture();
+  const release = await createPaneReleaseFixture(f.root, { layout, label: 'b'.repeat(64) });
+  const pin = createHash('sha256').update(nativeSource).digest('hex');
+  writeFileSync(join(f.pkg, 'dist/herdr/pane-endpoint.mjs'), nativeSource);
+  f.entry.endpoint = { ...ref(), digest: pin };
+  f.entry.packageRoot = release.packageRoot;
+  f.save();
+  const lookup = join(f.root, 'lookups');
+  const preload = join(f.root, 'preload.cjs');
+  writeFileSync(preload, String.raw`const M = require('node:module'), fs = require('node:fs');
+const original = M._resolveFilename;
+/** @param {string} name @param {...any} args */
+M._resolveFilename = function(name, ...args) {
+  if (['better-sqlite3', 'better-sqlite3/package.json', 'sqlite-vec'].includes(name)) fs.appendFileSync(process.env.LOOKUPS, name+'\n');
+  return original.call(this, name, ...args);
+};`);
+  const run = (op: 'handshake' | 'list') => spawnSync(process.execPath,
+    ['-r', preload, '-e', PANE_ENDPOINT_BOOTSTRAP, pin, '1', JSON.stringify(op === 'handshake'
+      ? { version: 1, op, protocol: 1, buildDigest: pin }
+      : { version: 1, op, cursor: null, consoleCores: [] })],
+    { env: { ...process.env, SPIDER_GLOBAL_ROOT: f.root, LOOKUPS: lookup }, encoding: 'utf8', timeout: 5000 });
+  return { ...f, ...release, lookup, run };
+}
+
+test.each(['hoisted', 'nested'] as const)('managed list uses the hoisted release and nested npm variants: %s', async (layout: 'hoisted' | 'nested') => {
+  const f = await nativeFixture(layout);
+  const result = f.run('list');
+  expect(result.status, result.stderr).toBe(0);
+  expect(readFileSync(f.lookup, 'utf8')).toContain('better-sqlite3');
+  expect(JSON.parse(result.stdout).paths).toEqual([
+    new URL(`file://${join(f.nativeModules, 'better-sqlite3/index.js')}`).href,
+    new URL(`file://${join(f.nativeModules, 'better-sqlite3/package.json')}`).href,
+    new URL(`file://${join(f.nativeModules, 'sqlite-vec/index.js')}`).href,
+  ]);
+});
+
+
+test('managed list refuses missing natives instead of using an ancestor decoy', async () => {
+  const f = await nativeFixture('nested');
+  rmSync(f.nativeModules, { recursive: true });
+  const decoy = join(f.root, 'node_modules');
+  for (const name of ['better-sqlite3', 'sqlite-vec']) {
+    const dir = join(decoy, name); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, main: 'index.js' }));
+    writeFileSync(join(dir, 'index.js'), `require('node:fs').writeFileSync(${JSON.stringify(f.sentinel)}, 'decoy');`);
+  }
+  const handshake = f.run('handshake');
+  expect(handshake.status, handshake.stderr).toBe(0);
+  expect(() => readFileSync(f.lookup)).toThrow();
+  const result = f.run('list');
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stderr).code).toBe('pane-endpoint-stale');
+  expect(() => readFileSync(f.sentinel)).toThrow();
+});
+
+
+test('managed handshake ignores a vanished roam release', async () => {
+  const f = await nativeFixture('hoisted');
+  rmSync(join(f.root, 'spider-releases'), { recursive: true });
+  const handshake = f.run('handshake');
+  expect(handshake.status, handshake.stderr).toBe(0);
+  expect(() => readFileSync(f.lookup)).toThrow();
+  const result = f.run('list');
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stderr).code).toBe('pane-endpoint-stale');
+});
+
+
+test('verified managed context bypasses the legacy pushed link gate', async () => {
+  const f = await nativeFixture('nested');
+  const sentinel = new Error('config reached');
+  const ports = createProductionPaneEndpointPorts(digest, { SPIDER_GLOBAL_ROOT: f.root }, f.pkg,
+    async () => { throw sentinel; }, { roamPackageRoot: f.packageRoot });
+  await expect(ports.listRows(null)).rejects.toBe(sentinel);
+});
+
+
+test('pinned transport preserves stale without local setup advice', async () => {
+  const coreId = 'test-core' as CoreId;
+  const request = createPaneRemoteRequest({ buildDigest: digest,
+    resolveMachine: async () => ({ on: 'source.invalid', coreId, nodePath: '/usr/bin/node' }),
+    exec: async (_on: string, argv: readonly string[], _options: HcByteOptions) => {
+      const payload = JSON.parse(argv[argv.length - 1]) as { op: string };
+      if (payload.op === 'handshake') return Buffer.from(JSON.stringify(payload));
+      throw new HerdrError('remote-failed', 'failed', { stderr: '{"code":"pane-endpoint-stale"}' });
+    },
+  });
+  await expect(request({ coreId, alias: 'source.invalid', machineId: null }, { version: 1, op: 'list', cursor: null, consoleCores: [] }))
+    .rejects.toMatchObject({ code: 'pane-endpoint-stale' });
+  expect(paneEndpointNeedsSetup('pane-endpoint-stale')).toBe(false);
+});
+
+
+test('managed resolution refuses native entries linked outside the release', async () => {
+  const f = await nativeFixture('hoisted');
+  const native = join(f.nativeModules, 'better-sqlite3');
+  const outside = join(f.root, 'outside');
+  renameSync(native, outside); symlinkSync(outside, native);
+  const result = f.run('list');
+  expect(result.status).toBe(1);
+  expect(JSON.parse(result.stderr).code).toBe('pane-endpoint-stale');
+});
+
+test('expanded bootstrap stays within its transport budget', () => {
+  expect(Buffer.byteLength(PANE_ENDPOINT_BOOTSTRAP)).toBeLessThan(8192);
 });

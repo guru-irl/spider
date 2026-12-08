@@ -46,7 +46,7 @@ async function checkPushedModules(packageRoot: string): Promise<void> {
 }
 
 /** Source effects remain lazy so handshake and malformed input need no source resources. */
-export function createProductionPaneEndpointPorts(buildDigest: string, env: Readonly<NodeJS.ProcessEnv> = process.env, packageRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), readSourceConfig?: () => Promise<ReturnType<typeof parseHerdrConfig>>): PaneEndpointPorts {
+export function createProductionPaneEndpointPorts(buildDigest: string, env: Readonly<NodeJS.ProcessEnv> = process.env, packageRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), readSourceConfig?: () => Promise<ReturnType<typeof parseHerdrConfig>>, dependencies?: { roamPackageRoot: string }): PaneEndpointPorts {
   const globalRoot = env.SPIDER_GLOBAL_ROOT ?? join(homedir(), '.pi', 'agent', 'spider');
   const readConfig = async () => {
     if (!isAbsolute(globalRoot)) throw new HerdrError('invalid-pane-root', 'Source root must be absolute');
@@ -63,7 +63,7 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
     return createPaneSourceEffects({ config, readSourceConfig: readConfig, source: p, hc: ownedClient ??= createHcClient({ binary: config.core.binary, env }), resolveOwner, packageRoot, env });
   })();
   const source = (): Promise<PaneSourceInventoryPorts> => sourcePromise ??= (async () => {
-    if (isPushedPanePackage(globalRoot, packageRoot)) await checkPushedModules(packageRoot);
+    if (!dependencies && isPushedPanePackage(globalRoot, packageRoot)) await checkPushedModules(packageRoot);
     const config = await readConfig();
     const root = join(globalRoot, 'herdr'), presence = createProcessPresence(root), registry = createTerminalRegistry(root);
     const identity = () => observeCoreIdentity(config.core.binary, env, { timeoutMs: 5000 });

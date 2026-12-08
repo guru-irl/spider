@@ -15,7 +15,7 @@ import { HerdrError } from '../../../herdr/src/client/parse.js';
 import type { InstallFile } from '../../../herdr/src/setup/installer.js';
 import { PANE_PACKAGE_HEADER_LIMIT, PANE_PACKAGE_LIMIT, PANE_PACKAGE_MARKER, parsePanePackageHeader } from './pane-package.js';
 
-export const PANE_INSTALLATION_REFUSALS = ['pane-installation-missing', 'pane-installation-unsafe', 'pane-endpoint-build-mismatch', 'pane-endpoint-protocol-mismatch'] as const;
+export const PANE_INSTALLATION_REFUSALS = ['pane-installation-missing', 'pane-installation-unsafe', 'pane-endpoint-build-mismatch', 'pane-endpoint-protocol-mismatch', 'pane-endpoint-stale'] as const;
 export class PaneInstallationPermissionsError extends HerdrError {
   readonly repair: string;
   constructor(paths: readonly string[]) {

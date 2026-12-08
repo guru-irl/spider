@@ -8,3 +8,5 @@ export const PANE_PACKAGE_FILES: readonly string[] = Object.freeze([
   'dist/herdr/viewer.mjs',
   'package.json',
 ]);
+
+export const PANE_ROAM_RELEASE_LAYOUT: RegExp = /^((\/.+)\/spider-releases\/[a-f0-9]{64})\/node_modules\/@guru-irl\/spider$/;

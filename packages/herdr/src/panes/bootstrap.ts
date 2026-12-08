@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { PANE_PACKAGE_FILES } from './package-layout.js';
+import { PANE_PACKAGE_FILES, PANE_ROAM_RELEASE_LAYOUT } from './package-layout.js';
 export const PANE_SETUP_REPAIR = 'Rerun spider herdr setup on the source machine.';
 const setupRepairCodes: readonly string[] = ['pane-installation-missing', 'pane-endpoint-build-mismatch'];
 export const paneEndpointNeedsSetup = (code: string): boolean => setupRepairCodes.includes(code);
@@ -55,8 +55,18 @@ const checkDigest=()=>{
 checkDigest();
 // The bundle's lazy SQLite requires belong to the admitted package, not the state directory.
 const requireFromPackage=module.createRequire(path.join(entry.packageRoot,'package.json'));
+const natives=['better-sqlite3','better-sqlite3/package.json','sqlite-vec'];
+const nativeResolve=specifier=>{
+ if(!managed)return requireFromPackage.resolve(specifier);
+ try{
+  const root=entry.packageRoot,match=new RegExp(${JSON.stringify(PANE_ROAM_RELEASE_LAYOUT.source)}).exec(root),allowed=path.join(match?match[1]:root,'node_modules');
+  if(fs.realpathSync(root)!==root||!fs.statSync(root).isDirectory()||fs.realpathSync(allowed)!==allowed||!fs.statSync(allowed).isDirectory())throw 0;
+  const resolved=fs.realpathSync(requireFromPackage.resolve(specifier));if(!resolved.startsWith(allowed+path.sep))throw 0;return resolved;
+ }catch{fail('pane-endpoint-stale')}
+};
+if(managed&&JSON.parse(requestText).op!=='handshake')for(const name of natives)nativeResolve(name);
 module.registerHooks({resolve(specifier,context,next){
- if(context.parentURL===endpointURL&&(specifier==='better-sqlite3'||specifier==='better-sqlite3/package.json'||specifier==='sqlite-vec'))return {url:url.pathToFileURL(requireFromPackage.resolve(specifier)).href,shortCircuit:true};
+ if(context.parentURL===endpointURL&&natives.includes(specifier))return {url:url.pathToFileURL(nativeResolve(specifier)).href,shortCircuit:true};
  return next(specifier,context);
 }});
 const installed=await import(endpointURL).catch(error=>{if(error.url===endpointURL&&error.code==='ERR_MODULE_NOT_FOUND')fail('pane-installation-missing');throw error});

@@ -112,7 +112,7 @@ function consoleInventory(options: { changedFinal?: boolean; staleValidation?: b
     return new Map(pids.map(pid => [pid, { kind: 'live' as const, startIdentity: options.changedFinal && batches > 1 ? 'reused-pid' : presence.startIdentity }]));
   });
   const p: PaneSourceInventoryPorts = { ...source(), listPresence: async () => records, listMappings: async () => mappings, readFeed, readTerminal, probe, probeMany };
-  const config = parseHerdrConfig({ mode: 'core-only', core: { binary: '/owned/hc', config: '/owned/core.toml' }, globalRoot: '/owned', agentDirectory: '/owned/agent', shellRc: '/owned/shellrc', machines: options.configured ? [{ name: 'machine-x', paneSource: true, runtime: { directory: '/owned/runtime', commands: {} } }] : [] });
+  const config = parseHerdrConfig({ mode: 'core-only', core: { binary: '/owned/hc', config: '/owned/core.toml' }, globalRoot: '/owned', agentDirectory: '/owned/agent', shellRc: '/owned/shellrc', machines: options.configured ? [{ name: 'machine-x.invalid', paneSource: true, runtime: { directory: '/owned/runtime', commands: {} } }] : [] });
   const machines = vi.fn(async () => []);
   const hc = { machines } as unknown as HcClient;
   const effects = createPaneSourceEffects({ config, hc, source: p, resolveOwner: (id, generation) => resolvePaneSourceOwner(id, generation, p), packageRoot: '/owned', env: { HC_SOCKET: resolve('.spider/scratch/unused.sock'), HC_SESSION: 'fixture' } });

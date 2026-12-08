@@ -67,9 +67,9 @@ fi
     expect(result.stdout).not.toContain("fixture-secret");
     return JSON.parse(result.stdout);
   }
-  function inspectInProcess({ change, afterStat, beforeSqliteRead, limits, now = () => performance.now() }: {
-    change?: () => void; afterStat?: string; beforeSqliteRead?: true; now?: () => number;
-    limits?: { operations?: number; actions?: number; decodedBytes?: number; milliseconds?: number };
+  function inspectInProcess({ change, afterStat, beforeSqliteRead, duringServiceProbe, onScratchDirectory, limits, now = () => performance.now() }: {
+    change?: () => void; afterStat?: string; beforeSqliteRead?: true | string; duringServiceProbe?: true; onScratchDirectory?: () => void;
+    now?: () => number; limits?: { operations?: number; actions?: number; decodedBytes?: number; milliseconds?: number };
   } = {}) {
     let passes = 0, changed = false, reply = "", fixtureError: unknown;
     const onExit: Array<() => void> = [];
@@ -82,6 +82,7 @@ fi
       const actual = loadBuiltin(name);
       if (name === "node:fs") return { ...actual, readFileSync: (file: string | number, options?: unknown) => file === 0
         ? JSON.stringify({ home, globalRoot }) : actual.readFileSync(file, options),
+        mkdtempSync: (...args: Parameters<typeof mkdtempSync>) => { onScratchDirectory?.(); return actual.mkdtempSync(...args); },
         lstatSync: (file: string, options?: unknown) => {
           const stat = actual.lstatSync(file, options);
           if (file === afterStat) applyChange();
@@ -89,14 +90,19 @@ fi
         } };
       if (name === "node:os") return { ...actual, homedir: () => home };
       if (name === "node:sqlite" && beforeSqliteRead) return { ...actual, DatabaseSync: class extends DatabaseSync {
-        override prepare(sql: string) { applyChange(); return super.prepare(sql); }
+        override prepare(sql: string) {
+          if (beforeSqliteRead === true || this.location() === beforeSqliteRead) applyChange();
+          return super.prepare(sql);
+        }
       } };
       if (name === "node:child_process") return { ...actual, spawnSync: (file: string) => {
         if (file !== "systemctl") throw new Error("Unexpected inventory command");
+        if (duringServiceProbe) applyChange();
         return { status: 0, stdout: "", stderr: "" };
       } };
       return actual;
     };
+    const betweenPasses = !afterStat && !beforeSqliteRead && !duringServiceProbe;
     const mode = process.umask();
     try {
       runPairInventory(load, { env: process.env, getuid: process.getuid, platform: process.platform, execPath: process.execPath,
@@ -104,15 +110,17 @@ fi
           if (event !== "exit") throw new Error("Unexpected inventory process event");
           onExit.push(cleanup);
         }, stdout: { write: (value: string) => { reply += value; } } }, () => {
-        if (++passes === 2 && !afterStat && !beforeSqliteRead) applyChange();
+        if (++passes === 2 && betweenPasses) applyChange();
       }, limits, { now });
     } finally {
       process.umask(mode);
       for (const cleanup of onExit) cleanup();
     }
     if (fixtureError) throw fixtureError;
-    if (change) expect(changed).toBe(true);
-    if (change && !afterStat && !beforeSqliteRead) expect(passes).toBe(2);
+    // The source read itself is part of the holder-close assertion. A helper
+    // that reads a copy never reaches that callback, and must fail on its reply.
+    if (change && typeof beforeSqliteRead !== "string") expect(changed).toBe(true);
+    if (change && betweenPasses) expect(passes).toBe(2);
     return JSON.parse(reply);
   }
   return { root, home, globalRoot, write, inspect, inspectInProcess };
@@ -179,6 +187,20 @@ it.each(["pending", "historical", "malformed"] as const)("remote pair inventory 
   if (state === "historical") journal.record(id, "done", { code: 0, reason: "intercom-enrolled", operationId: id,
     home: null, epoch: null, repairCommand: null, value: { pairs: [pairId] } });
 }));
+
+function openWalHolder(file: string): DatabaseSync {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0");
+    db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
+function withWalHolder<T>(file: string, run: (db: DatabaseSync) => T): T {
+  const db = openWalHolder(file);
+  try { return run(db); } finally { if (db.isOpen) db.close(); }
+}
 
 function withLiveJournal(run: (f: ReturnType<typeof fixture>, file: string, writer: DatabaseSync) => void,
   seed?: (journal: ReturnType<typeof openJournal>) => void) {
@@ -332,15 +354,16 @@ it.each([
   writeFileSync(proof, JSON.stringify({ kind: "local", messageId: "fixture-message" }), { mode: 0o600 });
   const before = [readFileSync(file), readFileSync(proof)];
   expect((await inspectLegacyUpgrade(f.globalRoot)).status).toBe(expected);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: expected });
-  expect([readFileSync(file), readFileSync(proof)]).toEqual(before);
+  withWalHolder(file, () => {
+    expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: expected });
+    expect([readFileSync(file), readFileSync(proof)]).toEqual(before);
+  });
 });
 
 it.each(["local", "bridge"] as const)("compares a new %s mailbox route against the existing proof", kind => {
-  const f = fixture(), file = join(f.globalRoot, "spider.db"), db = openDb(file);
+  const f = fixture(), file = f.write("spider/spider.db", ""), db = openDb(file);
   try {
     migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000001", globalRoot: f.globalRoot });
-    chmodSync(file, 0o600);
     const insert = (id: number, route: "local" | "bridge") => {
       db.prepare("INSERT INTO message_mirror (id,from_session,to_session,kind,body,created_at) VALUES (?,?,?,?,?,?)")
         .run(id, "sender", "recipient", "notify", "fixture-secret", 123);
@@ -364,7 +387,9 @@ it("does not exempt a detached global mailbox receipt without a matching row", (
   finally { db.close(); }
   chmodSync(file, 0o600);
   f.write(`spider/intercom-routes/1-${"0".repeat(64)}.json`, JSON.stringify({ kind: "local", messageId: "fixture-message" }));
-  expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+  withWalHolder(file, () => {
+    expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+  });
 });
 
 it("remote pair inventory blocks a global route when the mailbox is missing", () => {
@@ -383,8 +408,10 @@ it.each([false, true])("remote pair inventory checks registered project route le
   } finally { db.close(); }
   const file = join(f.globalRoot, "spider.db"); chmodSync(file, 0o600);
   const before = readFileSync(file);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: present ? "legacy-upgrade-blocked" : "legacy-upgrade-ready" });
-  expect(readFileSync(file)).toEqual(before);
+  withWalHolder(file, () => {
+    expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: present ? "legacy-upgrade-blocked" : "legacy-upgrade-ready" });
+    expect(readFileSync(file)).toEqual(before);
+  });
 });
 
 it.each(["worktree", "repository", "redirect", "replica"] as const)("remote pair inventory checks a %s route ledger", kind => {
@@ -405,8 +432,10 @@ it.each(["worktree", "repository", "redirect", "replica"] as const)("remote pair
   } finally { db.close(); }
   chmodSync(file, 0o600);
   const before = readFileSync(file);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
-  expect(readFileSync(file)).toEqual(before); expect(readFileSync(marker, "utf8")).toBe("fixture-secret");
+  withWalHolder(file, () => {
+    expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+    expect(readFileSync(file)).toEqual(before); expect(readFileSync(marker, "utf8")).toBe("fixture-secret");
+  });
 });
 
 it("verifies a recorded store locator rather than discovering it through Git", () => {
@@ -428,10 +457,162 @@ it("verifies a recorded store locator rather than discovering it through Git", (
   const routes = join(directory, "intercom-routes");
   mkdirSync(routes, { mode: 0o700 });
   writeFileSync(join(routes, "route"), "fixture-secret", { mode: 0o600 });
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
-  renameSync(file, `${file}.original`);
-  writeFileSync(file, readFileSync(`${file}.original`), { mode: 0o600 });
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+  withWalHolder(join(f.globalRoot, "spider.db"), () => {
+    withWalHolder(file, () => {
+      expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
+    });
+    renameSync(file, `${file}.original`);
+    writeFileSync(file, readFileSync(`${file}.original`), { mode: 0o600 });
+    withWalHolder(file, () => {
+      expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+    });
+  });
+});
+
+const readyPair = { version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" };
+const heldPair = { ...readyPair, value: "legacy-upgrade-unverified" };
+const fixtureMachine = "00000000-0000-4000-8000-000000000002";
+const alternateAuthority = "00000000-0000-4000-8000-000000000003";
+const fixtureStoreKey = "repo:fixture";
+const fixtureStream = "00000000-0000-4000-8000-000000000004";
+
+function seedInventoryStore(f: ReturnType<typeof fixture>, relative: string, scope: "global" | "repo"): string {
+  const file = f.write(relative, ""), db = openDb(file, { checkpointOnClose: false });
+  try {
+    db.exec("PRAGMA synchronous=OFF");
+    migrate(db, scope, { machineId: fixtureMachine, globalRoot: f.globalRoot });
+    if (scope === "repo") db.prepare("UPDATE roam_meta SET store_key=?,stream_id=? WHERE id=1").run(fixtureStoreKey, fixtureStream);
+  } finally { db.close(); }
+  return file;
+}
+
+function inventoryStoreFixture() {
+  const f = fixture(), catalog = seedInventoryStore(f, "spider/spider.db", "global"), store = seedInventoryStore(f, "linked/repo.db", "repo");
+  const { dev, ino } = lstatSync(store, { bigint: true });
+  withWalHolder(catalog, db => db.prepare("INSERT INTO roam_store_links(store_key,file,storage,machine_id,stream_id,dev,ino) VALUES (?,?, 'native',?,?,?,?)")
+    .run(fixtureStoreKey, store, fixtureMachine, fixtureStream, String(dev), String(ino)));
+  return { ...f, catalog, store };
+}
+
+it.each(["between observations", "after catalog WAL metadata is read"])("allows ordinary catalog and linked-store commits %s without copying", when => {
+  const f = inventoryStoreFixture();
+  withWalHolder(f.catalog, catalog => withWalHolder(f.store, store => {
+    catalog.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
+      .run("fixture-project", f.home, join(f.home, ".spider", "project.db"));
+    withWalHolder(f.catalog, secondCatalog => withWalHolder(f.store, secondStore => {
+      let copies = 0;
+      expect(f.inspectInProcess({ afterStat: when === "between observations" ? undefined : `${f.catalog}-wal`,
+        onScratchDirectory: () => copies++, change: () => {
+          secondCatalog.exec("BEGIN; UPDATE projects SET last_seen_at=2; COMMIT");
+          secondStore.exec("BEGIN; UPDATE roam_meta SET hlc_count=7 WHERE id=1; COMMIT");
+          expect(catalog.prepare("SELECT last_seen_at FROM projects").get()?.last_seen_at).toBe(2);
+          expect(store.prepare("SELECT hlc_count FROM roam_meta WHERE id=1").get()?.hlc_count).toBe(7);
+        },
+      })).toEqual(readyPair);
+      expect(copies).toBe(0);
+    }));
+  }));
+});
+
+it.each(["between observations", "during the service probe"])("holds on a changed linked locator %s", when => {
+  const f = inventoryStoreFixture(), replacement = seedInventoryStore(f, "replacement/repo.db", "repo");
+  const { dev, ino } = lstatSync(replacement, { bigint: true });
+  withWalHolder(f.catalog, catalog => withWalHolder(f.store, () => withWalHolder(replacement, () => {
+    const relink = () => catalog.prepare("UPDATE roam_store_links SET file=?,dev=?,ino=? WHERE store_key=?")
+      .run(replacement, String(dev), String(ino), fixtureStoreKey);
+    expect(f.inspectInProcess({ change: relink, duringServiceProbe: when === "during the service probe" ? true : undefined })).toEqual(heldPair);
+    // Both links pass alone. The change, not a malformed replacement, holds.
+    expect(f.inspectInProcess()).toEqual(readyPair);
+  })));
+});
+
+it("holds when the catalog inode changes even with the same rows and identity", () => {
+  const f = fixture(), file = seedInventoryStore(f, "spider/spider.db", "global");
+  const replacement = join(f.globalRoot, "replacement.db");
+  writeFileSync(replacement, readFileSync(file), { mode: 0o600, flag: "wx" });
+  expect(lstatSync(replacement).ino).not.toBe(lstatSync(file).ino);
+  let next: DatabaseSync | undefined;
+  try {
+    withWalHolder(file, first => {
+      expect(f.inspectInProcess({ change: () => {
+        first.close();
+        renameSync(replacement, file);
+        next = openWalHolder(file);
+      } })).toEqual(heldPair);
+      expect(f.inspectInProcess()).toEqual(readyPair);
+    });
+  } finally { next?.close(); }
+});
+
+it.each([
+  ["key", "store_key", "repo:different"],
+  ["machine", "machine_id", alternateAuthority],
+  ["stream", "stream_id", alternateAuthority],
+] as const)("holds on a linked store whose %s differs from the catalog", (_case, column, wrong) => {
+  const f = inventoryStoreFixture();
+  withWalHolder(f.catalog, () => withWalHolder(f.store, store => {
+    store.prepare(`UPDATE roam_meta SET ${column}=? WHERE id=1`).run(wrong);
+    expect(f.inspectInProcess()).toEqual(heldPair);
+  }));
+});
+
+it("holds when the catalog authority changes without a locator change", () => {
+  const f = inventoryStoreFixture();
+  withWalHolder(f.catalog, catalog => withWalHolder(f.store, () => {
+    expect(f.inspectInProcess({ change: () => catalog.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run(alternateAuthority) })).toEqual(heldPair);
+    expect(f.inspectInProcess()).toEqual(readyPair);
+  }));
+});
+
+function directoryBindings(directory: string) {
+  return readdirSync(directory).sort().map(name => {
+    const { dev, ino, mode } = lstatSync(join(directory, name), { bigint: true });
+    return [name, dev, ino, mode];
+  });
+}
+
+it.each(["catalog", "store"] as const)("does not create missing %s sidecars", role => {
+  const f = inventoryStoreFixture(), file = f[role], other = f[role === "catalog" ? "store" : "catalog"];
+  // A clean last writer removes any sidecars left by fixture setup.
+  withWalHolder(file, () => {});
+  expect(existsSync(`${file}-wal`)).toBe(false);
+  expect(existsSync(`${file}-shm`)).toBe(false);
+  const directory = dirname(file), before = directoryBindings(directory);
+  withWalHolder(other, () => {
+    expect(f.inspectInProcess()).toEqual({ ...heldPair, value: "legacy-upgrade-unverified-store-sidecars-absent" });
+    expect(directoryBindings(directory)).toEqual(before);
+  });
+});
+
+it.each(["catalog", "store"] as const)("holds when the last %s holder closes in the open-to-read window", role => {
+  const f = inventoryStoreFixture(), file = f[role], other = f[role === "catalog" ? "store" : "catalog"];
+  const bytes = readFileSync(file), suffix = role === "catalog" ? "spider.db-wal" : "linked-store-wal";
+  withWalHolder(other, () => withWalHolder(file, holder => {
+    expect(f.inspectInProcess({ beforeSqliteRead: file, change: () => {
+      expect(process.umask()).toBe(0o077);
+      holder.close();
+      expect(existsSync(`${file}-wal`)).toBe(false);
+      expect(existsSync(`${file}-shm`)).toBe(false);
+    } })).toEqual({ ...heldPair, value: "legacy-upgrade-unverified-store-sidecar-changed-during-probe", createdSidecars: [suffix] });
+    expect(holder.isOpen).toBe(false);
+    expect(readFileSync(file)).toEqual(bytes);
+    expect(existsSync(`${file}-shm`)).toBe(false);
+    const wal = lstatSync(`${file}-wal`);
+    expect(wal.size).toBe(0);
+    expect(wal.mode & 0o7777).toBe(0o600);
+    expect(wal.uid).toBe(process.getuid?.());
+  }));
+});
+
+it.each(["readable-by-others", "hard link", "rollback journal"] as const)("holds on a linked store with unsafe SQLite evidence: %s", kind => {
+  const f = inventoryStoreFixture();
+  withWalHolder(f.catalog, () => withWalHolder(f.store, () => {
+    const wal = `${f.store}-wal`;
+    if (kind === "readable-by-others") chmodSync(wal, 0o644);
+    if (kind === "hard link") linkSync(wal, `${wal}.alias`);
+    if (kind === "rollback journal") writeFileSync(`${f.store}-journal`, "unexpected rollback", { mode: 0o600 });
+    expect(f.inspectInProcess()).toEqual(heldPair);
+  }));
 });
 
 it("remote pair inventory refuses an unavailable mapped repository", () => {
@@ -440,7 +621,9 @@ it("remote pair inventory refuses an unavailable mapped repository", () => {
     db.prepare("INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)").run("repo", join(f.root, "missing"));
   } finally { db.close(); }
   chmodSync(file, 0o600);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-mapped-repository-unavailable" });
+  withWalHolder(file, () => {
+    expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-mapped-repository-unavailable" });
+  });
 });
 
 it("names the 256 MiB global-store size limit", () => {
@@ -459,7 +642,9 @@ it("names the 1024 catalog-entry limit", () => {
     db.exec("COMMIT");
   } finally { db.close(); }
   chmodSync(file, 0o600);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-catalog-entry-limit-1024" });
+  withWalHolder(file, () => {
+    expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-catalog-entry-limit-1024" });
+  });
 });
 
 it.each([

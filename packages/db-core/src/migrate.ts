@@ -277,6 +277,7 @@ export function migrate(
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (current === SCHEMA_VERSION) {
         if (needsHomeV0()) migrateHomeV0(db);
+        // Trigger drift disables capture below. It does not block additive schema.
         if (needsDecisions()) ensureDecisionsSchema(db);
         if (needsConversations()) db.exec(CONVERSATIONS_SCHEMA);
         validateRoamLayout(db, actualScope);

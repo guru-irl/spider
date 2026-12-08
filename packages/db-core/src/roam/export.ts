@@ -7,7 +7,7 @@ import type { Db } from "../db";
 import { SESSION_ROW_ENTITIES } from "../session-row-keys";
 import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
 import { HARD_BULK_BYTES, HARD_BULK_ROWS, HARD_BULK_APPLY_ROWS } from "./bulk-codec";
-import { sessionRowsActive } from "./layout";
+import { LEGACY_STARTUP_ENTITIES, sessionRowsActive, startupIndex } from "./layout";
 import { peerRowSkip } from "./row-authority";
 import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit, scopedRowLimit } from "./scoped-codec";
 import {
@@ -241,22 +241,15 @@ function parentProofs(db: Db, intent: ScopedIntent, records: readonly RecordChan
   return parents;
 }
 
-const STARTUP_ENTITIES = ["sessions", "runs", "todos"];
 function worktreeFilter(entities: readonly string[], optionalActive: boolean): string {
   const names = optionalActive ? [...entities, ...SESSION_ROW_ENTITIES] : entities;
   return `entity IN ('${names.join("', '")}')`;
 }
 
-function startupIndex(optionalActive: boolean) {
-  // An index with the old name would retain its old partial predicate.
-  return { name: optionalActive ? "idx_roam_changes_startup_session_rows" : "idx_roam_changes_startup_session",
-    predicate: worktreeFilter(STARTUP_ENTITIES, optionalActive) };
-}
-
 /** Prepare existing worktree stores before stopping the owner. */
 export function ensureScopedStartupIndex(db: Db): void {
-  const { name, predicate } = startupIndex(sessionRowsActive(db));
-  db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON roam_changes(writer_session, seq) WHERE ${predicate}`);
+  const { definition } = startupIndex(sessionRowsActive(db));
+  db.exec(`CREATE INDEX IF NOT EXISTS ${definition}`);
 }
 
 function startupChangeRows(db: Db, worktree: boolean, optionalActive: boolean) {
@@ -286,7 +279,7 @@ export function exportScopedExchange(db: Db, intent: ScopedIntent, policy: Expor
       throw new Error("Scoped cut is not in the ledger");
     const home = "entity = 'session_homes' AND row_key = ? AND origin_machine = ?";
     const optionalActive = role === "worktree" && sessionRowsActive(db);
-    const filter = role === "worktree" ? `${worktreeFilter([...STARTUP_ENTITIES, "run_events"], optionalActive)} AND writer_session = ?`
+    const filter = role === "worktree" ? `${worktreeFilter([...LEGACY_STARTUP_ENTITIES, "run_events"], optionalActive)} AND writer_session = ?`
       : role === "outward-repo" ? "entity = 'memory'"
       : role === "home" ? home : `(${home}) OR entity = 'global_memory'`;
     const params = role === "worktree" ? [sessionId] : role === "outward-repo" ? [] : [sessionId, hubMachine];

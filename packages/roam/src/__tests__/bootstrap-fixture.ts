@@ -1,3 +1,6 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Peer } from "../contracts";
 import type { Inventory } from "../provision-contracts";
 
@@ -32,4 +35,16 @@ export function healthyInventory(): Inventory {
 
 export function inventoryEnvelope(value: Inventory = healthyInventory()): { version: 1; kind: "inventory"; value: Inventory } {
   return { version: 1, kind: "inventory", value };
+}
+
+export async function shippedLegacyPairScript(root: string): Promise<string> {
+  const bundle = readFileSync(new URL("../../../../dist/roam/cli-main.mjs", import.meta.url), "utf8");
+  const file = join(root, "shipped-cli-main.mjs");
+  // Expose the unminified bundle's assembled argv value in a private copy. The
+  // bundle's code and the program sent to the destination are otherwise unchanged.
+  writeFileSync(file, `${bundle}\nexport { BOOTSTRAP_LEGACY_PAIR_SCRIPT as pairScript };\n`, { flag: "wx", mode: 0o600 });
+  // Load the actual bundle rather than letting Vitest transform the emitted program.
+  const { pairScript } = await import(/* @vite-ignore */ pathToFileURL(file).href) as { pairScript: unknown };
+  if (typeof pairScript !== "string" || !pairScript) throw new Error("Packaged roaming CLI did not assemble the pair inventory program");
+  return pairScript;
 }

@@ -17,12 +17,13 @@ import { MessageStore } from "../../../subagents/src/message-store";
 import * as bootstrap from "../bootstrap-script";
 import { DEFAULT_LIMITS } from "../contracts";
 import { openJournal } from "../journal";
-import { inspectLegacyPairServices } from "../legacy-pair-upgrade";
+import { inspectLegacyPairServices, openLegacyJournalSnapshot } from "../legacy-pair-upgrade";
 import { inspectLegacyUpgrade } from "../legacy-upgrade";
 import { provision } from "../provision";
 import { provisionDisposition, type ProvisionPorts } from "../provision-contracts";
 import { createTransport } from "../transport";
-import { bootstrapPeer, healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
+import { bootstrapPeer, healthyInventory, inventoryEnvelope, shippedLegacyPairScript } from "./bootstrap-fixture";
+import { observeSqlite } from "../../../db-core/src/__tests__/fixtures/sqlite-lock-observer";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -77,13 +78,12 @@ fi
     const file = join(home, relative); mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     writeFileSync(file, value, { mode: 0o600 }); return file;
   }
-  function inspect(manager = "ready") {
-    const source = (bootstrap as { BOOTSTRAP_LEGACY_PAIR_SCRIPT?: string }).BOOTSTRAP_LEGACY_PAIR_SCRIPT;
-    expect(source).toBeTypeOf("string");
-    const result = spawnSync(process.execPath, ["--input-type=module-typescript", "-e", source!], {
-      input: JSON.stringify({ home, globalRoot }), encoding: "utf8", timeout: 5000,
-      env: { ...process.env, HOME: home, PATH: bin, FIXTURE_MANAGER: manager },
+  function inspect(manager = "ready", source = bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT, node = process.execPath) {
+    const result = spawnSync(node, ["--input-type=module-typescript", "-e", source], {
+      input: JSON.stringify({ home, globalRoot }), encoding: "utf8", timeout: 5000, maxBuffer: 8192,
+      cwd: home, env: { HOME: home, PATH: bin, FIXTURE_MANAGER: manager, VITEST: "true", SPIDER_TEST_FIXTURE_CHECKOUT: resolve(".") },
     });
+    expect(result.error).toBeUndefined();
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).not.toContain(root);
     expect(result.stdout).not.toContain("fixture-secret");
@@ -268,7 +268,9 @@ it.each(["pending", "historical", "malformed"] as const)("remote pair inventory 
     expect(reply).toEqual(journalProofHold);
     await expectProvisionHold(f, reply, "legacy-pair-unverified-journal-proof");
   } else expect(reply).toEqual(pairReply(state === "pending" ? "legacy-upgrade-blocked" : "legacy-upgrade-ready"));
-}, journal => {
+}, journal => recordPairEnrollment(journal, state)));
+
+function recordPairEnrollment(journal: ReturnType<typeof openJournal>, state: "pending" | "historical" | "malformed") {
   const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222", third = "33333333-3333-4333-8333-333333333333";
   const id = state === "malformed" ? "fixture-secret-operation" : "pair-operation", pairId = "pair-fixture", graph = "a".repeat(64);
   journal.begin({ id, machineId: hub, expectedEpoch: null, kind: "intercom-enrollment", args: { graphDigest: graph } });
@@ -278,7 +280,7 @@ it.each(["pending", "historical", "malformed"] as const)("remote pair inventory 
       connector: { tunnelId: "tunnel-fixture", session: "fixture", remotePort: 2222 } }] });
   if (state === "historical") journal.record(id, "done", { code: 0, reason: "intercom-enrolled", operationId: id,
     home: null, epoch: null, repairCommand: null, value: { pairs: [pairId] } });
-}));
+}
 
 function openWalHolder(file: string): DatabaseSync {
   const db = new DatabaseSync(file);
@@ -304,6 +306,49 @@ function withLiveJournal<T>(run: (f: ReturnType<typeof fixture>, file: string, w
     return run(f, file, writer);
   } finally { writer.close(); }
 }
+
+const legacyBootstrapNode = process.env.SPIDER_TEST_LEGACY_BOOTSTRAP_NODE;
+it.runIf(process.platform === "linux" && !!legacyBootstrapNode)(
+  "shipped pair inventory preserves SQLite locks above 64 MiB (Linux CI with SPIDER_TEST_LEGACY_BOOTSTRAP_NODE only)",
+  async () => {
+    const f = fixture(), source = await shippedLegacyPairScript(f.root);
+    const file = join(f.globalRoot, "roam", "journal.db"), journal = openJournal(file);
+    const oldCap = 64 * 1024 * 1024, pad = oldCap + 4096;
+    const setup = new DatabaseSync(file);
+    try {
+      // Put one unrelated blob directly in the main fixture file. Do not write
+      // another 64 MiB to a WAL or wait for disk flushes during fixture setup.
+      setup.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; CREATE TABLE padding (bytes BLOB); CREATE TABLE ordinary (value INTEGER)");
+      setup.prepare("INSERT INTO padding VALUES (zeroblob(?))").run(pad);
+      setup.exec("PRAGMA journal_mode=WAL");
+    } finally { setup.close(); }
+    expect(lstatSync(file).size).toBeGreaterThan(oldCap);
+    // The pre-upgrade bootstrap used this same 64 MiB snapshot guard.
+    expect(() => openLegacyJournalSnapshot(f.globalRoot)).toThrow("Unsafe journal evidence");
+
+    function probeInWriteTransaction(value: number, reply: typeof readyPair, committed: readonly number[]) {
+      withWalHolder(file, writer => {
+        if (value === 1) writer.exec("INSERT INTO ordinary VALUES (0)");
+        writer.exec("BEGIN IMMEDIATE");
+        writer.prepare("INSERT INTO ordinary VALUES (?)").run(value);
+        const before = observeSqlite(process.pid, file);
+        expect(before.locks).toEqual(["held", "held"]);
+        const files = directoryBindings(dirname(file));
+        expect(f.inspect("ready", source, legacyBootstrapNode!)).toEqual(reply);
+        // Read kernel evidence before COMMIT or any other SQLite call could take
+        // the locks again. The holder, not the helper, owns this transaction.
+        expect(observeSqlite(process.pid, file)).toEqual(before);
+        expect(directoryBindings(dirname(file))).toEqual(files);
+        writer.exec("COMMIT");
+        expect(writer.prepare("SELECT value FROM ordinary ORDER BY value").all()).toEqual(committed.map(value => ({ value })));
+      });
+    }
+
+    probeInWriteTransaction(1, readyPair, [0, 1]);
+    recordPairEnrollment(journal, "pending");
+    probeInWriteTransaction(2, pairReply("legacy-upgrade-blocked"), [0, 1, 2]);
+  },
+);
 
 it.each(["between observations", "after the first journal read"])("holds when a pending enrollment commits %s", when => withLiveJournal((f, file, writer) => {
   const id = "new-enrollment", hub = "11111111-1111-4111-8111-111111111111", pairId = "fixture-pair", graph = "a".repeat(64);

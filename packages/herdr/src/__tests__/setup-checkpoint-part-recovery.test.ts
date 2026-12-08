@@ -13,7 +13,7 @@ vi.mock('node:fs/promises', async importOriginal => {
   return { ...actual, rename: vi.fn(actual.rename), link: vi.fn(actual.link), unlink: vi.fn(actual.unlink) };
 });
 const real = await vi.importActual<typeof fs>('node:fs/promises');
-import { roots, put, values, fixture, metadataRepeat } from './setup-checkpoint-fixture.js';
+import { roots, put, values, fixture, metadataRepeat, fixtureRegistryNext } from './setup-checkpoint-fixture.js';
 afterEach(async () => { vi.mocked(fs.rename).mockImplementation(real.rename); vi.mocked(fs.link).mockImplementation(real.link); vi.mocked(fs.unlink).mockImplementation(real.unlink); for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
 test.each(['upgrade undo', 'full rollback'])('%s restores the saved padding and bottom spacer', async method => {
@@ -200,7 +200,7 @@ test('N4 runtime instructions survive a crash after the baseline journal was res
 
 test('I4 endpoint intent survives a kill after publication but before any observation', async () => {
   const f = await fixture(), endpoint = f.parts.stagePaneEndpoint!;
-  const next = '{"version":1,"packageRoot":"/home/fixture","endpoint":{"protocol":1}}\n';
+  const next = fixtureRegistryNext;
   f.parts.paneEndpointPlan = async () => ({ paths: [f.paths.registry], changed: true, files: [{ path: f.paths.registry, bytes: Buffer.from(next), expected: (await snapshot(f.paths.registry)).hash }] });
   f.parts.stagePaneEndpoint = async request => {
     await endpoint(request);

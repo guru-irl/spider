@@ -5,7 +5,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { HerdrError } from '../../../../herdr/src/client/parse.js';
 import { createProductionPaneEndpointPorts, runPaneEndpointCli } from './pane-endpoint.js';
-export { createProductionPaneEndpointPorts, runPaneEndpointCli, stagePaneEndpointInstallation } from './pane-endpoint.js';
+export { createPaneRegistryPort, createProductionPaneEndpointPorts, runPaneEndpointCli, stagePaneEndpointInstallation, withPanePackageLock, withPaneSourceRegistry } from './pane-endpoint.js';
 
 if (process.argv[1] && (() => { try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } })()) {
   try {

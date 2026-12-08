@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { chmod, lstat, mkdir, open, readdir, unlink, rmdir } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, unlink, rmdir } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { constants, type Stats } from 'node:fs';
 import { HerdrError, object } from '../client/parse.js';
 import type { InstallFile } from './installer.js';
 import type { MachineName } from '../contracts.js';
 import { restoreLayout } from './layout-undo.js';
-import { atomicWrite, digest, snapshot, syncDirectory, managedProjection, restoredManaged, rejectSymlinks, type ManagedPart, type SetupJournal } from './backup.js';
+import { atomicWrite, digest, snapshot, syncDirectory, managedProjection, restoredManaged, rejectSymlinks, type FileSnapshot, type ManagedPart, type SetupJournal } from './backup.js';
+import { privateDirectory, withProcessLock, writePrivateJson, syncStateDirectory } from '../sessions/registry.js';
 
 export interface SavedFile { path: string; hash: string | null; mode: number }
 export interface RecordedRemoteWrite { machine: MachineName; path: string }
@@ -30,6 +32,199 @@ export interface UpgradeCheckpoint {
 const checkpointPath = (root: string) => join(root, 'checkpoint.json');
 const blobPath = (root: string, hash: string) => join(root, 'backups', 'checkpoint-' + hash);
 const invalid = () => new HerdrError('upgrade-checkpoint-invalid', 'Invalid setup checkpoint. Preserve checkpoint.json and backups, then move checkpoint.json aside to start a new sequence; the old sequence cannot be undone until repaired.');
+const registryUnsafe = () => new HerdrError('pane-installation-unsafe', 'Installation registry must be private, owned, and valid');
+const registryConflict = () => new HerdrError('upgrade-registry-endpoint-conflict', 'Endpoint admission changed since setup; undo cannot replace or remove it.');
+type TargetSnapshot = (path: string, parent?: string) => Promise<FileSnapshot>;
+
+// The registry may have unknown fields. Retain their raw values, including the
+// endpoint's original bytes, while changing only fields owned by setup.
+function registryFields(bytes: Buffer): Map<string, string> {
+  let text: string;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw registryUnsafe(); }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw registryUnsafe(); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw registryUnsafe();
+  let i = 0;
+  const space = () => { while (/\s/.test(text[i] ?? '') && i < text.length) i++; };
+  const stringEnd = () => {
+    i++;
+    while (i < text.length) { const c = text[i++]; if (c === '\\') i++; else if (c === '"') return; }
+    throw registryUnsafe();
+  };
+  const valueEnd = () => {
+    if (text[i] === '"') { stringEnd(); return; }
+    if (text[i] === '{' || text[i] === '[') {
+      let depth = 0;
+      do {
+        const c = text[i];
+        if (c === '"') { stringEnd(); continue; }
+        if (c === '{' || c === '[') depth++;
+        if (c === '}' || c === ']') depth--;
+        i++;
+      } while (depth && i < text.length);
+      if (depth) throw registryUnsafe();
+      return;
+    }
+    while (i < text.length && !/[\s,}\]]/.test(text[i]!)) i++;
+  };
+  const fields = new Map<string, string>();
+  space(); if (text[i++] !== '{') throw registryUnsafe();
+  for (;;) {
+    space(); if (text[i] === '}') break;
+    if (text[i] !== '"') throw registryUnsafe();
+    const start = i; stringEnd(); const key = JSON.parse(text.slice(start, i)) as string;
+    space(); if (text[i++] !== ':' || fields.has(key)) throw registryUnsafe();
+    space(); const valueStart = i; valueEnd(); fields.set(key, text.slice(valueStart, i));
+    space(); if (text[i] === '}') break; if (text[i++] !== ',') throw registryUnsafe();
+  }
+  return fields;
+}
+function registryObject(bytes: Buffer): Record<string, unknown> {
+  registryFields(bytes);
+  const value = JSON.parse(bytes.toString('utf8')) as Record<string, unknown>;
+  if (value.version !== 1 || typeof value.packageRoot !== 'string' || !isAbsolute(value.packageRoot)) throw registryUnsafe();
+  const endpoint = value.endpoint;
+  if (endpoint === undefined) {
+    if (Object.hasOwn(value, 'endpoint') || Object.hasOwn(value, 'previousEndpoint')) throw registryUnsafe();
+  } else if (!endpoint || typeof endpoint !== 'object' || Array.isArray(endpoint)) throw registryUnsafe();
+  else if (Object.hasOwn(endpoint, 'package')) {
+    const valid = (raw: unknown): raw is Record<string, unknown> => {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+      const ref = raw as Record<string, unknown>;
+      return ['package', 'file', 'digest', 'protocol'].every(key => Object.hasOwn(ref, key)) && typeof ref.package === 'string' && /^packages\/[a-f0-9]{64}$/.test(ref.package) && ref.file === 'dist/herdr/pane-endpoint.mjs' && typeof ref.digest === 'string' && /^[a-f0-9]{64}$/.test(ref.digest) && ref.protocol === 1;
+    };
+    if (!valid(endpoint) || Object.hasOwn(value, 'previousEndpoint') && (!valid(value.previousEndpoint) || value.previousEndpoint.package === endpoint.package)) throw registryUnsafe();
+  } else {
+    const legacy = endpoint as Record<string, unknown>;
+    if (Object.hasOwn(value, 'previousEndpoint') || typeof legacy.digest !== 'string' || !/^[a-f0-9]{64}$/.test(legacy.digest) || legacy.file !== `endpoints/pane-endpoint-${legacy.digest}.mjs` || legacy.protocol !== 1) throw registryUnsafe();
+  }
+  return value;
+}
+async function checkedRegistry(registry: string): Promise<FileSnapshot> {
+  await rejectSymlinks(registry);
+  const handle = await open(registry, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!handle) return { bytes: null, hash: null, mode: 0o600 };
+  try {
+    const check = (stat: Stats) => {
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 16384 || process.platform !== 'win32' && (stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600)) throw registryUnsafe();
+    };
+    const info = await handle.stat(); check(info);
+    const buffer = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    const after = await handle.stat(); check(after);
+    const pathInfo = await lstat(registry); check(pathInfo);
+    if (offset !== info.size || after.dev !== info.dev || after.ino !== info.ino || after.size !== info.size || after.mtimeMs !== info.mtimeMs || after.ctimeMs !== info.ctimeMs || pathInfo.dev !== info.dev || pathInfo.ino !== info.ino) throw registryUnsafe();
+    const bytes = buffer.subarray(0, offset);
+    registryObject(bytes);
+    return { bytes, hash: digest(bytes), mode: info.mode & 0o777 };
+  } finally { await handle.close(); }
+}
+async function withRegistryLock<T>(registry: string, work: () => Promise<T>): Promise<T> {
+  const directory = dirname(registry);
+  await privateDirectory(directory);
+  const check = async () => {
+    const info = await lstat(directory);
+    if (!info.isDirectory() || info.isSymbolicLink() || await realpath(directory) !== directory || process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0)) throw registryUnsafe();
+  };
+  await check();
+  return withProcessLock(directory, 'pane-installation', async () => { await check(); return work(); });
+}
+export function registryTargetSnapshot(registry: string): TargetSnapshot {
+  return (path, parent) => path === registry
+    ? withRegistryLock(registry, () => checkedRegistry(registry))
+    : snapshot(path, parent);
+}
+
+const admissionFields = ['endpoint', 'previousEndpoint', 'previousDigest'] as const;
+function managedRegistry(value: Record<string, unknown>): boolean {
+  const endpoint = value.endpoint;
+  return !!(endpoint && typeof endpoint === 'object' && !Array.isArray(endpoint) && Object.hasOwn(endpoint, 'package')) || Object.hasOwn(value, 'previousEndpoint');
+}
+function sameAdmission(a: Map<string, string>, b: Map<string, string>): boolean {
+  return admissionFields.every(key => a.get(key) === b.get(key));
+}
+async function registryUndo(root: string, checkpoint: UpgradeCheckpoint, registry: string): Promise<{ changed: boolean; apply(): Promise<void> }> {
+  const original = checkpointBaseline(checkpoint).find(file => file.path === registry);
+  if (!original) return { changed: false, apply: async () => {} };
+  const current = await checkedRegistry(registry), before = await checkpointBytes(root, original);
+  const planned = [...checkpoint.runs].reverse().flatMap(run => run.planned.filter(file => file.path === registry))[0];
+  const plannedBytes = planned ? await checkpointBytes(root, planned) : null;
+  let target: Buffer | null = current.bytes;
+  if (before === null) {
+    if (current.bytes !== null) {
+      if (managedRegistry(registryObject(current.bytes)) || plannedBytes === null || !current.bytes.equals(plannedBytes)) throw registryConflict();
+      target = null;
+    }
+  } else {
+    if (current.bytes === null) throw registryConflict();
+    const baseObject = registryObject(before), currentObject = registryObject(current.bytes);
+    const baseFields = registryFields(before), currentFields = registryFields(current.bytes);
+    const baseRoot = baseObject.packageRoot as string, currentRoot = currentObject.packageRoot as string;
+    const expectedRoot = plannedBytes === null ? baseRoot : registryObject(plannedBytes).packageRoot;
+    if (currentRoot !== baseRoot && currentRoot !== expectedRoot) throw new HerdrError('upgrade-checkpoint-changed', 'Registry package root changed after setup.');
+    let changedAdmission = false;
+    let lastIntent: Map<string, string> | undefined;
+    for (const run of checkpoint.runs) {
+      const prior = run.before.find(file => file.path === registry);
+      if (!prior) continue;
+      const priorBytes = await checkpointBytes(root, prior);
+      const planned = run.planned.find(file => file.path === registry);
+      const written = run.written.find(file => file.path === registry);
+      const next = planned ?? written;
+      if (!priorBytes || !next) continue;
+      const nextBytes = await checkpointBytes(root, next);
+      if (!nextBytes) continue;
+      const priorObject = registryObject(priorBytes), nextObject = registryObject(nextBytes);
+      const priorFields = registryFields(priorBytes), nextFields = registryFields(nextBytes);
+      // A managed setup only updates the release root. An admission refresh
+      // can occur between its plan, checkpoint and actual staging write.
+      if (managedRegistry(priorObject) && managedRegistry(nextObject)) continue;
+      if (!sameAdmission(priorFields, nextFields)) {
+        if (!planned) throw registryConflict();
+        changedAdmission = true;
+        lastIntent = nextFields;
+      }
+    }
+    if (changedAdmission && !sameAdmission(currentFields, baseFields)) {
+      if (managedRegistry(baseObject) || managedRegistry(currentObject) || !lastIntent || !sameAdmission(currentFields, lastIntent)) throw registryConflict();
+      for (const key of admissionFields) {
+        const value = baseFields.get(key);
+        if (value === undefined) currentFields.delete(key); else currentFields.set(key, value);
+      }
+    }
+    currentFields.set('packageRoot', JSON.stringify(baseRoot));
+    const bytes = Buffer.from('{' + [...currentFields].map(([key, value]) => JSON.stringify(key) + ':' + value).join(',') + '}');
+    registryObject(bytes);
+    // Avoid rewriting an already restored registry, including its formatting.
+    if (currentRoot !== baseRoot || changedAdmission && !sameAdmission(registryFields(current.bytes), currentFields)) target = bytes;
+  }
+  const changed = target === null ? current.bytes !== null : !current.bytes?.equals(target);
+  return { changed, apply: async () => {
+    if (!changed) return;
+    if (target === null) {
+      if ((await checkedRegistry(registry)).hash !== current.hash) throw registryConflict();
+      await unlink(registry); await syncStateDirectory(dirname(registry));
+      return;
+    }
+    if (target.length > 16384) throw registryUnsafe();
+    const bytes = target;
+    await writePrivateJson(registry, registryObject(bytes), async (source: string, destination: string) => {
+      const file = await open(source, 'w');
+      try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+      if ((await checkedRegistry(registry)).hash !== current.hash) throw registryConflict();
+      await rename(source, destination);
+    }, 16384);
+  } };
+}
+
 async function prepareBlobDir(root: string): Promise<string> {
   const directory = join(root, 'backups');
   await rejectSymlinks(directory);
@@ -46,7 +241,7 @@ async function saveBlob(root: string, bytes: Buffer, hash: string, syncParent = 
   try { await atomicWrite(path, bytes, 0o600, null, false, syncParent, directory); return true; }
   catch (error) { if ((await snapshot(path, directory)).hash !== hash) throw error; return true; }
 }
-async function capture(root: string, paths: readonly string[]): Promise<SavedFile[]> {
+async function capture(root: string, paths: readonly string[], readTarget: TargetSnapshot = snapshot): Promise<SavedFile[]> {
   // A failed writer must not outlive the lock and race the next command's GC.
   const unique = [...new Set(paths)], batchSize = 16;
   const captured: SavedFile[] = [];
@@ -57,7 +252,7 @@ async function capture(root: string, paths: readonly string[]): Promise<SavedFil
   try {
     for (let i = 0; i < unique.length; i += batchSize) {
       const slice = unique.slice(i, i + batchSize);
-      const files = await Promise.all(slice.map(path => snapshot(path, dirname(resolve(path)))));
+      const files = await Promise.all(slice.map(path => readTarget(path, dirname(resolve(path)))));
       if (!blobDir && files.some(file => file.bytes !== null)) blobDir = await prepareBlobDir(root);
       const results = await Promise.allSettled(slice.map(async (path, j) => {
         const file = files[j]!;
@@ -184,13 +379,13 @@ function expectedRun(run: CheckpointRun): SavedFile[] {
   return [...new Map([...run.before, ...run.planned, ...run.written].map(file => [file.path, file])).values()];
 }
 export function beginRunCheckpoint(root: string, paths: readonly string[]): Promise<UpgradeCheckpoint>;
-export function beginRunCheckpoint(root: string, paths: readonly string[], substantive: boolean): Promise<UpgradeCheckpoint | undefined>;
-export async function beginRunCheckpoint(root: string, paths: readonly string[], substantive = true): Promise<UpgradeCheckpoint | undefined> {
+export function beginRunCheckpoint(root: string, paths: readonly string[], substantive: boolean, readTarget?: TargetSnapshot): Promise<UpgradeCheckpoint | undefined>;
+export async function beginRunCheckpoint(root: string, paths: readonly string[], substantive = true, readTarget: TargetSnapshot = snapshot): Promise<UpgradeCheckpoint | undefined> {
   const previous = await readCheckpoint(root);
   if (previous?.state === 'undoing') throw new HerdrError('upgrade-undo-in-progress', 'Finish rollback --undo-upgrade before running setup');
   if (!substantive && (!previous || !['running', 'complete'].includes(previous.state))) return undefined;
   const checkpoint: UpgradeCheckpoint = previous && (previous.state === 'running' || previous.state === 'complete' && (!substantive || previous.runs.at(-1)!.outcome !== 'complete')) ? previous : { version: 2, state: 'running', runs: [] };
-  for (const run of checkpoint.runs) if (run.after === null) { await settleInterruptedRun(run); run.outcome = 'failed'; }
+  for (const run of checkpoint.runs) if (run.after === null) { await settleInterruptedRun(run, readTarget); run.outcome = 'failed'; }
   const missing = new Set<string>(), checked = new Set<string>();
   for (const path of paths) {
     for (let directory = dirname(path); dirname(directory) !== directory && !checked.has(directory); directory = dirname(directory)) {
@@ -199,7 +394,7 @@ export async function beginRunCheckpoint(root: string, paths: readonly string[],
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; missing.add(directory); }
     }
   }
-  checkpoint.runs.push({ before: await capture(root, paths), after: null, outcome: 'running', remoteWrites: [], written: [], planned: [], effects: [], directories: [...missing].map(path => ({ path, dev: null, ino: null })) });
+  checkpoint.runs.push({ before: await capture(root, paths, readTarget), after: null, outcome: 'running', remoteWrites: [], written: [], planned: [], effects: [], directories: [...missing].map(path => ({ path, dev: null, ino: null })) });
   await save(root, checkpoint);
   return checkpoint;
 }
@@ -246,19 +441,19 @@ export async function recordCheckpointEffects(root: string, checkpoint: UpgradeC
   run.effects = [...new Set([...run.effects, ...paths])];
   await save(root, checkpoint, false);
 }
-async function settleInterruptedRun(run: CheckpointRun): Promise<void> {
+async function settleInterruptedRun(run: CheckpointRun, readTarget: TargetSnapshot = snapshot): Promise<void> {
   const expected = expectedRun(run);
   const parents = new Set(expected.map(file => dirname(resolve(file.path))));
   for (const parent of parents) await rejectSymlinks(parent);
   run.after = await Promise.all(expected.map(async file => {
-    const current = await snapshot(file.path, dirname(resolve(file.path)));
+    const current = await readTarget(file.path, dirname(resolve(file.path)));
     return [file, run.before.find(before => before.path === file.path)!].find(candidate => matches(current, candidate)) ?? file;
   }));
 }
 /** Called once per write batch. Only completed writes advance ownership. */
-export async function recordCheckpointWrites(root: string, checkpoint: UpgradeCheckpoint, paths: readonly string[]): Promise<void> {
+export async function recordCheckpointWrites(root: string, checkpoint: UpgradeCheckpoint, paths: readonly string[], readTarget: TargetSnapshot = snapshot): Promise<void> {
   if (!paths.length) return;
-  const run = checkpoint.runs[checkpoint.runs.length - 1]!, states = await capture(root, paths);
+  const run = checkpoint.runs[checkpoint.runs.length - 1]!, states = await capture(root, paths, readTarget);
   const written = new Map(run.written.map(file => [file.path, file]));
   for (const file of states) written.set(file.path, file);
   run.written = [...written.values()];
@@ -281,19 +476,19 @@ async function recordDirectories(checkpoint: UpgradeCheckpoint): Promise<void> {
     if (info?.isDirectory()) { directory.dev = info.dev; directory.ino = info.ino; }
   }
 }
-export async function finishRunCheckpoint(root: string, checkpoint: UpgradeCheckpoint, complete: boolean): Promise<void> {
+export async function finishRunCheckpoint(root: string, checkpoint: UpgradeCheckpoint, complete: boolean, readTarget: TargetSnapshot = snapshot): Promise<void> {
   const run = checkpoint.runs[checkpoint.runs.length - 1]!;
-  run.after = await capture(root, run.before.map(file => file.path));
+  run.after = await capture(root, run.before.map(file => file.path), readTarget);
   run.outcome = complete ? 'complete' : 'failed';
   await recordDirectories(checkpoint);
   // A metadata-only run joined to a completed sequence cannot reopen that sequence.
   if (checkpoint.state !== 'complete') checkpoint.state = complete ? 'complete' : 'running';
   await save(root, checkpoint);
 }
-export async function completeDanglingCheckpoint(root: string): Promise<void> {
+export async function completeDanglingCheckpoint(root: string, readTarget: TargetSnapshot = snapshot): Promise<void> {
   const checkpoint = await readCheckpoint(root);
   if (!checkpoint || !['running', 'complete'].includes(checkpoint.state) || checkpoint.state === 'complete' && checkpoint.runs.at(-1)!.outcome === 'complete') return;
-  for (const run of checkpoint.runs) if (run.after === null) { await settleInterruptedRun(run); run.outcome = 'complete'; }
+  for (const run of checkpoint.runs) if (run.after === null) { await settleInterruptedRun(run, readTarget); run.outcome = 'complete'; }
   checkpoint.runs.at(-1)!.outcome = 'complete';
   checkpoint.state = 'complete'; await save(root, checkpoint);
 }
@@ -329,7 +524,8 @@ async function restore(root: string, file: SavedFile, expected: SavedFile, verif
   } else await atomicWrite(file.path, bytes, file.mode, current.hash, true);
   return true;
 }
-export async function undoUpgrade(root: string, options: {
+export interface UpgradeUndoOptions {
+  registryPath: string;
   replaceChanged?: boolean;
   ownerPaths: readonly string[];
   managed: ReadonlyMap<string, ManagedPart>;
@@ -342,12 +538,17 @@ export async function undoUpgrade(root: string, options: {
   runtimeStorePaths: readonly string[];
   removedMods: readonly string[];
   warn(message: string): void;
-}): Promise<UpgradeUndoResult> {
+}
+export async function undoUpgrade(root: string, options: UpgradeUndoOptions): Promise<UpgradeUndoResult> {
+  return withRegistryLock(options.registryPath, () => undoUpgradeLocked(root, options));
+}
+async function undoUpgradeLocked(root: string, options: UpgradeUndoOptions): Promise<UpgradeUndoResult> {
   const checkpoint = await readCheckpoint(root);
   if (!checkpoint || checkpoint.state === 'undone' || checkpoint.state === 'superseded') throw new HerdrError('upgrade-checkpoint-missing', 'No setup upgrade checkpoint is available');
   const resumingOwners = checkpoint.state === 'undoing' && checkpoint.undo!.phase === 'owners';
   if (resumingOwners && !options.replaceChanged) throw new HerdrError('upgrade-undo-interrupted', 'Owner teardown was interrupted after a close began; inspect the recorded owners before retrying with --replace-changed');
   const baseline = checkpointBaseline(checkpoint), journalPath = join(root, 'journal.json');
+  const registry = await registryUndo(root, checkpoint, options.registryPath);
   const runtime = new Set(options.runtimePaths), expected = checkpoint.undo?.expected ?? lastObserved(checkpoint);
   // Never claim edits made between attempts, including edits merged into a later write.
   const blobDir = join(root, 'backups');
@@ -357,7 +558,7 @@ export async function undoUpgrade(root: string, options: {
     if (previous.outcome !== 'failed') continue;
     const after = previous.after ?? expectedRun(previous);
     for (const before of checkpoint.runs[i]!.before) {
-      if (before.path === journalPath || before.path === options.layoutPath || runtime.has(before.path) || options.runtimeRewrittenPaths.includes(before.path) || options.runtimeStorePaths.includes(before.path) || options.replaceChanged) continue;
+      if (before.path === options.registryPath || before.path === journalPath || before.path === options.layoutPath || runtime.has(before.path) || options.runtimeRewrittenPaths.includes(before.path) || options.runtimeStorePaths.includes(before.path) || options.replaceChanged) continue;
       const prior = after.find(file => file.path === before.path);
       if (!prior) continue;
       const part = options.managed.get(before.path);
@@ -374,6 +575,7 @@ export async function undoUpgrade(root: string, options: {
     let wroteBlob = false;
     try {
       for (const original of baseline) {
+        if (original.path === options.registryPath) continue;
         const parent = dirname(resolve(original.path));
         const file = expected.find(file => file.path === original.path) ?? original, current = await snapshot(original.path, parent);
         if (current.bytes !== null && process.platform !== 'win32' && (await lstat(original.path)).uid !== process.getuid?.()) throw new HerdrError('upgrade-checkpoint-owner', 'Checkpoint target is not owned by the current user');
@@ -412,8 +614,8 @@ export async function undoUpgrade(root: string, options: {
       if (wroteBlob) await collectCheckpointBlobs(root).catch(() => {});
       throw error;
     }
-    let meaningful = false;
-    for (const target of targets) if (target.path !== journalPath && !matches(await snapshot(target.path, dirname(resolve(target.path))), target)) { meaningful = true; break; }
+    let meaningful = registry.changed;
+    for (const target of targets) if (target.path !== options.registryPath && target.path !== journalPath && !matches(await snapshot(target.path, dirname(resolve(target.path))), target)) { meaningful = true; break; }
     if (!meaningful) {
       if (wroteBlob) await collectCheckpointBlobs(root).catch(() => {});
       throw new HerdrError('upgrade-checkpoint-bookkeeping-only', 'This sequence would restore only setup bookkeeping; there is no installed upgrade to undo');
@@ -474,7 +676,7 @@ export async function undoUpgrade(root: string, options: {
     await save(root, checkpoint);
   };
   const restored = [...await options.unpublish(baseline, checkpoint.undo!.expected, recordJournalWrite)];
-  const restoreTargets = targets.filter(file => file.path !== journalPath);
+  const restoreTargets = targets.filter(file => file.path !== journalPath && file.path !== options.registryPath);
   const restoreParents = new Set(restoreTargets.map(file => dirname(resolve(file.path))));
   for (const parent of restoreParents) await rejectSymlinks(parent);
   for (const file of restoreTargets) {
@@ -527,7 +729,8 @@ export async function undoUpgrade(root: string, options: {
   if (journal && await restore(root, journal, (await capture(root, [journalPath]))[0]!, undefined, blobDir)) restored.push(journal.path);
   const finalParents = new Set(targets.map(file => dirname(resolve(file.path))));
   for (const parent of finalParents) await rejectSymlinks(parent);
-  for (const file of targets) if (!matches(await snapshot(file.path, dirname(resolve(file.path))), file)) throw new HerdrError('upgrade-checkpoint-changed', `Changed while undo completed: ${file.path}`);
+  await registry.apply();
+  for (const file of targets) if (file.path !== options.registryPath && !matches(await snapshot(file.path, dirname(resolve(file.path))), file)) throw new HerdrError('upgrade-checkpoint-changed', `Changed while undo completed: ${file.path}`);
   checkpoint.state = 'undone'; delete checkpoint.undo; await save(root, checkpoint);
   const remoteNotRestored = [...new Map(checkpoint.runs.flatMap(run => run.remoteWrites).map(file => [JSON.stringify([file.machine, file.path]), file])).values()];
   return { restored, remoteNotRestored };
@@ -538,7 +741,7 @@ export async function includeRegistryCheckpoint(root: string, journal: SetupJour
   if (checkpoint?.state === 'undoing') throw new HerdrError('upgrade-undo-in-progress', 'Finish rollback --undo-upgrade before full rollback');
   if (journal.entries.some(entry => entry.path === registry)) return;
   const expected = checkpoint && checkpoint.state !== 'undone' && checkpoint.state !== 'superseded' ? lastObserved(checkpoint).find(file => file.path === registry) : undefined;
-  const current = await snapshot(registry);
+  const current = await registryTargetSnapshot(registry)(registry);
   if (expected?.hash === null || !expected && current.hash === null) return;
   journal.entries.push({ path: registry, before: null, after: expected?.hash ?? current.hash!, backup: null, mode: current.mode });
 }

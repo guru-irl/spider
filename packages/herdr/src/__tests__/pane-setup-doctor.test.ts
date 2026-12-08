@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { afterEach, expect, test, vi } from 'vitest';
-import { readFile, mkdir, writeFile, chmod, rm } from 'node:fs/promises';
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, realpathSync } from 'node:fs';
+import { cp, readFile, mkdir, writeFile, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mergeKeys, readJournal, validateFiles, prepareBackups, applyFiles, rollbackFiles, digest } from '../setup/backup.js';
 import { checkManagedKeyBindings } from '../setup/doctor.js';
 import { createClientFixture } from './testutil.js';
 import type { KeySections } from '../setup/backup.js';
 import type { InstallFile } from '../setup/installer.js';
-vi.mock('node:child_process', async original => { const actual = await original<typeof import('node:child_process')>(); return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) }; });
+import { createPaneReleaseFixture } from './fixtures/pane-release-layout.js';
+import { PANE_ENDPOINT_BOOTSTRAP } from '../panes/bootstrap.js';
+import { PANE_PACKAGE_FILES } from '../panes/package-layout.js';
+import { planPaneEndpointInstallation, probeLocalPaneEndpoint, stagePaneEndpointInstallation } from '../../../host/src/herdr/pane-installation.js';
+import { inspectPaneInstallation } from '../../../host/src/herdr/pane-doctor.js';
+import { readPanePackage } from '../../../host/src/herdr/pane-package.js';
+vi.mock('node:child_process', async (original: <T>() => Promise<T>) => { const actual = await original<typeof import('node:child_process')>(); return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) }; });
 const b = {
   global: { 'cmd-p': 'mod.open:spider-picker', 'cmd-n': { command: 'space.new', args: { machine: '' } } },
   'layout:Spider': { 'cmd-shift-e': 'spider-pane.park', 'cmd-shift-w': 'spider-pane.close' },
@@ -141,6 +150,60 @@ test('production setup endpoint staging is local and idempotent', async () => {
       information: [{ code: 'not-pane-source', item: 'pane-installation', message: 'remote.invalid: not a pane source' }],
     });
   } finally { for (const close of cleanup.splice(0).reverse()) await close(); }
+});
+
+test('release staging keeps the admitted package usable through setup and doctor', async () => {
+  const scratch = join(process.cwd(), '.spider/scratch');
+  mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(realpathSync(scratch), 'release-stage-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const old = await createPaneReleaseFixture(root, { layout: 'nested', label: 'a'.repeat(64) });
+  const next = await createPaneReleaseFixture(root, { layout: 'nested', label: 'b'.repeat(64) });
+  const seed = join(root, 'seed'), herdr = join(root, 'herdr'), registry = join(herdr, 'installation.json');
+  const sentinel = join(root, 'endpoint-started');
+  await mkdir(join(seed, 'dist/herdr'), { recursive: true, mode: 0o700 });
+  const source = String.raw`import { appendFileSync } from 'node:fs';
+/** @param {string} digest @param {NodeJS.ProcessEnv} env @param {string} root @param {unknown} unused @param {{roamPackageRoot:string}} deps */
+export function createProductionPaneEndpointPorts(digest, env, root, unused, deps) {
+  appendFileSync(${JSON.stringify(sentinel)}, JSON.stringify([root, deps.roamPackageRoot])+'\n');
+  return {protocol:1, buildDigest:digest};
+}
+/** @param {string[]} argv */
+export async function runPaneEndpointCli(argv) { return argv[1]; }
+`;
+  for (const file of PANE_PACKAGE_FILES) await writeFile(join(seed, file), file === 'dist/herdr/pane-endpoint.mjs' ? source : file === 'package.json' ? '{}' : '// fixture\n', { mode: 0o600 });
+  const packed = await readPanePackage(seed), packageRoot = join(herdr, 'packages', packed.header.packageKey);
+  await mkdir(join(herdr, 'packages'), { recursive: true, mode: 0o700 });
+  await cp(seed, packageRoot, { recursive: true });
+  await writeFile(join(packageRoot, '.complete.json'), JSON.stringify(packed.header), { mode: 0o600 });
+  await mkdir(join(next.packageRoot, 'dist/herdr'), { recursive: true, mode: 0o700 });
+  const newSource = source + '\n// new release\n';
+  await writeFile(join(next.packageRoot, 'dist/herdr/pane-endpoint.mjs'), newSource, { mode: 0o600 });
+  const endpoint = { package: `packages/${packed.header.packageKey}`, file: 'dist/herdr/pane-endpoint.mjs', digest: packed.endpointDigest, protocol: 1 };
+  const previousEndpoint = { ...endpoint, package: `packages/${'c'.repeat(64)}` };
+  const entry = { version: 1, packageRoot: old.packageRoot, endpoint, previousEndpoint };
+  const run = () => spawnSync(process.execPath, ['-e', PANE_ENDPOINT_BOOTSTRAP, endpoint.digest, '1', JSON.stringify({ version: 1, op: 'handshake', protocol: 1, buildDigest: endpoint.digest })],
+    { env: { SPIDER_GLOBAL_ROOT: root }, encoding: 'utf8', timeout: 5000 });
+  // Pin release N's nextInstallation: it rewrites a managed ref as legacy.
+  const digest = createHash('sha256').update(newSource).digest('hex');
+  const admitted = entry.endpoint.file === `endpoints/pane-endpoint-${entry.endpoint.digest}.mjs` ? entry.endpoint.digest : undefined;
+  const prior = admitted === digest ? undefined : admitted;
+  const legacy = { version: 1, packageRoot: next.packageRoot, endpoint: { file: `endpoints/pane-endpoint-${digest}.mjs`, digest, protocol: 1 }, previousDigest: prior };
+  await writeFile(registry, JSON.stringify(legacy), { mode: 0o600 });
+  const oldResult = run();
+  expect(oldResult.status).toBe(1);
+  expect(JSON.parse(oldResult.stderr).code).toBe('pane-endpoint-build-mismatch');
+  expect(JSON.parse(await readFile(registry, 'utf8')).endpoint).not.toHaveProperty('package');
+
+  await writeFile(registry, JSON.stringify({ ...entry, packageRoot: next.packageRoot }));
+  await planPaneEndpointInstallation(root, next.packageRoot);
+  await stagePaneEndpointInstallation(root, next.packageRoot);
+  expect(await inspectPaneInstallation('local.invalid', () => probeLocalPaneEndpoint(root, next.packageRoot))).toEqual({ failures: [], information: [{ item: 'pane-installation', code: 'pane-installation-managed', message: 'Managed by a Mac pane package.' }] });
+  const result = run();
+  expect(result.status, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ op: 'handshake', buildDigest: endpoint.digest });
+  expect((await readFile(sentinel, 'utf8')).trim().split('\n').map((line: string) => JSON.parse(line))).toEqual([[packageRoot, next.packageRoot]]);
+  expect(JSON.parse(await readFile(registry, 'utf8'))).toEqual({ ...entry, packageRoot: next.packageRoot });
 });
 
 test('setup refuses an existing nonprivate picker config without rewriting it', async () => {

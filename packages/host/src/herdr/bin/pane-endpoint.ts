@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { openDbReadOnly } from '@spider/db-core';
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,9 +15,10 @@ import { createTerminalRegistry, readPrivateJson } from '../../../../herdr/src/s
 import { parseFeed } from '../../../../herdr/assets/shared/feed.js';
 import { processStartTime } from '../../../../subagents/src/process-identity.js';
 import { createPaneSourceEffects } from '../pane-source.js';
+import { isPushedPanePackage } from '../pane-installation.js';
 import { handleRemotePaneRequest, probePaneProcesses, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../pane-endpoint.js';
 
-export { stagePaneEndpointInstallation } from '../pane-installation.js';
+export { createPaneRegistryPort, stagePaneEndpointInstallation, withPanePackageLock, withPaneSourceRegistry } from '../pane-installation.js';
 
 /** Parse before creating any source resources, including the hc client. */
 export async function runPaneEndpointCli(args: readonly string[], ports: () => Promise<PaneEndpointPorts>): Promise<string> {
@@ -29,8 +30,23 @@ export async function runPaneEndpointCli(args: readonly string[], ports: () => P
   try { return encodeRemotePaneReply(await handleRemotePaneRequest(request, endpoint)); } finally { await endpoint.dispose?.(); }
 }
 
+async function checkPushedModules(packageRoot: string): Promise<void> {
+  const link = join(packageRoot, 'node_modules'), uid = process.getuid?.();
+  try {
+    if (!(await lstat(link)).isSymbolicLink()) throw new Error();
+    const modules = await realpath(link);
+    if (!/^\/.+\/spider-releases\/[a-f0-9]{64}\/node_modules$/.test(modules) || /[\x00-\x1f\x7f-\x9f]/.test(modules)) throw new Error();
+    for (const dir of [modules, join(modules, 'better-sqlite3')]) {
+      const info = await lstat(dir);
+      if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o022) !== 0) throw new Error();
+    }
+  } catch {
+    throw Object.assign(new HerdrError('pane-endpoint-stale', 'Pushed endpoint dependencies are unavailable'), { paneCode: 'pane-endpoint-stale' });
+  }
+}
+
 /** Source effects remain lazy so handshake and malformed input need no source resources. */
-export function createProductionPaneEndpointPorts(buildDigest: string, env: Readonly<NodeJS.ProcessEnv> = process.env, packageRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), readSourceConfig?: () => Promise<ReturnType<typeof parseHerdrConfig>>): PaneEndpointPorts {
+export function createProductionPaneEndpointPorts(buildDigest: string, env: Readonly<NodeJS.ProcessEnv> = process.env, packageRoot: string = resolve(dirname(fileURLToPath(import.meta.url)), '../..'), readSourceConfig?: () => Promise<ReturnType<typeof parseHerdrConfig>>, dependencies?: { roamPackageRoot: string }): PaneEndpointPorts {
   const globalRoot = env.SPIDER_GLOBAL_ROOT ?? join(homedir(), '.pi', 'agent', 'spider');
   const readConfig = async () => {
     if (!isAbsolute(globalRoot)) throw new HerdrError('invalid-pane-root', 'Source root must be absolute');
@@ -47,6 +63,7 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
     return createPaneSourceEffects({ config, readSourceConfig: readConfig, source: p, hc: ownedClient ??= createHcClient({ binary: config.core.binary, env }), resolveOwner, packageRoot, env });
   })();
   const source = (): Promise<PaneSourceInventoryPorts> => sourcePromise ??= (async () => {
+    if (!dependencies && isPushedPanePackage(globalRoot, packageRoot)) await checkPushedModules(packageRoot);
     const config = await readConfig();
     const root = join(globalRoot, 'herdr'), presence = createProcessPresence(root), registry = createTerminalRegistry(root);
     const identity = () => observeCoreIdentity(config.core.binary, env, { timeoutMs: 5000 });
@@ -86,7 +103,9 @@ export function createProductionPaneEndpointPorts(buildDigest: string, env: Read
   return {
     protocol: 1, buildDigest, resolveOwner,
     async dispose() { await ownedClient?.dispose(); },
-    async listRows(cursor, consoleCores) { return readPaneSourceInventory(cursor, await source(), true, consoleCores); },
+    async listRows(cursor, consoleCores) {
+      return readPaneSourceInventory(cursor, await source(), true, consoleCores);
+    },
     locateFolder: async cwd => (await effects()).locateFolder(cwd),
     resolveFolder: async (...args) => (await effects()).resolveFolder(...args),
     launchViewer: async (...args) => (await effects()).launchViewer(...args),

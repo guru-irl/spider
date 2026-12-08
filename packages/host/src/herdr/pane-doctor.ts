@@ -6,14 +6,15 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 import { PANE_REPLY_LIMIT, parsePaneServiceWireReply } from '../../../herdr/src/panes/codec.js';
 import { PANE_SERVICE_BUILD_PROBE } from '../../../herdr/src/panes/types.js';
-import type { DoctorFailure } from '../../../herdr/src/setup/doctor.js';
+import type { DoctorFailure, DoctorInformation } from '../../../herdr/src/setup/doctor.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import { paneEndpointNeedsSetup } from '../../../herdr/src/panes/bootstrap.js';
 import { PANE_INSTALLATION_REFUSALS, PaneInstallationCorruptError, PaneInstallationPermissionsError } from './pane-installation.js';
-export async function inspectPaneInstallation(machine: string, probe: () => Promise<void>): Promise<{ failures: DoctorFailure[]; warnings?: DoctorFailure[] }> {
+export async function inspectPaneInstallation(machine: string, probe: () => Promise<void>): Promise<{ failures: DoctorFailure[]; warnings?: DoctorFailure[]; information?: DoctorInformation[] }> {
   try { await probe(); return { failures: [] }; }
   catch (error) {
     const code = error instanceof HerdrError ? error.code : '';
+    if (code === 'pane-installation-managed') return { failures: [], information: [{ item: 'pane-installation', code, message: error instanceof HerdrError ? error.message : '' }] };
     if (code === 'pane-endpoint-stale') return { failures: [], warnings: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} differs from the installed build.`, repair: `rerun spider herdr setup on ${machine}` }] };
     if (error instanceof PaneInstallationCorruptError) return { failures: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} has an incorrect digest.`, repair: error.repair }] };
     if (error instanceof PaneInstallationPermissionsError) return { failures: [{ item: 'pane-installation', code, message: `Pane endpoint on ${machine} has writable package permissions.`, repair: error.repair }] };

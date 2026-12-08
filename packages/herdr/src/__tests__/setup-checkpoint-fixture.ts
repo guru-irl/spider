@@ -10,6 +10,8 @@ export const roots: string[] = [];
 export const oldKeys = { 'cmd-shift-a': 'old.a', 'cmd-shift-k': 'old.k', 'cmd-shift-m': 'old.m', 'cmd-shift-o': 'old.o', 'cmd-shift-u': 'old.u' };
 export const installedLayout = '{"content":[],"generation":2}\n';
 export const nativeLayout = '{"content":[{"size":320}],"generation":2}\n';
+const endpointDigest = 'a'.repeat(64);
+export const fixtureRegistryNext: string = JSON.stringify({ version: 1, packageRoot: '/home/fixture', endpoint: { file: `endpoints/pane-endpoint-${endpointDigest}.mjs`, digest: endpointDigest, protocol: 1 } });
 interface FixtureValue { path: string; bytes: string | null; mode: number | null }
 export interface CheckpointFixture {
   request: SetupRequest;
@@ -59,7 +61,7 @@ export async function fixture(): Promise<CheckpointFixture> {
   await prepareBackups(journalRoot, old, legacy); await applyFiles(journalRoot, old, legacy);
   await put(paths.appSettings, '{"layout":"Spider","theme":"spider-glass"}\n', 0o644);
   await put(paths.spaces, '{"version":1,"spaces":["existing"],"placements":["old"]}\n', 0o640);
-  await put(paths.registry, '{ "version": 1, "packageRoot": "/home/fixture" }\n', 0o600);
+  await put(paths.registry, '{"version":1,"packageRoot":"/home/fixture"}', 0o600);
   legacy.verified = true; legacy.fingerprint = 'legacy'; legacy.cutover = { terminals: [], identities: { old: 'owner-1' } };
   await saveJournal(journalRoot, legacy);
   // Include non-default writable bits: undo must not lose mode bits to umask.
@@ -76,8 +78,11 @@ export async function fixture(): Promise<CheckpointFixture> {
     generateTemplates: async (_, context) => [await installed(paths.added, 'new instructions', context), await installed(paths.roleTemplate, 'new role template', context)], installResume: async () => [],
     probeMachineNode: async () => 'v22.19.0', ensureRuntime: async () => [], bootstrapRuntime: async () => {},
     hc: { fileRead: async () => Buffer.alloc(0), fileWrite: async () => {} },
-    paneEndpointPlan: async () => ({ paths: [paths.registry], changed: (await snapshot(paths.registry)).bytes?.toString('utf8') !== '{"version":1,"packageRoot":"/home/fixture","endpoint":{"protocol":1}}\n' }),
-    stagePaneEndpoint: async () => { const next = '{"version":1,"packageRoot":"/home/fixture","endpoint":{"protocol":1}}\n'; if ((await snapshot(paths.registry)).bytes?.toString('utf8') === next) return []; await put(paths.registry, next); return [paths.registry]; },
+    paneEndpointPlan: async () => {
+      const current = await snapshot(paths.registry), next = fixtureRegistryNext;
+      return { paths: [paths.registry], changed: current.bytes?.toString('utf8') !== next, files: [{ path: paths.registry, bytes: Buffer.from(next), expected: current.hash }] };
+    },
+    stagePaneEndpoint: async () => { const next = fixtureRegistryNext; if ((await snapshot(paths.registry)).bytes?.toString('utf8') === next) return []; await put(paths.registry, next); return [paths.registry]; },
     cutover: async () => {
       await put(paths.spaces, '{"version":2,"spaces":["new"],"placements":["new"]}\n');
       if (fail) { await put(paths.layout, nativeLayout, 0o644); throw new Error('injected cutover interruption'); }

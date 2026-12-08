@@ -31,7 +31,7 @@ async function fixture(cols = 120, rows = 40) {
   const binds: { reservation: PaneReservation; target: PaneTarget }[] = [];
   const published = new Map<TerminalAddress, { reservation: PaneReservation; target: PaneTarget; revision: number }>();
   const finalLabels = new Map<TerminalAddress, PaneTarget>();
-  const controls: { observed: boolean | null | undefined; live: boolean | null; failBind: boolean; finalBind?: () => Promise<void>; onObserve?: () => void; liveProbe?: () => Promise<void>; onStop?: () => Promise<void> } = { observed: undefined, live: true, failBind: false };
+  const controls: { observed: boolean | null | undefined; live: boolean | null; failBind: boolean; finalBind?: () => Promise<void>; onObserve?: () => void; observedProbe?: () => Promise<void>; liveProbe?: () => Promise<void>; onStop?: () => Promise<void> } = { observed: undefined, live: true, failBind: false };
   const listeners = new Set<(event: HcEvent) => void>(), actors: ReturnType<typeof createPresentedAuxiliaryPanes>[] = [];
   let focused = placement, sequence = 0, hold: (() => Promise<void>) | undefined;
   const insert = (address: TerminalAddress, target: OwnerPlacement, after?: TerminalAddress) => {
@@ -109,7 +109,7 @@ async function fixture(cols = 120, rows = 40) {
       ownerPresentation: async owner => displays[owners.findIndex(actual => actual.sessionId === owner.sessionId)] ?? null,
       waitingPresentation: async (_kind, _id, owner) => hc.run({ argv: ['waiting-display'], cwd: null, parent: null, background: true, noNotify: true, outliveParent: true,
         labels: { 'spider.kind': 'pane-proxy', 'spider.session': owner.sessionId } }),
-      observed: async (reservation: PaneReservation) => { controls.onObserve?.(); return controls.observed === undefined ? layout.get(reservation.viewer)?.pane === reservation.pane : controls.observed; },
+      observed: async (reservation: PaneReservation) => { controls.onObserve?.(); await controls.observedProbe?.(); return controls.observed === undefined ? layout.get(reservation.viewer)?.pane === reservation.pane : controls.observed; },
       sourceEnabled: async () => sourceEnabled(),
       targetIsLive: async (_target: PaneTarget) => { remoteCalls.push('targetIsLive'); await controls.liveProbe?.(); return controls.live; },
       async launchTarget(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, leaseId: string) {
@@ -307,6 +307,33 @@ test('binds the same verified source target once for a concurrent tick and click
     expect(f.launches).toHaveLength(1);
     expect(f.renewed).toEqual([{ leaseId: f.launches[0].lease, generation: f.owners[0].generation }]);
   } finally { release(); await Promise.allSettled([ticking, opening]); await f.close(); }
+});
+
+test('does not renew a lease stopped by a concurrent click', async ({ onTestFinished }) => {
+  const f = await fixture(), panes = f.makeActor();
+  let releaseObservation!: () => void, observed!: () => void, releaseStop!: () => void, stopped!: () => void;
+  const observationGate = new Promise<void>((resolve: () => void) => { releaseObservation = resolve; });
+  const atRenewal = new Promise<void>((resolve: () => void) => { observed = resolve; });
+  const stopGate = new Promise<void>((resolve: () => void) => { releaseStop = resolve; });
+  const stopStarted = new Promise<void>((resolve: () => void) => { stopped = resolve; });
+  let ticking: Promise<void> | undefined, opening: Promise<PaneReservation | null> | undefined;
+  onTestFinished(async () => { releaseObservation(); releaseStop(); await Promise.allSettled([ticking, opening]); await f.close(); });
+  expect(await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).not.toBeNull();
+  const lease = f.launches[0].lease;
+  let observations = 0;
+  f.controls.observedProbe = async () => { if (++observations === 4) { observed(); await observationGate; } };
+  ticking = panes.tick();
+  await atRenewal;
+  f.controls.live = false;
+  f.controls.onStop = async () => { stopped(); await stopGate; };
+  opening = panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 });
+  await stopStarted;
+  releaseObservation();
+  await ticking;
+  expect(f.stopped).toEqual([lease]);
+  expect(f.renewed).toEqual([]);
+  releaseStop();
+  await opening;
 });
 
 test('does not return a bound display after its source is excluded during a probe', async () => {

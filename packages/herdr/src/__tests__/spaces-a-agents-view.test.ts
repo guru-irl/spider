@@ -2858,6 +2858,53 @@ it('0.1.18: ignores incomplete and stale source snapshots during replacement', a
 });
 
 
+it('0.1.18: clears a pending child when a complete source snapshot drops it', async ({ onTestFinished }) => {
+  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok()); await h.view.close(); });
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const row = { sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [row], presentations: [] };
+  const setSnapshot = (value: typeof snapshot) => { h.view.spiderPaneIndex = navigation.indexPaneNavigation(value as any); h.view.spiderPaneSnapshot = value; h.view.render(h.cx); };
+  setSnapshot(snapshot);
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  const child = () => byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!;
+  const text = () => child().children.flatMap(value => typeof value === 'string' ? [value] : texts(value));
+  child().events.on_click({}, h.cx);
+  expect(text()).toContain('Opening');
+  setSnapshot({ ...snapshot, complete: false, rows: [{ ...row, children: [] }] });
+  setSnapshot(snapshot);
+  expect(text()).toContain('Opening');
+  setSnapshot({ ...snapshot, rows: [{ ...row, children: [] }] });
+  setSnapshot(snapshot);
+  expect(text()).not.toContain('Opening');
+  expect(h.timers.filter(timer => timer.delay === 30000 && timer.kind === 'after').every(timer => timer.cancelled)).toBe(true);
+});
+
+it('0.1.18: viewer status uses bounded dim and error chip styles', async ({ onTestFinished }) => {
+  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok()); await h.view.close(); });
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null }], presentations: [] };
+  h.view.spiderPaneSnapshot = snapshot; h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot as any);
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
+  const chip = (label: string) => all(h.view.render(h.cx)).find(node => node.children.includes(label))!;
+  expect(call(chip('Opening'), 'max_w')).toEqual([140]);
+  expect(call(chip('Opening'), 'text_size')).toEqual([10]);
+  expect(call(chip('Opening'), 'text_color')).toEqual([palette.dim]);
+  release(ok({ version: 1, kind: 'outcome', outcome: { status: 'refused', reason: 'destination-missing' } }));
+  await microtasks();
+  const error = chip('Select a local space and try again.');
+  expect(call(error, 'max_w')).toEqual([140]);
+  expect(call(error, 'text_color')).toEqual([palette.blocked]);
+});
+
 it('0.1.18: a wrong source binding cannot finish or focus an opening', async ({ onTestFinished }) => {
   const panes = [{ pane: 'viewer-pane', terminal: 'local-viewer', tab: 'tab', cwd: null }];
   const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });

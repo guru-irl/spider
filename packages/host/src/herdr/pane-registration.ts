@@ -21,7 +21,7 @@ export async function reconcilePaneRegistrations(input: { store: PanePlacementSt
       state = await input.store.update(current => ({ ...current, presentations: current.presentations.map(p => p.id === existing.id && p.revision === existing.revision ? { ...p, target, role: 'agent', revision: p.revision + 1 } : p) }));
       continue;
     }
-    const alreadyClaimed = (current: PlacementState) => current.presentations.some(p => p.target.sessionId === row.sessionId || p.target.coreId === target.coreId && p.target.terminalId === target.terminalId)
+    const alreadyClaimed = (current: PlacementState) => current.presentations.some(p => p.role === 'agent' && p.target.sessionId === row.sessionId || p.target.coreId === target.coreId && p.target.terminalId === target.terminalId)
       || current.launches.some(launch => launch.operationId === target.identityLabels['spider.pane-operation']);
     if (alreadyClaimed(state)) continue;
     const native = target.coreId === input.localCoreId;

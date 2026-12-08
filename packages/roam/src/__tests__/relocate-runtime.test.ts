@@ -604,6 +604,33 @@ describe("v0 local runtime",()=>{
   expect(await local.owner(id)).toEqual({kind:"free"});
   expect(await local.stop(id,moving)).toEqual({ok:true,value:undefined});
  });
+ const restoredShell=(over:Record<string,unknown>={})=>({address:"core:t",state:"live",pid:77,keep:true,argv:["/bin/bash"],
+  foreground:{argv:["/bin/bash"],cwd:"/work",name:"bash",pid:77},
+  labels:{"spider.kind":"session","spider.session":id,"spider.machine":box,"spider.roam.epoch":"3"},...over});
+ const listDetail=(detail:Record<string,unknown>)=>vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>argv[0]==="ls"?{terminals:[{address:"core:t",state:"live"}]}:detail);
+ it("does not list a restored idle shell that still carries the session labels",async()=>{
+  const f=runtimeFixture();listDetail(restoredShell());
+  expect(await createLocalIO(f.options).terminals(id)).toEqual([]);
+ });
+ it.each([
+  ["a program in the foreground",{foreground:{argv:["sleep","60"],cwd:"/work",name:"sleep",pid:78}}],
+  ["pi in the foreground",{foreground:{argv:["pi"],cwd:"/work",name:"pi",pid:78}}],
+  ["a shell running a command",{argv:["/bin/sh","-c","exec pi --session /s.jsonl"]}],
+  ["a shell given a session file",{argv:["/bin/bash","--session","/s.jsonl"]}],
+  ["a program behind env",{argv:["/usr/bin/env","bash"]}],
+  ["no foreground report",{foreground:undefined}],
+ ])("still lists a labelled terminal with %s",async(_name,over)=>{
+  const f=runtimeFixture();listDetail(restoredShell(over));
+  expect(await createLocalIO(f.options).terminals(id)).toEqual([{terminal:"core:t",state:"live",pid:77,owned:true}]);
+ });
+ it("a restored idle shell does not make the session owner unknown",async()=>{
+  const f=runtimeFixture();listDetail(restoredShell());
+  expect(await createLocalRuntime(f.options).owner(id)).toEqual({kind:"free"});
+ });
+ it("a labelled terminal running pi still makes the session owner unknown",async()=>{
+  const f=runtimeFixture();listDetail(restoredShell({foreground:{argv:["pi"],cwd:"/work",name:"pi",pid:78}}));
+  expect(await createLocalRuntime(f.options).owner(id)).toEqual({kind:"unknown"});
+ });
  it.each([0,-1,1.5])("rejects an invalid native exit signal %s",async signal=>{
   const f=runtimeFixture();
   vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[{address:"t7",state:"finished",reason:"exited",signal}]});

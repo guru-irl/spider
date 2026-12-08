@@ -7,6 +7,7 @@ import { dirname, delimiter } from "node:path";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as liveness from "../../../herdr/src/client/liveness";
 import * as hcApi from "@spider/herdr/client/hc";
+import * as launcherApi from "../launcher";
 import type { CoreIdentity } from "@spider/herdr/contracts";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { claimIdLock, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
@@ -62,6 +63,11 @@ function runtimeFixture(machine = box) {
  return {options,io,home,placement,launches,signalled,setHome:(v:typeof current)=>current=v,setLock:(v:typeof lock)=>lock=v,setProbe:(v:typeof probe)=>probe=v,setTerminals:(v:typeof terminals)=>terminals=v};
 }
 const readyClock = {now:Date.now,later(ms:number,fn:()=>void){const timer=setTimeout(fn,ms);return ()=>clearTimeout(timer);}};
+function placementAnswer() {
+ let resolve!: (labels: Readonly<Record<string,string>>) => void;
+ const promise = new Promise<Readonly<Record<string,string>>>(done => { resolve=done; });
+ return {promise,resolve};
+}
 function supervisorRace(f: ReturnType<typeof runtimeFixture>, mismatch?: "session" | "checkout" | "epoch") {
  f.options.config.machineId = destination;
  const s = state(), p = ports(s);
@@ -608,6 +614,102 @@ describe("v0 local runtime",()=>{
   const f=runtimeFixture();
   vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[{address:"t7",state:"finished",reason:"exited",signal}]});
   await expect(createLocalIO(f.options).terminals(id)).rejects.toThrow();
+ });
+ it("bounds a move's uncooperative placement lookup by the remaining control allowance", async () => {
+  const f=runtimeFixture(), pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  f.options.limits = {...f.options.limits, controlMs:4_000};
+  vi.useFakeTimers({toFake:["Date","performance","setTimeout","clearTimeout"]});
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.spyOn(hcApi,"observeCoreIdentity").mockImplementation(async()=>{
+   await vi.advanceTimersByTimeAsync(1_500);
+   return {coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity;
+  });
+  const entered = deferred(), completed = deferred(), late = placementAnswer();
+  let signal: AbortSignal | undefined;
+  const original = launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),
+   placementLabels: async (_id, received) => { signal=received; entered.resolve(); const labels=await late.promise; completed.resolve(); return labels; },
+  }));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  const pending=createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  try {
+   await entered.promise;
+   await vi.advanceTimersByTimeAsync(2_499);
+   expect(signal?.aborted).toBe(false); expect(runs).toHaveLength(0);
+   await vi.advanceTimersByTimeAsync(1);
+   expect(signal?.aborted).toBe(true);
+   expect(await pending).toEqual({terminal:"selected:t"});
+   expect(runs).toHaveLength(1);
+   expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+   late.resolve({"herdr.space":"late","herdr.tab":"late"});
+   await completed.promise;
+   expect(runs).toHaveLength(1);
+  } finally {
+   late.resolve({"herdr.space":"late","herdr.tab":"late"});
+   await pending.catch(()=>{});
+   if (signal) await completed.promise;
+  }
+ });
+ it("skips optional move placement when core observation spends the control allowance", async () => {
+  const f=runtimeFixture(), pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  f.options.limits={...f.options.limits,controlMs:4_000};
+  vi.useFakeTimers({toFake:["Date","performance","setTimeout","clearTimeout"]});
+  onTestFinished(()=>{vi.useRealTimers();});
+  vi.spyOn(hcApi,"observeCoreIdentity").mockImplementation(async()=>{
+   await vi.advanceTimersByTimeAsync(4_000);
+   return {coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity;
+  });
+  let lookups=0;
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>{
+   lookups++; return {"herdr.space":"sp-1","herdr.tab":"tb-1"};
+  }}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  expect(await createLocalIO(f.options).launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
+  expect(lookups).toBe(0);
+  expect(runs).toHaveLength(1);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+ });
+ it.each([
+  [{"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park","herdr.seen":"0","spider.machine":"forged"}, ["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]],
+  [{"herdr.space":"../unsafe","herdr.tab":"tb-1","herdr.close":"kill","extra":"value"}, []],
+  [{"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"unsafe"}, ["herdr.space=sp-1","herdr.tab=tb-1"]],
+ ] as const)("filters untrusted move placement before native launch %#", async (labels, expected) => {
+  const f=runtimeFixture(), pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>labels}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  expect(await createLocalIO(f.options).launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
+  expect(runs).toHaveLength(1);
+  expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual([...expected,"spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
+ });
+ it.each(["owner lock", "changed home"] as const)("rechecks %s after the placement wait before spawning", async change => {
+  const {f,local,placement}=await launchGateFixture("new");
+  const pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const entered=deferred(), answer=placementAnswer();
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>{entered.resolve();return answer.promise;}}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  f.io.fileLease=async()=>null;
+  f.io.launch=createLocalIO(f.options).launch;
+  const pending=local.start(f.home,placement);
+  onTestFinished(()=>{answer.resolve({});});
+  await entered.promise;
+  if (change === "owner lock") claimFixtureLock(f); else f.options.homes.read=async()=>({...f.home,epoch:f.home.epoch+1});
+  answer.resolve({"herdr.space":"sp-1","herdr.tab":"tb-1"});
+  expect(await pending).toMatchObject({ok:false});
+  expect(runs).toHaveLength(0);
+  if (change === "owner lock") expect(await f.io.inspect(id)).toMatchObject({identity:{pid:42,startIdentity:"pi-42"}});
  });
  it("detached exact-file launch carries the previous terminal's placement under the roam labels",async()=>{
   const f=runtimeFixture(),pi=join(f.options.root,"pi");writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});

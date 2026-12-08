@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,10 @@ import type { AgentPorts, Peer, RoamConfig, SessionRowReleaseArgs, SessionRowRel
   SessionRowReleaseResult, Transport } from "../contracts";
 import { exchangeSessionRowRelease, SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseDigest, sessionRowReleaseWorkBinding } from "../session-row-activation";
 import type { SessionRowReleaseStorePorts } from "../stores";
+import { assertCompatibleConsumers, type DiagnosticMachine, type SessionRowFleetPorts } from "../diagnostics";
+import * as controls from "../production-controls";
+import type { SessionRowFleetSource } from "../remote-observations";
+import type { ProcessProbe } from "@spider/herdr/sessions/lease";
 import pinned from "./fixtures/session-row-release.json";
 
 const { context, requests, replies } = pinned;
@@ -312,4 +317,289 @@ it("rejects a self-consistent reply for another stream on the sender", async () 
   transport.exec = async () => Buffer.from(JSON.stringify(replies.wrongStream));
   await expect(exchangeSessionRowRelease(config, transport, request, async () => true)).rejects.toThrow();
   expect(f.committed()).toBe(0);
+});
+
+const fixtureBuild = { builtAt: "2026-12-01T00:00:00.000Z", sha: "1".repeat(40), version: "1.2.3" };
+const staleBuild = { ...fixtureBuild, sha: "2".repeat(40) };
+const hubId = context.hubMachineId;
+const boxId = context.machineId;
+// The approved offline-peer vector is outside the committed transport subset.
+const offlineId = "00000000-0000-4000-8000-000000000007";
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+const kinds = ["child", "hub", "other-writer", "supervisor", "top-level-pi", "usage"] as const;
+const identity = (kind: typeof kinds[number], pid: number) => ({ kind, pid, startIdentity: `kernel-start-${pid}` });
+const fleetFact = (kind: typeof kinds[number], pid: number) => ({ ...identity(kind, pid), build: fixtureBuild, artifactSha256: sha256(kind) });
+
+function fleetFixture() {
+  const roster = Array.from({ length: 8 }, (_, i) => {
+    const machineId = `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`;
+    return {
+      archiveSha256: sha256(`${i}:archive`), build: fixtureBuild, cliSha256: sha256(`${i}:cli`),
+      loadedArtifacts: Object.fromEntries(kinds.map(kind => [kind, sha256(kind)])),
+      machineId, role: i === 0 ? "hub" as const : "box" as const, routeDigest: i === 0 ? null : sha256(`${i}:route`),
+    };
+  });
+  // The fixture has exact canonical key order before the array is reversed for input.
+  const projection = { hubMachineId: hubId, participants: roster, undoEvidenceManifestDigest: sha256("private evidence"), version: 1 };
+  const approvedManifestDigest = sha256(`spider/roam/release-p/v1/manifest\n${JSON.stringify(projection)}`);
+  const manifest = structuredClone({ ...projection, participants: [...roster].reverse() });
+  const config: RoamConfig = { enabled: true, role: "hub", machineId: hubId, hubMachineId: hubId,
+    peers: roster.slice(1).map(({ machineId }, i) => ({ machineId, alias: `fixture-${i + 1}`, node: "/fixture/node",
+      pi: "/fixture/pi", cli: "/fixture/spider", core: "/fixture/core", globalRoot: "/fixture/global" })),
+    discoveryRoots: [], coreUnit: "core", syncMs: 120_000, intercom: disabledIntercom(), limits: { ...DEFAULT_LIMITS } };
+  const observations = new Map(roster.map(({ machineId, role, routeDigest, archiveSha256, cliSha256 }) => {
+    const processes = role === "hub" ? [identity("hub", 10), identity("top-level-pi", 20), identity("top-level-pi", 21)]
+      : [identity("supervisor", 30)];
+    // These writers are found by the holder scan, not the service/process roster.
+    const holders = role === "hub" ? [identity("usage", 40), identity("other-writer", 42)]
+      : machineId === boxId ? [identity("child", 41)] : [];
+    const registrations = [...processes, ...holders].flatMap(row => {
+      const { kind, pid, startIdentity } = row;
+      if (kind !== "top-level-pi" && kind !== "child" && kind !== "usage") return [];
+      return [{ kind, pid, startIdentity, probe: { kind: "live", startIdentity } as ProcessProbe }];
+    });
+    const routeGeneration = routeDigest === null ? null : "route-1";
+    const bootIdentity = "boot-1";
+    const census = { complete: true, digest: sha256(`${machineId}:independent census`), processes, holders, registrations };
+    const member = { machineId, role, routeDigest, routeGeneration, bootIdentity, archiveSha256, cliSha256,
+      sessionRowReleaseV1: 1, censusDigest: census.digest, processes: [...processes, ...holders].map(row => fleetFact(row.kind, row.pid)) };
+    return [machineId, { member, routeDigest, routeGeneration, bootIdentity, census }] as const;
+  }));
+  const hub = observations.get(hubId)!;
+  const box = observations.get(boxId)!;
+  const offline = new Set<string>();
+  const revoked = new Set<string>();
+  const resolved = new Map<string, Peer>();
+  const transfers: { machineId: string; kind: string }[] = [];
+  const transport: Transport = {
+    async resolve(peer) {
+      const enrolled = config.peers.find(row => row.machineId === peer.machineId);
+      if (!enrolled || offline.has(peer.machineId)) throw new Error("private offline detail");
+      expect(peer).toEqual(enrolled);
+      const handle = Object.freeze({ ...peer });
+      resolved.set(peer.machineId, handle);
+      return handle;
+    },
+    async exec(handle, argv) {
+      // A proved route is an opaque handle, not a newly resolved or copied peer.
+      expect(handle).toBe(resolved.get(handle.machineId));
+      transfers.push({ machineId: handle.machineId, kind: argv[2]! });
+      return Buffer.alloc(0);
+    },
+    bootstrapProbe: unreachable, run: unreachable, read: unreachable, write: unreachable,
+  };
+  let tick = 100;
+  let generation = 1;
+  const source = {
+    manifest, approvedManifestDigest, transport, now: () => tick,
+    readConfig: () => config,
+    isRevoked: (machineId: string) => revoked.has(machineId),
+    async observe({ machineId, peer }) {
+      if (peer) expect(peer).toBe(resolved.get(machineId));
+      if (offline.has(machineId)) throw new Error("private offline detail");
+      const value = observations.get(machineId);
+      if (!value) return null;
+      const observedGeneration = generation;
+      return { ...structuredClone(value), isCurrent: () => generation === observedGeneration };
+    },
+  } satisfies SessionRowFleetSource;
+  const advance = (ms: number) => { tick += ms; };
+  const invalidate = () => { generation++; };
+  return { source, config, manifest, approvedManifestDigest, observations, hub, box, offline, revoked, transport, transfers, advance, invalidate };
+}
+
+type FleetFixture = ReturnType<typeof fleetFixture>;
+// Healthy legacy checks cannot witness omissions or a supervisor's loaded build.
+// Keep them available so the pinned implementation can proceed, then fail at the effect assertion.
+function strictWithLegacyControls(f: FleetFixture): SessionRowFleetPorts {
+  const legacy = {
+    targetBuild: { ...fixtureBuild, dirty: false },
+    listPresence: async () => [], probeProcess: unreachable, usageWorker: async () => null, probeUsage: unreachable,
+    bundledSqlite: async () => "3.45.1", sqliteCli: async () => "3.45.1", listExecutables: async () => [], executable: async () => true,
+    stores: unreachable,
+  };
+  const { now, readConfig, manifest, approvedManifestDigest, observe, transport } = f.source;
+  return {
+    ...legacy, mode: "session-row-release", now, readConfig, manifest, approvedManifestDigest,
+    async observe(machine: DiagnosticMachine) {
+      const peer = machine.peer ? await transport.resolve(machine.peer) : null;
+      const observation = await observe({ machineId: machine.machineId, peer });
+      return observation && { ...observation, peer };
+    },
+  };
+}
+
+it.each<[string, (f: FleetFixture) => void]>([
+  ["an offline enrolled box", f => { f.offline.add(offlineId); }],
+  ["an omitted enrolled box", f => { f.observations.delete(offlineId); }],
+  ["an unknown process start", f => { f.hub.census.registrations[0]!.probe = { kind: "unknown" }; }],
+  ["an omitted top-level Mac Pi that does not hold a DB", f => { f.hub.member.processes.splice(2, 1); }],
+  ["a loaded N supervisor under a P pointer", f => { f.box.member.processes[0]!.build = staleBuild; }],
+  ["a stale loaded usage worker", f => { f.hub.member.processes[3]!.build = staleBuild; }],
+  ["an omitted child DB writer", f => { f.box.member.processes.pop(); }],
+  ["a wrong selected CLI hash", f => { f.box.member.cliSha256 = sha256("wrong cli"); }],
+  ["a wrong installed archive hash", f => { f.box.member.archiveSha256 = sha256("wrong archive"); }],
+  ["a wrong loaded artifact with the right stamp", f => { f.box.member.processes[0]!.artifactSha256 = sha256("wrong supervisor"); }],
+  ["a stale process start for a reused PID", f => { f.box.member.processes[0]!.startIdentity = "kernel-start-old"; }],
+  ["an omitted loaded hub", f => { f.hub.member.processes.shift(); f.hub.census.processes.shift(); }],
+  ["an unproved holder census", f => { f.hub.census.complete = false; }],
+  ["a digest that does not bind the independent census", f => { f.box.member.censusDigest = sha256("presence only"); }],
+  ["a live registration absent from the census", f => { f.hub.census.processes.pop(); f.hub.member.processes.splice(2, 1); }],
+  ["a holder record omitted on both sides of presence", f => { f.hub.census.registrations.pop(); f.hub.member.processes.splice(3, 1); }],
+  ["a duplicate process", f => { f.box.member.processes.push(f.box.member.processes[0]!); }],
+  ["a truncated process roster forced over its limit", f => { f.hub.census.holders = Array.from({ length: 513 }, (_, i) => identity("other-writer", i + 100)); }],
+  ["a changed connection generation", f => { f.box.routeGeneration = "route-2"; }],
+  ["an unrelated boot", f => { f.box.bootIdentity = "boot-2"; }],
+])("fleet proof refuses %s before restore, activation, or transfer", async (_name, change) => {
+  const f = fleetFixture();
+  change(f);
+  const effects: string[] = [];
+  const attempt = assertCompatibleConsumers(f.config, strictWithLegacyControls(f)).then(() => { effects.push("restore", "activate", "transfer"); });
+  const result = await attempt.catch(error => error);
+  expect(effects).toEqual([]);
+  expect(result).toEqual(expect.objectContaining({ message: expect.stringMatching(/^unsupported-consumer/) }));
+});
+
+it("pins the exact approved roster, observations, and positively verified exits", async () => {
+  const f = fleetFixture();
+  f.hub.census.registrations.push({ kind: "top-level-pi", pid: 99, startIdentity: "exited-pi", probe: { kind: "absent" } });
+  const proof = await assertCompatibleConsumers(f.config, strictWithLegacyControls(f));
+  expect(proof.round.manifestDigest).toBe(f.approvedManifestDigest);
+  expect(proof.round.members.map(row => row.machineId)).toEqual([...f.observations.keys()]);
+  expect(proof.round.members[0]!.processes.map(row => row.pid)).toEqual([10, 20, 21, 40, 42]);
+  expect(proof.peer(boxId)).toEqual(f.config.peers[0]);
+});
+
+it.each<[string, (f: FleetFixture) => void]>([
+  ["the controller's digest does not match", f => { f.manifest.undoEvidenceManifestDigest = sha256("new evidence"); }],
+  ["an enrolled machine was omitted", f => { f.config.peers = f.config.peers.slice(0, -1); }],
+  ["a duplicate configured machine replaced a member", f => { f.config.peers = [...f.config.peers.slice(0, -1), f.config.peers[0]!]; }],
+  ["an unapproved machine replaced a member", f => { f.config.peers = [...f.config.peers.slice(0, -1), { ...f.config.peers.at(-1)!, machineId: "00000000-0000-4000-8000-000000000009" }]; }],
+  ["the caller is not the hub", f => { f.config.role = "box"; }],
+  ["roaming is disabled", f => { f.config.enabled = false; }],
+])("does not start a fleet probe if %s", async (_name, change) => {
+  const f = fleetFixture();
+  change(f);
+  await expect(controls.createSessionRowFleetGate(f.source).enter()).rejects.toThrow(/^unsupported-consumer/);
+  expect(f.transfers).toEqual([]);
+});
+
+it.each(["restore", "apply"])("%s admits no effect when an enrolled box is offline at entry", async phase => {
+  const f = fleetFixture();
+  f.offline.add(offlineId);
+  const effects: string[] = [];
+  const attempt = async () => {
+    const boundary = await controls.createSessionRowFleetGate(f.source).enter();
+    return boundary(() => { effects.push(phase); });
+  };
+  await expect(attempt()).rejects.toThrow(/^unsupported-consumer/);
+  expect(effects).toEqual([]);
+  expect(f.transfers).toEqual([]);
+});
+
+it.each(["restore", "apply"])("%s re-proves the loaded fleet before every effect slice", async phase => {
+  const f = fleetFixture();
+  const gate = controls.createSessionRowFleetGate(f.source);
+  const boundary = await gate.enter();
+  const effects: string[] = [];
+  const first = await boundary(proof => { effects.push(phase); return proof.round.roundId; });
+  const second = await boundary(proof => { effects.push(phase); return proof.round.roundId; });
+  expect(first).not.toBe(second);
+  f.box.member.processes[0]!.build = staleBuild;
+  await expect(boundary(() => { effects.push(phase); })).rejects.toThrow(/^unsupported-consumer/);
+  expect(effects).toEqual([phase, phase]);
+  expect(f.transfers).toEqual([]);
+});
+
+it("holds the admitted effect if a precise P process is replaced between rounds", async () => {
+  const f = fleetFixture();
+  const gate = controls.createSessionRowFleetGate(f.source);
+  const beforeRestart = await gate.enter();
+  f.box.census.processes[0]!.startIdentity = "kernel-start-replacement";
+  f.box.member.processes[0]!.startIdentity = "kernel-start-replacement";
+  f.box.member.censusDigest = f.box.census.digest = sha256("new independently observed census");
+  const effects: string[] = [];
+  await expect(beforeRestart(() => { effects.push("before restart"); })).rejects.toThrow(/^unsupported-consumer/);
+  const afterRestart = await gate.enter();
+  await afterRestart(() => { effects.push("fresh admission"); });
+  expect(effects).toEqual(["fresh admission"]);
+});
+
+it.each(["request", "send"])("reconnect re-proves the peer before a session-row %s", async kind => {
+  const f = fleetFixture();
+  const gate = controls.createSessionRowFleetGate(f.source);
+  const transfer = () => gate.transfer(boxId, peer => f.transport.exec(peer, ["roam", "agent", kind], { timeoutMs: 1000, maxBytes: 1024 }));
+  await transfer();
+  f.offline.add(boxId);
+  await expect(transfer()).rejects.toThrow(/^unsupported-consumer/);
+  f.offline.delete(boxId);
+  f.box.routeGeneration = f.box.member.routeGeneration = "reconnected";
+  f.box.member.sessionRowReleaseV1 = 0;
+  await expect(transfer()).rejects.toThrow(/^unsupported-consumer/);
+  expect(f.transfers).toEqual([{ machineId: boxId, kind }]);
+  f.box.member.sessionRowReleaseV1 = 1;
+  await transfer();
+  expect(f.transfers).toEqual([{ machineId: boxId, kind }, { machineId: boxId, kind }]);
+});
+
+it("rejects a revoked or differently resolved peer before issuing a session-row request", async () => {
+  const f = fleetFixture();
+  const gate = controls.createSessionRowFleetGate(f.source);
+  const transfer = () => gate.transfer(boxId, peer => f.transport.exec(peer, ["roam", "agent", "request"], { timeoutMs: 1000, maxBytes: 1024 }));
+  f.revoked.add(boxId);
+  await expect(transfer()).rejects.toThrow(/^unsupported-consumer/);
+  f.revoked.delete(boxId);
+  const resolve = f.transport.resolve;
+  f.transport.resolve = async peer => peer.machineId === boxId ? { ...peer, cli: "/different/cli" } : resolve(peer);
+  await expect(transfer()).rejects.toThrow(/^unsupported-consumer/);
+  expect(f.transfers).toEqual([]);
+});
+
+it("expires a checked proof from the oldest observation, using monotonic time", async () => {
+  const f = fleetFixture();
+  const observe = f.source.observe;
+  f.source.observe = async input => {
+    const observation = await observe(input);
+    if (input.machineId === offlineId) f.advance(2_000);
+    return observation;
+  };
+  const boundary = await controls.createSessionRowFleetGate(f.source).enter();
+  let effects = 0;
+  await expect(boundary(proof => {
+    f.advance(58_000);
+    proof.assertCurrent();
+    effects++;
+    f.advance(1);
+    proof.assertCurrent();
+    effects++;
+  })).rejects.toThrow(/^unsupported-consumer/);
+  expect(effects).toBe(1);
+});
+
+it("rejects a finished observation that missed the capped proof deadline", async () => {
+  const f = fleetFixture();
+  const observe = f.source.observe;
+  f.source.observe = async input => {
+    const observation = await observe(input);
+    if (input.machineId === offlineId) f.advance(30_001);
+    return observation;
+  };
+  const gate = controls.createSessionRowFleetGate(f.source);
+  await expect(gate.enter()).rejects.toThrow(/^unsupported-consumer/);
+});
+
+it.each<[string, (f: FleetFixture) => void]>([
+  ["a route, boot or process invalidation", f => { f.invalidate(); }],
+  ["a changed configuration", f => { f.config.syncMs++; }],
+  ["a revocation", f => { f.revoked.add(boxId); }],
+])("rechecks known %s immediately, even inside a fresh round", async (_name, change) => {
+  const f = fleetFixture();
+  const boundary = await controls.createSessionRowFleetGate(f.source).enter();
+  let effects = 0;
+  await expect(boundary(proof => {
+    change(f);
+    proof.assertCurrent();
+    effects++;
+  })).rejects.toThrow(/^unsupported-consumer/);
+  expect(effects).toBe(0);
 });

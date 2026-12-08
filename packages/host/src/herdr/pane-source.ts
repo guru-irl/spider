@@ -87,10 +87,11 @@ export function createPaneSourceEffects(input: {
   });
   const retainedConsoles = async (owner: Owner, scope?: { coreIds: readonly string[] } | { machineKey: string }) => {
     if (scope && 'coreIds' in scope && !scope.coreIds.length) return [];
+    let candidates = await paneMachines();
+    if (!candidates.length) return [];
     await currentOwner(owner);
     const inScope = (machine: HerdrConfig['machines'][number], coreId: string): boolean => !scope ||
       ('coreIds' in scope ? scope.coreIds.includes(coreId) : scope.machineKey === machine.name || scope.machineKey === coreId);
-    let candidates = await paneMachines();
     if (scope && candidates.length) {
       const enrolled = await hc.machines();
       candidates = candidates.filter(machine => enrolled.some(row => matchesMachine(machine, row) && inScope(machine, row.id)));

@@ -1,8 +1,11 @@
 import { afterEach, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { createRequire, stripTypeScriptTypes } from "node:module";
 import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { compileFunction } from "node:vm";
 import { migrate, openDb } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
@@ -13,6 +16,16 @@ import { inspectLegacyUpgrade } from "../legacy-upgrade";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+
+// Run the emitted helper with real paths and SQLite. Supply the service reply
+// in process and schedule activity between the two observations, not by time.
+const loadBuiltin = createRequire(import.meta.url);
+const runPairInventory = compileFunction(stripTypeScriptTypes(`
+  const inspect = inspectPairEvidence;
+  inspectPairEvidence = (root, home) => { onPass(); return inspect(root, home, limits); };
+  ${bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT.replace(/^import (\{.*\}) from ("node:[^"]+");$/gm,
+    (_match, bindings: string, specifier: string) => `const ${bindings.replaceAll(" as ", ": ")} = load(${specifier});`).replace(/^export /gm, "")}
+`), ["load", "process", "onPass", "limits", "performance"]);
 
 function fixture() {
   const scratch = resolve(".spider/scratch"); mkdirSync(scratch, { recursive: true });
@@ -54,7 +67,48 @@ fi
     expect(result.stdout).not.toContain("fixture-secret");
     return JSON.parse(result.stdout);
   }
-  return { root, home, globalRoot, write, inspect };
+  function inspectInProcess({ change, afterStat, limits, now = () => performance.now() }: {
+    change?: () => void; afterStat?: string; now?: () => number;
+    limits?: { operations?: number; actions?: number; decodedBytes?: number; milliseconds?: number };
+  } = {}) {
+    let passes = 0, changed = false, reply = "", fixtureError: unknown;
+    const onExit: Array<() => void> = [];
+    function applyChange() {
+      if (!change || changed) return;
+      changed = true;
+      try { change(); } catch (error) { fixtureError = error; throw error; }
+    }
+    const load = (name: string) => {
+      const actual = loadBuiltin(name);
+      if (name === "node:fs") return { ...actual, readFileSync: (file: string | number, options?: unknown) => file === 0
+        ? JSON.stringify({ home, globalRoot }) : actual.readFileSync(file, options),
+        lstatSync: (file: string, options?: unknown) => {
+          const stat = actual.lstatSync(file, options);
+          if (file === afterStat) applyChange();
+          return stat;
+        } };
+      if (name === "node:os") return { ...actual, homedir: () => home };
+      if (name === "node:child_process") return { ...actual, spawnSync: (file: string) => {
+        if (file !== "systemctl") throw new Error("Unexpected inventory command");
+        return { status: 0, stdout: "", stderr: "" };
+      } };
+      return actual;
+    };
+    try {
+      runPairInventory(load, { env: process.env, getuid: process.getuid, platform: process.platform, execPath: process.execPath,
+        once: (event: string, cleanup: () => void) => {
+          if (event !== "exit") throw new Error("Unexpected inventory process event");
+          onExit.push(cleanup);
+        }, stdout: { write: (value: string) => { reply += value; } } }, () => {
+        if (++passes === 2 && !afterStat) applyChange();
+      }, limits, { now });
+    } finally { for (const cleanup of onExit) cleanup(); }
+    if (fixtureError) throw fixtureError;
+    if (change) expect(changed).toBe(true);
+    if (change && !afterStat) expect(passes).toBe(2);
+    return JSON.parse(reply);
+  }
+  return { root, home, globalRoot, write, inspect, inspectInProcess };
 }
 
 it("the destination inventory starts and returns a refusal for an invalid request", () => {
@@ -119,7 +173,95 @@ it.each(["pending", "historical", "malformed"] as const)("remote pair inventory 
   expect(suffixes.map(suffix => existsSync(journalFile + suffix) ? readFileSync(journalFile + suffix) : null)).toEqual(before);
 });
 
-it("remote pair inventory reads a live journal WAL from private snapshots only", () => {
+function withLiveJournal(run: (f: ReturnType<typeof fixture>, file: string, writer: DatabaseSync) => void,
+  seed?: (journal: ReturnType<typeof openJournal>) => void) {
+  const f = fixture(), file = join(f.globalRoot, "roam", "journal.db"), journal = openJournal(file);
+  seed?.(journal);
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0; CREATE TABLE ordinary (value INTEGER); INSERT INTO ordinary VALUES (1)");
+    run(f, file, writer);
+  } finally { writer.close(); }
+}
+
+it.each(["between observations", "after WAL metadata is read"])("allows an unrelated journal commit %s", when => withLiveJournal((f, file, writer) => {
+  const second = new DatabaseSync(file);
+  try {
+    second.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0");
+    const result = f.inspectInProcess({ afterStat: when === "between observations" ? undefined : `${file}-wal`, change: () => {
+      second.exec("BEGIN; INSERT INTO ordinary VALUES (2); COMMIT");
+      expect(writer.prepare("SELECT value FROM ordinary WHERE value=2").get()?.value).toBe(2);
+    } });
+    expect(result).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" });
+  } finally { second.close(); }
+}));
+
+it.each(["between observations", "after SHM metadata is read"])("allows a WAL reader and SHM timestamp changes %s", when => withLiveJournal((f, file) => {
+  const reader = new DatabaseSync(file, { readOnly: true });
+  try {
+    const shm = `${file}-shm`, wal = readFileSync(`${file}-wal`);
+    const result = f.inspectInProcess({ afterStat: when === "between observations" ? undefined : shm, change: () => {
+      reader.exec("BEGIN");
+      expect(reader.prepare("SELECT value FROM ordinary").get()?.value).toBe(1);
+      // mmap read marks need not update mtime on every filesystem. Model that
+      // timestamp change without changing journal rows or any WAL frame.
+      utimesSync(shm, 1, 1);
+    } });
+    expect(readFileSync(`${file}-wal`)).toEqual(wal);
+    expect(result).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" });
+  } finally { reader.close(); }
+}));
+
+it.each(["symlink", "hard link", "wrong mode", "rollback journal", "orphan WAL", "orphan SHM"])("refuses journal evidence with a %s", kind => {
+  const f = fixture(), file = join(f.globalRoot, "roam", "journal.db");
+  if (kind === "orphan WAL" || kind === "orphan SHM") f.write(`spider/roam/journal.db-${kind === "orphan WAL" ? "wal" : "shm"}`, "orphan");
+  else {
+    openJournal(file);
+    if (kind === "symlink") { renameSync(file, `${file}.original`); symlinkSync(`${file}.original`, file); }
+    if (kind === "hard link") linkSync(file, `${file}.original`);
+    if (kind === "wrong mode") chmodSync(file, 0o644);
+    if (kind === "rollback journal") f.write("spider/roam/journal.db-journal", "rollback evidence");
+  }
+  expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+});
+
+it.each(["both", "WAL", "SHM"])("leaves a closed WAL journal unchanged without %s sidecars", missing => {
+  const f = fixture(), file = join(f.globalRoot, "roam", "journal.db");
+  openJournal(file);
+  if (missing === "WAL") f.write("spider/roam/journal.db-shm", "");
+  if (missing === "SHM") f.write("spider/roam/journal.db-wal", "");
+  const entries = () => readdirSync(dirname(file)).sort().map(name => {
+    const stat = lstatSync(join(dirname(file), name), { bigint: true });
+    return [name, stat.dev, stat.ino, stat.mode];
+  });
+  const before = entries();
+  expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-journal-sidecars-absent" });
+  expect(entries()).toEqual(before);
+});
+
+it.each([
+  ["operations", { operations: 1 }],
+  ["actions", { actions: 1 }],
+  ["decoded bytes", { decodedBytes: 900 }],
+] as const)("holds when relevant journal evidence exceeds the %s budget", (_name, limits) => withLiveJournal(f => {
+  expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" });
+  expect(f.inspectInProcess({ limits })).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+}, journal => {
+  for (const id of ["retired-a", "retired-b"]) {
+    journal.begin({ id, machineId: "11111111-1111-4111-8111-111111111111", expectedEpoch: null,
+      kind: "intercom-enrollment", args: {} });
+    journal.record(id, "done", { cancelled: true, note: "é".repeat(100) });
+  }
+}));
+
+it("holds when the journal proof reaches its deadline", () => withLiveJournal(f => {
+  let now = 0;
+  expect(f.inspectInProcess({ limits: { milliseconds: 1 }, now: () => now++ })).toEqual({
+    version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified",
+  });
+}));
+
+it("remote pair inventory reads committed enrollment from a live journal WAL", () => {
   const f = fixture(), directory = join(f.globalRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
   const file = join(directory, "journal.db"), held = openDb(file), hub = "11111111-1111-4111-8111-111111111111";
   try {
@@ -161,6 +303,37 @@ it.each([
   expect((await inspectLegacyUpgrade(f.globalRoot)).status).toBe(expected);
   expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: expected });
   expect([readFileSync(file), readFileSync(proof)]).toEqual(before);
+});
+
+it.each(["local", "bridge"] as const)("compares a new %s mailbox route against the existing proof", kind => {
+  const f = fixture(), file = join(f.globalRoot, "spider.db"), db = openDb(file);
+  try {
+    migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000001", globalRoot: f.globalRoot });
+    chmodSync(file, 0o600);
+    const insert = (id: number, route: "local" | "bridge") => {
+      db.prepare("INSERT INTO message_mirror (id,from_session,to_session,kind,body,created_at) VALUES (?,?,?,?,?,?)")
+        .run(id, "sender", "recipient", "notify", "fixture-secret", 123);
+      const digest = createHash("sha256").update(JSON.stringify([file, id, "sender", "recipient", "notify", "fixture-secret", 123])).digest("hex");
+      f.write(`spider/intercom-routes/${id}-${digest}.json`, JSON.stringify({ kind: route, messageId: "fixture-message" }));
+    };
+    insert(1, "local");
+    const result = f.inspectInProcess({ change: () => {
+      db.prepare("UPDATE message_mirror SET delivered_at=124,read_at=125 WHERE id=1").run();
+      insert(2, kind);
+    } });
+    // The two observations disagree when a bridge route appears. That is a
+    // hold, not proof that the installation can proceed.
+    expect(result).toEqual({ version: 1, kind: "legacy-pair", value: kind === "local" ? "legacy-upgrade-ready" : "legacy-upgrade-unverified" });
+  } finally { db.close(); }
+});
+
+it("does not exempt a detached global mailbox receipt without a matching row", () => {
+  const f = fixture(), file = join(f.globalRoot, "spider.db"), db = openDb(file);
+  try { migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000001", globalRoot: f.globalRoot }); }
+  finally { db.close(); }
+  chmodSync(file, 0o600);
+  f.write(`spider/intercom-routes/1-${"0".repeat(64)}.json`, JSON.stringify({ kind: "local", messageId: "fixture-message" }));
+  expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
 });
 
 it("remote pair inventory blocks a global route when the mailbox is missing", () => {

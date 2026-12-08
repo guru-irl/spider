@@ -97,3 +97,48 @@ export function disableUnavailableRemoteActions(targets, unavailable, localCoreI
     return { ...target, action: null, disabledReason: 'Pane service unavailable; run doctor' };
   });
 }
+
+/** Track one observation per source incarnation, without replaying mutations. */
+export function createSubagentOpenState({ timer, changed, refresh }) {
+  const attempts = new Map();
+  let closed = false;
+  const identity = key => JSON.stringify([key.sessionId, key.generation, key.runId, key.coreId, key.terminalId, key.createdMs]);
+  const reasons = new Map([['destination-missing', 'Select a local space and try again.'], ['view-unplaced', 'No viewer pane is available.'], ['inventory-unavailable', 'The source is unavailable. Try again.']]);
+  const discard = (id, attempt) => { attempt.timer?.cancel(); attempts.delete(id); };
+  return {
+    state(key) { return attempts.get(identity(key))?.state ?? null; },
+    async open(key, request) {
+      if (closed) return;
+      const id = identity(key), old = attempts.get(id);
+      if (old?.state.kind === 'opening') return;
+      if (old) discard(id, old);
+      const attempt = { key: { ...key }, state: { kind: 'opening' }, timer: null };
+      attempts.set(id, attempt);
+      attempt.timer = timer.after(30000, () => {
+        if (closed || attempts.get(id) !== attempt || attempt.state.kind !== 'opening') return;
+        attempt.state = { kind: 'error', reason: 'Viewer not confirmed. Try again.' };
+        attempt.timer?.cancel(); attempt.timer = null; changed();
+      });
+      changed();
+      try {
+        const result = await request();
+        if (closed || attempts.get(id) !== attempt) return;
+        if (result?.status === 'complete' || result?.status === 'pending' && result.reason === 'operation-in-progress') { refresh(); return; }
+        if (attempt.state.kind !== 'opening') return;
+        attempt.timer?.cancel(); attempt.timer = null;
+        attempt.state = { kind: 'error', reason: reasons.get(result?.reason) ?? 'Could not open the viewer.' }; changed();
+      } catch (error) {
+        if (closed || attempts.get(id) !== attempt || attempt.state.kind !== 'opening') return;
+        attempt.timer?.cancel(); attempt.timer = null;
+        attempt.state = { kind: 'error', reason: reasons.get(error?.message) ?? 'Could not open the viewer.' }; changed();
+      }
+    },
+    reconcile(status) {
+      if (closed) return;
+      let any = false;
+      for (const [id, attempt] of attempts) if (status(attempt.key) !== 'waiting') { discard(id, attempt); any = true; }
+      if (any) changed();
+    },
+    close() { closed = true; for (const [id, attempt] of attempts) discard(id, attempt); },
+  };
+}

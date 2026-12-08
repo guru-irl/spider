@@ -115,7 +115,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   const spaces = [{ id: 's1', index: 1, name: 'Work', machine: null, active: true, tabs: [{ id: 'tab', name: 'Writer', active: true, named: true, status: null }] }];
   const stored = new Map<string, string>(), state = new Map<string, unknown>([['agents.sort', 'machine']]);
   if (options.corruptStorage) { stored.set('changed', '{broken'); stored.set('pins', '{}'); }
-  const commands: [string, any][] = [], hcCalls: string[][] = [], execCalls: unknown[][] = [], timers: { delay: number; callback: (cx: any) => unknown; cancelled?: boolean }[] = [], copied: string[] = [], overlays: unknown[] = [], snapshots: any[] = [];
+  const commands: [string, any][] = [], hcCalls: string[][] = [], execCalls: unknown[][] = [], timers: { delay: number; callback: (cx: any) => unknown; cancelled?: boolean; kind?: string }[] = [], copied: string[] = [], overlays: unknown[] = [], snapshots: any[] = [];
   const targets: any[] = [];
   let failed = false, addFails = false, notifications = 0, execStarted: (() => void) | null = null;
   let execResult: () => Promise<{ code: number; stdout: string; stderr: string }> = async () => ok({ ok: true, op: 'openSession', terminal: 'local' });
@@ -130,7 +130,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     notify() { notifications++; for (const resolve of noticeWaiters.splice(0)) resolve(); }, stop_propagation() {}, write_to_clipboard(value: string) { copied.push(value); },
     timer: {
       every(delay: number, callback: (cx: any) => unknown) { const entry = { delay, callback, cancelled: false }; timers.push(entry); return { cancel() { entry.cancelled = true; } }; },
-      after(_delay: number, callback: (cx: any) => unknown) { const task = { callback, cancelled: false }; deferred.push(task); return { cancel() { task.cancelled = true; } }; },
+      after(delay: number, callback: (cx: any) => unknown) { const task = { callback, cancelled: false }; if (delay === 30000) timers.push({ delay, callback, kind: "after", get cancelled() { return task.cancelled; }, set cancelled(value: boolean) { task.cancelled = value; } }); else deferred.push(task); return { cancel() { task.cancelled = true; } }; },
     },
     spawn(fn: (cx: any) => unknown) { return fn(cx); },
   };
@@ -2716,4 +2716,221 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B surfaces the unavailable
     clock.mockRestore();
     await h.view.close();
   }
+});
+
+
+for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+ it(`${version}: shows Opening until a slow subagent has a focusable pane`, async ({ onTestFinished }) => {
+  const panes: { pane: string; terminal: string; tab: string; cwd: string | null }[] = [];
+  const h = fixture(version, { presented: true, paneServiceConfigured: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok()); await h.view.close(); });
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null }], presentations: [] };
+  h.view.spiderPaneSnapshot = snapshot;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot as any);
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  const row = () => byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!;
+  expect(row()?.events.on_click).toBeDefined();
+  row().events.on_click({}, h.cx);
+  expect(row().children.flatMap(child => typeof child === 'string' ? [child] : texts(child))).toContain('Opening');
+  row().events.on_click({}, h.cx);
+  expect(h.execCalls).toHaveLength(1);
+  expect(h.view.spiderFeedError).toBeFalsy();
+  h.setExec(async () => ok(snapshot));
+  release(ok({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-in-progress' } }));
+  await microtasks();
+  expect(row().children.flatMap(child => typeof child === 'string' ? [child] : texts(child))).toContain('Opening');
+  expect(h.view.spiderFeedError).toBeFalsy();
+  expect(h.execCalls.slice(1).every(args => JSON.parse((args[1] as string[]).at(-1)!).op === 'snapshot')).toBe(true);
+  const viewer = { id: 'viewer', revision: 1, mode: 'proxy', role: 'subagent', target: { ...target, terminalId: 'viewer-source', address: 'core-1/viewer-source', kind: 'subagent', runId: 'child-one' }, proxy: 'local-viewer', slot: { space: 's1', tab: 'tab', pane: 'viewer-pane' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
+  const shown = { ...snapshot, presentations: [viewer] };
+  h.view.spiderPaneSnapshot = shown;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(shown as any);
+  expect(row().children.flatMap(child => typeof child === 'string' ? [child] : texts(child))).toContain('Opening');
+  const expiry = h.timers.find(timer => timer.delay === 30000 && timer.kind === "after")!;
+  expect(expiry).toBeDefined();
+  expect(h.timers.filter(timer => timer.delay === 30000 && timer.kind === "after").map(timer => timer.cancelled)).toEqual([false]);
+  const key = { sessionId: 'source-session', generation: 'source-gen', runId: 'child-one', coreId: 'core-1', terminalId: 'source', createdMs: 42 };
+  expect(h.view.spiderSubagentOpens.state(key)).toEqual({ kind: 'opening' });
+  expiry.callback(h.cx);
+  expect(h.view.spiderSubagentOpens.state(key)).toEqual({ kind: 'error', reason: 'Viewer not confirmed. Try again.' });
+  expect(row().children.flatMap(child => typeof child === 'string' ? [child] : texts(child))).toContain('Viewer not confirmed. Try again.');
+  panes.push({ pane: 'viewer-pane', terminal: 'local-viewer', tab: 'tab', cwd: null });
+  const root = h.view.render(h.cx);
+  expect(texts(root)).toContain('Source writer');
+  expect(texts(root)).toContain('Open');
+  expect(byId(root, 'machine:box-1.invalid')).toBeDefined();
+  byId(root, 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
+  expect(h.commands).toContainEqual(['pane.focus', { pane: 'viewer-pane' }]);
+  expect(h.execCalls.filter(args => JSON.parse((args[1] as string[]).at(-1)!).op === 'open-auxiliary')).toHaveLength(1);
+});
+
+it(`${version}: shows a viewer refusal on its child without changing run status`, async ({ onTestFinished }) => {
+  const h = fixture(version, { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  onTestFinished(() => h.view.close());
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null }], presentations: [] };
+  h.view.spiderPaneSnapshot = snapshot;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot as any);
+  h.setExec(async () => ok({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'destination-missing' } }));
+  const before = byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!;
+  const icons = before.children.flatMap(all).map(node => node.svg).filter(Boolean);
+  before.events.on_click({}, h.cx);
+  await microtasks();
+  const child = byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!;
+  expect(child.children.flatMap(all).map(node => node.svg).filter(Boolean)).toEqual(icons);
+  expect(child.children.flatMap(value => typeof value === 'string' ? [value] : texts(value))).toContain('Select a local space and try again.');
+  const message = child.children.flatMap(all).find(node => node.children.includes('Select a local space and try again.'))!;
+  expect(call(message, 'tooltip')).toEqual(['Select a local space and try again.']);
+  expect(call(message, 'accessibility_label')).toEqual(['Select a local space and try again.']);
+  expect(h.view.spiderFeedError).toBeFalsy();
+  expect(child.events.on_click).toBeDefined();
+  child.events.on_click({}, h.cx);
+  await microtasks();
+  expect(h.execCalls.filter(args => JSON.parse((args[1] as string[]).at(-1)!).op === 'open-auxiliary')).toHaveLength(2);
+});
+}
+
+
+it('0.1.18: scheduled model notifies before a viewer request settles', async ({ onTestFinished }) => {
+  const h = fixture('0.1.18', { presented: true, scheduledModel: true, ports: { projectNavigation: navigation.projectNavigation } });
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok()); await h.view.close(); });
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null }], presentations: [] };
+  h.view.spiderPaneSnapshot = snapshot; h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot as any);
+  h.view.spiderPaneRevision = (h.view.spiderPaneRevision ?? 0) + 1;
+  h.view.spiderRequestRefresh(); h.flushTasks();
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  const before = h.notifications;
+  byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
+  expect(h.notifications).toBeGreaterThan(before);
+  h.flushTasks();
+  expect(texts(h.view.render(h.cx))).toContain('Opening');
+});
+
+
+it('0.1.18: ignores incomplete and stale source snapshots during replacement', async ({ onTestFinished }) => {
+  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const releases: ((value: { code: number; stdout: string; stderr: string }) => void)[] = [];
+  onTestFinished(async () => { for (const release of releases) release(ok()); await h.view.close(); });
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const row = { sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [row], presentations: [] };
+  const oldIndex = navigation.indexPaneNavigation(snapshot as any);
+  h.view.spiderPaneIndex = oldIndex; h.view.spiderPaneSnapshot = snapshot;
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { releases.push(resolve); }));
+  byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
+  const oldModel = h.view.spiderModel.snapshot;
+  const oldKey = { sessionId: 'source-session', generation: 'source-gen', runId: 'child-one', coreId: 'core-1', terminalId: 'source', createdMs: 42 };
+  const nextRow = { ...row, generation: 'source-gen-two', target: { ...target, generation: 'source-gen-two', createdMs: 43 } };
+  const incomplete = { ...snapshot, complete: false, rows: [nextRow] };
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(incomplete as any); h.view.spiderPaneSnapshot = incomplete;
+  h.view.render(h.cx);
+  expect(h.view.spiderSubagentOpens.state(oldKey)).toEqual({ kind: 'opening' });
+  const missingCount = { ...incomplete, complete: true, omittedRows: undefined };
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(missingCount as any); h.view.spiderPaneSnapshot = missingCount;
+  h.view.render(h.cx);
+  expect(h.view.spiderSubagentOpens.state(oldKey)).toEqual({ kind: 'opening' });
+  const current = { ...incomplete, complete: true };
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(current as any); h.view.spiderPaneSnapshot = current;
+  h.view.spiderPaneService = { state: () => ({ configured: true, unavailable: true }), close() {} };
+  h.view.render(h.cx);
+  expect(h.view.spiderSubagentOpens.state(oldKey)).toEqual({ kind: 'opening' });
+  h.view.spiderPaneService = null;
+  const next = byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!;
+  expect(h.view.spiderSubagentOpens.state(oldKey)).toBeNull();
+  next.events.on_click({}, h.cx);
+  const newKey = { ...oldKey, generation: 'source-gen-two', createdMs: 43 };
+  expect(h.view.spiderSubagentOpens.state(newKey)).toEqual({ kind: 'opening' });
+  h.view.spiderProjectNavigation(oldModel, oldIndex, h.host.focused(), Date.now());
+  expect(h.view.spiderSubagentOpens.state(newKey)).toEqual({ kind: 'opening' });
+  expect(h.execCalls).toHaveLength(2);
+});
+
+
+it('0.1.18: a wrong source binding cannot finish or focus an opening', async ({ onTestFinished }) => {
+  const panes = [{ pane: 'viewer-pane', terminal: 'local-viewer', tab: 'tab', cwd: null }];
+  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok()); await h.view.close(); });
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const row = { sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [row], presentations: [] as any[] };
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot as any); h.view.spiderPaneSnapshot = snapshot;
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
+  const wrong = { id: 'viewer', revision: 1, mode: 'proxy', role: 'subagent', target: { ...target, coreId: 'other-core', terminalId: 'viewer-source', address: 'other-core/viewer-source', kind: 'subagent', runId: 'child-one' }, proxy: 'local-viewer', slot: { space: 's1', tab: 'tab', pane: 'viewer-pane' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
+  for (const binding of [wrong, { ...wrong, target: { ...wrong.target, coreId: 'core-1', generation: 'other-gen' } }, { ...wrong, target: { ...wrong.target, coreId: 'core-1', runId: 'other-run' } }]) {
+    const current = { ...snapshot, presentations: [binding] };
+    h.view.spiderPaneIndex = navigation.indexPaneNavigation(current as any); h.view.spiderPaneSnapshot = current;
+    const child = byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!;
+    expect(child.children.flatMap(value => typeof value === 'string' ? [value] : texts(value))).toContain('Opening');
+    child.events.on_click?.({}, h.cx);
+    expect(h.commands.filter(([name]) => name === 'pane.focus')).toEqual([]);
+    expect(h.execCalls).toHaveLength(1);
+  }
+});
+
+
+it('0.1.18: reconciles a finished child while its history is folded', async ({ onTestFinished }) => {
+  const panes: { pane: string; terminal: string; tab: string; cwd: string | null }[] = [];
+  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok()); await h.view.close(); });
+  await h.ready();
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const row = { sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [row], presentations: [] as any[] };
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot as any); h.view.spiderPaneSnapshot = snapshot;
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
+  const key = { sessionId: 'source-session', generation: 'source-gen', runId: 'child-one', coreId: 'core-1', terminalId: 'source', createdMs: 42 };
+  const done = { ...row, children: [{ ...row.children[0]!, status: 'done' }] };
+  const finished = { ...snapshot, rows: [done] };
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(finished as any); h.view.spiderPaneSnapshot = finished;
+  expect(byId(h.view.render(h.cx), 'sub-run:source-session:child-one')).toBeUndefined();
+  expect(h.view.spiderSubagentOpens.state(key)).toEqual({ kind: 'opening' });
+  const viewer = { id: 'viewer', revision: 1, mode: 'proxy', role: 'subagent', target: { ...target, terminalId: 'viewer-source', address: 'core-1/viewer-source', kind: 'subagent', runId: 'child-one' }, proxy: 'local-viewer', slot: { space: 's1', tab: 'tab', pane: 'viewer-pane' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
+  panes.push({ pane: 'viewer-pane', terminal: 'local-viewer', tab: 'tab', cwd: null });
+  const shown = { ...finished, presentations: [viewer] };
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(shown as any); h.view.spiderPaneSnapshot = shown;
+  h.view.render(h.cx);
+  expect(h.view.spiderSubagentOpens.state(key)).toBeNull();
+  (h.view.spiderShowFinished ??= new Set()).add(address);
+  const root = h.view.render(h.cx);
+  expect(texts(root)).toContain('Open');
+  byId(root, 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
+  expect(h.commands).toContainEqual(['pane.focus', { pane: 'viewer-pane' }]);
+  expect(h.execCalls).toHaveLength(1);
+});
+
+
+it('0.1.18: native subagent IPC still dispatches immediately', async ({ onTestFinished }) => {
+  const h = fixture('0.1.18', { presented: true });
+  seedConsoles(h);
+  h.nativeTerminals.splice(h.nativeTerminals.findIndex(item => item.address === 'subviewer'), 1);
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok({ ok: true, op: 'openRun' })); await h.view.close(); });
+  await h.ready();
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  const child = byId(h.view.render(h.cx), 'sub-run-local')!;
+  child.events.on_click({}, h.cx);
+  expect(h.execCalls).toHaveLength(1);
+  const ipc = JSON.parse((h.execCalls[0]![1] as string[])[1]!);
+  expect(ipc.request).toMatchObject({ op: 'openRun', runId: 'run-local' });
+  expect(h.view.spiderSubagentOpens).toBeUndefined();
+  expect(texts(h.view.render(h.cx))).not.toContain('Opening');
 });

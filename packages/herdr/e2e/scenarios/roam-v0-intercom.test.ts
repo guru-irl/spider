@@ -422,7 +422,7 @@ async function hubBoxRelay(suite: Suite): Promise<void> {
   suite.ledger.update(ledger => { ledger.machines.push({ side: 'local', name: second.alias }); });
   checkHc(await suite.hc(['machine', 'add', '--via', via, '--name', second.alias, '--session', secondCore.namespace, '--json']));
   async function routeInventory() {
-    const listings = await Promise.all(machines.map(async ({ core }) => checkHc(await runHc(cores.wrapper,
+    const listings = await Promise.all(machines.map(async ({ core }) => checkHc(await runHc(cores!.wrapper,
       ['machine', 'ls', '--json'], { ...core.env, HC_SESSION: core.namespace, HC_SOCKET: core.socket })).json));
     const routes = (listings[0] as { machines: { name: string; id: string }[] }).machines;
     expect(routes).toHaveLength(2);

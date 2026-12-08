@@ -3,11 +3,11 @@
 import { randomUUID } from 'node:crypto';
 import { createAuxiliaryPanes, type AuxiliaryPaneActor, type AuxiliaryPaneOptions, type PaneAcquireOptions } from '../jobs/placement.js';
 import { HerdrError } from '../client/parse.js';
-import type { ConsoleId, Generation, Owner, PaneReservation, RunId, TerminalAddress } from '../contracts.js';
+import type { ConsoleId, Generation, Owner, PaneReservation, RunId } from '../contracts.js';
 import type { PaneTarget } from './types.js';
 export const DISPLAY_RENEWAL_MS = 5000;
 export interface PresentedAuxiliaryOptions extends AuxiliaryPaneOptions {
-  ownerPresentation(owner: Owner): Promise<TerminalAddress | null>;
+  ownerPresentation: NonNullable<AuxiliaryPaneOptions['ownerPresentation']>;
   /** True is an observed pane, false is a proved hide, null is unavailable. */
   observed(reservation: PaneReservation): Promise<boolean | null>;
   targetIsLive(target: PaneTarget): Promise<boolean | null>;

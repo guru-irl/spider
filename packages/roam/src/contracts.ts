@@ -90,6 +90,102 @@ export interface RoamConfig {
   shareRepoConversations?: boolean;
 }
 export interface Operation { id: string; machineId: MachineId; expectedEpoch: number | null; kind: string; args: JsonObject }
+
+// Release P v1. These identifiers are branded by the release wire parser.
+declare const releaseValue: unique symbol;
+type ReleaseValue<T, Kind extends string> = T & { readonly [releaseValue]: Kind };
+export type SessionRowReleaseDigest = ReleaseValue<string, "digest">;
+type ReleaseId = ReleaseValue<string, "release">;
+type WorkId = ReleaseValue<string, "work">;
+type Seq = ReleaseValue<number, "sequence">;
+type Epoch = ReleaseValue<number, "epoch">;
+type Digest = SessionRowReleaseDigest;
+type LinkedKey = Exclude<StoreKey, "global">;
+type StoreRef = { machineId: MachineId; storeKey: LinkedKey; streamId: string };
+export type SessionRowReleasePin = StoreRef & { instanceDigest: Digest };
+export type SessionRowReleaseHome = { sessionId: string; machineId: MachineId; homeEpoch: Epoch; moveId: string | null };
+type ReleaseCut = { source: SessionRowReleasePin; through: Seq; projectionDigest: Digest };
+type ReleaseScope =
+  | { kind: "session"; home: SessionRowReleaseHome; departureDigest: Digest }
+  | { kind: "repo-content"; homesDigest: Digest; recipientsDigest: Digest };
+type BackfillBasis = { scope: ReleaseScope; sourceCut: ReleaseCut };
+type ReleaseStep = { workId: WorkId; index: Seq; previousReceiptDigest: Digest | null };
+type Family = "conversation" | "content" | "decisions" | "status_reports" | "status_pull_requests";
+type ReleasePage = { family: Family; after: Seq | string | null; limit: number };
+type UndoRef = { entryId: string; format: 1 | 2; sha256: Digest };
+
+type ConversationRow =
+  | { type: "message"; seq: Seq; row_key: string; session_id: string; entry_at: string; entry_id: string;
+      part: Seq; kind: "user" | "assistant" | "tool" | "message"; label: string | null; text: string }
+  | { type: "session"; session_id: string; rev: Seq; started_at: string; name: string | null; first_words: string | null };
+type ContentRow = { sourceIdentityDigest: Digest; occurrence: number; source: string; hash: string | null;
+  heading: string | null; chunk: string; is_code: 0 | 1; created_at: number };
+type DecisionRow = { session_id: string; number: number; title: string; why: string; question: string;
+  options_json: string; recommended_json: string | null; multi_select: 0 | 1; waiting: 0 | 1;
+  state: "open" | "answered" | "withdrawn"; revision: number; answer_json: string | null; note: string | null;
+  withdraw_reason: string | null; created_at: number; updated_at: number;
+  answer_seq: number | null; answered_at: number | null; delivered_at: number | null };
+type StatusRow = { session_id: string; version: number; report_json: string; created_at: number };
+type PullRequestRow = { session_id: string; key: string; url: string; generation: string };
+type StatusRestore = { kind: "adopt-or-fill"; row: StatusRow } |
+  { kind: "shift-owner"; fromVersion: number; toVersion: number; fingerprint: Digest };
+type RestoreFrame =
+  | { family: "conversation"; generation: string; page: { after: Seq; through: Seq; rows: ConversationRow[] } }
+  | { family: "content"; rows: ContentRow[] }
+  | { family: "decisions"; rows: DecisionRow[] }
+  | { family: "status_reports"; rows: StatusRestore[] }
+  | { family: "status_pull_requests"; rows: PullRequestRow[] };
+
+export type SessionRowReleaseAction =
+  | { action: "inspect-backfill"; basis: BackfillBasis; page: ReleasePage; undo: UndoRef | null }
+  | { action: "backup-backfill"; basis: BackfillBasis; planDigest: Digest; step: ReleaseStep }
+  | { action: "restore-backfill"; basis: BackfillBasis; planDigest: Digest; backupReceiptDigest: Digest;
+      inputDigest: Digest; step: ReleaseStep; frame: RestoreFrame }
+  | { action: "verify-backfill"; basis: BackfillBasis; planDigest: Digest; activationDigest: Digest | null;
+      expectedReceiptSetDigest: Digest; page: ReleasePage }
+  | { action: "prepare-store"; phase: "apply" | "admit"; activationDigest: Digest; step: ReleaseStep }
+  | { action: "seed-store"; phase: "apply" | "first-home"; activationDigest: Digest; prepareReceiptDigest: Digest;
+      home: SessionRowReleaseHome; seedCut: ReleaseCut; ownerProofDigest: Digest; step: ReleaseStep }
+  | { action: "deactivate-store"; activationDigest: Digest; prepareReceiptDigest: Digest; step: ReleaseStep };
+export type SessionRowReleaseArgs = { version: 1; hubMachineId: MachineId; manifestDigest: Digest; releaseId: ReleaseId;
+  target: StoreRef & { instanceDigest: Digest | null }; request: SessionRowReleaseAction; requestDigest: Digest };
+export type SessionRowReleaseOperation = { id: string; machineId: MachineId; expectedEpoch: null;
+  kind: "session-row-release"; args: SessionRowReleaseArgs };
+export type SessionRowReleaseRequest = { version: 1; kind: "data"; operation: SessionRowReleaseOperation };
+
+export type SessionRowReleaseHoldCode =
+  | "unsupported-consumer" | "authority-stale" | "store-changed" | "home-changed" | "cut-changed"
+  | "step-conflict" | "layout-drift" | "not-prepared" | "nonportable-row" | "limit-exceeded"
+  | "busy" | "resource-hold" | "backup-unverified" | "undo-unverified"
+  | "archive-mismatch" | "feed-collision" | "coverage-unproved";
+type ReleaseResultBase = { version: 1; action: SessionRowReleaseAction["action"]; releaseId: ReleaseId;
+  target: SessionRowReleasePin; requestDigest: Digest };
+export type SessionRowReleaseHold = Omit<ReleaseResultBase, "target"> & { target: StoreRef; status: "held";
+  code: SessionRowReleaseHoldCode; lastReceiptDigest: Digest | null;
+  feed: { sessionId: string; cursor: Seq; collisionSeq: number } | null };
+type LayoutProof = { layoutDigest: Digest; optionalGroupDigest: Digest | null;
+  legacyStartupIndexDigest: Digest; sessionRowsStartupIndexDigest: Digest };
+type ProgressBoundary = { family: Family; through: Seq | string; committedRows: Seq };
+type Progress = { status: "progress"; boundary: ProgressBoundary } | { status: "complete"; boundary: ProgressBoundary | null };
+export type SessionRowReleaseCommit = ReleaseResultBase & ReleaseStep & { receiptDigest: Digest } & (
+  | { action: "prepare-store" | "deactivate-store"; status: "complete"; proof: LayoutProof }
+  | { action: "backup-backfill"; status: "complete"; proof: { backupId: string; bytes: number; sha256: Digest } }
+  | ({ action: "restore-backfill"; proof: { planDigest: Digest; inputDigest: Digest; readBackDigest: Digest } } & Progress)
+  | ({ action: "seed-store"; proof: { home: SessionRowReleaseHome; sourceCut: ReleaseCut; seedDigest: Digest } } & Progress));
+type FeedProof = { sourceStream: string; generation: string; cursor: Seq; head: Seq; collision: { seq: number; through: Seq } | null };
+type InspectionItem = { keyDigest: Digest; ordinal: Seq; rowFingerprint: Digest | null;
+  state: "present" | "deleted" | "absent"; evidence: "sql" | "undo-1" | "undo-2" | "feed" };
+type InspectionProof = { departureProofDigest: Digest; schemaDigest: Digest; projectionDigest: Digest;
+  feed: FeedProof | null; items: InspectionItem[]; nextAfter: Seq | string | null;
+  undo: (UndoRef & { through: Seq; tail: "complete" | "sql-proved" }) | null };
+type VerificationProof = { planDigest: Digest; receiptSetDigest: Digest; readBackDigest: Digest;
+  keysDigest: Digest; ftsDigest: Digest | null; aroundDigest: Digest | null; statusOrderDigest: Digest | null;
+  deliveryDigest: Digest | null; prMembershipDigest: Digest | null; nextAfter: Seq | string | null };
+type ReleaseObservation = ReleaseResultBase & (
+  | { status: "observed"; action: "inspect-backfill"; proof: InspectionProof }
+  | { status: "observed"; action: "verify-backfill"; proof: VerificationProof });
+export type SessionRowReleaseResult = SessionRowReleaseHold | SessionRowReleaseCommit | ReleaseObservation;
+export type SessionRowReleasePort = (request: SessionRowReleaseArgs) => Promise<SessionRowReleaseResult>;
 export interface Outcome<T> {
   code: 0 | 1 | 2 | 3; reason: string; operationId: string; home: Home | null;
   epoch: number | null; repairCommand: string | null; value: T | null; causeCode?: string; operationKind?: AgentOperationKind;
@@ -131,6 +227,7 @@ export interface AgentPorts {
   beforeApply?(): Promise<void>;
   openStore(key: StoreKey): { db: Db; effects: ReplicaEffects; policy: ExportPolicy };
   move?(operation: Operation): Promise<Outcome<JsonObject>>;
+  sessionRowRelease?: SessionRowReleasePort;
 }
 export interface StorePort {
   list(peer: MachineId): readonly StoreKey[];

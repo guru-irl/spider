@@ -18,7 +18,7 @@ import { bulkOffer, bulkStagingCap, isStoreArtifactKind, parseBulkEncoding, stor
 import { bulkApplyLease, exportStoreBatch, receiveBulk } from "./bulk-transfer";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import type { ApplyReceipt, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
-import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
+import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome, SessionRowReleaseOperation, SessionRowReleaseResult } from "./contracts";
 import { ARTIFACT_PEER_SLOT_BUSY, createManifestPages, handleArtifactRequest, stageArtifact } from "./artifacts";
 import { isMachineId } from "./machine-id";
 import { readOnlyOperation, releaseJournalArtifact } from "./journal";
@@ -27,6 +27,10 @@ import { recheckWorktree } from "./recheck";
 import { removeOutgoing, replicationHome } from "./stores";
 import { acquireBulkArtifactLease, acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, MissingStagedArtifactError, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError, verifyStagedFile } from "./staging";
 import type { StagingStore } from "./staging";
+import {
+  isSessionRowReleaseOperation, parseSessionRowReleaseOperation, parseSessionRowReleaseResult, releaseOperationId,
+  sessionRowReleaseOutcome, sessionRowReleaseReplyBound, UnadmittedSessionRowRelease,
+} from "./session-row-activation";
 
 type ImportRequest = { kind: "import"; key: StoreKey; sourceMachine: string; transferId: string;
   artifact: string; sha256: string; header: BatchHeader; bulk?: BulkEncoding };
@@ -525,7 +529,10 @@ export async function handleAgentArtifactRequest(
 }
 
 /** Dispatch a local operation after reserving its immutable arguments. */
+export function handleAgentOperation(operation: SessionRowReleaseOperation, ports: AgentPorts): Promise<Outcome<SessionRowReleaseResult>>;
+export function handleAgentOperation(operation: Operation, ports: AgentPorts): Promise<Outcome<JsonObject>>;
 export async function handleAgentOperation(operation: Operation, ports: AgentPorts): Promise<Outcome<JsonObject>> {
+  if (isSessionRowReleaseOperation(operation)) return dispatchSessionRowRelease(operation, ports);
   const limit = ports.config.limits.replyBytes;
   if (!Number.isSafeInteger(limit) || limit < Buffer.byteLength(JSON.stringify(outcome(1, "", "")))) {
     throw new Error("Reply limit is too small for an agent outcome");
@@ -538,6 +545,22 @@ export async function handleAgentOperation(operation: Operation, ports: AgentPor
     if (Buffer.byteLength(JSON.stringify(failure)) <= limit) return failure;
   }
   throw new Error("Reply limit is too small for an agent outcome");
+}
+
+async function dispatchSessionRowRelease(operation: Operation, ports: AgentPorts): Promise<Outcome<SessionRowReleaseResult>> {
+  const id = releaseOperationId(operation);
+  const parsed = parseSessionRowReleaseOperation(operation);
+  const limit = ports.config.limits.replyBytes;
+  if (!parsed || parsed.machineId !== ports.config.machineId ||
+      !Number.isSafeInteger(limit) || sessionRowReleaseReplyBound(parsed.args) > limit) return sessionRowReleaseOutcome(2, id);
+  if (!ports.sessionRowRelease) return sessionRowReleaseOutcome(1, id, null, true);
+  try {
+    const args = structuredClone(parsed.args);
+    const result = parseSessionRowReleaseResult(await ports.sessionRowRelease(structuredClone(args)), args);
+    return result ? sessionRowReleaseOutcome(0, id, result) : sessionRowReleaseOutcome(3, id);
+  } catch (error) {
+    return sessionRowReleaseOutcome(error instanceof UnadmittedSessionRowRelease ? 1 : 3, id);
+  }
 }
 
 async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): Promise<Outcome<JsonObject>> {

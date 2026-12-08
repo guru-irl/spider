@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join, relative, sep } from "node:path";
 import { migrate, openDb, openDbReadOnly, readRoamMachineRole, type Db } from "@spider/db-core";
 import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch, applyBulkBatch } from "@spider/db-core/roam/apply";
@@ -13,10 +14,117 @@ import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spi
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
 import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreBarrier, StoreKey } from "@spider/db-core/roam/types";
-import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
+import type {
+  AgentPorts, RoamConfig, SessionRowReleaseArgs, SessionRowReleaseCommit, SessionRowReleaseHold,
+  SessionRowReleaseHome, SessionRowReleasePin, SessionRowReleasePort, SessionRowReleaseResult, StorePort,
+} from "./contracts";
+import {
+  matchesSessionRowReleasePredecessor, parseSessionRowReleaseResult, sameSessionRowReleaseStore, sessionRowReleaseDeadline,
+  sessionRowReleaseHold, sessionRowReleaseWorkBinding, UnadmittedSessionRowRelease,
+} from "./session-row-activation";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { listStoreKeys, StoreInventoryError } from "./store-inventory";
 import { acquireBulkArtifactLease, acquireTransferLease, defaultStagingRoot, openStaging, openOutgoingStaging, privateDirectory, readPrivate } from "./staging";
+
+type PrepareArgs = Omit<SessionRowReleaseArgs, "target" | "request"> & {
+  target: SessionRowReleasePin;
+  request: Extract<SessionRowReleaseArgs["request"], { action: "prepare-store" }>;
+};
+
+/** Called by the admitted layout writer with the exact linked handle and its catalog and owner guard. */
+export function prepareSessionRowStore(db: Db, args: PrepareArgs, guard: () => void,
+  limits: { lockBudgetMs: number; ownerBusyWaitMs: number },
+  prepareStore: (db: Db, args: PrepareArgs, guard: () => void, options: { lockBudgetMs: number }) => unknown): SessionRowReleaseResult {
+  const { lockBudgetMs, ownerBusyWaitMs } = limits;
+  if (!Number.isSafeInteger(lockBudgetMs) || lockBudgetMs < 1 || !Number.isSafeInteger(ownerBusyWaitMs) || ownerBusyWaitMs < 2)
+    return sessionRowReleaseHold(args, "resource-hold");
+  guard();
+  const result = parseSessionRowReleaseResult(prepareStore(db, args, guard, {
+    lockBudgetMs: Math.min(lockBudgetMs, ownerBusyWaitMs - 1, 29_999),
+  }), args);
+  if (!result) throw new Error("Release prepare proof did not match");
+  return result;
+}
+
+export interface SessionRowReleaseStorePorts {
+  /** Trusted admission, never reconstructed from operation fields. */
+  readAdmission(request: SessionRowReleaseArgs): Promise<{
+    authenticatedCaller: string | null; sessionRowReleaseV1: 1 | null; manifestDigest: string; releaseId: string;
+    freshAuthority: boolean; compatible: boolean; requestDigests: ReadonlySet<string>;
+  } | null>;
+  /** Resolve an enrolled link read-only. Never call the ordinary openStore adapter here. */
+  readPin(key: SessionRowReleasePin["storeKey"]): Promise<SessionRowReleasePin | null>;
+  readHome(sessionId: string): Promise<SessionRowReleaseHome | null>;
+  /** Read back a proved effect and its immutable work binding, or refuse if they cannot be verified. */
+  readStep(pin: SessionRowReleasePin, request: SessionRowReleaseArgs, index: number): Promise<{
+    receipt: SessionRowReleaseCommit; workBinding: ReturnType<typeof sessionRowReleaseWorkBinding>;
+  } | null>;
+  /** The effect owner rechecks the pin, deadline and authority in its transaction and returns read-back proof. */
+  execute(request: SessionRowReleaseArgs, pin: SessionRowReleasePin, remainingMs: () => number): Promise<SessionRowReleaseResult>;
+}
+
+// Standalone from createStorePort: a dry run or a refused release operation must not migrate,
+// register, open a writer, or reserve an ordinary replication journal entry.
+export function createSessionRowReleaseStorePort(config: RoamConfig, ports: SessionRowReleaseStorePorts): SessionRowReleasePort {
+  async function prove(args: SessionRowReleaseArgs, remaining: () => number): Promise<SessionRowReleasePin | SessionRowReleaseHold> {
+    remaining();
+    const admission = await ports.readAdmission(args);
+    if (!admission || !config.enabled || config.machineId !== args.target.machineId ||
+        args.hubMachineId !== config.hubMachineId || admission.authenticatedCaller !== config.hubMachineId ||
+        (config.role === "hub") !== (config.machineId === config.hubMachineId) ||
+        admission.sessionRowReleaseV1 !== 1 || admission.manifestDigest !== args.manifestDigest ||
+        admission.releaseId !== args.releaseId || !admission.requestDigests.has(args.requestDigest)) throw new UnadmittedSessionRowRelease();
+    if (!admission.compatible) return sessionRowReleaseHold(args, "unsupported-consumer");
+    if (!admission.freshAuthority) return sessionRowReleaseHold(args, "authority-stale");
+    remaining();
+    const pin = await ports.readPin(args.target.storeKey);
+    if (!pin || !sameSessionRowReleaseStore(args.target, pin)) return sessionRowReleaseHold(args, "store-changed");
+    const { request } = args;
+    const home = request.action === "seed-store" ? request.home
+      : "basis" in request && request.basis.scope.kind === "session" ? request.basis.scope.home : null;
+    if (home) {
+      remaining();
+      if (!isDeepStrictEqual(home, await ports.readHome(home.sessionId))) return sessionRowReleaseHold(args, "home-changed");
+    }
+    return pin;
+  }
+  return async args => {
+    const remaining = sessionRowReleaseDeadline(config.limits.controlMs);
+    const pin = await prove(args, remaining);
+    if ("status" in pin) return pin;
+    const { request } = args;
+    let saved: SessionRowReleaseCommit | undefined;
+    let predecessor: Extract<SessionRowReleaseCommit, { status: "progress" }> | undefined;
+    if ("step" in request) {
+      const binding = sessionRowReleaseWorkBinding(args);
+      remaining();
+      const step = await ports.readStep(pin, args, request.step.index);
+      if (step && (step.receipt.requestDigest !== args.requestDigest || !isDeepStrictEqual(step.workBinding, binding)))
+        return sessionRowReleaseHold(args, "step-conflict");
+      saved = step?.receipt;
+      if (!saved && request.step.index > 0) {
+        remaining();
+        const previous = await ports.readStep(pin, args, request.step.index - 1);
+        if (!previous || !isDeepStrictEqual(previous.workBinding, binding) || !matchesSessionRowReleasePredecessor(previous.receipt, args))
+          return sessionRowReleaseHold(args, "step-conflict");
+        predecessor = previous.receipt;
+      }
+    }
+    const current = await prove(args, remaining);
+    if ("status" in current) return current;
+    if (!sameSessionRowReleaseStore(pin, current)) return sessionRowReleaseHold(args, "store-changed");
+    if (!saved) remaining();
+    const result = parseSessionRowReleaseResult(saved ?? await ports.execute(args, current, remaining), args);
+    if (!result || ("instanceDigest" in result.target && !sameSessionRowReleaseStore(current, result.target))) {
+      throw new Error("Release store proof did not match");
+    }
+    if (predecessor && result.status === "complete" && "boundary" in result && result.boundary?.committedRows === 0 &&
+        (result.boundary.family !== predecessor.boundary.family || result.boundary.through !== predecessor.boundary.through)) {
+      throw new Error("Empty release step changed the committed boundary");
+    }
+    return result;
+  };
+}
 
 export function batchReceipt(db: Db, batch: BatchArtifact): ApplyReceipt | null {
   const h = batch.header;

@@ -34,18 +34,23 @@ import { parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { mapRepository, RepoMapDirectoryError } from "@spider/db-core/roam/repo-map";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { tagMemory } from "@spider/memory/tags";
-import { MOVE_REFUSAL_MESSAGES, type Operation, type Outcome } from "./contracts";
+import { MOVE_REFUSAL_MESSAGES, type AgentPorts, type Operation, type Outcome } from "./contracts";
 import { dispatchArtifactCommand, handleAgentOperation } from "./agent";
 import { openLocalCore, openLocalRuntime, readLocalIdentity } from "./runtime";
 import { listStoreKeys } from "./store-inventory";
 import { pruneMissingStores, StorePruneError } from "./store-prune";
-import { createStorePort } from "./stores";
+import { createSessionRowReleaseStorePort, createStorePort, type SessionRowReleaseStorePorts } from "./stores";
+import {
+  encodeSessionRowReleaseReply, isSessionRowReleaseDigest, isSessionRowReleaseEnvelope, isSessionRowReleaseOperation, parseSessionRowReleaseRequest, releaseOperationId,
+  SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseOutcome,
+} from "./session-row-activation";
 import { loadHerdrConfig, startProductionHub } from "./production-hub";
 export { startProductionHub } from "./production-hub";
 import { createTransport } from "./transport";
 import { isPeerFailureReason, peerFailureReason, peerPreflightIssue } from "./peer-errors";
 import { remoteDoctor } from "./remote-observations";
-import { configureV0Service, forgetV0Peer, type V0ServiceOptions } from "./production-controls";
+import { configureV0Service, forgetV0Peer, type SessionRowActivationCommand, type SessionRowActivationControl,
+  type SessionRowActivationResult, type V0ServiceOptions } from "./production-controls";
 import { runForeground, runLocalPairCleanup, runLocalPairOperation, createLocalPairRegistry, hasPairConsent, type LocalPairCleanup, type LocalPairOperation, type LocalPairPorts } from "./intercom-local-ops";
 import { parseHelperFence, requestHelperFence } from "./intercom-helper";
 import { pairScopedRecipe, inspectPairUnit, stoppedPairUnitNeedsRepair } from "./intercom-pair-resources";
@@ -85,6 +90,10 @@ const HELP = `Usage: spider <command>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
   spider roam set-home <session> <machine> --force
+  spider roam activate-session-rows --plan [--json]
+  spider roam activate-session-rows --restore <plan-digest> [--json]
+  spider roam activate-session-rows --apply <activation-digest> [--json]
+  spider roam activate-session-rows --deactivate [--json]
 
 For machine-readable output, --json must come last except with stop and start.
 Stop and start accept their flags in any order. Use -- before a session name starting with a dash.
@@ -176,7 +185,7 @@ function setupPendingCause(error: unknown): { code: string } {
   return { code: enrollmentCauseCode(error) };
 }
 
-export async function main(argv: readonly string[], io: CommandIO, options?: { bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
+export async function main(argv: readonly string[], io: CommandIO, options?: { bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; sessionRowRelease?: { agent: AgentPorts; store: SessionRowReleaseStorePorts }; sessionRowActivation?: SessionRowActivationControl["command"]; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   let root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
   const privateRoot = argv[0] === "--global-root";
   if (privateRoot) {
@@ -189,6 +198,30 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       argv.length === 2 && argv[0] === "roam" && ["--help", "-h", "help"].includes(argv[1])) {
     io.out(HELP);
     return 0;
+  }
+  if (argv[0] === "roam" && argv[1] === "activate-session-rows") {
+    const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
+    const [flag, digest] = args;
+    const command: SessionRowActivationCommand | null = args.length === 1 && flag === "--plan" ? { kind: "plan" }
+      : args.length === 1 && flag === "--deactivate" ? { kind: "deactivate" }
+      : args.length === 2 && isSessionRowReleaseDigest(digest) && (flag === "--restore" || flag === "--apply")
+        ? { kind: flag === "--restore" ? "restore" : "apply", digest } : null;
+    if (!command) {
+      if (json) io.out(`${JSON.stringify({ code: 2, reason: "invalid-arguments" })}\n`);
+      else io.err("Use spider roam activate-session-rows --plan, --restore <plan-digest>, --apply <activation-digest>, or --deactivate.\n");
+      return 2;
+    }
+    const run = options?.v0?.sessionRowActivation;
+    let result: SessionRowActivationResult;
+    try {
+      // This must be supplied by the resident hub control. Do not open a runtime to fill in an absent binding.
+      result = run ? await run(command) : { code: 1, status: "held", reason: "session-row-activation-unbound", pending: [] };
+    } catch { result = { code: 3, status: "held", reason: "session-row-activation-reconcile", pending: [] }; }
+    if (json) io.out(`${JSON.stringify(result)}\n`);
+    else if (result.status === "held") io.err(`Session-row release held (${result.reason}). Pending stores: ${result.pending.length}.\n`);
+    else if (result.status === "planned") io.out(`Plan digest: ${result.planDigest}\n`);
+    else io.out(`Session-row release ${result.status}. Activation digest: ${result.activationDigest}\n`);
+    return result.code;
   }
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
@@ -286,9 +319,23 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0") {
     if (argv.length !== 3) { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Use the private v0 agent protocol." } })}\n`); return 2; }
-    let input: unknown;
-    try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readArtifactInput(4 * 1024 * 1024, options?.stdin))); }
-    catch { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Send bounded UTF-8 JSON to the private v0 agent." } })}\n`); return 2; }
+    let bytes: Buffer, text: string, input: unknown;
+    try {
+      bytes = await readArtifactInput(4 * 1024 * 1024, options?.stdin);
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      input = JSON.parse(text);
+    } catch { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Send bounded UTF-8 JSON to the private v0 agent." } })}\n`); return 2; }
+    if (isSessionRowReleaseEnvelope(input)) {
+      const request = bytes.length <= SESSION_ROW_RELEASE_CONTROL_BYTES ? parseSessionRowReleaseRequest(text) : null;
+      const fixture = options?.v0?.sessionRowRelease;
+      // Deliberately unbound in production. Never fall back to the ordinary v0 DB and journal opener.
+      const outcome = !request ? sessionRowReleaseOutcome(2, releaseOperationId(input.operation))
+        : !fixture ? sessionRowReleaseOutcome(1, request.operation.id, null, true)
+        : await handleAgentOperation(request.operation, { ...fixture.agent,
+          sessionRowRelease: createSessionRowReleaseStorePort(fixture.agent.config, fixture.store) });
+      io.out(encodeSessionRowReleaseReply(outcome));
+      return 0;
+    }
     const result = await (options?.v0?.agent ?? runV0Agent)(input, root);
     // A valid protocol reply is transport success; callers inspect its refusal.
     io.out(`${JSON.stringify(result)}\n`); return 0;
@@ -624,6 +671,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       if (Buffer.byteLength(argv[2]) > 1_048_576) throw new Error("request too large");
       operation = parseRoamJson(argv[2]);
     } catch { io.err("Invalid agent request.\n"); return 2; }
+    if (isSessionRowReleaseOperation(operation)) { io.err("Invalid agent request.\n"); return 2; }
     try {
       const runtime = openLocalRuntime(root);
       let result: Awaited<ReturnType<typeof handleAgentOperation>>;

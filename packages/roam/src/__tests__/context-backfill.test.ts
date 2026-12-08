@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -15,7 +15,9 @@ import { applyBackfillConversationPage, applyContextBackfill, backfillLayoutInac
   type BackfillApproval, type BackfillBasis,
   type BackfillDeparture, type BackfillDigest, type BackfillInspection, type BackfillInspectionArgs,
   type BackfillInspectionResult, type BackfillPorts, type BackfillPin, type BackfillSessionScope } from "../context-backfill";
+import * as backfill from "../context-backfill";
 import type { RelocateHome, RelocateId, SessionId } from "../relocate/types";
+import { legacyLedgerFixture, legacyReport, messageFingerprint, reportFingerprints, sessionFingerprint } from "./fixtures/backfill-ledger";
 import vectors from "./fixtures/context-backfill-v1.json";
 
 // The frozen vectors contain synthetic route and evidence values. Except in the wire
@@ -398,7 +400,7 @@ function conversationBatch(divergence: Parameters<typeof preBackfillConversation
     },
   };
   const submit = (candidate = work) => applyBackfillConversationPage(candidate, store);
-  return { ...f, catalog, work, writes, submit };
+  return { ...f, catalog, work, writes, store, submit };
 }
 
 it("sends only the uncovered session page through the ordinary receiver", async () => {
@@ -532,4 +534,230 @@ it("groups repo content once per approved pair and cut, not conversations across
   expect(conversations.slice(1).every(args => args.request.undo === null)).toBe(true);
   f.homes.reverse();
   expect(await f.plan()).toEqual(result);
+});
+
+type SyntheticLedger = ReturnType<typeof legacyLedgerFixture>;
+const ledgerStores = { project: boxWorktree, repo: boxRepo };
+const undoHold = { status: "held", code: "undo-unverified", feed: null, lastReceiptDigest: null };
+
+function inspectLedger(fixture: SyntheticLedger, artifact: ReturnType<SyntheticLedger["publish"]>, options: {
+  family?: "status_reports" | "conversation"; after?: number | null; limit?: number;
+  args?: Partial<BackfillInspectionArgs>; ref?: BackfillInspectionArgs["request"]["undo"];
+  entries?: readonly typeof artifact.entry[];
+} = {}) {
+  const family = options.family ?? "status_reports";
+  const repo = family === "conversation";
+  const pin = repo ? boxRepo : boxWorktree;
+  const args: BackfillInspectionArgs = { ...approvedInspect, target: pin,
+    request: { action: "inspect-backfill", basis: { scope: primary,
+      sourceCut: { ...approvedInspect.request.basis.sourceCut, source: repo ? hubRepo : hubWorktree } },
+    page: { family, after: options.after ?? null, limit: options.limit ?? 16 }, undo: options.ref === undefined ? artifact.undo : options.ref },
+    ...options.args };
+  const db = openDbReadOnly((repo ? fixture.repo : fixture.project).raw.name, { busyTimeoutMs: 0 })!;
+  try {
+    const store = { pin, db, undoEvidence: { manifestDigest, entries: options.entries ?? [artifact.entry] }, readProof() {
+      return { departureProofDigest: primary.departureDigest, schemaDigest: digest("unproved synthetic schema"),
+        projectionDigest: digest("synthetic read cut"), items: [], nextAfter: null, undo: null };
+    } };
+    return db.raw.transaction(() => inspectBackfill(args, store)).deferred();
+  } finally { db.close(); }
+}
+
+it.each([1, 2] as const)("proves format %i from a private ledger and actual scoped SQL rows", format => {
+  const f = legacyLedgerFixture(format, ledgerStores);
+  const artifact = f.publish([f.header, ...f.committed, { prepare: [f.laterReport] }, { commit: true },
+    ...(format === 2 ? [{ done: true }] : [])]);
+  const version = format === 1 ? 3 : 7;
+  const first = inspectLedger(f, artifact, { limit: 1 });
+  const second = inspectLedger(f, artifact, { limit: 1, after: version });
+  expect(first).toMatchObject({ status: "observed", proof: { items: [{ ordinal: version,
+    rowFingerprint: reportFingerprints[version], state: "present", evidence: `undo-${format}` }], nextAfter: version,
+    undo: { ...artifact.undo, through: 4, tail: "complete" } } });
+  expect(second).toMatchObject({ status: "observed", proof: { items: [{ ordinal: 9, rowFingerprint: reportFingerprints[9],
+    evidence: `undo-${format}` }], nextAfter: null } });
+  if (first.status !== "observed" || second.status !== "observed") throw new Error("Legacy proof held");
+  expect(first.proof.schemaDigest).toEqual(second.proof.schemaDigest);
+  expect(first.proof.schemaDigest).not.toBe(digest("unproved synthetic schema"));
+  expect(JSON.stringify(first)).not.toMatch(/report_json|synthetic\/|heading|markup/);
+});
+
+it("uses actual stable conversation keys and returns no sibling ledger proof", () => {
+  const f = legacyLedgerFixture(1, ledgerStores), artifact = f.publish([f.header, ...f.committed]);
+  const result = inspectLedger(f, artifact, { family: "conversation" });
+  expect(result).toMatchObject({ status: "observed", proof: { items: [
+    { ordinal: 2, rowFingerprint: sessionFingerprint, evidence: "undo-1" },
+    { ordinal: 4, rowFingerprint: messageFingerprint, evidence: "undo-1" },
+  ] } });
+  expect(JSON.stringify(result)).not.toMatch(/sequoia|unrelated|other-key|session-sibling/);
+  f.repo.exec("UPDATE conversation_messages SET row_key='different-key' WHERE id=71");
+  expect(inspectLedger(f, artifact, { family: "conversation" })).toMatchObject(undoHold);
+});
+
+it.each(["wrong hash", "unknown entry", "wrong manifest", "wrong instance", "unavailable file", "unsafe mode", "symlink"])(
+  "holds %s without relying on the supplied ledger reference", kind => {
+    const f = legacyLedgerFixture(2, ledgerStores), artifact = f.publish([f.header, ...f.committed, { done: true }]);
+    const options: Parameters<typeof inspectLedger>[2] = {};
+    switch (kind) {
+      case "wrong hash":
+        options.ref = { ...artifact.undo, sha256: digest("wrong raw hash") };
+        options.entries = [{ ...artifact.entry, sha256: options.ref.sha256 }]; // Approved hash must still match actual bytes.
+        break;
+      case "unknown entry": options.entries = []; break;
+      case "wrong manifest": options.args = { manifestDigest: digest("unapproved evidence manifest") }; break;
+      case "wrong instance": options.entries = [{ ...artifact.entry, stores: { ...ledgerStores,
+        project: { ...boxWorktree, instanceDigest: digest("different store inode") } } }]; break;
+      case "unavailable file": unlinkSync(artifact.file); break;
+      case "unsafe mode": chmodSync(artifact.file, 0o644); break;
+      case "symlink": symlinkSync(artifact.file, `${artifact.file}.link`);
+        options.entries = [{ ...artifact.entry, file: `${artifact.file}.link` }]; break;
+    }
+    const before = f.project.prepare("SELECT version,report_json FROM status_reports ORDER BY version").all();
+    expect(inspectLedger(f, artifact, options)).toMatchObject(undoHold);
+    expect(f.project.prepare("SELECT version,report_json FROM status_reports ORDER BY version").all()).toEqual(before);
+  });
+
+it.each(["format-1 session key", "format-2 session field", "store stream", "equal counts and changed report", "unfinished prepare", "data after done", "oversized record"])(
+  "refuses %s even with matching approved file bytes", kind => {
+    const format = kind === "format-1 session key" ? 1 : 2;
+    const f = legacyLedgerFixture(format, ledgerStores);
+    let header: unknown = f.header, tail: readonly unknown[] = [{ done: true }], fragment = "";
+    switch (kind) {
+      case "format-1 session key": tail = [{ prepare: [["status_reports", ["other-session", 9], reportFingerprints[9]]] }, { commit: true }]; break;
+      case "format-2 session field": header = { ...f.header, session: "other-session" }; break;
+      case "store stream": header = { ...f.header, stores: { ...f.header.stores,
+        project: ["/synthetic/project.db", [boxWorktree.machineId, uuid(33), boxWorktree.storeKey]] } }; break;
+      case "equal counts and changed report": f.project.prepare("UPDATE status_reports SET report_json=? WHERE version=7").run('{"heading":"different"}'); break;
+      case "unfinished prepare": tail = []; fragment = '{"prepare":[["status_reports",'; break;
+      case "data after done": tail = [{ done: true }, { prepare: [f.laterReport] }]; break;
+      case "oversized record": tail = [{ prepare: ["a".repeat(256 * 1024)] }]; break;
+    }
+    const artifact = f.publish([header, ...f.committed, ...tail], fragment);
+    expect(inspectLedger(f, artifact)).toMatchObject(undoHold);
+  });
+
+it.each(["unacknowledged prepare", "torn commit", "torn end marker", "missing format 2 end marker"])(
+  "requires exact SQL read-back for a %s", kind => {
+    const f = legacyLedgerFixture(2, ledgerStores);
+    const pending = { prepare: [f.laterReport] };
+    const paired = kind === "torn end marker" || kind === "missing format 2 end marker";
+    const fragment = kind === "torn commit" ? '{"comm' : kind === "torn end marker" ? '{"don' : "";
+    const artifact = f.publish([f.header, ...f.committed, pending, ...(paired ? [{ commit: true }] : [])], fragment);
+    expect(inspectLedger(f, artifact)).toMatchObject({ status: "observed", proof: { undo: { through: 4, tail: "sql-proved" },
+      items: [{ ordinal: 7, evidence: "undo-2" }, { ordinal: 9, rowFingerprint: reportFingerprints[9], evidence: "undo-2" }] } });
+    // An equal count, equal payload, and wrong SQL key cannot prove the tail.
+    f.project.exec("UPDATE status_reports SET version=10 WHERE version=9");
+    expect(inspectLedger(f, artifact)).toMatchObject(undoHold);
+});
+
+it("does not prove a partially matching unacknowledged status batch", () => {
+  const f = legacyLedgerFixture(2, ledgerStores);
+  // The destination has the shifted row but still has the old version too.
+  f.project.prepare("INSERT INTO status_reports (session_id,version,report_json,created_at) VALUES (?,1,?,42)")
+    .run(primary.home.sessionId, legacyReport);
+  const artifact = f.publish([f.header, ...f.committed.slice(0, 4), { prepare: [f.report, f.laterReport] }]);
+  expect(inspectLedger(f, artifact)).toMatchObject(undoHold);
+});
+
+it("holds ordinary schema drift without adding or inspecting generated keys as input", () => {
+  const f = legacyLedgerFixture(2, ledgerStores), artifact = f.publish([f.header, ...f.committed, { done: true }]);
+  expect(f.project.prepare("SELECT roam_key FROM status_reports WHERE version=7").pluck().get()).toBe("session-fixture/7");
+  f.project.exec("ALTER TABLE status_reports RENAME COLUMN report_json TO payload");
+  expect(inspectLedger(f, artifact)).toMatchObject({ status: "held", code: "layout-drift" });
+});
+
+function backupFixture() {
+  const f = conversationBatch();
+  const directory = realpathSync(mkdtempSync(join(f.catalog.root, "backups-")));
+  const planDigest = digest("accepted fixture plan");
+  const binding = { ...f.work, releaseId, manifestDigest, planDigest };
+  const request = { action: "backup-backfill" as const, basis: f.work.basis, planDigest,
+    step: { workId: uuid(123), index: 0, previousReceiptDigest: null } };
+  const args = { version: 1 as const, hubMachineId, manifestDigest, releaseId, target: boxRepo, request, requestDigest: digest(request) };
+  let authority: "current" | "stale" = "current";
+  let pin = boxRepo;
+  const store = { ...f.store, backup: { directory, maxBytes: 4 * 1024 * 1024, minFreeBytes: 0 },
+    checkCurrent: () => authority === "current" ? null : { status: "held" as const, code: "authority-stale" as const },
+    openReadOnly: () => ({ pin, db: openDbReadOnly(f.owner.raw.name, { busyTimeoutMs: 0 })! }) };
+  const prepare = () => backfill.backupBackfill?.(args, store);
+  const resume = (backupReceiptDigest: BackfillDigest, change: Partial<typeof binding> = {}) =>
+    applyBackfillConversationPage({ ...binding, ...change, backupReceiptDigest }, store);
+  return { ...f, store, directory, binding, args, prepare, resume,
+    revoke: () => { authority = "stale"; }, replace: () => { pin = { ...boxRepo, instanceDigest: digest("other fixture instance") }; } };
+}
+
+async function madeBackup(f: ReturnType<typeof backupFixture>) {
+  const receipt = await f.prepare();
+  expect(receipt).toMatchObject({ version: 1, action: "backup-backfill", status: "complete", target: boxRepo,
+    releaseId, workId: f.args.request.step.workId, requestDigest: f.args.requestDigest, index: 0, previousReceiptDigest: null,
+    receiptDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  if (!receipt || receipt.status !== "complete") throw new Error("Fixture backup did not commit");
+  return receipt;
+}
+
+it("backs up committed WAL rows with SQLite and reuses a verified receipt after losing the reply", async () => {
+  const f = backupFixture(), before = f.snapshot();
+  expect(lstatSync(f.owner.raw.name + "-wal").size).toBeGreaterThan(32);
+  const receipt = await madeBackup(f);
+  const [dir] = readdirSync(f.directory);
+  const saved = join(f.directory, dir, "snapshot.db");
+  const bytes = readFileSync(saved); // Completed private synthetic copy, not the source.
+  expect(receipt.proof).toEqual({ backupId: expect.any(String), bytes: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex") });
+  expect(lstatSync(join(f.directory, dir)).mode & 0o777).toBe(0o700);
+  expect(lstatSync(saved).mode & 0o777).toBe(0o600);
+  expect(lstatSync(join(f.directory, dir, "verified.json")).mode & 0o777).toBe(0o600);
+  const copy = openDbReadOnly(saved, { busyTimeoutMs: 0 })!;
+  try {
+    expect(copy.prepare("SELECT id,seq,row_key,session_id,text FROM conversation_messages WHERE session_id=? ORDER BY seq").all(legacySession))
+      .toEqual(before.rows);
+    expect(copy.prepare("PRAGMA quick_check").pluck().all()).toEqual(["ok"]);
+  } finally { copy.close(); }
+  expect(await f.prepare()).toEqual(receipt);
+  expect(readdirSync(f.directory)).toEqual([dir]);
+  expect(JSON.stringify(receipt)).not.toContain(f.directory);
+  expect(f.writes).toEqual([]);
+  expect(f.snapshot()).toEqual(before);
+  expect(f.resume(receipt.receiptDigest)).toEqual({ status: "received", position: { cursor: 8, head: 8, collision: null } });
+});
+
+it("refuses a restore without a private backup before the writer opens", () => {
+  const f = backupFixture(), before = f.snapshot();
+  expect(f.resume(digest("not a backup receipt"))).toEqual({ status: "held", code: "backup-unverified" });
+  expect(f.writes).toEqual([]);
+  expect(f.snapshot()).toEqual(before);
+});
+
+it.each(["missing receipt", "changed bytes", "wrong instance", "other plan", "other cut", "changed authority", "installed trigger"])(
+  "rechecks %s on resume before the writer opens", async kind => {
+    const f = backupFixture(), saved = await madeBackup(f);
+    const dir = join(f.directory, readdirSync(f.directory)[0]);
+    let work: Partial<typeof f.binding> = {};
+    let code = "backup-unverified";
+    switch (kind) {
+      case "missing receipt": unlinkSync(join(dir, "verified.json")); break;
+      case "changed bytes": writeFileSync(join(dir, "snapshot.db"), "not a backup of the admitted store"); break;
+      case "wrong instance": f.replace(); code = "store-changed"; break;
+      case "other plan": work = { planDigest: digest("other accepted plan") }; break;
+      case "other cut": work = { basis: { ...f.work.basis, sourceCut: { ...f.work.basis.sourceCut,
+        projectionDigest: digest("different cut") } } }; break;
+      case "changed authority": f.revoke(); code = "authority-stale"; break;
+      case "installed trigger": f.owner.exec("CREATE TRIGGER fixture_msg AFTER INSERT ON conversation_messages BEGIN SELECT 1; END");
+        code = "layout-drift"; break;
+    }
+    const before = f.snapshot();
+    expect(f.resume(saved.receiptDigest, work)).toEqual({ status: "held", code });
+    if (kind === "missing receipt" || kind === "changed bytes") {
+      expect(await f.prepare()).toMatchObject({ status: "held", code: "backup-unverified" });
+      expect(readdirSync(f.directory)).toEqual([dir.split("/").at(-1)]);
+    }
+    expect(f.writes).toEqual([]);
+    expect(f.snapshot()).toEqual(before);
+  });
+
+it("does not publish a backup if the approved size limit cannot fit the SQLite snapshot", async () => {
+  const f = backupFixture();
+  f.store.backup.maxBytes = 1;
+  expect(await f.prepare()).toMatchObject({ status: "held", code: "limit-exceeded" });
+  expect(readdirSync(f.directory)).toEqual([]);
+  expect(f.writes).toEqual([]);
 });

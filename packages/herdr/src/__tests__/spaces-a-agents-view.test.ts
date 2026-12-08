@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import * as children from '../../assets/agents/children.js';
 import * as quickExit from '../../assets/agents/quick-exit.js';
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
@@ -2718,6 +2718,54 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B surfaces the unavailable
   }
 });
 
+
+it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: installed navigation clears a remote viewer open after its pane appears', async version => {
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  const patches = JSON.parse(readFileSync(resolve('packages/herdr/assets/look/pane-navigation-b.json'), 'utf8'));
+  const nav = applyModPatches({ 'navigation.js': readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8') }, patches, 'navigation')['navigation.js']
+    .replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
+  const projectNavigation = new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${nav}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, feed.agentDisplayName, feed.FEED_DISCONNECT_MS, projectPanePresentations);
+  const panes: { pane: string; terminal: string; tab: string; cwd: string | null }[] = [];
+  const h = fixture(version, { presented: true, paneServiceConfigured: true, ports: { projectNavigation, panes: () => panes } });
+  let release!: (value: { code: number; stdout: string; stderr: string }) => void;
+  onTestFinished(async () => { release?.(ok()); await h.view.close(); });
+  await h.ready();
+  const originalTimer = h.view.spiderFeedTimer;
+  h.view.spiderFeedTimer = { ...originalTimer, after: (delay: number, callback: (cx: unknown) => void) => {
+    if (delay !== 30000) return originalTimer.after(delay, callback);
+    const id = setTimeout(() => callback(h.cx), delay);
+    return { cancel: () => clearTimeout(id) };
+  } };
+  const address = 'core-1/source';
+  const target = { coreId: 'core-1', terminalId: 'source', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/fixture' };
+  const snapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, rows: [{ sessionId: 'source-session', generation: 'source-gen', owner: { terminal: { address } }, target, name: 'Source writer', status: 'working', machineKey: 'box-1.invalid', children: [{ runId: 'child-one', name: 'Source child', status: 'running' }], consoles: [], unavailableReason: null }], presentations: [] };
+  h.view.spiderPaneSnapshot = snapshot;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot as any);
+  h.setExec(() => new Promise((resolve: (value: { code: number; stdout: string; stderr: string }) => void) => { release = resolve; }));
+  const row = () => byId(h.view.render(h.cx), 'sub-run:source-session:child-one')!;
+  const label = () => row().children.flatMap(child => typeof child === 'string' ? [child] : texts(child));
+  row().events.on_click({}, h.cx);
+  expect(label()).toContain('Opening');
+  h.setExec(async () => ok(snapshot));
+  release(ok({ version: 1, kind: 'outcome', outcome: { status: 'pending', reason: 'operation-in-progress' } }));
+  await microtasks();
+  const viewer = { id: 'viewer', revision: 1, mode: 'proxy', role: 'subagent', target: { ...target, terminalId: 'viewer-source', address: 'core-1/viewer-source', kind: 'subagent', runId: 'child-one' }, proxy: 'local-viewer', slot: { space: 's1', tab: 'tab', pane: 'viewer-pane' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
+  const shown = { ...snapshot, presentations: [viewer] };
+  h.view.spiderPaneSnapshot = shown;
+  h.view.spiderPaneIndex = navigation.indexPaneNavigation(shown as any);
+  expect(label()).toContain('Opening');
+  panes.push({ pane: 'other-pane', terminal: 'other-viewer', tab: 'tab', cwd: null });
+  expect(label()).toContain('Opening');
+  panes.push({ pane: 'viewer-pane', terminal: 'local-viewer', tab: 'tab', cwd: null });
+  expect(h.view.spiderCurrentNavigation(h.nativeTerminals).children.get('session:source-session')[0].action.kind).toBe('pane');
+  expect(label()).toContain('Open');
+  vi.advanceTimersByTime(30000);
+  expect(label()).toContain('Open');
+  expect(label()).not.toContain('Viewer not confirmed. Try again.');
+  const key = { sessionId: 'source-session', generation: 'source-gen', runId: 'child-one', coreId: 'core-1', terminalId: 'source', createdMs: 42 };
+  expect(h.view.spiderSubagentOpens.state(key)).toBeNull();
+});
 
 for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
  it(`${version}: shows Opening until a slow subagent has a focusable pane`, async ({ onTestFinished }) => {

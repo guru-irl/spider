@@ -715,7 +715,7 @@ describe("v0 local runtime",()=>{
   expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual(["spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
  });
  it.each([
-  [{"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park","herdr.seen":"0","spider.machine":"forged"}, ["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]],
+  [{"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park","herdr.seen":"0","spider.machine":"forged.invalid"}, ["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]],
   [{"herdr.space":"../unsafe","herdr.tab":"tb-1","herdr.close":"kill","extra":"value"}, []],
   [{"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"unsafe"}, ["herdr.space=sp-1","herdr.tab=tb-1"]],
  ] as const)("filters untrusted move placement before native launch %#", async (labels, expected) => {

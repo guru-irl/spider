@@ -358,12 +358,12 @@ function fleetFixture() {
       if (kind !== "top-level-pi" && kind !== "child" && kind !== "usage") return [];
       return [{ kind, pid, startIdentity, probe: { kind: "live", startIdentity } as ProcessProbe }];
     });
-    const routeGeneration = routeDigest === null ? null : "route-1";
-    const bootIdentity = "boot-1";
+    const routeGeneration: string | null = routeDigest === null ? null : "route-1";
+    const bootIdentity: string = "boot-1";
     const census = { complete: true, digest: sha256(`${machineId}:independent census`), processes, holders, registrations };
     const member = { machineId, role, routeDigest, routeGeneration, bootIdentity, archiveSha256, cliSha256,
       sessionRowReleaseV1: 1, censusDigest: census.digest, processes: [...processes, ...holders].map(row => fleetFact(row.kind, row.pid)) };
-    return [machineId, { member, routeDigest, routeGeneration, bootIdentity, census }] as const;
+    return [machineId, { member, routeDigest, routeGeneration, bootIdentity, census }] satisfies [string, object];
   }));
   const hub = observations.get(hubId)!;
   const box = observations.get(boxId)!;
@@ -394,7 +394,7 @@ function fleetFixture() {
     manifest, approvedManifestDigest, transport, now: () => tick,
     readConfig: () => config,
     isRevoked: (machineId: string) => revoked.has(machineId),
-    async observe({ machineId, peer }) {
+    async observe({ machineId, peer }: Pick<DiagnosticMachine, "machineId" | "peer">) {
       if (peer) expect(peer).toBe(resolved.get(machineId));
       if (offline.has(machineId)) throw new Error("private offline detail");
       const value = observations.get(machineId);

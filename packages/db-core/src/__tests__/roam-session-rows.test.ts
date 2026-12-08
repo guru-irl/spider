@@ -101,9 +101,9 @@ function completeStartup(fixture: ReplicaFixture, startup: boolean) {
   const moveId = `v0-${HUB_STREAM}`;
   const through = fixture.db.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
   const intent: ScopedIntent = { phase: "push-destination", role: "worktree", sessionId: SESSION, moveId,
-    planDigest: "1".repeat(64), operationId: "2".repeat(64), hubMachine: HUB, sourceMachine: HUB, destinationMachine: BOX,
-    expectedHome: { sessionId: SESSION, moveId, machineId: HUB, epoch: 2, updatedAt: 2, state: "moving", destination: BOX },
-    cursor: { sender: store, receiver: { kind: "present", store: { storeKey: STORE, machineId: BOX, stream: BOX_STREAM }, instance: "3".repeat(64) }, after: 0 },
+    planDigest: "1".repeat(64), operationId: "2".repeat(64), hubMachine: store.machineId, sourceMachine: store.machineId, destinationMachine: BOX,
+    expectedHome: { sessionId: SESSION, moveId, machineId: store.machineId, epoch: 2, updatedAt: 2, state: "moving", destination: BOX },
+    cursor: { sender: store, receiver: { kind: "present", store: { storeKey: store.storeKey, machineId: BOX, stream: BOX_STREAM }, instance: "3".repeat(64) }, after: 0 },
     ...(startup ? { startup: { version: 2 as const, through, sourceInstance: instance, capture: "4".repeat(64) } } : {}) };
   const frame = exportScopedExchange(fixture.db, intent, policy, LIMIT);
   return validateScopedFrame(frame, intent, LIMIT).records.map(row => [row.entity, row.rowKey]);
@@ -984,6 +984,32 @@ it("binds removal to the original prepare and the absent layout to its own exact
   const missing = removalState(f.db);
   expect(sessionLayout.deactivateStore(f.db, args, f.guard)).toMatchObject({ status: "held", code: "layout-drift" });
   expect(removalState(f.db)).toEqual(missing);
+});
+
+it("serves legacy and prepared startup reads without rebuilding either index", () => {
+  const f = prepareFixture(true);
+  const { db } = f;
+  expect(startupIndexes(db)).toEqual([]);
+  const args = preparedForRemoval(f);
+  insertRows(db);
+
+  // The pre-O startup query forced this index and predicate. Its row set must
+  // stay core-only even when the prepared startup query includes session rows.
+  const legacyRead = () => db.prepare(`SELECT entity, row_key FROM roam_changes INDEXED BY idx_roam_changes_startup_session
+    WHERE seq > ? AND seq <= ? AND entity IN ('sessions', 'runs', 'todos') AND writer_session = ? ORDER BY seq`)
+    .raw().all(0, 4, SESSION);
+  const core = [["sessions", SESSION]];
+  const preparedSchema = db.pragma("schema_version");
+  expect(legacyRead()).toEqual(core);
+  expect(completeStartup(f, true)).toEqual([...core, ["decisions", "session-a/1"],
+    ["status_reports", "session-a/2"], ["status_pull_requests", "session-a/github:example/repo/42"]]);
+  expect(db.pragma("schema_version")).toBe(preparedSchema);
+
+  expect(sessionLayout.deactivateStore(db, args, f.guard)).toMatchObject({ status: "complete" });
+  const inactiveSchema = db.pragma("schema_version");
+  expect(legacyRead()).toEqual(core);
+  expect(completeStartup(f, true)).toEqual(core);
+  expect(db.pragma("schema_version")).toBe(inactiveSchema);
 });
 
 it("keeps native rows, a tombstone, and an imported answer relayable in both inactive exporters", async () => {

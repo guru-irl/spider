@@ -41,7 +41,7 @@ import { listStoreKeys } from "./store-inventory";
 import { pruneMissingStores, StorePruneError } from "./store-prune";
 import { createSessionRowReleaseStorePort, createStorePort, type SessionRowReleaseStorePorts } from "./stores";
 import {
-  encodeSessionRowReleaseReply, isSessionRowReleaseEnvelope, isSessionRowReleaseOperation, parseSessionRowReleaseRequest, releaseOperationId,
+  encodeSessionRowReleaseReply, isSessionRowReleaseDigest, isSessionRowReleaseEnvelope, isSessionRowReleaseOperation, parseSessionRowReleaseRequest, releaseOperationId,
   SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseOutcome,
 } from "./session-row-activation";
 import { loadHerdrConfig, startProductionHub } from "./production-hub";
@@ -49,7 +49,8 @@ export { startProductionHub } from "./production-hub";
 import { createTransport } from "./transport";
 import { isPeerFailureReason, peerFailureReason, peerPreflightIssue } from "./peer-errors";
 import { remoteDoctor } from "./remote-observations";
-import { configureV0Service, forgetV0Peer, type V0ServiceOptions } from "./production-controls";
+import { configureV0Service, forgetV0Peer, type SessionRowActivationCommand, type SessionRowActivationControl,
+  type SessionRowActivationResult, type V0ServiceOptions } from "./production-controls";
 import { runForeground, runLocalPairCleanup, runLocalPairOperation, createLocalPairRegistry, hasPairConsent, type LocalPairCleanup, type LocalPairOperation, type LocalPairPorts } from "./intercom-local-ops";
 import { parseHelperFence, requestHelperFence } from "./intercom-helper";
 import { pairScopedRecipe, inspectPairUnit, stoppedPairUnitNeedsRepair } from "./intercom-pair-resources";
@@ -89,6 +90,9 @@ const HELP = `Usage: spider <command>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
   spider roam set-home <session> <machine> --force
+  spider roam activate-session-rows --plan [--json]
+  spider roam activate-session-rows --restore <plan-digest> [--json]
+  spider roam activate-session-rows --apply <activation-digest> [--json]
 
 For machine-readable output, --json must come last except with stop and start.
 Stop and start accept their flags in any order. Use -- before a session name starting with a dash.
@@ -180,7 +184,7 @@ function setupPendingCause(error: unknown): { code: string } {
   return { code: enrollmentCauseCode(error) };
 }
 
-export async function main(argv: readonly string[], io: CommandIO, options?: { bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; sessionRowRelease?: { agent: AgentPorts; store: SessionRowReleaseStorePorts }; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
+export async function main(argv: readonly string[], io: CommandIO, options?: { bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; sessionRowRelease?: { agent: AgentPorts; store: SessionRowReleaseStorePorts }; sessionRowActivation?: SessionRowActivationControl["command"]; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   let root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
   const privateRoot = argv[0] === "--global-root";
   if (privateRoot) {
@@ -193,6 +197,29 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
       argv.length === 2 && argv[0] === "roam" && ["--help", "-h", "help"].includes(argv[1])) {
     io.out(HELP);
     return 0;
+  }
+  if (argv[0] === "roam" && argv[1] === "activate-session-rows") {
+    const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
+    const [flag, digest] = args;
+    const command: SessionRowActivationCommand | null = flag === "--plan" && args.length === 1 ? { kind: "plan" }
+      : args.length === 2 && isSessionRowReleaseDigest(digest) && (flag === "--restore" || flag === "--apply")
+        ? { kind: flag === "--restore" ? "restore" : "apply", digest } : null;
+    if (!command) {
+      if (json) io.out(`${JSON.stringify({ code: 2, reason: "invalid-arguments" })}\n`);
+      else io.err("Use spider roam activate-session-rows --plan, --restore <plan-digest>, or --apply <activation-digest>.\n");
+      return 2;
+    }
+    const run = options?.v0?.sessionRowActivation;
+    let result: SessionRowActivationResult;
+    try {
+      // This must be supplied by the resident hub control. Do not open a runtime to fill in an absent binding.
+      result = run ? await run(command) : { code: 1, status: "held", reason: "session-row-activation-unbound", pending: [] };
+    } catch { result = { code: 3, status: "held", reason: "session-row-activation-reconcile", pending: [] }; }
+    if (json) io.out(`${JSON.stringify(result)}\n`);
+    else if (result.status === "held") io.err(`Session-row release held (${result.reason}). Pending stores: ${result.pending.length}.\n`);
+    else if (result.status === "planned") io.out(`Plan digest: ${result.planDigest}\n`);
+    else io.out(`Session-row release ${result.status}. Activation digest: ${result.activationDigest}\n`);
+    return result.code;
   }
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);

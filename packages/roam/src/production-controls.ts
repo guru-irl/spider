@@ -14,6 +14,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { waitReady } from "./hub-readiness";
@@ -21,9 +22,12 @@ import { assertTestConfigPath, openDb, openDbReadOnly } from "@spider/db-core";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
-import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
+import { privateDirectory, readPrivateJson, syncStateDirectory, withProcessLock, writePrivateJson,
+  type ProcessLockOptions } from "@spider/herdr/sessions/registry";
 import { shellQuote } from "@spider/herdr/sessions/launch-environment";
-import type { Diagnostic, Operation, Peer, RoamConfig, SessionRowFleetRound, Transport } from "./contracts";
+import type { Diagnostic, Operation, Peer, RoamConfig, SessionRowFleetRound, SessionRowReleaseArgs, SessionRowReleaseCommit,
+  SessionRowReleaseDigest, SessionRowReleaseHold, SessionRowReleaseHoldCode, SessionRowReleaseHome, SessionRowReleasePin,
+  SessionRowReleaseResult, Transport } from "./contracts";
 import { requestHubControl } from "./control-socket";
 import { LEGACY_MOVE_UPGRADE_ADVICE, SessionRowFleetHeld, assertCompatibleConsumers, type SessionRowFleetProof } from "./diagnostics";
 import { hubCoreSelection, hubServiceExists, hubServiceFile, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
@@ -40,6 +44,11 @@ import { installLocalV0Supervisor, localSupervisorInstallPorts, removeLocalSuper
 import { createHomeStore } from "./relocate/home";
 import { withV0HomeLifecycle } from "./relocate/home-lifecycle";
 import { localHerdrConnection } from "./relocate/local";
+import { isMachineId } from "./machine-id";
+import { isSessionRowReleaseBasis, isSessionRowReleaseCut, isSessionRowReleaseDigest, isSessionRowReleaseHome,
+  isSessionRowReleasePin, parseSessionRowReleaseOperation, parseSessionRowReleaseResult, sameSessionRowReleaseStore,
+  SESSION_ROW_RELEASE_MAX_STEPS, sessionRowReleaseCanonicalJson, sessionRowReleaseDigest } from "./session-row-activation";
+import type { SyncAdapter } from "./sync";
 
 function fleetBinding({ manifestDigest, members }: SessionRowFleetRound) {
   // The holder scan can change while the same proved processes remain loaded.
@@ -75,6 +84,425 @@ export function createSessionRowFleetGate(source: SessionRowFleetSource): Sessio
     async transfer<T>(machineId: string, effect: (peer: Peer, assertCurrent: () => void) => T | Promise<T>): Promise<T> {
       const proof = await prove();
       return effect(proof.peer(machineId), proof.assertCurrent);
+    },
+  };
+}
+
+type SeedAction = Extract<SessionRowReleaseArgs["request"], { action: "seed-store" }>;
+type Basis = Extract<SessionRowReleaseArgs["request"], { action: "verify-backfill" }>["basis"];
+type Digest = SessionRowReleaseDigest;
+type StoreRef = SessionRowReleaseHold["target"];
+type Scope = { target: SessionRowReleasePin; basis: Basis };
+export interface SessionRowDecisionDivergence {
+  hub: SessionRowReleasePin; owner: SessionRowReleasePin; home: SessionRowReleaseHome; rowKey: string; sourceCut: Basis["sourceCut"];
+  displacedFingerprint: Digest; winnerFingerprint: Digest; deliveryDigest: Digest;
+}
+type ReleasePlan = { manifestDigest: string; scopes: readonly (Scope & { destinationProjectionDigest: Digest; workDigest: Digest })[];
+  /** E commits these original decision facts to the scope's workDigest. */
+  divergences: readonly SessionRowDecisionDivergence[] };
+type ReleaseArchive = {
+  store: SessionRowReleasePin; decision: SessionRowDecisionDivergence; planDigest: Digest; receiptDigest: Digest;
+  /** Calculated from actual private archive values and the current pinned owner row, not from the receipt. */
+  originalFingerprint: Digest; originalDeliveryDigest: Digest; currentWinnerFingerprint: Digest;
+};
+export type SessionRowApplyWork = { target: SessionRowReleasePin; workId: string } & (
+  | { action: "prepare-store" }
+  | { action: "seed-store"; home: SessionRowReleaseHome; seedCut: SeedAction["seedCut"]; ownerProofDigest: Digest });
+type ReleaseHistory = {
+  completedScopes: readonly (Scope & { receiptSetDigest: Digest; verificationDigest: Digest })[];
+  divergences: readonly SessionRowDecisionDivergence[]; archives: readonly ReleaseArchive[];
+  /** Complete enrolled layout and owner roster from the catalog and current homes. Keep the original work IDs across retries. */
+  work: readonly SessionRowApplyWork[];
+  assertCurrent(): void;
+};
+type ReleaseBinding = { releaseId: string; manifestDigest: Digest; planDigest: Digest };
+type ReleaseEffect = { fleet: SessionRowFleetProof; assertCurrent(): void };
+type StepReadBack = { receipt: SessionRowReleaseCommit; assertCurrent(): void };
+export interface SessionRowActivationPorts {
+  source: SessionRowFleetSource;
+  /** Trusted local controller admission, not a CLI token or a peer claim. */
+  approval: { releaseId: string; planDigest: Digest };
+  lock?: ProcessLockOptions;
+  /** Drain is not evidence of commit. assertSettled reconciles pending sync and home-change records. */
+  sync: Pick<SyncAdapter, "drain"> & { assertSettled(): Promise<void> };
+  /** Read a new dry run, or the retained original plan when resuming after effects. */
+  readPlan(retained: Digest | null): Promise<ReleasePlan | null>;
+  /** Each call rechecks the enrolled link, home, cut and previous read-back, then runs at most one E slice. */
+  restoreStep(binding: ReleaseBinding, effect: ReleaseEffect): Promise<"progress" | "complete">;
+  /** Return only complete E read-backs (keys, FTS, around, order, delivery and PR membership as applicable). */
+  readHistory(binding: ReleaseBinding & { activationDigest: Digest | null }, fleet: SessionRowFleetProof): Promise<ReleaseHistory | null>;
+  /** Null must prove the exact step absent. An unknown outcome or stale layout is not absence. */
+  readStep(args: SessionRowReleaseArgs, effect: ReleaseEffect): Promise<StepReadBack | null>;
+  /** Pin the proved route and store. Pass assertCurrent into the synchronous catalog and owner guard. */
+  execute(args: SessionRowReleaseArgs, effect: ReleaseEffect): Promise<SessionRowReleaseResult>;
+}
+export type SessionRowActivationCommand = { kind: "plan" } | { kind: "restore" | "apply"; digest: Digest };
+type ActivationHold = SessionRowReleaseHoldCode | "mac-hub-required" | "plan-unapproved" | "activation-unapproved"
+  | "history-unverified" | "release-hold" | "release-work-unsettled" | "session-row-activation-unbound" | "session-row-activation-reconcile";
+export type SessionRowActivationResult = { code: 0; status: "planned"; planDigest: Digest }
+  | { code: 0; status: "restored" | "applied"; activationDigest: Digest }
+  | { code: 1 | 3; status: "held"; reason: ActivationHold; pending: readonly StoreRef[] };
+export interface SessionRowActivationControl {
+  command(input: SessionRowActivationCommand): Promise<SessionRowActivationResult>;
+  /** Call synchronously before admitting Move, force-home, conflicting Start/Stop or affected sync. */
+  beginAffected(): { ok: false; reason: "release-hold" } | { ok: true; finish(): void };
+  /** Acquire this before any per-peer provisioning lock. */
+  withConflictingProvision<T>(effect: () => Promise<T>): Promise<T>;
+  transfer<T>(machineId: string, effect: (peer: Peer, assertCurrent: () => void) => T | Promise<T>): Promise<T>;
+}
+
+const RELEASE_LOCK = "release-session-rows";
+const MAX_RELEASE_WORK = 4096, MAX_STATE_BYTES = 8 * 1024 * 1024;
+class ActivationHeld extends Error {
+  constructor(readonly reason: ActivationHold) { super(reason); }
+}
+function requireRelease(condition: unknown, reason: ActivationHold): asserts condition {
+  if (!condition) throw new ActivationHeld(reason);
+}
+const objectRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+const fields = (value: unknown, names: readonly string[]): value is Record<string, unknown> => objectRecord(value) &&
+  Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
+const bounded = (value: unknown): value is unknown[] => Array.isArray(value) && value.length <= MAX_RELEASE_WORK;
+const canon = sessionRowReleaseCanonicalJson;
+function sortedSet<T>(entries: readonly T[], reason: ActivationHold): T[] {
+  requireRelease(bounded(entries), "limit-exceeded");
+  const byKey = new Map(entries.map(value => [canon(value), value]));
+  requireRelease(byKey.size === entries.length, reason);
+  return [...byKey.keys()].sort().map(key => byKey.get(key)!);
+}
+function storeRef({ machineId, storeKey, streamId }: StoreRef): StoreRef { return { machineId, storeKey, streamId }; }
+function validWork(value: unknown): value is SessionRowApplyWork {
+  if (!objectRecord(value) || !isMachineId(value.workId) || !isSessionRowReleasePin(value.target) || storeScope(value.target.storeKey) !== "worktree") return false;
+  if (value.action === "prepare-store") return fields(value, ["action", "target", "workId"]);
+  if (value.action !== "seed-store" || !fields(value, ["action", "target", "workId", "home", "seedCut", "ownerProofDigest"]) ||
+      !isSessionRowReleaseHome(value.home) || !isSessionRowReleaseCut(value.seedCut) || !isSessionRowReleaseDigest(value.ownerProofDigest)) return false;
+  const work = value as SessionRowApplyWork & { action: "seed-store" };
+  return work.home.machineId === work.target.machineId && sameSessionRowReleaseStore(work.target, work.seedCut.source);
+}
+function applyWork(work: readonly SessionRowApplyWork[], fleet: SessionRowFleetProof): SessionRowApplyWork[] {
+  requireRelease(bounded(work) && work.every(validWork), "store-changed");
+  const enrolled = new Set(fleet.round.members.map(member => member.machineId));
+  const prepared = new Set<string>(), workIds = new Set<string>(), seeds = new Set<string>();
+  const layouts = new Set<string>();
+  const homes = new Map<string, SessionRowReleaseHome>();
+  const ordered = [...work].sort((a, b) => a.action === b.action
+    ? a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0 : a.action === "prepare-store" ? -1 : 1);
+  for (const item of ordered) {
+    requireRelease(enrolled.has(item.target.machineId) && !workIds.has(item.workId), "store-changed");
+    workIds.add(item.workId);
+    const pin = canon(item.target);
+    if (item.action === "prepare-store") {
+      const key = canon([item.target.machineId, item.target.storeKey]);
+      requireRelease(!layouts.has(key), "store-changed");
+      layouts.add(key);
+      prepared.add(pin);
+    } else {
+      requireRelease(prepared.has(pin), "not-prepared");
+      const previous = homes.get(item.home.sessionId);
+      requireRelease(!previous || isDeepStrictEqual(previous, item.home), "home-changed");
+      homes.set(item.home.sessionId, item.home);
+      const seed = canon([item.target, item.home.sessionId, item.home.homeEpoch]);
+      requireRelease(!seeds.has(seed), "step-conflict");
+      seeds.add(seed);
+    }
+  }
+  return ordered;
+}
+
+function historyProjection(plan: ReleasePlan, history: ReleaseHistory, binding: ReleaseBinding, hubMachineId: string) {
+  const scopeKey = ({ target, basis }: Scope) => canon({ target, basis });
+  const expectedScopes = new Set(plan.scopes.map(scopeKey));
+  const completedScopes = sortedSet(history.completedScopes, "history-unverified");
+  requireRelease(completedScopes.length === expectedScopes.size && completedScopes.every(row =>
+    fields(row, ["target", "basis", "receiptSetDigest", "verificationDigest"]) &&
+    isSessionRowReleaseDigest(row.receiptSetDigest) && isSessionRowReleaseDigest(row.verificationDigest) && expectedScopes.delete(scopeKey(row))), "history-unverified");
+
+  // Match even a newly found divergence to a real hub archive, not a receipt from the destination.
+  requireRelease(bounded(history.divergences) && bounded(history.archives), "limit-exceeded");
+  const expected = new Map([...plan.divergences, ...history.divergences].map(row => [canon(row), row]));
+  requireRelease(expected.size <= MAX_RELEASE_WORK, "limit-exceeded");
+  const ownerCuts = new Set(plan.scopes.flatMap(({ target, basis }) => basis.scope.kind === "session"
+    ? [canon({ owner: target, home: basis.scope.home, sourceCut: basis.sourceCut })] : []));
+  const archives = new Map<string, ReleaseArchive>();
+  for (const archive of history.archives) {
+    const key = canon(archive.decision);
+    requireRelease(expected.has(key) && !archives.has(key), "archive-mismatch");
+    archives.set(key, archive);
+  }
+  const receiptDigests: Digest[] = [];
+  for (const [key, divergence] of expected) {
+    const { hub, owner, home, rowKey, sourceCut, displacedFingerprint, winnerFingerprint, deliveryDigest } = divergence;
+    const number = Number(rowKey.slice(home.sessionId.length + 1));
+    const archive = archives.get(key);
+    requireRelease(isSessionRowReleasePin(hub) && hub.machineId === hubMachineId && hub.machineId !== owner.machineId &&
+      isDeepStrictEqual(hub, sourceCut.source) && rowKey === `${home.sessionId}/${number}` && Number.isSafeInteger(number) && number > 0 &&
+      ownerCuts.has(canon({ owner, home, sourceCut })) && displacedFingerprint !== winnerFingerprint &&
+      isSessionRowReleaseDigest(displacedFingerprint) && isSessionRowReleaseDigest(winnerFingerprint) && isSessionRowReleaseDigest(deliveryDigest) &&
+      archive && isDeepStrictEqual(archive.store, hub) && archive.planDigest === binding.planDigest &&
+      isSessionRowReleaseDigest(archive.receiptDigest) && archive.originalFingerprint === displacedFingerprint &&
+      archive.originalDeliveryDigest === deliveryDigest && archive.currentWinnerFingerprint === winnerFingerprint, "archive-mismatch");
+    receiptDigests.push(archive.receiptDigest);
+  }
+  return { completedScopes, archiveReceiptDigests: sortedSet(receiptDigests, "archive-mismatch") };
+}
+
+type StepTip = Pick<SessionRowReleaseCommit, "index" | "previousReceiptDigest" | "receiptDigest" | "status">;
+const stepTip = ({ index, previousReceiptDigest, receiptDigest, status }: SessionRowReleaseCommit): StepTip =>
+  ({ index, previousReceiptDigest, receiptDigest, status });
+type SavedWork = { expected: SessionRowApplyWork; tip: StepTip | null };
+type CampaignState = ReleaseBinding & { version: 1; fenceGeneration: number; work: readonly SavedWork[];
+  phase: "restoring" | "restored" | "applying" | "verified"; activationDigest: Digest | null; archiveReceiptDigests: readonly Digest[] };
+function validTip(value: unknown): boolean {
+  if (!fields(value, ["index", "previousReceiptDigest", "receiptDigest", "status"])) return false;
+  const { index, previousReceiptDigest, receiptDigest, status } = value;
+  return typeof index === "number" && Number.isSafeInteger(index) && index >= 0 && index < SESSION_ROW_RELEASE_MAX_STEPS &&
+    (index === 0 ? previousReceiptDigest === null : isSessionRowReleaseDigest(previousReceiptDigest)) &&
+    isSessionRowReleaseDigest(receiptDigest) && (status === "progress" || status === "complete");
+}
+function parseCampaignState(value: unknown): CampaignState {
+  requireRelease(fields(value, ["version", "phase", "fenceGeneration", "releaseId", "manifestDigest", "planDigest", "activationDigest", "archiveReceiptDigests", "work"]) &&
+    value.version === 1 && Number.isSafeInteger(value.fenceGeneration) && Number(value.fenceGeneration) > 0 &&
+    isMachineId(value.releaseId) && isSessionRowReleaseDigest(value.manifestDigest) && isSessionRowReleaseDigest(value.planDigest) &&
+    bounded(value.work) && bounded(value.archiveReceiptDigests) && value.archiveReceiptDigests.every(isSessionRowReleaseDigest) &&
+    value.work.every(row => fields(row, ["expected", "tip"]) && validWork(row.expected) && (row.tip === null || validTip(row.tip))), "session-row-activation-reconcile");
+  const state = value as CampaignState;
+  requireRelease(state.phase === "restoring" ? state.activationDigest === null && !state.work.length && !state.archiveReceiptDigests.length
+    : ["restored", "applying", "verified"].includes(state.phase) && isSessionRowReleaseDigest(state.activationDigest), "session-row-activation-reconcile");
+  return state;
+}
+
+function applyRequest(state: CampaignState, work: SessionRowApplyWork, hubMachineId: string, index: number, previousReceiptDigest: Digest | null): SessionRowReleaseArgs {
+  const { target, workId, action } = work;
+  const common = { phase: "apply", activationDigest: state.activationDigest, step: { workId, index, previousReceiptDigest } };
+  let request: unknown = { action, ...common };
+  if (work.action === "seed-store") {
+    const prepared = state.work.find(row => row.expected.action === "prepare-store" && sameSessionRowReleaseStore(target, row.expected.target));
+    requireRelease(prepared?.tip?.status === "complete", "not-prepared");
+    const { home, seedCut, ownerProofDigest } = work;
+    request = { action, ...common, home, seedCut, ownerProofDigest, prepareReceiptDigest: prepared.tip.receiptDigest };
+  }
+  const binding = { version: 1, hubMachineId, manifestDigest: state.manifestDigest, releaseId: state.releaseId, target, request };
+  const requestDigest = sessionRowReleaseDigest("request", binding);
+  const operation = parseSessionRowReleaseOperation({ id: `p-${requestDigest}`, machineId: target.machineId, expectedEpoch: null,
+    kind: "session-row-release", args: { ...binding, requestDigest } });
+  requireRelease(operation, "step-conflict");
+  return operation.args;
+}
+function verifiedCommit(args: SessionRowReleaseArgs, value: unknown): SessionRowReleaseCommit {
+  const result = parseSessionRowReleaseResult(value, args);
+  if (result?.status === "held") throw new ActivationHeld(result.code);
+  requireRelease(result && "receiptDigest" in result, "session-row-activation-reconcile");
+  return result;
+}
+
+/** Resident, hub-owned campaign. The CLI and the receiver have no production binding yet. */
+export async function createSessionRowActivation(root: string, ports: SessionRowActivationPorts): Promise<SessionRowActivationControl> {
+  const roaming = join(root, "roam"), directory = join(roaming, "release-p"), file = join(directory, "state.json");
+  assertTestConfigPath(file);
+  const fleet = createSessionRowFleetGate(ports.source);
+  const owner = (stat: { uid: number }) => typeof process.getuid !== "function" || stat.uid === process.getuid();
+  async function stateDirectory(): Promise<boolean> {
+    try {
+      const parent = await lstat(roaming);
+      requireRelease(parent.isDirectory() && owner(parent), "session-row-activation-reconcile");
+      const stat = await lstat(directory);
+      requireRelease(stat.isDirectory() && owner(stat) && (stat.mode & 0o7777) === 0o700, "session-row-activation-reconcile");
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+  }
+  async function readState(): Promise<CampaignState | null> {
+    if (!await stateDirectory()) return null;
+    const value = await readPrivateJson(file, async handle => {
+      const stat = await handle.stat();
+      requireRelease(owner(stat) && stat.nlink === 1 && (stat.mode & 0o7777) === 0o600, "session-row-activation-reconcile");
+    }, MAX_STATE_BYTES);
+    // An existing directory without a complete record can be an interrupted publication.
+    return parseCampaignState(value);
+  }
+  let admission: "inactive" | "held" | "active" = "held";
+  try { if (await readState() === null) admission = "inactive"; }
+  catch { /* A malformed or unreadable record is not an inactive proof. */ }
+  let affected = 0;
+  const beginAffected: SessionRowActivationControl["beginAffected"] = () => {
+    if (admission === "held") return { ok: false, reason: "release-hold" };
+    affected++;
+    let open = true;
+    return { ok: true, finish() { if (open) { open = false; affected--; } } };
+  };
+  const releaseLock = <T>(effect: () => Promise<T>) => withProcessLock(roaming, RELEASE_LOCK, effect, ports.lock);
+
+  async function command(input: SessionRowActivationCommand): Promise<SessionRowActivationResult> {
+    const progress: { state?: CampaignState; planned?: readonly Scope[] } = {};
+    try {
+      const config = ports.source.readConfig();
+      const hubMachineId = config.machineId, manifestDigest = ports.source.approvedManifestDigest;
+      requireRelease(config.role === "hub" && config.enabled && hubMachineId === config.hubMachineId, "mac-hub-required");
+      requireRelease(isSessionRowReleaseDigest(manifestDigest), "unsupported-consumer");
+      async function readPlan(retained: Digest | null) {
+        const plan = await ports.readPlan(retained);
+        requireRelease(plan?.manifestDigest === manifestDigest && bounded(plan.scopes) && bounded(plan.divergences) &&
+          plan.scopes.every(scope => isSessionRowReleasePin(scope.target) && isSessionRowReleaseBasis(scope.basis) &&
+            isSessionRowReleaseDigest(scope.destinationProjectionDigest) && isSessionRowReleaseDigest(scope.workDigest)), "history-unverified");
+        const scopes = sortedSet(plan.scopes, "history-unverified");
+        requireRelease(new Set(scopes.map(({ target, basis }) => canon({ target, basis }))).size === scopes.length, "history-unverified");
+        return { plan: structuredClone({ ...plan, scopes }), planDigest: sessionRowReleaseDigest("plan", { manifestDigest, scopes }) };
+      }
+      if (input.kind === "plan") return { code: 0, status: "planned", planDigest: (await readPlan(null)).planDigest };
+
+      return await releaseLock(async (): Promise<SessionRowActivationResult> => {
+        let state = await readState().catch(error => { admission = "held"; throw error; });
+        if (state) progress.state = state;
+        const { releaseId, planDigest } = ports.approval;
+        const restoring = input.kind === "restore";
+        requireRelease(isMachineId(releaseId) && isSessionRowReleaseDigest(planDigest) &&
+          (!state || state.releaseId === releaseId && state.manifestDigest === manifestDigest && state.planDigest === planDigest), "plan-unapproved");
+        if (restoring) requireRelease(input.digest === planDigest && (!state || state.phase === "restoring" || state.phase === "restored"), "plan-unapproved");
+        else requireRelease(state && state.phase !== "restoring" && state.activationDigest === input.digest, "activation-unapproved");
+        if (state) admission = "held";
+        const { plan, planDigest: recomputed } = await readPlan(state?.planDigest ?? null);
+        requireRelease(recomputed === planDigest, "history-unverified");
+        progress.planned = plan.scopes;
+        const binding: ReleaseBinding = Object.freeze({ releaseId, manifestDigest, planDigest });
+        const atEffect = await fleet.enter();
+        // Close synchronously. A lock alone cannot keep a move or explicit sync from entering.
+        admission = "held";
+        async function persist(next: CampaignState) {
+          if (!await stateDirectory()) await privateDirectory(directory);
+          await writePrivateJson(file, next, undefined, MAX_STATE_BYTES);
+          await syncStateDirectory(roaming);
+          requireRelease(isDeepStrictEqual(await readState(), next), "session-row-activation-reconcile");
+          progress.state = next;
+          return next;
+        }
+        state ??= await persist({ ...binding, version: 1, phase: "restoring", fenceGeneration: 1, activationDigest: null, archiveReceiptDigests: [], work: [] });
+        await ports.sync.drain();
+        requireRelease(affected === 0, "release-work-unsettled");
+        await ports.sync.assertSettled();
+
+        async function ready(proof: SessionRowFleetProof, saved: CampaignState) {
+          const history = await ports.readHistory({ ...binding, activationDigest: restoring ? null : saved.activationDigest }, proof);
+          requireRelease(history, "history-unverified");
+          const work = applyWork(history.work, proof);
+          requireRelease(work.length + plan.scopes.length <= MAX_RELEASE_WORK, "limit-exceeded");
+          const layoutPins = sortedSet(work.filter(row => row.action === "prepare-store").map(row => row.target), "store-changed");
+          const projection = historyProjection(plan, history, binding, hubMachineId);
+          const activationDigest = sessionRowReleaseDigest("activation", { manifestDigest, planDigest, layoutPins, ...projection });
+          if (saved.activationDigest !== null) {
+            requireRelease(isDeepStrictEqual(saved.archiveReceiptDigests, projection.archiveReceiptDigests), "archive-mismatch");
+            requireRelease(isDeepStrictEqual(saved.work.map(row => row.expected), work), "store-changed");
+            requireRelease(saved.activationDigest === activationDigest, "history-unverified");
+          }
+          const effect: ReleaseEffect = { fleet: proof, assertCurrent() { proof.assertCurrent(); history.assertCurrent(); } };
+          effect.assertCurrent();
+          return { activationDigest, archiveReceiptDigests: projection.archiveReceiptDigests, work: structuredClone(work), effect };
+        }
+        if (restoring) {
+          if (state.phase === "restoring") {
+            for (let slices = 0; ; slices++) {
+              requireRelease(slices < SESSION_ROW_RELEASE_MAX_STEPS, "limit-exceeded");
+              const result = await atEffect(proof => ports.restoreStep(binding, { fleet: proof, assertCurrent: proof.assertCurrent }));
+              if (result === "complete") break;
+              requireRelease(result === "progress", "session-row-activation-reconcile");
+            }
+          }
+          const checked = await atEffect(proof => ready(proof, state!));
+          if (state.phase === "restoring") await persist({ ...state, phase: "restored", activationDigest: checked.activationDigest,
+            archiveReceiptDigests: checked.archiveReceiptDigests, work: checked.work.map(expected => ({ expected, tip: null })) });
+          checked.effect.assertCurrent();
+          return { code: 0, status: "restored", activationDigest: checked.activationDigest };
+        }
+
+        const activationDigest = input.digest;
+        await atEffect(proof => ready(proof, state!));
+        state = await persist({ ...state, phase: "applying" });
+        for (let i = 0; i < state.work.length; i++) {
+          const { expected, tip } = state.work[i]!;
+          let previous: SessionRowReleaseCommit | null = tip === null ? null : await atEffect(async proof => {
+            const { effect } = await ready(proof, state!);
+            return (await verifyTip(state!, expected, tip, effect)).receipt;
+          });
+          while (previous?.status !== "complete") {
+            const prior: SessionRowReleaseCommit | null = previous;
+            const index = prior === null ? 0 : prior.index + 1;
+            requireRelease(index < SESSION_ROW_RELEASE_MAX_STEPS, "limit-exceeded");
+            const args = applyRequest(state, expected, hubMachineId, index, prior?.receiptDigest ?? null);
+            const receipt: SessionRowReleaseCommit = await atEffect(async proof => {
+              const { effect } = await ready(proof, state!);
+              const observed = await ports.readStep(structuredClone(args), effect);
+              effect.assertCurrent();
+              observed?.assertCurrent();
+              const receipt = verifiedCommit(args, observed?.receipt ?? await ports.execute(structuredClone(args), effect));
+              if (prior && "boundary" in prior && prior.boundary && "boundary" in receipt && receipt.boundary?.committedRows === 0) {
+                requireRelease(receipt.boundary.family === prior.boundary.family && receipt.boundary.through === prior.boundary.through, "step-conflict");
+              }
+              return receipt;
+            });
+            const work: SavedWork[] = [...state.work];
+            work[i] = { expected, tip: stepTip(receipt) };
+            state = await persist({ ...state, work });
+            previous = receipt;
+          }
+        }
+
+        await atEffect(async proof => {
+          const { effect } = await ready(proof, state!);
+          const checks = [effect.assertCurrent];
+          for (const { expected, tip } of state!.work) {
+            requireRelease(tip?.status === "complete", "session-row-activation-reconcile");
+            const observed = await verifyTip(state!, expected, tip, effect);
+            checks.push(() => observed.assertCurrent());
+          }
+          for (const check of checks) check();
+          await persist({ ...state!, phase: "verified" });
+          for (const check of checks) check();
+          admission = "active";
+        });
+        return { code: 0, status: "applied", activationDigest };
+
+        async function verifyTip(saved: CampaignState, work: SessionRowApplyWork, tip: StepTip, effect: ReleaseEffect) {
+          const args = applyRequest(saved, work, hubMachineId, tip.index, tip.previousReceiptDigest);
+          effect.assertCurrent();
+          const observed = await ports.readStep(structuredClone(args), effect);
+          requireRelease(observed, "session-row-activation-reconcile");
+          const receipt = verifiedCommit(args, observed.receipt);
+          requireRelease(isDeepStrictEqual(stepTip(receipt), tip), "step-conflict");
+          effect.assertCurrent();
+          observed.assertCurrent();
+          return { receipt, assertCurrent: observed.assertCurrent };
+        }
+      });
+    } catch (error) {
+      const reason = error instanceof ActivationHeld ? error.reason : error instanceof SessionRowFleetHeld ? error.code : "session-row-activation-reconcile";
+      const state = progress.state;
+      const work = state?.work.filter(item => item.tip?.status !== "complete");
+      const stores = state?.work.length ? (work?.length ? work : state.work).map(row => row.expected.target) : (progress.planned ?? []).map(row => row.target);
+      const pending = [...new Map(stores.map(pin => [canon(storeRef(pin)), storeRef(pin)])).values()];
+      const code = reason === "session-row-activation-reconcile" || state?.phase === "applying" || state?.phase === "verified" ? 3 : 1;
+      return { code, status: "held", reason, pending };
+    }
+  }
+  return {
+    command, beginAffected,
+    async withConflictingProvision(effect) {
+      requireRelease(admission === "inactive", "release-hold");
+      return releaseLock(async () => {
+        requireRelease(admission === "inactive" && !await readState(), "release-hold");
+        return effect();
+      });
+    },
+    async transfer(machineId, effect) {
+      requireRelease(admission === "active", "release-hold");
+      const admitted = beginAffected();
+      requireRelease(admitted.ok, "release-hold");
+      try {
+        return await fleet.transfer(machineId, (peer, current) => {
+          requireRelease(admission === "active", "release-hold");
+          return effect(peer, current);
+        });
+      } finally { admitted.finish(); }
     },
   };
 }

@@ -42,6 +42,14 @@ extension. It clears the old warning only when the entire layout matches and
 there are no other diagnostics. Run `spider roam enable` on the Mac to resume
 capture. This does not replay writes made while capture was off.
 
+### Optional session-row capture
+
+Installing a compatible build does not turn on decision, status report, or tracked PR capture. The hub's release command separates a read-only plan, a receipted history restore, and apply. A digest identifies the approved work. It does not grant permission to run it.
+
+Apply requires fresh proof of the installed and loaded fleet and the completed history restore. For each displaced decision, it checks the original archived row and delivery identity in the hub store against the current owner's winner. An archive on the destination alone is not enough. The hub holds new moves and affected sync while it prepares and seeds stores. After an interruption, it reads each store's receipt before sending another step. It opens traffic only after reading back all layouts and seed completions.
+
+Until the resident hub and enrolled receivers have these proof sources bound, `activate-session-rows` refuses without opening a store. Ordinary core replication and the separate conversation feed do not use this command.
+
 ## Recover a v0 home after global database loss
 
 The Mac writes a private per-session fence under `roam/away-homes` before

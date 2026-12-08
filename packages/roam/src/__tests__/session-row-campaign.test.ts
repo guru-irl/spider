@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -111,7 +111,7 @@ function fixture() {
   const activationDigest = digest("activation", { manifestDigest: planBody.manifestDigest, planDigest, layoutPins: [hubPin, boxPin],
     completedScopes: [verifiedScope], archiveReceiptDigests: [archiveReceipt] });
   const readbacks: string[] = [], commits: string[] = [];
-  let staleE = false, missingE = false, lostSeedAck = false, afterFirstLayout: (() => void) | null = null, beforeFinal: (() => void) | null = null;
+  let staleE = false, missingE = false, lostSeedAck = false, afterLastLayout: (() => void) | null = null, beforeFinal: (() => void) | null = null;
   let historyEpoch = 1, drains = 0;
   const ports: SessionRowActivationPorts = {
     source, approval: { releaseId, planDigest },
@@ -186,7 +186,9 @@ function fixture() {
         db.exec("COMMIT");
       });
       commits.push(`${pin.machineId}:${request.action}:${step.index}`);
-      if (request.action === "prepare-store" && afterFirstLayout) { const next = afterFirstLayout; afterFirstLayout = null; next(); }
+      if (request.action === "prepare-store" && pin.machineId === boxId && afterLastLayout) {
+        const next = afterLastLayout; afterLastLayout = null; next();
+      }
       if (request.action === "seed-store" && lostSeedAck) { lostSeedAck = false; throw new Error("Synthetic crash after the store commit"); }
       if (request.action === "seed-store" && pin.machineId === hubId) beforeFinal?.();
       return receipt;
@@ -199,7 +201,7 @@ function fixture() {
   }
   return { root, ports, config, offline, statePath, planDigest, activationDigest, commits, readbacks, restart, drains: () => drains,
     read, put, sql, staleE() { staleE = true; }, missingE() { missingE = true; }, crash() { lostSeedAck = true; },
-    afterLayout(fn: () => void) { afterFirstLayout = fn; }, beforeFinal(fn: () => void) { beforeFinal = fn; }, changeHistory() { historyEpoch++; },
+    afterLayout(fn: () => void) { afterLastLayout = fn; }, beforeFinal(fn: () => void) { beforeFinal = fn; }, changeHistory() { historyEpoch++; },
   };
 }
 type Fixture = ReturnType<typeof fixture>;
@@ -286,8 +288,7 @@ it("rereads the private history archive at seed after the initial layout proof",
   await restore(f, control);
   f.afterLayout(() => f.put(boxPin, "decisions", { ...winner, body: "changed before seed" }));
   expect(await run(control, "--apply", f.activationDigest)).toMatchObject({ reply: { status: "held", reason: "archive-mismatch" } });
-  expect(f.commits).toContain(`${hubId}:prepare-store:0`);
-  expect(f.commits.filter(step => step.includes("seed-store"))).toEqual([]);
+  expect(f.commits).toEqual([`${hubId}:prepare-store:0`, `${boxId}:prepare-store:0`]);
   expect(await f.restart().then(next => next!.beginAffected())).toEqual({ ok: false, reason: "release-hold" });
 });
 
@@ -335,7 +336,9 @@ it("keeps the resident gate closed across a corrupt release record", async () =>
   const f = fixture(), control = await f.restart();
   await restore(f, control);
   // Simulate disk corruption after publication, not a cooperating writer changing the journal.
-  writeFileSync(f.statePath, "{", { mode: 0o600 });
+  const torn = `${f.statePath}.corrupt`;
+  writeFileSync(torn, "{", { flag: "wx", mode: 0o600 });
+  renameSync(torn, f.statePath);
   const next = await f.restart();
   expect(next!.beginAffected()).toEqual({ ok: false, reason: "release-hold" });
   expect(await run(next, "--apply", f.activationDigest)).toMatchObject({ exit: 3, reply: { reason: "session-row-activation-reconcile" } });

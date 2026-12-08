@@ -118,7 +118,8 @@ function releaseJson(value: Json): string {
 }
 
 it("matches the core encoder byte for byte on every approved release vector", () => {
-  const integrated = (coreLayout as { releaseJson?: (value: Json) => string }).releaseJson;
+  const integrated = (coreLayout as typeof coreLayout & { releaseJson?: (value: Json) => string }).releaseJson;
+  if ("prepareStore" in coreLayout) expect(integrated).toBeTypeOf("function");
   const b2 = (release as typeof release & { sessionRowReleaseCanonicalJson?: (value: unknown) => string }).sessionRowReleaseCanonicalJson;
   const vectors: { name: string; domain: string; value: Json; hash?: string }[] = [
     { name: "UTF-16 key order", domain: "request", value: { z: 2, "10": 3, "2": 1, a: "é", "𐀀": 4, "Ａ": 5 } },

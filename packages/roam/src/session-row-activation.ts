@@ -39,7 +39,7 @@ const nil = oneOf(null), version = oneOf(1);
 const integer = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && !Object.is(v, -0);
 const seq = (v: unknown): v is number => integer(v) && v >= 0;
 const pos = (v: unknown): v is number => integer(v) && v > 0;
-const digest = (v: unknown): boolean => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+const digest = (v: unknown): v is SessionRowReleaseDigest => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 const generation = (v: unknown): boolean => typeof v === "string" && /^[0-9a-f]{32}$/.test(v);
 const safeKey = (v: unknown): v is string => validUnicode(v) && v.length > 0 && Buffer.byteLength(v) <= 512 && !/[\u0000-\u001f\u007f]/u.test(v);
 function prKey(value: unknown): boolean {
@@ -137,7 +137,12 @@ function canonical(value: unknown, depth = 0): string {
   if (object(value)) return `{${Object.keys(value).sort().map(key => `${canonical(key)}:${canonical(value[key], depth + 1)}`).join(",")}}`;
   throw new Error("Invalid release JSON");
 }
-export { canonical as sessionRowReleaseCanonicalJson };
+export { canonical as sessionRowReleaseCanonicalJson, digest as isSessionRowReleaseDigest, MAX_STEPS as SESSION_ROW_RELEASE_MAX_STEPS };
+
+export function isSessionRowReleasePin(value: unknown): value is SessionRowReleasePin { return pin(value); }
+export function isSessionRowReleaseHome(value: unknown): boolean { return home(value); }
+export function isSessionRowReleaseCut(value: unknown): boolean { return cut(value); }
+export function isSessionRowReleaseBasis(value: unknown): boolean { return basis(value); }
 
 export function sessionRowReleaseDigest(domain: string, value: unknown): SessionRowReleaseDigest {
   return createHash("sha256").update(`spider/roam/release-p/v1/${domain}\n${canonical(value)}`).digest("hex") as SessionRowReleaseDigest;
@@ -395,7 +400,7 @@ export function encodeSessionRowReleaseReply(outcome: Outcome<SessionRowReleaseR
   return `${JSON.stringify({ ok: true, value: { version: 1, outcome } })}\n`;
 }
 
-// Reserve space for the fixed fields (up to nine digests, UUIDs, counters and v0 framing),
+// Reserve space for the fixed fields (up to eleven digests, UUIDs, counters and v0 framing),
 // the actual escaped keys, and the largest still-unknown continuation position.
 export function sessionRowReleaseReplyBound({ target, request }: SessionRowReleaseArgs): number {
   const bytes = (text: string) => Buffer.byteLength(JSON.stringify(text));

@@ -69,7 +69,7 @@ async function viewer(suite: Suite): Promise<void> {
   const childIdentity = identityOf(running.pid), secondIdentity = identityOf(secondRunning.pid);
   suite.ledger.update(value => { value.processes.push({ ...childIdentity, label: 'pane-view-child', group: false }, { ...secondIdentity, label: 'pane-view-second-child', group: false }); });
   const before = stableTerminal(await f.terminal(row.target.address));
-  const visibleParent = async () => (await f.state()).presentations.some(binding => binding.role === 'agent' && binding.visibility === 'visible'
+  const visibleParent = async () => (await f.state()).presentations.some(binding => binding.role === 'agent' && binding.visibility === 'visible' && binding.launch === 'acknowledged'
     && binding.target.sessionId === row.sessionId && binding.target.generation === row.generation);
   expect(await visibleParent()).toBe(false);
   const layoutBefore = await f.app('ls', {}) as PresentationDocument;

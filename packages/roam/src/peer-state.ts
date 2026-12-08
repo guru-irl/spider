@@ -15,17 +15,22 @@ export interface PeerState {
   failures: number; pulled: boolean; targetBytes: number; pending: Record<string, PendingBatch>; observation?: PeerObservation;
   gathered?: Record<string, boolean>; unknownSessions?: Record<string, string[]>;
 }
+function clampTargetBytes(bytes: number, ceiling: number): number {
+  return Math.max(Math.min(64 * 1024, ceiling), Math.min(ceiling, bytes));
+}
 export function loadPeerState(db: Db, machine: string, initialBytes: number): PeerState {
-  return readLocal<PeerState>(db, "sync-peer", machine) ?? { failures: 0, pulled: false, targetBytes: initialBytes, pending: {} };
+  const state = readLocal<PeerState>(db, "sync-peer", machine) ?? { failures: 0, pulled: false, targetBytes: initialBytes, pending: {} };
+  const targetBytes = Number.isSafeInteger(state.targetBytes) && state.targetBytes > 0 ? state.targetBytes : initialBytes;
+  return { ...state, targetBytes: clampTargetBytes(targetBytes, initialBytes) };
 }
 export function savePeerState(db: Db, machine: string, state: PeerState): void {
   db.raw.transaction(() => writeLocal(db, "sync-peer", machine, state)).immediate();
 }
 export function sizedBytes(previous: number, applyMs: number | null, targetMs: number, ceiling: number): number {
-  if (applyMs === null) return previous;
+  if (applyMs === null) return clampTargetBytes(previous, ceiling);
   if (!Number.isFinite(applyMs) || applyMs < 0) throw new Error("Invalid committed apply duration");
   const ratio = applyMs === 0 ? 2 : Math.max(0.5, Math.min(2, targetMs / applyMs));
-  return Math.max(1, Math.min(ceiling, Math.floor(previous * ratio)));
+  return clampTargetBytes(Math.floor(previous * ratio), ceiling);
 }
 export function receiptMatches(value: JsonObject, header: BatchHeader, sha256: string): boolean {
   return value.batchId === header.batchId && value.stream === header.senderStream && value.through === header.through && value.sha256 === sha256 &&

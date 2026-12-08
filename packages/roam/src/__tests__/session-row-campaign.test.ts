@@ -1,6 +1,7 @@
 import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { expect, it, onTestFinished } from "vitest";
 import { migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { applyBatch } from "@spider/db-core/roam/apply";
@@ -12,11 +13,12 @@ import { seedSession } from "@spider/db-core/roam/seed";
 import type { ExportPolicy, RecordChange } from "@spider/db-core/roam/types";
 import { main } from "../cli";
 import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig, type SessionRowReleaseArgs,
-  type SessionRowReleaseHome, type SessionRowReleasePin, type Transport } from "../contracts";
+  type SessionRowReleaseHome, type SessionRowReleasePin, type SessionRowReleaseResult, type Transport } from "../contracts";
 import * as controls from "../production-controls";
 import type { SessionRowActivationPorts, SessionRowActivationControl, SessionRowApplyWork, SessionRowDecisionDivergence } from "../production-controls";
 import type { SessionRowFleetSource } from "../remote-observations";
 import { sessionRowReleaseDigest as digest, sessionRowReleaseHold } from "../session-row-activation";
+import * as stores from "../stores";
 import { countFixtureRemovals, fixtureReceipt, fixtureReceiptSchema, fixtureStep, optionalIndex, proveFixtureUnprepared,
   runFixtureLayout } from "./fixtures/session-row-campaign-layout";
 import pinned from "./fixtures/session-row-release.json";
@@ -36,6 +38,10 @@ const archiveKey = `${awayHome.sessionId}/1`;
 const localKey = `${localHome.sessionId}/1`;
 const owners = new Map([[hubId, localHome], [boxId, awayHome]]);
 const policy: ExportPolicy = { encode: (_entity, body) => body };
+type PrepareInput = Omit<SessionRowReleaseArgs, "target" | "request"> & { target: SessionRowReleasePin;
+  request: Extract<SessionRowReleaseArgs["request"], { action: "prepare-store" }> };
+type CorePrepare = (db: Db, args: PrepareInput, guard: () => void, options: { lockBudgetMs: number }) => unknown;
+type PrepareLimits = { lockBudgetMs: number; ownerBusyWaitMs: number };
 
 function fleet() {
   const build = { sha: "1".repeat(40), builtAt: "2026-12-01T00:00:00.000Z", version: "1.2.3" };
@@ -85,17 +91,31 @@ function fixture() {
     if (!db) throw new Error("Missing private fixture store");
     try { return run(db); } finally { db.close(); }
   }
-  for (const pin of [hubPin, boxPin]) {
+  function createStore(pin: SessionRowReleasePin, home?: SessionRowReleaseHome) {
     const db = openDb(file(pin), { checkpointOnClose: false });
     try {
       migrate(db, "worktree", { machineId: pin.machineId, globalRoot: root });
       db.prepare("UPDATE roam_meta SET store_key=?,stream_id=? WHERE id=1").run(pin.storeKey, pin.streamId);
       db.exec(`CREATE TABLE archive (key TEXT PRIMARY KEY, body TEXT NOT NULL, delivery TEXT NOT NULL);
         CREATE TABLE restored (marker TEXT PRIMARY KEY); ${fixtureReceiptSchema}`);
-      const home = owners.get(pin.machineId)!;
-      db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(home.sessionId, pin.machineId);
-      seedSession(db, home.sessionId, home.homeEpoch, pin.storeKey, 64 * 1024);
+      if (home) {
+        db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(home.sessionId, pin.machineId);
+        seedSession(db, home.sessionId, home.homeEpoch, pin.storeKey, 64 * 1024);
+      }
     } finally { db.close(); }
+  }
+  for (const pin of [hubPin, boxPin]) createStore(pin, owners.get(pin.machineId)!);
+  const futureLinks = new Map<string, SessionRowReleasePin>();
+  const linkedInstance = (pin: SessionRowReleasePin) => {
+    const path = file(pin), stat = lstatSync(path, { bigint: true });
+    return digest("link", [pin.storeKey, pin.machineId, pin.streamId, "private", path, String(stat.dev), String(stat.ino)]);
+  };
+  function future() {
+    const pin: SessionRowReleasePin = { ...boxPin, storeKey: "worktree:fixture:future", streamId: uuid(91) };
+    createStore(pin);
+    pin.instanceDigest = linkedInstance(pin);
+    futureLinks.set(pin.storeKey, pin);
+    return pin;
   }
   const read = (pin: SessionRowReleasePin, table: "decisions" | "archive" | "emitted", key = archiveKey) => sql(pin, db => {
     if (table === "archive") return db.prepare("SELECT body,delivery FROM archive WHERE key=?").get(key) as typeof original | undefined;
@@ -148,6 +168,8 @@ function fixture() {
   let unavailablePrepare = false, busyRemoval = false;
   let afterRemoval: (() => void) | null = null;
   let historyEpoch = 1, drains = 0;
+  const prepareLimits: PrepareLimits = { lockBudgetMs: 5_000, ownerBusyWaitMs: 3_000 };
+  const prepareBudgets: number[] = [];
   const deactivation = {
     approval: { releaseId: removalId, activationDigest },
     async readUnprepared(input: SessionRowReleaseArgs, effect: { assertCurrent(): void }) {
@@ -166,12 +188,25 @@ function fixture() {
       }, true) };
     }, true);
   }
-  const ports: SessionRowActivationPorts & { deactivation?: typeof deactivation } = {
+  const preparation = {
+    async readLinked(target: SessionRowReleasePin) {
+      if (!isDeepStrictEqual(futureLinks.get(target.storeKey), target) || linkedInstance(target) !== target.instanceDigest) return null;
+      const assertCurrent = () => {
+        expect(linkedInstance(target)).toBe(target.instanceDigest);
+        expect(futureLinks.get(target.storeKey)).toEqual(target);
+      };
+      sql(target, db => expect(db.prepare("SELECT machine_id,store_key,stream_id FROM roam_meta WHERE id=1").get())
+        .toEqual({ machine_id: target.machineId, store_key: target.storeKey, stream_id: target.streamId }), true);
+      return { assertCurrent };
+    },
+    readUnprepared: deactivation.readUnprepared,
+  };
+  const ports: SessionRowActivationPorts & { deactivation?: typeof deactivation; preparation?: typeof preparation } = {
     source, approval: { releaseId, planDigest },
     lock: { identity: { pid: process.pid, startIdentity: "fixture-controller" },
       async probe(pid) { return pid === process.pid ? { kind: "live", startIdentity: "fixture-controller" } : { kind: "unknown" }; } },
     sync: { async drain() { drains++; }, async assertSettled() {} },
-    deactivation,
+    deactivation, preparation,
     async readPlan(retained) {
       expect(retained === null || retained === planDigest).toBe(true);
       return { ...planBody, divergences: [plannedDivergence] };
@@ -221,8 +256,18 @@ function fixture() {
         expect(receivedId).toBe(removalId);
         expect(request.activationDigest).toBe(activationDigest);
         if (busyRemoval && pin.machineId === boxId) return sessionRowReleaseHold(input, "busy");
-      } else expect(saved).toMatchObject({ phase: "applying", releaseId: receivedId });
+      } else expect(saved).toMatchObject({ phase: request.phase === "admit" ? "verified" : "applying", releaseId: receivedId });
       const receipt = sql(pin, db => {
+        if (request.action === "prepare-store" && request.phase === "admit") {
+          const { prepareSessionRowStore } = stores as typeof stores & { prepareSessionRowStore?: (
+            db: Db, args: PrepareInput, guard: () => void, limits: PrepareLimits, prepare: CorePrepare) => SessionRowReleaseResult };
+          if (!prepareSessionRowStore) stop();
+          return prepareSessionRowStore(db, { ...input, request, target: pin }, effect.assertCurrent, prepareLimits,
+            (db, args, guard, options) => {
+              prepareBudgets.push(options.lockBudgetMs);
+              return runFixtureLayout(db, args, pin, guard, options);
+            });
+        }
         if (request.action !== "seed-store") return runFixtureLayout(db, input, pin, effect.assertCurrent);
         return db.raw.transaction(() => {
           // Keep the controlled seed reply atomic with the real ledger rows.
@@ -274,7 +319,8 @@ function fixture() {
       return { records, header: artifact.header };
     });
   return { root, ports, config, offline, statePath, planDigest, activationDigest, commits, readbacks, restart, drains: () => drains,
-    read, put, sql, cursor, relay, staleE() { staleE = true; }, missingE() { missingE = true; }, crash() { lostSeedAck = true; },
+    read, put, sql, cursor, relay, future, futureLinks, prepareLimits, prepareBudgets,
+    staleE() { staleE = true; }, missingE() { missingE = true; }, crash() { lostSeedAck = true; },
     afterLayout(fn: () => void) { afterLastLayout = fn; }, beforeFinal(fn: () => void) { beforeFinal = fn; }, changeHistory() { historyEpoch++; },
     loseAck(action: NonNullable<typeof loseAckFor>["action"], machineId: string) { loseAckFor = { action, machineId }; },
     unavailablePrepare(on: boolean) { unavailablePrepare = on; }, busyRemoval(on: boolean) { busyRemoval = on; },
@@ -560,6 +606,123 @@ it("does not accept a requested deactivation as controller approval", async () =
   f.ports.deactivation!.approval.activationDigest = fact("different activation");
   expect(await run(control, "--deactivate")).toMatchObject({ exit: 1, reply: { reason: "deactivation-unapproved" } });
   expect(f.removals()).toEqual([0, 0]);
+});
+
+function prepareInBackground(control: SessionRowActivationControl, pin: SessionRowReleasePin): Promise<unknown> | undefined {
+  return (control as SessionRowActivationControl & { prepareLinkedWorktree?: (pin: SessionRowReleasePin) => Promise<unknown> })
+    .prepareLinkedWorktree?.(pin);
+}
+const startupIndexNames = ["idx_roam_changes_startup_session", optionalIndex];
+function startupIndexes(f: Fixture, pin: SessionRowReleasePin) {
+  return f.sql(pin, db => db.prepare("SELECT name,sql FROM sqlite_schema WHERE type='index' AND name IN (?,?) ORDER BY name")
+    .all(...startupIndexNames) as { name: string; sql: string }[], true);
+}
+
+it("prepares one newly linked worktree without seeding or rereading E and removes it with the campaign", async () => {
+  const f = fixture(), control = await activate(f), pin = f.future();
+  f.missingE(); // The historical plan did not contain this link and need not run again.
+  f.put(pin, "decisions", { body: "Stays local", delivery: "D1:1" }, "session-unhomed/1");
+  expect(startupIndexes(f, pin)).toEqual([]);
+  const before = f.sql(pin, db => db.prepare("SELECT capture_enabled,stream_id FROM roam_meta").get(), true);
+  const prepared = await prepareInBackground(control, pin);
+  expect(prepared).toMatchObject({ status: "prepared", receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(f.prepareBudgets).toEqual([2_999]);
+  const indexes = startupIndexes(f, pin);
+  expect(indexes.map(index => index.name)).toEqual(startupIndexNames);
+  expect(indexes[0]?.sql).not.toContain("status_reports");
+  expect(indexes[1]?.sql).toContain("status_reports");
+  f.sql(pin, db => {
+    expect(sessionRowsActive(db)).toBe(true);
+    expect(db.prepare("SELECT capture_enabled,stream_id FROM roam_meta").get()).toEqual(before);
+    expect(db.prepare("SELECT COUNT(*) FROM roam_changes").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT COUNT(*) FROM roam_sessions").pluck().get()).toBe(0);
+  }, true);
+  expect(f.read(pin, "decisions", "session-unhomed/1")).toEqual({ body: "Stays local", delivery: "D1:1" });
+  const saved = readFileSync(f.statePath, "utf8");
+  expect(await prepareInBackground(control, pin)).toEqual(prepared);
+  expect(f.prepareBudgets).toEqual([2_999]);
+  expect(readFileSync(f.statePath, "utf8")).toBe(saved);
+  expect(await run(control, "--deactivate")).toEqual(deactivated(f));
+  expect(f.sql(pin, countFixtureRemovals, true)).toBe(1);
+  expect(f.sql(pin, sessionRowsActive, true)).toBe(false);
+  expect(startupIndexes(f, pin)).toEqual(indexes);
+  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "release-hold" });
+  expect(f.prepareBudgets).toEqual([2_999]);
+});
+
+it("does not schedule a layout before activation", async () => {
+  const f = fixture(), control = (await f.restart())!, pin = f.future();
+  const before = readdirSync(f.root);
+  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "release-hold" });
+  expect(readdirSync(f.root)).toEqual(before);
+  expect(startupIndexes(f, pin)).toEqual([]);
+  expect(f.prepareBudgets).toEqual([]);
+});
+
+it.each(["offline consumer", "unlinked worktree", "changed instance"] as const)("leaves no layout or work intent for a %s", async issue => {
+  const f = fixture(), control = await activate(f), pin = f.future();
+  const state = readFileSync(f.statePath, "utf8");
+  if (issue === "offline consumer") f.offline.add(uuid(8));
+  if (issue === "unlinked worktree") f.futureLinks.delete(pin.storeKey);
+  if (issue === "changed instance") f.futureLinks.set(pin.storeKey, { ...pin, instanceDigest: fact("new instance") });
+  expect(await prepareInBackground(control, pin)).toEqual({ status: "held",
+    reason: issue === "offline consumer" ? "unsupported-consumer" : "store-changed" });
+  expect(readFileSync(f.statePath, "utf8")).toBe(state);
+  expect(startupIndexes(f, pin)).toEqual([]);
+  expect(f.prepareBudgets).toEqual([]);
+});
+
+it("does not start B1 without a positive budget below the owner wait", async () => {
+  const f = fixture(), control = await activate(f), pin = f.future();
+  f.prepareLimits.ownerBusyWaitMs = 1;
+  const state = readFileSync(f.statePath, "utf8");
+  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "resource-hold" });
+  expect(readFileSync(f.statePath, "utf8")).toBe(state);
+  expect(f.prepareBudgets).toEqual([]);
+  expect(startupIndexes(f, pin)).toEqual([]);
+  const admission = control.beginAffected();
+  expect(admission.ok).toBe(true);
+  if (admission.ok) admission.finish();
+});
+
+it.each(startupIndexNames)("holds instead of recreating a missing prepared index %s", async name => {
+  const f = fixture(), control = await activate(f), pin = f.future();
+  expect(await prepareInBackground(control, pin)).toMatchObject({ status: "prepared" });
+  f.sql(pin, db => db.exec(`DROP INDEX ${name}`));
+  const restart = (await f.restart())!;
+  expect(await run(restart, "--apply", f.activationDigest)).toMatchObject({ reply: { status: "held" } });
+  expect(startupIndexes(f, pin).map(index => index.name)).not.toContain(name);
+  expect(restart.beginAffected()).toEqual(blocked);
+  expect(f.prepareBudgets).toEqual([2_999]);
+});
+
+it("reopens a future layout receipt on restart instead of executing a lost prepare again", async () => {
+  const f = fixture(), control = await activate(f), pin = f.future();
+  f.loseAck("prepare-store", boxId);
+  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "session-row-activation-reconcile" });
+  expect(f.sql(pin, sessionRowsActive, true)).toBe(true);
+  expect(control.beginAffected()).toEqual(blocked);
+  const restarted = (await f.restart())!;
+  expect(await run(restarted, "--apply", f.activationDigest)).toMatchObject({ reply: { reason: "release-work-unsettled" } });
+  expect(await prepareInBackground(restarted, pin)).toMatchObject({ status: "prepared" });
+  expect(f.prepareBudgets).toEqual([2_999]);
+  expect(restarted.beginAffected()).toEqual(blocked);
+  expect(await run(restarted, "--apply", f.activationDigest)).toMatchObject({ reply: { status: "applied" } });
+  const admission = restarted.beginAffected();
+  expect(admission.ok).toBe(true);
+  if (admission.ok) admission.finish();
+});
+
+it("deactivation reconciles a future prepare whose commit was never acknowledged", async () => {
+  const f = fixture(), control = await activate(f), pin = f.future();
+  f.loseAck("prepare-store", boxId);
+  expect(await prepareInBackground(control, pin)).toMatchObject({ status: "held" });
+  expect(f.sql(pin, sessionRowsActive, true)).toBe(true);
+  const restarted = (await f.restart())!;
+  expect(await run(restarted, "--deactivate")).toEqual(deactivated(f));
+  expect(f.sql(pin, countFixtureRemovals, true)).toBe(1);
+  expect(f.sql(pin, sessionRowsActive, true)).toBe(false);
+  expect(f.prepareBudgets).toEqual([2_999]);
 });
 
 it("keeps the resident gate closed across a corrupt release record", async () => {

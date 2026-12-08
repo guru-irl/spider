@@ -14,7 +14,7 @@ type LayoutArgs<A extends LayoutAction> = Omit<SessionRowReleaseArgs, "target" |
 // The fork runs without the core branch. On the combined head the same test
 // uses both actual layout transactions, with the same request and read-back.
 const core: typeof coreLayout & {
-  prepareStore?: (db: Db, args: LayoutArgs<"prepare-store">, guard: () => void) => unknown;
+  prepareStore?: (db: Db, args: LayoutArgs<"prepare-store">, guard: () => void, options?: { lockBudgetMs: number }) => unknown;
   deactivateStore?: (db: Db, args: LayoutArgs<"deactivate-store">, guard: () => void) => unknown;
 } = coreLayout;
 const coreReceipts = "roam_session_row_receipts_v1";
@@ -71,12 +71,13 @@ export function fixtureReceipt(db: Db, args: SessionRowReleaseArgs, result: obje
   db.prepare("INSERT INTO fixture_steps VALUES (?,?,?,?,?)").run(releaseId, request.action, request.step.workId, request.step.index, JSON.stringify(checked));
   return checked;
 }
-export function runFixtureLayout(db: Db, args: SessionRowReleaseArgs, pin: SessionRowReleasePin, guard: () => void): SessionRowReleaseResult {
+export function runFixtureLayout(db: Db, args: SessionRowReleaseArgs, pin: SessionRowReleasePin, guard: () => void,
+  options?: { lockBudgetMs: number }): SessionRowReleaseResult {
   const { request } = args;
   if (request.action !== "prepare-store" && request.action !== "deactivate-store") throw new Error("Expected a layout action");
   if (core.prepareStore || core.deactivateStore) {
     if (!core.prepareStore || !core.deactivateStore) throw new Error("Expected both core layout calls on the combined head");
-    const reply = request.action === "prepare-store" ? core.prepareStore(db, { ...args, target: pin, request }, guard)
+    const reply = request.action === "prepare-store" ? core.prepareStore(db, { ...args, target: pin, request }, guard, options)
       : core.deactivateStore(db, { ...args, target: pin, request }, guard);
     const result = parseSessionRowReleaseResult(reply, args);
     if (!result) throw new Error("Core layout reply does not match the release contract");

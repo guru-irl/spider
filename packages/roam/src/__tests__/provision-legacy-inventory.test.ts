@@ -81,7 +81,7 @@ fi
   function inspect(manager = "ready", source = bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT, node = process.execPath) {
     const result = spawnSync(node, ["--input-type=module-typescript", "-e", source], {
       input: JSON.stringify({ home, globalRoot }), encoding: "utf8", timeout: 5000, maxBuffer: 8192,
-      cwd: home, env: { HOME: home, PATH: bin, FIXTURE_MANAGER: manager, VITEST: "true", SPIDER_TEST_FIXTURE_CHECKOUT: resolve(".") },
+      cwd: home, env: { HOME: home, PATH: bin, TMPDIR: root, FIXTURE_MANAGER: manager, VITEST: "true", SPIDER_TEST_FIXTURE_CHECKOUT: resolve(".") },
     });
     expect(result.error).toBeUndefined();
     expect(result.status, result.stderr).toBe(0);
@@ -113,7 +113,7 @@ fi
           if (typeof stat.ino === "bigint") mapStat?.(file, stat);
           return stat;
         } };
-      if (name === "node:os") return { ...actual, homedir: () => home };
+      if (name === "node:os") return { ...actual, homedir: () => home, tmpdir: () => root };
       if (name === "node:sqlite" && beforeSqliteRead) return { ...actual, DatabaseSync: class extends DatabaseSync {
         override prepare(sql: string) {
           if (typeof beforeSqliteRead === "function" ? beforeSqliteRead(this, sql) :
@@ -143,8 +143,8 @@ fi
       for (const cleanup of onExit) cleanup();
     }
     if (fixtureError) throw fixtureError;
-    // The source read itself is part of the holder-close assertion. A helper
-    // that reads a copy never reaches that callback, and must fail on its reply.
+    // For holder-close tests, reading the source itself is part of the proof.
+    // If the helper never reads that path, the expected hold will not match.
     if (change && typeof beforeSqliteRead !== "string") expect(changed).toBe(true);
     if (change && betweenPasses) expect(passes).toBe(2);
     expect(reply).not.toContain(root);
@@ -414,7 +414,47 @@ it.each(["symlink", "hard link", "wrong mode", "rollback journal", "orphan WAL",
   expect(f.inspectInProcess()).toEqual(journalProofHold);
 });
 
-it.each(["both", "WAL", "SHM"])("leaves a closed WAL journal unchanged without %s sidecars", missing => {
+it("reads an idle WAL journal above 64 MiB without changing its directory", () => {
+  const f = fixture(), directory = join(f.globalRoot, "roam"), file = join(directory, "journal.db");
+  openJournal(file);
+  const oldCap = 64 * 1024 * 1024;
+  const setup = new DatabaseSync(file);
+  try {
+    setup.exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=OFF; CREATE TABLE padding (bytes BLOB)");
+    setup.prepare("INSERT INTO padding VALUES (zeroblob(?))").run(oldCap);
+    setup.exec("PRAGMA journal_mode=WAL");
+  } finally { setup.close(); }
+  expect(lstatSync(file).size).toBeGreaterThan(oldCap);
+  const listing = (path: string) => readdirSync(path, { encoding: "buffer" }).sort(Buffer.compare);
+  const before = listing(directory), scratch = listing(f.root);
+  expect(before).toEqual([Buffer.from("journal.db")]);
+  expect(f.inspectInProcess()).toEqual(readyPair);
+  expect(listing(directory)).toEqual(before);
+  expect(listing(f.root)).toEqual(scratch);
+});
+
+it.each(["open", "commit and close"])("holds when a writer can %s during an idle journal read", action => {
+  const f = fixture(), file = join(f.globalRoot, "roam", "journal.db");
+  openJournal(file);
+  expect(readdirSync(dirname(file))).toEqual(["journal.db"]);
+  const scratch = readdirSync(f.root).sort();
+  let writer: DatabaseSync | undefined;
+  try {
+    expect(f.inspectInProcess({ beforeSqliteRead: (_db, sql) => sql.includes("OFFSET 131072"), change: () => {
+      writer = openWalHolder(file);
+      expect(existsSync(`${file}-wal`)).toBe(true);
+      expect(existsSync(`${file}-shm`)).toBe(true);
+      if (action === "commit and close") {
+        writer.exec("CREATE TABLE ordinary (value INTEGER)");
+        writer.close();
+        expect(readdirSync(dirname(file))).toEqual(["journal.db"]);
+      }
+    } })).toEqual(journalChangedHold);
+  } finally { if (writer?.isOpen) writer.close(); }
+  expect(readdirSync(f.root).sort()).toEqual(scratch);
+});
+
+it.each(["WAL", "SHM"])("holds on a closed WAL journal with its %s missing", missing => {
   const f = fixture(), file = join(f.globalRoot, "roam", "journal.db");
   openJournal(file);
   if (missing === "WAL") f.write("spider/roam/journal.db-shm", "");
@@ -663,11 +703,13 @@ function seedInventoryStore(f: ReturnType<typeof fixture>, relative: string, sco
   return file;
 }
 
-function inventoryStoreFixture() {
-  const f = fixture(), catalog = seedInventoryStore(f, "spider/spider.db", "global"), store = seedInventoryStore(f, "linked/repo.db", "repo");
+function inventoryStoreFixture(storage: "native" | "private" = "native") {
+  const f = fixture(), catalog = seedInventoryStore(f, "spider/spider.db", "global");
+  const store = seedInventoryStore(f, storage === "native" ? "linked/repo.db" :
+    `spider/roam/stores/${createHash("sha256").update(fixtureStoreKey).digest("hex")}.db`, "repo");
   const { dev, ino } = lstatSync(store, { bigint: true });
-  withWalHolder(catalog, db => db.prepare("INSERT INTO roam_store_links(store_key,file,storage,machine_id,stream_id,dev,ino) VALUES (?,?, 'native',?,?,?,?)")
-    .run(fixtureStoreKey, store, fixtureMachine, fixtureStream, String(dev), String(ino)));
+  withWalHolder(catalog, db => db.prepare("INSERT INTO roam_store_links(store_key,file,storage,machine_id,stream_id,dev,ino) VALUES (?,?,?,?,?,?,?)")
+    .run(fixtureStoreKey, store, storage, fixtureMachine, fixtureStream, String(dev), String(ino)));
   return { ...f, catalog, store };
 }
 
@@ -750,7 +792,7 @@ function directoryBindings(directory: string) {
   });
 }
 
-it.each(["catalog", "store"] as const)("does not create missing %s sidecars", role => {
+it.each(["catalog", "store"] as const)("reads an idle %s without creating sidecars there", role => {
   const f = inventoryStoreFixture(), file = f[role], other = f[role === "catalog" ? "store" : "catalog"];
   // A clean last writer removes any sidecars left by fixture setup.
   withWalHolder(file, () => {});
@@ -758,7 +800,7 @@ it.each(["catalog", "store"] as const)("does not create missing %s sidecars", ro
   expect(existsSync(`${file}-shm`)).toBe(false);
   const directory = dirname(file), before = directoryBindings(directory);
   withWalHolder(other, () => {
-    expect(f.inspectInProcess()).toEqual({ ...heldPair, value: "legacy-upgrade-unverified-store-sidecars-absent" });
+    expect(f.inspectInProcess()).toEqual(readyPair);
     expect(directoryBindings(directory)).toEqual(before);
   });
 });
@@ -783,11 +825,29 @@ it.each(["catalog", "store"] as const)("holds when the last %s holder closes in 
   }));
 });
 
-it.each(["readable-by-others", "hard link", "rollback journal"] as const)("holds on a linked store with unsafe SQLite evidence: %s", kind => {
+it("accepts a catalog and native linked store with mode 0644", () => {
+  const f = inventoryStoreFixture();
+  chmodSync(f.catalog, 0o644);
+  chmodSync(f.store, 0o644);
+  withWalHolder(f.catalog, () => withWalHolder(f.store, () => {
+    expect(f.inspectInProcess()).toEqual(readyPair);
+  }));
+});
+
+it("requires mode 0600 for a private linked store", () => {
+  const f = inventoryStoreFixture("private");
+  withWalHolder(f.catalog, () => withWalHolder(f.store, () => {
+    expect(f.inspectInProcess()).toEqual(readyPair);
+    chmodSync(f.store, 0o644);
+    expect(f.inspectInProcess()).toEqual(storeIdentityHold);
+  }));
+});
+
+it.each(["writable-by-others", "hard link", "rollback journal"] as const)("holds on a linked store with unsafe SQLite evidence: %s", kind => {
   const f = inventoryStoreFixture();
   withWalHolder(f.catalog, () => withWalHolder(f.store, () => {
     const wal = `${f.store}-wal`;
-    if (kind === "readable-by-others") chmodSync(wal, 0o644);
+    if (kind === "writable-by-others") chmodSync(wal, 0o664);
     if (kind === "hard link") linkSync(wal, `${wal}.alias`);
     if (kind === "rollback journal") writeFileSync(`${f.store}-journal`, "unexpected rollback", { mode: 0o600 });
     expect(f.inspectInProcess()).toEqual(storeIdentityHold);

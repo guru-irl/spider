@@ -564,7 +564,9 @@ it("a completed provisioning replay refuses newly observed pair state", async ()
     expect(await main([...args, "--json"], io)).toBe(1);
     expect(JSON.parse(out)).toMatchObject({ code: 1, reason });
     expect(err).toContain(reason);
-    expect(err).toContain("docs/guide/roaming-upgrade.md");
+    expect(err).toMatch(/no legacy pair was confirmed/i);
+    expect(err).toMatch(/retry the upgrade/i);
+    expect(err).not.toContain("docs/guide/roaming-upgrade.md");
   }
 });
 

@@ -853,7 +853,9 @@ describe('CI acceptance contract', () => {
       expect(step(job, 'Install SQLite CLI').run).toMatch(/^command -v sqlite3 \|\|/);
     }
     const afterCheck = root.steps.slice(root.steps.indexOf(step(root, 'Check inputs')) + 1);
-    for (const item of afterCheck) expect(item.if).toBe("steps.inputs.outputs.root == 'true'");
+    const legacy = step(root, 'Set up Node 22.23.4 for the shipped bootstrap');
+    expect(legacy.if).toBe("steps.inputs.outputs.root == 'true' && contains(inputs.files, 'packages/roam/src/__tests__/provision-legacy-inventory.test.ts')");
+    for (const item of afterCheck.filter(item => item !== legacy)) expect(item.if).toBe("steps.inputs.outputs.root == 'true'");
   });
 
   it('validates all named files before choosing either runner', () => {

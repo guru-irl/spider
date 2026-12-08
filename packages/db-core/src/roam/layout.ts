@@ -257,16 +257,30 @@ export type PrepareStoreRequest = {
   requestDigest: string;
 };
 
-type PrepareBase = { version: 1; action: "prepare-store"; releaseId: string; requestDigest: string };
-type PreparedLayout = {
-  layoutDigest: string; optionalGroupDigest: string; legacyStartupIndexDigest: string; sessionRowsStartupIndexDigest: string;
+export type DeactivateStoreRequest = Omit<PrepareStoreRequest, "request"> & {
+  request: { action: "deactivate-store"; activationDigest: string; prepareReceiptDigest: string; step: SessionRowStep };
 };
+
+export type PrepareStoreOptions = {
+  /** Local budget in milliseconds. Supply a lower limit if the owner uses a shorter busy wait. */
+  lockBudgetMs?: number;
+};
+
+type LayoutAction = "prepare-store" | "deactivate-store";
+type LayoutBase<A extends LayoutAction> = { version: 1; action: A; releaseId: string; requestDigest: string };
+type StartupIndexDigests = { legacyStartupIndexDigest: string; sessionRowsStartupIndexDigest: string };
+type LayoutProof<G extends string | null> = StartupIndexDigests & { layoutDigest: string; optionalGroupDigest: G };
 export type SessionRowHoldCode = "authority-stale" | "store-changed" | "home-changed" | "cut-changed" | "step-conflict" |
   "layout-drift" | "not-prepared" | "nonportable-row" | "limit-exceeded" | "busy" | "resource-hold";
-type PreparedStoreReceipt = PrepareBase & { status: "complete"; target: SessionRowPin; workId: string; index: 0;
-  previousReceiptDigest: null; proof: PreparedLayout; receiptDigest: string };
-export type PrepareStoreResult = PreparedStoreReceipt |
-  (PrepareBase & { status: "held"; target: SessionRowStore; code: SessionRowHoldCode; lastReceiptDigest: null; feed: null });
+type LayoutReceipt<A extends LayoutAction, G extends string | null> = LayoutBase<A> & {
+  status: "complete"; target: SessionRowPin; workId: string; index: 0;
+  previousReceiptDigest: null; proof: LayoutProof<G>; receiptDigest: string;
+};
+type LayoutHold<A extends LayoutAction> = LayoutBase<A> & {
+  status: "held"; target: SessionRowStore; code: SessionRowHoldCode; lastReceiptDigest: null; feed: null;
+};
+export type PrepareStoreResult = LayoutReceipt<"prepare-store", string> | LayoutHold<"prepare-store">;
+export type DeactivateStoreResult = LayoutReceipt<"deactivate-store", null> | LayoutHold<"deactivate-store">;
 
 export class SessionRowHold extends Error {
   readonly code: SessionRowHoldCode;
@@ -291,6 +305,9 @@ export function sessionRowHoldCode(error: unknown): SessionRowHoldCode {
 export const SESSION_ROW_AUDIT_ROWS: number = 65_536;
 export const SESSION_ROW_AUDIT_BYTES: number = 128 * 1024 * 1024;
 const RELEASE_DEADLINE_MS = 30_000;
+const DEFAULT_PREPARE_LOCK_BUDGET_MS = 5_000;
+// Keep prepare strictly below the normal owner busy timeout (db.ts).
+const MAX_PREPARE_LOCK_BUDGET_MS = 29_999;
 
 const MAX_SEQ = Number.MAX_SAFE_INTEGER;
 export function releaseBatchHeaderBytes(target: SessionRowStore): number {
@@ -369,12 +386,12 @@ function checkSessionRowStore(db: Db, target: SessionRowStore): void {
 
 type SessionRowEffectChecks = { checkDeadline: () => void; recheck: () => void };
 export function withSessionRowEffect<T>(db: Db, target: SessionRowStore, guard: () => void,
-  effect: (checks: SessionRowEffectChecks) => T): T {
+  effect: (checks: SessionRowEffectChecks) => T, lockBudgetMs?: number): T {
   if (storeScope(target.storeKey) !== "worktree" || !db.raw.name || db.raw.name === ":memory:") throw new SessionRowHold("store-changed");
   if (db.raw.readonly) throw new SessionRowHold("resource-hold");
   // A savepoint is not a durable effect boundary.
   if (db.raw.inTransaction) throw new SessionRowHold("busy");
-  const deadline = performance.now() + RELEASE_DEADLINE_MS;
+  const deadline = performance.now() + (lockBudgetMs ?? RELEASE_DEADLINE_MS);
   const checkDeadline = () => { if (performance.now() >= deadline) throw new SessionRowHold("resource-hold"); };
   const recheck = () => {
     checkDeadline();
@@ -384,7 +401,7 @@ export function withSessionRowEffect<T>(db: Db, target: SessionRowStore, guard: 
     }
     checkDeadline();
   };
-  return db.raw.transaction(() => {
+  const run = () => db.raw.transaction(() => {
     recheck();
     if (db.pragma("user_version") !== 14) throw new SessionRowHold("layout-drift");
     checkSessionRowStore(db, target);
@@ -392,6 +409,13 @@ export function withSessionRowEffect<T>(db: Db, target: SessionRowStore, guard: 
     recheck();
     return result;
   }).immediate();
+  if (lockBudgetMs === undefined) return run();
+  // A native busy wait cannot see the monotonic deadline. Let the owner win
+  // contention and never carry the no-wait setting into later use of the handle.
+  const busyTimeout = db.raw.pragma("busy_timeout", { simple: true }) as number;
+  db.raw.pragma("busy_timeout = 0");
+  try { return run(); }
+  finally { db.raw.pragma(`busy_timeout = ${busyTimeout}`); }
 }
 
 function checkStartupIndex(db: Db, index: ReturnType<typeof startupIndex>): string | null {
@@ -413,14 +437,22 @@ export function releaseDigest(domain: "index" | "triggers" | "layout" | "receipt
   return createHash("sha256").update(`spider/roam/release-p/v1/${domain}\n${releaseJson(value)}`).digest("hex");
 }
 
-function readPreparedLayout(db: Db): PreparedLayout {
+function readStartupIndexDigests(db: Db): StartupIndexDigests {
   const legacy = checkStartupIndex(db, LEGACY_STARTUP_INDEX);
   const sessionRows = checkStartupIndex(db, SESSION_ROWS_STARTUP_INDEX);
-  const triggers = sessionRowTriggers(db);
-  if (!legacy || !sessionRows || !exactSessionRowGroup(triggers)) throw new SessionRowHold("layout-drift");
-  const projection = { optionalGroupDigest: releaseDigest("triggers", triggers),
-    legacyStartupIndexDigest: releaseDigest("index", legacy), sessionRowsStartupIndexDigest: releaseDigest("index", sessionRows) };
+  if (!legacy || !sessionRows) throw new SessionRowHold("layout-drift");
+  return { legacyStartupIndexDigest: releaseDigest("index", legacy), sessionRowsStartupIndexDigest: releaseDigest("index", sessionRows) };
+}
+
+function layoutProof<G extends string | null>(indexes: StartupIndexDigests, optionalGroupDigest: G): LayoutProof<G> {
+  const projection = { ...indexes, optionalGroupDigest };
   return { layoutDigest: releaseDigest("layout", projection), ...projection };
+}
+
+function readPreparedLayout(db: Db): LayoutProof<string> {
+  const triggers = sessionRowTriggers(db);
+  if (!exactSessionRowGroup(triggers)) throw new SessionRowHold("layout-drift");
+  return layoutProof(readStartupIndexDigests(db), releaseDigest("triggers", triggers));
 }
 
 export const SESSION_ROW_RECEIPTS: string = "roam_session_row_receipts_v1";
@@ -443,16 +475,37 @@ function hasSessionRowReceiptTable(db: Db): boolean {
   return table !== undefined;
 }
 
-function preparedReceipt(base: PrepareBase, target: SessionRowPin, workId: string, proof: PreparedLayout): PreparedStoreReceipt {
+function layoutReceipt<A extends LayoutAction, G extends string | null>(base: LayoutBase<A>, target: SessionRowPin,
+  workId: string, proof: LayoutProof<G>): LayoutReceipt<A, G> {
   const unsigned = { ...base, target, workId, index: 0, previousReceiptDigest: null, status: "complete", proof } as const;
   return { ...unsigned, receiptDigest: releaseDigest("receipt", unsigned) };
 }
 
-/** Read back the prepare proof for this exact pin and accepted activation. */
-export function assertPreparedSessionRows(db: Db, args: Pick<PrepareStoreRequest, "target" | "hubMachineId" | "manifestDigest">,
-  activationDigest: string, prepareReceiptDigest: string): void {
-  if (!hasSessionRowReceiptTable(db)) throw new SessionRowHold("not-prepared");
-  const proof = readPreparedLayout(db);
+type LayoutStepKey = readonly [releaseId: string, action: LayoutAction, workId: string, index: 0];
+
+function readLayoutReceipt(db: Db, key: LayoutStepKey): StoredSessionRowReceipt | undefined {
+  return db.prepare(`SELECT request_digest, receipt_digest, binding_json, receipt_json FROM main.${SESSION_ROW_RECEIPTS}
+    WHERE release_id=? AND action=? AND work_id=? AND step_index=?`).get(...key) as StoredSessionRowReceipt | undefined;
+}
+
+function saveOrVerifyLayoutReceipt(db: Db, key: LayoutStepKey, binding: string,
+  receipt: LayoutReceipt<LayoutAction, string | null>, saved: StoredSessionRowReceipt | undefined): void {
+  const { requestDigest, receiptDigest } = receipt;
+  const json = releaseJson(receipt);
+  if (!saved) {
+    db.prepare(`INSERT INTO main.${SESSION_ROW_RECEIPTS}
+      (release_id, action, work_id, step_index, request_digest, receipt_digest, binding_json, receipt_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(...key, requestDigest, receiptDigest, binding, json);
+  }
+  const observed = saved ?? readLayoutReceipt(db, key);
+  if (!observed || observed.request_digest !== requestDigest || observed.binding_json !== binding ||
+      observed.receipt_digest !== receiptDigest || observed.receipt_json !== json) throw new SessionRowHold("layout-drift");
+}
+
+type LayoutBinding = Pick<PrepareStoreRequest, "target" | "hubMachineId" | "manifestDigest">;
+
+function verifyPrepareReceipt(db: Db, args: LayoutBinding, activationDigest: string, prepareReceiptDigest: string,
+  proof: LayoutProof<string>): string {
   const saved = db.prepare(`SELECT release_id, work_id, request_digest, receipt_digest, binding_json, receipt_json
     FROM main.${SESSION_ROW_RECEIPTS} WHERE action='prepare-store' AND step_index=0 AND receipt_digest=?`)
     .get(prepareReceiptDigest) as (StoredSessionRowReceipt & { release_id: string; work_id: string }) | undefined;
@@ -464,30 +517,40 @@ export function assertPreparedSessionRows(db: Db, args: Pick<PrepareStoreRequest
       action: "prepare-store", phase, activationDigest, step: { workId: saved.work_id, index: 0, previousReceiptDigest: null },
     } } as const;
     const requestDigest = releaseDigest("request", request);
-    const receipt = preparedReceipt({ version: 1, action: "prepare-store", releaseId: saved.release_id, requestDigest }, target, saved.work_id, proof);
-    if (saved.request_digest === requestDigest && receipt.receiptDigest === prepareReceiptDigest && saved.receipt_json === releaseJson(receipt)) return;
+    const receipt = layoutReceipt({ version: 1, action: "prepare-store", releaseId: saved.release_id, requestDigest }, target, saved.work_id, proof);
+    if (saved.request_digest === requestDigest && receipt.receiptDigest === prepareReceiptDigest && saved.receipt_json === releaseJson(receipt)) {
+      return saved.release_id;
+    }
   }
   throw new SessionRowHold("not-prepared");
 }
 
-/** Prepare one already-admitted worktree. The caller keeps traffic fenced. */
-export function prepareStore(db: Db, args: PrepareStoreRequest, guard: () => void): PrepareStoreResult {
+/** Read back the prepare proof for this exact pin and accepted activation. */
+export function assertPreparedSessionRows(db: Db, args: LayoutBinding, activationDigest: string, prepareReceiptDigest: string): void {
+  if (!hasSessionRowReceiptTable(db)) throw new SessionRowHold("not-prepared");
+  verifyPrepareReceipt(db, args, activationDigest, prepareReceiptDigest, readPreparedLayout(db));
+}
+
+/** Prepare one already-admitted worktree. The caller keeps traffic fenced and admits native index builds separately. */
+export function prepareStore(db: Db, args: PrepareStoreRequest, guard: () => void,
+  { lockBudgetMs = DEFAULT_PREPARE_LOCK_BUDGET_MS }: PrepareStoreOptions = {}): PrepareStoreResult {
   const { target, request: { phase, activationDigest, step }, releaseId, requestDigest, hubMachineId, manifestDigest } = args;
   const { instanceDigest: _instance, ...store } = target;
   const base = { version: 1, action: "prepare-store", releaseId, requestDigest } as const;
   const held = (code: SessionRowHoldCode): PrepareStoreResult =>
     ({ ...base, status: "held", target: store, code, lastReceiptDigest: null, feed: null });
   if (step.index !== 0 || step.previousReceiptDigest !== null) return held("step-conflict");
+  if (!Number.isSafeInteger(lockBudgetMs) || lockBudgetMs < 1) return held("resource-hold");
   try {
     return withSessionRowEffect(db, store, guard, ({ checkDeadline, recheck }) => {
+      // A running native DDL statement cannot be interrupted by this check.
+      const writeLayout = (sql: string) => { checkDeadline(); db.exec(sql); };
       const active = sessionRowsActive(db);
       const legacy = checkStartupIndex(db, LEGACY_STARTUP_INDEX);
       const sessionRows = checkStartupIndex(db, SESSION_ROWS_STARTUP_INDEX);
       const table = hasSessionRowReceiptTable(db);
-      const key = [releaseId, base.action, step.workId, step.index] as const;
-      const read = () => db.prepare(`SELECT request_digest, receipt_digest, binding_json, receipt_json FROM main.${SESSION_ROW_RECEIPTS}
-        WHERE release_id=? AND action=? AND work_id=? AND step_index=?`).get(...key) as StoredSessionRowReceipt | undefined;
-      const saved = table ? read() : undefined;
+      const key = [releaseId, base.action, step.workId, 0] as const;
+      const saved = table ? readLayoutReceipt(db, key) : undefined;
       const binding = releaseJson({ target, phase, activationDigest, hubMachineId, manifestDigest });
       if (saved && (saved.request_digest !== requestDigest || saved.binding_json !== binding)) throw new SessionRowHold("step-conflict");
       if (active !== Boolean(saved)) throw new SessionRowHold("layout-drift");
@@ -497,23 +560,58 @@ export function prepareStore(db: Db, args: PrepareStoreRequest, guard: () => voi
         if (table && db.prepare(`SELECT 1 FROM main.${SESSION_ROW_RECEIPTS} LIMIT 1`).get()) throw new SessionRowHold("layout-drift");
         auditSessionRows(db, store, checkDeadline);
         recheck();
-        if (!legacy) db.exec(`CREATE INDEX ${LEGACY_STARTUP_INDEX.definition}`);
-        if (!sessionRows) db.exec(`CREATE INDEX ${SESSION_ROWS_STARTUP_INDEX.definition}`);
-        for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(trigger.sql);
+        if (!legacy) writeLayout(`CREATE INDEX ${LEGACY_STARTUP_INDEX.definition}`);
+        if (!sessionRows) writeLayout(`CREATE INDEX ${SESSION_ROWS_STARTUP_INDEX.definition}`);
+        for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) writeLayout(trigger.sql);
+        checkDeadline();
         checkSessionRowStore(db, store);
       }
-      const receipt = preparedReceipt(base, target, step.workId, readPreparedLayout(db));
-      const { receiptDigest } = receipt;
-      const json = releaseJson(receipt);
+      const receipt = layoutReceipt(base, target, step.workId, readPreparedLayout(db));
+      if (!table) writeLayout(CREATE_SESSION_ROW_RECEIPTS);
+      checkDeadline();
+      saveOrVerifyLayoutReceipt(db, key, binding, receipt, saved);
+      return receipt;
+    }, Math.min(lockBudgetMs, MAX_PREPARE_LOCK_BUDGET_MS));
+  } catch (error) {
+    return held(sessionRowHoldCode(error));
+  }
+}
+
+/** Remove only a receipted optional group after the caller drains and fences traffic. */
+export function deactivateStore(db: Db, args: DeactivateStoreRequest, guard: () => void): DeactivateStoreResult {
+  const { target, request: { activationDigest, prepareReceiptDigest, step }, releaseId, requestDigest, hubMachineId, manifestDigest } = args;
+  const { instanceDigest: _instance, ...store } = target;
+  const base = { version: 1, action: "deactivate-store", releaseId, requestDigest } as const;
+  const held = (code: SessionRowHoldCode): DeactivateStoreResult =>
+    ({ ...base, status: "held", target: store, code, lastReceiptDigest: null, feed: null });
+  if (step.index !== 0 || step.previousReceiptDigest !== null) return held("step-conflict");
+  try {
+    return withSessionRowEffect(db, store, guard, ({ checkDeadline, recheck }) => {
+      if (!hasSessionRowReceiptTable(db)) throw new SessionRowHold("not-prepared");
+      const key = [releaseId, base.action, step.workId, 0] as const;
+      const saved = readLayoutReceipt(db, key);
+      const binding = releaseJson({ target, activationDigest, prepareReceiptDigest, hubMachineId, manifestDigest });
+      if (saved && (saved.request_digest !== requestDigest || saved.binding_json !== binding)) throw new SessionRowHold("step-conflict");
+      const triggers = sessionRowTriggers(db);
+      if (saved ? triggers.length !== 0 : !exactSessionRowGroup(triggers)) throw new SessionRowHold("layout-drift");
+      const indexes = readStartupIndexDigests(db);
+      // On replay the group is gone. Rebuild the original proof from the exact
+      // compiled group and the two indexes still present, not from receipt JSON.
+      const prepared = saved ? [...OPTIONAL_SESSION_ROW_SQL].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0) : triggers;
+      const prepareRelease = verifyPrepareReceipt(db, args, activationDigest, prepareReceiptDigest,
+        layoutProof(indexes, releaseDigest("triggers", prepared)));
+      if (releaseId === prepareRelease) throw new SessionRowHold("step-conflict");
       if (!saved) {
-        if (!table) db.exec(CREATE_SESSION_ROW_RECEIPTS);
-        db.prepare(`INSERT INTO main.${SESSION_ROW_RECEIPTS}
-          (release_id, action, work_id, step_index, request_digest, receipt_digest, binding_json, receipt_json)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(...key, requestDigest, receiptDigest, binding, json);
+        recheck();
+        for (const { name } of GENERATED_SESSION_ROW_TRIGGERS) {
+          checkDeadline();
+          db.exec(`DROP TRIGGER main.${name}`);
+        }
+        if (sessionRowTriggers(db).length !== 0) throw new SessionRowHold("layout-drift");
       }
-      const observed = saved ?? read();
-      if (!observed || observed.request_digest !== requestDigest || observed.binding_json !== binding ||
-          observed.receipt_digest !== receiptDigest || observed.receipt_json !== json) throw new SessionRowHold("layout-drift");
+      const proof = layoutProof(saved ? indexes : readStartupIndexDigests(db), null);
+      const receipt = layoutReceipt(base, target, step.workId, proof);
+      saveOrVerifyLayoutReceipt(db, key, binding, receipt, saved);
       return receipt;
     });
   } catch (error) {

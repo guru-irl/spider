@@ -80,6 +80,17 @@ it("normalizes a persisted one-byte target before any receipt and saves it with 
   expect(loadPeerState(db, machine, ceiling).targetBytes).toBe(65_536);
 });
 
+it.each(["invalid", null, false, {}, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+  "uses the configured default for an invalid saved batch target %#", saved => {
+    const db = fixture();
+    const pending = { id: "batch-1", key: "global", after: 12, targetBytes: 1, batch: null, exported: null };
+    db.raw.transaction(() => writeLocal(db, "sync-peer", machine, { failures: 2, pulled: true, targetBytes: saved, pending: { "push:global": pending } })).immediate();
+    const state = loadPeerState(db, machine, ceiling);
+    expect(state.targetBytes).toBe(ceiling);
+    expect(state.pending["push:global"]).toEqual(pending);
+  },
+);
+
 it("keeps repeated slow receipts and missing timing above the floor", () => {
   const db = fixture();
   db.raw.transaction(() => writeLocal(db, "sync-peer", machine, { failures: 0, pulled: false, targetBytes: 1, pending: {} })).immediate();

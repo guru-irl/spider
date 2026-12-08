@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdtempSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { onTestFinished } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import type { Db } from "@spider/db-core";
@@ -57,7 +57,7 @@ export function legacyLedgerFixture(format: 1 | 2, stores: { project: BackfillPi
     { prepare: [report] }, { commit: true },
   ];
 
-  const root = mkdtempSync(join(realPrivateParent(project), "evidence-"));
+  const root = mkdtempSync(join(dirname(project.raw.name), "evidence-"));
   let next = 0;
   function publish(records: readonly unknown[], fragment = "", entryId = "00000000-0000-4000-8000-000000000099") {
     const file = join(root, `fixture-${++next}.jsonl`);
@@ -69,5 +69,3 @@ export function legacyLedgerFixture(format: 1 | 2, stores: { project: BackfillPi
   }
   return { project, repo, header, committed, report, laterReport, publish };
 }
-
-function realPrivateParent(db: Db): string { return join(db.raw.name, ".."); }

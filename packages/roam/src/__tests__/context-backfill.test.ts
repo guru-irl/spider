@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,11 +11,10 @@ import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 import { withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import { conversationHits, readAround } from "../../../context/src/conversations/search";
 import { legacyFeedCases, legacySession, preBackfillConversations, siblingSession } from "../../../db-core/src/__tests__/fixtures/pre-backfill-conversations";
-import { applyBackfillConversationPage, applyContextBackfill, backfillLayoutInactive, inspectBackfill, planContextBackfill,
-  type BackfillApproval, type BackfillBasis,
+import { applyBackfillConversationPage, applyContextBackfill, backfillLayoutInactive, backupBackfill, inspectBackfill, planContextBackfill,
+  type BackfillApproval, type BackfillBackupArgs, type BackfillBasis,
   type BackfillDeparture, type BackfillDigest, type BackfillInspection, type BackfillInspectionArgs,
   type BackfillInspectionResult, type BackfillPorts, type BackfillPin, type BackfillSessionScope } from "../context-backfill";
-import * as backfill from "../context-backfill";
 import type { RelocateHome, RelocateId, SessionId } from "../relocate/types";
 import { legacyLedgerFixture, legacyReport, messageFingerprint, reportFingerprints, sessionFingerprint } from "./fixtures/backfill-ledger";
 import vectors from "./fixtures/context-backfill-v1.json";
@@ -90,7 +89,6 @@ function fixture(fixedVector = false) {
   const homes: RelocateHome[] = [];
   const departures = new Map<RelocateId, BackfillDeparture>();
   const argsSent: BackfillInspectionArgs[] = [];
-  const undo1 = new Map<string, { header: { format: 1 }; record: { session_id: string; number: number; answer_json: string } }>();
 
   function addHome(scope: BackfillSessionScope, { separate = false, content = false } = {}) {
     let repo = { source: hubRepo, target: boxRepo }, worktree = { source: hubWorktree, target: boxWorktree };
@@ -108,7 +106,7 @@ function fixture(fixedVector = false) {
       const projectionDigest = fixedVector && isRepo ? approvedInspect.request.basis.sourceCut.projectionDigest
         : withStore(binding.source, true, db => sourceProjection(db, scope, isRepo));
       return { target: binding.target, sourceCut: { source: binding.source, through, projectionDigest },
-        undo: isRepo && scope === primary ? approvedInspect.request.undo : null };
+        undos: fixedVector && isRepo && scope === primary ? [approvedInspect.request.undo!] : [] };
     }
     const contentCut = { source: repo.source, through, projectionDigest: withStore(repo.source, true, db => digest(db.prepare("SELECT id AS ordinal, chunk FROM content ORDER BY id").all())) };
     departures.set(scope.home.moveId!, { scope, repo: pair(repo, true), worktree: pair(worktree, false),
@@ -134,32 +132,25 @@ function fixture(fixedVector = false) {
     },
     async inspect(args) {
       argsSent.push(args);
+      if (fixedVector && args.request.page.family === "conversation")
+        return { ...approvedReply, releaseId: args.releaseId, requestDigest: args.requestDigest };
       const requested = { ...args.target, instanceDigest: boxRepo.instanceDigest };
       const pin = pins.get(store(requested))!;
       return withStore(requested, true, db => {
         db.exec("BEGIN");
         try {
-          return inspectBackfill(args, { pin, db, readProof(request): Omit<BackfillInspection, "feed"> {
-            const { basis, page, undo } = request;
-            if (fixedVector && page.family === "conversation") return approvedReply.proof;
+          return inspectBackfill(args, { pin, db, readProof(request) {
+            const { basis, page } = request;
             const items = rows(db, page.family, basis.scope).map(row => ({ keyDigest: digest(row.ordinal),
               ordinal: Number(row.ordinal), rowFingerprint: digest(row), state: "present" as const, evidence: "sql" as const }));
-            // This is an injected legacy proof, not the ledger parser. Format 1's
-            // header cannot vouch for a session; require the scoped record and SQL row.
-            const ledger = undo?.format === 1 ? undo1.get(undo.entryId) : undefined;
-            const record = ledger?.record;
-            const proved = undo?.format === 2 || (ledger?.header.format === 1 && basis.scope.kind === "session" &&
-              record?.session_id === basis.scope.home.sessionId && undo?.sha256 === digest(ledger) &&
-              db.prepare("SELECT answer_json FROM decisions WHERE session_id=? AND number=?").get(record.session_id, record.number)?.answer_json === record.answer_json);
             return { departureProofDigest: basis.scope.kind === "session" ? departures.get(basis.scope.home.moveId!)!.scope.departureDigest : basis.scope.homesDigest,
-              schemaDigest: digest("inactive fixture schema"), projectionDigest: digest(items),
-              nextAfter: null, items, undo: undo !== null && proved ? { ...undo, through: 1, tail: "sql-proved" } : null };
+              schemaDigest: digest("inactive fixture schema"), projectionDigest: digest(items), nextAfter: null, items };
           } });
         } finally { db.exec("ROLLBACK"); }
       });
     },
   };
-  return { approval, ports, homes, departures, argsSent, pins, store, addHome, undo1,
+  return { approval, ports, homes, departures, argsSent, pins, store, addHome,
     plan: () => planContextBackfill(approval, ports, 16),
     write(pin: BackfillPin, sql: string, value: string) { return withStore(pin, false, db => db.prepare(sql).run(value)); },
     exec(pin: BackfillPin, sql: string) { withStore(pin, false, db => db.exec(sql)); },
@@ -311,7 +302,7 @@ function realFeedFixture(divergence: Parameters<typeof preBackfillConversations>
   const conversationRows = (db: typeof hub) => db.prepare(`SELECT id,seq,row_key,session_id,text FROM conversation_messages
     WHERE session_id=? ORDER BY seq`).all(legacySession);
   const readSource = () => ({ conversation: conversationFeedHead(hub, legacySession), rows: conversationRows(hub) });
-  departure.repo = { ...departure.repo, sourceCut: { ...departure.repo.sourceCut, projectionDigest: digest(readSource()) }, undo: null };
+  departure.repo = { ...departure.repo, sourceCut: { ...departure.repo.sourceCut, projectionDigest: digest(readSource()) }, undos: [] };
   const inspect = f.ports.inspect, readSourceCut = f.ports.readSourceCut;
   f.ports.readSourceCut = async basis => {
     if (basis.sourceCut.source.storeKey !== hubRepo.storeKey) return readSourceCut(basis);
@@ -326,7 +317,7 @@ function realFeedFixture(divergence: Parameters<typeof preBackfillConversations>
     try {
       return db.raw.transaction(() => inspectBackfill(args, { pin: boxRepo, db, readProof() {
         return { departureProofDigest: departure.scope.departureDigest, schemaDigest: digest("fixture repo schema"),
-          projectionDigest: digest(conversationRows(db)), items: [], nextAfter: null, undo: null };
+          projectionDigest: digest(conversationRows(db)), items: [], nextAfter: null };
       } })).deferred();
     } finally { db.close(); }
   };
@@ -387,24 +378,45 @@ function conversationBatch(divergence: Parameters<typeof preBackfillConversation
   const catalog = createReplica("global", boxRepo.machineId);
   onTestFinished(() => catalog.close());
   catalog.db.pragma("busy_timeout = 0");
-  const work = { target: boxRepo, basis: { scope: primary, sourceCut: f.departure.repo.sourceCut },
+  const planDigest = digest("accepted fixture plan");
+  const work = { releaseId, manifestDigest, planDigest, backupReceiptDigest: digest("no backup"), target: boxRepo, basis: { scope: primary, sourceCut: f.departure.repo.sourceCut },
     feed: { sourceStream: f.next.sourceStream, generation: f.next.generation, cursor: 3, head: 8, collision: null },
     frame: { family: "conversation" as const, generation: f.next.generation, page: f.page(f.next, 3) } };
   const writes: BackfillPin[] = [];
+  const directory = realpathSync(mkdtempSync(join(catalog.root, "backups-")));
+  let authority: "current" | "stale" = "current";
+  let pin = boxRepo;
   const store = {
-    catalog: catalog.db,
+    catalog: catalog.db, backup: { directory, maxBytes: 4 * 1024 * 1024, minFreeBytes: 0 },
+    checkCurrent: () => authority === "current" ? null : { status: "held" as const, code: "authority-stale" as const },
+    openReadOnly: () => ({ pin, db: openDbReadOnly(f.owner.raw.name, { busyTimeoutMs: 0 })! }),
     withVerifiedWrite<T>(candidate: { target: BackfillPin }, run: (db: Db) => T): T {
       writes.push(candidate.target);
       expect(candidate.target).toEqual(boxRepo);
       return run(f.owner);
     },
   };
+  const request = { action: "backup-backfill" as const, basis: work.basis, planDigest,
+    step: { workId: uuid(123), index: 0, previousReceiptDigest: null } };
+  const base = { version: 1 as const, hubMachineId, manifestDigest, releaseId, target: boxRepo, request };
+  const canonical = JSON.stringify(base, (_key, value) => value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  const args: BackfillBackupArgs = { ...base, requestDigest: createHash("sha256")
+    .update("spider/roam/release-p/v1/request\n").update(canonical).digest("hex") as BackfillDigest };
   const submit = (candidate = work) => applyBackfillConversationPage(candidate, store);
-  return { ...f, catalog, work, writes, store, submit };
+  const resume = (backupReceiptDigest: BackfillDigest, change: Partial<typeof work> = {}) => submit({ ...work, ...change, backupReceiptDigest });
+  return { ...f, catalog, work, writes, store, submit, directory, args, prepare: () => backupBackfill(args, store), resume,
+    revoke: () => { authority = "stale"; }, replace: () => { pin = { ...boxRepo, instanceDigest: digest("other fixture instance") }; } };
+}
+
+async function readyConversationBatch(divergence: Parameters<typeof preBackfillConversations>[0] = null) {
+  const f = conversationBatch(divergence);
+  f.work.backupReceiptDigest = (await madeBackup(f)).receiptDigest;
+  return f;
 }
 
 it("sends only the uncovered session page through the ordinary receiver", async () => {
-  const f = conversationBatch(), prior = await f.plan();
+  const f = await readyConversationBatch(), prior = await f.plan();
   if (prior.status !== "planned") throw new Error(`Fixture did not plan before the next page: ${prior.code}`);
   expect(f.submit()).toEqual({ status: "received", position: { cursor: 8, head: 8, collision: null } });
   expect(f.writes).toEqual([boxRepo]);
@@ -421,16 +433,16 @@ it("sends only the uncovered session page through the ordinary receiver", async 
   expect(f.snapshot()).toEqual(before);
 });
 
-it("observes an intervening ordinary commit instead of submitting that page again", () => {
-  const f = conversationBatch();
+it("observes an intervening ordinary commit instead of submitting that page again", async () => {
+  const f = await readyConversationBatch();
   f.receive(f.next);
   const before = f.snapshot();
   expect(f.submit()).toEqual({ status: "held", code: "cut-changed" });
   expect(f.snapshot()).toEqual(before);
 });
 
-it.each(["ordinary feed", "backfill"])("keeps the same collision boundary when %s first sees an uncovered page", first => {
-  const f = conversationBatch("row-key");
+it.each(["ordinary feed", "backfill"])("keeps the same collision boundary when %s first sees an uncovered page", async first => {
+  const f = await readyConversationBatch("row-key");
   const before = f.snapshot();
   if (first === "ordinary feed") f.receive(f.next);
   const hold = { status: "held", code: "feed-collision", feed: { sessionId: legacySession, cursor: 3, collisionSeq: 7 } };
@@ -465,8 +477,8 @@ it.each(["replay", "skip", "different generation", "sibling row", "over-cap row"
   expect(f.snapshot()).toEqual(before);
 });
 
-it("uses the same writer fence as the normal conversation receiver", () => {
-  const f = conversationBatch(), before = f.snapshot();
+it("uses the same writer fence as the normal conversation receiver", async () => {
+  const f = await readyConversationBatch(), before = f.snapshot();
   const ordinaryCatalog = openDb(join(f.catalog.root, "store.db"), { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0 });
   try {
     withStoreLinkFence(ordinaryCatalog, () => {
@@ -493,24 +505,6 @@ it("reports a historical candidate absent from the runtime roster without using 
   const result = await planContextBackfill({ ...f.approval, historicalCandidates: [absent] }, f.ports, 16);
   expect(result).toEqual({ ...baseline, unprovedCandidates: [absent] });
   expect(f.argsSent.every(args => args.request.basis.scope.kind !== "session" || args.request.basis.scope.home.sessionId !== absent)).toBe(true);
-  expect(f.snapshot()).toEqual(before);
-});
-
-it("accepts format 1 fixture evidence only when its record proves the session and real SQL row", async () => {
-  const f = fixture(), id = primary.home.moveId!, before = f.snapshot();
-  const entryId = uuid(99);
-  const ledger = { header: { format: 1 as const }, record: { session_id: winner.session_id,
-    number: winner.number, answer_json: winner.answer_json! } };
-  const undo = { entryId, format: 1 as const, sha256: digest(ledger) };
-  f.undo1.set(entryId, ledger);
-  const departure = f.departures.get(id)!;
-  f.departures.set(id, { ...departure, repo: { ...departure.repo, undo: null }, worktree: { ...departure.worktree, undo } });
-  expect(await f.plan()).toMatchObject({ status: "planned" });
-  expect(f.argsSent.find(args => args.request.page.family === "decisions")?.request.undo).toEqual(undo);
-  const misbound = { ...ledger, record: { ...ledger.record, session_id: "other-history" } };
-  f.undo1.set(entryId, misbound);
-  f.departures.set(id, { ...departure, repo: { ...departure.repo, undo: null }, worktree: { ...departure.worktree, undo: { ...undo, sha256: digest(misbound) } } });
-  expect(await f.plan()).toEqual({ status: "held", code: "undo-unverified" });
   expect(f.snapshot()).toEqual(before);
 });
 
@@ -541,7 +535,7 @@ const ledgerStores = { project: boxWorktree, repo: boxRepo };
 const undoHold = { status: "held", code: "undo-unverified", feed: null, lastReceiptDigest: null };
 
 function inspectLedger(fixture: SyntheticLedger, artifact: ReturnType<SyntheticLedger["publish"]>, options: {
-  family?: "status_reports" | "conversation"; after?: number | null; limit?: number;
+  family?: BackfillInspectionArgs["request"]["page"]["family"]; after?: number | null; limit?: number;
   args?: Partial<BackfillInspectionArgs>; ref?: BackfillInspectionArgs["request"]["undo"];
   entries?: readonly typeof artifact.entry[];
 } = {}) {
@@ -557,7 +551,7 @@ function inspectLedger(fixture: SyntheticLedger, artifact: ReturnType<SyntheticL
   try {
     const store = { pin, db, undoEvidence: { manifestDigest, entries: options.entries ?? [artifact.entry] }, readProof() {
       return { departureProofDigest: primary.departureDigest, schemaDigest: digest("unproved synthetic schema"),
-        projectionDigest: digest("synthetic read cut"), items: [], nextAfter: null, undo: null };
+        projectionDigest: digest("synthetic read cut"), items: [], nextAfter: null };
     } };
     return db.raw.transaction(() => inspectBackfill(args, store)).deferred();
   } finally { db.close(); }
@@ -581,6 +575,28 @@ it.each([1, 2] as const)("proves format %i from a private ledger and actual scop
   expect(JSON.stringify(first)).not.toMatch(/report_json|synthetic\/|heading|markup/);
 });
 
+it("plans both approved ledgers through separate requests and holds if either becomes unavailable", async () => {
+  const history = legacyLedgerFixture(1, ledgerStores), f = fixture(), id = primary.home.moveId!;
+  const first = history.publish([history.header, ...history.committed]);
+  const second = history.publish([history.header, { prepare: [history.laterReport] }, { commit: true }, { done: true }], "", uuid(101));
+  const entries = [first.entry, second.entry], previous = f.departures.get(id)!;
+  f.departures.set(id, { ...previous, worktree: { ...previous.worktree, undos: [second.undo, first.undo] } });
+  const ordinary = f.ports.inspect;
+  f.ports.inspect = async args => {
+    if (args.target.storeKey !== boxWorktree.storeKey) return ordinary(args);
+    f.argsSent.push(args);
+    return inspectLedger(history, first, { args, entries });
+  };
+  const before = f.snapshot(), plan = await f.plan();
+  expect(plan).toMatchObject({ status: "planned" });
+  const status = f.argsSent.filter(args => args.request.page.family === "status_reports");
+  expect(status.map(args => args.request.undo)).toEqual([first.undo, second.undo]);
+  expect(status.every(args => args.target.instanceDigest === boxWorktree.instanceDigest)).toBe(true);
+  expect(f.snapshot()).toEqual(before);
+  unlinkSync(second.file);
+  expect(await f.plan()).toEqual({ status: "held", code: "undo-unverified" });
+});
+
 it("uses actual stable conversation keys and returns no sibling ledger proof", () => {
   const f = legacyLedgerFixture(1, ledgerStores), artifact = f.publish([f.header, ...f.committed]);
   const result = inspectLedger(f, artifact, { family: "conversation" });
@@ -593,7 +609,7 @@ it("uses actual stable conversation keys and returns no sibling ledger proof", (
   expect(inspectLedger(f, artifact, { family: "conversation" })).toMatchObject(undoHold);
 });
 
-it.each(["wrong hash", "unknown entry", "wrong manifest", "wrong instance", "unavailable file", "unsafe mode", "symlink"])(
+it.each(["wrong hash", "unknown entry", "omitted reference", "wrong manifest", "wrong instance", "unavailable file", "unsafe mode", "symlink"])(
   "holds %s without relying on the supplied ledger reference", kind => {
     const f = legacyLedgerFixture(2, ledgerStores), artifact = f.publish([f.header, ...f.committed, { done: true }]);
     const options: Parameters<typeof inspectLedger>[2] = {};
@@ -603,6 +619,7 @@ it.each(["wrong hash", "unknown entry", "wrong manifest", "wrong instance", "una
         options.entries = [{ ...artifact.entry, sha256: options.ref.sha256 }]; // Approved hash must still match actual bytes.
         break;
       case "unknown entry": options.entries = []; break;
+      case "omitted reference": options.ref = null; break;
       case "wrong manifest": options.args = { manifestDigest: digest("unapproved evidence manifest") }; break;
       case "wrong instance": options.entries = [{ ...artifact.entry, stores: { ...ledgerStores,
         project: { ...boxWorktree, instanceDigest: digest("different store inode") } } }]; break;
@@ -665,28 +682,9 @@ it("holds ordinary schema drift without adding or inspecting generated keys as i
   expect(inspectLedger(f, artifact)).toMatchObject({ status: "held", code: "layout-drift" });
 });
 
-function backupFixture() {
-  const f = conversationBatch();
-  const directory = realpathSync(mkdtempSync(join(f.catalog.root, "backups-")));
-  const planDigest = digest("accepted fixture plan");
-  const binding = { ...f.work, releaseId, manifestDigest, planDigest };
-  const request = { action: "backup-backfill" as const, basis: f.work.basis, planDigest,
-    step: { workId: uuid(123), index: 0, previousReceiptDigest: null } };
-  const args = { version: 1 as const, hubMachineId, manifestDigest, releaseId, target: boxRepo, request, requestDigest: digest(request) };
-  let authority: "current" | "stale" = "current";
-  let pin = boxRepo;
-  const store = { ...f.store, backup: { directory, maxBytes: 4 * 1024 * 1024, minFreeBytes: 0 },
-    checkCurrent: () => authority === "current" ? null : { status: "held" as const, code: "authority-stale" as const },
-    openReadOnly: () => ({ pin, db: openDbReadOnly(f.owner.raw.name, { busyTimeoutMs: 0 })! }) };
-  const prepare = () => backfill.backupBackfill?.(args, store);
-  const resume = (backupReceiptDigest: BackfillDigest, change: Partial<typeof binding> = {}) =>
-    applyBackfillConversationPage({ ...binding, ...change, backupReceiptDigest }, store);
-  return { ...f, store, directory, binding, args, prepare, resume,
-    revoke: () => { authority = "stale"; }, replace: () => { pin = { ...boxRepo, instanceDigest: digest("other fixture instance") }; } };
-}
-
-async function madeBackup(f: ReturnType<typeof backupFixture>) {
+async function madeBackup(f: ReturnType<typeof conversationBatch>) {
   const receipt = await f.prepare();
+  expect(receipt.status, receipt.status === "held" ? `Fixture backup held: ${receipt.code}` : undefined).toBe("complete");
   expect(receipt).toMatchObject({ version: 1, action: "backup-backfill", status: "complete", target: boxRepo,
     releaseId, workId: f.args.request.step.workId, requestDigest: f.args.requestDigest, index: 0, previousReceiptDigest: null,
     receiptDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
@@ -695,7 +693,7 @@ async function madeBackup(f: ReturnType<typeof backupFixture>) {
 }
 
 it("backs up committed WAL rows with SQLite and reuses a verified receipt after losing the reply", async () => {
-  const f = backupFixture(), before = f.snapshot();
+  const f = conversationBatch(), before = f.snapshot();
   expect(lstatSync(f.owner.raw.name + "-wal").size).toBeGreaterThan(32);
   const receipt = await madeBackup(f);
   const [dir] = readdirSync(f.directory);
@@ -714,6 +712,7 @@ it("backs up committed WAL rows with SQLite and reuses a verified receipt after 
   } finally { copy.close(); }
   expect(await f.prepare()).toEqual(receipt);
   expect(readdirSync(f.directory)).toEqual([dir]);
+  expect(readdirSync(join(f.directory, dir)).sort()).toEqual(["snapshot.db", "verified.json"]);
   expect(JSON.stringify(receipt)).not.toContain(f.directory);
   expect(f.writes).toEqual([]);
   expect(f.snapshot()).toEqual(before);
@@ -721,7 +720,7 @@ it("backs up committed WAL rows with SQLite and reuses a verified receipt after 
 });
 
 it("refuses a restore without a private backup before the writer opens", () => {
-  const f = backupFixture(), before = f.snapshot();
+  const f = conversationBatch(), before = f.snapshot();
   expect(f.resume(digest("not a backup receipt"))).toEqual({ status: "held", code: "backup-unverified" });
   expect(f.writes).toEqual([]);
   expect(f.snapshot()).toEqual(before);
@@ -729,9 +728,9 @@ it("refuses a restore without a private backup before the writer opens", () => {
 
 it.each(["missing receipt", "changed bytes", "wrong instance", "other plan", "other cut", "changed authority", "installed trigger"])(
   "rechecks %s on resume before the writer opens", async kind => {
-    const f = backupFixture(), saved = await madeBackup(f);
+    const f = conversationBatch(), saved = await madeBackup(f);
     const dir = join(f.directory, readdirSync(f.directory)[0]);
-    let work: Partial<typeof f.binding> = {};
+    let work: Partial<typeof f.work> = {};
     let code = "backup-unverified";
     switch (kind) {
       case "missing receipt": unlinkSync(join(dir, "verified.json")); break;
@@ -755,7 +754,7 @@ it.each(["missing receipt", "changed bytes", "wrong instance", "other plan", "ot
   });
 
 it("does not publish a backup if the approved size limit cannot fit the SQLite snapshot", async () => {
-  const f = backupFixture();
+  const f = conversationBatch();
   f.store.backup.maxBytes = 1;
   expect(await f.prepare()).toMatchObject({ status: "held", code: "limit-exceeded" });
   expect(readdirSync(f.directory)).toEqual([]);

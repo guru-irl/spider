@@ -12,7 +12,7 @@ import { isMachineId } from "./machine-id";
 import { parseMoveId } from "./relocate/journal";
 
 export const SESSION_ROW_RELEASE_KIND = "session-row-release";
-export const SESSION_ROW_RELEASE_CONTROL_BYTES = 512 * 1024;
+export const SESSION_ROW_RELEASE_CONTROL_BYTES: number = 512 * 1024;
 const PAGE_ROWS = 256;
 const FRAME_BYTES = 256 * 1024;
 const RECORD_BYTES = 128 * 1024;

@@ -13,10 +13,12 @@ import { legacyFeedCases, legacySession, preBackfillConversations, siblingSessio
 import { applyBackfillContentBatch, applyBackfillConversationPage, applyContextBackfill, backfillLayoutInactive, backupBackfill,
   applyBackfillStatusBatch, inspectBackfill, planBackfillContent, planBackfillStatus, planContextBackfill,
   readBackfillContentSource, readBackfillStatusSource,
+  readBackfillMembershipSource, planBackfillDecisions, planBackfillPullRequests, backupBackfillDecisionArchive,
+  archiveBackfillDecisions, verifyBackfillDecisionArchives, applyBackfillDecisionBatch, applyBackfillPullRequestBatch,
   type BackfillApproval, type BackfillBackupArgs, type BackfillBasis, type BackfillContentAdmission, type BackfillContentBatch,
   type BackfillDeparture, type BackfillDigest, type BackfillInspection, type BackfillInspectionArgs,
   type BackfillInspectionResult, type BackfillPorts, type BackfillPin, type BackfillSessionScope,
-  type BackfillStatusRow } from "../context-backfill";
+  type BackfillStatusRow, type BackfillPrAbsence } from "../context-backfill";
 import type { RelocateHome, RelocateId, SessionId } from "../relocate/types";
 import { legacyLedgerFixture, legacyReport, messageFingerprint, reportFingerprints, sessionFingerprint } from "./fixtures/backfill-ledger";
 import vectors from "./fixtures/context-backfill-v1.json";
@@ -37,6 +39,40 @@ const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0
 const digest = (value: unknown): BackfillDigest => createHash("sha256").update(JSON.stringify(value)).digest("hex") as BackfillDigest;
 const selectStatus = `SELECT session_id,version,report_json,created_at FROM status_reports
   WHERE session_id=? ORDER BY version`;
+const decisionColumns = `session_id,number,title,why,question,options_json,recommended_json,multi_select,waiting,state,
+  revision,seen_revision,answer_json,note,withdraw_reason,created_at,updated_at,answer_seq,answered_at,delivered_at`;
+const selectDecisions = `SELECT ${decisionColumns} FROM decisions WHERE session_id=? ORDER BY number`;
+const prColumns = "session_id,key,url,generation";
+const selectPrs = `SELECT ${prColumns} FROM status_pull_requests WHERE session_id=? ORDER BY key`;
+const selectPrCaches = `SELECT ${prColumns},title,state,last_attempt,rate_limited FROM status_pull_requests WHERE session_id=? ORDER BY key`;
+const decisions = (db: Db) => db.prepare(selectDecisions).all(primary.home.sessionId) as ReturnType<typeof decisionRow>[];
+const prs = (db: Db) => db.prepare(selectPrs).all(primary.home.sessionId) as ReturnType<typeof prRow>[];
+
+function decisionRow(number: number, choice: "A" | "B", seen_revision = 4, delivered_at: number | null = 9, answer_seq = number) {
+  return { session_id: primary.home.sessionId, number, title: `Fixture decision ${number}`, why: "Choose how to proceed",
+    question: "Which option should we use?", options_json: '[{"label":"A","effect":"Use the first option"},{"label":"B","effect":"Use the second option"}]',
+    recommended_json: null, multi_select: 0 as const, waiting: 0 as const, state: "answered" as const,
+    revision: 4, seen_revision, answer_json: choice === "A" ? displaced.answer_json : winner.answer_json, note: null,
+    withdraw_reason: null, created_at: 1, updated_at: 3, answer_seq, answered_at: 3, delivered_at };
+}
+function putDecision(db: Db, row: ReturnType<typeof decisionRow>): void {
+  db.prepare(`INSERT INTO decisions (${decisionColumns}) VALUES (${Object.keys(row).map(() => "?").join(",")})`).run(...Object.values(row));
+}
+function prRow(number: number, generation = `synthetic-generation-${number}`, session_id = primary.home.sessionId) {
+  return { session_id, key: `github:example/widgets/${number}`, url: `https://github.com/example/widgets/pull/${number}`, generation };
+}
+function putPr(db: Db, row: ReturnType<typeof prRow>, title: string | null = null): void {
+  db.prepare(`INSERT INTO status_pull_requests (${prColumns},title,state,last_attempt,rate_limited) VALUES (?,?,?,?,?,?,?,?)`)
+    .run(row.session_id, row.key, row.url, row.generation, title, title === null ? null : "open", title === null ? null : 45, title === null ? 0 : 1);
+}
+function recordPrRemoval(db: Db, row: ReturnType<typeof prRow>): void {
+  db.prepare(`INSERT INTO roam_versions (entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted)
+    VALUES ('status_pull_requests',?,'00000000000000000000000000000002',1,0,?,?,1)`)
+    .run(`${row.session_id}/${row.key}`, boxWorktree.machineId, boxWorktree.streamId);
+}
+const legacyDecision = (row: ReturnType<typeof decisionRow>) => ["decisions", [row.session_id, row.number], digest(Object.values(row))];
+const legacyPr = (row: ReturnType<typeof prRow>) => ["status_pull_requests", [row.session_id, row.key],
+  digest([row.session_id, row.key, row.url, row.generation, null, null, null, 0])];
 
 function seedContent(db: Db, { source, path = null, hash = null, heading = null, chunk, code = 0, created = 11 }: {
   source: string; path?: string | null; hash?: string | null; heading?: string | null; chunk: string; code?: 0 | 1; created?: number;
@@ -70,9 +106,7 @@ function fixture(fixedVector = false) {
           VALUES (?,4,?,'synthetic-key','2000-01-01T00:00:00.000Z','synthetic-entry',0,'user')`)
           .run(primary.home.sessionId, "Synthetic source conversation");
       } else {
-        db.prepare(`INSERT INTO decisions (session_id,number,answer_json,title,why,question,options_json,created_at,updated_at)
-          VALUES (?,?,?,'Fixture','Fixture','Choose one','[]',1,1)`).run(winner.session_id, winner.number,
-          pin.machineId === hubMachineId ? displaced.answer_json : winner.answer_json);
+        putDecision(db, decisionRow(1, pin.machineId === hubMachineId ? "A" : "B"));
         if (pin.machineId === hubMachineId) seedContent(db, { source: "fixture-label", chunk: "Synthetic chunk" });
       }
     })();
@@ -96,8 +130,9 @@ function fixture(fixedVector = false) {
     return [];
   }
   function sourceProjection(db: DatabaseSync, scope: BackfillBasis["scope"], repo: boolean) {
-    return digest([scope, rows(db, repo ? "conversation" : "decisions", scope),
-      ...(scope.kind === "session" && !repo ? [db.prepare(selectStatus).all(scope.home.sessionId)] : [])]);
+    return scope.kind === "session" && !repo ? digest([scope, db.prepare(selectStatus).all(scope.home.sessionId),
+      db.prepare(selectDecisions).all(scope.home.sessionId), db.prepare(selectPrs).all(scope.home.sessionId)])
+      : digest([scope, rows(db, "conversation", scope)]);
   }
   const homes: RelocateHome[] = [];
   const departures = new Map<RelocateId, BackfillDeparture>();
@@ -148,7 +183,11 @@ function fixture(fixedVector = false) {
           : null;
         const statusReports = !repo && basis.scope.kind === "session"
           ? db.prepare(selectStatus).all(basis.scope.home.sessionId) as unknown as readonly BackfillStatusRow[] : undefined;
-        return { status: "observed", conversation, statusReports, cut: { source, through,
+        const membership = !repo && basis.scope.kind === "session" ? {
+          decisions: db.prepare(selectDecisions).all(basis.scope.home.sessionId) as ReturnType<typeof decisionRow>[],
+          pullRequests: db.prepare(selectPrs).all(basis.scope.home.sessionId) as ReturnType<typeof prRow>[],
+        } : undefined;
+        return { status: "observed", conversation, statusReports, membership, cut: { source, through,
           projectionDigest: fixedVector && basis.scope.kind === "session" && source.storeKey === hubRepo.storeKey
             ? approvedInspect.request.basis.sourceCut.projectionDigest : sourceProjection(db, basis.scope, repo) } };
       });
@@ -657,7 +696,8 @@ const ledgerStores = { project: boxWorktree, repo: boxRepo };
 const undoHold = { status: "held", code: "undo-unverified", feed: null, lastReceiptDigest: null };
 
 function inspectLedger(fixture: SyntheticLedger, artifact: ReturnType<SyntheticLedger["publish"]>, options: {
-  family?: BackfillInspectionArgs["request"]["page"]["family"]; after?: number | null; limit?: number;
+  family?: BackfillInspectionArgs["request"]["page"]["family"]; after?: number | string | null; limit?: number;
+  prAbsence?: BackfillPrAbsence;
   args?: Partial<BackfillInspectionArgs>; ref?: BackfillInspectionArgs["request"]["undo"];
   entries?: readonly typeof artifact.entry[];
   contentApproval?: BackfillContentAdmission;
@@ -672,7 +712,7 @@ function inspectLedger(fixture: SyntheticLedger, artifact: ReturnType<SyntheticL
     ...options.args };
   const db = openDbReadOnly((repo ? fixture.repo : fixture.project).raw.name, { busyTimeoutMs: 0 })!;
   try {
-    const store = { pin, db, contentApproval: options.contentApproval,
+    const store = { pin, db, contentApproval: options.contentApproval, prAbsence: options.prAbsence,
       undoEvidence: { manifestDigest, entries: options.entries ?? [artifact.entry] }, readProof() {
       return { departureProofDigest: primary.departureDigest, schemaDigest: digest("unproved synthetic schema"),
         projectionDigest: digest("synthetic read cut"), items: [], nextAfter: null };
@@ -1293,6 +1333,244 @@ it("does not fill a status ordinal deleted after the dry run", async () => {
   deleteProof(f.owner, 2);
   expect(apply()).toEqual({ status: "held", code: "cut-changed" });
   expect(statusRows(f.owner)).toEqual([local]);
+});
+
+function membershipFixture({ local = [decisionRow(1, "B", 7)], extra = [], hubPrs = [], ownerPrs = [], ledger = [],
+  absent = [], removed = [], deliveries = [] }: {
+  local?: ReturnType<typeof decisionRow>[]; extra?: ReturnType<typeof decisionRow>[];
+  hubPrs?: ReturnType<typeof prRow>[]; ownerPrs?: ReturnType<typeof prRow>[]; ledger?: readonly unknown[];
+  absent?: ReturnType<typeof prRow>[]; removed?: ReturnType<typeof prRow>[];
+  deliveries?: ReturnType<typeof decisionRow>[];
+} = {}) {
+  const f = fixture(), history = legacyLedgerFixture(2, ledgerStores), id = primary.home.moveId!;
+  const hub = f.db(hubWorktree), owner = history.project;
+  for (const row of extra) putDecision(hub, row);
+  for (const row of local) putDecision(owner, row);
+  for (const row of hubPrs) putPr(hub, row, "Private hub cache");
+  for (const row of ownerPrs) putPr(owner, row, "Owner cache");
+  for (const row of removed) recordPrRemoval(owner, row);
+  // These cases reopen the durable archive and conflict rows after commit.
+  hub.pragma("synchronous=FULL");
+  owner.pragma("synchronous=FULL");
+  f.pinWorktreeCut();
+  const artifact = history.publish([history.header, ...ledger.map(record => [{ prepare: [record] }, { commit: true }]).flat(), { done: true }]);
+  const prior = f.departures.get(id)!, undos = [artifact.undo];
+  f.departures.set(id, { ...prior, worktree: { ...prior.worktree, undos }, repo: { ...prior.repo, undos } });
+  f.approval.undoEvidence = { manifestDigest, entries: [{ ...manifestUndo, ...artifact.undo }] };
+  beginConversationFeed(history.repo, { scope: primary.home.sessionId, sourceStream: hubRepo.streamId,
+    targetStream: boxRepo.streamId, generation: fixedFeed.generation, head: fixedFeed.head });
+  const basis = { scope: primary, sourceCut: prior.worktree.sourceCut };
+  const prAbsence = absent.length ? { basis, target: boxWorktree, rows: absent,
+    coverageDigest: digest("fixture complete history before any copy or removal") } : undefined;
+  const readSourceCut = f.ports.readSourceCut;
+  const deliveryProof = deliveries.map(row => ({ number: row.number, rowFingerprint: legacyDecision(row)[2] as BackfillDigest,
+    transcriptProofDigest: digest(["fixture exact transcript receipt", row.number, row.answer_json]) }));
+  f.ports.readSourceCut = async candidate => {
+    const read = await readSourceCut(candidate);
+    return read.status === "observed" && candidate.sourceCut.source.storeKey === hubWorktree.storeKey
+      ? { ...read, decisionDeliveries: deliveryProof } : read;
+  };
+  function inspect(family: BackfillInspectionArgs["request"]["page"]["family"], args?: BackfillInspectionArgs, proof = prAbsence) {
+    return inspectLedger(history, artifact, { family, prAbsence: proof, args: args ?? {
+      ...approvedInspect, target: boxWorktree, request: { action: "inspect-backfill", basis,
+        page: { family, after: null, limit: 16 }, undo: artifact.undo },
+    } });
+  }
+  f.ports.inspect = async args => {
+    f.argsSent.push(args);
+    return inspect(args.request.page.family, args);
+  };
+  function items(family: "decisions" | "status_pull_requests") {
+    const reply = inspect(family);
+    if (reply.status !== "observed") throw new Error(`Fixture inspection held: ${reply.code}`);
+    return reply.proof.items;
+  }
+  return { ...f, hub, owner, basis, items, inspect, prAbsence, deliveryProof };
+}
+
+function membershipStore(db: Db, pin: BackfillPin) {
+  const catalog = createReplica("global", pin.machineId);
+  onTestFinished(() => catalog.close());
+  return { catalog: catalog.db,
+    backup: { directory: realpathSync(mkdtempSync(join(catalog.root, "backups-"))), maxBytes: 4 * 1024 * 1024, minFreeBytes: 0 },
+    checkCurrent: () => null,
+    openReadOnly: () => ({ pin, db: openDbReadOnly(db.raw.name, { busyTimeoutMs: 0 })! }),
+    withVerifiedWrite<T>(_work: unknown, run: (handle: Db) => T): T { return run(db); },
+  };
+}
+
+async function membershipBinding(f: ReturnType<typeof membershipFixture>, onHub = false) {
+  const plan = await f.plan();
+  if (plan.status !== "planned") throw new Error(`Fixture membership plan held: ${plan.code}`);
+  const target = onHub ? hubWorktree : boxWorktree, { basis } = f;
+  const store = membershipStore(onHub ? f.hub : f.owner, target);
+  const binding = { target, basis, manifestDigest, releaseId, planDigest: plan.planDigest };
+  const body = { version: 1 as const, hubMachineId, manifestDigest, releaseId, target,
+    request: { action: "backup-backfill" as const, basis, planDigest: plan.planDigest,
+      step: { workId: uuid(onHub ? 184 : 185), index: 0, previousReceiptDigest: null } } };
+  const encoded = JSON.stringify(body, (_key, value) => value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  const args = { ...body, requestDigest: createHash("sha256").update("spider/roam/release-p/v1/request\n").update(encoded).digest("hex") as BackfillDigest };
+  if (onHub) expect(await backupBackfill(args, store)).toMatchObject({ status: "held", code: "store-changed" });
+  const saved = await (onHub ? backupBackfillDecisionArchive(args, store) : backupBackfill(args, store));
+  if (saved.status !== "complete") throw new Error(`Fixture membership backup held: ${saved.code}`);
+  return { binding: { ...binding, backupReceiptDigest: saved.receiptDigest }, plan, store };
+}
+
+function decisionBatches(f: ReturnType<typeof membershipFixture>) {
+  const before = f.items("decisions"), batch = planBackfillDecisions(primary.home.sessionId, decisions(f.hub), before, f.deliveryProof);
+  if ("status" in batch) throw new Error(`Fixture decisions held: ${batch.code}`);
+  return { before, batch };
+}
+
+it("adopts the ledger's delivered decision and archives the full displaced D1 before the owner can seed", async () => {
+  const delivered = decisionRow(2, "A", 2, 21), live = decisionRow(1, "B", 7);
+  const f = membershipFixture({ local: [live, delivered], extra: [delivered], ledger: [legacyDecision(delivered)] });
+  const { before, batch } = decisionBatches(f);
+  expect(before).toMatchObject([{ ordinal: 1, evidence: "sql" }, { ordinal: 2, evidence: "undo-2" }]);
+  const hub = await membershipBinding(f, true), box = await membershipBinding(f);
+  const work = { ...hub.binding, owner: boxWorktree, batch };
+  expect(batch.frame.rows).toEqual([]);
+  expect(await f.plan()).toEqual(hub.plan);
+  expect(JSON.stringify(hub.plan)).not.toMatch(/answer_json|Fixture decision|seen_revision/);
+  const source = hub.store.openReadOnly().db;
+  try { expect(readBackfillMembershipSource(source, hubWorktree, primary.home.sessionId)).toEqual({ decisions: [decisionRow(1, "A"), delivered], pullRequests: [] }); }
+  finally { source.close(); }
+  const journal = f.owner.prepare("SELECT entity,row_key,op FROM roam_changes ORDER BY seq").all();
+  expect(applyBackfillDecisionBatch({ ...box.binding, batch }, box.store)).toMatchObject({ status: "checked" });
+  expect(verifyBackfillDecisionArchives(work, hub.store, f.items("decisions"))).toEqual({ status: "held", code: "archive-mismatch" });
+  expect(archiveBackfillDecisions({ ...work, backupReceiptDigest: digest("unverified hub backup") }, hub.store, before))
+    .toEqual({ status: "held", code: "backup-unverified" });
+  const saved = archiveBackfillDecisions(work, hub.store, before);
+  expect(saved).toEqual({ status: "checked", archiveReceiptDigests: [expect.stringMatching(/^[0-9a-f]{64}$/)] });
+  expect(archiveBackfillDecisions({ ...work, releaseId }, hub.store, before)).toEqual(saved);
+  expect(verifyBackfillDecisionArchives(work, hub.store, f.items("decisions"))).toEqual(saved);
+  const read = hub.store.openReadOnly().db;
+  try {
+    const rows = read.prepare("SELECT archive_key,row_json,delivery_json,receipt_digest FROM roam_history_decision_archive_v1").all() as
+      { archive_key: string; row_json: string; delivery_json: string; receipt_digest: string }[];
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0].row_json)).toEqual({ ...decisionRow(1, "A"), roam_key: `${primary.home.sessionId}/1` });
+    expect(JSON.parse(rows[0].delivery_json)).toEqual({ id: "D1", answerSeq: 1, deliveredAt: 9 });
+    expect(saved).toMatchObject({ archiveReceiptDigests: [rows[0].receipt_digest] });
+    expect(f.owner.prepare("SELECT archive_key,receipt_digest FROM roam_history_decision_conflicts_v1").all()).toEqual([
+      { archive_key: rows[0].archive_key, receipt_digest: rows[0].receipt_digest },
+    ]);
+  } finally { read.close(); }
+  expect(decisions(f.hub)).toEqual([decisionRow(1, "A"), delivered]);
+  expect(decisions(f.owner)).toEqual([live, delivered]);
+  expect(f.owner.prepare("SELECT entity,row_key,op FROM roam_changes ORDER BY seq").all()).toEqual(journal);
+});
+
+it.each(["changed hub value", "changed winner", "changed archive body", "wrong epoch"])(
+  "cannot prove the original decision archive with a %s", async mutation => {
+    const f = membershipFixture(), { before, batch } = decisionBatches(f), hub = await membershipBinding(f, true);
+    const work = { ...hub.binding, owner: boxWorktree, batch };
+    if (mutation === "changed hub value") {
+      f.hub.prepare("UPDATE decisions SET note='New source note' WHERE number=1").run();
+      expect(archiveBackfillDecisions(work, hub.store, before)).toEqual({ status: "held", code: "cut-changed" });
+      expect(f.hub.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_history_decision_archive_v1'").get()).toBeUndefined();
+      return;
+    }
+    expect(archiveBackfillDecisions(work, hub.store, before)).toMatchObject({ status: "checked" });
+    if (mutation === "changed winner") f.owner.prepare("UPDATE decisions SET note='New owner note' WHERE number=1").run();
+    if (mutation === "changed archive body") f.hub.prepare(`UPDATE roam_history_decision_archive_v1
+      SET row_json=json_set(row_json,'$.answer_json',?)`).run(winner.answer_json);
+    const basis = mutation === "wrong epoch" ? { ...work.basis, scope: { ...primary, home: { ...primary.home, homeEpoch: primary.home.homeEpoch + 1 } } } : work.basis;
+    expect(verifyBackfillDecisionArchives({ ...work, basis }, hub.store, f.items("decisions"))).toEqual({ status: "held",
+      code: mutation === "changed winner" ? "cut-changed" : "archive-mismatch" });
+  });
+
+it("binds the full decision projection across inspection pages rather than adopting a changed owner row", async () => {
+  const f = membershipFixture({ local: [decisionRow(1, "B"), decisionRow(2, "B")] }), read = f.ports.inspect;
+  f.ports.inspect = async args => {
+    if (args.request.page.family === "decisions" && args.request.page.after === 1)
+      f.owner.prepare("UPDATE decisions SET note='A different fact' WHERE number=2").run();
+    return read(args);
+  };
+  expect(await f.plan(1)).toEqual({ status: "held", code: "cut-changed" });
+});
+
+it("does not copy an unproved historical answer or a reused delivery slot, but keeps the conflicts privately", async () => {
+  const collision = decisionRow(3, "A", 1, 8, 2), pending = decisionRow(4, "A", 1, null),
+    unproved = decisionRow(5, "A", 1, 9), local = [decisionRow(1, "B"), decisionRow(2, "B")];
+  const f = membershipFixture({ local, extra: [collision, pending, unproved], deliveries: [collision] });
+  const { before, batch } = decisionBatches(f), hub = await membershipBinding(f, true), box = await membershipBinding(f);
+  const work = { ...hub.binding, owner: boxWorktree, batch };
+  expect(batch.frame.rows).toEqual([]);
+  expect(hub.plan).toMatchObject({ unresolvedDecisions: 2 });
+  expect(await applyContextBackfill(f.approval, f.ports, hub.plan.planDigest, 16)).toEqual({ status: "held", code: "coverage-unproved" });
+  expect(archiveBackfillDecisions(work, hub.store, before)).toMatchObject({ status: "checked" });
+  expect(applyBackfillDecisionBatch({ ...box.binding, batch }, box.store)).toMatchObject({ status: "checked" });
+  expect(decisions(f.owner)).toEqual(local);
+  expect(f.hub.prepare(`SELECT json_extract(row_json,'$.number') AS number FROM roam_history_decision_archive_v1 ORDER BY number`).pluck().all())
+    .toEqual([1, 3, 4, 5]);
+  expect(verifyBackfillDecisionArchives(work, hub.store, f.items("decisions"))).toEqual({ status: "held", code: "coverage-unproved" });
+});
+
+it("fills only an exactly proved delivered decision without copying seen_revision or queuing delivery", async () => {
+  const historical = decisionRow(2, "A", 3, 23), local = decisionRow(1, "B", 7);
+  const f = membershipFixture({ local: [local], extra: [historical], deliveries: [historical] });
+  const { batch } = decisionBatches(f), box = await membershipBinding(f);
+  expect(batch.frame.rows).toHaveLength(1);
+  expect(batch.frame.rows[0]).not.toHaveProperty("seen_revision");
+  expect(applyBackfillDecisionBatch({ ...box.binding, batch }, box.store)).toMatchObject({ status: "checked" });
+  expect(decisions(f.owner)).toEqual([local, { ...historical, seen_revision: 0 }]);
+  expect(f.owner.prepare("SELECT number FROM decisions WHERE state='answered' AND delivered_at IS NULL").all()).toEqual([]);
+});
+
+it("fills only the proved untouched PR and keeps both kinds of removal and the owner's re-add", async () => {
+  const historical = [11, 12, 13, 14].map(n => prRow(n)), [old, copied, fresh, removed] = historical;
+  const readded = { ...old, generation: "owner-readded-generation" };
+  const f = membershipFixture({ hubPrs: historical, ownerPrs: [readded], ledger: [legacyPr(copied)], absent: [copied, fresh, removed], removed: [removed] });
+  const sibling = prRow(12, "unrelated-generation", siblingSession as SessionId);
+  putPr(f.owner, sibling, "Unrelated cache");
+  const inventory = f.items("status_pull_requests");
+  expect(inventory.map(item => [item.state, item.evidence])).toEqual([
+    ["present", "sql"], ["deleted", "undo-2"], ["absent", "sql"], ["deleted", "sql"],
+  ]);
+  const batch = planBackfillPullRequests(primary.home.sessionId, prs(f.hub), inventory);
+  if ("status" in batch) throw new Error(`Fixture PRs held: ${batch.code}`);
+  expect(batch.frame.rows).toEqual([fresh]);
+  const box = await membershipBinding(f), work = { ...box.binding, batch };
+  expect(await f.plan(1)).toMatchObject({ status: "planned" });
+  const journal = f.owner.prepare("SELECT entity,row_key,op FROM roam_changes ORDER BY seq").all();
+  expect(applyBackfillPullRequestBatch(work, box.store)).toMatchObject({ status: "checked" });
+  expect(f.owner.prepare(selectPrCaches).all(primary.home.sessionId)).toEqual([
+    { ...readded, title: "Owner cache", state: "open", last_attempt: 45, rate_limited: 1 },
+    { ...fresh, title: null, state: null, last_attempt: null, rate_limited: 0 },
+  ]);
+  expect(f.owner.prepare(selectPrs).all(sibling.session_id)).toEqual([sibling]);
+  expect(f.owner.prepare("SELECT entity,row_key,op FROM roam_changes ORDER BY seq").all()).toEqual(journal);
+  expect(applyBackfillPullRequestBatch(work, box.store)).toEqual({ status: "held", code: "cut-changed" });
+  expect(await f.plan()).toMatchObject({ status: "planned" });
+});
+
+it.each(["no proof", "wrong generation", "wrong cut", "tracked before"])("holds historic PR absence with %s", async mutation => {
+  const pr = prRow(15), f = membershipFixture({ hubPrs: [pr], absent: mutation === "no proof" ? [] :
+    [mutation === "wrong generation" ? { ...pr, generation: "old-generation" } : pr] });
+  if (mutation === "wrong cut") {
+    const proof = f.prAbsence!;
+    f.ports.inspect = async args => f.inspect(args.request.page.family, args, { ...proof, basis: { ...proof.basis,
+      sourceCut: { ...proof.basis.sourceCut, through: proof.basis.sourceCut.through + 1 } } });
+  }
+  if (mutation === "tracked before") {
+    f.owner.prepare(`INSERT INTO roam_changes (change_id,entity,row_key,op,hlc_ms,hlc_count,origin_machine,origin_stream,writer_session,
+      writer_epoch,schema_version,body_json) VALUES ('fixture-copy','status_pull_requests',?,'put',1,0,?,?,?,?,14,?)`)
+      .run(`${pr.session_id}/${pr.key}`, boxWorktree.machineId, boxWorktree.streamId, pr.session_id, primary.home.homeEpoch, JSON.stringify(pr));
+  }
+  expect(await f.plan()).toEqual({ status: "held", code: "coverage-unproved" });
+  expect(prs(f.owner)).toEqual([]);
+});
+
+it("does not recreate a PR that was removed after the approved plan", async () => {
+  const pr = prRow(17), f = membershipFixture({ hubPrs: [pr], absent: [pr] });
+  const batch = planBackfillPullRequests(primary.home.sessionId, prs(f.hub), f.items("status_pull_requests"));
+  if ("status" in batch) throw new Error(`Fixture PRs held: ${batch.code}`);
+  const box = await membershipBinding(f);
+  recordPrRemoval(f.owner, pr);
+  expect(applyBackfillPullRequestBatch({ ...box.binding, batch }, box.store)).toEqual({ status: "held", code: "cut-changed" });
+  expect(prs(f.owner)).toEqual([]);
 });
 
 it("does not publish a backup if the approved size limit cannot fit the SQLite snapshot", async () => {

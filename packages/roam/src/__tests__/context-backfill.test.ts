@@ -11,10 +11,12 @@ import { withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import { conversationHits, readAround } from "../../../context/src/conversations/search";
 import { legacyFeedCases, legacySession, preBackfillConversations, siblingSession } from "../../../db-core/src/__tests__/fixtures/pre-backfill-conversations";
 import { applyBackfillContentBatch, applyBackfillConversationPage, applyContextBackfill, backfillLayoutInactive, backupBackfill,
-  inspectBackfill, planBackfillContent, planContextBackfill, readBackfillContentSource,
+  applyBackfillStatusBatch, inspectBackfill, planBackfillContent, planBackfillStatus, planContextBackfill,
+  readBackfillContentSource, readBackfillStatusSource,
   type BackfillApproval, type BackfillBackupArgs, type BackfillBasis, type BackfillContentAdmission, type BackfillContentBatch,
   type BackfillDeparture, type BackfillDigest, type BackfillInspection, type BackfillInspectionArgs,
-  type BackfillInspectionResult, type BackfillPorts, type BackfillPin, type BackfillSessionScope } from "../context-backfill";
+  type BackfillInspectionResult, type BackfillPorts, type BackfillPin, type BackfillSessionScope,
+  type BackfillStatusRow } from "../context-backfill";
 import type { RelocateHome, RelocateId, SessionId } from "../relocate/types";
 import { legacyLedgerFixture, legacyReport, messageFingerprint, reportFingerprints, sessionFingerprint } from "./fixtures/backfill-ledger";
 import vectors from "./fixtures/context-backfill-v1.json";
@@ -33,6 +35,8 @@ const boxWorktree = vectors.decisionD1.ownerStore as BackfillPin;
 const primary = approvedInspect.request.basis.scope as BackfillSessionScope;
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const digest = (value: unknown): BackfillDigest => createHash("sha256").update(JSON.stringify(value)).digest("hex") as BackfillDigest;
+const selectStatus = `SELECT session_id,version,report_json,created_at FROM status_reports
+  WHERE session_id=? ORDER BY version`;
 
 function seedContent(db: Db, { source, path = null, hash = null, heading = null, chunk, code = 0, created = 11 }: {
   source: string; path?: string | null; hash?: string | null; heading?: string | null; chunk: string; code?: 0 | 1; created?: number;
@@ -92,7 +96,8 @@ function fixture(fixedVector = false) {
     return [];
   }
   function sourceProjection(db: DatabaseSync, scope: BackfillBasis["scope"], repo: boolean) {
-    return digest([scope, rows(db, repo ? "conversation" : "decisions", scope)]);
+    return digest([scope, rows(db, repo ? "conversation" : "decisions", scope),
+      ...(scope.kind === "session" && !repo ? [db.prepare(selectStatus).all(scope.home.sessionId)] : [])]);
   }
   const homes: RelocateHome[] = [];
   const departures = new Map<RelocateId, BackfillDeparture>();
@@ -141,7 +146,9 @@ function fixture(fixedVector = false) {
         const conversation = repo && basis.scope.kind === "session"
           ? { generation: fixedFeed.generation, head: basis.scope.home.sessionId === primary.home.sessionId ? fixedFeed.head : 0 }
           : null;
-        return { status: "observed", conversation, cut: { source, through,
+        const statusReports = !repo && basis.scope.kind === "session"
+          ? db.prepare(selectStatus).all(basis.scope.home.sessionId) as unknown as readonly BackfillStatusRow[] : undefined;
+        return { status: "observed", conversation, statusReports, cut: { source, through,
           projectionDigest: fixedVector && basis.scope.kind === "session" && source.storeKey === hubRepo.storeKey
             ? approvedInspect.request.basis.sourceCut.projectionDigest : sourceProjection(db, basis.scope, repo) } };
       });
@@ -182,7 +189,12 @@ function fixture(fixedVector = false) {
   }
   return { approval, ports, homes, departures, argsSent, pins, store, addHome, sourceContent, contentAdmission,
     db: (pin: BackfillPin) => dbs.get(store(pin))!,
-    plan: () => planContextBackfill(approval, ports, 16),
+    plan: (limit = 16) => planContextBackfill(approval, ports, limit),
+    pinWorktreeCut() {
+      const id = primary.home.moveId!, prior = departures.get(id)!;
+      const projectionDigest = withStore(hubWorktree, true, db => sourceProjection(db, primary, false));
+      departures.set(id, { ...prior, worktree: { ...prior.worktree, sourceCut: { ...prior.worktree.sourceCut, projectionDigest } } });
+    },
     write(pin: BackfillPin, sql: string, value: string) { return withStore(pin, false, db => db.prepare(sql).run(value)); },
     exec(pin: BackfillPin, sql: string) { withStore(pin, false, db => db.exec(sql)); },
     count(pin: BackfillPin, table: "decisions" | "conversation_messages") {
@@ -1026,6 +1038,261 @@ it("rolls back an entire content batch if a later destination FTS ID is occupied
   expect(f.opens).toEqual([boxWorktree]);
   expect(contentRows(f.owner)).toEqual(before);
   expect(f.owner.prepare("SELECT rowid,source,heading,chunk FROM content_fts ORDER BY rowid").all()).toEqual(fts);
+});
+
+function makeStatus(version: number, headline: string, created_at: number, session_id = primary.home.sessionId): BackfillStatusRow {
+  return { session_id, version, report_json: JSON.stringify({ headline, done: [], now: [], next: [] }), created_at };
+}
+function putStatus(db: Db, row: BackfillStatusRow): void {
+  db.prepare("INSERT INTO status_reports (session_id,version,report_json,created_at) VALUES (?,?,?,?)")
+    .run(row.session_id, row.version, row.report_json, row.created_at);
+}
+function statusRows(db: Db, sessionId = primary.home.sessionId): BackfillStatusRow[] {
+  return db.prepare(selectStatus).all(sessionId) as BackfillStatusRow[];
+}
+function statusLedgerRow({ session_id, version, report_json, created_at }: BackfillStatusRow, from?: number) {
+  // These synthetic reports are ASCII. The legacy fingerprint covers all four SQL fields.
+  return ["status_reports", [session_id, version], digest([session_id, version, report_json, created_at]),
+    ...(from === undefined ? [] : [from])];
+}
+
+function statusFixture(hub: readonly BackfillStatusRow[], local: readonly BackfillStatusRow[], legacy?: {
+  format: 1 | 2; copied: readonly BackfillStatusRow[]; shift?: { row: BackfillStatusRow; from: number };
+}) {
+  const f = fixture(), history = legacy && legacyLedgerFixture(legacy.format, ledgerStores);
+  const owner = history?.project ?? f.db(boxWorktree);
+  owner.prepare("DELETE FROM status_reports WHERE session_id=?").run(primary.home.sessionId);
+  for (const row of hub) putStatus(f.db(hubWorktree), row);
+  for (const row of local) putStatus(owner, row);
+  f.pinWorktreeCut();
+
+  const ordinaryInspect = f.ports.inspect;
+  const pages = new Map<number | string | null, BackfillInspection["items"]>();
+  let baseInspect = ordinaryInspect;
+  if (legacy && history) {
+    const records = legacy.copied.map(row => statusLedgerRow(row));
+    if (legacy.shift) records.unshift(statusLedgerRow(legacy.shift.row, legacy.shift.from));
+    const artifact = history.publish([history.header, { prepare: records }, { commit: true },
+      ...(legacy.format === 2 ? [{ done: true }] : [])]);
+    const id = primary.home.moveId!, prior = f.departures.get(id)!, undos = [artifact.undo];
+    f.approval.undoEvidence = { manifestDigest, entries: [{ ...manifestUndo, ...artifact.undo }] };
+    f.departures.set(id, { ...prior, repo: { ...prior.repo, undos }, worktree: { ...prior.worktree, undos } });
+    beginConversationFeed(history.repo, { scope: primary.home.sessionId, sourceStream: hubRepo.streamId,
+      targetStream: boxRepo.streamId, generation: fixedFeed.generation, head: fixedFeed.head });
+    baseInspect = async args => {
+      f.argsSent.push(args);
+      return inspectLedger(history, artifact, { args, family: args.request.page.family });
+    };
+  }
+  f.ports.inspect = async args => {
+    const reply = await baseInspect(args);
+    if (args.request.page.family === "status_reports" && reply.status === "observed") {
+      if (args.request.page.after === null) pages.clear();
+      pages.set(args.request.page.after, reply.proof.items);
+    }
+    return reply;
+  };
+  return { ...f, owner, hub, items: () => [...pages.values()].flat() };
+}
+
+async function statusPlan(f: ReturnType<typeof statusFixture>, limit = 16) {
+  const plan = await f.plan(limit);
+  expect(plan).toMatchObject({ status: "planned" });
+  if (plan.status !== "planned") throw new Error(`Status planning held: ${plan.code}`);
+  const batch = planBackfillStatus(primary.home.sessionId, f.hub, f.items());
+  if ("status" in batch) throw new Error(`Status batch held: ${batch.code}`);
+  return { plan, batch };
+}
+
+const versionedStatus = (first: number, last: number, label = "Hub") => Array.from({ length: last - first + 1 },
+  (_, i) => makeStatus(first + i, `${label} ${first + i}`, 9000 - i));
+
+it("keeps exact status versions 7–11 and the owner's version 12 despite clock skew", async () => {
+  const hub = versionedStatus(7, 11), expected = [...hub, makeStatus(12, "Owner latest", 1)];
+  const f = statusFixture(hub, expected, { format: 1, copied: hub });
+  const { plan, batch } = await statusPlan(f, 2);
+  expect(batch.frame.rows).toEqual([]);
+  expect(batch.pruned).toEqual([]);
+  expect(f.items().map(item => [item.ordinal, item.state, item.evidence])).toEqual([
+    [7, "present", "undo-1"], [8, "present", "undo-1"], [9, "present", "undo-1"], [10, "present", "undo-1"],
+    [11, "present", "undo-1"], [12, "present", "sql"],
+  ]);
+  expect(JSON.stringify(plan)).not.toMatch(/Owner latest|Hub 7|report_json/);
+  expect(statusRows(f.owner)).toEqual(expected);
+  expect(await f.plan(2)).toEqual(plan);
+});
+
+it("adopts the ledger's exact owner status shift from version 1 to 7 without repeating it", async () => {
+  const hub = versionedStatus(2, 6), shifted = makeStatus(7, "Previously shifted owner", 1), expected = [...hub, shifted];
+  const f = statusFixture(hub, expected, { format: 2, copied: hub, shift: { row: shifted, from: 1 } });
+  const { plan, batch } = await statusPlan(f);
+  expect(batch.frame.rows).toEqual([]);
+  expect(f.items().at(-1)).toMatchObject({ ordinal: 7, rowFingerprint: statusLedgerRow(shifted)[2], evidence: "undo-2" });
+  expect(await f.plan()).toEqual(plan);
+  expect(statusRows(f.owner)).toEqual(expected);
+});
+
+it.each([9, 15])("proves retention without recreating status versions below the owner at version %i", async newest => {
+  const hub = versionedStatus(2, 6), shifted = makeStatus(7, "Previously shifted owner", 1);
+  const expected = [...hub, shifted, ...versionedStatus(8, newest, "Owner")].filter(row => row.version > newest - 5);
+  const f = statusFixture(hub, expected, { format: 2, copied: hub, shift: { row: shifted, from: 1 } });
+  const { batch } = await statusPlan(f, 2);
+  const pruned = newest === 9 ? [2, 3, 4] : [2, 3, 4, 5, 6];
+  expect(batch.pruned).toEqual(pruned);
+  expect(batch.frame.rows).toEqual([]);
+  expect(f.items().filter(item => item.state === "deleted").map(item => item.ordinal)).toEqual(newest === 9 ? pruned : [...pruned, 7]);
+  expect(statusRows(f.owner)).toEqual(expected);
+});
+
+it("proves an unacknowledged shift only when the former ordinal is empty or the batch proves its replacement", () => {
+  const f = legacyLedgerFixture(2, ledgerStores);
+  const copied = versionedStatus(1, 6), shifted = makeStatus(7, "Shifted live owner", 1), expected = [...copied, shifted];
+  f.project.prepare("DELETE FROM status_reports WHERE session_id=?").run(primary.home.sessionId);
+  for (const row of expected) putStatus(f.project, row);
+  const artifact = f.publish([f.header, { prepare: [statusLedgerRow(shifted, 1), ...copied.map(row => statusLedgerRow(row))] }]);
+  const proof = inspectLedger(f, artifact);
+  expect(proof).toMatchObject({ status: "observed", proof: { undo: { through: 1, tail: "sql-proved" } } });
+  if (proof.status !== "observed") throw new Error("Exact status tail held");
+  expect(proof.proof.items.map(item => [item.ordinal, item.rowFingerprint])).toEqual(expected.map(row => [row.version, statusLedgerRow(row)[2]]));
+  f.project.prepare("UPDATE status_reports SET report_json=? WHERE session_id=? AND version=1")
+    .run(makeStatus(1, "Unproved replacement", 2).report_json, primary.home.sessionId);
+  expect(inspectLedger(f, artifact)).toMatchObject(undoHold);
+});
+
+it("holds rather than shifting an already proved owner status a second time", async () => {
+  const copied = versionedStatus(2, 6), shifted = makeStatus(7, "Previously shifted owner", 1), expected = [...copied, shifted];
+  const f = statusFixture([...copied, makeStatus(7, "Different hub report", 90)], expected,
+    { format: 2, copied, shift: { row: shifted, from: 1 } });
+  expect(await f.plan()).toEqual({ status: "held", code: "coverage-unproved" });
+  expect(statusRows(f.owner)).toEqual(expected);
+});
+
+it("holds a missing acknowledged status row that the retention rule cannot explain", async () => {
+  const hub = versionedStatus(2, 6), owner = makeStatus(7, "Owner", 1), expected = [...hub.filter(row => row.version !== 5), owner];
+  const f = statusFixture(hub, expected, { format: 2, copied: hub, shift: { row: owner, from: 1 } });
+  expect(await f.plan()).toEqual({ status: "held", code: "undo-unverified" });
+  expect(statusRows(f.owner)).toEqual(expected);
+});
+
+it("does not guess status retention from an unrelated higher owner ordinal", async () => {
+  const expected = versionedStatus(8, 12, "Independent owner");
+  const f = statusFixture([makeStatus(2, "Unknown lineage", 100)], expected);
+  expect(await f.plan()).toEqual({ status: "held", code: "coverage-unproved" });
+  expect(statusRows(f.owner)).toEqual(expected);
+});
+
+it("keeps the pruned status prefix absent when an exact shared suffix proves the lineage", async () => {
+  const hub = versionedStatus(7, 11), expected = [...hub.slice(2), ...versionedStatus(12, 13, "Owner")];
+  const f = statusFixture(hub, expected);
+  const { batch } = await statusPlan(f);
+  expect(batch.pruned).toEqual([7, 8]);
+  expect(batch.frame.rows).toEqual([]);
+  expect(statusRows(f.owner)).toEqual(expected);
+});
+
+function deleteProof(db: Db, version: number): void {
+  db.prepare(`INSERT INTO roam_versions (entity,row_key,change_id,hlc_ms,hlc_count,origin_machine,origin_stream,deleted)
+    VALUES ('status_reports',?,'00000000000000000000000000000001',1,0,?,?,1)`)
+    .run(`${primary.home.sessionId}/${version}`, boxWorktree.machineId, boxWorktree.streamId);
+}
+
+it("does not recreate a status version with a recorded delete", async () => {
+  const f = statusFixture([makeStatus(2, "Deleted report", 9)], [makeStatus(3, "Owner latest", 1)]);
+  deleteProof(f.owner, 2);
+  const { batch } = await statusPlan(f);
+  expect(batch.pruned).toEqual([2]);
+  expect(batch.frame.rows).toEqual([]);
+  expect(f.items()).toMatchObject([{ ordinal: 2, state: "deleted" }, { ordinal: 3, state: "present" }]);
+  expect(statusRows(f.owner)).toEqual([makeStatus(3, "Owner latest", 1)]);
+});
+
+it("holds if the full status projection changes during a paged read", async () => {
+  const f = statusFixture([], versionedStatus(1, 3, "Owner")), inspect = f.ports.inspect;
+  f.ports.inspect = async args => {
+    if (args.request.page.family === "status_reports" && args.request.page.after === 1)
+      f.owner.prepare("UPDATE status_reports SET report_json=? WHERE session_id=? AND version=3")
+        .run(makeStatus(3, "Owner changed", 10).report_json, primary.home.sessionId);
+    return inspect(args);
+  };
+  expect(await f.plan(1)).toEqual({ status: "held", code: "cut-changed" });
+});
+
+async function statusBatch(f: ReturnType<typeof statusFixture>) {
+  const { plan, batch } = await statusPlan(f);
+  const planned = plan.scopes.find(scope => scope.target.storeKey === boxWorktree.storeKey)!;
+  if (planned.basis.scope.kind !== "session") throw new Error("No session status scope");
+  const basis = { ...planned.basis, scope: planned.basis.scope };
+  const catalog = createReplica("global", boxWorktree.machineId);
+  onTestFinished(() => catalog.close());
+  const store = {
+    catalog: catalog.db,
+    backup: { directory: realpathSync(mkdtempSync(join(catalog.root, "backups-"))), maxBytes: 4 * 1024 * 1024, minFreeBytes: 0 },
+    checkCurrent: () => null,
+    openReadOnly: () => ({ pin: boxWorktree, db: openDbReadOnly(f.owner.raw.name, { busyTimeoutMs: 0 })! }),
+    withVerifiedWrite<T>(_work: unknown, run: (db: Db) => T): T { return run(f.owner); },
+  };
+  const binding = { releaseId, manifestDigest, planDigest: plan.planDigest, target: boxWorktree, basis };
+  const args = { version: 1 as const, hubMachineId, manifestDigest, releaseId, target: boxWorktree,
+    request: { action: "backup-backfill" as const, basis, planDigest: plan.planDigest, step: { workId: uuid(171), index: 0, previousReceiptDigest: null } } };
+  const wire = JSON.stringify(args, (_key, value) => value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  const saved = await backupBackfill({ ...args, requestDigest: createHash("sha256")
+    .update("spider/roam/release-p/v1/request\n").update(wire).digest("hex") as BackfillDigest }, store);
+  expect(saved).toMatchObject({ status: "complete", target: boxWorktree });
+  if (saved.status !== "complete") throw new Error(`Status backup held: ${saved.code}`);
+  return { batch, apply: () => applyBackfillStatusBatch({ ...binding, batch, backupReceiptDigest: saved.receiptDigest }, store) };
+}
+
+it("shifts divergent status rows in owner order and saves each mapping once with the exact SQL result", async () => {
+  const hub = versionedStatus(4, 6), local = [makeStatus(1, "Owner first", 90), makeStatus(4, "Owner second", 20), makeStatus(8, "Owner latest", 2)];
+  const f = statusFixture(hub, local), sibling = makeStatus(4, "Other session", 1, siblingSession);
+  putStatus(f.owner, sibling);
+  const source = openDbReadOnly(f.db(hubWorktree).raw.name, { busyTimeoutMs: 0 })!;
+  try { expect(readBackfillStatusSource(source, hubWorktree, primary.home.sessionId)).toEqual(hub); }
+  finally { source.close(); }
+  const { batch, apply } = await statusBatch(f);
+  expect(statusRows(f.owner)).toEqual(local);
+  expect(batch.frame.rows.filter(row => row.kind === "shift-owner")).toEqual([
+    { kind: "shift-owner", fromVersion: 1, toVersion: 9, fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    { kind: "shift-owner", fromVersion: 4, toVersion: 10, fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) },
+    { kind: "shift-owner", fromVersion: 8, toVersion: 11, fingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) },
+  ]);
+  const journal = f.owner.prepare("SELECT entity,row_key,op FROM roam_changes ORDER BY seq");
+  const before = journal.all();
+  const expected = [...hub, ...local.map((row, i) => ({ ...row, version: i + 9 }))];
+  expect(apply()).toMatchObject({ status: "checked", statusOrderDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(statusRows(f.owner)).toEqual(expected);
+  expect(statusRows(f.owner, sibling.session_id)).toEqual([sibling]);
+  expect(journal.all()).toEqual(before);
+  const readMapping = () => f.owner.prepare(`SELECT from_version,to_version,row_fingerprint
+    FROM roam_history_status_shifts_v1 ORDER BY from_version`).all();
+  expect(readMapping()).toEqual(expected.slice(hub.length).map((row, i) => ({
+    from_version: local[i].version, to_version: row.version, row_fingerprint: statusLedgerRow(row)[2],
+  })));
+  const mapped = readMapping();
+  expect(apply()).toEqual({ status: "held", code: "cut-changed" });
+  expect((await statusPlan(f)).batch.frame.rows).toEqual([]);
+  expect(readMapping()).toEqual(mapped);
+  expect(statusRows(f.owner)).toEqual(expected);
+});
+
+it("does not shift or fill status after a same-count owner edit changes the admitted rows", async () => {
+  const local = makeStatus(2, "Original owner", 3), f = statusFixture(versionedStatus(2, 3), [local]);
+  const { apply } = await statusBatch(f);
+  const changed = { ...local, report_json: makeStatus(2, "Changed owner", 3).report_json };
+  f.owner.prepare("UPDATE status_reports SET report_json=? WHERE session_id=? AND version=?")
+    .run(changed.report_json, changed.session_id, changed.version);
+  expect(apply()).toEqual({ status: "held", code: "cut-changed" });
+  expect(statusRows(f.owner)).toEqual([changed]);
+  expect(f.owner.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_history_status_shifts_v1'").get()).toBeUndefined();
+});
+
+it("does not fill a status ordinal deleted after the dry run", async () => {
+  const local = makeStatus(3, "Original owner", 3), f = statusFixture([makeStatus(2, "Missing report", 9)], [local]);
+  const { apply } = await statusBatch(f);
+  deleteProof(f.owner, 2);
+  expect(apply()).toEqual({ status: "held", code: "cut-changed" });
+  expect(statusRows(f.owner)).toEqual([local]);
 });
 
 it("does not publish a backup if the approved size limit cannot fit the SQLite snapshot", async () => {

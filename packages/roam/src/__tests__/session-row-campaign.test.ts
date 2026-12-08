@@ -1,20 +1,29 @@
 import { lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
+import { migrate, openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { applyBatch } from "@spider/db-core/roam/apply";
+import { validateBatch } from "@spider/db-core/roam/codec";
+import { createReplicaEffects } from "@spider/db-core/roam/effects";
+import { exportBatch } from "@spider/db-core/roam/export";
+import { sessionRowsActive } from "@spider/db-core/roam/layout";
+import { seedSession } from "@spider/db-core/roam/seed";
+import type { ExportPolicy, RecordChange } from "@spider/db-core/roam/types";
 import { main } from "../cli";
-import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig, type SessionRowReleaseArgs, type SessionRowReleaseCommit,
+import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig, type SessionRowReleaseArgs,
   type SessionRowReleaseHome, type SessionRowReleasePin, type Transport } from "../contracts";
 import * as controls from "../production-controls";
 import type { SessionRowActivationPorts, SessionRowActivationControl, SessionRowApplyWork, SessionRowDecisionDivergence } from "../production-controls";
 import type { SessionRowFleetSource } from "../remote-observations";
-import { sessionRowReleaseDigest as digest } from "../session-row-activation";
+import { sessionRowReleaseDigest as digest, sessionRowReleaseHold } from "../session-row-activation";
+import { countFixtureRemovals, fixtureReceipt, fixtureReceiptSchema, fixtureStep, optionalIndex, proveFixtureUnprepared,
+  runFixtureLayout } from "./fixtures/session-row-campaign-layout";
 import pinned from "./fixtures/session-row-release.json";
 
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const hubId = uuid(1), boxId = uuid(2);
-const releaseId = uuid(10);
+const releaseId = uuid(10), removalId = uuid(13);
 const original = { body: "A", delivery: "D1:3" }, winner = { body: "B", delivery: "D1:7" };
 function stop(): never { throw new Error("Unexpected fixture operation"); }
 const fact = (value: unknown) => digest("fixture", value);
@@ -24,6 +33,9 @@ const hubPin = instance(hubId), boxPin = instance(boxId);
 const awayHome = pinned.context.home as SessionRowReleaseHome;
 const localHome = { ...awayHome, machineId: hubId, sessionId: "session-local", moveId: null };
 const archiveKey = `${awayHome.sessionId}/1`;
+const localKey = `${localHome.sessionId}/1`;
+const owners = new Map([[hubId, localHome], [boxId, awayHome]]);
+const policy: ExportPolicy = { encode: (_entity, body) => body };
 
 function fleet() {
   const build = { sha: "1".repeat(40), builtAt: "2026-12-01T00:00:00.000Z", version: "1.2.3" };
@@ -67,27 +79,47 @@ function privateRoot(): string {
 function fixture() {
   const root = privateRoot(), { source, config, offline } = fleet();
   const statePath = join(root, "roam", "release-p", "state.json");
-  function sql<T>(pin: SessionRowReleasePin, run: (db: DatabaseSync) => T): T {
-    const db = new DatabaseSync(join(root, `${pin.streamId}.db`));
+  const file = (pin: SessionRowReleasePin) => join(root, `${pin.streamId}.db`);
+  function sql<T>(pin: SessionRowReleasePin, run: (db: Db) => T, readOnly = false): T {
+    const db = readOnly ? openDbReadOnly(file(pin)) : openDb(file(pin), { fileMustExist: true, checkpointOnClose: false });
+    if (!db) throw new Error("Missing private fixture store");
     try { return run(db); } finally { db.close(); }
   }
-  for (const pin of [hubPin, boxPin]) sql(pin, db => db.exec(`
-    CREATE TABLE decisions (key TEXT PRIMARY KEY, body TEXT NOT NULL, delivery TEXT NOT NULL);
-    CREATE TABLE archive (key TEXT PRIMARY KEY, body TEXT NOT NULL, delivery TEXT NOT NULL);
-    CREATE TABLE emitted (key TEXT PRIMARY KEY, body TEXT NOT NULL, delivery TEXT NOT NULL);
-    CREATE TABLE receipts (work TEXT NOT NULL, step INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(work, step));
-    CREATE TABLE restored (marker TEXT PRIMARY KEY);
-  `));
+  for (const pin of [hubPin, boxPin]) {
+    const db = openDb(file(pin), { checkpointOnClose: false });
+    try {
+      migrate(db, "worktree", { machineId: pin.machineId, globalRoot: root });
+      db.prepare("UPDATE roam_meta SET store_key=?,stream_id=? WHERE id=1").run(pin.storeKey, pin.streamId);
+      db.exec(`CREATE TABLE archive (key TEXT PRIMARY KEY, body TEXT NOT NULL, delivery TEXT NOT NULL);
+        CREATE TABLE restored (marker TEXT PRIMARY KEY); ${fixtureReceiptSchema}`);
+      const home = owners.get(pin.machineId)!;
+      db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(home.sessionId, pin.machineId);
+      seedSession(db, home.sessionId, home.homeEpoch, pin.storeKey, 64 * 1024);
+    } finally { db.close(); }
+  }
   const read = (pin: SessionRowReleasePin, table: "decisions" | "archive" | "emitted", key = archiveKey) => sql(pin, db => {
-    const row = db.prepare(`SELECT body, delivery FROM ${table} WHERE key=?`).get(key);
-    return row && { body: String(row.body), delivery: String(row.delivery) };
-  });
+    if (table === "archive") return db.prepare("SELECT body,delivery FROM archive WHERE key=?").get(key);
+    const select = table === "decisions" ? `SELECT json_extract(answer_json,'$.text') AS body, 'D'||number||':'||answer_seq AS delivery
+      FROM decisions WHERE roam_key=?` : `SELECT json_extract(json_extract(body_json,'$.answer_json'),'$.text') AS body,
+      'D'||json_extract(body_json,'$.number')||':'||json_extract(body_json,'$.answer_seq') AS delivery
+      FROM roam_changes WHERE entity='decisions' AND row_key=? ORDER BY seq DESC LIMIT 1`;
+    return db.prepare(select).get(key);
+  }, true);
+  const options = JSON.stringify([{ label: "One", effect: "First choice" }, { label: "Two", effect: "Second choice" }]);
   const put = (pin: SessionRowReleasePin, table: "decisions" | "archive", row: typeof original, key = archiveKey) => sql(pin, db => {
-    db.prepare(`INSERT OR REPLACE INTO ${table} VALUES (?,?,?)`).run(key, row.body, row.delivery);
+    if (table === "archive") db.prepare("INSERT OR REPLACE INTO archive VALUES (?,?,?)").run(key, row.body, row.delivery);
+    else {
+      const [id, number] = key.split("/");
+      const seq = Number(row.delivery.split(":")[1]);
+      db.prepare(`INSERT INTO decisions(session_id,number,title,why,question,options_json,state,created_at,updated_at,
+        answer_json,answer_seq,answered_at,delivered_at) VALUES (?,?,'Fixture','Pick one','Which?',?,'answered',1,1,?,?,2,3)
+        ON CONFLICT(session_id,number) DO UPDATE SET answer_json=excluded.answer_json, answer_seq=excluded.answer_seq`)
+        .run(id, Number(number), options, JSON.stringify({ kind: "custom", text: row.body }), seq);
+    }
   });
   put(hubPin, "decisions", original);
   put(boxPin, "decisions", winner);
-  put(hubPin, "decisions", { body: "Local", delivery: "D1:1" }, `${localHome.sessionId}/1`);
+  put(hubPin, "decisions", { body: "Local", delivery: "D1:1" }, localKey);
   const cut = (pin: SessionRowReleasePin) => ({ source: pin,
     through: pinned.requests.seed0.operation.args.request.seedCut.through as Extract<SessionRowReleaseArgs["request"], { action: "seed-store" }>["seedCut"]["through"],
     projectionDigest: fact(`cut:${pin.streamId}`) });
@@ -112,12 +144,34 @@ function fixture() {
     completedScopes: [verifiedScope], archiveReceiptDigests: [archiveReceipt] });
   const readbacks: string[] = [], commits: string[] = [];
   let staleE = false, missingE = false, lostSeedAck = false, afterLastLayout: (() => void) | null = null, beforeFinal: (() => void) | null = null;
+  let loseAckFor: { action: "prepare-store" | "deactivate-store"; machineId: string } | null = null;
+  let unavailablePrepare = false, busyRemoval = false;
+  let afterRemoval: (() => void) | null = null;
   let historyEpoch = 1, drains = 0;
-  const ports: SessionRowActivationPorts = {
+  const deactivation = {
+    approval: { releaseId: removalId, activationDigest },
+    async readUnprepared(input: SessionRowReleaseArgs, effect: { assertCurrent(): void }) {
+      effect.assertCurrent();
+      return readProof(input.target as SessionRowReleasePin, proveFixtureUnprepared);
+    },
+  };
+  function readProof<T>(pin: SessionRowReleasePin, read: (db: Db) => T) {
+    return sql(pin, db => {
+      const identity = db.prepare("SELECT machine_id,store_key,stream_id FROM roam_meta WHERE id=1").get();
+      expect(identity).toEqual({ machine_id: pin.machineId, store_key: pin.storeKey, stream_id: pin.streamId });
+      const schema = db.pragma("schema_version"), result = read(db);
+      return { result, assertCurrent: () => sql(pin, current => {
+        expect(current.pragma("schema_version")).toBe(schema);
+        expect(current.prepare("SELECT machine_id,store_key,stream_id FROM roam_meta WHERE id=1").get()).toEqual(identity);
+      }, true) };
+    }, true);
+  }
+  const ports: SessionRowActivationPorts & { deactivation?: typeof deactivation } = {
     source, approval: { releaseId, planDigest },
     lock: { identity: { pid: process.pid, startIdentity: "fixture-controller" },
       async probe(pid) { return pid === process.pid ? { kind: "live", startIdentity: "fixture-controller" } : { kind: "unknown" }; } },
     sync: { async drain() { drains++; }, async assertSettled() {} },
+    deactivation,
     async readPlan(retained) {
       expect(retained === null || retained === planDigest).toBe(true);
       return { ...planBody, divergences: [plannedDivergence] };
@@ -149,43 +203,43 @@ function fixture() {
       const { request } = input;
       const pin = input.target as SessionRowReleasePin;
       if (!("step" in request)) stop();
-      const saved = sql(pin, db => db.prepare("SELECT body FROM receipts WHERE work=? AND step=?")
-        .get(request.step.workId, request.step.index));
-      if (!saved) return null;
-      const receipt = JSON.parse(String(saved.body)) as SessionRowReleaseCommit;
-      if (request.action === "prepare-store") {
-        const indexes = sql(pin, db => db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('startup_base','startup_rows') ORDER BY name").all());
-        if (indexes.length !== 2) throw new Error("Cannot read back the fixture layout");
-      }
+      if (unavailablePrepare && pin.machineId === boxId && request.action === "prepare-store") throw new Error("Prepare outcome unknown");
+      const proof = readProof(pin, db => fixtureStep(db, input));
+      if (!proof.result) return null;
       readbacks.push(`${pin.machineId}:${request.action}:${request.step.index}`);
-      return { receipt, assertCurrent: effect.assertCurrent };
+      return { receipt: proof.result, assertCurrent: proof.assertCurrent };
     },
     async execute(input, effect) {
       effect.assertCurrent();
-      const { request, releaseId, target, requestDigest } = input;
-      if (request.action !== "prepare-store" && request.action !== "seed-store") stop();
+      const { request, releaseId: receivedId, target } = input;
+      if (request.action !== "prepare-store" && request.action !== "seed-store" && request.action !== "deactivate-store") stop();
       const { step } = request;
-      expect(JSON.parse(readFileSync(statePath, "utf8"))).toMatchObject({ phase: "applying", releaseId });
       const pin = target as SessionRowReleasePin;
-      const body = { version: 1, action: request.action, target, releaseId, requestDigest, ...step,
-        ...(request.action === "prepare-store" ? { status: "complete", proof: pinned.replies.prepare.value.outcome.value.proof }
-          : { status: pin.machineId === boxId && step.index === 0 ? "progress" : "complete",
-              proof: { home: request.home, sourceCut: request.seedCut, seedDigest: fact(step) },
-              boundary: { family: "decisions", through: 1, committedRows: step.index === 0 ? 1 : 0 } }),
-      };
-      const receipt = { ...body, receiptDigest: digest("receipt", body) } as SessionRowReleaseCommit;
-      sql(pin, db => {
-        db.exec("BEGIN IMMEDIATE");
-        if (request.action === "prepare-store") db.exec(`
-          CREATE INDEX startup_base ON emitted(key) WHERE key IS NOT NULL;
-          CREATE INDEX startup_rows ON emitted(key,delivery) WHERE body IS NOT NULL;
-        `);
-        else if (step.index === 0) db.prepare("INSERT INTO emitted SELECT * FROM decisions WHERE key=?").run(`${request.home.sessionId}/1`);
-        db.prepare("INSERT INTO receipts VALUES (?,?,?)").run(step.workId, step.index, JSON.stringify(receipt));
-        effect.assertCurrent();
-        db.exec("COMMIT");
+      const saved: unknown = JSON.parse(readFileSync(statePath, "utf8"));
+      if (request.action === "deactivate-store") {
+        expect(saved).toMatchObject({ phase: "deactivating", releaseId, activationDigest });
+        expect(receivedId).toBe(removalId);
+        expect(request.activationDigest).toBe(activationDigest);
+        if (busyRemoval && pin.machineId === boxId) return sessionRowReleaseHold(input, "busy");
+      } else expect(saved).toMatchObject({ phase: "applying", releaseId: receivedId });
+      const receipt = sql(pin, db => {
+        if (request.action !== "seed-store") return runFixtureLayout(db, input, pin, effect.assertCurrent);
+        if (step.index === 0) {
+          // Keep the bounded seed acknowledgement controlled, but put its rows
+          // in the real ledger that the two exporters and receivers consume.
+          expect(seedSession(db, request.home.sessionId, request.home.homeEpoch, pin.storeKey, 64 * 1024).complete).toBe(true);
+        }
+        return fixtureReceipt(db, input, { status: pin.machineId === boxId && step.index === 0 ? "progress" : "complete",
+          proof: { home: request.home, sourceCut: request.seedCut, seedDigest: fact(step) },
+          boundary: { family: "decisions", through: 1, committedRows: step.index === 0 ? 1 : 0 } });
       });
+      if (receipt.status === "held") return receipt;
       commits.push(`${pin.machineId}:${request.action}:${step.index}`);
+      if (loseAckFor?.action === request.action && loseAckFor.machineId === pin.machineId) {
+        loseAckFor = null;
+        throw new Error("Synthetic interruption after the store layout commit");
+      }
+      if (request.action === "deactivate-store" && pin.machineId === boxId) afterRemoval?.();
       if (request.action === "prepare-store" && pin.machineId === boxId && afterLastLayout) {
         const next = afterLastLayout; afterLastLayout = null; next();
       }
@@ -199,9 +253,31 @@ function fixture() {
     return await (controls as typeof controls & { createSessionRowActivation?: (home: string, ports: SessionRowActivationPorts) => Promise<SessionRowActivationControl> })
       .createSessionRowActivation?.(root, ports);
   }
+  const cursor = (from: SessionRowReleasePin, to: SessionRowReleasePin): number => sql(to, db =>
+    (db.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck()
+      .get(from.machineId, from.streamId) as number | undefined) ?? 0, true);
+  let batches = 0;
+  const relay = (control: SessionRowActivationControl, from: SessionRowReleasePin, to: SessionRowReleasePin, targetBytes = 64 * 1024) =>
+    control.transfer(boxId, async (peer, assertCurrent) => {
+      assertCurrent();
+      expect(peer.machineId).toBe(boxId);
+      const artifact = await sql(from, db => exportBatch(db, { after: cursor(from, to), targetBytes, batchId: `fixture-${++batches}` }, policy));
+      const now = 5_000_000_000_000;
+      const checked = await validateBatch(artifact, { storeKey: to.storeKey, senderMachine: from.machineId,
+        senderStream: from.streamId, now, peerToHub: to.machineId === hubId });
+      assertCurrent();
+      if (artifact.header.count) sql(to, db => applyBatch(db, checked, { hubMachine: hubId, now,
+        effects: createReplicaEffects(() => {}), sessionHome: id => id === awayHome.sessionId
+          ? { sessionId: id, machineId: boxId, epoch: awayHome.homeEpoch, moveId: awayHome.moveId, updatedAt: 1 } : null }));
+      const records = readFileSync(artifact.file, "utf8").trimEnd().split("\n").slice(1).map(line => JSON.parse(line) as RecordChange);
+      return { records, header: artifact.header };
+    });
   return { root, ports, config, offline, statePath, planDigest, activationDigest, commits, readbacks, restart, drains: () => drains,
-    read, put, sql, staleE() { staleE = true; }, missingE() { missingE = true; }, crash() { lostSeedAck = true; },
+    read, put, sql, cursor, relay, staleE() { staleE = true; }, missingE() { missingE = true; }, crash() { lostSeedAck = true; },
     afterLayout(fn: () => void) { afterLastLayout = fn; }, beforeFinal(fn: () => void) { beforeFinal = fn; }, changeHistory() { historyEpoch++; },
+    loseAck(action: NonNullable<typeof loseAckFor>["action"], machineId: string) { loseAckFor = { action, machineId }; },
+    unavailablePrepare(on: boolean) { unavailablePrepare = on; }, busyRemoval(on: boolean) { busyRemoval = on; },
+    afterRemoval(fn: () => void) { afterRemoval = fn; }, removals: () => [hubPin, boxPin].map(pin => sql(pin, countFixtureRemovals, true)),
   };
 }
 type Fixture = ReturnType<typeof fixture>;
@@ -231,6 +307,8 @@ it("plans without writes and refuses a digest that the local controller did not 
 
 it("refuses without a resident hub binding, or from a box", async () => {
   expect(await run(undefined, "--apply", fact("token"))).toMatchObject({ exit: 1, reply: { reason: "session-row-activation-unbound" } });
+  expect(await run(undefined, "--deactivate")).toMatchObject({ exit: 1, reply: { reason: "session-row-activation-unbound" } });
+  expect(await run(undefined, "--deactivate", fact("not approval"))).toMatchObject({ exit: 2, reply: { reason: "invalid-arguments" } });
   const f = fixture(), control = await f.restart();
   f.config.role = "box";
   expect(await run(control, "--restore", f.planDigest)).toMatchObject({ exit: 1, reply: { reason: "mac-hub-required" } });
@@ -310,27 +388,177 @@ it("reopens committed receipts after an interruption and publishes the winner on
     `${boxId}:seed-store:0`, `${boxId}:seed-store:1`, `${hubId}:seed-store:0`]);
   expect(f.readbacks).toContain(`${boxId}:seed-store:0`);
   expect(f.readbacks.slice(-4)).toEqual([`${hubId}:prepare-store:0`, `${boxId}:prepare-store:0`, `${boxId}:seed-store:1`, `${hubId}:seed-store:0`]);
-  await next!.transfer(boxId, (peer, assertCurrent) => {
-    assertCurrent();
-    expect(peer.machineId).toBe(boxId);
-    const seeded = f.read(boxPin, "emitted");
-    expect(seeded).toEqual(winner);
-    f.put(hubPin, "decisions", seeded!);
-  });
+  expect((await f.relay(next!, boxPin, hubPin)).records.map(record => record.entity)).toEqual(["sessions", "decisions"]);
   expect(f.read(hubPin, "decisions")).toEqual(winner);
   expect(f.read(hubPin, "archive")).toEqual(original);
-  expect(f.sql(boxPin, db => db.prepare("SELECT count(*) AS n FROM emitted").get()?.n)).toBe(1);
-  expect(f.sql(hubPin, db => db.prepare("SELECT count(*) AS n FROM emitted").get()?.n)).toBe(1);
+  for (const pin of [hubPin, boxPin]) expect(f.sql(pin, db => db.prepare("SELECT count(*) FROM roam_changes WHERE entity='decisions' AND origin_machine=?")
+    .pluck().get(pin.machineId), true)).toBe(1);
 });
 
 it("never opens traffic when a committed layout fails final read-back", async () => {
   const f = fixture(), control = await f.restart();
   await restore(f, control);
-  f.beforeFinal(() => f.sql(hubPin, db => db.exec("DROP INDEX startup_rows")));
+  f.beforeFinal(() => f.sql(hubPin, db => db.exec(`DROP INDEX ${optionalIndex}`)));
   expect(await run(control, "--apply", f.activationDigest)).toMatchObject({ exit: 3, reply: { status: "held" } });
   expect(f.commits.filter(step => step.includes("seed-store"))).toHaveLength(3);
   await expect(control!.transfer(boxId, stop)).rejects.toThrow("release-hold");
   expect(JSON.parse(readFileSync(f.statePath, "utf8"))).toMatchObject({ phase: "applying" });
+});
+
+async function activate(f: Fixture) {
+  const control = await f.restart();
+  await restore(f, control);
+  expect(await run(control, "--apply", f.activationDigest)).toMatchObject({ exit: 0, reply: { status: "applied" } });
+  return control!;
+}
+function deactivated(f: Fixture) {
+  return { exit: 0, reply: { code: 0, status: "deactivated", activationDigest: f.activationDigest } };
+}
+function safeStore({ machineId, storeKey, streamId }: SessionRowReleasePin) { return { machineId, storeKey, streamId }; }
+// The red must hit the real CLI. The seed-admission port is added together with the command.
+function seedAdmission(control: SessionRowActivationControl) {
+  return (control as SessionRowActivationControl & { beginSeed?: SessionRowActivationControl["beginAffected"] }).beginSeed?.();
+}
+const blocked = { ok: false, reason: "release-hold" };
+const trackedPr = { key: "github:example/project/3", url: "https://github.com/example/project/pull/3" };
+const report = JSON.stringify({ headline: "Kept report", done: [], now: [], next: [] });
+
+it("returns to P-inactive and exports retained rows from each saved cursor", async () => {
+  const f = fixture(), control = await activate(f);
+  for (const pin of [hubPin, boxPin]) f.sql(pin, db => {
+    const { sessionId } = owners.get(pin.machineId)!;
+    db.prepare("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES (?,1,?,1)").run(sessionId, report);
+    db.prepare("INSERT INTO status_pull_requests(session_id,key,url,generation) VALUES (?,?,?,?)")
+      .run(sessionId, trackedPr.key, trackedPr.url, uuid(90));
+    expect(sessionRowsActive(db)).toBe(true);
+  });
+  const directions = [[hubPin, boxPin], [boxPin, hubPin]] as const;
+  for (const [from, to] of directions) {
+    expect((await f.relay(control, from, to, 1)).records.map(row => row.entity)).toEqual(["sessions"]);
+    expect(f.cursor(from, to)).toBe(1);
+  }
+  const head = (pin: SessionRowReleasePin) => f.sql(pin, db => db.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number, true);
+  const before = directions.map(([from]) => head(from));
+  f.staleE(); // Legitimate writes after activation need no replay of the original history cut.
+  expect(await run(control, "--deactivate")).toEqual(deactivated(f));
+  expect(f.removals()).toEqual([1, 1]);
+  expect(seedAdmission(control)).toEqual(blocked);
+  expect(await run(control, "--apply", f.activationDigest)).toMatchObject({ exit: 1, reply: { reason: "activation-unapproved" } });
+  expect(directions.map(([from, to]) => [head(from), f.cursor(from, to)])).toEqual(before.map(through => [through, 1]));
+
+  for (const [from, to] of directions) {
+    const { records, header } = await f.relay(control, from, to);
+    const sessionId = owners.get(from.machineId)!.sessionId;
+    expect(header.after).toBe(1);
+    expect(records.map(row => row.seq)).toEqual(Array.from({ length: header.count }, (_, i) => 2 + i));
+    expect(records.filter(row => row.clock.machine === from.machineId).map(row => [row.entity, row.rowKey])).toEqual([
+      ["decisions", `${sessionId}/1`], ["status_reports", `${sessionId}/1`], ["status_pull_requests", `${sessionId}/${trackedPr.key}`],
+    ]);
+    expect(f.cursor(from, to)).toBe(header.through);
+    expect(f.sql(to, db => db.prepare("SELECT report_json FROM status_reports WHERE session_id=?").pluck().get(sessionId), true)).toBe(report);
+    expect(f.sql(to, db => db.prepare("SELECT url FROM status_pull_requests WHERE session_id=?").pluck().get(sessionId), true)).toBe(trackedPr.url);
+  }
+  expect(f.read(hubPin, "decisions")).toEqual(winner);
+  expect(f.read(boxPin, "decisions", localKey)).toEqual({ body: "Local", delivery: "D1:1" });
+  expect(f.read(hubPin, "archive")).toEqual(original);
+  expect(f.sql(hubPin, db => db.prepare("SELECT delivered_at FROM decisions WHERE roam_key=?").pluck().get(archiveKey), true)).toBe(3);
+
+  for (const [from] of directions) {
+    const { sessionId } = owners.get(from.machineId)!;
+    const previous = head(from);
+    f.put(from, "decisions", { body: "Stays local", delivery: "D2:19" }, `${sessionId}/2`);
+    f.sql(from, db => {
+      expect(sessionRowsActive(db)).toBe(false);
+      expect(db.prepare("SELECT capture_enabled FROM roam_meta").pluck().get()).toBe(1);
+      db.prepare("UPDATE status_reports SET created_at=2 WHERE session_id=?").run(sessionId);
+      db.prepare("DELETE FROM status_pull_requests WHERE session_id=?").run(sessionId);
+      db.prepare("UPDATE sessions SET name='Core still syncs' WHERE id=?").run(sessionId);
+      expect(db.prepare("SELECT entity FROM roam_changes WHERE seq>? ORDER BY seq").pluck().all(previous)).toEqual(["sessions"]);
+    });
+    expect(f.read(from, "decisions", `${sessionId}/2`)).toEqual({ body: "Stays local", delivery: "D2:19" });
+  }
+  for (const [from, to] of directions) {
+    expect((await f.relay(control, from, to)).records.filter(row => row.clock.machine === from.machineId).map(row => row.entity)).toEqual(["sessions"]);
+    expect(f.read(to, "decisions", `${owners.get(from.machineId)!.sessionId}/2`)).toBeUndefined();
+  }
+  f.offline.add(boxId);
+  for (const [from, to] of directions) await expect(f.relay(control, from, to)).rejects.toThrow();
+});
+
+it("reports the remaining store and resumes a removal after a lost acknowledgement", async () => {
+  const f = fixture(), first = await activate(f);
+  f.busyRemoval(true);
+  expect(await run(first, "--deactivate")).toEqual({ exit: 3, reply: { code: 3, status: "held", reason: "busy", pending: [safeStore(boxPin)] } });
+  expect(f.removals()).toEqual([1, 0]);
+  expect(first.beginAffected()).toEqual(blocked);
+  expect(seedAdmission(first)).toEqual(blocked);
+  const next = (await f.restart())!;
+  expect(next.beginAffected()).toEqual(blocked);
+  await expect(f.relay(next, hubPin, boxPin)).rejects.toThrow("release-hold");
+  await expect(f.relay(next, boxPin, hubPin)).rejects.toThrow("release-hold");
+  expect(await run(next, "--apply", f.activationDigest)).toMatchObject({ exit: 1, reply: { reason: "activation-unapproved" } });
+
+  f.busyRemoval(false);
+  f.loseAck("deactivate-store", boxId);
+  expect(await run(next, "--deactivate")).toMatchObject({ exit: 3, reply: { status: "held", pending: [safeStore(boxPin)] } });
+  expect(f.removals()).toEqual([1, 1]);
+  expect(next.beginAffected()).toEqual(blocked);
+  const final = (await f.restart())!;
+  expect(await run(final, "--deactivate")).toEqual(deactivated(f));
+  expect(await run(final, "--deactivate")).toEqual(deactivated(f));
+  const affected = final.beginAffected();
+  expect(affected.ok).toBe(true);
+  if (affected.ok) affected.finish();
+  expect(f.removals()).toEqual([1, 1]);
+  expect(f.commits.filter(row => row.includes("deactivate-store"))).toEqual([`${hubId}:deactivate-store:0`, `${boxId}:deactivate-store:0`]);
+  expect(seedAdmission(final)).toEqual(blocked);
+});
+
+it("reconciles every possible prepare effect before removing anything after a partial apply", async () => {
+  const f = fixture(), first = await f.restart();
+  await restore(f, first);
+  f.loseAck("prepare-store", hubId);
+  expect(await run(first, "--apply", f.activationDigest)).toMatchObject({ exit: 3, reply: { status: "held" } });
+  expect(f.commits).toEqual([`${hubId}:prepare-store:0`]);
+  f.unavailablePrepare(true);
+  expect(await run(first, "--deactivate")).toMatchObject({ exit: 3, reply: { status: "held" } });
+  expect(f.removals()).toEqual([0, 0]);
+  expect(await run(first, "--apply", f.activationDigest)).toMatchObject({ exit: 1, reply: { reason: "activation-unapproved" } });
+  const next = (await f.restart())!;
+  f.unavailablePrepare(false);
+  expect(await run(next, "--deactivate")).toEqual(deactivated(f));
+  expect(f.removals()).toEqual([1, 0]);
+  expect(f.commits).toEqual([`${hubId}:prepare-store:0`, `${hubId}:deactivate-store:0`]);
+});
+
+it("holds both directions if a removal receipt no longer proves the retained indexes", async () => {
+  const f = fixture(), control = await activate(f);
+  f.afterRemoval(() => f.sql(boxPin, db => db.exec(`DROP INDEX ${optionalIndex}`)));
+  expect(await run(control, "--deactivate")).toMatchObject({ exit: 3, reply: { status: "held", pending: [safeStore(boxPin)] } });
+  expect(f.removals()).toEqual([1, 1]);
+  const next = (await f.restart())!;
+  expect(await run(next, "--deactivate")).toMatchObject({ exit: 3, reply: { status: "held", pending: [safeStore(boxPin)] } });
+  expect(f.removals()).toEqual([1, 1]);
+  for (const [from, to] of [[hubPin, boxPin], [boxPin, hubPin]]) await expect(f.relay(next, from!, to!)).rejects.toThrow("release-hold");
+});
+
+it("stops new seeds while a previously admitted seed is not yet settled", async () => {
+  const f = fixture(), control = await activate(f);
+  const inFlight = seedAdmission(control);
+  try {
+    expect(await run(control, "--deactivate")).toMatchObject({ exit: 3, reply: { status: "held", reason: "release-work-unsettled" } });
+    expect(inFlight?.ok).toBe(true);
+    expect(seedAdmission(control)).toEqual(blocked);
+    expect(f.removals()).toEqual([0, 0]);
+  } finally { if (inFlight?.ok) inFlight.finish(); }
+  expect(await run(control, "--deactivate")).toEqual(deactivated(f));
+});
+
+it("does not accept a requested deactivation as controller approval", async () => {
+  const f = fixture(), control = await activate(f);
+  f.ports.deactivation!.approval.activationDigest = fact("different activation");
+  expect(await run(control, "--deactivate")).toMatchObject({ exit: 1, reply: { reason: "deactivation-unapproved" } });
+  expect(f.removals()).toEqual([0, 0]);
 });
 
 it("keeps the resident gate closed across a corrupt release record", async () => {

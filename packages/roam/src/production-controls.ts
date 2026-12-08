@@ -12,6 +12,7 @@ import { parseDoctorReport, remoteDoctor } from "./remote-observations";
 import { INTERCOM_UNIQUENESS_DESCRIPTION } from "./intercom-readiness";
 import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -22,13 +23,13 @@ import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { shellQuote } from "@spider/herdr/sessions/launch-environment";
-import type { Diagnostic, Operation, Peer, RoamConfig, Transport } from "./contracts";
+import type { Diagnostic, Operation, Peer, RoamConfig, SessionRowFleetRound, Transport } from "./contracts";
 import { requestHubControl } from "./control-socket";
-import { LEGACY_MOVE_UPGRADE_ADVICE, assertCompatibleConsumers } from "./diagnostics";
+import { LEGACY_MOVE_UPGRADE_ADVICE, SessionRowFleetHeld, assertCompatibleConsumers, type SessionRowFleetProof } from "./diagnostics";
 import { hubCoreSelection, hubServiceExists, hubServiceFile, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
 import { createLocalDiagnosticPorts, isPendingLaunchDiagnostic, localPendingLaunchDiagnostics } from "./local-diagnostics";
 import { homeChangeInProgress, loadHerdrConfig } from "./production-hub";
-import { compatibleConsumerPorts } from "./remote-observations";
+import { compatibleConsumerPorts, type SessionRowFleetSource } from "./remote-observations";
 import { recheckWorktree } from "./recheck";
 import { openLocalCore, readLocalIdentity } from "./runtime";
 import { listStoreKeys, parseUngathered } from "./store-inventory";
@@ -39,6 +40,44 @@ import { installLocalV0Supervisor, localSupervisorInstallPorts, removeLocalSuper
 import { createHomeStore } from "./relocate/home";
 import { withV0HomeLifecycle } from "./relocate/home-lifecycle";
 import { localHerdrConnection } from "./relocate/local";
+
+function fleetBinding({ manifestDigest, members }: SessionRowFleetRound) {
+  // The holder scan can change while the same proved processes remain loaded.
+  return { manifestDigest, members: members.map(({ censusDigest: _, ...identity }) => identity) };
+}
+
+type SessionRowFleetBoundary = <T>(effect: (proof: SessionRowFleetProof) => T | Promise<T>) => Promise<T>;
+export interface SessionRowFleetGate {
+  enter(): Promise<SessionRowFleetBoundary>;
+  transfer<T>(machineId: string, effect: (peer: Peer, assertCurrent: () => void) => T | Promise<T>): Promise<T>;
+}
+
+/** Release-only compatibility gate. It does not authorize a store, a home, or an effect. */
+export function createSessionRowFleetGate(source: SessionRowFleetSource): SessionRowFleetGate {
+  function prove() {
+    let config: RoamConfig;
+    try { config = source.readConfig(); }
+    catch { throw new SessionRowFleetHeld("fleet-config-unavailable"); }
+    return assertCompatibleConsumers(config, compatibleConsumerPorts(source));
+  }
+  return {
+    /** Both restore and apply enter before any effects. Each slice uses the returned boundary. */
+    async enter() {
+      const admitted = fleetBinding((await prove()).round);
+      return async <T>(effect: (proof: SessionRowFleetProof) => T | Promise<T>): Promise<T> => {
+        const proof = await prove();
+        if (!isDeepStrictEqual(fleetBinding(proof.round), admitted)) throw new SessionRowFleetHeld("fleet-binding-changed");
+        proof.assertCurrent();
+        return effect(proof);
+      };
+    },
+    /** An earlier pass cannot admit a request or send after reconnect. Use the checked handle, not a new resolution. */
+    async transfer<T>(machineId: string, effect: (peer: Peer, assertCurrent: () => void) => T | Promise<T>): Promise<T> {
+      const proof = await prove();
+      return effect(proof.peer(machineId), proof.assertCurrent);
+    },
+  };
+}
 
 export interface ControlResult { code: 0 | 1 | 2 | 3; reason: string; message: string; causeCode?: string; operationId?: string; repairCommand?: string; nextStep?: string; issues?: readonly { reason: string; repairCommand: string; detail?: string; causeCode?: string; severity?: "warning" }[];
   information?: readonly { machine: string; reason: string }[] }

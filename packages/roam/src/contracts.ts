@@ -186,6 +186,22 @@ type ReleaseObservation = ReleaseResultBase & (
   | { status: "observed"; action: "verify-backfill"; proof: VerificationProof });
 export type SessionRowReleaseResult = SessionRowReleaseHold | SessionRowReleaseCommit | ReleaseObservation;
 export type SessionRowReleasePort = (request: SessionRowReleaseArgs) => Promise<SessionRowReleaseResult>;
+
+// The C5 compatibility projection. Process evidence is not part of an action or a durable store receipt.
+export type SessionRowFleetBuild = Readonly<{ sha: string; builtAt: string; version: string }>;
+export type SessionRowFleetProcessKind = "hub" | "supervisor" | "top-level-pi" | "child" | "usage" | "other-writer";
+export type SessionRowFleetProcessIdentity = Readonly<{ kind: SessionRowFleetProcessKind; pid: number; startIdentity: string }>;
+export type SessionRowFleetProcess = SessionRowFleetProcessIdentity & Readonly<{ build: SessionRowFleetBuild; artifactSha256: Digest }>;
+type FleetMachine = Readonly<{ machineId: MachineId; role: "hub" | "box"; routeDigest: Digest | null;
+  archiveSha256: Digest; cliSha256: Digest }>;
+export type SessionRowFleetParticipant = FleetMachine & Readonly<{ build: SessionRowFleetBuild;
+  loadedArtifacts: Readonly<Partial<Record<SessionRowFleetProcessKind, Digest>>> }>;
+export type SessionRowFleetManifest = Readonly<{ version: 1; hubMachineId: MachineId;
+  participants: readonly SessionRowFleetParticipant[]; undoEvidenceManifestDigest: Digest | null }>;
+export type SessionRowFleetMember = FleetMachine & Readonly<{ routeGeneration: string | null; bootIdentity: string;
+  sessionRowReleaseV1: 1; censusDigest: Digest; processes: readonly SessionRowFleetProcess[] }>;
+export type SessionRowFleetRound = Readonly<{ roundId: string; manifestDigest: Digest; members: readonly SessionRowFleetMember[] }>;
+
 export interface Outcome<T> {
   code: 0 | 1 | 2 | 3; reason: string; operationId: string; home: Home | null;
   epoch: number | null; repairCommand: string | null; value: T | null; causeCode?: string; operationKind?: AgentOperationKind;

@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { validUnicode } from "@spider/db-core/roam/hlc";
+import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { parsePullRequest } from "@spider/db-core";
 import type {
-  Outcome, Peer, RoamConfig, SessionRowReleaseAction, SessionRowReleaseArgs, SessionRowReleaseCommit, SessionRowReleaseDigest,
+  Outcome, Peer, RoamConfig, SessionRowFleetBuild, SessionRowFleetManifest, SessionRowFleetMember, SessionRowFleetProcessIdentity,
+  SessionRowFleetProcessKind, SessionRowReleaseAction, SessionRowReleaseArgs, SessionRowReleaseCommit, SessionRowReleaseDigest,
   SessionRowReleaseHold, SessionRowReleaseHoldCode, SessionRowReleaseOperation, SessionRowReleasePin,
   SessionRowReleaseRequest, SessionRowReleaseResult, Transport,
 } from "./contracts";
@@ -128,6 +130,48 @@ function canonical(value: unknown, depth = 0): string {
 }
 export function sessionRowReleaseDigest(domain: string, value: unknown): SessionRowReleaseDigest {
   return createHash("sha256").update(`spider/roam/release-p/v1/${domain}\n${canonical(value)}`).digest("hex") as SessionRowReleaseDigest;
+}
+
+const FLEET_SIZE = 8;
+export const SESSION_ROW_FLEET_PROCESS_LIMIT = 512;
+const processKinds: readonly SessionRowFleetProcessKind[] = ["hub", "supervisor", "top-level-pi", "child", "usage", "other-writer"];
+const processKind = oneOf(...processKinds);
+const opaqueIdentity = (value: unknown): boolean => safeKey(value) && value.trim().length > 0;
+const fleetMachine = { machineId: isMachineId, role: oneOf("hub", "box"), routeDigest: nullable(digest), archiveSha256: digest, cliSha256: digest };
+const buildFields = shape({ sha: v => typeof v === "string" && /^[0-9a-f]{7,40}$/.test(v),
+  builtAt: v => typeof v === "string" && v.length === 24, version: v => typeof v === "string" && v.length <= 100 });
+function cleanBuild(value: unknown): boolean {
+  if (!buildFields(value)) return false;
+  const { sha, builtAt, version } = value as SessionRowFleetBuild;
+  const parsed = parseBuildId(`SPIDER_BUILD_ID=${sha}@${builtAt} v${version}`);
+  return parsed?.sha === sha && parsed.builtAt === builtAt && parsed.version === version && !parsed.dirty;
+}
+const participant = shape({ ...fleetMachine, build: cleanBuild,
+  loadedArtifacts: v => object(v) && Object.entries(v).every(([kind, hash]) => processKind(kind) && digest(hash)) });
+const fleetManifest = shape({ version, hubMachineId: isMachineId, undoEvidenceManifestDigest: nullable(digest),
+  participants: v => Array.isArray(v) && v.length === FLEET_SIZE && Array.from(v).every(participant) });
+const identityFields = { kind: processKind, pid: pos, startIdentity: opaqueIdentity };
+const processIdentity = shape(identityFields);
+const processFact = shape({ ...identityFields, build: cleanBuild, artifactSha256: digest });
+const fleetMember = shape({ ...fleetMachine, routeGeneration: nullable(opaqueIdentity), bootIdentity: opaqueIdentity,
+  sessionRowReleaseV1: version, censusDigest: digest,
+  processes: v => Array.isArray(v) && v.length <= SESSION_ROW_FLEET_PROCESS_LIMIT && Array.from(v).every(processFact) });
+
+export function isSessionRowFleetProcessIdentity(value: unknown): value is SessionRowFleetProcessIdentity {
+  return processIdentity(value);
+}
+
+export function parseSessionRowFleetManifest(value: unknown): SessionRowFleetManifest | null {
+  if (!fleetManifest(value)) return null;
+  const manifest = structuredClone(value) as SessionRowFleetManifest;
+  const participants = [...manifest.participants].sort((a, b) => a.machineId < b.machineId ? -1 : a.machineId > b.machineId ? 1 : 0);
+  return { ...manifest, participants };
+}
+
+export function parseSessionRowFleetMember(value: unknown): SessionRowFleetMember | null {
+  if (!fleetMember(value)) return null;
+  const member = structuredClone(value) as SessionRowFleetMember;
+  return { ...member, processes: [...member.processes].sort((a, b) => a.pid - b.pid) };
 }
 function sameStoreRef(a: SessionRowReleaseHold["target"], b: SessionRowReleaseHold["target"]): boolean {
   return a.machineId === b.machineId && a.storeKey === b.storeKey && a.streamId === b.streamId;

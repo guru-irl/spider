@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { hostingWarningDiagnostic, readHostingWarnings, validHostingWarnings } from "./hosting-warning";
 import { parseSourceCleanup } from "./move";
 import { verifiedHistoricalProvision } from "./journal";
@@ -7,7 +9,10 @@ import { localEntries, readLocal } from "@spider/db-core/roam/local-state";
 import type { PresenceBuild, PresenceRecord } from "@spider/herdr/sessions/presence";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import type { ProcessProbe } from "@spider/herdr/sessions/lease";
-import type { Diagnostic, Peer, RoamConfig } from "./contracts";
+import type { Diagnostic, Peer, RoamConfig, SessionRowFleetMember, SessionRowFleetParticipant,
+  SessionRowFleetProcessIdentity, SessionRowFleetRound, SessionRowReleaseDigest } from "./contracts";
+import { isSessionRowFleetProcessIdentity, parseSessionRowFleetManifest, parseSessionRowFleetMember,
+  SESSION_ROW_FLEET_PROCESS_LIMIT, SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseDigest } from "./session-row-activation";
 
 export const LEGACY_MOVE_UPGRADE_ADVICE = "See the pre-cut release procedure in docs/guide/roaming-upgrade.md#settle-old-work-only-after-approval.";
 
@@ -323,8 +328,185 @@ export function readStatus(config: RoamConfig, ports: StatusPorts): RoamStatus {
     homes, homeConflicts, sessions: [], conversationFeeds: [], stores, peers, warnings, suspensions, incompleteOperations, sourceCleanups, diagnostics };
 }
 
-/** Refuse before any enable effect if a live consumer or writer is incompatible. */
-export async function assertCompatibleConsumers(config: RoamConfig, ports: DiagnosticPorts): Promise<void> {
+type RegisteredKind = Extract<SessionRowFleetProcessIdentity["kind"], "top-level-pi" | "child" | "usage">;
+type CensusRegistration = SessionRowFleetProcessIdentity & { kind: RegisteredKind; probe: ProcessProbe };
+interface SessionRowConsumerCensus {
+  complete: boolean;
+  /** Digest of the independent process and holder enumeration, not the registration list. */
+  digest: string;
+  processes: readonly SessionRowFleetProcessIdentity[];
+  holders: readonly SessionRowFleetProcessIdentity[];
+  registrations: readonly CensusRegistration[];
+}
+export interface SessionRowFleetObservation {
+  /** C5 member from verified install and loaded-artifact evidence. This is not an ordinary `observe consumers` reply. */
+  member: unknown;
+  /** Independently checked enrollment/Core route and current kernel boot identity. */
+  routeDigest: string | null;
+  routeGeneration: string | null;
+  bootIdentity: string;
+  census: SessionRowConsumerCensus;
+  /** Synchronous invalidation check for known process, route, boot and admission changes. No IO to a peer. */
+  isCurrent(): boolean;
+}
+export interface SessionRowFleetProbe {
+  roundId: string;
+  manifestDigest: SessionRowReleaseDigest;
+  timeoutMs: number;
+  maxBytes: number;
+  signal: AbortSignal;
+}
+export interface SessionRowFleetPorts {
+  mode: "session-row-release";
+  manifest: unknown;
+  /** From private controller admission, never from the operation asserting it. */
+  approvedManifestDigest: string;
+  now(): number;
+  readConfig(): RoamConfig;
+  observe(machine: DiagnosticMachine, probe: SessionRowFleetProbe): Promise<(SessionRowFleetObservation & { peer: Peer | null }) | null>;
+}
+export interface SessionRowFleetProof {
+  readonly round: SessionRowFleetRound;
+  assertCurrent(): void;
+  peer(machineId: string): Peer;
+}
+export class SessionRowFleetHeld extends Error {
+  readonly code = "unsupported-consumer";
+  constructor(check: string, machineId?: string) {
+    super(`unsupported-consumer: ${check}${machineId ? ` (${machineId})` : ""}`);
+  }
+}
+
+function registeredKind(kind: SessionRowFleetProcessIdentity["kind"]): boolean {
+  return kind === "top-level-pi" || kind === "child" || kind === "usage";
+}
+
+/** Reconcile two independent enumerations with current registrations. Absence in a list is not proof of exit. */
+function reconcileCensus(census: SessionRowConsumerCensus): Map<number, SessionRowFleetProcessIdentity> | null {
+  if (census.complete !== true || ![census.processes, census.holders, census.registrations]
+    .every(rows => Array.isArray(rows) && rows.length <= SESSION_ROW_FLEET_PROCESS_LIMIT)) return null;
+  const required = new Map<number, SessionRowFleetProcessIdentity>();
+  for (const rows of [census.processes, census.holders]) {
+    const seen = new Set<number>();
+    for (const row of rows) {
+      if (!isSessionRowFleetProcessIdentity(row) || seen.has(row.pid)) return null;
+      seen.add(row.pid);
+      const previous = required.get(row.pid);
+      if (previous && (previous.kind !== row.kind || previous.startIdentity !== row.startIdentity)) return null;
+      required.set(row.pid, row);
+    }
+  }
+  if (required.size > SESSION_ROW_FLEET_PROCESS_LIMIT) return null;
+  const unmatched = new Set([...required.values()].filter(row => registeredKind(row.kind)).map(row => row.pid));
+  const seen = new Set<number>();
+  for (const { probe, ...record } of census.registrations) {
+    if (!isSessionRowFleetProcessIdentity(record) || !registeredKind(record.kind) || seen.has(record.pid)) return null;
+    seen.add(record.pid);
+    const observed = required.get(record.pid), current = verifiedProbe(probe);
+    if (current.kind === "unknown") return null;
+    if (current.kind === "absent") {
+      if (observed) return null;
+      continue;
+    }
+    if (!isSessionRowFleetProcessIdentity({ ...record, startIdentity: current.startIdentity }) ||
+        observed && observed.startIdentity !== current.startIdentity) return null;
+    if (current.startIdentity !== record.startIdentity) continue; // A verified PID reuse proves the old process exited.
+    if (observed?.kind !== record.kind) return null;
+    unmatched.delete(record.pid);
+  }
+  return unmatched.size ? null : required;
+}
+
+function verifiedFleetMember(observation: SessionRowFleetObservation, expected: SessionRowFleetParticipant): SessionRowFleetMember | null {
+  const member = parseSessionRowFleetMember(observation.member);
+  if (!member || member.machineId !== expected.machineId || member.role !== expected.role ||
+      member.routeDigest !== expected.routeDigest || member.routeDigest !== observation.routeDigest ||
+      member.routeGeneration !== observation.routeGeneration || (member.routeGeneration === null) !== (member.role === "hub") ||
+      member.bootIdentity !== observation.bootIdentity || member.archiveSha256 !== expected.archiveSha256 || member.cliSha256 !== expected.cliSha256 ||
+      member.censusDigest !== observation.census.digest) return null;
+  const required = reconcileCensus(observation.census);
+  if (!required || member.processes.length !== required.size) return null;
+  let hubs = 0, supervisors = 0;
+  const pids = new Set<number>();
+  for (const process of member.processes) {
+    const current = required.get(process.pid);
+    if (!current || pids.has(process.pid) || current.kind !== process.kind || current.startIdentity !== process.startIdentity ||
+        !isDeepStrictEqual(process.build, expected.build) || process.artifactSha256 !== expected.loadedArtifacts[process.kind]) return null;
+    pids.add(process.pid);
+    if (process.kind === "hub") hubs++;
+    if (process.kind === "supervisor") supervisors++;
+  }
+  return (member.role === "hub" ? hubs === 1 : hubs === 0 && supervisors > 0) ? member : null;
+}
+
+async function proveSessionRowFleet(config: RoamConfig, ports: SessionRowFleetPorts): Promise<SessionRowFleetProof> {
+  const pinned = structuredClone(config);
+  const machines = new Map(enrolledMachines(pinned).map(machine => [machine.machineId, machine]));
+  const manifest = parseSessionRowFleetManifest(ports.manifest);
+  if (!manifest || manifest.undoEvidenceManifestDigest === null || pinned.role !== "hub" || !pinned.enabled ||
+      pinned.hubMachineId !== pinned.machineId || manifest.hubMachineId !== pinned.machineId ||
+      machines.size !== manifest.participants.length || pinned.peers.length + 1 !== machines.size ||
+      new Set(manifest.participants.map(entry => entry.machineId)).size !== machines.size ||
+      manifest.participants.some(entry => machines.get(entry.machineId)?.role !== entry.role ||
+        (entry.routeDigest === null) !== (entry.machineId === pinned.machineId))) throw new SessionRowFleetHeld("fleet-roster-unproved");
+  const manifestDigest = sessionRowReleaseDigest("manifest", manifest);
+  if (manifestDigest !== ports.approvedManifestDigest) throw new SessionRowFleetHeld("manifest-not-approved");
+
+  const timeoutMs = Math.min(30_000, pinned.limits.controlMs);
+  const maxBytes = Math.min(SESSION_ROW_RELEASE_CONTROL_BYTES, pinned.limits.replyBytes);
+  const startedAt = ports.now();
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1 ||
+      !Number.isFinite(startedAt) || startedAt < 0) throw new SessionRowFleetHeld("fleet-budget-unproved");
+  const roundId = randomUUID();
+  const controller = new AbortController();
+  const probe = { roundId, manifestDigest, maxBytes, timeoutMs, signal: controller.signal };
+  const age = () => ports.now() - startedAt;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { reject(new SessionRowFleetHeld("fleet-observation-deadline")); controller.abort(); }, timeoutMs);
+  });
+  try {
+    const observations = await Promise.race([timeout, Promise.all(manifest.participants.map(async entry => {
+      const machine = machines.get(entry.machineId)!;
+      try {
+        const observation = await ports.observe(machine, probe);
+        if (observation && isDeepStrictEqual(observation.peer, machine.peer)) {
+          const member = verifiedFleetMember(observation, entry);
+          if (member && Buffer.byteLength(JSON.stringify(member)) <= maxBytes) return { member, observation };
+        }
+      } catch { /* Do not return probe errors, locators or remote text. */ }
+      throw new SessionRowFleetHeld("fleet-member-unproved", entry.machineId);
+    }))]);
+    const elapsed = age();
+    if (!Number.isFinite(elapsed) || elapsed < 0 || elapsed >= timeoutMs) throw new SessionRowFleetHeld("fleet-observation-deadline");
+    function assertCurrent() {
+      try {
+        const current = isDeepStrictEqual(ports.readConfig(), pinned) && observations.every(({ observation }) => observation.isCurrent() === true);
+        const elapsed = age();
+        if (current && Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 60_000) return;
+      } catch { /* Unknown current state is a hold, not a reusable pass. */ }
+      throw new SessionRowFleetHeld("fleet-proof-stale");
+    }
+    assertCurrent();
+    const round: SessionRowFleetRound = { roundId, manifestDigest, members: observations.map(({ member }) => member) };
+    const peers = new Map(observations.map(({ member, observation }) => [member.machineId, observation.peer]));
+    return { round, assertCurrent, peer(machineId) {
+      assertCurrent();
+      const peer = peers.get(machineId);
+      if (!peer) throw new SessionRowFleetHeld("fleet-peer-unproved");
+      return peer;
+    } };
+  } catch (error) {
+    controller.abort();
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+
+/** Legacy enable stays presence-based. A release round requires independent, exact fleet evidence. */
+export function assertCompatibleConsumers(config: RoamConfig, ports: SessionRowFleetPorts): Promise<SessionRowFleetProof>;
+export function assertCompatibleConsumers(config: RoamConfig, ports: DiagnosticPorts): Promise<void>;
+export async function assertCompatibleConsumers(config: RoamConfig, ports: DiagnosticPorts | SessionRowFleetPorts): Promise<void | SessionRowFleetProof> {
+  if ("mode" in ports) return proveSessionRowFleet(config, ports);
   for (const machine of enrolledMachines(config)) {
     const diagnostics = await inspectMachine(machine, ports, true);
     if (diagnostics.length) throw new Error(diagnostics.map(item => item.reason).join(" "));

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, rmSync, writeSync } from "node:fs";
 import type { BigIntStats } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { Db } from "@spider/db-core";
+import { assertTestDbPath, type Db } from "@spider/db-core";
 import { parsePublicationFailure } from "./intercom-publication";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import type { LegacyUpgradeInventory } from "./legacy-upgrade";
@@ -23,7 +24,7 @@ const MAX_MAILBOX_PROOF_BYTES = 1024;
 const MAX_DECODED_EVIDENCE_BYTES = 8 * 1024 * 1024;
 const SQLITE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
 type InventoryDbRole = keyof typeof LEGACY_PAIR_SIDECAR_CHANGES;
-type OpenInventoryDb = (file: string) => DatabaseSync;
+type OpenInventoryDb = (file: string, privateCopy: boolean) => DatabaseSync;
 type JournalProbeLimits = { operations: number; actions: number; decodedBytes: number; milliseconds: number };
 const JOURNAL_PROBE_LIMITS: JournalProbeLimits = { operations: 256, actions: 2048, decodedBytes: MAX_DECODED_EVIDENCE_BYTES, milliseconds: 1000 };
 type EvidenceDatabase = Pick<Db, "prepare"> | Pick<DatabaseSync, "prepare">;
@@ -135,23 +136,84 @@ const digest = (value: unknown): value is string => typeof value === "string" &&
 const safeId = (value: unknown): string => typeof value === "string" ? value.replace(/[^A-Za-z0-9._:-]/g, "?").slice(0, 128) : "unknown";
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const owned = (stat: BigIntStats): boolean => typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
-const privateSqliteFile = (stat: BigIntStats): boolean => stat.isFile() && !stat.isSymbolicLink() && owned(stat) && stat.nlink === 1n &&
-  (process.platform === "win32" || (stat.mode & 0o7777n) === 0o600n);
+const safeSqliteFile = (stat: BigIntStats, privateMode = true): boolean => stat.isFile() && !stat.isSymbolicLink() && owned(stat) && stat.nlink === 1n &&
+  (process.platform === "win32" || (privateMode ? (stat.mode & 0o7777n) === 0o600n : (stat.mode & 0o022n) === 0n));
 
-/** Only the fresh bootstrap process uses this reader. SQLite owns all data fds. */
+function copyIdleInventoryMain(file: string, copy: string, main: BigIntStats, changed: LegacyPairFailureDetail): void {
+  const source = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (stamp(fstatSync(source, { bigint: true })) !== stamp(main)) throw new InventoryHold(changed);
+    const destination = openSync(copy, "wx", 0o600);
+    try {
+      const bytes = Buffer.alloc(1024 * 1024);
+      for (let left = main.size; left > 0n;) {
+        const count = readSync(source, bytes, 0, Math.min(bytes.length, Number(left)), null);
+        if (count === 0) throw new InventoryHold(changed);
+        for (let offset = 0; offset < count;) offset += writeSync(destination, bytes, offset, count - offset);
+        left -= BigInt(count);
+      }
+    } finally { closeSync(destination); }
+  } finally { closeSync(source); }
+}
+
+/** Only the fresh bootstrap process uses this reader. SQLite owns all fds for a live WAL read. */
 function readInventoryWal<T>(file: string, role: InventoryDbRole, open: OpenInventoryDb, read: (db: DatabaseSync) => T,
-  expected?: { dev: string; ino: string }): { data: T; binding: string; recheck: () => void } | undefined {
+  expected?: { dev: string; ino: string; storage: "private" | "native" }): { data: T; binding: string; recheck: () => void } | undefined {
   const before = SQLITE_SUFFIXES.map(suffix => statIfPresent(file + suffix));
   const [main, wal, shm, rollback] = before;
-  if (before.some(info => info && !privateSqliteFile(info)) || rollback || !main && (wal || shm)) throw new Error("Unsafe SQLite evidence");
+  const privateMode = role === "journal" || expected?.storage === "private";
+  if (before.some(info => info && !safeSqliteFile(info, privateMode)) || rollback || !main && (wal || shm)) throw new Error("Unsafe SQLite evidence");
   if (expected && (!main || String(main.dev) !== expected.dev || String(main.ino) !== expected.ino)) throw new EvidenceChanged();
   if (!main) return undefined;
-  // Never open an idle WAL database. Its last holder may still exit after this
-  // check, so recheck even if SQLite fails before it acquires a read lock.
-  if (!wal || !shm) throw new InventoryHold(role === "journal" ? "journal-sidecars-absent" : "store-sidecars-absent");
+  assertTestDbPath(file);
+  if (!!wal !== !!shm) throw new InventoryHold(role === "journal" ? "journal-sidecars-absent" : "store-sidecars-absent");
   const parent = dirname(file), directory = lstatSync(parent, { bigint: true });
   if (!directory.isDirectory() || !owned(directory) || (directory.mode & 0o022n) !== 0n) throw new Error("Unsafe SQLite directory");
   const parentBinding = directoryIdentity(directory), files = before.map(sqliteFileBinding);
+  const checkParent = () => {
+    const current = lstatSync(parent, { bigint: true });
+    if (current.mode !== directory.mode || directoryIdentity(current) !== parentBinding || realpathSync(parent) !== parent) throw new EvidenceChanged();
+  };
+  const observe = (probeFile: string, recheck: () => void, privateCopy = false) => {
+    const db = open(probeFile, privateCopy);
+    try {
+      if (db.location() !== probeFile) throw new EvidenceChanged();
+      recheck();
+      db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN");
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" || db.prepare("PRAGMA encoding").get()?.encoding !== "UTF-8")
+        throw new Error("Unexpected SQLite mode or encoding");
+      const data = read(db);
+      recheck(); // A live transaction still holds its SQLite read locks here.
+      db.exec("ROLLBACK");
+      return data;
+    } finally { db.close(); }
+  };
+  if (!wal || !shm) {
+    const changed = role === "journal" ? "journal-changed-during-probe" : "catalog-store-changed-during-probe";
+    const mainStamp = stamp(main);
+    const recheck = () => {
+      const current = statIfPresent(file);
+      if (!current || stamp(current) !== mainStamp || SQLITE_SUFFIXES.slice(1).some(suffix => statIfPresent(file + suffix))) throw new InventoryHold(changed);
+      checkParent();
+    };
+    // A read-only SQLite open can still create WAL and SHM files. Let it do so
+    // only for the private copy, and discard that proof if the source changed.
+    return withPinnedLegacyDirectory(parent, directory, () => {
+      recheck();
+      const tempRoot = realpathSync(tmpdir());
+      if (tempRoot === parent || tempRoot.startsWith(parent + sep)) throw new Error("Unsafe SQLite scratch directory");
+      const scratch = mkdtempSync(join(tempRoot, "spider-roam-inventory-"));
+      try {
+        const copy = join(scratch, "snapshot.db");
+        copyIdleInventoryMain(file, copy, main, changed);
+        recheck();
+        const data = observe(copy, recheck, true);
+        return { data, binding: JSON.stringify([parentBinding, directory.mode.toString(), mainStamp]), recheck };
+      } finally {
+        try { recheck(); } finally { rmSync(scratch, { recursive: true, force: true }); }
+      }
+    });
+  }
   let openingStarted = false;
   const recheck = () => {
     const [nextMain, nextWal, nextShm, nextRollback] = SQLITE_SUFFIXES.map(suffix => statIfPresent(file + suffix));
@@ -160,7 +222,7 @@ function readInventoryWal<T>(file: string, role: InventoryDbRole, open: OpenInve
     if (!nextWal || !nextShm || sqliteFileBinding(nextWal) !== files[1] || sqliteFileBinding(nextShm) !== files[2] ||
         nextWal.size < wal.size || nextShm.size < shm.size) {
       const replacedOrEmptied = (old: BigIntStats, next: BigIntStats | null, possiblyReused = false) =>
-        next?.size === 0n && privateSqliteFile(next) && (next.dev !== old.dev || next.ino !== old.ino || old.size !== 0n || possiblyReused);
+        next?.size === 0n && safeSqliteFile(next, privateMode) && (next.dev !== old.dev || next.ino !== old.ino || old.size !== 0n || possiblyReused);
       // SQLite can recreate an empty WAL under the old inode number, but this
       // read-only SHM connection cannot recreate a lost SHM. Name the empty
       // WAL seen after the loss rather than claiming which process made it.
@@ -168,27 +230,16 @@ function readInventoryWal<T>(file: string, role: InventoryDbRole, open: OpenInve
       const emptyShm = replacedOrEmptied(shm, nextShm);
       throw new InventoryHold(LEGACY_PAIR_SIDECAR_CHANGES[role][emptyWal ? (emptyShm ? "both" : "wal") : (emptyShm ? "shm" : "none")]);
     }
-    const current = lstatSync(parent, { bigint: true });
-    if (sqliteFileBinding(nextMain) !== files[0] || nextRollback || current.mode !== directory.mode ||
-        directoryIdentity(current) !== parentBinding || realpathSync(parent) !== parent) throw new EvidenceChanged();
+    if (sqliteFileBinding(nextMain) !== files[0] || nextRollback) throw new EvidenceChanged();
+    checkParent();
   };
   return withPinnedLegacyDirectory(parent, directory, () => {
     recheck();
     try {
       openingStarted = true;
-      const db = open(file);
-      try {
-        if (db.location() !== file) throw new EvidenceChanged();
-        recheck();
-        db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN");
-        if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" || db.prepare("PRAGMA encoding").get()?.encoding !== "UTF-8")
-          throw new Error("Unexpected SQLite mode or encoding");
-        const data = read(db);
-        recheck(); // The transaction still has its SQLite read locks here.
-        db.exec("ROLLBACK");
-        const binding = JSON.stringify([parentBinding, directory.mode.toString(), ...files.slice(0, role === "journal" ? 1 : 3)]);
-        return { data, binding, recheck };
-      } finally { db.close(); }
+      const data = observe(file, recheck);
+      const binding = JSON.stringify([parentBinding, directory.mode.toString(), ...files.slice(0, role === "journal" ? 1 : 3)]);
+      return { data, binding, recheck };
     } finally {
       recheck();
       // Never remove even an empty sidecar. The next holder may be using it.
@@ -430,7 +481,7 @@ class MarkerObservation {
       this.inJournalDirectory(root, roam => this.withStableEvidence(() => {
         const file = join(roam, "journal.db");
         const before = SQLITE_SUFFIXES.map(suffix => this.stat(file + suffix, `journal${suffix}`));
-        for (const info of before) if (info && (!privateSqliteFile(info) || info.size > BigInt(LEGACY_JOURNAL_MAX_BYTES)))
+        for (const info of before) if (info && (!safeSqliteFile(info) || info.size > BigInt(LEGACY_JOURNAL_MAX_BYTES)))
           throw new Error("Unsafe journal evidence");
         if (before[3] || !before[0] && before.slice(1).some(Boolean) ||
             (before[0]?.size ?? 0n) + (before[1]?.size ?? 0n) > BigInt(LEGACY_JOURNAL_MAX_BYTES)) throw new Error("Unverifiable journal evidence");

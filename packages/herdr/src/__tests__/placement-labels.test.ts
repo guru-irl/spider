@@ -150,7 +150,7 @@ it.each([
   const ports: ExactSessionLaunchPorts = {
     leases, processInventory: inventory, processIdentity: launcher,
     env: { SPIDER_GLOBAL_ROOT: globalRoot, PI_CODING_AGENT_DIR: agent }, bootId,
-    limits: async () => ({ soft: 1024, hard: 100_000 }), shell: '/bin/sh', machineId: 'machine-1',
+    limits: async () => ({ soft: 1024, hard: 100_000 }), shell: '/bin/sh', machineId: 'machine-1.invalid',
     core: { session: 'core', socket: join(root, 'core.sock'), coreId: 'core-1' },
     launchMs: 1000, now: () => now, wait: async ms => { await changed; now += ms; },
     reconcileLaunch: async () => ({ receipt: 'unknown', terminal: 'unknown' }),
@@ -170,7 +170,7 @@ it.each([
     epoch: 2, moveId: 'move-1', pi: join(root, 'pi') }, ports);
   expect(spawned).toHaveLength(1);
   expect(spawned[0].terminal!.labels).toEqual({ ...expected, 'spider.kind': 'session', 'spider.session': 'session-1',
-    'spider.machine': 'machine-1', 'spider.roam.epoch': '2', 'spider.roam.move': 'move-1', 'spider.roam.operation': result.operationId });
+    'spider.machine': 'machine-1.invalid', 'spider.roam.epoch': '2', 'spider.roam.move': 'move-1', 'spider.roam.operation': result.operationId });
 });
 
 it('does not start a lookup after the remaining allowance is exhausted', async () => {

@@ -49,6 +49,10 @@ describe("registered decision actions", () => {
       ui: { ...fixture.ctx.ui, custom: async () => undefined,
       theme: accentFixtureTheme(), setTheme: () => ({ success: true }), setWidget() {}, setFooter() {}, getEditorText: () => "" } };
     let tool!: Tool;
+    const commands = new Map<string, () => unknown>();
+    fixture.pi.registerCommand = ((name: string, definition: { handler(args: string, context: unknown): unknown }) => {
+      commands.set(name, () => definition.handler("", ctx));
+    }) as unknown as typeof fixture.pi.registerCommand;
     fixture.pi.registerTool = ((definition: Tool & { name: string }) => {
       if (definition.name === "spider") tool = definition;
     }) as typeof fixture.pi.registerTool;
@@ -62,7 +66,7 @@ describe("registered decision actions", () => {
     };
     shutdown.push(() => emit("session_shutdown", "quit"));
     return {
-      tool, openStore, ctx, manager, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
+      tool, commands, openStore, ctx, manager, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
       run: (args: Record<string, unknown>, context: unknown = ctx) => tool.execute("decision-call", args, undefined, undefined, context),
     };
   }
@@ -303,6 +307,56 @@ describe("registered decision actions", () => {
     expect(store.list()[2]).toMatchObject({ title: "😀".repeat(60), revision: 2 });
     expect(store.list()[2].recommended).toBeUndefined();
     expect((await h.run({ ...status, risks: [] })).isError).toBe(false);
+  });
+
+  it("holds both tool posts and pane answers with actionable unreadable-history advice", async () => {
+    const h = mounted();
+    await h.start();
+    expect((await h.run(post)).details).toMatchObject({ id: "D1" });
+    type Pane = { render(width: number): string[]; handleInput(data: string): void };
+    const view: { overlay?: Pane } = {};
+    const custom = (factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => unknown) => new Promise<void>(resolve => {
+      view.overlay = factory({ terminal: { rows: 38 }, requestRender() {} }, accentFixtureTheme(), {}, resolve) as Pane;
+    });
+    h.ctx.ui.custom = custom as unknown as typeof h.ctx.ui.custom;
+    h.commands.get("decisions")!();
+    const overlay = view.overlay;
+    if (!overlay) throw new Error("Decision pane did not open");
+    vi.spyOn(h.ctx.sessionManager, "getEntries").mockImplementation(() => { throw new Error("Fixture history unavailable"); });
+    try {
+      overlay.handleInput("1");
+      overlay.handleInput("\r");
+      const pane = plain(overlay.render(120));
+      const refused = await h.run(post);
+      expect(refused.isError).toBe(true);
+      for (const message of [pane, text(refused)]) {
+        expect(message).toMatch(/can't read[\s\S]*earlier history/i);
+        expect(message).toMatch(/decisions[\s\S]*hold[\s\S]*protect[\s\S]*numbers/i);
+        expect(message).toMatch(/reopen[\s\S]*session/i);
+        expect(message).not.toContain("/doctor");
+      }
+      expect(openProjectStore(h.manager).list()).toMatchObject([{ id: "D1", state: "open" }]);
+    } finally { overlay.handleInput("\x1b"); }
+  });
+
+  it("returns input errors for oversized and hidden-format tool writes", async () => {
+    const h = mounted();
+    await h.start();
+    const over = `${"é".repeat(4096)}x`;
+    for (const [args, field] of [
+      [{ ...post, why: over }, "why"],
+      [{ ...post, title: "Cache\u202estrategy" }, "title"],
+      [{ ...post, options: [{ ...options[0], label: "Write\u200bthrough" }, options[1]] }, "options[0].label"],
+      [{ ...status, headline: "Cache\u2066planning" }, "headline"],
+      [{ ...status, now: ["Measure\u2060writes"] }, "now[0]"],
+    ] as const) {
+      const refused = await h.run(args);
+      expect(refused.isError, field).toBe(true);
+      expect(refused.details).toMatchObject({ field });
+    }
+    const store = openProjectStore(h.manager);
+    expect(store.list()).toEqual([]);
+    expect(store.viewStatus()).toBeNull();
   });
 
   it("does not give database advice for an unexpected action error", async () => {

@@ -496,7 +496,11 @@ describe("decision delivery", () => {
           { id: "D3", deliveredAt: null },
         ]);
         expect(live.active().store.list()[1]).toMatchObject({ id: "D2", deliveredAt: 12345 });
-        expect(loggedWarnings(manager.getSessionId(), "decisions")).toContainEqual(expect.stringMatching(/D1.*receipt.*conflict/i));
+        const warnings = loggedWarnings(manager.getSessionId(), "decisions");
+        expect(warnings).toContainEqual(expect.stringMatching(/D1.*receipt.*conflict/i));
+        const warning = warnings.find(message => /D1.*receipt.*conflict/i.test(message));
+        expect(warning).toMatch(/keep.*history/i);
+        expect(warning).not.toContain("/doctor");
         live.emit("session_shutdown", "quit");
       }
       expect(receipts(fromDisk(manager)).map(row => row.id)).toEqual(mismatch === "duplicate" ? ["D1", "D1", "D2"] : ["D1", "D2"]);
@@ -554,7 +558,14 @@ describe("decision delivery", () => {
     expect(live.active().store.pendingAnswers().map(row => row.id)).toEqual(mode === "unreadable" ? ["D1"] : []);
     expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
     if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual([receipt]);
-    if (mode === "unreadable") expect(loggedWarnings(manager.getSessionId(), "decisions")).toEqual([expect.stringMatching(/Could not read saved decision answers/)]);
+    if (mode === "unreadable") {
+      const warnings = loggedWarnings(manager.getSessionId(), "decisions");
+      expect(warnings).toEqual([expect.stringMatching(/Could not read saved decision answers/)]);
+      expect(warnings[0]).toMatch(/can't read.*earlier history/i);
+      expect(warnings[0]).toMatch(/decisions.*hold.*protect.*numbers/i);
+      expect(warnings[0]).toMatch(/reopen.*session/i);
+      expect(warnings[0]).not.toContain("/doctor");
+    }
   });
 
   it("does not send a pending answer in an RPC activation with dialog UI", async () => {

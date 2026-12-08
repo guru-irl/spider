@@ -104,6 +104,25 @@ it("shows ordered decisions and previews at the 110-column breakpoint", () => {
   expect(app.seen.at(-1)).toEqual(["D3", 1]);
 });
 
+it("escapes legacy format characters without changing the selected answer", () => {
+  const label = "Café\u2066yes";
+  const legacy: DecisionView = { ...cache, title: "Café\u202eplan", why: "Old\u200bnotes remain.",
+    question: "Choose\u061cnow?", options: [{ label, effect: "Effect\u2060text.", preview: "Preview\u200btext" }, cache.options[1]!],
+    recommended: undefined };
+  const app = fixture([legacy]);
+  for (const width of [80, 120]) {
+    const text = app.text(width);
+    for (const value of ["Café\\u202eplan", "Old\\u200bnotes", "Choose\\u061cnow", "Café\\u2066yes", "Effect\\u2060text", "Preview\\u200btext"]) {
+      expect(text).toContain(value);
+    }
+    expect(text).not.toMatch(/\p{Cf}/u);
+  }
+  app.key("1");
+  app.key("\r");
+  expect(app.submitted[0]?.answer).toEqual({ kind: "options", labels: [label] });
+  expect(legacy.options[0]?.label).toBe(label);
+});
+
 it("keeps drafts and submits only the current revision", () => {
   const app = fixture();
   app.text();

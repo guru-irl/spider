@@ -1029,14 +1029,33 @@ async function run(): Promise<unknown> {
         atomicWrite(archive, bytes, 0o600, false, ".release-");
         try { mkdirSync(installPrefix, { mode: 0o700 }); }
         catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") bad("published-release-mismatch"); throw error; }
-        syncDirectory(dirname(installPrefix));
-        // Never run npm against a directory left behind by a previous worker.
-        await npmCommand("release", npm, ["install", "--prefix", installPrefix, "--no-audit", "--no-fund", archive], env, timeout);
-        installWalk(installPrefix, true);
-        const identity = releaseIdentity(home, npmPrefix, release, maximum);
-        atomicWrite(join(installPrefix, RELEASE_PUBLICATION_FILE), Buffer.from(JSON.stringify({ version: 1, sha256: sha, ...identity })), 0o600, true);
-        syncDirectory(installPrefix);
-        provePublication();
+        const created = lstatSync(installPrefix), publication = join(installPrefix, RELEASE_PUBLICATION_FILE);
+        try {
+          syncDirectory(dirname(installPrefix));
+          // Never run npm against a directory left behind by a previous worker.
+          await npmCommand("release", npm, ["install", "--prefix", installPrefix, "--no-audit", "--no-fund", archive], env, timeout);
+          installWalk(installPrefix, true);
+          const identity = releaseIdentity(home, npmPrefix, release, maximum);
+          atomicWrite(publication, Buffer.from(JSON.stringify({ version: 1, sha256: sha, ...identity })), 0o600, true);
+          syncDirectory(installPrefix);
+          provePublication();
+        } catch (error) {
+          // Only this lock holder knows it created these unpublished bytes.
+          // A marker may exist even if the publication's directory sync failed.
+          try {
+            const parent = dirname(installPrefix), failed = join(parent, ".failed");
+            if (existingInstallDirectory(home, parent, npmPrefix)) {
+              const current = lstatSync(installPrefix);
+              if (current.isDirectory() && own(current) && current.dev === created.dev && current.ino === created.ino && !exists(publication)) {
+                ensurePrivate(home, failed, true, true, npmPrefix);
+                renameSync(installPrefix, join(failed, sha + "-" + randomUUID()));
+                syncDirectory(failed);
+                syncDirectory(parent);
+              }
+            }
+          } catch { /* Keep the original failure. Any unproved contents still at the digest path hold on retry. */ }
+          throw error;
+        }
       }
       const piVersionProbe = () => spawnSync(pi, ["--version"], { env, encoding: "utf8", timeout: 15_000, maxBuffer: 4096 });
       const existingPi = exists(pi) ? piVersionProbe() : null;

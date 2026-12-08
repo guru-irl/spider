@@ -63,14 +63,24 @@ test('full rollback removes historically installed files and the endpoint regist
 test('full rollback retains a changed registry and reports incomplete restoration until repaired', async () => {
   const f = await fixture(); await setupHerdr(f.request, f.parts);
   const installed = await fs.readFile(f.paths.registry), output: string[] = [];
-  await put(f.paths.registry, '{"user":"changed registry"}\n');
+  await put(f.paths.registry, '{"version":1,"packageRoot":"/home/other"}\n');
   const ports = { request: async () => f.request, setupParts: async () => f.parts, doctorParts: async () => { throw new Error('unused'); }, stdout: (text: string) => output.push(text), stderr: (text: string) => output.push(text) };
   expect(await runHerdrCli(['rollback'], ports)).toBe(3);
-  expect(await fs.readFile(f.paths.registry, 'utf8')).toBe('{"user":"changed registry"}\n');
+  expect(await fs.readFile(f.paths.registry, 'utf8')).toBe('{"version":1,"packageRoot":"/home/other"}\n');
   expect((await readJournal(f.request.journalRoot)).entries.map(entry => entry.path)).toEqual([f.paths.registry]);
   await fs.writeFile(f.paths.registry, installed);
   expect(await runHerdrCli(['rollback'], ports)).toBe(0);
   expect((await snapshot(f.paths.registry)).bytes).toBeNull();
+});
+
+test('full rollback refuses a malformed registry without overwriting it', async () => {
+  const f = await fixture(); await setupHerdr(f.request, f.parts);
+  const edited = '{"user":"changed registry"}\n', output: string[] = [];
+  await put(f.paths.registry, edited);
+  const ports = { request: async () => f.request, setupParts: async () => f.parts, doctorParts: async () => { throw new Error('unused'); }, stdout: (text: string) => output.push(text), stderr: (text: string) => output.push(text) };
+  expect(await runHerdrCli(['rollback'], ports)).toBe(1);
+  expect(await fs.readFile(f.paths.registry, 'utf8')).toBe(edited);
+  expect(output.join('')).toContain('pane-installation-unsafe');
 });
 
 test('a failed attempt is undoable before any successful retry', async () => {
@@ -113,8 +123,9 @@ test('undo restores setup-owned bookkeeping despite an intervening journal write
 
 test('an endpoint-only upgrade is checkpointed before its first registry write', async () => {
   const f = await fixture(); await setupHerdr(f.request, f.parts);
-  const before = await values(f.all), next = '{"version":1,"packageRoot":"/home/fixture","endpoint":{"protocol":1,"generation":3}}\n';
-  f.parts.paneEndpointPlan = async () => ({ paths: [f.paths.registry], changed: (await fs.readFile(f.paths.registry, 'utf8')) !== next });
+  const digest = 'b'.repeat(64);
+  const before = await values(f.all), next = JSON.stringify({ version: 1, packageRoot: '/home/fixture', endpoint: { file: `endpoints/pane-endpoint-${digest}.mjs`, digest, protocol: 1 } });
+  f.parts.paneEndpointPlan = async () => ({ paths: [f.paths.registry], changed: (await fs.readFile(f.paths.registry, 'utf8')) !== next, files: [{ path: f.paths.registry, bytes: Buffer.from(next), expected: (await snapshot(f.paths.registry)).hash }] });
   f.parts.stagePaneEndpoint = async () => { await put(f.paths.registry, next); return [f.paths.registry]; };
   await setupHerdr(f.request, f.parts);
   await undoHerdrUpgrade(f.request, f.parts);

@@ -14,7 +14,7 @@ import { shellQuote } from '../sessions/resume.js';
 import { chmod, lstat, mkdir, rmdir } from 'node:fs/promises';
 import type { RuntimeDirectoryProbe } from '../remote/runtime.js';
 import { planModStorage } from './mod-storage.js';
-import { collectCheckpointBlobs, assertSetupNotUndoing, beginRunCheckpoint, finishRunCheckpoint, readCheckpoint, pendingCheckpointBaselines, recordRemoteWrite, recordCheckpointIntents, recordCheckpointEffects, recordCheckpointWrites, undoUpgrade, includeRegistryCheckpoint, completeDanglingCheckpoint, supersedeCheckpoint, checkpointBaseline, checkpointBytes, type UpgradeCheckpoint, type UpgradeUndoResult } from './checkpoint.js';
+import { collectCheckpointBlobs, assertSetupNotUndoing, beginRunCheckpoint, finishRunCheckpoint, readCheckpoint, pendingCheckpointBaselines, recordRemoteWrite, recordCheckpointIntents, recordCheckpointEffects, recordCheckpointWrites, undoUpgrade, includeRegistryCheckpoint, completeDanglingCheckpoint, supersedeCheckpoint, checkpointBaseline, checkpointBytes, registryTargetSnapshot, type UpgradeCheckpoint, type UpgradeUndoResult } from './checkpoint.js';
 
 import { globalHerdrTemplatePaths } from '../templates/paths.js';
 import { LEGACY_SPIDER_LAYOUT, LEGACY_SPIDER_LAYOUT_KEYS, SPIDER_LAYOUT, SPIDER_LAYOUT_KEYS, layoutSelectionPath, legacySpiderLayoutPath, spiderLayoutPath } from '../look/names.js';
@@ -296,7 +296,8 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const layoutTargets = await readLayoutTargets(request.config.app.home, request.journalRoot, journal, legacy);
     if (!request.dryRun) await collectCheckpointBlobs(request.journalRoot);
     let checkpoint: UpgradeCheckpoint | undefined, completed = false, setupError: unknown;
-    const recordWrites = async (paths: readonly string[]) => { if (checkpoint) await recordCheckpointWrites(request.journalRoot, checkpoint, paths); };
+    const readTarget = registryTargetSnapshot(join(request.config.globalRoot, 'herdr/installation.json'));
+    const recordWrites = async (paths: readonly string[]) => { if (checkpoint) await recordCheckpointWrites(request.journalRoot, checkpoint, paths, readTarget); };
     const saveSetupJournal = async () => { await saveJournal(request.journalRoot, journal); await recordWrites([join(request.journalRoot, 'journal.json')]); };
     const recordSelectionIntent = async (mode: 'look' | 'layout' | undefined, selection: InstallFile | undefined) => {
       if (!checkpoint) return;
@@ -310,13 +311,13 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       if (intents.length) await recordCheckpointIntents(request.journalRoot, checkpoint, intents, journal);
     };
     const observeWrites = async <T>(paths: readonly string[], work: () => Promise<T>): Promise<T> => {
-      const before = await Promise.all(paths.map(path => snapshot(path)));
+      const before = await Promise.all(paths.map(path => readTarget(path)));
       if (checkpoint) await recordCheckpointEffects(request.journalRoot, checkpoint, paths);
       try { return await work(); }
       finally {
         const changed: string[] = [];
         for (let i = 0; i < paths.length; i++) {
-          const after = await snapshot(paths[i]!);
+          const after = await readTarget(paths[i]!);
           if (before[i]!.hash !== after.hash || before[i]!.mode !== after.mode) changed.push(paths[i]!);
         }
         await recordWrites(changed);
@@ -661,7 +662,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const runtimeRewritten = (file: InstallFile) => file.path === layoutPath || file.copyFrom || runtimeTemplates.has(file.path);
     const substantive = !!migration || retired.length > 0 || !!selectionFile || fileActions.some(action => action.action !== 'unchanged' && files.some(file => file.path === action.path && !file.snapshotOnly && !runtimeRewritten(file) && digest(file.bytes) !== file.expected)) || !!endpointPlan?.changed;
     if (!unchanged || endpointPlan?.changed || !endpointPlan && parts.stagePaneEndpoint || cutoverMetadataChanged || runningInPlace && preflight.cutoverNeedsRecheck && parts.persistCutover)
-      checkpoint = await beginRunCheckpoint(request.journalRoot, checkpointPaths, substantive);
+      checkpoint = await beginRunCheckpoint(request.journalRoot, checkpointPaths, substantive, readTarget);
     try {
       if (migration) {
         const saved = checkpoint?.runs.at(-1)?.before.find(file => file.path === legacyPath);
@@ -690,7 +691,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
         const doctor = await verify();
         if (doctor.failures.length) throw new HerdrError('setup-verification-failed', 'Installed setup failed verification', { failures: doctor.failures });
         if (recordRuntimes() || cutoverMetadataChanged) {
-          checkpoint ??= await beginRunCheckpoint(request.journalRoot, checkpointPaths, substantive);
+          checkpoint ??= await beginRunCheckpoint(request.journalRoot, checkpointPaths, substantive, readTarget);
           await saveSetupJournal();
         }
         warnDeferred();
@@ -846,8 +847,8 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       try {
         if (checkpoint) {
           await recordWrites([join(request.journalRoot, 'journal.json')]);
-          await finishRunCheckpoint(request.journalRoot, checkpoint, completed);
-        } else if (completed) await completeDanglingCheckpoint(request.journalRoot);
+          await finishRunCheckpoint(request.journalRoot, checkpoint, completed, readTarget);
+        } else if (completed) await completeDanglingCheckpoint(request.journalRoot, readTarget);
       } catch (error) {
         if (setupError === undefined) throw error;
         parts.warn(`Setup checkpoint could not be finalized: ${error instanceof Error ? error.message : String(error)}`);
@@ -915,6 +916,7 @@ export async function undoHerdrUpgrade(request: SetupRequest, parts: SetupParts)
     const layoutPath = legacySaved ? savedPaths.some(file => file.path === spider) ? undefined : legacy : spider;
     const shared = layoutSelectionPath(request.config.app.home);
     try { return await undoUpgrade(request.journalRoot, {
+      registryPath: join(request.config.globalRoot, 'herdr/installation.json'),
       replaceChanged: request.replaceChanged,
       ownerPaths: [join(request.config.globalRoot, 'herdr/spaces/spaces.json'), join(request.journalRoot, 'journal.json'), ...(layoutPath ? [layoutPath] : []), plannedAppSettings(request).path, ...(savedPaths.some(file => file.path === shared) ? [shared] : [])],
       managed: new Map(journal.entries.flatMap(entry => entry.managed ? [[entry.path, entry.managed] as const] : [])),

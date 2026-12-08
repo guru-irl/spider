@@ -147,8 +147,7 @@ it.each(legacyFeedCases)("keeps the scoped feed authoritative with $name", ({ di
     JOIN conversation_messages m ON m.id=conversation_fts.rowid
     WHERE conversation_fts MATCH 'spruce OR cedar OR fern OR moss OR iris OR violet OR poppy' ORDER BY m.seq`).all();
   const sqliteWrites = () => Number(f.owner.prepare("SELECT total_changes()").pluck().get());
-  const before = { messages: messages(), hits: hits(), content: f.contentHits() };
-  expect(before.content).toEqual([{ id: 1, path: null, chunk: "nebula chunk" }]);
+  const before = { messages: messages(), hits: hits() };
 
   beginConversationFeed(f.owner, f.prefix);
   const beforeAdoption = sqliteWrites();
@@ -169,7 +168,6 @@ it.each(legacyFeedCases)("keeps the scoped feed authoritative with $name", ({ di
   }
   expect(conversationFeedPosition(f.owner, legacySession)).toEqual(position);
   expect(f.owner.prepare("SELECT seq FROM conversation_messages WHERE session_id=?").pluck().all(siblingSession)).toEqual([4]);
-  expect(f.contentHits()).toEqual(before.content);
 });
 
 it("does not advance past an oversized row or accept data for another scope", () => {

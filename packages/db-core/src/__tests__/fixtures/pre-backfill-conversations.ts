@@ -33,19 +33,18 @@ type PreBackfillConversations = {
   hub: Db; owner: Db; prefix: ConversationFeedIdentity; next: ConversationFeedIdentity;
   page(identity: ConversationFeedIdentity, after: number): ReturnType<typeof decodeConversationPage>;
   receive(identity: ConversationFeedIdentity): ConversationFeedPosition;
-  contentHits(): unknown[];
 };
 
 /** Scaled-down store-wide legacy copies, before a session-scoped receiver runs. */
 export function preBackfillConversations(divergence: typeof legacyFeedCases[number]["divergence"]): PreBackfillConversations {
-  const replica = (scope: "repo" | "worktree", machine: string) => {
-    const store = createReplica(scope, machine);
+  const replica = (machine: string) => {
+    const store = createReplica("repo", machine);
     onTestFinished(() => store.close());
     // Use real commits but don't flush fixture setup to disk.
     store.db.pragma("synchronous = OFF");
     return store.db;
   };
-  const hub = replica("repo", hubId), owner = replica("repo", ownerId), content = replica("worktree", ownerId);
+  const hub = replica(hubId), owner = replica(ownerId);
   for (const [db, stream] of [[hub, sourceStream], [owner, targetStream]] as const) {
     db.raw.transaction(() => {
       db.prepare("UPDATE roam_meta SET store_key='repo:fixture',stream_id=?").run(stream);
@@ -56,11 +55,6 @@ export function preBackfillConversations(divergence: typeof legacyFeedCases[numb
       insert(db, 4, "sibling", "spruce sibling", siblingSession);
     })();
   }
-  content.raw.transaction(() => {
-    const { lastInsertRowid } = content.prepare(`INSERT INTO content(source,path,chunk,created_at)
-      VALUES ('synthetic-content',NULL,'nebula chunk',1)`).run();
-    content.prepare("INSERT INTO content_fts(rowid,source,chunk) VALUES (?,'synthetic-content','nebula chunk')").run(lastInsertRowid);
-  })();
   const offer = (): ConversationFeedIdentity => ({ sourceStream, targetStream, scope: legacySession, ...conversationFeedHead(hub, legacySession) });
   const prefix = offer();
   hub.raw.transaction(() => {
@@ -89,7 +83,5 @@ export function preBackfillConversations(divergence: typeof legacyFeedCases[numb
     const position = beginConversationFeed(owner, identity);
     return applyConversationPage(owner, identity, page(identity, position.cursor));
   };
-  const contentHits = () => content.prepare(`SELECT c.id,c.path,c.chunk FROM content_fts
-    JOIN content c ON c.id=content_fts.rowid WHERE content_fts MATCH 'nebula'`).all();
-  return { hub, owner, prefix, next, page, receive, contentHits };
+  return { hub, owner, prefix, next, page, receive };
 }

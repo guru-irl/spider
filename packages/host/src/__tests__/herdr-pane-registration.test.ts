@@ -54,6 +54,16 @@ test('reload cannot rebind a closing pane or a different terminal incarnation', 
     expect((await f.store.read()).presentations).toEqual([p]);
   }
 });
+test('registers a remote parent even when its child is already displayed', async () => {
+  const child = { ...presentation(), id: 'child', mode: 'proxy', role: 'subagent', proxy: 'local-view' as PanePresentation['proxy'],
+    target: { ...target, kind: 'subagent', terminalId: 'viewer' as never, address: 'core-mac/viewer' as never, runId: 'run-1' as never, homeEpoch: null } } as PanePresentation;
+  const f = fixture({ ...empty(), presentations: [child] });
+  await reconcilePaneRegistrations({ ...f, localCoreId: 'core-local', rows: [row] });
+  expect((await f.store.read()).presentations).toMatchObject([
+    { id: 'child', role: 'subagent' },
+    { role: 'agent', target, proxy: null, slot: null, launch: 'none' },
+  ]);
+});
 test('remote discovery records unplaced identity without creating a program or local proxy', async () => {
   const f = fixture(); await reconcilePaneRegistrations({ ...f, localCoreId: 'another-core', rows: [row] });
   expect((await f.store.read()).presentations).toMatchObject([{ mode: 'proxy', target, proxy: null, slot: null, launch: 'none' }]); expect(f.nativePlacement).not.toHaveBeenCalled();

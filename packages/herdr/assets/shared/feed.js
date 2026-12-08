@@ -474,7 +474,7 @@ export function middlePath(path, max) {
 }
 
 /** The CLI validates the bounded wire contract. Never treat pending placement as acknowledgement. */
-export async function requestPaneService(config, exec, request) {
+export async function requestPaneService(config, exec, request, options) {
   if (!config?.nodePath || !config?.cliPath) throw new Error('Pane service is not configured');
   const operationId = request.operationId ?? Date.now().toString(36) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   const result = await exec(config.nodePath, [config.cliPath, 'panes', 'request', '--json', JSON.stringify({ ...request, version: 1, operationId })], { timeout: 65000 });
@@ -485,6 +485,8 @@ export async function requestPaneService(config, exec, request) {
     if (reply.kind !== 'snapshot' || !Array.isArray(reply.rows) || !Array.isArray(reply.presentations)) throw new Error('Pane service is unavailable');
     return reply;
   }
+  if (options?.allowInProgress && request.op === 'open-auxiliary' && request.mode !== 'automatic' && request.view?.kind === 'subagent'
+    && reply.kind === 'outcome' && reply.outcome?.status === 'pending' && reply.outcome.reason === 'operation-in-progress') return reply.outcome;
   if (reply.kind !== 'outcome' || reply.outcome?.status !== 'complete') throw new Error(reply.outcome?.reason || 'Pane placement is not acknowledged');
   return reply.outcome;
 }

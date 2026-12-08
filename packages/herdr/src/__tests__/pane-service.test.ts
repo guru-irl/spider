@@ -770,6 +770,20 @@ test('a refreshed owner remains available when an unrelated machine is disconnec
   } finally { await service.stop(); }
 });
 
+test('a cold parent open waits for inventory when only its child is placed', async ({ onTestFinished }) => {
+  const f = await fixture(), row = availableOwnerRow(f.presentation), launch = observeOwnerLookup(f);
+  const child = parsePanePresentation({ ...f.presentation, id: 'child', role: 'subagent',
+    target: { ...f.presentation.target, kind: 'subagent', terminalId: 'viewer', address: 'core-remote/viewer', runId: 'run-1', homeEpoch: null },
+    slot: { space: 's1', tab: 'tb1', pane: 'child-pane' } });
+  await f.ports.store.update(state => ({ ...state, presentations: [child] }));
+  f.ports.inventory = vi.fn(async () => ({ version: 1 as const, rows: [row] as never, next: null, complete: true }));
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  expect(await service.request({ version: 1, op: 'open-existing', operationId: 'child-first-parent', sessionId: 'session-1' as never, generation: 'gen-1' as never, slot: null }))
+    .toMatchObject({ outcome: { status: 'complete', reason: 'view-presented' } });
+  expect(launch).toHaveBeenCalledOnce();
+});
+
 test('a cold open-existing owner lookup also waits for source inventory', async () => {
   const f = await fixture(), row = availableOwnerRow(f.presentation), launch = observeOwnerLookup(f);
   f.ports.inventory = vi.fn(async () => ({ version: 1 as const, rows: [row] as never, next: null, complete: true }));

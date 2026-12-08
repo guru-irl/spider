@@ -5,7 +5,7 @@ import { writePlacementRepair, clearPlacementRepair } from './placement-repairs.
 import { randomUUID } from 'node:crypto';
 import { withProcessLock } from '../sessions/registry.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { AppClient, AppPaneInspection, AuxiliaryPanes, HcClient, JobId, Owner, OwnerPlacement, PaneReservation, RunId, ConsoleId, CoreId, PresentedAuxiliaryActor, TerminalHandle, TerminalAddress, ViewerLauncher } from '../contracts.js';
+import type { AppClient, AppPaneInspection, AppSpaceInfo, AuxiliaryPanes, HcClient, JobId, Owner, OwnerPlacement, PaneReservation, RunId, ConsoleId, CoreId, PresentedAuxiliaryActor, TerminalHandle, TerminalAddress, ViewerLauncher } from '../contracts.js';
 import type { JobSlot } from './monitor.js';
 import { HerdrError } from '../client/parse.js';
 import { herdrErrorNotice } from '../notices.js';
@@ -14,7 +14,7 @@ import { moveTerminal, type MoveDestination } from '../../assets/agents/move.js'
 import { recoverViewer, sameRun } from '../viewers/identity.js';
 import type { TerminalSummary } from '../contracts.js';
 const minimumPaneSize = { cols: 60, rows: 8 };
-export interface PaneAcquireOptions { signal?: AbortSignal; timeoutMs: number; automatic?: boolean; userInitiated?: boolean; ownerRelative?: boolean }
+export interface PaneAcquireOptions { signal?: AbortSignal; timeoutMs: number; automatic?: boolean; userInitiated?: boolean; ownerRelative?: boolean; independentTab?: { name: string } }
 export interface AuxiliaryPaneOptions {
   hc: HcClient;
   app: AppClient & Partial<AppPaneInspection>;
@@ -23,7 +23,7 @@ export interface AuxiliaryPaneOptions {
   subagentViewer: ViewerLauncher;
   discardSubagentViewer(runId: RunId, owner: Owner, viewer: TerminalAddress): Promise<void>;
   remoteObserver?(id: JobId, owner: Owner, signal?: AbortSignal): Promise<TerminalAddress>;
-  ownerPresentation?(owner: Owner): Promise<TerminalAddress | null>;
+  ownerPresentation?(owner: Owner, options?: { allowIndependentTab: boolean }): Promise<TerminalAddress | null>;
   /** Starts only a bindable waiting display on the selected local core. */
   waitingPresentation?(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, signal?: AbortSignal): Promise<TerminalHandle>;
   /** Read-only recovery: null is unavailable, absent proves a fresh launch is safe. */
@@ -53,7 +53,7 @@ interface Slot {
   id: JobId | RunId | ConsoleId;
   owner: Owner;
   kind: 'remote' | 'subagent' | 'console';
-  presentationOwner?: { address: TerminalAddress; coreId: CoreId };
+  presentationOwner?: { address: TerminalAddress | null; coreId: CoreId };
   waitingDisplay?: TerminalAddress;
   waitingClaimed?: boolean;
   placement: OwnerPlacement;
@@ -333,6 +333,58 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
     await focus(viewer);
     return acknowledged(s, viewer, placed);
   }
+  function localTab(spaces: readonly AppSpaceInfo[], placement: Pick<OwnerPlacement, 'space' | 'tab'>): boolean {
+    const matches = spaces.filter(space => space.id === placement.space);
+    return !placement.space.includes('/') && !placement.tab.includes('/') && matches.length === 1
+      && matches[0].machine === null && matches[0].tabs.filter(tab => tab.id === placement.tab).length === 1;
+  }
+  async function focusedLocalPlacement(): Promise<OwnerPlacement> {
+    const focused = await app.focusedPane?.();
+    if (!focused || !app.listSpaces || !localTab(await app.listSpaces(), focused))
+      throw new HerdrError('destination-missing', 'Select a local space and try again');
+    return focused;
+  }
+  async function showIndependentTab(s: Slot, viewer: TerminalAddress, displayOptions: PaneAcquireOptions, changed: (value: boolean) => void): Promise<PaneReservation> {
+    const name = displayOptions.independentTab?.name;
+    if (!name || !app.listSpaces || !app.tabPanes || !app.focusedPane)
+      throw new HerdrError('destination-missing', 'Select a local space and try again');
+    const before = await app.listSpaces();
+    const { space } = await focusedLocalPlacement();
+    if (space !== s.placement.space) throw new HerdrError('destination-missing', 'Select a local space and try again');
+    const reply = await app.command('tab.new', { space, mod: 'pane', name });
+    if (reply.error) throw new HerdrError(reply.error.code, reply.error.message);
+    if (!reply.tab || !reply.pane || reply.space && reply.space !== space || reply.terminal || reply.pending
+      || before.some(row => row.tabs.some(tab => tab.id === reply.tab)))
+      throw new HerdrError('invalid-reply', 'New local tab receipt is unproved');
+    const target = { space, tab: reply.tab, pane: reply.pane };
+    const placeholder = await app.focusedPane();
+    if (!localTab(await app.listSpaces(), target) || placeholder?.space !== space || placeholder.tab !== target.tab || placeholder.pane !== target.pane
+      || (await app.tabPanes(target)).length !== 0)
+      throw new HerdrError('invalid-reply', 'New local tab placeholder is unproved');
+    let placeholderClosed = false;
+    const closePlaceholder = async () => {
+      if (placeholderClosed || !localTab(await app.listSpaces!(), target) || (await app.tabPanes!(target)).some(row => row.pane === target.pane)) return;
+      const close = await app.command('pane.close', { pane: target.pane });
+      if (close.error && code(close.error) !== 'not_found') throw new HerdrError(close.error.code, close.error.message);
+      placeholderClosed = true;
+    };
+    try {
+      check(displayOptions.signal); changed(true);
+      const pane = await placePaneWithoutFocus(options.hc, app, viewer, target, displayOptions);
+      const placed = await app.ownerPlacement(viewer);
+      if (placed.space !== space || placed.tab !== target.tab || placed.pane !== pane)
+        throw new HerdrError('pane-timeout', 'Viewer was not acknowledged in the new local tab');
+      if (pane !== target.pane) await closePlaceholder();
+      await focus(viewer);
+      return acknowledged(s, viewer, placed);
+    } catch (error) {
+      // Check the placeholder before parking; a partly adopted viewer may occupy it.
+      await operation.run(undefined, closePlaceholder).catch(report);
+      await repair(viewer, target, placementCore(s)).catch(report);
+      changed(false);
+      throw error;
+    }
+  }
   async function show(token: JobSlot, viewer: TerminalAddress, displayOptions: PaneAcquireOptions, onRetained?: () => void): Promise<PaneReservation | null> {
     const s = slot(token);
     if (viewer === s.owner.terminal.address || viewer === ownerAddress(s)) throw new HerdrError('agent-pane-protected', 'An agent terminal cannot be an auxiliary pane');
@@ -353,12 +405,18 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
         if (!slots.has(token.id)) throw new HerdrError('pane-not-owned', 'Reservation ended before display');
         if (explicit || displayOptions.automatic) {
           const placed = await app.ownerPlacement(viewer).catch(error => { if (code(error) === 'owner-unplaced') return null; throw error; });
-          if (placed) { onRetained?.(); if (explicit) await focus(viewer); return acknowledged(s, viewer, placed); }
+          if (placed) {
+            if (s.presentationOwner && (s.presentationOwner.address === null || displayOptions.independentTab)
+              && (!app.listSpaces || !localTab(await app.listSpaces(), placed)))
+              throw new HerdrError('destination-missing', 'Viewer is not in a local tab');
+            onRetained?.(); if (explicit) await focus(viewer); return acknowledged(s, viewer, placed);
+          }
           if (options.placementRoot) await clearPlacementRepair(options.placementRoot, { viewer, coreId: placementCore(s), app: options.appIdentity ?? 'app' });
         }
         if (s.kind === 'subagent' && displayOptions.automatic && !options.automaticSubagentPanes) {
           await abandon(token); return null;
         }
+        if (s.presentationOwner?.address === null) return showIndependentTab(s, viewer, displayOptions, changed);
         const current = await app.ownerPlacement(ownerAddress(s));
         if (current.space !== s.placement.space || current.tab !== s.placement.tab) throw new HerdrError('owner-tab-changed', 'Owner moved before pane acknowledgement');
         for (const ended of displayed(g)) if (ended.removedTerminal) await removeSlot(ended);
@@ -630,22 +688,59 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
     const opening = budget(request, async displayOptions => {
       check(displayOptions.signal);
       if (limit < 1 || !options.ownerPresentation || !options.waitingPresentation) return null;
-      const address = await options.ownerPresentation(owner);
+      const independentTab = kind === 'subagent' && !displayOptions.automatic && displayOptions.userInitiated !== false ? displayOptions.independentTab : undefined;
+      const ownerDisplay = await options.ownerPresentation(owner, independentTab && { allowIndependentTab: true });
+      let address = ownerDisplay;
       check(displayOptions.signal);
-      if (!address) return null;
-      const placement = await app.ownerPlacement(address).catch(error => { if (code(error) === 'owner-unplaced') return null; throw error; });
-      if (!placement) return null;
+      let placement = address ? await app.ownerPlacement(address).catch(error => { if (code(error) === 'owner-unplaced') return null; throw error; }) : null;
+      if (!placement && !independentTab) return null;
       const core = await options.hc.identity();
-      const ownerSize = await options.hc.get(address, { signal: displayOptions.signal }).catch(error => { if (code(error) === 'not_found') return null; throw error; });
-      if (!ownerSize || ownerSize.state !== 'live' || (ownerSize.cols ?? 0) < minimumPaneSize.cols || (ownerSize.rows ?? 0) < minimumPaneSize.rows) return null;
+      const fits = (terminal: TerminalSummary | null) => terminal?.state === 'live' && (terminal.cols ?? 0) >= minimumPaneSize.cols && (terminal.rows ?? 0) >= minimumPaneSize.rows;
+      if (address && placement) {
+        const ownerSize = await options.hc.get(address, { signal: displayOptions.signal }).catch(error => { if (code(error) === 'not_found') return null; throw error; });
+        if (!fits(ownerSize)) placement = null;
+      }
       let s = [...slots.values()].find(slot => slot.kind === kind && slot.id === id && slot.owner.sessionId === owner.sessionId
         && slot.owner.generation === owner.generation && slot.owner.terminal.coreId === owner.terminal.coreId
         && slot.owner.terminal.terminalId === owner.terminal.terminalId && slot.presentationOwner && !slot.removedTerminal);
+      const localPrefix = `${core.coreId}/`;
+      const unqualified = (address: TerminalAddress | null) => address?.startsWith(localPrefix) ? address.slice(localPrefix.length) : address;
+      const waitingAddress = (waiting: TerminalHandle): TerminalAddress => {
+        const id = unqualified(waiting.address);
+        if (waiting.coreId !== core.coreId || !id || id.includes('/')
+          || id === unqualified(owner.terminal.address) || id === unqualified(ownerDisplay))
+          throw new HerdrError('pane-not-owned', 'Waiting display must belong to the local presentation core');
+        return waiting.address;
+      };
+      let recoveredDisplay: TerminalAddress | undefined;
+      let newTab = independentTab;
+      if (!placement) {
+        if (!independentTab) return null;
+        address = null;
+        try { placement = await focusedLocalPlacement(); }
+        catch (error) {
+          if (code(error) !== 'destination-missing') throw error;
+          // Without a local focus, only a claimed and already placed display can open.
+          recoveredDisplay = s?.waitingDisplay;
+          if (!recoveredDisplay) {
+            const recovered = await options.recoverWaitingPresentation?.(kind, id, owner, displayOptions.signal);
+            if (!recovered || recovered === 'absent') throw error;
+            recoveredDisplay = waitingAddress(recovered);
+          }
+          placement = await app.ownerPlacement(recoveredDisplay).catch(cause => { if (code(cause) === 'owner-unplaced') return null; throw cause; });
+          if (!placement || !app.listSpaces || !localTab(await app.listSpaces(), placement)) throw error;
+          newTab = undefined;
+        }
+      }
       if (!s) {
         s = { token: { id: randomUUID() }, id, kind, owner, placement, reservation: null, displayedAt: 0,
           presentationOwner: { address, coreId: core.coreId } };
         slots.set(s.token.id, s);
+      } else if (!s.reservation && !s.displaying) {
+        s.placement = placement;
+        s.presentationOwner = { address, coreId: core.coreId };
       }
+      if (recoveredDisplay) { s.waitingDisplay = recoveredDisplay; s.waitingClaimed = true; }
       try {
         if (!s.waitingDisplay) {
           const recovered = s.waitingClaimed ? await options.recoverWaitingPresentation?.(kind, id, owner, displayOptions.signal) : 'absent';
@@ -656,22 +751,27 @@ export function createAuxiliaryPanes(options: AuxiliaryPaneOptions): AuxiliaryPa
           check(displayOptions.signal);
           s.waitingClaimed = true;
           const waiting = recovered === 'absent' ? await options.waitingPresentation(kind, id, owner, displayOptions.signal) : recovered;
-          if (waiting.coreId !== core.coreId || waiting.address === owner.terminal.address || waiting.address === address)
-            throw new HerdrError('pane-not-owned', 'Waiting display must belong to the local presentation core');
-          s.waitingDisplay = waiting.address;
+          s.waitingDisplay = waitingAddress(waiting);
+        }
+        if (independentTab) {
+          const terminal = await options.hc.get(s.waitingDisplay, { signal: displayOptions.signal });
+          const protection = protectedKind(terminal.labels);
+          if (protection) throw new HerdrError(protection, 'Session and payload terminals cannot be auxiliary panes');
+          if (terminal.address !== s.waitingDisplay || terminal.state !== 'live' || terminal.labels[HERDR_LABELS.kind] !== HERDR_KINDS.paneProxy)
+            throw new HerdrError('pane-not-owned', 'Waiting display is not a live local terminal');
         }
         await options.hc.setLabels(s.waitingDisplay, { 'spider.pane-role': kind, [HERDR_LABELS.session]: owner.sessionId, 'spider.owner-generation': owner.generation,
           [HERDR_LABELS.ownerCore]: owner.terminal.coreId, [HERDR_LABELS.ownerTerminal]: owner.terminal.terminalId });
         check(displayOptions.signal);
         const reservation = await show(s.token, s.waitingDisplay, { ...displayOptions,
-          userInitiated: displayOptions.userInitiated ?? !displayOptions.automatic });
+          independentTab: newTab, userInitiated: displayOptions.userInitiated ?? !displayOptions.automatic });
         if (!reservation) {
           await options.hc.kill(s.waitingDisplay); await options.hc.rm(s.waitingDisplay);
           await releaseWaiting(s, s.waitingDisplay);
           slots.delete(s.token.id); return null;
         }
         const size = await options.hc.get(reservation.viewer, { signal: displayOptions.signal });
-        if ((size.cols ?? 0) < minimumPaneSize.cols || (size.rows ?? 0) < minimumPaneSize.rows) {
+        if ((size.cols ?? 0) < minimumPaneSize.cols || (size.rows ?? 0) < minimumPaneSize.rows || independentTab && size.state !== 'live') {
           await release(reservation); return null;
         }
         return reservation;

@@ -8,17 +8,21 @@ import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished } from 'vitest';
 import { openDb } from '@spider/db-core';
 import { listV0RelayLinks } from '@spider/intercom/broker/roam-relay-client';
+import { requestLinkBroker } from '@spider/intercom/broker/roam-link-client';
+import type { Peer } from '@spider/roam/contracts';
+import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import type { V0AgentRequest, V0RelayAgentRequest } from '@spider/intercom/roam-v0';
 import { mark, parentTurns } from '../fixtures/child-scripts.js';
+import { linkSend, pin, receiptsById, runLinkTool, socketPeer, waitForMessage, waitForReceipt, type LinkEndpoint } from '../fixtures/roam-intercom-link.js';
 import {
   configureMachine, extraCore, launchFixturePi, observeV0Endpoints, observeV0Homes,
   previousIntercomBuild, stageMachine, stageV0Homes, startFixtureBroker, viaRoute, type RelayEndpoint, type V0FixtureMachine,
 } from '../fixtures/roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
-import type { HcResult } from '../harness/hc.js';
+import { runHc, type HcResult } from '../harness/hc.js';
 import type { PackedBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
-import type { OwnedProcess } from '../harness/processes.js';
+import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
 import { storyId, type ScenarioDefinition } from '../harness/scenario.js';
 import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
@@ -399,6 +403,191 @@ async function packedIntercom(suite: Suite): Promise<void> {
   console.log('R22: direct delivery and lost acknowledgement recorded once; ordinary offline replay recorded once; fixture isolation verified');
 }
 
+async function hubBoxRelay(suite: Suite): Promise<void> {
+  const cores = suite.cores;
+  if (process.platform !== 'linux' || !cores) throw new HarnessError('missing-prerequisite', 'The relay story needs owned Linux cores');
+  const secondCore = await extraCore(suite, 'b', 'box-b');
+  const [hub, first, second] = await Promise.all([
+    stageMachine(suite, cores.local, randomUUID(), 'hub.invalid', 'm0'),
+    stageMachine(suite, cores.dest, randomUUID(), cores.machine, 'm1'),
+    stageMachine(suite, secondCore, randomUUID(), 'second.invalid', 'm2'),
+  ]);
+  const machines = [hub, first, second];
+  const boxes = [first, second];
+  expect(new Set(machines.map(machine => machine.core.coreId)).size).toBe(3);
+  expect(new Set(machines.map(machine => machine.core.socket)).size).toBe(3);
+  for (const machine of machines) await configureMachine(suite, machine, machine === hub ? 'hub' : 'box', hub.machineId);
+
+  const via = await viaRoute(suite, secondCore, 2);
+  suite.ledger.update(ledger => { ledger.machines.push({ side: 'local', name: second.alias }); });
+  checkHc(await suite.hc(['machine', 'add', '--via', via, '--name', second.alias, '--session', secondCore.namespace, '--json']));
+  async function routeInventory() {
+    const listings = await Promise.all(machines.map(async ({ core }) => checkHc(await runHc(cores.wrapper,
+      ['machine', 'ls', '--json'], { ...core.env, HC_SESSION: core.namespace, HC_SOCKET: core.socket })).json));
+    const routes = (listings[0] as { machines: { name: string; id: string }[] }).machines;
+    expect(routes).toHaveLength(2);
+    expect(routes).toEqual(expect.arrayContaining(boxes.map(box => expect.objectContaining({ name: box.alias, id: box.core.coreId }))));
+    for (const listing of listings.slice(1)) expect(listing).toMatchObject({ machines: [] });
+    return listings;
+  }
+
+  const peers: Peer[] = boxes.map(box => ({ machineId: box.machineId, alias: box.alias, globalRoot: box.root,
+    agentDir: box.agent, cli: box.cli, node: process.execPath, pi: suite.pi.launcher, core: cores.wrapper }));
+  const hubConfig = join(hub.root, 'roam', 'config.json');
+  await writeFile(`${hubConfig}.next`, JSON.stringify({ ...JSON.parse(await readFile(hubConfig, 'utf8')), peers }), { mode: 0o600, flag: 'wx' });
+  await rename(`${hubConfig}.next`, hubConfig);
+  await writeFile(join(hub.root, 'roam', 'intercom-v0.json'), JSON.stringify({ version: 1, sendTo: peers, acceptFrom: [] }), { mode: 0o600 });
+  for (const box of boxes) {
+    await writeFile(join(box.root, 'roam', 'intercom-v0.json'), JSON.stringify({ version: 1, sendTo: [],
+      acceptFrom: [{ machineId: hub.machineId, alias: hub.alias }] }), { mode: 0o600 });
+    await mkdir(join(box.agent, 'intercom'), { mode: 0o700 });
+    await writeFile(join(box.agent, 'intercom', 'config.json'), JSON.stringify({ inboundTrigger: 'never' }), { mode: 0o600 });
+  }
+  const beforeRoutes = await routeInventory();
+  await suite.evidence('box-link-routes.json', beforeRoutes);
+  const { ids, homes, files, cwds } = await stageV0Homes(suite, 'peer-link', hub, machines, boxes);
+  await suite.evidence('box-link-homes.json', await observeV0Homes(hub, machines, ids, homes));
+  await suite.evidence('box-link-packages.json', suite.packed.digests);
+  const sessions: RpcDriver[] = [], brokers: OwnedProcess[] = [];
+  const names = ['sender-session', 'receiver-session'];
+  const launch = async (index: number, label: string): Promise<LinkEndpoint> => {
+    const box = boxes[index];
+    const pi = await launchFixturePi(suite, box.env, cwds[index], files[index], names[index], ids[index], label, sessions);
+    return { id: ids[index], file: files[index], cwd: cwds[index], name: names[index], pi,
+      machineId: box.machineId, alias: box.alias, agent: box.agent, root: box.root };
+  };
+  const received: { to: LinkEndpoint; id: string; body: string }[] = [];
+  const send = (source: LinkEndpoint, marker: string, to: string, body: string) =>
+    runLinkTool(suite, source.pi, marker, { action: 'send', to, message: body });
+  async function deliver(source: LinkEndpoint, target: LinkEndpoint, marker: string, to: string, body: string) {
+    const result = await send(source, marker, to, body);
+    expect(result.details).toMatchObject({ delivered: true, delivery: 'socket_delivered', path: 'negotiated link',
+      target: { machineId: target.machineId, id: target.id } });
+    const id = messageId(result);
+    const [row] = await waitForReceipt(target, id);
+    expect(row.details).toMatchObject({ from: { remote: true, machineId: source.machineId }, message: { id, content: { text: body } } });
+    received.push({ to: target, id, body });
+  }
+  async function exchange(source: LinkEndpoint, target: LinkEndpoint, marker: string) {
+    const to = `${target.alias}/${target.name}`;
+    await deliver(source, target, `${marker}-send`, to, `${marker} send`);
+    const question = `${marker} question`, answer = `${marker} answer`;
+    const ask = runLinkTool(suite, source.pi, `${marker}-ask`, { action: 'ask', to, message: question });
+    const stopWait = new AbortController();
+    const entries = await Promise.race([waitForMessage(target, message => message.content.text === question, stopWait.signal),
+      ask.then(result => { throw new Error(`Ask settled before delivery: ${JSON.stringify(result.details)}`); })])
+      .finally(() => stopWait.abort());
+    expect(entries).toHaveLength(1);
+    const id = entries[0].details!.message!.id;
+    expect(entries[0].details).toMatchObject({ from: { remote: true, machineId: source.machineId },
+      message: { id, linkAsk: true, content: { text: question } } });
+    received.push({ to: target, id, body: question });
+    const reply = await runLinkTool(suite, target.pi, `${marker}-reply`, { action: 'reply', replyTo: id, message: answer });
+    expect(reply.details).toMatchObject({ delivered: true, delivery: 'socket_delivered', replyTo: id });
+    const replyId = messageId(reply);
+    const result = await ask;
+    expect(result.details).toMatchObject({ delivery: 'replied', messageId: id, replyId, target: { machineId: target.machineId, id: target.id } });
+    expect(result.content[0].text).toContain(`\n| ${answer}`);
+    expect(await receiptsById(source, replyId)).toEqual([]); // The matching waiter consumes the reply once.
+    await suite.evidence(`${marker}-thread.json`, { askId: id, replyId, source: source.id, target: target.id });
+  }
+
+  let service: OwnedProcess | undefined;
+  let observer: Awaited<ReturnType<typeof socketPeer>> | undefined;
+  try {
+    await startFixtureBroker(suite, hub.env, hub.agent, 'box-link-hub', brokers);
+    observer = await socketPeer(hub);
+    const hubSession = observer.id;
+    await startFixtureBroker(suite, first.env, first.agent, 'box-link-first', brokers);
+    const a = await launch(0, 'box-link-a');
+    const running = service = spawnOwned(suite.ledger, { label: 'box-link-service', command: process.execPath,
+      args: [hub.cli, 'roam', 'hub-v0'], env: hub.env, cwd: suite.root, stdio: { log: join(suite.root, 'box-link-service.log') } });
+    await waitFor('packaged hub opens its control socket', async () => {
+      if (running.child.exitCode !== null || running.child.signalCode !== null) throw new Error('Packed hub exited before opening control');
+      return (await lstat(join(hub.root, 'roam', 'relocate.sock')).catch(() => undefined))?.isSocket();
+    }, Boolean, deadline(30_000));
+    const negotiate = async (endpoint: LinkEndpoint) => {
+      const from = await pin(endpoint);
+      expect(from.pin).toMatchObject({ kind: 'homed' });
+      const generation = await waitFor('box broker holds the hub link', () => currentBoxLinkGeneration(endpoint.agent, hub.machineId),
+        value => value !== null, deadline(30_000));
+      if (!generation) throw new Error('Expected a held link');
+      const response = await submitBoxLinkOperation(endpoint.agent, hub.machineId, { kind: 'lookup', generation, from,
+        operationId: randomUUID(), toMachineId: hub.machineId, selector: { by: 'id', value: hubSession } });
+      expect(response).toMatchObject({ for: 'lookup', outcome: { kind: 'matches', rows: [{ sessionId: hubSession }] } });
+      expect(await currentHubLinkGeneration(hub.root, endpoint.machineId)).toBe(generation);
+      return generation;
+    };
+    const firstGeneration = await negotiate(a);
+
+    // Red control: B has the candidate files and an enrolled route, but no
+    // loaded broker. A reachable core and a selected package are not delivery.
+    const exact = `${second.machineId}//${ids[1]}`;
+    expect(await currentHubLinkGeneration(hub.root, second.machineId)).toBeNull();
+    const missing = await send(a, 'missing-box-consumer', exact, 'must not send without a loaded box consumer');
+    expect(missing.details).toMatchObject({ error: true, code: 'unreachable' });
+    expect(await messages(files[1])).toEqual([]);
+
+    await startFixtureBroker(suite, second.env, second.agent, 'box-link-second', brokers);
+    let b = await launch(1, 'box-link-b');
+    const secondGeneration = await negotiate(b);
+    expect(secondGeneration).not.toBe(firstGeneration);
+    await exchange(a, b, 'first-to-second');
+    await exchange(b, a, 'second-to-first');
+
+    // Use a stale machine qualifier for a name that is live only on B. The
+    // hub suggests an exact address but may not deliver on the first attempt.
+    const body = 'one delivery after an explicit retry';
+    const stale = await send(a, 'stale-machine', `${hub.alias}/${b.name}`, body);
+    expect(stale.details).toMatchObject({ error: true, code: 'no-match' });
+    expect(stale.content[0].text).toContain(`Try \`${exact}\`. Nothing was sent.`);
+    const retryTo = stale.content[0].text.match(/Try `([^`]+)`/)?.[1];
+    if (!retryTo) throw new Error('The stale address did not give a verified retry target');
+    const previousPin = await pin(b);
+    await b.pi.close();
+    await waitFor('recipient disconnected but its box broker remains loaded',
+      () => requestLinkBroker(b.agent, { kind: 'lookup', scopeId: null, selector: { by: 'id', value: b.id } }),
+      result => result.kind === 'matches' && result.rows.length === 0, deadline(30_000));
+    expect(await currentHubLinkGeneration(hub.root, b.machineId)).toBe(secondGeneration);
+    const offline = await send(a, 'offline-exact-retry', retryTo, body);
+    expect(offline.details).toMatchObject({ error: true, code: 'no-match' });
+    expect(offline.content[0].text).not.toContain('Try `');
+    expect((await messages(b.file)).some(row => row.content.text === body)).toBe(false);
+    b = await launch(1, 'box-link-b-reopened');
+    const reopened = await pin(b);
+    expect(reopened).toMatchObject({ sessionId: previousPin.sessionId, machineId: previousPin.machineId, pin: previousPin.pin });
+    expect(reopened.endpointEpoch).not.toBe(previousPin.endpointEpoch);
+    const oldPin = { ...linkSend(firstGeneration, await pin(a), previousPin, 'stale registration must not deliver'), targetGeneration: secondGeneration };
+    const stalePin = await submitBoxLinkOperation(a.agent, hub.machineId, oldPin);
+    expect(stalePin).toMatchObject({ for: 'deliver', outcome: { kind: 'refused', code: 'changed', id: oldPin.message.id } });
+    await deliver(a, b, 'explicit-retry', retryTo, body);
+
+    const recorded = await cores.records();
+    expect(recorded.filter(call => boxes.some(box => box.core.namespace === call.namespace) && call.argv.includes('--on'))).toEqual([]);
+    const calls = recorded.filter(call => call.argv.includes('intercom-link') && call.argv.includes('receive'));
+    expect(new Set(calls.map(call => call.argv[call.argv.indexOf('--on') + 1]))).toEqual(new Set(boxes.map(box => box.alias)));
+    expect(calls.every(call => call.namespace === hub.core.namespace && call.argv.includes('--on'))).toBe(true);
+    const afterRoutes = await routeInventory();
+    await suite.evidence('box-link-retry.json', { missing, stale, offline, previousPin, reopened, stalePin, beforeRoutes, afterRoutes, calls });
+  } finally {
+    observer?.close();
+    try { await service?.stop(); } finally {
+      try { await stopFixture(sessions, brokers); } finally {
+        for (const file of [cores.recordLog, cores.viaLog, ...files,
+          ...['hub', 'first', 'second', 'service'].map(label => join(suite.root, `box-link-${label}.log`)),
+          ...['a', 'b', 'b-reopened'].map(label => join(suite.root, 'logs', `box-link-${label}.err`))]) {
+          if (existsSync(file)) await suite.keepEvidence(file);
+        }
+      }
+    }
+  }
+  for (const file of files) {
+    const actual = (await messages(file)).map(row => ({ id: row.id, body: row.content.text }));
+    expect(actual).toEqual(received.filter(row => row.to.file === file).map(({ id, body }) => ({ id, body })));
+  }
+}
+
 export const scenarios: readonly ScenarioDefinition[] = [
   { id: storyId('R22'), title: 'packed direct intercom and ordinary local replay', tiers: ['headless'], run: packedIntercom },
+  { id: storyId('H-release-box-relay'), title: 'installed boxes send and reply through their hub without direct routes', tiers: ['headless'], run: hubBoxRelay },
 ];

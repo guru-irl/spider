@@ -19,6 +19,7 @@ import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { startTestBroker, stopTestBroker } from "@spider/intercom/test-support";
 import * as adapterModule from "../provision-adapter";
 import { UnsupportedProvisioningNodeError } from "../provision-remote-script";
+import { fixtureHash, fixtureSwitchScripts, retainedPaneFiles, seedPaneRegistry, writeFixtureSwitchScripts } from "./fixtures/pane-registry-switch";
 import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
 
 const roots: string[] = [];
@@ -36,6 +37,7 @@ type Factory = (input: unknown) => {
 };
 const create = (adapterModule as { createHcProvisionAdapter?: Factory }).createHcProvisionAdapter;
 const remoteProgram = adapterModule.getProvisionRemoteScript();
+const releaseBuildStamp = "SPIDER_BUILD_ID=abcdef1@2026-01-01T00:00:00.000Z v1.2.3\n";
 
 function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnCore = false }: {
   short?: boolean; chunkBytes?: number; spawnCore?: boolean;
@@ -165,9 +167,11 @@ ${coreListReply}
 }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
+const fixtureReleaseContents = `file === 'dist/extension.js' ? ${JSON.stringify("// " + releaseBuildStamp + "export default () => {};\n")} : file === 'dist/extension.js.ready' ? ${JSON.stringify(releaseBuildStamp)} : 'fixture'`;
+
 function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: { stage: "global" | "release"; file: string; fail: boolean }, piVersion = "1.2.0") {
   const log = join(f.root, "npm-calls");
-  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log(${JSON.stringify(piVersion)});\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,'fixture',{mode:0o600});}}\n`;
+  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log(${JSON.stringify(piVersion)});\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ${JSON.stringify([...RELEASE_ENTRIES, "dist/extension.js.ready"])}){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,${fixtureReleaseContents}, {mode:0o600});}}\n`;
   writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
   return log;
 }
@@ -342,7 +346,7 @@ if(args.includes('--global')) {
 } else {
   const root=path.join(prefix,'node_modules/@guru-irl/spider');
   write(path.join(root,'package.json'),JSON.stringify({name:'@guru-irl/spider',version:'0.1.0'}));
-  for(const name of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']) write(path.join(root,name),'fixture');
+  for(const file of ${JSON.stringify([...RELEASE_ENTRIES, "dist/extension.js.ready"])}) write(path.join(root,file),${fixtureReleaseContents});
 }\n`;
   writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
   return log;
@@ -427,7 +431,10 @@ it("tightens hundreds of retained installer entries in one reuse without touchin
   }
   expect(lstatSync(outside).mode & 0o777).toBe(0o777);
   const receipt = JSON.parse(readFileSync(join(roots[1], "permission-tightening.json"), "utf8"));
-  expect(receipt).toEqual({ version: 1, changed: 1502 });
+  expect(receipt).toEqual({ version: 1, changed: 1002 });
+  const retained = join(f.releaseRoot, "..", "..", "..", "old-0");
+  expect(lstatSync(retained).mode & 0o777).toBe(0o777);
+  expect(lstatSync(join(retained, "file")).mode & 0o777).toBe(0o666);
   writeFileSync(join(roots[1], "permission-tightening.json"), JSON.stringify({ version: 1, changed: 999_999 }), { mode: 0o600 });
   chmodSync(join(f.npmPrefix, "old-0/file"), 0o666);
   chmodSync(join(f.npmPrefix, "old-1/file"), 0o666);
@@ -533,13 +540,13 @@ it("repairs old-umask npm output in both installer trees in one provisioning rou
   expect(installedInventory(f)).toMatchObject({ pi: f.peer.pi, spider: { installed: true } });
 }, 10_000);
 
-it("tightens an installer release inside a pre-existing user prefix", async () => {
+it("leaves a published tree's retained modes alone inside a pre-existing user prefix", async () => {
   const f = fixture(); releaseNpmWithDefaultModes(f);
   const adapter = create!(f.options); await adapter.installRelease(f.peer, f.input);
   const release = join(f.npmPrefix, "spider-releases", f.input.sha256), file = join(f.releaseRoot, "package.json");
   chmodSync(release, 0o775); chmodSync(file, 0o666);
   await expect(adapter.installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
-  expect(lstatSync(release).mode & 0o777).toBe(0o755); expect(lstatSync(file).mode & 0o777).toBe(0o644);
+  expect(lstatSync(release).mode & 0o777).toBe(0o775); expect(lstatSync(file).mode & 0o777).toBe(0o666);
   expect(lstatSync(f.npmPrefix).mode & 0o777).toBe(0o700);
 }, 10_000);
 
@@ -634,7 +641,10 @@ it.each(["prefix", "release", "release-child", "pi-file"] as const)("refuses an 
     expect(lstatSync(unsafe).mode & 0o777).toBe(kind === "pi-file" ? 0o664 : 0o775);
     expect(existsSync(log)).toBe(false);
     chmodSync(unsafe, kind === "pi-file" ? 0o644 : 0o755);
-    await expect(adapter.installRelease(f.peer, f.input)).resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
+    if (kind === "release" || kind === "release-child") {
+      await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "published-release-mismatch" });
+      expect(existsSync(log)).toBe(false);
+    } else await expect(adapter.installRelease(f.peer, f.input)).resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
   } finally { process.umask(previous); }
 }, 10_000);
 
@@ -652,14 +662,31 @@ it("refuses an unsafe retained pi executable before running npm", async () => {
   } finally { process.umask(previous); }
 }, 10_000);
 
-function prepareSwitchoverRelease(f: ReturnType<typeof fixture>) {
+function sealFixtureRelease(f: ReturnType<typeof fixture>) {
+  const root = f.releaseRoot, hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+  for (const name of RELEASE_ENTRIES) {
+    const file = join(root, name);
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    if (!existsSync(file)) writeFileSync(file, "fixture", { mode: 0o600, flag: "wx" });
+  }
+  const bundlePath = join(root, "dist", "extension.js"), bundle = "// " + releaseBuildStamp + readFileSync(bundlePath, "utf8");
+  writeFileSync(bundlePath, bundle);
+  writeFileSync(bundlePath + ".ready", releaseBuildStamp, { mode: 0o600, flag: "wx" });
+  const entries = [...RELEASE_ENTRIES.filter(name => name !== "dist/extension.js"), "dist/extension.js.ready"];
+  const filesSha256 = hash(JSON.stringify(entries.map(name => [name, hash(readFileSync(join(root, name)))])));
+  writeFileSync(join(root, "..", "..", "..", ".spider-published.json"), JSON.stringify({ version: 1, sha256: f.input.sha256,
+    bundleSha256: hash(bundle), filesSha256, marker: releaseBuildStamp.trim() }), { mode: 0o600, flag: "wx" });
+}
+
+function prepareSwitchoverRelease(f: ReturnType<typeof fixture>, switchControl?: string) {
   const scripts = join(f.releaseRoot, "scripts");
   mkdirSync(join(f.releaseRoot, "dist", "intercom"), { recursive: true, mode: 0o700 });
   mkdirSync(scripts, { mode: 0o700 });
   writeFileSync(join(f.releaseRoot, "dist", "extension.js"), "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.releaseRoot, "dist", "intercom", "broker.mjs"), "broker", { mode: 0o600 });
-  copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+  writeFixtureSwitchScripts(f.releaseRoot, false, switchControl);
   copyFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), join(scripts, "extension-shim.mjs"));
+  sealFixtureRelease(f);
 }
 
 it.each(["agent", "extensions"] as const)("reports an unsafe existing %s directory without changing it", async kind => {
@@ -1355,8 +1382,9 @@ it("blocks another operation while a prior background release is unresolved", as
 
 // This scenario needs the files npm installs, not npm or Pi startup. The real
 // release worker still checks the staged bytes, installs, and seals its receipt.
-function replyToInstallCommands(f: ReturnType<typeof fixture>): string {
+function replyToInstallCommands(f: ReturnType<typeof fixture>, { interrupted = false, switchable = false, fails = false } = {}): string {
   const log = join(f.root, "npm-calls");
+  const scripts = switchable ? fixtureSwitchScripts(f.releaseRoot) : {};
   f.launchState.workerPrelude = `import { EventEmitter as InstallChild } from 'node:events';
 import { dirname as installDir, join as installPath } from 'node:path';
 {
@@ -1372,23 +1400,126 @@ import { dirname as installDir, join as installPath } from 'node:path';
       throw new Error('Unexpected release fixture command');
     }
     const global = args.includes('--global'), prefix = args[args.indexOf('--prefix') + 1];
-    const files = global ? [installPath(prefix, 'bin/pi')] : ${JSON.stringify(RELEASE_ENTRIES)}.map(entry =>
-      installPath(prefix, 'node_modules/@guru-irl/spider', entry));
+    if (!global && paFs.readdirSync(prefix).length !== 0) throw new Error('npm received a nonempty release prefix');
+    const files = global ? [installPath(prefix, 'bin/pi')] : ${JSON.stringify([...RELEASE_ENTRIES, "dist/extension.js.ready"])}.map(entry =>
+      installPath(prefix, 'node_modules/@guru-irl/spider', entry)).concat(${JSON.stringify(Object.keys(scripts).filter(name => name.endsWith('/intercom-switchover-real.mjs')))});
     for (const target of files) {
       paFs.mkdirSync(installDir(target), { recursive: true, mode: 0o700 });
-      paFs.writeFileSync(target, 'fixture', { mode: global ? 0o700 : 0o600 });
+      const marker = ${JSON.stringify(releaseBuildStamp)};
+      const contents = target.endsWith('/dist/extension.js') ? '// ' + marker + 'export default () => {};\\n'
+        : target.endsWith('/dist/extension.js.ready') ? marker : (${JSON.stringify(scripts)})[target] ?? 'fixture';
+      paFs.writeFileSync(target, contents, { mode: global ? 0o700 : 0o600 });
     }
     paFs.appendFileSync(${JSON.stringify(log)}, (global ? 'pi' : 'release') + '\\n');
+    if (!global && ${interrupted}) process.kill(process.pid, 'SIGKILL');
     const child = new InstallChild();
     child.stderr = new InstallChild();
     child.kill = () => false;
-    queueMicrotask(() => child.emit('close', 0, null));
+    queueMicrotask(() => {
+      const failed = !global && ${fails};
+      if (failed) child.stderr.emit('data', Buffer.from('npm error code E404\\n'));
+      child.emit('close', failed ? 1 : 0, null);
+    });
     return child;
   };
   paSync();
 }`;
   return log;
 }
+
+it("reuses a fully published release across operations without repeating either npm install", async () => {
+  const f = fixture(), log = replyToInstallCommands(f, { switchable: true });
+  const expected = { pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor };
+  await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toEqual(expected);
+  const files = [f.peer.pi, ...[...RELEASE_ENTRIES, "dist/extension.js.ready", "../../../.spider-published.json"]
+    .map(file => join(f.releaseRoot, file))];
+  const snapshot = () => files.map(file => {
+    const info = lstatSync(file);
+    return { ino: info.ino, ctime: info.ctimeMs, mode: info.mode, bytes: readFileSync(file) };
+  });
+  const before = snapshot(), uploadCount = f.writes.length;
+  expect(readFileSync(log, "utf8")).toBe("release\npi\n");
+  const second = create!({ ...f.options, operationId: "op-2" });
+  await expect(second.installRelease(f.peer, f.input)).resolves.toEqual(expected);
+  expect(readFileSync(log, "utf8")).toBe("release\npi\n");
+  expect(f.writes).toHaveLength(uploadCount);
+  expect(snapshot()).toEqual(before);
+  await expect(second.switchover(f.peer, "op-2")).resolves.toMatchObject({ status: "migration-pending" });
+  expect(JSON.parse(readFileSync(join(f.globalRoot, "roam", "active-release.json"), "utf8"))).toBe(f.releaseRoot);
+  expect(snapshot()).toEqual(before);
+});
+
+it("can install and switch the same digest after npm fails in a fresh release directory", async () => {
+  const f = fixture(), log = replyToInstallCommands(f, { fails: true });
+  const releases = join(f.npmPrefix, "spider-releases");
+  const first = create!(f.options);
+  await expect(first.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
+  const receipt = join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json");
+  const failed = readFileSync(receipt, "utf8");
+  expect(JSON.parse(failed)).toMatchObject({ state: "failed", reason: "npm-install-failed", diagnostic: { step: "release", npmCode: "E404" } });
+  expect(readFileSync(log, "utf8")).toBe("release\n");
+
+  replyToInstallCommands(f, { switchable: true });
+  const next = create!({ ...f.options, operationId: "op-2" });
+  await expect(next.installRelease(f.peer, f.input)).resolves.toEqual({ pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor });
+  expect(readFileSync(log, "utf8")).toBe("release\nrelease\npi\n");
+  const archived = join(releases, ".failed");
+  const entries = readdirSync(archived);
+  expect(entries).toEqual([expect.stringMatching(new RegExp(`^${f.input.sha256}-[0-9a-f-]+$`))]);
+  const failedPrefix = join(archived, entries[0]);
+  expect(readFileSync(join(failedPrefix, "node_modules", "@guru-irl", "spider", "dist", "roam", "cli.mjs"), "utf8")).toBe("fixture");
+  expect(existsSync(join(failedPrefix, ".spider-published.json"))).toBe(false);
+  expect(readFileSync(receipt, "utf8")).toBe(failed);
+  await expect(next.switchover(f.peer, "op-2")).resolves.toEqual({ status: "migration-pending", registry: { disposition: "absent", before: null, after: null } });
+  expect(JSON.parse(readFileSync(join(f.globalRoot, "roam", "active-release.json"), "utf8"))).toBe(f.releaseRoot);
+});
+
+const fixtureProcfs = String.raw`{
+  Object.defineProperty(process, 'platform', { value: 'linux' });
+  const read = paFs.readFileSync;
+  paFs.readFileSync = function(file, ...args) {
+    if (file === '/proc/sys/kernel/random/boot_id') return '11111111-1111-4111-8111-111111111111';
+    const match = /^\/proc\/(self|[0-9]+)\/stat$/.exec(file);
+    if (match) {
+      if (match[1] !== 'self') try { process.kill(Number(match[1]), 0); }
+      catch (error) { if (error.code !== 'ESRCH') throw error; throw Object.assign(new Error('process gone'), { code: 'ENOENT' }); }
+      return '123 (fixture) ' + ['S', ...Array(18).fill('0'), '1'].join(' ');
+    }
+    return read.call(this, file, ...args);
+  };
+  paSync();
+}`;
+
+it("does not start npm while a live installer holds the publication lock", async () => {
+  const f = fixture(), log = replyToInstallCommands(f);
+  const directory = join(f.npmPrefix, "spider-releases", ".locks", "installer");
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const owner = { pid: process.pid, bootId: "11111111-1111-4111-8111-111111111111", start: "1" };
+  const input = { directory, operationId: "release-install", digest: "b".repeat(64), owner };
+  const lock = beginShortWrite(input, () => "live");
+  expect(lock.kind).toBe("acquired");
+  f.launchState.prelude = fixtureProcfs;
+  f.launchState.workerPrelude += fixtureProcfs;
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "release-install-busy" });
+  expect(existsSync(log)).toBe(false);
+  expect(existsSync(f.releaseRoot)).toBe(false);
+});
+
+it("holds an interrupted install on retry without repeating npm", async () => {
+  const f = fixture(), log = replyToInstallCommands(f, { interrupted: true });
+  f.launchState.prelude = fixtureProcfs;
+  f.launchState.workerPrelude += fixtureProcfs;
+  // The worker writes the package files but dies before authorizing publication.
+  // The next operation gets a settled command port, so a repeat would succeed.
+  const first = create!(f.options);
+  await expect(first.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "installer-interrupted" });
+  expect(readFileSync(log, "utf8")).toBe("release\n");
+  replyToInstallCommands(f);
+  f.launchState.workerPrelude += fixtureProcfs;
+  const next = create!({ ...f.options, operationId: "op-2" });
+  await expect(next.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "published-release-mismatch" });
+  expect(readFileSync(log, "utf8")).toBe("release\n");
+});
 
 it("abandons an old prepared release only after its deadline and an absent terminal observation", async () => {
   const f = fixture(), first = create!(f.options), second = create!({ ...f.options, operationId: "op-2" });
@@ -2244,7 +2375,7 @@ it("activates Spider's own extension after installing filtered settings", async 
   const bundle = join(f.releaseRoot, "dist", "extension.js");
   writeFileSync(bundle, "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.releaseRoot, "dist", "intercom", "broker.mjs"), "broker", { mode: 0o600 });
-  copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+  writeFixtureSwitchScripts(f.releaseRoot);
   copyFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), join(scripts, "extension-shim.mjs"));
   writeFileSync(join(f.agentDir, "settings.json"), '{"packages":["npm:pi-intercom","npm:other"],"extensions":["old.ts"],"defaultProjectTrust":"never"}', { mode: 0o600 });
   const settings = { path: "settings.json", bytes: Buffer.from('{"theme":"sample"}'), mode: 0o600 as const };
@@ -2252,6 +2383,7 @@ it("activates Spider's own extension after installing filtered settings", async 
   await adapter.installFiles(f.peer, [settings], preview.fingerprint);
   expect(JSON.parse(readFileSync(join(f.agentDir, "settings.json"), "utf8"))).toEqual({ packages: ["npm:pi-intercom", "npm:other"],
     extensions: ["old.ts"], defaultProjectTrust: "never", theme: "sample" });
+  sealFixtureRelease(f);
   await adapter.switchover(f.peer, "op-1");
   expect(JSON.parse(readFileSync(join(f.agentDir, "settings.json"), "utf8"))).toEqual({ packages: ["npm:other"],
     extensions: ["old.ts"], defaultProjectTrust: "never", theme: "sample" });
@@ -2271,7 +2403,7 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
     writeFileSync(bundle, "export default () => {};", { mode: 0o600 });
     writeFileSync(f.peer.cli, "export {};", { mode: 0o600 });
     writeFileSync(join(dirname(bundle), "intercom", "broker.mjs"), "export {};", { mode: 0o600 });
-    copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+    writeFixtureSwitchScripts(f.releaseRoot);
     const prior = [
       [join(f.agentDir, "settings.json"), '{ "packages": ["npm:pi-intercom"] }\n'],
       [join(extensionDir, "spider.ts"), "// Prior shim\n// spider sqlite-addon-guard:v2\n"],
@@ -2291,6 +2423,7 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
         if (++calls !== 1 || bundle !== ${JSON.stringify(bundle)}) throw Error("Unexpected shim generation");
         return ${JSON.stringify(source)};
       }`, { mode: 0o600 });
+    sealFixtureRelease(f);
     if (scenario === "pin-aware version" || scenario === "future version") {
       await expect(adapter.switchover(f.peer, "op-1")).resolves.toMatchObject({ status: "migration-pending" });
       expect(readFileSync(prior[1][0], "utf8")).toBe(source);
@@ -2310,13 +2443,13 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
   }, 5000,
 );
 
-it("uses the existing switchover transaction and retains old package files", async () => {
+it.each(["normal", "pushed"] as const)("retains old release and pane artifacts when switching: %s", async kind => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
   const f = fixture(), adapter = create!(f.options), scripts = join(f.releaseRoot, "scripts");
   mkdirSync(join(f.releaseRoot, "dist", "intercom"), { recursive: true, mode: 0o700 }); mkdirSync(scripts, { mode: 0o700 });
   writeFileSync(join(f.releaseRoot, "dist", "extension.js"), "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.releaseRoot, "dist", "intercom", "broker.mjs"), "broker", { mode: 0o600 });
-  copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+  writeFixtureSwitchScripts(f.releaseRoot);
   copyFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), join(scripts, "extension-shim.mjs"));
   const legacy = join(f.agentDir, "npm", "node_modules", "pi-intercom"); mkdirSync(legacy, { recursive: true, mode: 0o700 });
   const old = join(legacy, "index.ts"); writeFileSync(old, "legacy client", { mode: 0o600 });
@@ -2335,8 +2468,15 @@ it("uses the existing switchover transaction and retains old package files", asy
   });
   const active = join(f.globalRoot, "roam", "active-release.json");
   writeFileSync(active, JSON.stringify(releaseA), { mode: 0o600 });
+  const pane = seedPaneRegistry(f.globalRoot, releaseA, kind), beforeArtifacts = retainedPaneFiles(pane.artifactFiles);
+  sealFixtureRelease(f);
   const receipt = await adapter.switchover(f.peer, "op-1");
-  expect(receipt.status).toBe("migration-pending");
+  const nextRoot = kind === "pushed" ? pane.packageRoot : f.releaseRoot;
+  const after = pane.before.replace(JSON.stringify(pane.packageRoot), JSON.stringify(nextRoot));
+  expect(receipt).toMatchObject({ status: "migration-pending", registry: { disposition: kind === "pushed" ? "verified-pushed-root" : "advanced",
+    before: { root: pane.packageRoot, registrySha256: fixtureHash(pane.before) }, after: { root: nextRoot, registrySha256: fixtureHash(after) } } });
+  expect(readFileSync(pane.registry, "utf8")).toBe(after);
+  expect(retainedPaneFiles(pane.artifactFiles)).toEqual(beforeArtifacts);
   expect(JSON.parse(readFileSync(join(f.agentDir, "settings.json"), "utf8"))).toEqual({ packages: ["npm:other"] });
   expect(JSON.parse(readFileSync(active, "utf8"))).toBe(f.releaseRoot);
   expect(sentinels.map(file => {
@@ -2346,6 +2486,43 @@ it("uses the existing switchover transaction and retains old package files", asy
   expect(readFileSync(old, "utf8")).toBe("legacy client");
   expect(existsSync(join(f.agentDir, "extensions", "spider.ts"))).toBe(true);
 }, 5000);
+
+it("recovers an interrupted switchover without rolling back a newer pane admission", async () => {
+  const f = fixture(), adapter = create!(f.options), control = join(f.home, "switch-control");
+  const put = (file: string, text: string) => writeFileSync(file, text, { mode: 0o600 });
+  put(control, "cut-before-done");
+  prepareSwitchoverRelease(f, control);
+  const roam = join(f.globalRoot, "roam"), active = join(roam, "active-release.json"), journal = join(roam, "switchover-op-1.json");
+  const oldRoot = join(f.npmPrefix, "older-release"), oldShim = "// previous deployment's shim\n", oldSettings = '{ "packages": ["npm:pi-intercom", "npm:other"] }\n';
+  const settings = join(f.agentDir, "settings.json"), shim = join(f.agentDir, "extensions", "spider.ts");
+  mkdirSync(dirname(shim), { mode: 0o700 });
+  const original = seedPaneRegistry(f.globalRoot, oldRoot, "normal");
+  put(active, JSON.stringify(oldRoot)); put(shim, oldShim); put(settings, oldSettings);
+
+  await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject({ code: "pane-registry-pending" });
+  expect(JSON.parse(readFileSync(journal, "utf8"))).toMatchObject({ state: "prepared", paneReceipt: { disposition: "advanced", after: { root: f.releaseRoot } } });
+  expect(JSON.parse(readFileSync(active, "utf8"))).toBe(f.releaseRoot);
+  const newer = seedPaneRegistry(f.globalRoot, f.releaseRoot, "normal", "-newer");
+  const artifactFiles = [...original.artifactFiles, ...newer.artifactFiles], artifacts = retainedPaneFiles(artifactFiles);
+  const oldRootWithNewerAdmission = newer.before.replace(JSON.stringify(f.releaseRoot), JSON.stringify(oldRoot));
+
+  // Stop at the boundary before retry activation so the restored deployment is observable.
+  put(control, "stop-after-recovery");
+  await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject({ code: "pane-registry-pending" });
+  expect(readFileSync(active, "utf8")).toBe(JSON.stringify(oldRoot));
+  expect(readFileSync(shim, "utf8")).toBe(oldShim);
+  expect(readFileSync(settings, "utf8")).toBe(oldSettings);
+  expect(readFileSync(newer.registry, "utf8")).toBe(oldRootWithNewerAdmission);
+  expect(JSON.parse(readFileSync(journal, "utf8")).state).toBe("rolled-back");
+
+  put(control, "normal");
+  await expect(adapter.switchover(f.peer, "op-1")).resolves.toMatchObject({ status: "migration-pending", registry: {
+    disposition: "advanced", before: { root: oldRoot, registrySha256: fixtureHash(oldRootWithNewerAdmission) },
+    after: { root: f.releaseRoot, registrySha256: fixtureHash(newer.before) },
+  } });
+  expect(readFileSync(newer.registry, "utf8")).toBe(newer.before);
+  expect(retainedPaneFiles(artifactFiles)).toEqual(artifacts);
+});
 
 it("explicit authenticated provisioning toggles only the enrolled hub's box flag", async () => {
   const f = fixture(), adapter = create!(f.options), hub = "00000000-0000-4000-8000-000000000001", file = join(f.globalRoot, "roam", "config.json");
@@ -2368,7 +2545,8 @@ it.each([
   { extra: { coreId: "another-core" }, valid: false },
   { extra: { unexpected: true }, valid: false },
   { extra: {}, valid: true },
-])("requires the exact receipt after fresh enrollment switchover: $extra", async ({ extra, valid }) => {
+  { extra: {}, valid: false, omitRegistry: true },
+])("requires exact registry and setup receipts after fresh enrollment switchover: $extra (omit registry: $omitRegistry)", async ({ extra, valid, omitRegistry }) => {
   const f = fixture(), hubMachineId = "22222222-2222-4222-8222-222222222222";
   const peer = { ...f.peer, agentDir: f.agentDir }, events: string[] = [];
   const enrollment = { version: 1 as const, alias: peer.alias, hubMachineId, machineId: peer.machineId, operationId: "op",
@@ -2376,7 +2554,8 @@ it.each([
       agentDir: f.agentDir, npmPrefix: f.npmPrefix } };
   const adapter = create!({ ...f.options, peer, enrollment, transport: {
     ...f.remote, async executeProvision(_target: Peer, request: Record<string, unknown>) {
-      events.push(String(request.action)); return { status: "migration-pending" };
+      events.push(String(request.action));
+      return { status: "migration-pending", ...(omitRegistry ? {} : { registry: { disposition: "absent", before: null, after: null } }) };
     },
     transport: { ...f.remote.transport, async exec(_target: Peer, argv: readonly string[], options: { stdin: Buffer }) {
       expect(argv).toEqual(["roam", "agent", "--v0", "setup"]);
@@ -2386,7 +2565,7 @@ it.each([
     } },
   } });
   const switched = adapter.switchover(peer, "op-1");
-  if (valid) await expect(switched).resolves.toEqual({ status: "migration-pending" });
+  if (valid) await expect(switched).resolves.toEqual({ status: "migration-pending", registry: { disposition: "absent", before: null, after: null } });
   else await expect(switched).rejects.toMatchObject({ code: "invalid-provision-reply" });
-  expect(events).toEqual(["switchover", "setup"]);
+  expect(events).toEqual(omitRegistry ? ["switchover"] : ["switchover", "setup"]);
 });

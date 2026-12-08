@@ -114,7 +114,7 @@ for(const key of ['openSync','readFileSync']){const original=fs[key];fs[key]=fun
         if (request.action === "release-observe") return { state: "finished", value: { pi: request.pi, cli: request.cli, supervisor: request.supervisor } };
         if (request.action === "roaming-enabled") return { enabled: request.enabled };
         if (request.action === "permission-summary") return { changed: 0 };
-        if (request.action === "switchover") return { status: "applied" };
+        if (request.action === "switchover") return { status: "applied", registry: { disposition: "absent", before: null, after: null } };
         if (["enrollment", "clear-secrets"].includes(String(request.action))) return true;
         if (request.action !== "verify") throw new Error(`unexpected-effect:${request.action}`);
         const mapped = Object.fromEntries(Object.entries(request).map(([key, value]) => [key, typeof value === "string" && value.startsWith("/home/fixture") ? home + value.slice("/home/fixture".length) : value]));
@@ -154,7 +154,7 @@ it.each(["hc-serve-0a1b2c3d.service", undefined])("provisions with the peer unit
         if (request.action === "release-observe") return { state: "finished", value: { pi: request.pi, cli: request.cli, supervisor: request.supervisor } };
         if (request.action === "roaming-enabled") return { enabled: request.enabled };
         if (request.action === "permission-summary") return { changed: 0 };
-        if (request.action === "switchover") return { status: "applied" };
+        if (request.action === "switchover") return { status: "applied", registry: { disposition: "absent", before: null, after: null } };
         if (request.action === "verify") return { providers: [], piSignedIn: true, selectedFiles: true, nativeModuleReady: true, extensionReady: true, cliReady: true, privateModes: true, releasePaths: true, sessionModes: true, launcherNofile: 65_536 };
         return true;
       },
@@ -223,7 +223,7 @@ function lookUpgradeFixture({ applyLook }: { applyLook: boolean }) {
         if (request.action === "release-observe") return { state: "finished", value: { pi: request.pi, cli: request.cli, supervisor: request.supervisor } };
         if (request.action === "roaming-enabled") return { enabled: request.enabled };
         if (request.action === "permission-summary") return { changed: 0 };
-        if (request.action === "switchover") return { status: "applied" };
+        if (request.action === "switchover") return { status: "applied", registry: { disposition: "absent", before: null, after: null } };
         if (request.action === "verify") return { corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true,
           privateModes: true, bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
           intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };

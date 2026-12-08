@@ -257,13 +257,12 @@ it.each<[string, (f: Fixture) => void, string]>([
 
 it("drains admitted sync before effects and refuses new moves and conflicting provision", async () => {
   const f = fixture(), control = await f.restart();
-  let entered!: () => void, release!: () => void;
-  const waiting = new Promise<void>(resolve => { entered = resolve; });
-  const finish = new Promise<void>(resolve => { release = resolve; });
-  f.ports.sync.drain = async () => { entered(); await finish; };
+  type NodePromise = PromiseConstructor & { withResolvers<T>(): { promise: Promise<T>; resolve(value: T | PromiseLike<T>): void } };
+  const waiting = (Promise as NodePromise).withResolvers<void>(), finish = (Promise as NodePromise).withResolvers<void>();
+  f.ports.sync.drain = async () => { waiting.resolve(); await finish.promise; };
   const restoring = run(control, "--restore", f.planDigest);
   // On the pinned red the command returns before it reaches the drain.
-  const checkpoint = await Promise.race([waiting.then(() => "draining"), restoring.then(() => "returned")]);
+  const checkpoint = await Promise.race([waiting.promise.then(() => "draining"), restoring.then(() => "returned")]);
   try {
     expect(checkpoint).toBe("draining");
     expect(control!.beginAffected()).toEqual({ ok: false, reason: "release-hold" });
@@ -271,7 +270,7 @@ it("drains admitted sync before effects and refuses new moves and conflicting pr
     await expect(control!.withConflictingProvision(async () => { provisioned = true; })).rejects.toThrow("release-hold");
     expect(provisioned).toBe(false);
     expect(f.read(hubPin, "archive")).toBeUndefined();
-  } finally { release(); await restoring; }
+  } finally { finish.resolve(); await restoring; }
   expect((await restoring).reply).toMatchObject({ status: "restored" });
 });
 

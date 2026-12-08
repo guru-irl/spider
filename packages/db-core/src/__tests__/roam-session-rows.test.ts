@@ -284,7 +284,7 @@ function prepareFixture(enableCore = false) {
   const fixture = createReplica("worktree", "00000000-0000-4000-8000-000000000002");
   onTestFinished(() => fixture.close());
   const { db, machineId } = fixture;
-  const storeKey = "worktree:fixture:main";
+  const storeKey = "worktree:fixture:main" as const;
   const streamId = "00000000-0000-4000-8000-000000000012";
   db.prepare("UPDATE roam_meta SET store_key=?, stream_id=?").run(storeKey, streamId);
   if (enableCore) {

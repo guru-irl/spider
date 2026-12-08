@@ -86,14 +86,12 @@ function fixture(fixedVector = false) {
     try { return fn(db); } finally { db.close(); }
   }
   function rows(db: DatabaseSync, family: BackfillInspectionArgs["request"]["page"]["family"], scope: BackfillBasis["scope"]) {
-    if (family === "content") return db.prepare("SELECT id AS ordinal, chunk FROM content ORDER BY id").all();
-    if (scope.kind !== "session") throw new Error("Fixture expects a session scope");
+    if (scope.kind !== "session" || family === "content") throw new Error("Content uses the real SQL proof reader");
     if (family === "conversation") return db.prepare("SELECT seq AS ordinal, text FROM conversation_messages WHERE session_id=? ORDER BY seq").all(scope.home.sessionId);
     if (family === "decisions") return db.prepare("SELECT number AS ordinal, answer_json FROM decisions WHERE session_id=? ORDER BY number").all(scope.home.sessionId);
     return [];
   }
   function sourceProjection(db: DatabaseSync, scope: BackfillBasis["scope"], repo: boolean) {
-    if (scope.kind === "repo-content") return digest(rows(db, "content", scope));
     return digest([scope, rows(db, repo ? "conversation" : "decisions", scope)]);
   }
   const homes: RelocateHome[] = [];
@@ -125,12 +123,8 @@ function fixture(fixedVector = false) {
   }
   function sourceContent(pin: BackfillPin, through: number, limit?: number) {
     const db = openDbReadOnly(dbs.get(store(pin))!.raw.name, { busyTimeoutMs: 0 })!;
-    try {
-      // Pin red on the old head without making a missing export crash the test setup.
-      return typeof readBackfillContentSource === "function" ? readBackfillContentSource(db, pin, through, limit) :
-        { status: "observed" as const, conversation: null, cut: { source: pin, through,
-          projectionDigest: digest(db.prepare("SELECT id AS ordinal, chunk FROM content ORDER BY id").all()) }, content: [] };
-    } finally { db.close(); }
+    try { return readBackfillContentSource(db, pin, through, limit); }
+    finally { db.close(); }
   }
   addHome(primary);
   const approval: BackfillApproval = { hubMachineId, manifestDigest, releaseId,
@@ -882,15 +876,15 @@ const contentRows = (db: Db) => db.prepare("SELECT id,source,path,hash,heading,c
 const contentSearch = (db: Db) => db.prepare(`SELECT c.id,c.source,c.path,c.is_code FROM content_fts
   JOIN content c ON c.id=content_fts.rowid WHERE content_fts MATCH 'lichen' ORDER BY c.id`).all();
 
-function historicalContent(format: 1 | 2, mutation?: "ambiguous" | "bad FTS" | "missing FTS" | "missing row" | "changed row") {
+function historicalContent(format: 1 | 2, mutation?: "ambiguous" | "bad FTS" | "missing FTS" | "missing row" | "changed row", frameLimit = 2) {
   const f = fixture(), history = legacyLedgerFixture(format, ledgerStores), id = primary.home.moveId!;
   const hub = f.db(hubWorktree), owner = history.project;
   hub.exec("DELETE FROM content_fts; DELETE FROM content");
   const path = "/synthetic/private-notes/branch.md";
   const repeated = { source: path, path, hash: "old-source-hash", heading: "Fixture heading", chunk: "lichen repeated" };
   seedContent(hub, repeated);
-  seedContent(hub, repeated); // A second legitimate occurrence, byte-for-byte alike.
   seedContent(hub, { ...repeated, code: 1 });
+  seedContent(hub, repeated); // This identical occurrence lands in the next frame.
   const url = "https://fixture-user:fixture-pass@fixture.invalid/doc?private-query=1#private-fragment";
   seedContent(hub, { source: url, chunk: "lichen remote" });
   seedContent(hub, { source: url.replace("=1", "=2"), chunk: "lichen remote" });
@@ -907,13 +901,16 @@ function historicalContent(format: 1 | 2, mutation?: "ambiguous" | "bad FTS" | "
   const artifact = history.publish([history.header, { prepare: [legacy.record] }, { commit: true },
     ...(format === 2 ? [{ done: true }] : [])]);
   const prior = f.departures.get(id)!;
-  // Two rows per source frame make the occurrence and frame bounds observable.
-  const source = f.sourceContent(hubWorktree, prior.worktree.sourceCut.through, 2);
+  // Small frames make occurrence ordering across boundaries observable.
+  const source = f.sourceContent(hubWorktree, prior.worktree.sourceCut.through, frameLimit);
   if (source.status !== "observed") throw new Error(`Fixture content source held: ${source.code}`);
   const recipientsDigest = digest("fixture content recipients"), content = { sourceCut: source.cut, recipientsDigest };
   f.approval.undoEvidence = { manifestDigest, entries: [{ ...manifestUndo, ...artifact.undo }] };
   f.departures.set(id, { ...prior, repo: { ...prior.repo, undos: [artifact.undo] },
     worktree: { ...prior.worktree, undos: [artifact.undo] }, content });
+  const readSourceCut = f.ports.readSourceCut;
+  f.ports.readSourceCut = async basis => basis.scope.kind === "repo-content"
+    ? f.sourceContent(basis.sourceCut.source, basis.sourceCut.through, frameLimit) : readSourceCut(basis);
   beginConversationFeed(history.repo, { scope: primary.home.sessionId, sourceStream: hubRepo.streamId,
     targetStream: boxRepo.streamId, generation: fixedFeed.generation, head: fixedFeed.head });
   const observedContent: BackfillInspection[] = [];
@@ -956,12 +953,11 @@ async function readyContentBatch(f: ReturnType<typeof historicalContent>) {
     .update("spider/roam/release-p/v1/request\n").update(wire).digest("hex") as BackfillDigest }, f.store);
   expect(saved).toMatchObject({ status: "complete", target: boxWorktree });
   if (saved.status !== "complete") throw new Error(`Content backup held: ${saved.code}`);
-  const batches = typeof planBackfillContent === "function" ? planBackfillContent(f.source.content, f.observedContent.flatMap(proof => proof.items)) : [];
-  if (!Array.isArray(batches)) throw new Error("Content batch projection held");
+  const batches = planBackfillContent(f.source.content, f.observedContent.flatMap(proof => proof.items));
+  if ("status" in batches) throw new Error(`Content batch projection held: ${batches.code}`);
   const binding = { releaseId, manifestDigest, planDigest: plan.planDigest, target: boxWorktree, basis: { ...basis, scope: basis.scope } };
-  return { batches: batches as readonly BackfillContentBatch[], apply: (batch: BackfillContentBatch, backupReceiptDigest = saved.receiptDigest) =>
-    typeof applyBackfillContentBatch === "function" ? applyBackfillContentBatch({ ...binding, batch, backupReceiptDigest }, f.store) :
-      { status: "held", code: "not-prepared" } };
+  return { batches, apply: (batch: BackfillContentBatch, backupReceiptDigest = saved.receiptDigest) =>
+    applyBackfillContentBatch({ ...binding, batch, backupReceiptDigest }, f.store) };
 }
 
 it.each([1, 2] as const)("adopts format %i content and writes distinct uncovered occurrences with safe labels", async format => {
@@ -974,8 +970,8 @@ it.each([1, 2] as const)("adopts format %i content and writes distinct uncovered
   ], undo: { ...f.artifact.undo, through: 1, tail: "complete" } });
   expect(JSON.stringify(f.observedContent)).not.toMatch(/lichen|private-notes|fixture\.invalid/);
   const rows = batches.flatMap(batch => batch.frame.rows);
-  expect(rows.map(row => row.occurrence)).toEqual([1, 2, 1, 1, 1]);
-  expect(rows[0].sourceIdentityDigest).toEqual(rows[1].sourceIdentityDigest);
+  expect(rows.map(row => row.occurrence)).toEqual([1, 1, 2, 1, 1]);
+  expect(rows[0].sourceIdentityDigest).toEqual(rows[2].sourceIdentityDigest);
   expect(rows[3].sourceIdentityDigest).not.toEqual(rows[4].sourceIdentityDigest);
   expect(JSON.stringify(rows)).not.toMatch(/"path"|private-notes|fixture\.invalid|fixture-pass|private-query|private-fragment/);
   expect(rows.every(row => /^historical content [0-9a-f]{64}$/.test(row.source))).toBe(true);
@@ -1022,11 +1018,11 @@ it("requires a verified content backup and refuses an unsanitized frame before t
 });
 
 it("rolls back an entire content batch if a later destination FTS ID is occupied", async () => {
-  const f = historicalContent(2), { batches, apply } = await readyContentBatch(f);
+  const f = historicalContent(2, undefined, 5), { batches, apply } = await readyContentBatch(f);
   f.owner.exec("INSERT INTO content_fts (rowid,source,chunk) VALUES (4,'unrelated','orphan')");
   const before = contentRows(f.owner), fts = f.owner.prepare("SELECT rowid,source,heading,chunk FROM content_fts ORDER BY rowid").all();
-  // The two new rows in the middle frame would receive IDs 3 and 4.
-  expect(apply(batches[1])).toEqual({ status: "held", code: "coverage-unproved" });
+  // The first insert takes ID 3. The second would collide with FTS ID 4.
+  expect(apply(batches[0])).toEqual({ status: "held", code: "coverage-unproved" });
   expect(f.opens).toEqual([boxWorktree]);
   expect(contentRows(f.owner)).toEqual(before);
   expect(f.owner.prepare("SELECT rowid,source,heading,chunk FROM content_fts ORDER BY rowid").all()).toEqual(fts);

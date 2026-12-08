@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { openDbReadOnly, openSqliteRaw, parsePullRequest, SCHEMA_VERSION, type Db } from "@spider/db-core";
-import { isRoamUuid, parseRoamJson } from "@spider/db-core/roam/codec";
+import { isRoamUuid, parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import {
   applyConversationPage, decodeConversationPage, isConversationGeneration,
   type ConversationFeedHead, type ConversationFeedPosition,
@@ -31,6 +31,10 @@ type Cut = { source: BackfillPin; through: number; projectionDigest: BackfillDig
 export type BackfillSessionScope = { kind: "session"; home: Home; departureDigest: BackfillDigest };
 type ContentScope = { kind: "repo-content"; homesDigest: BackfillDigest; recipientsDigest: BackfillDigest };
 export type BackfillBasis = { scope: BackfillSessionScope | ContentScope; sourceCut: Cut };
+type ContentBasis = BackfillBasis & { scope: ContentScope };
+type ContentHome = readonly [home: Home, departureDigest: BackfillDigest];
+/** Recomputed at the admitted receiver, never taken from the request. */
+export type BackfillContentAdmission = { homes: readonly ContentHome[]; recipientsDigest: BackfillDigest };
 type Family = "conversation" | "content" | "decisions" | "status_reports" | "status_pull_requests";
 type Position = number | string | null;
 type Page = { family: Family; after: Position; limit: number };
@@ -47,9 +51,11 @@ type Item = { keyDigest: BackfillDigest; ordinal: number; rowFingerprint: Backfi
 export type BackfillInspection = { departureProofDigest: BackfillDigest; schemaDigest: BackfillDigest;
   projectionDigest: BackfillDigest; feed: Feed | null; items: readonly Item[]; nextAfter: Position;
   undo: (Undo & { through: number; tail: "complete" | "sql-proved" }) | null };
-type HoldCode = "unsupported-consumer" | "authority-stale" | "store-changed" | "home-changed" | "cut-changed"
-  | "step-conflict" | "layout-drift" | "not-prepared" | "nonportable-row" | "limit-exceeded" | "busy"
-  | "resource-hold" | "backup-unverified" | "undo-unverified" | "archive-mismatch" | "feed-collision" | "coverage-unproved";
+const holdCodes = ["unsupported-consumer", "authority-stale", "store-changed", "home-changed", "cut-changed",
+  "step-conflict", "layout-drift", "not-prepared", "nonportable-row", "limit-exceeded", "busy",
+  "resource-hold", "backup-unverified", "undo-unverified", "archive-mismatch", "feed-collision", "coverage-unproved"] as const;
+type HoldCode = typeof holdCodes[number];
+const knownHold = (value: unknown): HoldCode => holdCodes.find(code => code === value) ?? "coverage-unproved";
 type FeedHold = { sessionId: SessionId; cursor: number; collisionSeq: number };
 type InspectionBase = { version: 1; action: "inspect-backfill"; releaseId: string; requestDigest: BackfillDigest };
 export type BackfillInspectionResult = InspectionBase & (
@@ -67,6 +73,15 @@ export type BackfillApproval = { hubMachineId: MachineId; releaseId: string; man
   undoEvidence: { manifestDigest: BackfillDigest; entries: readonly BackfillUndoManifestEntry[] };
   historicalCandidates?: readonly SessionId[] };
 type Held = { status: "held"; code: HoldCode; feed?: FeedHold };
+type ContentRow = { sourceIdentityDigest: BackfillDigest; occurrence: number; source: string;
+  hash: string | null; heading: string | null; chunk: string; is_code: 0 | 1; created_at: number };
+type ContentFrame = { family: "content"; rows: readonly ContentRow[] };
+type ContentMatch = { ordinal: number; rowFingerprint: BackfillDigest };
+/** The adoption map stays private. Only frame has the approved wire shape. */
+export type BackfillContentBatch = { frame: ContentFrame; adopt: readonly (ContentMatch | null)[] };
+type SourceObservation = { status: "observed"; cut: Cut; conversation: ConversationFeedHead | null; content?: readonly ContentFrame[] };
+type ContentSource = SourceObservation & { conversation: null; content: readonly ContentFrame[] };
+
 export interface BackfillPorts {
   /** The hub's complete managed home view, not the responding peers' view. */
   homes: Pick<HomeStore, "list">;
@@ -74,14 +89,15 @@ export interface BackfillPorts {
   readDeparture(moveId: RelocateId): Promise<BackfillDeparture | null>;
   /** Recompute history and check trigger absence in the pinned hub read snapshot.
    * For a conversation scope, the projection binds its generation and offered head. */
-  readSourceCut(basis: BackfillBasis): Promise<{ status: "observed"; cut: Cut; conversation: ConversationFeedHead | null } | Held>;
+  readSourceCut(basis: BackfillBasis): Promise<SourceObservation | Held>;
   /** B2's checked inspect-only caller on the existing enrolled hub route. */
   inspect(args: BackfillInspectionArgs): Promise<BackfillInspectionResult>;
 }
 type SqlKey = string | number;
 type ReadSqlite = { prepare(sql: string): { get(...params: SqlKey[]): unknown; all(...params: SqlKey[]): unknown[] } };
 type InspectionStore = { pin: BackfillPin; db: ReadSqlite; readProof(request: Inspect): Omit<BackfillInspection, "feed" | "undo">;
-  undoEvidence?: { manifestDigest: BackfillDigest; entries: readonly BackfillUndoEntry[] } };
+  undoEvidence?: { manifestDigest: BackfillDigest; entries: readonly BackfillUndoEntry[] };
+  contentApproval?: BackfillContentAdmission };
 type ConversationPage = ReturnType<typeof decodeConversationPage>;
 type BackfillBinding = { releaseId: string; manifestDigest: BackfillDigest; target: BackfillPin;
   basis: BackfillBasis; planDigest: BackfillDigest };
@@ -103,16 +119,20 @@ type BackupStore = {
 };
 type ConversationWork = BackfillBinding & { basis: BackfillBasis & { scope: BackfillSessionScope };
   backupReceiptDigest: BackfillDigest; feed: Feed; frame: { family: "conversation"; generation: string; page: ConversationPage } };
-type ConversationStore = BackupStore & { catalog: Db;
+type ContentWork = BackfillBinding & { basis: ContentBasis; backupReceiptDigest: BackfillDigest; batch: BackfillContentBatch };
+type WriteStore<Work> = BackupStore & { catalog: Db;
   /** Check exact frame and work admission under the current catalog and local owner fences. */
-  withVerifiedWrite<T>(work: ConversationWork, run: (db: Db) => T): T | Held };
+  withVerifiedWrite<T>(work: Work, run: (db: Db) => T): T | Held };
 type PlannedScope = { target: BackfillPin; basis: BackfillBasis; destinationProjectionDigest: BackfillDigest; workDigest: BackfillDigest };
 type WorkGroup = { target: BackfillPin; sourceCut: Cut; scopes: readonly PlannedScope[] };
 export type ContextBackfillPlan = Held | { status: "planned"; planDigest: BackfillDigest;
-  scopes: readonly PlannedScope[]; groups: readonly WorkGroup[]; unprovedCandidates: readonly SessionId[] };
+  scopes: readonly PlannedScope[]; groups: readonly WorkGroup[]; unprovedCandidates: readonly SessionId[];
+  /** Zero-based positions in the supplied hint list. Unsafe IDs are not echoed. */
+  invalidCandidatePositions?: readonly number[] };
 
 const MAX_SCOPES = 4096, MAX_PAGES = 16_384, MAX_PAGE_ITEMS = 256, MAX_PAGE_BYTES = 256 * 1024;
 const MAX_FRAME_ROW_BYTES = 128 * 1024;
+const MAX_CONTENT_ROWS = 65_536, MAX_CONTENT_BYTES = 128 * 1024 * 1024;
 const MAX_UNDO_BYTES = 64 * 1024 * 1024, MAX_UNDO_LINE_BYTES = 256 * 1024, LEGACY_BATCH_ROWS = 500;
 const MAX_BACKUP_BYTES = 1024 * 1024 * 1024, MAX_BACKUP_RECEIPT_BYTES = 4096;
 const PROOF_ALLOWANCE_MS = 30_000;
@@ -216,7 +236,7 @@ async function enumerateWork(hub: MachineId, roster: readonly AwayHome[], histor
   ports: BackfillPorts): Promise<InspectionWork[] | Held> {
   const work: InspectionWork[] = [], pins = new Map<string, BackfillPin>();
   const content = new Map<string, { target: BackfillPin; sourceCut: Cut; recipientsDigest: BackfillDigest;
-    homes: Array<readonly [Home, BackfillDigest]> }>();
+    homes: ContentHome[]; undos: Undo[] }>();
   for (const home of roster) {
     const departure = await ports.readDeparture(home.moveId);
     if (!departure) return held("coverage-unproved");
@@ -247,19 +267,21 @@ async function enumerateWork(hub: MachineId, roster: readonly AwayHome[], histor
 
     if (departure.content !== null) {
       const { sourceCut, recipientsDigest } = departure.content;
-      if (!validCut(sourceCut, hub) || !same(sourceCut.source, repo.sourceCut.source)) return held("store-changed");
+      // Repo scope limits sharing. The physical content and FTS tables are worktree-only.
+      if (!validCut(sourceCut, hub) || !same(sourceCut.source, worktree.sourceCut.source)) return held("store-changed");
       if (!isDigest(recipientsDigest)) return held("coverage-unproved");
-      const key = groupKey(repo.target, sourceCut);
-      const group = content.get(key) ?? { target: repo.target, sourceCut, recipientsDigest, homes: [] };
+      const key = groupKey(worktree.target, sourceCut);
+      const group = content.get(key) ?? { target: worktree.target, sourceCut, recipientsDigest, homes: [], undos: [] };
       if (group.recipientsDigest !== recipientsDigest) return held("coverage-unproved");
       group.homes.push([home, scope.departureDigest]);
+      group.undos.push(...undos);
       content.set(key, group);
     }
     if (work.length + content.size > MAX_SCOPES) return held("limit-exceeded");
   }
-  for (const { target, sourceCut, recipientsDigest, homes } of content.values()) {
+  for (const { target, sourceCut, recipientsDigest, homes, undos } of content.values()) {
     const scope: ContentScope = { kind: "repo-content", recipientsDigest, homesDigest: digest("homes", sortedSet(homes)) };
-    work.push({ target, basis: { scope, sourceCut }, families: ["content"], undos: [] });
+    work.push({ target, basis: { scope, sourceCut }, families: ["content"], undos });
   }
   return work;
 }
@@ -290,8 +312,7 @@ function recordedFeed(db: ReadSqlite, sessionId: SessionId, sourceStream: string
 
 function inspectionHold(request: Inspect, proof: BackfillInspection): Held | null {
   const { scope, sourceCut } = request.basis;
-  if (!isDigest(proof.departureProofDigest) || scope.kind === "session" && proof.departureProofDigest !== scope.departureDigest)
-    return held("home-changed");
+  if (proof.departureProofDigest !== (scope.kind === "session" ? scope.departureDigest : scope.homesDigest)) return held("home-changed");
   if (!isDigest(proof.schemaDigest) || !isDigest(proof.projectionDigest)) return held("coverage-unproved");
   const undo = proof.undo;
   if (request.undo === null ? undo !== null : undo === null || undo.entryId !== request.undo.entryId ||
@@ -447,15 +468,15 @@ function backfillSchemaDigest(db: ReadSqlite, pin: BackfillPin): BackfillDigest 
   return digest("backfill-schema", [version, definitions.map(row => [row.type, row.name, row.owner, row.sql]), columns]);
 }
 
-function approvedUndo(args: BackfillInspectionArgs, store: InspectionStore, undo: Undo): BackfillUndoEntry {
+function approvedUndo(args: BackfillInspectionArgs, store: InspectionStore, undo: Undo,
+  hasHome: (sessionId: string) => boolean): BackfillUndoEntry {
   const { undoEvidence: approval, pin } = store;
-  const { scope } = args.request.basis;
-  refuseUnless(scope.kind === "session" && approval?.manifestDigest === args.manifestDigest, "undo-unverified");
+  refuseUnless(approval?.manifestDigest === args.manifestDigest, "undo-unverified");
   const matches = approval.entries.filter(entry => entry.entryId === undo.entryId);
   const [entry] = matches;
   refuseUnless(matches.length === 1 && isRoamUuid(undo.entryId) && isDigest(undo.sha256) &&
-    entry.format === undo.format && entry.sha256 === undo.sha256 && entry.sessionId === scope.home.sessionId &&
-    entry.stores.repo.machineId === scope.home.machineId && entry.stores.project.machineId === scope.home.machineId &&
+    entry.format === undo.format && entry.sha256 === undo.sha256 && hasHome(entry.sessionId) &&
+    entry.stores.repo.machineId === pin.machineId && entry.stores.project.machineId === pin.machineId &&
     same(entry.stores[storeKind(pin) === "repo" ? "repo" : "project"], pin), "undo-unverified");
   try { parseMoveStores([entry.stores.project.storeKey, entry.stores.repo.storeKey]); }
   catch { throw new BackfillRefusal("undo-unverified"); }
@@ -494,7 +515,7 @@ function undoTuple(value: unknown, sessionId: string): LegacyRecord {
 
 const legacyLocator = ({ table, key }: LegacyKey) => JSON.stringify([table, key]);
 
-function scanUndo(entry: BackfillUndoEntry, wanted: ReadonlySet<string>, deadline: number) {
+function scanUndo(entry: BackfillUndoEntry, wants: (record: LegacyRecord) => boolean, deadline: number) {
   const line = Buffer.allocUnsafe(MAX_UNDO_LINE_BYTES), decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const selected = new Map<string, LegacyRecord>();
   let used = 0;
@@ -502,9 +523,9 @@ function scanUndo(entry: BackfillUndoEntry, wanted: ReadonlySet<string>, deadlin
     { header: false, done: false, through: 0, pending: null, last: null };
   function select(batch: readonly LegacyRecord[]): void {
     for (const record of batch) {
+      if (!wants(record)) continue;
       const locator = legacyLocator(record);
-      if (!wanted.has(locator)) continue;
-      refuseUnless(!selected.has(locator), "undo-unverified");
+      refuseUnless(!selected.has(locator) && selected.size < MAX_PAGE_ITEMS, "undo-unverified");
       selected.set(locator, record);
     }
   }
@@ -556,8 +577,8 @@ function scanUndo(entry: BackfillUndoEntry, wanted: ReadonlySet<string>, deadlin
 }
 
 type LegacyScalar = SqlKey | null;
-function readLegacyRow(db: ReadSqlite, entry: LegacyKey, sessionId: string): LegacyScalar[] | undefined {
-  const { table, key } = entry, spec = legacyTables[table];
+function legacyRowReader(db: ReadSqlite, table: LegacyTable, sessionId: string) {
+  const spec = legacyTables[table];
   const cols = spec.fields.split(" "), fields = cols.map(quoteColumn);
   const where = spec.key.map(column => `${quoteColumn(column)}=?`);
   const extra = table === "content" ? [] : [sessionId];
@@ -567,13 +588,20 @@ function readLegacyRow(db: ReadSqlite, entry: LegacyKey, sessionId: string): Leg
   // replaced by U+FFFD before the fingerprint. Legacy tuples have no BLOBs or REALs.
   const projections = fields.map(field => `CASE WHEN typeof(${field})='text' THEN CAST(${field} AS BLOB) ELSE ${field} END AS ${field}`);
   const types = fields.map(field => `typeof(${field}) IN ('integer','text','null')`).join(" AND ");
-  const row = db.prepare(`SELECT ${projections.join(",")} FROM main.${table} WHERE ${where.join(" AND ")}
-    AND (${bytes})<=? AND ${types}`).get(...key, ...extra, MAX_UNDO_LINE_BYTES) as Record<string, unknown> | undefined;
-  if (!row) return undefined;
+  const stmt = db.prepare(`SELECT ${projections.join(",")} FROM main.${table} WHERE ${where.join(" AND ")}
+    AND (${bytes})<=? AND ${types}`);
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  const values = cols.map(name => row[name] instanceof Uint8Array ? decoder.decode(row[name] as Uint8Array) : row[name]);
-  refuseUnless(values.every(value => value === null || validUnicode(value) || typeof value === "number" && Number.isSafeInteger(value)), "undo-unverified");
-  return values as LegacyScalar[];
+  return (key: readonly SqlKey[]): LegacyScalar[] | undefined => {
+    const row = stmt.get(...key, ...extra, MAX_UNDO_LINE_BYTES) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    const values = cols.map(name => row[name] instanceof Uint8Array ? decoder.decode(row[name] as Uint8Array) : row[name]);
+    refuseUnless(values.every(value => value === null || validUnicode(value) || typeof value === "number" && Number.isSafeInteger(value)), "undo-unverified");
+    return values as LegacyScalar[];
+  };
+}
+
+function readLegacyRow(db: ReadSqlite, entry: LegacyKey, sessionId: string): LegacyScalar[] | undefined {
+  return legacyRowReader(db, entry.table, sessionId)(entry.key);
 }
 
 function legacyFingerprint(row: readonly LegacyScalar[]): BackfillDigest {
@@ -616,7 +644,8 @@ function undoPageKeys(db: ReadSqlite, page: Page, sessionId: string): { rows: (L
 function proveUndoPage(db: ReadSqlite, pin: BackfillPin, page: Page, entry: BackfillUndoEntry) {
   const deadline = performance.now() + PROOF_ALLOWANCE_MS, { sessionId } = entry;
   const { rows, nextAfter } = undoPageKeys(db, page, sessionId);
-  const scan = scanUndo(entry, new Set(rows.map(legacyLocator)), deadline);
+  const wanted = new Set(rows.map(legacyLocator));
+  const scan = scanUndo(entry, record => wanted.has(legacyLocator(record)), deadline);
   const exact = new Map<string, LegacyScalar[]>();
   if (scan.tail) {
     // The entire unacknowledged batch must be proved in this admitted store.
@@ -652,6 +681,219 @@ function proveUndoPage(db: ReadSqlite, pin: BackfillPin, page: Page, entry: Back
   return { items, nextAfter, undo };
 }
 
+const contentLabel = (identity: BackfillDigest) => `historical content ${identity}`;
+const projectedIdentity = /^historical content ([a-f0-9]{64})$/;
+const contentIdentity = (source: string) => digest("content-source", source);
+const contentKey = ({ sourceIdentityDigest, hash, heading, chunk, is_code }: Omit<ContentRow, "occurrence">) =>
+  digest("content-key", [sourceIdentityDigest, hash, heading, chunk, is_code]);
+const nullableText = (value: unknown): value is string | null => value === null || validUnicode(value);
+const contentFrameOverhead = Buffer.byteLength('{"family":"content","rows":[]}');
+
+type StoredContent = [source: string, path: string | null, hash: string | null, heading: string | null,
+  chunk: string, is_code: 0 | 1, created_at: number];
+function contentReader(db: ReadSqlite): (id: number) => StoredContent {
+  const read = legacyRowReader(db, "content", "");
+  return id => {
+    const values = read([id]);
+    refuseUnless(values, "nonportable-row");
+    const [source, path, hash, heading, chunk, isCode, createdAt] = values;
+    refuseUnless(validUnicode(source) && source.length > 0 && nullableText(path) && nullableText(hash) && nullableText(heading) &&
+      validUnicode(chunk) && (isCode === 0 || isCode === 1) && typeof createdAt === "number", "nonportable-row");
+    return [source, path, hash, heading, chunk, isCode, createdAt];
+  };
+}
+function contentValues([source, , hash, heading, chunk, is_code, created_at]: StoredContent): Omit<ContentRow, "occurrence"> {
+  // The legacy key uses the exact label under which the source was indexed.
+  // Hash it privately rather than collapsing distinct URLs or resolving paths.
+  // Recognize the reserved label on destination rows so a later plan cannot
+  // mistake an unreceipted historical insert for missing data.
+  const sourceIdentityDigest = (projectedIdentity.exec(source)?.[1] as BackfillDigest | undefined) ?? contentIdentity(source);
+  return { sourceIdentityDigest, source: contentLabel(sourceIdentityDigest), hash, heading, chunk, is_code, created_at };
+}
+function contentIds(db: ReadSqlite, after: Position, limit: number): { ids: number[]; nextAfter: number | null } {
+  refuseUnless(positiveKey(limit) && limit <= MAX_PAGE_ITEMS, "limit-exceeded");
+  refuseUnless(after === null || isSeq(after), "coverage-unproved");
+  const keys = (after === null ? db.prepare("SELECT id FROM main.content ORDER BY id LIMIT ?").all(limit + 1) :
+    db.prepare("SELECT id FROM main.content WHERE id>? ORDER BY id LIMIT ?").all(after, limit + 1)) as { id: number }[];
+  const ids = keys.map(row => row.id);
+  refuseUnless(ids.every((id, index) => positiveKey(id) && id > (ids[index - 1] ?? after ?? 0)), "nonportable-row");
+  return { ids: ids.slice(0, limit), nextAfter: ids.length > limit ? ids[limit - 1] : null };
+}
+function contentFtsReader(db: ReadSqlite): (id: number) => void {
+  const joined = db.prepare(`SELECT 1 FROM main.content c JOIN main.content_fts f ON f.rowid=c.id
+    JOIN main.content_fts_docsize d ON d.id=c.id
+    WHERE c.id=? AND f.source IS c.source COLLATE BINARY AND f.heading IS c.heading COLLATE BINARY AND f.chunk IS c.chunk COLLATE BINARY`);
+  return id => refuseUnless(joined.get(id), "coverage-unproved");
+}
+function checkContentTarget(target: BackfillPin, basis: BackfillBasis): asserts basis is ContentBasis {
+  refuseUnless(storeScope(target.storeKey) === "worktree" && target.storeKey === basis.sourceCut.source.storeKey, "store-changed");
+  refuseUnless(basis.scope.kind === "repo-content", "coverage-unproved");
+}
+
+function inspectContent(args: BackfillInspectionArgs, store: InspectionStore): BackfillInspection {
+  const { pin, db, contentApproval } = store;
+  const { basis, page, undo: reference } = args.request;
+  checkContentTarget(pin, basis);
+  const { scope } = basis;
+  refuseUnless(page.family === "content" && validCut(basis.sourceCut, args.hubMachineId) && contentApproval &&
+    contentApproval.recipientsDigest === scope.recipientsDigest && isDigest(scope.recipientsDigest) &&
+    contentApproval.homes.length > 0 && contentApproval.homes.length <= MAX_SCOPES, "coverage-unproved");
+  const sessions = new Set<string>();
+  for (const [home, departure] of contentApproval.homes) {
+    refuseUnless(home.machineId === pin.machineId && isSession(home.sessionId) && positiveKey(home.homeEpoch) && home.moveId !== null &&
+      isDigest(departure) && !sessions.has(home.sessionId), "home-changed");
+    sessions.add(home.sessionId);
+  }
+  refuseUnless(digest("homes", sortedSet(contentApproval.homes)) === scope.homesDigest, "home-changed");
+  checkBackfillIdentity(db, pin);
+  const schemaDigest = backfillSchemaDigest(db, pin), { ids, nextAfter } = contentIds(db, page.after, page.limit);
+  const read = contentReader(db), checkFts = contentFtsReader(db);
+  const deadline = performance.now() + PROOF_ALLOWANCE_MS;
+  let undo: BackfillInspection["undo"] = null;
+  let claims = new Map<string, LegacyRecord>();
+  if (reference) {
+    const entry = approvedUndo(args, store, reference, sessionId => sessions.has(sessionId));
+    let scan: ReturnType<typeof scanUndo>;
+    try {
+      // Include missing IDs in the page interval. Reindexing or deletion of
+      // a claimed row must not look like new, uncovered history.
+      scan = scanUndo(entry, record => record.table === "content" && (page.after === null || Number(record.key[0]) > Number(page.after)) &&
+        (nextAfter === null || Number(record.key[0]) <= nextAfter), deadline);
+    } catch (error) { throw new BackfillRefusal(problemCode(error, "undo-unverified")); }
+    if (scan.tail) {
+      const inspected = new Set([...ids, ...scan.tail.map(record => Number(record.key[0]))]);
+      refuseUnless(inspected.size <= MAX_PAGE_ITEMS && scan.tail.every(record => record.table === "content"), "undo-unverified");
+      for (const record of scan.tail) {
+        const id = Number(record.key[0]);
+        refuseUnless(legacyFingerprint(read(id)) === record.fingerprint, "undo-unverified");
+        checkFts(id);
+      }
+    }
+    claims = scan.selected;
+    const present = new Set(ids);
+    refuseUnless([...claims.values()].every(record => present.has(Number(record.key[0]))), "undo-unverified");
+    undo = { ...undoRef(entry), through: scan.through, tail: scan.tail ? "sql-proved" : "complete" };
+  } else {
+    refuseUnless(!store.undoEvidence?.entries.some(entry => sessions.has(entry.sessionId) &&
+      entry.stores.project.machineId === pin.machineId && entry.stores.project.storeKey === pin.storeKey), "undo-unverified");
+  }
+  const items = ids.map((ordinal): Item => {
+    refuseUnless(performance.now() < deadline, "limit-exceeded");
+    const stored = read(ordinal), rowFingerprint = legacyFingerprint(stored);
+    const claim = claims.get(legacyLocator({ table: "content", key: [ordinal] }));
+    refuseUnless(!claim || claim.fingerprint === rowFingerprint && !projectedIdentity.test(stored[0]), "undo-unverified");
+    if (claim) checkFts(ordinal);
+    return { keyDigest: contentKey(contentValues(stored)), ordinal, rowFingerprint, state: "present",
+      evidence: claim ? undo?.format === 1 ? "undo-1" : "undo-2" : "sql" };
+  });
+  return { departureProofDigest: scope.homesDigest, schemaDigest, projectionDigest: digest("content-inspection", items),
+    items, nextAfter, undo, feed: null };
+}
+
+const contentSourceDigest = (frames: readonly ContentFrame[]) => digest("content-source-cut",
+  frames.flatMap(frame => frame.rows.map(row => digest("content-source-row", row))));
+
+/** Hub projection from a proved, read-only worktree. Frames are private to the planner. */
+export function readBackfillContentSource(db: Db, pin: BackfillPin, through: number, limit: number = MAX_PAGE_ITEMS): ContentSource | Held {
+  try {
+    refuseUnless(db.raw.readonly && storeScope(pin.storeKey) === "worktree", "store-changed");
+    refuseUnless(isSeq(through), "cut-changed");
+    return db.raw.transaction((): ContentSource => {
+      checkBackfillIdentity(db, pin);
+      backfillSchemaDigest(db, pin);
+      const deadline = performance.now() + PROOF_ALLOWANCE_MS;
+      const read = contentReader(db), checkFts = contentFtsReader(db);
+      const occurrences = new Map<BackfillDigest, number>(), content: ContentFrame[] = [];
+      let after: number | null = null, totalRows = 0, totalBytes = 0;
+      let rows: ContentRow[] = [], frameBytes = contentFrameOverhead;
+      function flush(): void {
+        if (rows.length) content.push({ family: "content", rows });
+        rows = [];
+        frameBytes = contentFrameOverhead;
+      }
+      do {
+        const { ids, nextAfter } = contentIds(db, after, limit);
+        for (const id of ids) {
+          refuseUnless(++totalRows <= MAX_CONTENT_ROWS && performance.now() < deadline, "limit-exceeded");
+          const stored = read(id);
+          // The reserved namespace is destination metadata, not an eligible raw hub label.
+          refuseUnless(!projectedIdentity.test(stored[0]), "nonportable-row");
+          checkFts(id);
+          const values = contentValues(stored), key = contentKey(values), occurrence = (occurrences.get(key) ?? 0) + 1;
+          occurrences.set(key, occurrence);
+          const row = { ...values, occurrence }, bytes = Buffer.byteLength(canonical(row));
+          refuseUnless(bytes <= MAX_FRAME_ROW_BYTES, "limit-exceeded");
+          if (rows.length === limit || frameBytes + bytes + 1 > MAX_PAGE_BYTES) flush();
+          totalBytes += bytes + (rows.length ? 1 : contentFrameOverhead);
+          refuseUnless(totalBytes <= MAX_CONTENT_BYTES, "limit-exceeded");
+          frameBytes += bytes + (rows.length ? 1 : 0);
+          rows.push(row);
+        }
+        after = nextAfter;
+      } while (after !== null);
+      flush();
+      const projectionDigest = contentSourceDigest(content);
+      refuseUnless(performance.now() < deadline, "limit-exceeded");
+      return { status: "observed", cut: { source: pin, through, projectionDigest }, conversation: null, content };
+    }).deferred();
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+function validateContentFrame(frame: ContentFrame): number {
+  refuseUnless(exactObject(frame, "family", "rows") && frame.family === "content" && Array.isArray(frame.rows) &&
+    frame.rows.length > 0, "nonportable-row");
+  refuseUnless(frame.rows.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  let bytes = contentFrameOverhead;
+  for (const [i, row] of frame.rows.entries()) {
+    refuseUnless(exactObject(row, "sourceIdentityDigest", "occurrence", "source", "hash", "heading", "chunk", "is_code", "created_at") &&
+      isDigest(row.sourceIdentityDigest) && row.source === contentLabel(row.sourceIdentityDigest) && positiveKey(row.occurrence) &&
+      nullableText(row.hash) && nullableText(row.heading) && validUnicode(row.chunk) && (row.is_code === 0 || row.is_code === 1) &&
+      typeof row.created_at === "number" && Number.isSafeInteger(row.created_at) && !Object.is(row.created_at, -0), "nonportable-row");
+    const size = Buffer.byteLength(canonical(row));
+    refuseUnless(size <= MAX_FRAME_ROW_BYTES, "limit-exceeded");
+    bytes += size + (i > 0 ? 1 : 0);
+  }
+  refuseUnless(bytes <= MAX_PAGE_BYTES, "limit-exceeded");
+  return bytes;
+}
+
+/** Match proved rows one-to-one before authorizing any insert. Scan IDs never define identity. */
+export function planBackfillContent(frames: readonly ContentFrame[], destination: readonly Item[]): readonly BackfillContentBatch[] | Held {
+  try {
+    const wanted = new Map<BackfillDigest, { count: number; createdAt: number; mixedTimes: boolean; matches: ContentMatch[] }>();
+    let total = 0, bytes = 0;
+    const keys = frames.map(frame => {
+      bytes += validateContentFrame(frame);
+      total += frame.rows.length;
+      refuseUnless(total <= MAX_CONTENT_ROWS && bytes <= MAX_CONTENT_BYTES, "limit-exceeded");
+      return frame.rows.map(row => {
+        const key = contentKey(row), group = wanted.get(key) ?? { count: 0, createdAt: row.created_at, mixedTimes: false, matches: [] };
+        refuseUnless(row.occurrence === ++group.count, "coverage-unproved");
+        group.mixedTimes ||= group.createdAt !== row.created_at;
+        wanted.set(key, group);
+        return key;
+      });
+    });
+    refuseUnless(destination.length <= MAX_CONTENT_ROWS, "limit-exceeded");
+    let after = 0;
+    for (const item of destination) {
+      refuseUnless(positiveKey(item.ordinal) && item.ordinal > after && item.state === "present" && isDigest(item.keyDigest) &&
+        isDigest(item.rowFingerprint), "coverage-unproved");
+      after = item.ordinal;
+      const group = wanted.get(item.keyDigest);
+      if (!group) continue;
+      refuseUnless((item.evidence === "undo-1" || item.evidence === "undo-2") && group.matches.length < group.count, "coverage-unproved");
+      group.matches.push({ ordinal: item.ordinal, rowFingerprint: item.rowFingerprint });
+    }
+    for (const group of wanted.values()) {
+      // Equal content can carry different creation metadata. A partial match
+      // cannot tell us which source occurrence keeps its original metadata.
+      refuseUnless(!group.mixedTimes || !group.matches.length || group.matches.length === group.count, "coverage-unproved");
+    }
+    return frames.map((frame, j) => ({ frame, adopt: frame.rows.map((row, i) => wanted.get(keys[j][i])!.matches[row.occurrence - 1] ?? null) }));
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
 /** B2 must pass a proved read-only store and a proof reader in the same read snapshot. */
 export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionStore): BackfillInspectionResult {
   const target = storeRef(args.target);
@@ -661,8 +903,13 @@ export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionS
   try {
     if (!same(target, storeRef(store.pin)) || args.target.instanceDigest !== null && args.target.instanceDigest !== store.pin.instanceDigest)
       return refuse("store-changed");
-    if (!backfillLayoutInactive(store.db)) return refuse("layout-drift");
     const { basis: { scope, sourceCut }, page } = args.request;
+    if (scope.kind === "repo-content" || page.family === "content") {
+      const proof = inspectContent(args, store);
+      const problem = inspectionHold(args.request, proof);
+      return problem ? refuse(problem.code) : { ...base, status: "observed", target: store.pin, proof };
+    }
+    if (!backfillLayoutInactive(store.db)) return refuse("layout-drift");
     const feed = scope.kind === "session" && page.family === "conversation"
       ? recordedFeed(store.db, scope.home.sessionId, sourceCut.source.streamId, target.streamId) : null;
     if (feed && "status" in feed) return refuse(feed.code);
@@ -672,8 +919,9 @@ export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionS
     const { departureProofDigest, schemaDigest: observedSchema, projectionDigest, items, nextAfter } = store.readProof(args.request);
     let proof: BackfillInspection = { departureProofDigest, schemaDigest: observedSchema, projectionDigest, items, nextAfter, feed, undo: null };
     if (args.request.undo !== null) {
-      const entry = approvedUndo(args, store, args.request.undo);
-      if (page.family === "content" || (page.family === "conversation") !== (storeKind(store.pin) === "repo"))
+      const entry = approvedUndo(args, store, args.request.undo,
+        sessionId => sessionId === scope.home.sessionId && scope.home.machineId === target.machineId);
+      if ((page.family === "conversation") !== (storeKind(store.pin) === "repo"))
         return refuse("coverage-unproved");
       checkBackfillIdentity(store.db, store.pin);
       const schemaDigest = backfillSchemaDigest(store.db, store.pin);
@@ -703,7 +951,8 @@ function checkedReply(args: BackfillInspectionArgs, expected: BackfillPin, reply
       reply.requestDigest !== args.requestDigest) return held("coverage-unproved");
   if (!same(storeRef(reply.target), storeRef(expected))) return held("store-changed");
   if (reply.status === "observed") return same(reply.target, expected) ? inspectionHold(args.request, reply.proof) ?? reply.proof : held("store-changed");
-  if (reply.code !== "feed-collision") return held(reply.code);
+  if (reply.status !== "held") return held("coverage-unproved");
+  if (reply.code !== "feed-collision") return held(knownHold(reply.code));
   const { scope } = args.request.basis;
   if (scope.kind !== "session" || args.request.page.family !== "conversation" || !reply.feed ||
       reply.feed.sessionId !== scope.home.sessionId || !isSeq(reply.feed.cursor) || !isSeq(reply.feed.collisionSeq) ||
@@ -712,11 +961,29 @@ function checkedReply(args: BackfillInspectionArgs, expected: BackfillPin, reply
   return { ...held("feed-collision"), feed: { sessionId, cursor, collisionSeq } };
 }
 
+function mergeContentInspection(base: Item[], observed: readonly Item[]): Held | null {
+  if (base.length !== observed.length) return held("cut-changed");
+  for (let i = 0; i < base.length; i++) {
+    const a = base[i], b = observed[i];
+    if (a.ordinal !== b.ordinal || a.keyDigest !== b.keyDigest || a.rowFingerprint !== b.rowFingerprint || a.state !== b.state)
+      return held("cut-changed");
+    // A physical row can witness at most one historical import occurrence.
+    if (b.evidence !== "sql") {
+      if (a.evidence !== "sql") return held("undo-unverified");
+      base[i] = b;
+    }
+  }
+  return null;
+}
+
 /** Read the hub's roster and inspect only its proved store and scope pairs. */
 export async function planContextBackfill(approval: BackfillApproval, ports: BackfillPorts, pageLimit: number = MAX_PAGE_ITEMS): Promise<ContextBackfillPlan> {
   try {
     if (!isRoamUuid(approval.hubMachineId) || !isRoamUuid(approval.releaseId) || !isDigest(approval.manifestDigest)) return held("authority-stale");
     if (!isSeq(pageLimit) || pageLimit === 0 || pageLimit > MAX_PAGE_ITEMS) return held("limit-exceeded");
+    const candidates = approval.historicalCandidates ?? [];
+    if (!Array.isArray(candidates)) return held("coverage-unproved");
+    if (candidates.length > MAX_SCOPES) return held("limit-exceeded");
     const history = manifestHistory(approval);
     if (!history) return held("undo-unverified");
     const roster = await awayHomes(approval.hubMachineId, ports.homes);
@@ -728,8 +995,11 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
     for (const item of work) {
       const { target, basis, families } = item;
       const source = await ports.readSourceCut(basis);
-      if (source.status === "held") return held(source.code);
+      if (source.status === "held") return held(knownHold(source.code));
       if (!same(source.cut, basis.sourceCut)) return held("cut-changed");
+      const content = basis.scope.kind === "repo-content";
+      if (content && !source.content) return held("coverage-unproved");
+      let inventory: Item[] | undefined;
       const projections: BackfillDigest[] = [], facts: BackfillDigest[] = [];
       const pin = canonical(target);
       let schema: BackfillDigest | undefined;
@@ -737,6 +1007,7 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
         let after: Position = null;
         let feed: Feed | null | undefined;
         for (const undo of item.undos.length ? item.undos : [null]) {
+          const observed: Item[] = [];
           do {
             if (remaining-- === 0) return held("limit-exceeded");
             const page: Page = { family, after, limit: pageLimit };
@@ -751,6 +1022,12 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
             }
             if (proof.items.length > pageLimit || Buffer.byteLength(canonical(proof)) > MAX_PAGE_BYTES) return held("limit-exceeded");
             if (!progress(page, proof)) return held("coverage-unproved");
+            if (content) {
+              if (observed.length + proof.items.length > MAX_CONTENT_ROWS) return held("limit-exceeded");
+              if (proof.items.some(row => row.evidence !== "sql" && (!undo || row.evidence !== `undo-${undo.format}`)))
+                return held("undo-unverified");
+              observed.push(...proof.items);
+            }
             if (schema !== undefined && schema !== proof.schemaDigest) return held("layout-drift");
             if (feed !== undefined && !same(feed, proof.feed)) return held("cut-changed");
             schema = proof.schemaDigest;
@@ -760,7 +1037,22 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
             facts.push(digest("inspection", { family, after, proof }));
             after = proof.nextAfter;
           } while (after !== null);
+          if (content) {
+            if (!inventory) inventory = observed;
+            else {
+              const problem = mergeContentInspection(inventory, observed);
+              if (problem) return problem;
+            }
+          }
         }
+      }
+      if (content) {
+        const frames = source.content;
+        if (!frames || !inventory) return held("coverage-unproved");
+        const batches = planBackfillContent(frames, inventory);
+        if ("status" in batches) return batches;
+        if (contentSourceDigest(frames) !== basis.sourceCut.projectionDigest) return held("cut-changed");
+        facts.push(digest("content-work", batches.map(({ frame, adopt }) => [digest("frame", frame), adopt])));
       }
       scopes.push({ target, basis, destinationProjectionDigest: digest("destination-projection", projections), workDigest: digest("work", facts) });
     }
@@ -775,10 +1067,15 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
       groups.set(key, group);
     }
     const proved = new Set(roster.map(home => home.sessionId));
-    const candidates = new Set([...history.keys(), ...(approval.historicalCandidates ?? [])]);
-    const unprovedCandidates = [...candidates].filter(id => isSession(id) && !proved.has(id)).sort();
+    const unproved = new Set(history.keys()), invalidCandidatePositions: number[] = [];
+    for (const [index, id] of candidates.entries()) {
+      if (isSession(id)) unproved.add(id);
+      else invalidCandidatePositions.push(index);
+    }
+    const unprovedCandidates = [...unproved].filter(id => !proved.has(id)).sort();
     return { status: "planned", planDigest: digest("plan", { manifestDigest: approval.manifestDigest, scopes: ordered }),
-      scopes: ordered, groups: [...groups.values()], unprovedCandidates };
+      scopes: ordered, groups: [...groups.values()], unprovedCandidates,
+      ...(invalidCandidatePositions.length ? { invalidCandidatePositions } : {}) };
   } catch { return held("coverage-unproved"); }
 }
 
@@ -895,7 +1192,7 @@ export async function backupBackfill(args: BackfillBackupArgs, store: BackupStor
   try {
     refuseUnless(validBackupRequest(args), "step-conflict");
     refuseUnless(target.storeKey === basis.sourceCut.source.storeKey &&
-      (basis.scope.kind === "session" ? basis.scope.home.machineId === target.machineId : storeKind(target) === "repo"), "store-changed");
+      (basis.scope.kind === "session" ? basis.scope.home.machineId === target.machineId : storeScope(target.storeKey) === "worktree"), "store-changed");
     checkCurrent(store, binding);
     const directory = backupPath(binding, store), file = join(directory, "snapshot.db");
     const source = openBackfillRead(store, target);
@@ -953,8 +1250,87 @@ export async function backupBackfill(args: BackfillBackupArgs, store: BackupStor
   }
 }
 
+function withBackfillWrite<Work extends BackfillBinding & { backupReceiptDigest: BackfillDigest }, Result>(
+  work: Work, store: WriteStore<Work>, run: (db: Db) => Result): Result | Held {
+  try {
+    checkCurrent(store, work);
+    refuseUnless(isDigest(work.backupReceiptDigest), "backup-unverified");
+    // Hash and check the private copy outside the writer fence. Recheck its file
+    // identity, authority, and the actual layout at the effect boundary.
+    const backup = readVerifiedBackup(work, store, performance.now() + PROOF_ALLOWANCE_MS,
+      { receiptDigest: work.backupReceiptDigest });
+    return withStoreLinkFence(store.catalog, () => {
+      checkCurrent(store, work);
+      const current = openBackfillRead(store, work.target);
+      try {
+        current.raw.transaction(() => {
+          checkBackfillIdentity(current, work.target);
+          refuseUnless(backfillSchemaDigest(current, work.target) === backup.schemaDigest, "layout-drift");
+        }).deferred();
+      } finally { current.close(); }
+      backup.stillCurrent();
+      return store.withVerifiedWrite(work, db => db.raw.transaction(() => {
+        checkCurrent(store, work);
+        checkBackfillIdentity(db, work.target);
+        refuseUnless(backfillSchemaDigest(db, work.target) === backup.schemaDigest, "layout-drift");
+        return run(db);
+      }).immediate());
+    });
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+type CheckedContent = { status: "checked"; keysDigest: BackfillDigest; ftsDigest: BackfillDigest; readBackDigest: BackfillDigest };
+
+/** One admitted content batch. The admission port must prove the exact plan and
+ * unchanged destination or approved prefix. This is read-back, not a durable
+ * step receipt. Do not bind retry or release completion to it alone. */
+export function applyBackfillContentBatch(work: ContentWork, store: WriteStore<ContentWork>): Held | CheckedContent {
+  const { batch: { frame, adopt }, target, basis } = work;
+  try {
+    checkContentTarget(target, basis);
+    validateContentFrame(frame);
+    refuseUnless(adopt.length === frame.rows.length, "coverage-unproved");
+    const keys = frame.rows.map(row => contentKey(row));
+    const occurrences = frame.rows.map((row, i) => digest("content-occurrence", [keys[i], row.occurrence]));
+    const adoptedIds = new Set<number>();
+    refuseUnless(new Set(occurrences).size === occurrences.length, "coverage-unproved");
+    for (const match of adopt) {
+      if (match === null) continue;
+      refuseUnless(positiveKey(match.ordinal) && isDigest(match.rowFingerprint) && !adoptedIds.has(match.ordinal), "coverage-unproved");
+      adoptedIds.add(match.ordinal);
+    }
+    return withBackfillWrite(work, store, db => {
+      const read = contentReader(db), checkFts = contentFtsReader(db);
+      const insert = db.prepare("INSERT INTO main.content (source,path,hash,heading,chunk,is_code,created_at) VALUES (?,NULL,?,?,?,?,?)");
+      const index = db.prepare("INSERT INTO main.content_fts (rowid,source,heading,chunk) VALUES (?,?,?,?)");
+      const occupied = db.prepare("SELECT 1 FROM main.content_fts_docsize WHERE id=? UNION ALL SELECT 1 FROM main.content_fts WHERE rowid=? LIMIT 1");
+      const fingerprints: BackfillDigest[] = [], fts: BackfillDigest[] = [];
+      for (const [i, row] of frame.rows.entries()) {
+        const match = adopt[i];
+        let id: number;
+        if (match) id = match.ordinal;
+        else {
+          const created = insert.run(row.source, row.hash, row.heading, row.chunk, row.is_code, row.created_at);
+          id = Number(created.lastInsertRowid);
+          refuseUnless(created.changes === 1 && positiveKey(id) && !occupied.get(id, id), "coverage-unproved");
+          index.run(id, row.source, row.heading, row.chunk);
+        }
+        const stored = read(id), fingerprint = legacyFingerprint(stored);
+        refuseUnless(contentKey(contentValues(stored)) === keys[i], "cut-changed");
+        if (match) refuseUnless(fingerprint === match.rowFingerprint, "cut-changed");
+        else refuseUnless(same(stored, [row.source, null, row.hash, row.heading, row.chunk, row.is_code, row.created_at]), "cut-changed");
+        checkFts(id);
+        fingerprints.push(digest("content-read-back", [occurrences[i], id, fingerprint]));
+        fts.push(digest("content-fts-row", [occurrences[i], id, stored[0], stored[3], stored[4]]));
+      }
+      return { status: "checked" as const, keysDigest: digest("content-keys", occurrences),
+        ftsDigest: digest("content-fts", fts), readBackDigest: digest("content-read-back-set", fingerprints) };
+    });
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
 /** One page of already admitted work. No offer reset, parallel cursor, or release receipt. */
-export function applyBackfillConversationPage(work: ConversationWork, store: ConversationStore):
+export function applyBackfillConversationPage(work: ConversationWork, store: WriteStore<ConversationWork>):
   Held | { status: "received"; position: ConversationFeedPosition } {
   const { target, basis: { scope, sourceCut }, feed, frame } = work;
   const { sessionId, machineId } = scope.home;
@@ -972,41 +1348,19 @@ export function applyBackfillConversationPage(work: ConversationWork, store: Con
     if (page.rows.some(row => Buffer.byteLength(JSON.stringify(row)) > MAX_FRAME_ROW_BYTES)) return held("limit-exceeded");
   } catch { return held("nonportable-row"); }
 
-  try {
-    checkCurrent(store, work);
-    refuseUnless(isDigest(work.backupReceiptDigest), "backup-unverified");
-    // Keep the full artifact hash and SQLite integrity scan out of the writer
-    // fence. Inside it we recheck the artifact names, authority and live layout.
-    const backup = readVerifiedBackup(work, store, performance.now() + PROOF_ALLOWANCE_MS,
-      { receiptDigest: work.backupReceiptDigest });
-    return withStoreLinkFence(store.catalog, () => {
-      checkCurrent(store, work);
-      const current = openBackfillRead(store, target);
-      try {
-        current.raw.transaction(() => {
-          checkBackfillIdentity(current, target);
-          refuseUnless(backfillSchemaDigest(current, target) === backup.schemaDigest, "layout-drift");
-        }).deferred();
-      } finally { current.close(); }
-      backup.stillCurrent();
-      return store.withVerifiedWrite(work, db => db.raw.transaction(() => {
-        checkCurrent(store, work);
-        checkBackfillIdentity(db, target);
-        refuseUnless(backfillSchemaDigest(db, target) === backup.schemaDigest, "layout-drift");
-        const saved = recordedFeed(db, sessionId, offer.sourceStream, offer.targetStream);
-        if (!saved) return held("coverage-unproved");
-        if ("status" in saved) return saved;
-        if (saved.generation !== feed.generation) return held("cut-changed");
-        const problem = feedHold(sessionId, saved);
-        if (problem) return problem;
-        if (!same(saved, feed)) return held("cut-changed");
+  return withBackfillWrite(work, store, db => {
+    const saved = recordedFeed(db, sessionId, offer.sourceStream, offer.targetStream);
+    if (!saved) return held("coverage-unproved");
+    if ("status" in saved) return saved;
+    if (saved.generation !== feed.generation) return held("cut-changed");
+    const problem = feedHold(sessionId, saved);
+    if (problem) return problem;
+    if (!same(saved, feed)) return held("cut-changed");
 
-        const position = applyConversationPage(db, offer, page);
-        return feedHold(sessionId, { ...position, sourceStream: offer.sourceStream, generation: offer.generation }) ??
-          { status: "received" as const, position };
-      }).immediate());
-    });
-  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+    const position = applyConversationPage(db, offer, page);
+    return feedHold(sessionId, { ...position, sourceStream: offer.sourceStream, generation: offer.generation }) ??
+      { status: "received" as const, position };
+  });
 }
 
 /** Reprove the dry run. Release-level writes and completion stay disabled until admitted backup and receipt work. */

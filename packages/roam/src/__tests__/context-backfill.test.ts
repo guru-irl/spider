@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
+import { openDb, type Db } from "@spider/db-core";
+import { createReplica } from "@spider/db-core/testutil";
+import { withStoreLinkFence } from "@spider/db-core/roam/store-links";
+import * as pinnedModule from "../context-backfill";
+import { beginConversationFeed, conversationFeedHead, conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
 import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
+import { conversationHits, readAround } from "../../../context/src/conversations/search";
+import { legacyFeedCases, legacySession, preBackfillConversations, siblingSession } from "../../../db-core/src/__tests__/fixtures/pre-backfill-conversations";
 import { applyContextBackfill, backfillLayoutInactive, inspectBackfill, planContextBackfill, type BackfillApproval, type BackfillBasis,
   type BackfillDeparture, type BackfillDigest, type BackfillInspection, type BackfillInspectionArgs,
   type BackfillInspectionResult, type BackfillPorts, type BackfillPin, type BackfillSessionScope } from "../context-backfill";
@@ -285,6 +292,176 @@ it("reports only the recorded feed hold and makes no follow-up request", async (
   expect(await f.plan()).toEqual({ status: "held", code: "feed-collision", feed: vectors.feedHeld.feed });
   expect(f.argsSent).toEqual([approvedInspect]);
   expect(f.snapshot()).toEqual(before);
+});
+
+function realFeedFixture(divergence: Parameters<typeof preBackfillConversations>[0]) {
+  const history = preBackfillConversations(divergence), { hub, owner } = history;
+  const f = fixture(), departure = f.departures.get(primary.home.moveId!)!;
+  const conversationRows = (db: typeof hub) => db.prepare(`SELECT id,seq,row_key,session_id,text FROM conversation_messages
+    WHERE session_id=? ORDER BY seq`).all(legacySession);
+  const readSource = () => ({ conversation: conversationFeedHead(hub, legacySession), rows: conversationRows(hub) });
+  departure.repo = { ...departure.repo, sourceCut: { ...departure.repo.sourceCut, projectionDigest: digest(readSource()) }, undo: null };
+  const inspect = f.ports.inspect, readSourceCut = f.ports.readSourceCut;
+  f.ports.readSourceCut = async basis => {
+    if (basis.sourceCut.source.storeKey !== hubRepo.storeKey) return readSourceCut(basis);
+    const source = readSource();
+    return { status: "observed", cut: { ...departure.repo.sourceCut, projectionDigest: digest(source) }, conversation: source.conversation };
+  };
+  f.ports.inspect = async args => {
+    if (args.request.page.family !== "conversation") return inspect(args);
+    f.argsSent.push(args);
+    return owner.raw.transaction(() => inspectBackfill(args, { pin: boxRepo, db: owner, readProof() {
+      return { departureProofDigest: departure.scope.departureDigest, schemaDigest: digest("fixture repo schema"),
+        projectionDigest: digest(conversationRows(owner)), items: [], nextAfter: null, feed: null, undo: null };
+    } })).deferred();
+  };
+  const snapshot = () => ({ rows: conversationRows(owner),
+    writes: owner.prepare("SELECT total_changes()").pluck().get(),
+    feed: owner.prepare("SELECT * FROM conversation_feed ORDER BY scope").all(), content: history.contentHits() });
+  return { ...f, ...history, snapshot, departure };
+}
+
+it.each(legacyFeedCases.filter(test => test.rejectedAt !== null))("keeps the saved collision without replay with $name", async ({ divergence }) => {
+  const f = realFeedFixture(divergence);
+  expect(f.receive(f.prefix)).toEqual({ cursor: 3, head: 3, collision: null });
+  beginConversationFeed(f.owner, f.next);
+  const plan = await f.plan();
+  if (plan.status !== "planned") throw new Error(`Fixture did not plan before the collision: ${plan.code}`);
+  expect(f.receive(f.next)).toEqual({ cursor: 3, head: 8, collision: { seq: 7, through: 8 } });
+  const before = f.snapshot();
+
+  const hold = { status: "held", code: "feed-collision", feed: { sessionId: legacySession, cursor: 3, collisionSeq: 7 } };
+  expect(await f.plan()).toEqual(hold);
+  expect(await applyContextBackfill(f.approval, f.ports, plan.planDigest, 16)).toEqual(hold);
+  expect(f.snapshot()).toEqual(before);
+  expect(conversationHits(f.owner, { sessionId: legacySession, query: "spruce", limit: 3 }).map(row => row.id))
+    .toEqual([`conv:${legacySession}:1`]);
+  expect(readAround(f.owner, `conv:${legacySession}:1`, 2).details.map(row => [row.id, row.snippet])).toEqual([
+    [`conv:${legacySession}:1`, "spruce legacy"], [`conv:${legacySession}:3`, "cedar legacy"],
+  ]);
+  expect(conversationHits(f.owner, { sessionId: legacySession, query: "uncovered", limit: 3 })).toEqual([]);
+  expect(f.owner.prepare("SELECT seq FROM conversation_messages WHERE session_id=?").pluck().all(siblingSession)).toEqual([4]);
+});
+
+it.each([
+  { name: "source stream", change: { sourceStream: uuid(901) }, code: "cut-changed" },
+  { name: "source generation", change: { generation: "b".repeat(32) }, code: "cut-changed" },
+  { name: "target stream", change: { targetStream: uuid(902) }, code: "store-changed" },
+  { name: "offered head", change: { head: 5 }, code: "cut-changed" },
+  { name: "repository scope", change: { scope: null }, code: "coverage-unproved" },
+])("holds saved feed evidence for a different $name", async ({ change, code }) => {
+  const f = realFeedFixture(null);
+  f.receive(f.prefix);
+  beginConversationFeed(f.owner, { ...f.next, ...change });
+  const before = f.snapshot();
+  expect(await f.plan()).toEqual({ status: "held", code });
+  expect(f.snapshot()).toEqual(before);
+});
+
+it("does not infer cursor zero from a missing receipt", async () => {
+  const f = realFeedFixture(null);
+  expect(conversationFeedPosition(f.owner, legacySession)).toBeUndefined();
+  expect(await f.plan()).toEqual({ status: "held", code: "coverage-unproved" });
+  expect(conversationFeedPosition(f.owner, legacySession)).toBeUndefined();
+});
+
+function conversationBatch(divergence: Parameters<typeof preBackfillConversations>[0] = null) {
+  const f = realFeedFixture(divergence);
+  f.receive(f.prefix);
+  beginConversationFeed(f.owner, f.next);
+  const catalog = createReplica("global", boxRepo.machineId);
+  onTestFinished(() => catalog.close());
+  catalog.db.pragma("busy_timeout = 0");
+  const work = { target: boxRepo, basis: { scope: primary, sourceCut: f.departure.repo.sourceCut },
+    feed: { sourceStream: f.next.sourceStream, generation: f.next.generation, cursor: 3, head: 8, collision: null },
+    frame: { family: "conversation" as const, generation: f.next.generation, page: f.page(f.next, 3) } };
+  const writes: BackfillPin[] = [];
+  const store = {
+    catalog: catalog.db,
+    withVerifiedWrite<T>(candidate: { target: BackfillPin }, run: (db: Db) => T): T {
+      writes.push(candidate.target);
+      expect(candidate.target).toEqual(boxRepo);
+      return run(f.owner);
+    },
+  };
+  // Keep the pinned-baseline run an assertion failure while the export is absent.
+  const submit = (candidate = work) => Reflect.get(pinnedModule, "applyBackfillConversationPage")?.(candidate, store);
+  return { ...f, catalog, work, writes, submit };
+}
+
+it("sends only the uncovered session page through the ordinary receiver", async () => {
+  const f = conversationBatch(), prior = await f.plan();
+  if (prior.status !== "planned") throw new Error(`Fixture did not plan before the next page: ${prior.code}`);
+  expect(f.submit()).toEqual({ status: "received", position: { cursor: 8, head: 8, collision: null } });
+  expect(f.writes).toEqual([boxRepo]);
+  expect(conversationFeedPosition(f.owner, legacySession)).toEqual({ cursor: 8, head: 8, collision: null });
+  expect(conversationHits(f.owner, { sessionId: legacySession, query: "fern", limit: 3 }).map(row => row.id))
+    .toEqual([`conv:${legacySession}:5`]);
+  expect(readAround(f.owner, `conv:${legacySession}:5`, 3).details.map(row => [row.id, row.snippet])).toEqual([
+    [`conv:${legacySession}:3`, "cedar legacy"], [`conv:${legacySession}:5`, "fern uncovered"], [`conv:${legacySession}:6`, "moss uncovered"],
+  ]);
+  expect(f.owner.prepare("SELECT seq FROM conversation_messages WHERE session_id=?").pluck().all(siblingSession)).toEqual([4]);
+  const before = f.snapshot();
+  expect(f.submit()).toEqual({ status: "held", code: "cut-changed" });
+  expect(await applyContextBackfill(f.approval, f.ports, prior.planDigest, 16)).toEqual({ status: "held", code: "cut-changed" });
+  expect(f.snapshot()).toEqual(before);
+});
+
+it("observes an intervening ordinary commit instead of submitting that page again", () => {
+  const f = conversationBatch();
+  f.receive(f.next);
+  const before = f.snapshot();
+  expect(f.submit()).toEqual({ status: "held", code: "cut-changed" });
+  expect(f.snapshot()).toEqual(before);
+});
+
+it.each(["ordinary feed", "backfill"])("keeps the same collision boundary when %s first sees an uncovered page", first => {
+  const f = conversationBatch("row-key");
+  const before = f.snapshot();
+  if (first === "ordinary feed") f.receive(f.next);
+  const hold = { status: "held", code: "feed-collision", feed: { sessionId: legacySession, cursor: 3, collisionSeq: 7 } };
+  expect(f.submit()).toEqual(hold);
+  expect(conversationFeedPosition(f.owner, legacySession)).toEqual({ cursor: 3, head: 8, collision: { seq: 7, through: 8 } });
+  expect(f.snapshot().rows).toEqual(before.rows);
+  expect(conversationHits(f.owner, { sessionId: legacySession, query: "uncovered", limit: 3 })).toEqual([]);
+  const heldSnapshot = f.snapshot();
+  expect(f.submit()).toEqual(hold);
+  expect(f.snapshot()).toEqual(heldSnapshot);
+});
+
+it.each(["replay", "skip", "different generation", "sibling row", "over-cap row"])("refuses %s before opening for writes", kind => {
+  const f = conversationBatch();
+  const frame = { ...f.work.frame };
+  switch (kind) {
+    case "replay": frame.page = f.page(f.prefix, 0); break;
+    case "skip": frame.page = f.page(f.next, 5); break;
+    case "different generation": frame.generation = "b".repeat(32); break;
+    case "sibling row": frame.page = f.page({ ...f.next, scope: null }, 3); break;
+    case "over-cap row": {
+      const row = frame.page.rows[0];
+      if (row.type !== "message") throw new Error("Fixture first row is not a message");
+      frame.page = { ...frame.page, rows: [{ ...row, text: "a".repeat(128 * 1024) }, ...frame.page.rows.slice(1)] };
+      break;
+    }
+  }
+  const code = kind === "sibling row" ? "nonportable-row" : kind === "over-cap row" ? "limit-exceeded" : "cut-changed";
+  const before = f.snapshot();
+  expect(f.submit({ ...f.work, frame })).toEqual({ status: "held", code });
+  expect(f.writes).toEqual([]);
+  expect(f.snapshot()).toEqual(before);
+});
+
+it("uses the same writer fence as the normal conversation receiver", () => {
+  const f = conversationBatch(), before = f.snapshot();
+  const ordinaryCatalog = openDb(join(f.catalog.root, "store.db"), { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0 });
+  try {
+    withStoreLinkFence(ordinaryCatalog, () => {
+      expect(f.submit()).toEqual({ status: "held", code: "busy" });
+      expect(f.writes).toEqual([]);
+    });
+  } finally { ordinaryCatalog.close(); }
+  expect(f.snapshot()).toEqual(before);
+  expect(f.submit()).toEqual({ status: "received", position: { cursor: 8, head: 8, collision: null } });
 });
 
 it("holds an away home with no recorded departure", async () => {

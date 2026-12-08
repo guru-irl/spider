@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { onTestFinished } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import type { Db } from "@spider/db-core";
-import type { BackfillDigest, BackfillPin } from "../../context-backfill";
+import type { BackfillDigest, BackfillPin, BackfillUndoEntry } from "../../context-backfill";
 
 export const legacyReport = '{"heading":"é 😀 \u007f","markup":"\\n"}';
 export const reportFingerprints = {
@@ -17,9 +17,24 @@ export const messageFingerprint = "7f388612e2292961b3bb267a0e9141a6f884f67d44461
 const session = "session-fixture";
 const sha256 = (bytes: string): BackfillDigest => createHash("sha256").update(bytes).digest("hex") as BackfillDigest;
 
+type LedgerFixture = {
+  project: Db;
+  repo: Db;
+  header: { format: 1 | 2; stores: { project: readonly unknown[]; repo: readonly unknown[] };
+    schemas?: { project: BackfillDigest; repo: BackfillDigest }; session?: string };
+  committed: readonly unknown[];
+  report: readonly unknown[];
+  laterReport: readonly unknown[];
+  publish(records: readonly unknown[], fragment?: string, entryId?: string): {
+    file: string;
+    undo: Pick<BackfillUndoEntry, "entryId" | "format" | "sha256">;
+    entry: BackfillUndoEntry;
+  };
+};
+
 // The rows above have independent Python ensure_ascii=True fingerprint vectors.
 // No historical header fields or ledger bytes are loaded to construct this fixture.
-export function legacyLedgerFixture(format: 1 | 2, stores: { project: BackfillPin; repo: BackfillPin }) {
+export function legacyLedgerFixture(format: 1 | 2, stores: { project: BackfillPin; repo: BackfillPin }): LedgerFixture {
   function replica(scope: "worktree" | "repo", pin: BackfillPin): Db {
     const f = createReplica(scope, pin.machineId);
     onTestFinished(() => f.close());

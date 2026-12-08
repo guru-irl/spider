@@ -32,6 +32,7 @@ export type BackfillSessionScope = { kind: "session"; home: Home; departureDiges
 type ContentScope = { kind: "repo-content"; homesDigest: BackfillDigest; recipientsDigest: BackfillDigest };
 export type BackfillBasis = { scope: BackfillSessionScope | ContentScope; sourceCut: Cut };
 type ContentBasis = BackfillBasis & { scope: ContentScope };
+type SessionBasis = BackfillBasis & { scope: BackfillSessionScope };
 type ContentHome = readonly [home: Home, departureDigest: BackfillDigest];
 /** Recomputed at the admitted receiver, never taken from the request. */
 export type BackfillContentAdmission = { homes: readonly ContentHome[]; recipientsDigest: BackfillDigest };
@@ -79,7 +80,15 @@ type ContentFrame = { family: "content"; rows: readonly ContentRow[] };
 type ContentMatch = { ordinal: number; rowFingerprint: BackfillDigest };
 /** The adoption map stays private. Only frame has the approved wire shape. */
 export type BackfillContentBatch = { frame: ContentFrame; adopt: readonly (ContentMatch | null)[] };
-type SourceObservation = { status: "observed"; cut: Cut; conversation: ConversationFeedHead | null; content?: readonly ContentFrame[] };
+export type BackfillStatusRow = { session_id: SessionId; version: number; report_json: string; created_at: number };
+type StatusShift = { kind: "shift-owner"; fromVersion: number; toVersion: number; fingerprint: BackfillDigest };
+type StatusAction = StatusShift | { kind: "adopt-or-fill"; row: BackfillStatusRow };
+type StatusFrame = { family: "status_reports"; rows: readonly StatusAction[] };
+type StatusFact = readonly [version: number, fingerprint: BackfillDigest | null];
+/** Only frame travels on the wire. Before and pruned are evidence for the private plan. */
+export type BackfillStatusBatch = { frame: StatusFrame; before: readonly StatusFact[]; pruned: readonly number[] };
+type SourceObservation = { status: "observed"; cut: Cut; conversation: ConversationFeedHead | null;
+  content?: readonly ContentFrame[]; statusReports?: readonly BackfillStatusRow[] };
 type ContentSource = SourceObservation & { conversation: null; content: readonly ContentFrame[] };
 
 export interface BackfillPorts {
@@ -88,7 +97,7 @@ export interface BackfillPorts {
   /** Validate the finalized checkpoint, installed links and cut before projecting them. */
   readDeparture(moveId: RelocateId): Promise<BackfillDeparture | null>;
   /** Recompute history and check trigger absence in the pinned hub read snapshot.
-   * For a conversation scope, the projection binds its generation and offered head. */
+   * Bind the conversation offer or worktree status rows in that same snapshot. */
   readSourceCut(basis: BackfillBasis): Promise<SourceObservation | Held>;
   /** B2's checked inspect-only caller on the existing enrolled hub route. */
   inspect(args: BackfillInspectionArgs): Promise<BackfillInspectionResult>;
@@ -117,9 +126,10 @@ type BackupStore = {
   /** Open the exact proved link, without migration or sidecar creation. Caller closes the handle. */
   openReadOnly(target: BackfillPin): { pin: BackfillPin; db: Db };
 };
-type ConversationWork = BackfillBinding & { basis: BackfillBasis & { scope: BackfillSessionScope };
+type ConversationWork = BackfillBinding & { basis: SessionBasis;
   backupReceiptDigest: BackfillDigest; feed: Feed; frame: { family: "conversation"; generation: string; page: ConversationPage } };
 type ContentWork = BackfillBinding & { basis: ContentBasis; backupReceiptDigest: BackfillDigest; batch: BackfillContentBatch };
+type StatusWork = BackfillBinding & { basis: SessionBasis; backupReceiptDigest: BackfillDigest; batch: BackfillStatusBatch };
 type WriteStore<Work> = BackupStore & { catalog: Db;
   /** Check exact frame and work admission under the current catalog and local owner fences. */
   withVerifiedWrite<T>(work: Work, run: (db: Db) => T): T | Held };
@@ -641,28 +651,39 @@ function undoPageKeys(db: ReadSqlite, page: Page, sessionId: string): { rows: (L
     nextAfter: rows.length > page.limit ? rows[page.limit - 1].key : null };
 }
 
+function proveUndoTail(db: ReadSqlite, pin: BackfillPin, sessionId: string, tail: readonly LegacyRecord[] | null,
+  pageKeys: readonly LegacyKey[] = []): Map<string, LegacyScalar[]> {
+  const exact = new Map<string, LegacyScalar[]>();
+  if (!tail) return exact;
+  // Only a complete read-back of this batch in its admitted store can prove it.
+  refuseUnless(new Set([...pageKeys, ...tail].map(legacyLocator)).size <= MAX_PAGE_ITEMS && tail.every(row =>
+    legacyTables[row.table].scope === storeKind(pin) && row.table !== "content"), "undo-unverified");
+  const inserts = new Set<string>();
+  for (const record of tail) {
+    const values = readLegacyRow(db, record, sessionId), locator = legacyLocator(record);
+    refuseUnless(values && legacyFingerprint(values) === record.fingerprint, "undo-unverified");
+    exact.set(locator, values);
+    if (record.fromVersion === undefined) inserts.add(locator);
+  }
+  for (const { fromVersion, key, fingerprint } of tail) {
+    if (fromVersion === undefined) continue;
+    const from: LegacyKey = { table: "status_reports", key: [sessionId, fromVersion] };
+    const old = db.prepare("SELECT 1 FROM main.status_reports WHERE session_id=? AND version=?").get(sessionId, fromVersion);
+    if (!old) continue;
+    // The same batch can fill the vacated ordinal with a different, proved report.
+    const locator = legacyLocator(from), replacement = exact.get(locator);
+    refuseUnless(inserts.has(locator) && replacement &&
+      legacyFingerprint([sessionId, key[1], replacement[2], replacement[3]]) !== fingerprint, "undo-unverified");
+  }
+  return exact;
+}
+
 function proveUndoPage(db: ReadSqlite, pin: BackfillPin, page: Page, entry: BackfillUndoEntry) {
   const deadline = performance.now() + PROOF_ALLOWANCE_MS, { sessionId } = entry;
   const { rows, nextAfter } = undoPageKeys(db, page, sessionId);
   const wanted = new Set(rows.map(legacyLocator));
   const scan = scanUndo(entry, record => wanted.has(legacyLocator(record)), deadline);
-  const exact = new Map<string, LegacyScalar[]>();
-  if (scan.tail) {
-    // The entire unacknowledged batch must be proved in this admitted store.
-    // Never look up another session's row or treat a partial match as a commit.
-    const requested = new Set([...rows, ...scan.tail].map(legacyLocator));
-    refuseUnless(requested.size <= MAX_PAGE_ITEMS && scan.tail.every(row =>
-      legacyTables[row.table].scope === storeKind(pin) && row.table !== "content"), "undo-unverified");
-    for (const record of scan.tail) {
-      const values = readLegacyRow(db, record, sessionId);
-      refuseUnless(values && legacyFingerprint(values) === record.fingerprint, "undo-unverified");
-      if (record.fromVersion !== undefined) {
-        const old = db.prepare("SELECT 1 FROM main.status_reports WHERE session_id=? AND version=?").get(sessionId, record.fromVersion);
-        refuseUnless(!old, "undo-unverified");
-      }
-      exact.set(legacyLocator(record), values);
-    }
-  }
+  const exact = proveUndoTail(db, pin, sessionId, scan.tail, rows);
   const items = rows.map((row): Item => {
     refuseUnless(performance.now() < deadline, "limit-exceeded");
     const locator = legacyLocator(row), recorded = scan.selected.get(locator);
@@ -679,6 +700,146 @@ function proveUndoPage(db: ReadSqlite, pin: BackfillPin, page: Page, entry: Back
   const { entryId, format, sha256 } = entry;
   const undo: BackfillInspection["undo"] = { entryId, format, sha256, through: scan.through, tail: scan.tail ? "sql-proved" : "complete" };
   return { items, nextAfter, undo };
+}
+
+// Same ordinal window as the normal status writer. It is not a count of
+// imported rows, and running the restore does not apply the writer's prune.
+const STATUS_RETENTION = 5;
+const statusValues = ({ session_id, version, report_json, created_at }: BackfillStatusRow) =>
+  [session_id, version, report_json, created_at] as const;
+const statusFingerprint = ({ session_id, report_json, created_at }: BackfillStatusRow) =>
+  digest("status-owner-row", [session_id, report_json, created_at]);
+const statusShiftKey = (sessionId: SessionId, version: number) => digest("status-shift-key", [sessionId, version]);
+const statusKey = (sessionId: SessionId, version: number) => digest("history-key", ["status_reports", [sessionId, version]]);
+
+function checkStatusTarget(target: BackfillPin, basis: SessionBasis): void {
+  refuseUnless(basis.scope.kind === "session" && isSession(basis.scope.home.sessionId), "coverage-unproved");
+  refuseUnless(storeScope(target.storeKey) === "worktree" && target.storeKey === basis.sourceCut.source.storeKey &&
+    target.machineId === basis.scope.home.machineId, "store-changed");
+}
+
+function readStatusRows(db: ReadSqlite, sessionId: SessionId): BackfillStatusRow[] {
+  const keys = db.prepare(`SELECT version FROM main.status_reports WHERE session_id=? ORDER BY version LIMIT ?`)
+    .all(sessionId, MAX_PAGE_ITEMS + 1) as { version: unknown }[];
+  refuseUnless(keys.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  const read = legacyRowReader(db, "status_reports", sessionId);
+  return keys.map(({ version }) => {
+    refuseUnless(positiveKey(version), "nonportable-row");
+    const values = read([sessionId, version]);
+    const report_json = values?.[2], created_at = values?.[3];
+    refuseUnless(values?.[0] === sessionId && values[1] === version && validUnicode(report_json) && isSeq(created_at), "nonportable-row");
+    return { session_id: sessionId, version, report_json, created_at };
+  });
+}
+
+/** The hub includes these exact rows in the accepted worktree source cut. */
+export function readBackfillStatusSource(db: Db, pin: BackfillPin, sessionId: SessionId): readonly BackfillStatusRow[] | Held {
+  try {
+    refuseUnless(db.raw.readonly && storeScope(pin.storeKey) === "worktree", "store-changed");
+    refuseUnless(isSession(sessionId), "coverage-unproved");
+    return db.raw.transaction(() => {
+      checkBackfillIdentity(db, pin);
+      backfillSchemaDigest(db, pin);
+      return readStatusRows(db, sessionId);
+    }).deferred();
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+function statusSnapshot(db: ReadSqlite, target: BackfillPin, sessionId: SessionId) {
+  const rows = readStatusRows(db, sessionId);
+  const facts = new Map<number, BackfillDigest | null>(rows.map(row => [row.version, legacyFingerprint(statusValues(row))]));
+  // Slash is forbidden in session IDs. This range reads just this session's
+  // deterministic report keys using the (entity,row_key) index.
+  const prefix = `${sessionId}/`;
+  const deletes = db.prepare(`SELECT row_key,origin_machine,origin_stream FROM main.roam_versions
+    WHERE entity='status_reports' AND row_key>=? AND row_key<? AND deleted=1 LIMIT ?`)
+    .all(prefix, `${sessionId}0`, MAX_PAGE_ITEMS + 1) as { row_key: string; origin_machine: string; origin_stream: string }[];
+  refuseUnless(rows.length + deletes.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  for (const { row_key, origin_machine, origin_stream } of deletes) {
+    const key = row_key.slice(prefix.length), version = Number(key);
+    refuseUnless(positiveKey(version) && String(version) === key && !facts.has(version) &&
+      origin_machine === target.machineId && origin_stream === target.streamId, "coverage-unproved");
+    facts.set(version, null);
+  }
+  return { rows, facts: [...facts].sort(([a], [b]) => a - b) };
+}
+
+const statusShiftTable = "roam_history_status_shifts_v1";
+const statusShiftSchema = `CREATE TABLE ${statusShiftTable} (
+  binding_digest TEXT NOT NULL,
+  from_version INTEGER NOT NULL CHECK (from_version > 0),
+  to_version INTEGER NOT NULL CHECK (to_version > from_version),
+  row_fingerprint TEXT NOT NULL,
+  PRIMARY KEY (binding_digest, from_version),
+  UNIQUE (binding_digest, to_version)
+) STRICT, WITHOUT ROWID`;
+type SavedStatusShift = { from_version: number; to_version: number; row_fingerprint: BackfillDigest };
+// A new plan or release ID cannot make this home's saved ordinal movable again.
+const statusShiftBinding = (target: BackfillPin, scope: BackfillSessionScope) => digest("status-shift-binding", { target, scope });
+
+function readStatusShifts(db: ReadSqlite, binding: BackfillDigest): SavedStatusShift[] | null {
+  const table = db.prepare(`SELECT type,sql FROM main.sqlite_schema WHERE name=? COLLATE NOCASE`).get(statusShiftTable) as
+    { type: string; sql: string | null } | undefined;
+  if (!table) return null;
+  refuseUnless(table.type === "table" && table.sql === statusShiftSchema && !db.prepare(`SELECT 1 FROM main.sqlite_schema
+    WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1`).get(statusShiftTable), "layout-drift");
+  const shifts = db.prepare(`SELECT from_version,to_version,row_fingerprint FROM main.${statusShiftTable}
+    WHERE binding_digest=? ORDER BY from_version LIMIT ?`).all(binding, MAX_PAGE_ITEMS + 1) as SavedStatusShift[];
+  refuseUnless(shifts.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  refuseUnless(shifts.every(row => positiveKey(row.from_version) && positiveKey(row.to_version) &&
+    row.to_version > row.from_version && isDigest(row.row_fingerprint)), "step-conflict");
+  return shifts;
+}
+
+type StatusClaim = { fingerprint: BackfillDigest; fromVersion?: number; evidence: Item["evidence"] };
+function inspectStatusPage(db: ReadSqlite, target: BackfillPin, scope: BackfillSessionScope, page: Page, entry: BackfillUndoEntry | null) {
+  const { sessionId } = scope.home;
+  refuseUnless(page.after === null || isSeq(page.after), "coverage-unproved");
+  refuseUnless(positiveKey(page.limit) && page.limit <= MAX_PAGE_ITEMS, "limit-exceeded");
+  const { rows, facts } = statusSnapshot(db, target, sessionId);
+  const current = new Map(rows.map(row => [row.version, row]));
+  const claims = new Map<number, StatusClaim>();
+  let undo: BackfillInspection["undo"] = null;
+  if (entry) {
+    try {
+      const scan = scanUndo(entry, record => record.table === "status_reports", performance.now() + PROOF_ALLOWANCE_MS);
+      proveUndoTail(db, target, sessionId, scan.tail);
+      for (const { key, fingerprint, fromVersion } of scan.selected.values())
+        claims.set(Number(key[1]), { fingerprint, fromVersion, evidence: entry.format === 1 ? "undo-1" : "undo-2" });
+      undo = { ...undoRef(entry), through: scan.through, tail: scan.tail ? "sql-proved" : "complete" };
+    } catch (error) { throw new BackfillRefusal(problemCode(error, "undo-unverified")); }
+  }
+  for (const { from_version, to_version, row_fingerprint } of readStatusShifts(db, statusShiftBinding(target, scope)) ?? []) {
+    refuseUnless(!claims.has(to_version), "step-conflict");
+    claims.set(to_version, { fromVersion: from_version, fingerprint: row_fingerprint, evidence: "sql" });
+  }
+  const byVersion = new Map(facts);
+  const versions = [...new Set([...byVersion.keys(), ...claims.keys()])].sort((a, b) => a - b);
+  refuseUnless(versions.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  const retentionThrough = (rows.at(-1)?.version ?? 0) - STATUS_RETENTION;
+  const all = versions.map((ordinal): Item => {
+    const claim = claims.get(ordinal), row = current.get(ordinal), fingerprint = byVersion.get(ordinal);
+    if (claim) {
+      const code = claim.evidence === "sql" ? "step-conflict" : "undo-unverified";
+      refuseUnless(row ? fingerprint === claim.fingerprint : fingerprint === null || ordinal <= retentionThrough, code);
+      const original = claim.fromVersion === undefined ? undefined : current.get(claim.fromVersion);
+      refuseUnless(!original || legacyFingerprint(statusValues({ ...original, version: ordinal })) !== claim.fingerprint, code);
+    }
+    // For a present, unshifted report, the logical key excludes version so it
+    // can bind an owner shift. The full row fingerprint still binds the SQL key.
+    const keyDigest = claim?.fromVersion !== undefined ? statusShiftKey(sessionId, ordinal) :
+      row ? statusFingerprint(row) : statusKey(sessionId, ordinal);
+    return { keyDigest, ordinal, rowFingerprint: fingerprint === undefined ? claim!.fingerprint : fingerprint,
+      state: row ? "present" : "deleted", evidence: fingerprint === null ? "sql" : claim?.evidence ?? "sql" };
+  });
+  const after = page.after ?? 0, remaining = all.filter(item => item.ordinal > after);
+  const items = remaining.slice(0, page.limit);
+  // Every page from an entry binds the same full status inventory and any old-to-new claims.
+  return { items, nextAfter: remaining.length > page.limit ? items[items.length - 1].ordinal : null, undo,
+    projectionDigest: digest("status-inspection", [all, versions.flatMap(version => {
+      const claim = claims.get(version);
+      return claim?.fromVersion === undefined ? [] : [[claim.fromVersion, version, claim.fingerprint]];
+    })]) };
 }
 
 const contentLabel = (identity: BackfillDigest) => `historical content ${identity}`;
@@ -894,6 +1055,107 @@ export function planBackfillContent(frames: readonly ContentFrame[], destination
   } catch (error) { return held(problemCode(error, "coverage-unproved")); }
 }
 
+function checkStatusRow(row: unknown, sessionId: SessionId): asserts row is BackfillStatusRow {
+  refuseUnless(exactObject(row, "session_id", "version", "report_json", "created_at") && row.session_id === sessionId &&
+    positiveKey(row.version) && isSeq(row.created_at) && validUnicode(row.report_json), "nonportable-row");
+}
+
+function checkStatusFrame(frame: StatusFrame, sessionId: SessionId): void {
+  refuseUnless(exactObject(frame, "family", "rows") && frame.family === "status_reports" && Array.isArray(frame.rows), "nonportable-row");
+  refuseUnless(frame.rows.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+  let from = 0, to = 0, fill = 0, bytes = Buffer.byteLength('{"family":"status_reports","rows":[]}');
+  for (const [index, action] of frame.rows.entries()) {
+    if (action?.kind === "shift-owner") {
+      refuseUnless(exactObject(action, "kind", "fromVersion", "toVersion", "fingerprint") &&
+        positiveKey(action.fromVersion) && positiveKey(action.toVersion) && isDigest(action.fingerprint) &&
+        !fill && action.fromVersion > from && action.toVersion > to && action.toVersion > action.fromVersion, "nonportable-row");
+      from = action.fromVersion;
+      to = action.toVersion;
+    } else {
+      refuseUnless(exactObject(action, "kind", "row") && action.kind === "adopt-or-fill", "nonportable-row");
+      checkStatusRow(action.row, sessionId);
+      refuseUnless(action.row.version > fill, "nonportable-row");
+      fill = action.row.version;
+    }
+    const size = Buffer.byteLength(canonical(action));
+    refuseUnless(size <= MAX_FRAME_ROW_BYTES, "limit-exceeded");
+    bytes += size + (index ? 1 : 0);
+    refuseUnless(bytes <= MAX_PAGE_BYTES, "limit-exceeded");
+  }
+}
+
+function statusFacts(items: readonly Item[]): StatusFact[] {
+  return items.filter(item => item.state === "present" || item.rowFingerprint === null)
+    .map(({ ordinal, rowFingerprint }) => [ordinal, rowFingerprint]);
+}
+
+/** The status family fits one transaction: move divergent owner rows out of
+ * the historical range before filling it. None of this uses wall-clock order. */
+export function planBackfillStatus(sessionId: SessionId, source: readonly BackfillStatusRow[], destination: readonly Item[]): BackfillStatusBatch | Held {
+  try {
+    refuseUnless(isSession(sessionId), "coverage-unproved");
+    refuseUnless(source.length <= MAX_PAGE_ITEMS && destination.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+    const hub = new Map<number, BackfillDigest>(), owner = new Map<number, Item>();
+    let hubMax = 0, ownerMax = 0, last = 0;
+    for (const row of source) {
+      checkStatusRow(row, sessionId);
+      refuseUnless(row.version > hubMax, "coverage-unproved");
+      hubMax = row.version;
+      hub.set(row.version, legacyFingerprint(statusValues(row)));
+    }
+    for (const item of destination) {
+      refuseUnless(positiveKey(item.ordinal) && item.ordinal > last && isDigest(item.keyDigest) &&
+        (item.state === "present" && isDigest(item.rowFingerprint) || item.state === "deleted" &&
+          (item.rowFingerprint === null || isDigest(item.rowFingerprint))) &&
+        (item.evidence === "sql" || item.evidence === "undo-1" || item.evidence === "undo-2"), "coverage-unproved");
+      last = item.ordinal;
+      if (item.state === "present") ownerMax = last;
+      owner.set(last, item);
+    }
+    const shifted = (item: Item) => item.keyDigest === statusShiftKey(sessionId, item.ordinal);
+    const matches = new Set(destination.filter(item => item.state === "present" && hub.get(item.ordinal) === item.rowFingerprint)
+      .map(item => item.ordinal));
+    const retentionThrough = ownerMax - STATUS_RETENTION;
+    const sharedSuffix = [...matches].some(version => version > retentionThrough);
+    const pruned: number[] = [], fills: StatusAction[] = [];
+    for (const row of source) {
+      const { version } = row, existing = owner.get(version);
+      if (matches.has(version)) continue;
+      if (existing?.state === "deleted") {
+        refuseUnless(existing.rowFingerprint === null || hub.get(version) === existing.rowFingerprint, "coverage-unproved");
+        pruned.push(version);
+        continue;
+      }
+      if (version <= retentionThrough) {
+        // A high ordinal on a divergent lineage does not establish which
+        // history was retained. Do not guess or insert a report below it.
+        refuseUnless(!existing && sharedSuffix, "coverage-unproved");
+        pruned.push(version);
+        continue;
+      }
+      refuseUnless(!existing || existing.evidence === "sql" && !shifted(existing), "coverage-unproved");
+      fills.push({ kind: "adopt-or-fill", row: { ...row } });
+    }
+    refuseUnless(destination.length + fills.length <= MAX_PAGE_ITEMS, "limit-exceeded");
+    const divergent = destination.filter(item => item.state === "present" && !matches.has(item.ordinal) &&
+      (item.evidence === "sql" || shifted(item)));
+    const shifts: StatusShift[] = [];
+    if (divergent.some(item => item.ordinal <= hubMax)) {
+      // Assign one ascending block above both sides to preserve the owner's
+      // whole divergent order without updating onto a still-occupied key.
+      let next = Math.max(hubMax, last);
+      for (const item of divergent) {
+        refuseUnless(!shifted(item), "coverage-unproved");
+        refuseUnless(positiveKey(++next), "limit-exceeded");
+        shifts.push({ kind: "shift-owner", fromVersion: item.ordinal, toVersion: next, fingerprint: item.keyDigest });
+      }
+    }
+    const frame: StatusFrame = { family: "status_reports", rows: [...shifts, ...fills] };
+    checkStatusFrame(frame, sessionId);
+    return { frame, before: statusFacts(destination), pruned };
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
 /** B2 must pass a proved read-only store and a proof reader in the same read snapshot. */
 export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionStore): BackfillInspectionResult {
   const target = storeRef(args.target);
@@ -918,9 +1180,14 @@ export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionS
         pin.machineId === target.machineId && pin.storeKey === target.storeKey))) return refuse("undo-unverified");
     const { departureProofDigest, schemaDigest: observedSchema, projectionDigest, items, nextAfter } = store.readProof(args.request);
     let proof: BackfillInspection = { departureProofDigest, schemaDigest: observedSchema, projectionDigest, items, nextAfter, feed, undo: null };
-    if (args.request.undo !== null) {
-      const entry = approvedUndo(args, store, args.request.undo,
-        sessionId => sessionId === scope.home.sessionId && scope.home.machineId === target.machineId);
+    const entry = args.request.undo === null ? null : approvedUndo(args, store, args.request.undo,
+      sessionId => sessionId === scope.home.sessionId && scope.home.machineId === target.machineId);
+    if (page.family === "status_reports") {
+      checkStatusTarget(store.pin, { scope, sourceCut });
+      checkBackfillIdentity(store.db, store.pin);
+      const schemaDigest = entry ? backfillSchemaDigest(store.db, store.pin) : observedSchema;
+      proof = { ...proof, ...inspectStatusPage(store.db, store.pin, scope, page, entry), schemaDigest };
+    } else if (entry) {
       if ((page.family === "conversation") !== (storeKind(store.pin) === "repo"))
         return refuse("coverage-unproved");
       checkBackfillIdentity(store.db, store.pin);
@@ -976,6 +1243,21 @@ function mergeContentInspection(base: Item[], observed: readonly Item[]): Held |
   return null;
 }
 
+function mergeStatusInspection(base: readonly Item[], observed: readonly Item[]): Item[] | Held {
+  if (!same(statusFacts(base), statusFacts(observed))) return held("cut-changed");
+  const joined = new Map(base.map(item => [item.ordinal, item]));
+  for (const item of observed) {
+    const prior = joined.get(item.ordinal);
+    if (!prior) joined.set(item.ordinal, item);
+    else if (!same(prior, item)) {
+      if (prior.state !== item.state || prior.rowFingerprint !== item.rowFingerprint) return held("cut-changed");
+      if (prior.evidence === item.evidence || prior.evidence !== "sql" && item.evidence !== "sql") return held("undo-unverified");
+      if (prior.evidence === "sql") joined.set(item.ordinal, item);
+    }
+  }
+  return [...joined.values()].sort((a, b) => a.ordinal - b.ordinal);
+}
+
 /** Read the hub's roster and inspect only its proved store and scope pairs. */
 export async function planContextBackfill(approval: BackfillApproval, ports: BackfillPorts, pageLimit: number = MAX_PAGE_ITEMS): Promise<ContextBackfillPlan> {
   try {
@@ -999,7 +1281,7 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
       if (!same(source.cut, basis.sourceCut)) return held("cut-changed");
       const content = basis.scope.kind === "repo-content";
       if (content && !source.content) return held("coverage-unproved");
-      let inventory: Item[] | undefined;
+      let inventory: Item[] | undefined, statusInventory: Item[] | undefined;
       const projections: BackfillDigest[] = [], facts: BackfillDigest[] = [];
       const pin = canonical(target);
       let schema: BackfillDigest | undefined;
@@ -1008,6 +1290,7 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
         let feed: Feed | null | undefined;
         for (const undo of item.undos.length ? item.undos : [null]) {
           const observed: Item[] = [];
+          let statusProjection: BackfillDigest | undefined;
           do {
             if (remaining-- === 0) return held("limit-exceeded");
             const page: Page = { family, after, limit: pageLimit };
@@ -1027,6 +1310,13 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
               if (proof.items.some(row => row.evidence !== "sql" && (!undo || row.evidence !== `undo-${undo.format}`)))
                 return held("undo-unverified");
               observed.push(...proof.items);
+            } else if (family === "status_reports") {
+              if (statusProjection !== undefined && statusProjection !== proof.projectionDigest) return held("cut-changed");
+              statusProjection = proof.projectionDigest;
+              if (observed.length + proof.items.length > MAX_PAGE_ITEMS) return held("limit-exceeded");
+              if (proof.items.some(row => row.evidence !== "sql" && (!undo || row.evidence !== `undo-${undo.format}`)))
+                return held("undo-unverified");
+              observed.push(...proof.items);
             }
             if (schema !== undefined && schema !== proof.schemaDigest) return held("layout-drift");
             if (feed !== undefined && !same(feed, proof.feed)) return held("cut-changed");
@@ -1043,8 +1333,19 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
               const problem = mergeContentInspection(inventory, observed);
               if (problem) return problem;
             }
+          } else if (family === "status_reports") {
+            const merged = statusInventory ? mergeStatusInspection(statusInventory, observed) : observed;
+            if (!Array.isArray(merged)) return merged;
+            if (merged.length > MAX_PAGE_ITEMS) return held("limit-exceeded");
+            statusInventory = merged;
           }
         }
+      }
+      if (families.includes("status_reports")) {
+        if (basis.scope.kind !== "session" || !source.statusReports || !statusInventory) return held("coverage-unproved");
+        const statusWork = planBackfillStatus(basis.scope.home.sessionId, source.statusReports, statusInventory);
+        if ("status" in statusWork) return statusWork;
+        facts.push(digest("status-work", [source.statusReports.map(statusValues), statusWork]));
       }
       if (content) {
         const frames = source.content;
@@ -1325,6 +1626,68 @@ export function applyBackfillContentBatch(work: ContentWork, store: WriteStore<C
       }
       return { status: "checked" as const, keysDigest: digest("content-keys", occurrences),
         ftsDigest: digest("content-fts", fts), readBackDigest: digest("content-read-back-set", fingerprints) };
+    });
+  } catch (error) { return held(problemCode(error, "coverage-unproved")); }
+}
+
+type CheckedStatus = { status: "checked"; statusOrderDigest: BackfillDigest; readBackDigest: BackfillDigest };
+
+/** One admitted status batch. The caller proves the exact frame and current
+ * source cut. This commits row and shift proofs, not a release step receipt. */
+export function applyBackfillStatusBatch(work: StatusWork, store: WriteStore<StatusWork>): Held | CheckedStatus {
+  try {
+    const { target, basis, batch: { frame, before, pruned } } = work;
+    checkStatusTarget(target, basis);
+    const { sessionId } = basis.scope.home;
+    checkStatusFrame(frame, sessionId);
+    // Adopted and pruned history needs only read-back, not a writable handle.
+    refuseUnless(frame.rows.length > 0, "coverage-unproved");
+    const binding = statusShiftBinding(target, basis.scope);
+    return withBackfillWrite(work, store, db => {
+      const snapshot = statusSnapshot(db, target, sessionId);
+      refuseUnless(same(snapshot.facts, before), "cut-changed");
+      const expected = new Map(snapshot.rows.map(row => [row.version, row]));
+      const excluded = new Set([...pruned, ...snapshot.facts.filter(([, fingerprint]) => fingerprint === null).map(([version]) => version)]);
+      const prior = readStatusShifts(db, binding), mapping = [...(prior ?? [])];
+      const fromUsed = new Set(mapping.map(row => row.from_version)), toUsed = new Set(mapping.map(row => row.to_version));
+      const floor = Math.max(snapshot.facts.at(-1)?.[0] ?? 0,
+        ...frame.rows.map(action => action.kind === "adopt-or-fill" ? action.row.version : 0));
+      const update = db.prepare("UPDATE main.status_reports SET version=? WHERE session_id=? AND version=?");
+      const insert = db.prepare("INSERT INTO main.status_reports (session_id,version,report_json,created_at) VALUES (?,?,?,?)");
+      for (const action of frame.rows) {
+        if (action.kind === "shift-owner") {
+          const { fromVersion, toVersion, fingerprint } = action, old = expected.get(fromVersion);
+          refuseUnless(old && statusFingerprint(old) === fingerprint, "cut-changed");
+          refuseUnless(toVersion > floor && !toUsed.has(fromVersion) && !fromUsed.has(fromVersion) && !toUsed.has(toVersion) &&
+            !excluded.has(toVersion), "step-conflict");
+          const next = { ...old, version: toVersion };
+          refuseUnless(update.run(toVersion, sessionId, fromVersion).changes === 1, "cut-changed");
+          expected.delete(fromVersion);
+          expected.set(toVersion, next);
+          mapping.push({ from_version: fromVersion, to_version: toVersion, row_fingerprint: legacyFingerprint(statusValues(next)) });
+        } else {
+          const { row } = action, current = expected.get(row.version);
+          refuseUnless(!excluded.has(row.version), "cut-changed");
+          if (current) refuseUnless(same(current, row), "cut-changed");
+          else {
+            refuseUnless(insert.run(...statusValues(row)).changes === 1, "cut-changed");
+            expected.set(row.version, row);
+          }
+        }
+      }
+      const newShifts = mapping.slice(prior?.length ?? 0);
+      if (newShifts.length) {
+        if (prior === null) db.exec(statusShiftSchema);
+        const save = db.prepare(`INSERT INTO main.${statusShiftTable}
+          (binding_digest,from_version,to_version,row_fingerprint) VALUES (?,?,?,?)`);
+        for (const { from_version, to_version, row_fingerprint } of newShifts)
+          save.run(binding, from_version, to_version, row_fingerprint);
+      }
+      const after = readStatusRows(db, sessionId), saved = readStatusShifts(db, binding) ?? [];
+      refuseUnless(same(after, [...expected.values()].sort((a, b) => a.version - b.version)), "cut-changed");
+      refuseUnless(same(saved, mapping.sort((a, b) => a.from_version - b.from_version)), "step-conflict");
+      const statusOrderDigest = digest("status-order", after.map(row => [row.version, legacyFingerprint(statusValues(row))]));
+      return { status: "checked" as const, statusOrderDigest, readBackDigest: digest("status-read-back", [statusOrderDigest, saved]) };
     });
   } catch (error) { return held(problemCode(error, "coverage-unproved")); }
 }

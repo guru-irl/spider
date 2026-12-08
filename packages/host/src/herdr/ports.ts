@@ -941,7 +941,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         if (request.config.paneSource === false) information.push({ item, code: 'not-pane-source', message: 'local: not a pane source' });
         else {
           const local = await inspectPaneInstallation('local', () => probeLocalPaneEndpoint(request.config.globalRoot, packageRoot));
-          failures.push(...local.failures); warnings.push(...local.warnings ?? []);
+          failures.push(...local.failures); warnings.push(...local.warnings ?? []); information.push(...local.information ?? []);
         }
         const hc = client(request);
         const nonSources = request.config.machines.filter(machine => machine.paneSource !== true);

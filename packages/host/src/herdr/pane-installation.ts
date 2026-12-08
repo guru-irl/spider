@@ -31,6 +31,8 @@ export class PaneInstallationCorruptError extends HerdrError {
     this.repair = repair;
   }
 }
+export type ManagedPaneEndpoint = { package: string; file: 'dist/herdr/pane-endpoint.mjs'; digest: string; protocol: 1 };
+export type PaneSourceRegistryTxn = { current: ManagedPaneEndpoint | null; previous: ManagedPaneEndpoint | null; packageRoot: string; setEndpoint(next: ManagedPaneEndpoint): Promise<void> };
 const digestPattern = /^[a-f0-9]{64}$/;
 const endpointFile = (digest: string) => `endpoints/pane-endpoint-${digest}.mjs`;
 const sourceEndpoint = (root: string) => join(root, 'dist/herdr/pane-endpoint.mjs');
@@ -39,7 +41,8 @@ const registryLimit = 16384;
 interface Installation {
   version: 1;
   packageRoot: string;
-  endpoint?: { file?: unknown; digest?: unknown; protocol?: unknown };
+  endpoint?: { package?: unknown; file?: unknown; digest?: unknown; protocol?: unknown };
+  previousEndpoint?: unknown;
   previousDigest?: unknown;
 }
 const unsafeRegistry = () => new HerdrError('pane-installation-unsafe', 'Installation registry must be private, owned, and valid');
@@ -83,6 +86,70 @@ async function readInstallation(registry: string): Promise<Installation | null> 
   } catch { /* Do not expose private registry contents or paths. */ }
   throw unsafeRegistry();
 }
+export function parseManagedPaneEndpoint(value: unknown): ManagedPaneEndpoint {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw unsafeRegistry();
+  const ref = value as Record<string, unknown>;
+  if (!['package', 'file', 'digest', 'protocol'].every(key => Object.hasOwn(ref, key)) ||
+    typeof ref.package !== 'string' || ref.package.length !== 73 || !/^packages\/[a-f0-9]{64}$/.test(ref.package) ||
+    ref.file !== 'dist/herdr/pane-endpoint.mjs' || typeof ref.digest !== 'string' || ref.digest.length !== 64 || !digestPattern.test(ref.digest) || ref.protocol !== 1) throw unsafeRegistry();
+  return { package: ref.package, file: ref.file, digest: ref.digest, protocol: 1 };
+}
+function managedRefs(entry: Installation): { current: ManagedPaneEndpoint | null; previous: ManagedPaneEndpoint | null } {
+  const raw: unknown = entry.endpoint;
+  if (raw === undefined) {
+    if (Object.hasOwn(entry, 'endpoint') || Object.hasOwn(entry, 'previousEndpoint')) throw unsafeRegistry();
+    return { current: null, previous: null };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw unsafeRegistry();
+  if (!Object.hasOwn(raw, 'package')) {
+    if (Object.hasOwn(entry, 'previousEndpoint')) throw unsafeRegistry();
+    const legacy = raw as { file?: unknown; digest?: unknown; protocol?: unknown };
+    if (typeof legacy.digest !== 'string' || legacy.digest.length !== 64 || !digestPattern.test(legacy.digest) || legacy.file !== endpointFile(legacy.digest) || legacy.protocol !== 1) throw unsafeRegistry();
+    return { current: null, previous: null };
+  }
+  const current = parseManagedPaneEndpoint(raw);
+  const previous = Object.hasOwn(entry, 'previousEndpoint') ? parseManagedPaneEndpoint(entry.previousEndpoint) : null;
+  if (previous?.package === current.package) throw unsafeRegistry();
+  return { current, previous };
+}
+function refuseManaged(entry: Installation | null): void {
+  if (!entry) return;
+  // Legacy setup may repair older legacy formats. A managed field never falls back.
+  const raw: unknown = entry.endpoint;
+  if ((raw && typeof raw === 'object' && Object.hasOwn(raw, 'package')) || Object.hasOwn(entry, 'previousEndpoint')) {
+    if (managedRefs(entry).current) throw new HerdrError('pane-installation-managed', 'Managed by a Mac pane package.');
+  }
+}
+/** Caller verifies package contents; this transaction serializes admission only. */
+export async function withPaneSourceRegistry<T>(globalRoot: string, work: (tx: PaneSourceRegistryTxn) => Promise<T>): Promise<T> {
+  if (!isAbsolute(globalRoot)) throw unsafeRegistry();
+  const root = join(globalRoot, 'herdr'), registry = join(root, 'installation.json');
+  await owned(root, true);
+  return withProcessLock(root, 'pane-installation', async () => {
+    const entry = await readInstallation(registry);
+    if (!entry) throw missingInstallation();
+    const { current, previous } = managedRefs(entry);
+    let used = false, active = true, pending: Promise<void> | undefined;
+    try {
+      return await work({ current: current && { ...current }, previous: previous && { ...previous }, packageRoot: entry.packageRoot,
+        setEndpoint(value: ManagedPaneEndpoint) {
+          if (!active || used) return Promise.reject(unsafeRegistry());
+          used = true;
+          pending = (async () => {
+            const next = parseManagedPaneEndpoint(value);
+            if (current?.package === next.package && current.digest !== next.digest) throw unsafeRegistry();
+            const prior = current?.package === next.package ? previous : current;
+            const updated = { ...entry, endpoint: next, previousEndpoint: prior ?? undefined };
+            delete updated.previousDigest;
+            await writePrivateJson(registry, updated, undefined, registryLimit);
+          })();
+          void pending.catch(() => {});
+          return pending;
+        },
+      });
+    } finally { active = false; await pending; }
+  });
+}
 /** Publishers take the package lock first; stage takes the registry lock itself. */
 export async function withPanePackageLock<T>(globalRoot: string, kind: 'publish' | 'registry', work: (packageRoot: string | null) => Promise<T>): Promise<T> {
   const root = join(globalRoot, 'herdr');
@@ -115,6 +182,7 @@ export async function recordPaneInstallation(globalRoot: string, packageRoot: st
 }
 /** Read-only checkpoint planning; endpoint admission still happens during explicit setup. */
 export async function planPaneEndpointInstallation(globalRoot: string, packageRoot: string): Promise<{ paths: readonly string[]; changed: boolean; files: readonly InstallFile[] }> {
+  refuseManaged(await readInstallation(join(globalRoot, 'herdr/installation.json')));
   const canonical = await realpath(packageRoot);
   await inspectPackage(canonical);
   const bytes = await readFile(sourceEndpoint(canonical)), digest = sha256(bytes);
@@ -212,10 +280,11 @@ export async function stagePaneEndpointInstallation(globalRoot: string, packageR
   const root = join(stateRoot, 'herdr'), registry = join(root, 'installation.json'), directory = join(root, 'endpoints');
   await ensureStateDirectory(root);
   return withProcessLock(root, 'pane-installation', async () => {
+    const current = await readInstallation(registry);
+    refuseManaged(current);
     const canonical = await canonicalStagePackage(globalRoot, packageRoot), source = sourceEndpoint(canonical);
     const pushed = await readPushedPaneEndpoint(globalRoot, packageRoot, canonical);
     if (!pushed && (pushedCandidate || candidate !== canonical)) await inspectPackage(canonical);
-    const current = await readInstallation(registry);
     const bytes = pushed ?? await readFile(source), digest = sha256(bytes), staged = join(root, endpointFile(digest));
     const next = nextInstallation(current, canonical, digest), writes: string[] = [];
     await ensureStateDirectory(directory, 0o700);
@@ -260,13 +329,14 @@ async function inspectStagedDigest(root: string, digest: string): Promise<void> 
 }
 /** Read-only admission probe, using the same installed endpoint path as runtime calls. */
 export async function probeLocalPaneEndpoint(globalRoot: string, packageRoot: string): Promise<void> {
+  const root = join(globalRoot, 'herdr');
+  await owned(root, true);
+  const current = await readInstallation(join(root, 'installation.json'));
+  refuseManaged(current);
   let canonical: string;
   try { canonical = await realpath(packageRoot); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw missingInstallation(); throw error; }
   await inspectPackage(canonical, true);
-  const root = join(globalRoot, 'herdr');
-  await owned(root, true);
-  const current = await readInstallation(join(root, 'installation.json'));
   const build = await readFile(sourceEndpoint(canonical)).catch(error => {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw error;

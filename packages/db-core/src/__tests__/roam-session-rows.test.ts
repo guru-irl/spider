@@ -14,6 +14,7 @@ import { readLocal } from "../roam/local-state";
 import { validateScopedFrame } from "../roam/scoped-codec";
 import { readScopedStoreIdentity } from "../roam/scoped-prefix";
 import type { ScopedIntent } from "../roam/scoped-types";
+import * as sessionSeed from "../roam/seed";
 import { seedSession } from "../roam/seed";
 import type { BatchArtifact, BatchRecord, ExportPolicy, JsonObject, RecordChange } from "../roam/types";
 import { openSqliteRaw } from "../sqlite-native";
@@ -453,6 +454,315 @@ it("does not prepare a changed stream or commit after authority lapses", () => {
     if (startupIndexes(db).length > 0) throw new Error("Fixture authority expired during prepare");
   })).toMatchObject({ status: "held", code: "authority-stale" });
   expect(schemaObjects(db)).toEqual(before);
+});
+
+// The approved seed0/seed1 vectors use this home and work ID. The fixture
+// computes the private link, cut, owner evidence, and step digests from its DB.
+const releaseHome = { sessionId: "session-fixture", machineId: "00000000-0000-4000-8000-000000000002",
+  homeEpoch: 7, moveId: "v0-00000000-0000-4000-8000-000000000006" } as const;
+const seedWork = "00000000-0000-4000-8000-000000000032";
+const peakSeedText = "é".repeat(512 * 1024); // Portable singleton above the 1 MiB target.
+
+function releaseSeedFixture(capture = false) {
+  const { db, request: prepare, guard, ...fixture } = prepareFixture();
+  const id = releaseHome.sessionId;
+  db.prepare("INSERT INTO sessions(id, started_at) VALUES (?, 1)").run(id);
+  seedSession(db, id, releaseHome.homeEpoch, prepare.target.storeKey, LIMIT);
+  if (!capture) db.exec("UPDATE roam_meta SET capture_enabled=0");
+  db.prepare("INSERT INTO roam_cursors VALUES (?, ?, 4)").run(HUB, HUB_STREAM);
+  const prepareEffect = () => {
+    const receipt = prepareStore(db, prepare, guard);
+    if (receipt.status !== "complete") throw new Error(`Expected a prepared fixture: ${receipt.code}`);
+    return receipt.receiptDigest;
+  };
+  const requestAtCut = (prepareReceiptDigest: string, phase: "apply" | "first-home" = "apply", home: {
+    sessionId: string; machineId: string; homeEpoch: number; moveId: string | null;
+  } = releaseHome) => {
+    const { requestDigest: _digest, request: { activationDigest }, ...base } = prepare;
+    const through = db.prepare("SELECT coalesce(max(seq), 0) FROM roam_changes").pluck().get() as number;
+    const projectionDigest = fixtureDigest("fixture-seed-cut", { home, through, rows: seedSourceRows(db) });
+    return signSeed({ ...base, request: { action: "seed-store" as const, phase, activationDigest, prepareReceiptDigest, home,
+      seedCut: { source: prepare.target, through, projectionDigest }, ownerProofDigest: fixtureDigest("fixture-owner", home),
+      step: { workId: seedWork, index: 0, previousReceiptDigest: null as string | null } } });
+  };
+  return { ...fixture, db, prepare, guard, prepareEffect, requestAtCut };
+}
+
+type FixtureSeedInput = Omit<Parameters<typeof sessionSeed.seedStore>[1], "requestDigest">;
+function signSeed(unsigned: FixtureSeedInput): FixtureSeedInput & { requestDigest: string } {
+  const { requestDigest: _old, ...request } = unsigned as FixtureSeedInput & { requestDigest?: string };
+  return { ...request, requestDigest: fixtureDigest("request", request) };
+}
+function seedStep(args: FixtureSeedInput, index: number, previousReceiptDigest: string | null) {
+  return signSeed({ ...args, request: { ...args.request, step: { ...args.request.step, index, previousReceiptDigest } } });
+}
+function seedSourceRows(db: Db) {
+  return {
+    decisions: db.prepare("SELECT * FROM decisions ORDER BY session_id, number").all(),
+    reports: db.prepare("SELECT * FROM status_reports ORDER BY session_id, version").all(),
+    prs: db.prepare("SELECT * FROM status_pull_requests ORDER BY session_id, key").all(),
+  };
+}
+function seedStoreState(db: Db) {
+  return {
+    meta: db.prepare("SELECT * FROM roam_meta").get(),
+    changes: db.prepare("SELECT * FROM roam_changes ORDER BY seq").all(),
+    cursors: db.prepare("SELECT * FROM roam_cursors ORDER BY peer_machine, peer_stream").all(),
+    versions: db.prepare("SELECT * FROM roam_versions ORDER BY entity, row_key").all(),
+    seedProgress: db.prepare("SELECT * FROM roam_seed_progress ORDER BY session_id, entity").all(),
+    receipts: db.prepare(`SELECT * FROM ${receiptTable} ORDER BY release_id, action, work_id, step_index`).all(),
+    schema: schemaObjects(db),
+    rows: seedSourceRows(db),
+  };
+}
+function releaseSeedRows(db: Db, why = decision.why): void {
+  const id = releaseHome.sessionId;
+  db.prepare(`INSERT INTO decisions(session_id,number,title,why,question,options_json,recommended_json,waiting,
+    state,revision,answer_json,answer_seq,answered_at,delivered_at,created_at,updated_at,seen_revision)
+    VALUES (?,1,?,?,?,?,?,1,'answered',2,?,1,3,4,1,3,2)`).run(id, decision.title, why, decision.question,
+    ` ${decision.options_json} `, decision.recommended_json, '{ "kind": "options", "labels": ["Test"] }');
+  db.prepare("INSERT INTO status_reports VALUES (?,2,?,2)").run(id, ` ${report.report_json} `);
+  db.prepare("INSERT INTO status_pull_requests VALUES (?,?,?,?,'Local title','draft',7,1)").run(id, pr.key, pr.url, pr.generation);
+}
+
+it("seeds a portable singleton, reads it back after a lost reply, and continues by the exact predecessor", async () => {
+  const f = releaseSeedFixture();
+  const { db, guard } = f;
+  const id = releaseHome.sessionId;
+  releaseSeedRows(db, peakSeedText);
+  db.prepare("INSERT INTO status_reports VALUES ('other-owner',1,?,1)").run(report.report_json);
+  const prepared = f.prepareEffect();
+  const first = f.requestAtCut(prepared);
+  const cut = first.request.seedCut.through;
+  const before = seedStoreState(db);
+  const reader = openDbReadOnly(db.raw.name)!;
+  onTestFinished(() => reader.close());
+  expect(() => {
+    sessionSeed.seedStore(db, first, guard);
+    throw new Error("fixture lost the reply after commit");
+  }).toThrow("fixture lost the reply after commit");
+  expect(reader.prepare("SELECT seq,entity,row_key,writer_epoch FROM roam_changes WHERE seq>? ORDER BY seq").all(cut))
+    .toEqual([{ seq: cut + 1, entity: "decisions", row_key: `${id}/1`, writer_epoch: 7 }]);
+  const reopened = openDb(db.raw.name, { fileMustExist: true, checkpointOnClose: false });
+  onTestFinished(() => reopened.close());
+  const retry = sessionSeed.seedStore(reopened, first, guard);
+  if (retry.status !== "progress") throw new Error(`Expected seed progress, got ${retry.status}`);
+  expect(retry).toMatchObject({ action: "seed-store", target: first.target, releaseId: first.releaseId,
+    requestDigest: first.requestDigest, index: 0, workId: seedWork, previousReceiptDigest: null,
+    boundary: { family: "decisions", through: 1, committedRows: 1 },
+    proof: { home: releaseHome, sourceCut: first.request.seedCut, seedDigest: expect.stringMatching(/^[0-9a-f]{64}$/) } });
+  const { receiptDigest, ...unsigned } = retry;
+  expect(receiptDigest).toBe(fixtureDigest("receipt", unsigned));
+  expect(reopened.prepare(`SELECT receipt_digest FROM ${receiptTable} WHERE action='seed-store'`).pluck().all()).toEqual([receiptDigest]);
+  const progress = seedStoreState(reader);
+  expect(sessionSeed.seedStore(reopened, seedStep(first, 1, "a".repeat(64)), guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  const fork = signSeed({ ...first, request: { ...first.request, ownerProofDigest: "b".repeat(64) } });
+  expect(sessionSeed.seedStore(reopened, fork, guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  expect(seedStoreState(reader)).toEqual(progress);
+  const next = seedStep(first, 1, receiptDigest);
+  const done = sessionSeed.seedStore(reopened, next, guard);
+  if (done.status !== "complete") throw new Error(`Expected seed complete, got ${done.status}`);
+  expect(done).toMatchObject({ index: 1, previousReceiptDigest: receiptDigest,
+    boundary: { family: "status_pull_requests", through: pr.key, committedRows: 2 } });
+  expect(sessionSeed.seedStore(reopened, next, guard)).toEqual(done);
+  expect(sessionSeed.seedStore(reopened, first, guard)).toEqual(retry);
+  expect(sessionSeed.seedStore(reopened, seedStep(first, 2, done.receiptDigest), guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  const newRelease = signSeed({ ...first, releaseId: "00000000-0000-4000-8000-000000000005" });
+  expect(sessionSeed.seedStore(reopened, newRelease, guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  const after = seedStoreState(reader);
+  expect(after.changes.slice(0, before.changes.length)).toEqual(before.changes);
+  expect(after.versions.filter(row => (row as { entity: string }).entity === "sessions")).toEqual(before.versions);
+  expect(after.meta).toMatchObject({ capture_enabled: 0, stream_id: first.target.streamId });
+  expect(after.cursors).toEqual(before.cursors);
+  expect(after.seedProgress).toEqual(before.seedProgress);
+  expect(after.rows).toEqual(before.rows);
+  expect(after.receipts).toHaveLength(3);
+  const exported = await exportBatch(reopened, { after: cut, targetBytes: HARD_BATCH_BYTES, batchId: "seed-proof" }, policy);
+  await expect(validateBatch(exported, { storeKey: first.target.storeKey, senderMachine: f.machineId,
+    senderStream: first.target.streamId, now: NOW, peerToHub: false })).resolves.toBeDefined();
+  const sent = rowsOf(exported);
+  expect(sent.map(row => [row.seq, row.entity, row.writerSession, row.writerEpoch])).toEqual([
+    [cut + 1, "decisions", id, 7], [cut + 2, "status_reports", id, 7], [cut + 3, "status_pull_requests", id, 7],
+  ]);
+  const { seen_revision: _localSeen, ...portableDecision } = before.rows.decisions[0] as JsonObject;
+  expect(sent[0].body).toStrictEqual(portableDecision);
+  expect(sent[1].body).toEqual({ ...report, session_id: id, roam_key: `${id}/2`, report_json: ` ${report.report_json} ` });
+  expect(sent[2].body).toEqual({ ...pr, session_id: id, roam_key: `${id}/${pr.key}` });
+});
+
+it("limits seed batches to 256 rows in stable numeric key order", () => {
+  const f = releaseSeedFixture();
+  const { db, guard } = f;
+  const insert = db.prepare("INSERT INTO status_reports VALUES (?,?,?,2)");
+  db.raw.transaction(() => {
+    for (let version = 257; version >= 1; version--) insert.run(releaseHome.sessionId, version, report.report_json);
+  }).immediate();
+  const first = f.requestAtCut(f.prepareEffect());
+  const retry = sessionSeed.seedStore(db, first, guard);
+  if (retry.status !== "progress") throw new Error(`Expected seed progress, got ${retry.status}`);
+  expect(retry.boundary).toEqual({ family: "status_reports", through: 256, committedRows: 256 });
+  expect(db.prepare("SELECT json_extract(body_json, '$.version') FROM roam_changes WHERE entity='status_reports' ORDER BY seq").pluck().all())
+    .toEqual(Array.from({ length: 256 }, (_, i) => i + 1));
+  expect(sessionSeed.seedStore(db, seedStep(first, 1, retry.receiptDigest), guard)).toMatchObject({
+    status: "complete", boundary: { family: "status_reports", through: 257, committedRows: 1 },
+  });
+});
+
+it("holds a nonportable owner projection before emitting an earlier eligible family", async () => {
+  const f = releaseSeedFixture();
+  releaseSeedRows(f.db, peakSeedText);
+  const prepared = f.prepareEffect();
+  // This legacy row changes after prepare without capture. The seed must not
+  // append even the portable first family, or write a completion marker.
+  f.db.exec("UPDATE status_reports SET report_json='{}'");
+  const args = f.requestAtCut(prepared);
+  const before = seedStoreState(f.db);
+  expect(sessionSeed.seedStore(f.db, args, f.guard)).toMatchObject({ status: "held", code: "nonportable-row", lastReceiptDigest: null });
+  expect(seedStoreState(f.db)).toEqual(before);
+  const exported = await exportBatch(f.db, { after: 0, targetBytes: LIMIT, batchId: "core-still-readable" }, policy);
+  expect(exported.header.through).toBe(args.request.seedCut.through);
+  expect(rowsOf(exported).map(row => row.entity)).toEqual(["sessions"]);
+});
+
+it("rolls back seed changes and their receipt if authority lapses before commit", () => {
+  const f = releaseSeedFixture();
+  releaseSeedRows(f.db);
+  const args = f.requestAtCut(f.prepareEffect());
+  const before = seedStoreState(f.db);
+  const reader = openDbReadOnly(f.db.raw.name)!;
+  onTestFinished(() => reader.close());
+  let beforeCommit: ReturnType<typeof seedStoreState> | undefined;
+  const result = sessionSeed.seedStore(f.db, args, () => {
+    f.guard();
+    if (f.db.prepare(`SELECT 1 FROM ${receiptTable} WHERE action='seed-store'`).get()) {
+      beforeCommit = seedStoreState(reader);
+      throw new Error("fixture owner proof expired");
+    }
+  });
+  expect(beforeCommit).toEqual(before);
+  expect(result).toMatchObject({ status: "held", code: "authority-stale" });
+  expect(seedStoreState(reader)).toEqual(before);
+  expect(seedStoreState(f.db)).toEqual(before);
+  expect(sessionSeed.seedStore(f.db, args, f.guard)).toMatchObject({ status: "complete", boundary: { committedRows: 3 } });
+  expect(ledger(reader)).toHaveLength(before.changes.length + 3);
+});
+
+it.each(["frozen", "retired", "wrong epoch", "absent"])("does not seed when local membership is %s", state => {
+  const f = releaseSeedFixture();
+  releaseSeedRows(f.db);
+  const args = f.requestAtCut(f.prepareEffect());
+  if (state === "absent") f.db.exec("DELETE FROM roam_sessions");
+  else if (state === "wrong epoch") f.db.exec("UPDATE roam_sessions SET epoch=8");
+  else f.db.prepare("UPDATE roam_sessions SET state=?").run(state);
+  const before = seedStoreState(f.db);
+  expect(sessionSeed.seedStore(f.db, args, f.guard)).toMatchObject({ status: "held", code: "home-changed" });
+  expect(seedStoreState(f.db)).toEqual(before);
+});
+
+it("requires the prepared receipt and current exact layout and store pin", () => {
+  const f = releaseSeedFixture();
+  releaseSeedRows(f.db);
+  const args = f.requestAtCut(f.prepareEffect());
+  const wrongReceipt = signSeed({ ...args, request: { ...args.request, prepareReceiptDigest: "a".repeat(64) } });
+  expect(sessionSeed.seedStore(f.db, wrongReceipt, f.guard)).toMatchObject({ status: "held", code: "not-prepared" });
+  const wrongPin = signSeed({ ...args, target: { ...args.target, instanceDigest: "b".repeat(64) } });
+  expect(sessionSeed.seedStore(f.db, wrongPin, f.guard)).toMatchObject({ status: "held", code: "store-changed" });
+  f.db.prepare("UPDATE roam_meta SET stream_id=?").run(BOX_STREAM);
+  expect(sessionSeed.seedStore(f.db, args, f.guard)).toMatchObject({ status: "held", code: "store-changed" });
+  f.db.prepare("UPDATE roam_meta SET stream_id=?").run(args.target.streamId);
+  f.db.exec("DROP INDEX idx_roam_changes_startup_session_rows");
+  const before = seedStoreState(f.db);
+  expect(sessionSeed.seedStore(f.db, args, f.guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(seedStoreState(f.db)).toEqual(before);
+});
+
+it("keeps captured winners and tombstones and refuses an advanced initial cut", () => {
+  const f = releaseSeedFixture(true);
+  const { db, guard } = f;
+  releaseSeedRows(db);
+  // Put a historical run in the owner store without capturing it. Seed must
+  // not resend it, even though ordinary seedSession would find it.
+  db.exec("UPDATE roam_meta SET capture_enabled=0");
+  db.prepare(`INSERT INTO runs(id,session_id,agent,status,started_at) VALUES ('fixture-run',?,'fixture-agent','running',1)`).run(releaseHome.sessionId);
+  db.exec("UPDATE roam_meta SET capture_enabled=1");
+  const prepared = f.prepareEffect();
+  const stale = f.requestAtCut(prepared);
+  db.exec("UPDATE decisions SET revision=3; DELETE FROM status_pull_requests");
+  const args = f.requestAtCut(prepared);
+  const before = seedStoreState(db);
+  expect(sessionSeed.seedStore(db, stale, guard)).toMatchObject({ status: "held", code: "cut-changed" });
+  expect(seedStoreState(db)).toEqual(before);
+  expect(sessionSeed.seedStore(db, args, guard)).toMatchObject({ status: "complete",
+    boundary: { family: "status_reports", through: 2, committedRows: 1 } });
+  expect(ledger(db).slice(before.changes.length)).toEqual([{ entity: "status_reports", row_key: `${releaseHome.sessionId}/2`, op: "put" }]);
+  expect(db.prepare("SELECT * FROM roam_versions WHERE entity != 'status_reports' ORDER BY entity, row_key").all()).toEqual(before.versions);
+  expect(db.prepare("SELECT capture_enabled FROM roam_meta").pluck().get()).toBe(1);
+});
+
+it.each(["uncaptured owner edit", "lost version", "changed emitted body", "lost emitted row"])("holds a retry or continuation after %s", change => {
+  const f = releaseSeedFixture();
+  releaseSeedRows(f.db, peakSeedText);
+  const args = f.requestAtCut(f.prepareEffect());
+  const first = sessionSeed.seedStore(f.db, args, f.guard);
+  if (first.status !== "progress") throw new Error(`Expected seed progress, got ${first.status}`);
+  switch (change) {
+    case "uncaptured owner edit": f.db.prepare("UPDATE status_reports SET report_json=replace(report_json,'Build','Other')").run(); break;
+    case "lost version": f.db.exec("DELETE FROM roam_versions WHERE entity='decisions'"); break;
+    case "changed emitted body": f.db.exec("UPDATE roam_changes SET body_json=replace(body_json,'Pick','Keep') WHERE entity='decisions'"); break;
+    case "lost emitted row": f.db.exec("DELETE FROM roam_changes WHERE entity='decisions'"); break;
+  }
+  const before = seedStoreState(f.db);
+  for (const step of [args, seedStep(args, 1, first.receiptDigest)]) {
+    expect(sessionSeed.seedStore(f.db, step, f.guard)).toMatchObject({ status: "held", code: "cut-changed" });
+    expect(seedStoreState(f.db)).toEqual(before);
+  }
+});
+
+it("re-emits first-home rows and a proved local deletion with fresh change IDs at the admitted epoch", () => {
+  const f = releaseSeedFixture(true);
+  const { db, guard } = f;
+  const prepared = f.prepareEffect();
+  const id = releaseHome.sessionId;
+  db.prepare("UPDATE roam_sessions SET epoch=1 WHERE session_id=?").run(id);
+  releaseSeedRows(db);
+  db.exec("DELETE FROM status_reports");
+  db.prepare("UPDATE roam_sessions SET epoch=? WHERE session_id=?").run(releaseHome.homeEpoch, id);
+  const args = f.requestAtCut(prepared, "first-home");
+  const before = seedStoreState(db);
+  expect(sessionSeed.seedStore(db, args, guard)).toMatchObject({ status: "complete",
+    boundary: { family: "status_pull_requests", through: pr.key, committedRows: 3 } });
+  expect(db.prepare("SELECT entity, row_key, op, writer_epoch, body_json IS NULL AS absent FROM roam_changes WHERE seq>? ORDER BY seq").all(args.request.seedCut.through))
+    .toEqual([
+      { entity: "decisions", row_key: `${id}/1`, op: "put", writer_epoch: 7, absent: 0 },
+      { entity: "status_reports", row_key: `${id}/2`, op: "delete", writer_epoch: 7, absent: 1 },
+      { entity: "status_pull_requests", row_key: `${id}/${pr.key}`, op: "put", writer_epoch: 7, absent: 0 },
+    ]);
+  const after = seedStoreState(db);
+  expect(after.changes.slice(0, before.changes.length)).toEqual(before.changes);
+  expect(new Set(db.prepare("SELECT change_id FROM roam_changes").pluck().all()).size).toBe(after.changes.length);
+  expect(after.rows).toEqual(before.rows);
+  expect(after.cursors).toEqual(before.cursors);
+  expect(db.prepare("SELECT deleted FROM roam_versions WHERE entity='status_reports'").pluck().get()).toBe(1);
+  const sameEpoch = signSeed({ ...args, releaseId: "00000000-0000-4000-8000-000000000005" });
+  expect(sessionSeed.seedStore(db, sameEpoch, guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  expect(seedStoreState(db)).toEqual(after);
+});
+
+it("returns an empty completion without a ledger effect and will not restart it under another work ID", () => {
+  const f = releaseSeedFixture();
+  const args = f.requestAtCut(f.prepareEffect());
+  const before = seedStoreState(f.db);
+  const result = sessionSeed.seedStore(f.db, args, f.guard);
+  expect(result).toMatchObject({ status: "complete", boundary: null });
+  expect(sessionSeed.seedStore(f.db, args, f.guard)).toEqual(result);
+  const differentWork = signSeed({ ...args, request: { ...args.request,
+    step: { ...args.request.step, workId: "00000000-0000-4000-8000-000000000035" } } });
+  expect(sessionSeed.seedStore(f.db, differentWork, f.guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  const after = seedStoreState(f.db);
+  expect(after.changes).toEqual(before.changes);
+  expect(after.versions).toEqual(before.versions);
+  expect(after.meta).toEqual(before.meta);
+  expect(after.receipts).toHaveLength(2);
 });
 
 it("keeps keys immutable and fences local puts, updates, and deletes with the optional group installed", () => {

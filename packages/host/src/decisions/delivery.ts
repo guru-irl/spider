@@ -4,7 +4,7 @@ import { sessionIdOf } from "../session-context";
 import { backgroundWarning } from "../warnings/index.js";
 import { answerText } from "./actions";
 import { hasDecisionUi, type DecisionSession } from "./session";
-import { DECISION_MESSAGE_TYPE, readDecisionReceipts, type DecisionReceipt } from "./store";
+import { DECISION_MESSAGE_TYPE, DecisionHistoryError, readDecisionReceipts, type DecisionReceipt } from "./store";
 import type { AnsweredDecision, DecisionAnswer, DecisionId } from "./types";
 
 export { DECISION_MESSAGE_TYPE } from "./store";
@@ -62,6 +62,10 @@ export function installDecisionDelivery(
     if (!current(state)) return;
     backgroundWarning(state.session.ctx, message, "decisions");
   }
+  function readFailure(state: Activation, error: unknown): void {
+    const advice = error instanceof DecisionHistoryError ? error.message : "Run /doctor.";
+    notifyFailure(state, `Could not read saved decision answers. ${advice}`);
+  }
   function fail(state: Activation, decision: AnsweredDecision): void {
     state.attempt = { kind: "failed", decision };
     notifyFailure(state, `Answer ${decision.id} was saved but not delivered. Spider can try again when you reopen the session.`);
@@ -99,7 +103,7 @@ export function installDecisionDelivery(
           blocked = true;
           if (!state.warnedConflicts.has(key)) {
             state.warnedConflicts.add(key);
-            notifyFailure(state, `Answer ${decision.id}: The delivery receipt conflicts with the saved answer. Delivery is on hold. Run /doctor.`);
+            notifyFailure(state, `Answer ${decision.id}: The delivery receipt conflicts with the saved answer. Delivery is on hold. Keep this session's history and ask for help resolving the conflict.`);
           }
           break;
         case undefined:
@@ -130,7 +134,7 @@ export function installDecisionDelivery(
     state.manualCompactionFinishing = false;
     let head: AnsweredDecision | undefined;
     try { head = reconcile(state); }
-    catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+    catch (error) { readFailure(state, error); return; }
     if (!head) return;
     send(state, head, running ? state.run : "triggeredTurn");
   }
@@ -160,7 +164,7 @@ export function installDecisionDelivery(
     if (state.attempt?.kind === "sending") {
       let head: AnsweredDecision | undefined;
       try { head = reconcile(state); }
-      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      catch (error) { readFailure(state, error); return; }
       // A live context hook can queue a steer before Pi polls for it again.
       // Deferring that send lets the run settle and can start an extra turn.
       if (!state.attempt && head && !settled && ctx.signal?.aborted === false) {
@@ -183,7 +187,7 @@ export function installDecisionDelivery(
       const state = activation = { session, run: 0, warnedConflicts: new Set<string>() };
       // Even a headless activation can acknowledge messages already in the transcript.
       try { if (reconcile(state)) wake(); }
-      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); }
+      catch (error) { readFailure(state, error); }
     }),
     pi.on("session_shutdown", reset),
     pi.on("before_agent_start", (event, ctx) => {
@@ -194,7 +198,7 @@ export function installDecisionDelivery(
       if (attempt?.kind === "nextPrompt" && event.messageType === "user") {
         let head: AnsweredDecision | undefined;
         try { head = reconcile(state); }
-        catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+        catch (error) { readFailure(state, error); return; }
         if (state.attempt !== attempt || !head || receiptKey(head) !== receiptKey(attempt.decision)) return;
         // Return a message for this run only. A failed preflight cannot leave a
         // second copy in Pi's nextTurn queue for the next recovery to race with.
@@ -217,7 +221,7 @@ export function installDecisionDelivery(
       // No settle after a failed preflight. Reconcile before releasing the
       // stale attempt, and never release a trigger Pi hasn't started yet.
       try { reconcile(state); }
-      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      catch (error) { readFailure(state, error); return; }
       state.attempt = undefined;
       wake();
     }),
@@ -229,7 +233,7 @@ export function installDecisionDelivery(
       if (!state) return;
       try {
         if (!reconcile(state)) return;
-      } catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      } catch (error) { readFailure(state, error); return; }
       state.manualCompactionFinishing = event.reason === "manual";
       wake();
     }),

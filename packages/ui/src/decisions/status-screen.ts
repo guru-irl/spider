@@ -3,7 +3,7 @@ import {
   type Component, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { ReaderPane } from "../components/reader.js";
-import type { DecisionId } from "./decision-screen.js";
+import { escapePaneText, type DecisionId } from "./decision-screen.js";
 import { renderDecisionFrame, type DecisionFramePorts } from "./screen-frame.js";
 import { renderStatusPullRequest, type StatusPullRequest } from "./status-pull-request.js";
 
@@ -150,7 +150,7 @@ export class StatusScreen implements Component {
       if (bullets.length === 0) return;
       rows.push("", theme.fg("muted", title));
       const seen = new Set(previous);
-      for (const text of bullets) write(marked(theme.fg("text", text), !seen.has(text)), theme.fg("dim", `  ${bullet}`));
+      for (const text of bullets) write(marked(theme.fg("text", escapePaneText(text)), !seen.has(text)), theme.fg("dim", `  ${bullet}`));
     };
     const renderPullRequests = () => {
       if (!this.pullRequests.length) return;
@@ -164,7 +164,7 @@ export class StatusScreen implements Component {
       for (const row of this.waiting) {
         const wasSeen = previousView?.waiting.some(old => old.id === row.id && old.title === row.title);
         const first = rows.length;
-        const lines = write(marked(theme.fg("accent", row.title), !wasSeen), row.id === this.selected ? theme.fg("accent", "  ▸ ") : "    ");
+        const lines = write(marked(theme.fg("accent", escapePaneText(row.title)), !wasSeen), row.id === this.selected ? theme.fg("accent", "  ▸ ") : "    ");
         for (const [offset, line] of lines.entries()) this.hits.push({ id: row.id, row: first + offset, width: visibleWidth(line) });
       }
     };
@@ -178,9 +178,9 @@ export class StatusScreen implements Component {
       const current = sessionId === currentSessionId;
       const previous = this.previousReports.get(sessionId);
       if (!current) {
-        write(theme.fg("muted", sessionName) + theme.fg("dim", ` · ${statusAge(createdAt, now).label}`));
+        write(theme.fg("muted", escapePaneText(sessionName)) + theme.fg("dim", ` · ${statusAge(createdAt, now).label}`));
       }
-      write(marked(theme.bold(theme.fg("text", report.headline)), report.headline !== previous?.headline));
+      write(marked(theme.bold(theme.fg("text", escapePaneText(report.headline))), report.headline !== previous?.headline));
       if (current) renderPullRequests();
       section("Done", report.done, previous?.done, "✓ ");
       section("Now", report.now, previous?.now);
@@ -194,8 +194,8 @@ export class StatusScreen implements Component {
   render(width: number): string[] {
     this.viewport = undefined;
     const current = this.reports.find(row => row.sessionId === this.ports.currentSessionId);
-    const name = stripTerminalSequences(current?.sessionName || this.ports.sessionName)
-      .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim() || "Untitled session";
+    const name = escapePaneText(stripTerminalSequences(current?.sessionName || this.ports.sessionName)
+      .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ")).trim() || "Untitled session";
     const age = current ? ` · updated ${statusAge(current.createdAt, this.ports.now()).label}` : "";
     const keys = this.waiting.length ? { afterClose: [["↑↓", "focus"], ["Enter", "open decision"]] as const } : {};
     return renderDecisionFrame(width, this.ports, "Status", name + age, keys, ({ top, height, margin }) => {

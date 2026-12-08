@@ -88,7 +88,11 @@ export function resolveDecisionProject(cwd: string, sessionId: string, mode: "re
 function openSessionStore(cwd: string, sessionId: string, history: DecisionReceiptHistory): OwnedStore {
   const project = resolveDecisionProject(cwd, sessionId);
   const db = openProject(project.projectKey);
-  return { store: openDecisionStore(db, sessionId, history), close: () => db.close() };
+  try { return { store: openDecisionStore(db, sessionId, history), close: () => db.close() }; }
+  catch (error) {
+    try { db.close(); } catch { /* Preserve the store-open error. */ }
+    throw error;
+  }
 }
 
 export function registerDecisionSessions(

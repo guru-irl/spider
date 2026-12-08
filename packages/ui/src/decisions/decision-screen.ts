@@ -52,6 +52,15 @@ const fit = (text: string, width: number) => truncateToWidth(text, width, "…",
 const wrap = (text: string, width: number) => wrapTextWithAnsi(text.replace(/\r\n?/g, "\n").replaceAll("\t", "    "), Math.max(1, width));
 const numberOf = (id: DecisionId): number => Number(id.slice(1));
 
+/** Keep historical text readable without letting invisible controls shape the pane. */
+export function escapePaneText(text: string, multiline = false): string {
+  return text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, char => {
+    if (multiline && (char === "\n" || char === "\r" || char === "\t")) return char;
+    const point = char.codePointAt(0)!;
+    return point <= 0xffff ? `\\u${point.toString(16).padStart(4, "0")}` : `\\u{${point.toString(16)}}`;
+  });
+}
+
 export function renderDecisionPreview(text: string, width: number, theme: MarkdownTheme): string[] {
   // Pi emits one line for each codeBlockBorder result. Tag and remove just
   // those lines; a blank line or literal fence in the code is still content.
@@ -309,13 +318,13 @@ export class DecisionScreen implements Component {
     this.detailHits = [];
     const { theme } = this.ports;
     const color = (role: string, text: string) => theme.fg(role, text);
-    if (this.detail?.kind === "withdrawal") return [theme.bold("Decision withdrawn"), "", ...wrap(this.detail.reason, width), "", color("muted", "Enter to continue")];
+    if (this.detail?.kind === "withdrawal") return [theme.bold("Decision withdrawn"), "", ...wrap(escapePaneText(this.detail.reason, true), width), "", color("muted", "Enter to continue")];
     const row = this.active;
     if (!row) return [color("muted", "No open decisions.")];
     const draft = this.ports.drafts.get(row.id);
     const message = this.error ?? (draft?.review ? REVIEW : undefined);
-    const lines = [theme.bold(color("text", row.title)), "", color("muted", "Why"), ...wrap(color("text", row.why), width), "", ...wrap(theme.bold(color("text", row.question)), width), ""];
-    if (message) lines.unshift(...wrap(color("warning", message), width), "");
+    const lines = [theme.bold(color("text", escapePaneText(row.title))), "", color("muted", "Why"), ...wrap(color("text", escapePaneText(row.why, true)), width), "", ...wrap(theme.bold(color("text", escapePaneText(row.question, true))), width), ""];
+    if (message) lines.unshift(...wrap(color("warning", escapePaneText(message, true)), width), "");
     const start = lines.length;
     const preview = row.options[this.option]?.preview;
     const side = this.wide && preview ? Math.floor(width * 0.62) : width;
@@ -326,18 +335,18 @@ export class DecisionScreen implements Component {
       const recommendation = row.recommended?.label === option.label ? row.recommended : undefined;
       const cursor = focused ? color("accent", "▸ ") : "  ";
       const bullet = row.multiSelect ? `${checked ? "[x]" : "[ ]"} ${index + 1}. ` : `${index + 1}. `;
-      const label = color(focused || checked ? "text" : "muted", option.label);
+      const label = color(focused || checked ? "text" : "muted", escapePaneText(option.label));
       const prefix = 2 + visibleWidth(bullet);
       const indent = " ".repeat(Math.min(prefix, Math.max(0, side - 1)));
       const [first, ...rest] = wrap(label + (recommendation ? color("accent", "  recommended") : ""), side - prefix);
       const firstRow = options.length;
       options.push(cursor + color(checked ? "accent" : "dim", bullet) + first, ...rest.map(text => indent + text));
-      options.push(...wrap(color("muted", option.effect), side - prefix).map(text => indent + text));
-      if (recommendation) options.push(...wrap(color("dim", recommendation.reason), side - prefix).map(text => indent + text));
+      options.push(...wrap(color("muted", escapePaneText(option.effect, true)), side - prefix).map(text => indent + text));
+      if (recommendation) options.push(...wrap(color("dim", escapePaneText(recommendation.reason, true)), side - prefix).map(text => indent + text));
       this.detailHits.push({ x: 0, width: side, first: start + firstRow, end: start + options.length, choice: { kind: "option", index } });
       options.push("");
     });
-    const previewRows = (columns: number): string[] => preview && columns >= 4 ? [color("muted", "Preview"), "", ...this.ports.renderMarkdown(preview, columns)] : [];
+    const previewRows = (columns: number): string[] => preview && columns >= 4 ? [color("muted", "Preview"), "", ...this.ports.renderMarkdown(escapePaneText(preview, true), columns)] : [];
     if (side < width) {
       const gap = 3;
       const previewWidth = width - side - gap;
@@ -352,7 +361,7 @@ export class DecisionScreen implements Component {
       input.focused = active;
       const prefix = (active || (field === "custom" && this.option === row.options.length && this.editor !== "note")) ? color("accent", "▸ ") : "  ";
       const first = lines.length;
-      const text = active && width > 2 ? input.render(width - 2) : wrap(color("muted", fallback), width - 2);
+      const text = active && width > 2 ? input.render(width - 2) : wrap(color("muted", escapePaneText(fallback, true)), width - 2);
       lines.push(...text.map((line, index) => (index ? "  " : prefix) + line));
       this.detailHits.push({ x: 0, width, first, end: lines.length, choice: { kind: field } });
     };
@@ -362,7 +371,7 @@ export class DecisionScreen implements Component {
       editorRow("note", draft?.note ?? "");
     }
     if (side === width && preview && width >= 4) {
-      lines.push("", color("muted", "Preview"), ...this.ports.renderMarkdown(preview, width));
+      lines.push("", color("muted", "Preview"), ...this.ports.renderMarkdown(escapePaneText(preview, true), width));
     }
     return lines;
   }
@@ -373,7 +382,7 @@ export class DecisionScreen implements Component {
     const keys: [string, string][] = [["Tab", "decision"], ["↑↓", "option"]];
     if (this.active?.multiSelect) keys.push(["Space", "toggle"]);
     keys.push(["Enter", "answer"], [this.editor === "custom" ? "Alt+n" : "n", "note"]);
-    const context = [this.ports.projectPath, this.ports.sessionName].filter(Boolean).join(" · ");
+    const context = [this.ports.projectPath, this.ports.sessionName].filter(Boolean).map(text => escapePaneText(text)).join(" · ");
     return renderDecisionFrame(width, this.ports, "Decisions", `${this.rows.length} open`, { beforeClose: keys }, rect => this.renderBody(width, rect), context);
   }
 
@@ -381,7 +390,7 @@ export class DecisionScreen implements Component {
     const { theme } = this.ports;
     const rows: string[] = [];
     const rail = width >= 72 ? Math.max(28, Math.floor(width * 0.26)) : width >= 50 ? Math.floor(width / 3) : 0;
-    if (!rail && bodyHeight >= 3 && this.active) rows.push(fit(theme.fg("accent", `▸ ${this.active.title}  ·  Tab decisions`), width));
+    if (!rail && bodyHeight >= 3 && this.active) rows.push(fit(theme.fg("accent", `▸ ${escapePaneText(this.active.title)}  ·  Tab decisions`), width));
     const x = rail + margin;
     const paneWidth = width - x;
     this.viewport = { x, y: top + rows.length, width: paneWidth, height: bodyHeight - rows.length };
@@ -408,7 +417,7 @@ export class DecisionScreen implements Component {
         const marker = !selected && item.revision > Math.max(item.seenRevision, this.viewed.get(item.id) ?? 0)
           ? theme.fg("accent", item.revision === 1 ? "  new" : "  updated") : "";
         const labelWidth = Math.max(1, rail - margin - 3 - visibleWidth(marker));
-        const label = truncateToWidth(theme.fg(selected ? "text" : "muted", item.title), labelWidth, "…");
+        const label = truncateToWidth(theme.fg(selected ? "text" : "muted", escapePaneText(item.title)), labelWidth, "…");
         left = " ".repeat(margin) + (selected ? theme.fg("accent", "▸ ") + theme.bold(label) : `  ${label}`) + marker;
         this.listHits.push({ id: item.id, y: this.viewport.y + i, x: margin, width: visibleWidth(left) - margin });
       }

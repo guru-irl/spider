@@ -322,7 +322,7 @@ describe("registered decision actions", () => {
     h.commands.get("decisions")!();
     const overlay = view.overlay;
     if (!overlay) throw new Error("Decision pane did not open");
-    vi.spyOn(h.ctx.sessionManager, "getEntries").mockImplementation(() => { throw new Error("Fixture history unavailable"); });
+    const unreadable = vi.spyOn(h.ctx.sessionManager, "getEntries").mockImplementation(() => { throw new Error("Fixture history unavailable"); });
     try {
       overlay.handleInput("1");
       overlay.handleInput("\r");
@@ -336,7 +336,7 @@ describe("registered decision actions", () => {
         expect(message).not.toContain("/doctor");
       }
       expect(openProjectStore(h.manager).list()).toMatchObject([{ id: "D1", state: "open" }]);
-    } finally { overlay.handleInput("\x1b"); }
+    } finally { unreadable.mockRestore(); overlay.handleInput("\x1b"); }
   });
 
   it("returns input errors for oversized and hidden-format tool writes", async () => {

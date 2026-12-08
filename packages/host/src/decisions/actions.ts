@@ -4,8 +4,8 @@ import type { SpiderArgs } from "../dispatch";
 import { processToolContent } from "../routing/safety";
 import type { StatusPullRequest } from "@spider/ui";
 import { PR_INPUT_HELP, parsePullRequest, pullRequestLabel, pullRequestView } from "./pull-requests";
-import { DECISION_FIELD_NAMES, DecisionDatabaseError, DecisionInputError, decisionText, validateDecisionFields, type DecisionStore } from "./store";
-import type { AnsweredDecision, Decision, DecisionAnswer, DecisionId, DecisionPatch, OpenDecision, StatusReport, StoredStatus, WithdrawnDecision } from "./types";
+import { DECISION_FIELD_NAMES, DecisionDatabaseError, DecisionInputError, decisionText, type DecisionStore } from "./store";
+import type { AnsweredDecision, Decision, DecisionAnswer, DecisionId, DecisionPatch, OpenDecision, StoredStatus, WithdrawnDecision } from "./types";
 
 export type DecisionChange =
   | { kind: "posted" | "updated"; decision: OpenDecision }
@@ -68,13 +68,6 @@ function decisionId(id: unknown): DecisionId {
     throw new DecisionInputError("id", "Use a decision ID such as D1 from ask list.");
   }
   return id as DecisionId;
-}
-
-function statusBullets(value: unknown, field: string, requiredItem: boolean): string[] {
-  if (!Array.isArray(value) || (requiredItem && value.length === 0)) {
-    throw new DecisionInputError(field, requiredItem ? "Provide an array with at least one bullet." : "Provide an array of bullets, or [].");
-  }
-  return value.map((item, index) => decisionText(item, `${field}[${index}]`, { singleLine: true }));
 }
 
 const modelTitle = (title: string) => stripTerminalSequences(truncateToWidth(title, 120, "…"));
@@ -166,10 +159,9 @@ export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess):
         const details = pullRequests.length ? { ...status, pullRequests } : status;
         return { details, text: statusText(status, pullRequests) };
       }
-      const report: StatusReport = {
-        headline: decisionText(args.headline, "headline", { singleLine: true }),
-        done: statusBullets(args.done, "done", false), now: statusBullets(args.now, "now", true), next: statusBullets(args.next, "next", true),
-        ...(args.risks === undefined ? {} : { risks: statusBullets(args.risks, "risks", false) }),
+      const report = {
+        headline: args.headline, done: args.done, now: args.now, next: args.next,
+        ...(args.risks === undefined ? {} : { risks: args.risks }),
       };
       const status = store.setStatus(report);
       onChange({ kind: "status", status });
@@ -179,7 +171,7 @@ export function executeDecisionAction(args: SpiderArgs, access: DecisionAccess):
       case "list": return listDecisions(store);
       case "post": {
         if (!canPost) return { error: DECISION_NO_UI };
-        const decision = store.post(validateDecisionFields(decisionFieldsOf(args)));
+        const decision = store.post(decisionFieldsOf(args));
         onChange({ kind: "posted", decision });
         return { text: `Posted ${decision.id}: ${decision.title}`, details: openReceipt(decision) };
       }

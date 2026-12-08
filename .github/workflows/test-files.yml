@@ -38,6 +38,12 @@ jobs:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
         run: bash scripts/ci/test-files-inputs.sh
+      - name: Set up Node 22.23.4 for the shipped bootstrap
+        id: legacy-bootstrap-node
+        if: contains(inputs.files, 'packages/roam/src/__tests__/provision-legacy-inventory.test.ts')
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.23.4'
       - uses: actions/setup-node@v4
         if: steps.inputs.outputs.root == 'true'
         with:
@@ -70,6 +76,7 @@ jobs:
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
+          SPIDER_TEST_LEGACY_BOOTSTRAP_NODE: ${{ steps.legacy-bootstrap-node.conclusion == 'success' && format('{0}/node/22.23.4/arm64/bin/node', runner.tool_cache) || '' }}
         run: |
           set -f
           root_files=()

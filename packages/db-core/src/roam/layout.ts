@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import type { Db } from "../db";
 import { isSessionRowEntity, SESSION_ROW_ENTITIES, SESSION_ROW_KEYS, sessionRowKeyIndex } from "../session-row-keys";
 import { DESCRIPTORS } from "./descriptors";
 import { GENERATED_SESSION_ROW_TRIGGERS, GENERATED_TRIGGERS, type GeneratedTrigger } from "./generated";
-import { isRoamUuid, storeScope } from "./codec";
+import { assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, parseRoamJson, storeScope } from "./codec";
 import { FENCE_MACHINE, FENCE_STREAM } from "./apply";
-import type { MachineId, Scope, StoreKey } from "./types";
+import type { BatchHeader, Json, MachineId, Scope, StoreKey } from "./types";
 
 const COMMON_COLUMNS: Record<string, readonly string[]> = {
   roam_meta: ["id", "machine_id", "stream_id", "store_key", "hlc_ms", "hlc_count", "capture_enabled", "importing", "roamable", "problem"],
@@ -69,6 +71,12 @@ interface Index { name: string; unique: number; partial: number }
 interface IndexColumn { name: string | null; coll: string; desc: number }
 interface Trigger { name: string; sql: string; tbl_name: string }
 
+function namedSchemaObject(db: Db, name: string): { name: string; sql: string | null } | undefined {
+  return db.prepare(`SELECT name, sql FROM main.sqlite_schema
+    WHERE name = ? COLLATE NOCASE AND type IN ('index', 'table', 'view')`).get(name) as
+    { name: string; sql: string | null } | undefined;
+}
+
 function columns(db: Db, table: string, required: readonly string[]): void {
   const pragma = isSessionRowEntity(table) ? "table_xinfo" : "table_info";
   const actual = db.prepare(`PRAGMA ${pragma}(${table})`).all() as Array<{ name: string; pk: number }>;
@@ -120,11 +128,29 @@ function triggerSql(trigger: GeneratedTrigger): readonly [string, string] {
 }
 const OPTIONAL_SESSION_ROW_SQL = new Map(GENERATED_SESSION_ROW_TRIGGERS.map(triggerSql));
 
+function sessionRowTriggers(db: Db): [string, string][] {
+  return db.prepare(`SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger'
+    AND tbl_name IN (${SESSION_ROW_ENTITIES.map(() => "?").join(", ")}) ORDER BY name`).raw().all(...SESSION_ROW_ENTITIES) as [string, string][];
+}
+
+function exactSessionRowGroup(triggers: readonly [string, string][]): boolean {
+  return triggers.length === OPTIONAL_SESSION_ROW_SQL.size && triggers.every(([name, sql]) => OPTIONAL_SESSION_ROW_SQL.get(name) === sql);
+}
+
 /** The exact installed group is the activation marker, not a separate flag. */
 export function sessionRowsActive(db: Db): boolean {
-  const actual = db.prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger'
-    AND tbl_name IN (${SESSION_ROW_ENTITIES.map(() => "?").join(", ")})`).all(...SESSION_ROW_ENTITIES) as Trigger[];
-  return actual.length === OPTIONAL_SESSION_ROW_SQL.size && actual.every(trigger => OPTIONAL_SESSION_ROW_SQL.get(trigger.name) === trigger.sql);
+  return exactSessionRowGroup(sessionRowTriggers(db));
+}
+
+export const LEGACY_STARTUP_ENTITIES = ["sessions", "runs", "todos"] as const;
+function startupDefinition(name: string, entities: readonly string[]) {
+  const predicate = `entity IN ('${entities.join("', '")}')`;
+  return { name, predicate, definition: `${name} ON roam_changes(writer_session, seq) WHERE ${predicate}` };
+}
+const LEGACY_STARTUP_INDEX = startupDefinition("idx_roam_changes_startup_session", LEGACY_STARTUP_ENTITIES);
+const SESSION_ROWS_STARTUP_INDEX = startupDefinition("idx_roam_changes_startup_session_rows", [...LEGACY_STARTUP_ENTITIES, ...SESSION_ROW_ENTITIES]);
+export function startupIndex(optionalActive: boolean): { name: string; predicate: string; definition: string } {
+  return optionalActive ? SESSION_ROWS_STARTUP_INDEX : LEGACY_STARTUP_INDEX;
 }
 
 type LayoutStatus = { captureSafe: boolean; diagnostic: string | null };
@@ -167,16 +193,21 @@ export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): Layo
   const drift = new Set<string>();
   for (const [name, sql] of expected) if (found.get(name) !== sql) drift.add(name);
   for (const { name } of actual) if (!expected.has(name)) drift.add(name);
-  // Read-only inspections may precede the additive migration on an inactive store.
-  if (hasSessionRows && drift.size === 0) {
+  // An inactive pre-O store can still be inspected before the additive migration.
+  let missingKeyIndex: string | undefined;
+  if (scope === "worktree" && drift.size === 0) {
     for (const entity of SESSION_ROW_ENTITIES) {
       const descriptor = DESCRIPTORS[entity];
-      columns(db, entity, [...descriptor.columns, ...SESSION_ROW_LOCAL_COLUMNS[entity]]);
-      requireIndex(db, entity, sessionRowKeyIndex(entity), [descriptor.key]);
+      if (hasSessionRows) columns(db, entity, [...descriptor.columns, ...SESSION_ROW_LOCAL_COLUMNS[entity]]);
+      const name = sessionRowKeyIndex(entity);
+      if (!indexPresent(db, entity, name, [descriptor.key])) {
+        if (namedSchemaObject(db, name)) throw new Error(`Invalid core index ${name}`);
+        missingKeyIndex ??= name;
+      }
     }
   }
   let diagnostic = meta.problem;
-  let needsWrite = false;
+  let needsWrite = missingKeyIndex !== undefined;
   if (drift.size > 0) {
     const problem = `${TRIGGER_DRIFT}: ${[...drift].sort().join(", ")}`;
     if (!diagnostic?.includes(problem)) diagnostic = diagnostic ? `${diagnostic}; ${problem}` : problem;
@@ -204,8 +235,233 @@ export function validateRoamLayout(db: Db, scope: Scope, mode?: "inspect"): Layo
     if (mode !== "inspect" && db.prepare("UPDATE roam_meta SET problem = NULL WHERE id = 1 AND capture_enabled = 0 AND problem = ?")
       .run(PRE_V0_HOME_DRIFT).changes !== 1) throw new Error("The roaming diagnostic changed before recovery");
   }
+  // A missing active key index blocks use until migration repairs it. It is not
+  // trigger drift, so do not persist a diagnostic or change the capture flag.
+  if (hasSessionRows && missingKeyIndex) diagnostic ??= `Missing core index ${missingKeyIndex}`;
   const status = { captureSafe: meta.roamable === 1 && !diagnostic, diagnostic };
   return mode === "inspect" ? { ...status, needsWrite, triggerDrift: [...drift].sort() } : status;
+}
+
+type PrepareTarget = { machineId: MachineId; storeKey: Exclude<StoreKey, "global">; streamId: string };
+type PreparePin = PrepareTarget & { instanceDigest: string };
+type PrepareStep = { workId: string; index: number; previousReceiptDigest: string | null };
+
+/** The release adapter validates the request, then supplies the fenced linked store and guard. */
+export type PrepareStoreRequest = {
+  version: 1;
+  hubMachineId: MachineId;
+  manifestDigest: string;
+  releaseId: string;
+  target: PreparePin;
+  request: { action: "prepare-store"; phase: "apply" | "admit"; activationDigest: string; step: PrepareStep };
+  requestDigest: string;
+};
+
+type PrepareBase = { version: 1; action: "prepare-store"; releaseId: string; requestDigest: string };
+type PreparedLayout = {
+  layoutDigest: string; optionalGroupDigest: string; legacyStartupIndexDigest: string; sessionRowsStartupIndexDigest: string;
+};
+type PrepareHoldCode = "authority-stale" | "store-changed" | "step-conflict" | "layout-drift" | "nonportable-row" | "limit-exceeded" | "busy" | "resource-hold";
+export type PrepareStoreResult = PrepareBase & (
+  | { status: "complete"; target: PreparePin; workId: string; index: 0; previousReceiptDigest: null; proof: PreparedLayout; receiptDigest: string }
+  | { status: "held"; target: PrepareTarget; code: PrepareHoldCode; lastReceiptDigest: null; feed: null }
+);
+
+class PrepareHold extends Error {
+  readonly code: PrepareHoldCode;
+  constructor(code: PrepareHoldCode) {
+    super(code);
+    this.code = code;
+  }
+}
+
+function sqliteBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"));
+}
+
+const PREPARE_AUDIT_ROWS = 65_536;
+const PREPARE_AUDIT_BYTES = 128 * 1024 * 1024;
+const PREPARE_DEADLINE_MS = 30_000;
+
+function auditSessionRows(db: Db, target: PrepareTarget, checkDeadline: () => void): void {
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  let rows = 0, bytes = 0;
+  // Reserve normal singleton batch framing at the widest safe seq and clock.
+  // The sync caller uses a UUID batch ID and capture uses a 32-hex change ID.
+  const max = Number.MAX_SAFE_INTEGER;
+  const header: BatchHeader = { protocol: 1, schema: 14, batchId: target.streamId, senderMachine: target.machineId,
+    senderStream: target.streamId, storeKey: target.storeKey, after: max - 1, through: max, count: 1 };
+  const headerBytes = Buffer.byteLength(JSON.stringify(header)) + 1;
+  for (const entity of SESSION_ROW_ENTITIES) {
+    const { columns, key } = DESCRIPTORS[entity];
+    const fields = columns.filter(column => column !== key);
+    const size = (column: string) => `coalesce(octet_length(${column}), 0)`;
+    // Check bytes via SQLite before reading text or building the JSON projection.
+    // The virtual key repeats two fields already on the row, separated by '/'.
+    const rawBytes = [...fields, "session_id", SESSION_ROW_KEYS[entity]].map(size).join(" + ");
+    const blob = fields.map(column => `typeof(${column}) = 'blob'`).join(" OR ");
+    const scan = db.prepare(`SELECT rowid, ${rawBytes} + 1 AS bytes, (${blob}) AS has_blob
+      FROM main.${entity} LIMIT ?`).safeIntegers();
+    const projection = columns.map(column => `'${column}', ${column}`).join(", ");
+    const readBody = db.prepare(`SELECT CAST(json_object(${projection}) AS BLOB) FROM main.${entity} WHERE rowid = ?`).pluck();
+    for (const row of scan.iterate(PREPARE_AUDIT_ROWS - rows + 1) as IterableIterator<{ rowid: bigint; bytes: bigint; has_blob: bigint }>) {
+      checkDeadline();
+      if (++rows > PREPARE_AUDIT_ROWS || row.bytes > HARD_BATCH_BYTES || row.bytes > PREPARE_AUDIT_BYTES - bytes) {
+        throw new PrepareHold("limit-exceeded");
+      }
+      if (row.has_blob) throw new PrepareHold("nonportable-row");
+      const payload = readBody.get(row.rowid) as Buffer;
+      bytes += payload.length;
+      if (bytes > PREPARE_AUDIT_BYTES || payload.length + headerBytes > HARD_BATCH_BYTES) throw new PrepareHold("limit-exceeded");
+      let record: unknown;
+      try {
+        const body = parseRoamJson(utf8.decode(payload)) as Record<string, unknown>;
+        record = { seq: max, entity, rowKey: body[key], changeId: "0".repeat(32), op: "put", body,
+          clock: { ms: max, count: max, machine: target.machineId, stream: target.streamId }, writerSession: body.session_id,
+          writerEpoch: max, schema: 14 };
+        assertRecordChange(record, target.storeKey);
+      } catch {
+        throw new PrepareHold("nonportable-row");
+      }
+      if (headerBytes + Buffer.byteLength(JSON.stringify(record)) + 1 > HARD_BATCH_BYTES) throw new PrepareHold("limit-exceeded");
+    }
+  }
+}
+
+function checkPrepareStore(db: Db, target: PrepareTarget): void {
+  try {
+    const layout = validateRoamLayout(db, "worktree", "inspect");
+    if (!layout.captureSafe || layout.needsWrite) throw new PrepareHold("layout-drift");
+    if (!sessionRowsActive(db)) {
+      for (const entity of SESSION_ROW_ENTITIES) columns(db, entity, [...DESCRIPTORS[entity].columns, ...SESSION_ROW_LOCAL_COLUMNS[entity]]);
+    }
+  } catch (error) {
+    if (sqliteBusy(error)) throw error;
+    throw new PrepareHold("layout-drift");
+  }
+  const meta = db.prepare("SELECT machine_id, store_key, stream_id, importing FROM main.roam_meta WHERE id = 1").get() as Meta;
+  if (meta.machine_id !== target.machineId || meta.store_key !== target.storeKey || meta.stream_id !== target.streamId || meta.importing !== 0 ||
+      db.prepare("SELECT 1 FROM main.roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM)) {
+    throw new PrepareHold("store-changed");
+  }
+}
+
+function checkStartupIndex(db: Db, index: ReturnType<typeof startupIndex>): string | null {
+  const actual = namedSchemaObject(db, index.name);
+  if (!actual) return null;
+  if (actual.name !== index.name || actual.sql !== `CREATE INDEX ${index.definition}`) throw new PrepareHold("layout-drift");
+  return actual.sql;
+}
+
+// B2 validates wire types; the values hashed here are fixed DTOs and checked
+// SQLite definitions. Do not feed legacy text through this release encoder.
+function releaseJson(value: Json): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(releaseJson).join(",")}]`;
+  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${releaseJson(value[key])}`).join(",")}}`;
+}
+
+function releaseDigest(domain: "index" | "triggers" | "layout" | "receipt", value: Json): string {
+  return createHash("sha256").update(`spider/roam/release-p/v1/${domain}\n${releaseJson(value)}`).digest("hex");
+}
+
+function readPreparedLayout(db: Db): PreparedLayout {
+  const legacy = checkStartupIndex(db, LEGACY_STARTUP_INDEX);
+  const sessionRows = checkStartupIndex(db, SESSION_ROWS_STARTUP_INDEX);
+  const triggers = sessionRowTriggers(db);
+  if (!legacy || !sessionRows || !exactSessionRowGroup(triggers)) throw new PrepareHold("layout-drift");
+  const projection = { optionalGroupDigest: releaseDigest("triggers", triggers),
+    legacyStartupIndexDigest: releaseDigest("index", legacy), sessionRowsStartupIndexDigest: releaseDigest("index", sessionRows) };
+  return { layoutDigest: releaseDigest("layout", projection), ...projection };
+}
+
+const SESSION_ROW_RECEIPTS = "roam_session_row_receipts_v1";
+const CREATE_SESSION_ROW_RECEIPTS = `CREATE TABLE ${SESSION_ROW_RECEIPTS} (
+  release_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  work_id TEXT NOT NULL,
+  step_index INTEGER NOT NULL,
+  request_digest TEXT NOT NULL,
+  receipt_digest TEXT NOT NULL UNIQUE,
+  binding_json TEXT NOT NULL,
+  receipt_json TEXT NOT NULL,
+  PRIMARY KEY (release_id, action, work_id, step_index)
+) STRICT, WITHOUT ROWID`;
+type StoredPrepare = { request_digest: string; receipt_digest: string; binding_json: string; receipt_json: string };
+
+/** Prepare one already-admitted worktree. The caller keeps traffic fenced. */
+export function prepareStore(db: Db, args: PrepareStoreRequest, guard: () => void): PrepareStoreResult {
+  const { target, request: { phase, activationDigest, step }, releaseId, requestDigest, hubMachineId, manifestDigest } = args;
+  const { instanceDigest: _instance, ...store } = target;
+  const base = { version: 1, action: "prepare-store", releaseId, requestDigest } as const;
+  const held = (code: PrepareHoldCode): PrepareStoreResult =>
+    ({ ...base, status: "held", target: store, code, lastReceiptDigest: null, feed: null });
+  if (step.index !== 0 || step.previousReceiptDigest !== null) return held("step-conflict");
+  if (storeScope(store.storeKey) !== "worktree" || db.raw.name === ":memory:") return held("store-changed");
+  if (db.raw.readonly) return held("resource-hold");
+  // A savepoint is not a durable effect boundary.
+  if (db.raw.inTransaction) return held("busy");
+  const deadline = performance.now() + PREPARE_DEADLINE_MS;
+  const checkDeadline = () => { if (performance.now() >= deadline) throw new PrepareHold("resource-hold"); };
+  const recheck = () => {
+    checkDeadline();
+    try { guard(); } catch (error) {
+      if (sqliteBusy(error)) throw error;
+      throw new PrepareHold("authority-stale");
+    }
+  };
+  try {
+    return db.raw.transaction(() => {
+      recheck();
+      if (db.pragma("user_version") !== 14) throw new PrepareHold("layout-drift");
+      checkPrepareStore(db, store);
+      const active = sessionRowsActive(db);
+      const legacy = checkStartupIndex(db, LEGACY_STARTUP_INDEX);
+      const sessionRows = checkStartupIndex(db, SESSION_ROWS_STARTUP_INDEX);
+      const table = namedSchemaObject(db, SESSION_ROW_RECEIPTS);
+      if (table && table.sql !== CREATE_SESSION_ROW_RECEIPTS) throw new PrepareHold("layout-drift");
+      const key = [releaseId, base.action, step.workId, step.index] as const;
+      const read = () => db.prepare(`SELECT request_digest, receipt_digest, binding_json, receipt_json FROM main.${SESSION_ROW_RECEIPTS}
+        WHERE release_id=? AND action=? AND work_id=? AND step_index=?`).get(...key) as StoredPrepare | undefined;
+      const saved = table ? read() : undefined;
+      const binding = releaseJson({ target, phase, activationDigest, hubMachineId, manifestDigest });
+      if (saved && (saved.request_digest !== requestDigest || saved.binding_json !== binding)) throw new PrepareHold("step-conflict");
+      if (active !== Boolean(saved)) throw new PrepareHold("layout-drift");
+      if (!saved) {
+        // An absent group with prior prepare records needs reconciliation. Do
+        // not silently prepare a store where an earlier effect has gone missing.
+        if (table && db.prepare(`SELECT 1 FROM main.${SESSION_ROW_RECEIPTS} LIMIT 1`).get()) throw new PrepareHold("layout-drift");
+        auditSessionRows(db, store, checkDeadline);
+        recheck();
+        if (!legacy) db.exec(`CREATE INDEX ${LEGACY_STARTUP_INDEX.definition}`);
+        if (!sessionRows) db.exec(`CREATE INDEX ${SESSION_ROWS_STARTUP_INDEX.definition}`);
+        for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(trigger.sql);
+        checkPrepareStore(db, store);
+      }
+      const unsigned = { ...base, target, workId: step.workId, index: 0, previousReceiptDigest: null,
+        status: "complete", proof: readPreparedLayout(db) } as const;
+      const receiptDigest = releaseDigest("receipt", unsigned);
+      const receipt = { ...unsigned, receiptDigest };
+      const json = releaseJson(receipt);
+      if (!saved) {
+        if (!table) db.exec(CREATE_SESSION_ROW_RECEIPTS);
+        db.prepare(`INSERT INTO main.${SESSION_ROW_RECEIPTS}
+          (release_id, action, work_id, step_index, request_digest, receipt_digest, binding_json, receipt_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(...key, requestDigest, receiptDigest, binding, json);
+      }
+      const observed = saved ?? read();
+      if (!observed || observed.request_digest !== requestDigest || observed.binding_json !== binding ||
+          observed.receipt_digest !== receiptDigest || observed.receipt_json !== json) throw new PrepareHold("layout-drift");
+      recheck();
+      return receipt;
+    }).immediate();
+  } catch (error) {
+    if (error instanceof PrepareHold) return held(error.code);
+    if (sqliteBusy(error)) return held("busy");
+    // Do not convert an unknown database failure into a claim that no work committed.
+    throw error;
+  }
 }
 
 /** Called explicitly after duplicate todo sequences have been repaired. */

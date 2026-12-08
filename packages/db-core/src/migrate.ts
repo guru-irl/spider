@@ -277,7 +277,11 @@ export function migrate(
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (current === SCHEMA_VERSION) {
         if (needsHomeV0()) migrateHomeV0(db);
-        if (needsDecisions()) ensureDecisionsSchema(db);
+        // Recheck under the writer lock. A missing index is repairable; a
+        // changed trigger group is not an invitation to modify its layout.
+        if (needsDecisions() && validateRoamLayout(db, actualScope, "inspect").triggerDrift.length === 0) {
+          ensureDecisionsSchema(db);
+        }
         if (needsConversations()) db.exec(CONVERSATIONS_SCHEMA);
         validateRoamLayout(db, actualScope);
         ensureQueryIndexes(db, actualScope, behavior?.abortOnIndexBusy);

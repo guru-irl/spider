@@ -1,15 +1,15 @@
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
-import type { Db } from "../db";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { openDb, openDbReadOnly, type Db } from "../db";
 import { migrate } from "../migrate";
 import { applyBatch, readPeerRowSkips } from "../roam/apply";
-import { batchRecord, parseRoamJson, validateBatch, writePrivateBatch } from "../roam/codec";
+import { batchRecord, HARD_BATCH_BYTES, parseRoamJson, validateBatch, writePrivateBatch } from "../roam/codec";
 import { createReplicaEffects } from "../roam/effects";
 import { ensureScopedStartupIndex, exportBatch, exportBulkRows, exportScopedExchange } from "../roam/export";
 import * as generated from "../roam/generated";
-import { validateRoamLayout } from "../roam/layout";
+import { prepareStore, validateRoamLayout } from "../roam/layout";
 import { readLocal } from "../roam/local-state";
 import { validateScopedFrame } from "../roam/scoped-codec";
 import { readScopedStoreIdentity } from "../roam/scoped-prefix";
@@ -226,6 +226,233 @@ it("accepts an exact optional group across writable open and rejects an incomple
   expect(validateRoamLayout(db, "worktree", "inspect")).toMatchObject({ captureSafe: false, needsWrite: true, triggerDrift: ["roam_decisions_capture_ai"] });
   expect(validateRoamLayout(db, "worktree").captureSafe).toBe(false);
   expect(db.prepare("SELECT capture_enabled FROM roam_meta").pluck().get()).toBe(0);
+});
+
+// Release P's approved B-P-v1.1 prepare vector, with a real private file pin and request digest.
+const prepareVector = {
+  version: 1,
+  hubMachineId: "00000000-0000-4000-8000-000000000001",
+  manifestDigest: "742955e6ae7974f867a2a98cd2a56bcbc09406fef01f30955b54feb5a62796bf",
+  releaseId: "00000000-0000-4000-8000-000000000004",
+  request: {
+    action: "prepare-store",
+    phase: "apply",
+    activationDigest: "5a103194530b96a8613d64de347fcdf77521b78db2dcdf85f9719e590e1d23b5",
+    step: { workId: "00000000-0000-4000-8000-000000000031", index: 0, previousReceiptDigest: null },
+  },
+} as const;
+const legacyIndex = "CREATE INDEX idx_roam_changes_startup_session ON roam_changes(writer_session, seq) WHERE entity IN ('sessions', 'runs', 'todos')";
+const sessionRowsIndex = "CREATE INDEX idx_roam_changes_startup_session_rows ON roam_changes(writer_session, seq) WHERE entity IN ('sessions', 'runs', 'todos', 'decisions', 'status_reports', 'status_pull_requests')";
+const receiptTable = "roam_session_row_receipts_v1";
+
+function fixtureDigest(domain: string, value: unknown): string {
+  const json = JSON.stringify(value, (_key, entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry)
+    ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : entry);
+  return createHash("sha256").update(`spider/roam/release-p/v1/${domain}\n${json}`).digest("hex");
+}
+
+function prepareFixture(enableCore = false) {
+  const fixture = createReplica("worktree", "00000000-0000-4000-8000-000000000002");
+  onTestFinished(() => fixture.close());
+  const { db, machineId } = fixture;
+  const storeKey = "worktree:fixture:main";
+  const streamId = "00000000-0000-4000-8000-000000000012";
+  db.prepare("UPDATE roam_meta SET store_key=?, stream_id=?").run(storeKey, streamId);
+  if (enableCore) {
+    insertSession(fixture);
+    seedSession(db, SESSION, 1, storeKey, LIMIT);
+  }
+  const file = realpathSync(db.raw.name);
+  const pin = () => {
+    const { dev, ino } = lstatSync(file, { bigint: true });
+    return { machineId, storeKey, streamId, instanceDigest: fixtureDigest("link", [storeKey, machineId, streamId, "native", file, String(dev), String(ino)]) } as const;
+  };
+  const unsigned = { ...prepareVector, target: pin() };
+  const request = { ...unsigned, requestDigest: fixtureDigest("request", unsigned) };
+  const guard = () => {
+    if (pin().instanceDigest !== request.target.instanceDigest) throw new Error("Fixture link changed");
+  };
+  return { ...fixture, request, guard };
+}
+
+function schemaObjects(db: Db) {
+  return db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name").all();
+}
+
+function startupIndexes(db: Db): string[] {
+  return db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name IN (?, ?) ORDER BY name")
+    .pluck().all("idx_roam_changes_startup_session", "idx_roam_changes_startup_session_rows") as string[];
+}
+
+function optionalTriggerSql(db: Db): [string, string][] {
+  return db.prepare(`SELECT name, sql FROM sqlite_schema WHERE type='trigger'
+    AND tbl_name IN ('decisions','status_reports','status_pull_requests') ORDER BY name`).raw().all() as [string, string][];
+}
+
+it.each([false, true])("commits both exact startup indexes and the prepared group without seeding (base capture=%s)", enableCore => {
+  const { db, request, guard } = prepareFixture(enableCore);
+  if (enableCore) ensureScopedStartupIndex(db); // Preserve the exact pre-existing legacy index.
+  insertRows(db);
+  // An old row can exceed new writer limits and still fit the existing wire.
+  const legacyText = "é".repeat(8 * 1024);
+  db.prepare("UPDATE decisions SET why=?").run(legacyText);
+  const meta = db.prepare("SELECT * FROM roam_meta").get();
+  const before = ledger(db), priorVersions = versions(db);
+  expect(optionalTriggerSql(db)).toEqual([]);
+  expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name=?").get(receiptTable)).toBeUndefined();
+  const result = prepareStore(db, request, guard);
+  const reader = openDbReadOnly(db.raw.name)!;
+  onTestFinished(() => reader.close());
+  const triggers = optionalTriggerSql(reader);
+  expect(triggers).toEqual(generated.GENERATED_SESSION_ROW_TRIGGERS.map(({ name, sql }) => [name, sql.trim().replace(/;$/, "")]).sort());
+  expect(startupIndexes(reader)).toEqual([legacyIndex, sessionRowsIndex]);
+  const digests = {
+    optionalGroupDigest: fixtureDigest("triggers", triggers),
+    legacyStartupIndexDigest: fixtureDigest("index", legacyIndex),
+    sessionRowsStartupIndexDigest: fixtureDigest("index", sessionRowsIndex),
+  };
+  const unsigned = { version: 1, action: "prepare-store", releaseId: request.releaseId, target: request.target,
+    requestDigest: request.requestDigest, ...request.request.step, status: "complete",
+    proof: { layoutDigest: fixtureDigest("layout", digests), ...digests } };
+  const expected = { ...unsigned, receiptDigest: fixtureDigest("receipt", unsigned) };
+  expect(result).toEqual(expected);
+  const durable = reader.prepare(`SELECT request_digest, receipt_digest, receipt_json FROM ${receiptTable}`).get() as
+    { request_digest: string; receipt_digest: string; receipt_json: string };
+  expect(durable.request_digest).toBe(request.requestDigest);
+  expect(durable.receipt_digest).toBe(expected.receiptDigest);
+  expect(JSON.parse(durable.receipt_json)).toEqual(expected);
+  expect(reader.prepare("SELECT * FROM roam_meta").get()).toEqual(meta);
+  expect(reader.prepare("SELECT why FROM decisions").pluck().get()).toBe(legacyText);
+  expect(ledger(reader)).toEqual(before);
+  expect(versions(reader)).toEqual(priorVersions);
+});
+
+it("rolls back both startup indexes and a partially installed group when a layout step fails", () => {
+  const { db, request, guard } = prepareFixture();
+  const before = schemaObjects(db);
+  const reader = openDbReadOnly(db.raw.name)!;
+  onTestFinished(() => reader.close());
+  const exec = db.exec;
+  const failSql = generated.GENERATED_SESSION_ROW_TRIGGERS.at(-1)!.sql;
+  const failure = vi.spyOn(db, "exec").mockImplementation(sql => {
+    if (sql === failSql) {
+      expect(startupIndexes(db)).toEqual([legacyIndex, sessionRowsIndex]);
+      expect(optionalTriggerSql(db).length).toBe(generated.GENERATED_SESSION_ROW_TRIGGERS.length - 1);
+      expect(schemaObjects(reader)).toEqual(before);
+      throw new Error("controlled layout failure");
+    }
+    exec(sql);
+  });
+  onTestFinished(() => failure.mockRestore());
+  expect(() => prepareStore(db, request, guard)).toThrow("controlled layout failure");
+  expect(schemaObjects(db)).toEqual(before);
+  expect(schemaObjects(reader)).toEqual(before);
+  expect(db.raw.inTransaction).toBe(false);
+});
+
+it("reports a missing optional key index without writes and repairs only that index on migration", () => {
+  const fixture = replica();
+  const { db } = fixture;
+  insertSession(fixture);
+  seed(fixture);
+  insertRows(db);
+  installGroup(db);
+  const complete = schemaObjects(db);
+  const meta = db.prepare("SELECT * FROM roam_meta").get();
+  db.exec("DROP INDEX idx_status_reports_roam_key");
+  const incomplete = schemaObjects(db);
+  const version = db.pragma("schema_version");
+  const reader = openDbReadOnly(db.raw.name)!;
+  onTestFinished(() => reader.close());
+  expect(validateRoamLayout(reader, "worktree", "inspect")).toEqual({
+    captureSafe: false, diagnostic: "Missing core index idx_status_reports_roam_key", needsWrite: true, triggerDrift: [],
+  });
+  expect(schemaObjects(reader)).toEqual(incomplete);
+  expect(reader.pragma("schema_version")).toBe(version);
+  migrate(db, "worktree", { machineId: HUB, globalRoot: fixture.root });
+  expect(schemaObjects(reader)).toEqual(complete);
+  expect(reader.prepare("SELECT * FROM roam_meta").get()).toEqual(meta);
+  expect(validateRoamLayout(reader, "worktree", "inspect").needsWrite).toBe(false);
+});
+
+it("refuses a wrong optional key index without repairing it", () => {
+  const { db, request, guard, root, machineId } = prepareFixture();
+  db.exec("DROP INDEX idx_status_reports_roam_key; CREATE UNIQUE INDEX idx_status_reports_roam_key ON status_reports(version)");
+  const before = schemaObjects(db);
+  expect(() => validateRoamLayout(db, "worktree", "inspect")).toThrow(/Invalid core index idx_status_reports_roam_key/);
+  expect(() => migrate(db, "worktree", { machineId, globalRoot: root })).toThrow(/Invalid core index idx_status_reports_roam_key/);
+  expect(prepareStore(db, request, guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(schemaObjects(db)).toEqual(before);
+});
+
+it.each([
+  ["legacy", legacyIndex.replace("'todos'", "'todos', 'decisions'")],
+  ["session rows", sessionRowsIndex.replace(", 'status_pull_requests'", "")],
+])("refuses the %s startup index when its predicate is wrong", (_kind, sql) => {
+  const { db, request, guard } = prepareFixture();
+  db.exec(sql);
+  const before = schemaObjects(db);
+  expect(prepareStore(db, request, guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(schemaObjects(db)).toEqual(before);
+});
+
+it.each(["partial", "edited", "exact but unreceipted"])("holds when the optional group is %s", condition => {
+  const { db, request, guard } = prepareFixture(true);
+  installGroup(db);
+  if (condition !== "exact but unreceipted") db.exec("DROP TRIGGER roam_decisions_capture_ai");
+  if (condition === "edited") db.exec("CREATE TRIGGER roam_decisions_capture_ai AFTER INSERT ON decisions BEGIN SELECT 1; END");
+  const before = schemaObjects(db);
+  expect(prepareStore(db, request, guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(schemaObjects(db)).toEqual(before);
+  expect(db.prepare("SELECT capture_enabled FROM roam_meta").pluck().get()).toBe(1);
+});
+
+it.each([
+  ["nonportable-row", "UPDATE status_reports SET report_json='{}'"],
+  ["nonportable-row", "UPDATE decisions SET why=CAST(x'ff' AS TEXT)"],
+  ["limit-exceeded", `UPDATE decisions SET why=printf('%.*c',${HARD_BATCH_BYTES},'x')`],
+] as const)("holds before layout for a %s in a legacy projection (%s)", (code, sql) => {
+  const { db, request, guard } = prepareFixture();
+  insertRows(db);
+  db.exec(sql);
+  const before = schemaObjects(db);
+  const { instanceDigest: _privateDigest, ...publicTarget } = request.target;
+  expect(prepareStore(db, request, guard)).toEqual({ version: 1, action: "prepare-store", releaseId: request.releaseId,
+    target: publicTarget, requestDigest: request.requestDigest, status: "held", code, lastReceiptDigest: null, feed: null });
+  expect(schemaObjects(db)).toEqual(before);
+  expect(ledger(db)).toEqual([]);
+});
+
+it("replays only the bound prepare receipt after reopen and refuses a conflicting request or lost index", () => {
+  const { db, request, guard } = prepareFixture();
+  const first = prepareStore(db, request, guard);
+  expect(first.status).toBe("complete");
+  const reopened = openDb(db.raw.name, { fileMustExist: true, checkpointOnClose: false });
+  onTestFinished(() => reopened.close());
+  const version = reopened.pragma("schema_version");
+  expect(prepareStore(reopened, request, guard)).toEqual(first);
+  const { requestDigest: _digest, ...unsigned } = request;
+  const changed = { ...unsigned, request: { ...unsigned.request, phase: "admit" as const } };
+  expect(prepareStore(reopened, { ...changed, requestDigest: fixtureDigest("request", changed) }, guard))
+    .toMatchObject({ status: "held", code: "step-conflict" });
+  expect(reopened.pragma("schema_version")).toBe(version);
+  expect(reopened.prepare(`SELECT count(*) FROM ${receiptTable}`).pluck().get()).toBe(1);
+  reopened.exec("DROP INDEX idx_roam_changes_startup_session");
+  expect(prepareStore(reopened, request, guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(startupIndexes(reopened)).toEqual([sessionRowsIndex]);
+});
+
+it("does not prepare a changed stream or commit after authority lapses", () => {
+  const { db, request, guard } = prepareFixture();
+  const before = schemaObjects(db);
+  db.prepare("UPDATE roam_meta SET stream_id=?").run(BOX_STREAM);
+  expect(prepareStore(db, request, guard)).toMatchObject({ status: "held", code: "store-changed" });
+  db.prepare("UPDATE roam_meta SET stream_id=?").run(request.target.streamId);
+  expect(prepareStore(db, request, () => {
+    guard();
+    if (startupIndexes(db).length > 0) throw new Error("Fixture authority expired during prepare");
+  })).toMatchObject({ status: "held", code: "authority-stale" });
+  expect(schemaObjects(db)).toEqual(before);
 });
 
 it("keeps keys immutable and fences local puts, updates, and deletes with the optional group installed", () => {

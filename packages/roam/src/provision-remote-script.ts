@@ -421,7 +421,7 @@ function releaseIdentity(home: string, npmPrefix: string, release: string, maxim
     const header = /^(?:\/\/ )?(SPIDER_BUILD_ID=(?:unknown|[a-f0-9]{7,40})(?:-dirty)?@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(bundle.subarray(0, firstLine).toString("utf8"));
     if (!header || new Date(header[2]).toISOString() !== header[2]) bad("incomplete-release");
     const marker = header[1], ready = artifact("dist/extension.js.ready", 4096), stamp = ready.toString("utf8");
-    if (stamp !== marker && stamp !== marker + "\n") bad("incomplete-release");
+    if (stamp !== marker + "\n") bad("incomplete-release");
     const files = RELEASE_ENTRIES.filter(entry => entry !== "dist/extension.js").map(entry => [entry, digest(artifact(entry))]);
     files.push(["dist/extension.js.ready", digest(ready)]);
     return { marker, bundleSha256: digest(bundle), filesSha256: digest(Buffer.from(JSON.stringify(files))) };

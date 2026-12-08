@@ -511,7 +511,7 @@ it("starts the exact settled legacy copy after conversion without a new arrival 
     const local = createLocalRuntime(options, io);
     const placement = readLocal<SessionPlacement>(core.db, "relocate-managed", running)!;
     expect(await local.start(home, placement)).toEqual({ ok: true, value: { terminal: "old-session" } });
-    expect(launch).toHaveBeenCalledExactlyOnceWith({ home, placement: expect.objectContaining({ version: 1, cwd: old.cwd, file: old.file }) }, expect.any(Function));
+    expect(launch).toHaveBeenCalledExactlyOnceWith({ home, placement: expect.objectContaining({ version: 1, cwd: old.cwd, file: old.file }) }, expect.any(Function), expect.any(Function));
     expect(readFileSync(old.file)).toEqual(transcript);
     if (placement.version !== 1) throw new Error("fixture was not converted");
     await expect(inspectContextSource(placement, home, options)).rejects.toMatchObject({ code: "legacy-record-unconverted" });

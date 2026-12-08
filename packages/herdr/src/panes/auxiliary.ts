@@ -29,7 +29,7 @@ export interface PresentedAuxiliaryPanes extends AuxiliaryPaneActor {
 }
 interface Display {
   reservation: PaneReservation; kind: 'subagent' | 'console'; id: RunId | ConsoleId; owner: Owner;
-  machine: string; leaseId: string; target: PaneTarget | null; bound: boolean; binding: Promise<boolean> | null;
+  machine: string; leaseId: string; target: PaneTarget | null; bound: boolean; binding: Promise<boolean> | null; retiring: boolean;
 }
 export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions): PresentedAuxiliaryPanes {
   const actor = createAuxiliaryPanes(options), displays = new Map<string, Display>(), pending = new Map<string, Promise<PaneReservation | null>>();
@@ -47,6 +47,7 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
     actor.forgetPresented((owner, reservation) => reservation !== null && forgotten.has(reservation) || excluded(owner, null));
   }
   async function retire(display: Display): Promise<void> {
+    display.retiring = true;
     const sourceEnabled = await enabled(display);
     if (displays.get(displayKey(display)) !== display) return;
     if (sourceEnabled) await options.stop(machine(display), display.leaseId);
@@ -100,7 +101,7 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
       if (display && await options.observed(display.reservation) === false) { await retire(display); display = undefined; }
       if (!display) {
         const reservation = await actor.reservePresented(kind, id, owner, request); if (!reservation) return null;
-        display = { reservation, kind, id, owner, machine: options.viewMachine?.(kind, id, owner) ?? owner.terminal.coreId, leaseId: randomUUID(), target: null, bound: false, binding: null };
+        display = { reservation, kind, id, owner, machine: options.viewMachine?.(kind, id, owner) ?? owner.terminal.coreId, leaseId: randomUUID(), target: null, bound: false, binding: null, retiring: false };
         displays.set(idKey, display);
       }
       if (!await ensureBound(display)) return null;
@@ -125,10 +126,13 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
       }
       await Promise.all([...batches].map(async ([name, batch]) => {
         try {
-          const leases = [];
-          for (const display of batch) if (display.bound && current(display) && await options.observed(display.reservation) === true
-            && await enabled(display) && display.bound && current(display))
-            leases.push({ leaseId: display.leaseId, generation: display.owner.generation });
+          const candidates: { display: Display; leaseId: string; target: PaneTarget | null }[] = [];
+          const eligible = (display: Display) => display.bound && !display.retiring && !display.binding && current(display);
+          for (const display of batch) if (eligible(display) && await options.observed(display.reservation) === true
+            && await enabled(display) && eligible(display))
+            candidates.push({ display, leaseId: display.leaseId, target: display.target });
+          const leases = candidates.filter(({ display, leaseId, target }) => eligible(display) && display.leaseId === leaseId && display.target === target && machine(display) === name)
+            .map(({ display, leaseId }) => ({ leaseId, generation: display.owner.generation }));
           if (leases.length) await options.renew(name, leases);
         } catch (error) { options.reportError?.(error); }
       }));

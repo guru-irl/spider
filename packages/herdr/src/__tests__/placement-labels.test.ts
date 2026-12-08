@@ -3,7 +3,8 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { claimIdLock, type IdLockHandle } from '../sessions/id-lock.js';
 import { readLaunchHandoff, removeLaunchHandoff } from '../sessions/launch-handoff.js';
 import { createSessionLeases, type ProcessIdentity, type ProcessInventoryPorts, type ProcessProbe } from '../sessions/lease.js';
@@ -121,9 +122,7 @@ it.each([
     { 'herdr.space': 'sp-1', 'herdr.tab': 'tb-1', 'herdr.close': 'park' }],
   ['unsafe', { ...placed('sp 1', 'tb-1', 'kill'), 'herdr.seen': '0' }, {}],
 ])('sends only checked %s placement in the relaunch request', async (_name, labels, expected) => {
-  const base = resolve('.spider/scratch/placement-labels');
-  await mkdir(base, { recursive: true });
-  const root = await mkdtemp(join(base, 'case-'));
+  const root = await mkdtemp(join(tmpdir(), 'placement-labels-'));
   let child: IdLockHandle | undefined;
   onTestFinished(async () => { try { await child?.release(); } finally { await rm(root, { recursive: true, force: true }); } });
   const globalRoot = join(root, 'global'), stateRoot = join(globalRoot, 'herdr');

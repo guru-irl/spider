@@ -62,7 +62,7 @@ describe("registered decision actions", () => {
     };
     shutdown.push(() => emit("session_shutdown", "quit"));
     return {
-      tool, openStore, ctx, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
+      tool, openStore, ctx, manager, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
       run: (args: Record<string, unknown>, context: unknown = ctx) => tool.execute("decision-call", args, undefined, undefined, context),
     };
   }
@@ -122,6 +122,18 @@ describe("registered decision actions", () => {
     const viewed = await h.run(view);
     expect(text(viewed)).toContain("Measure writes");
     expect(plain(h.tool.renderResult(viewed, { expanded: true }, theme, { args: view }).render(90))).toContain("Cache planning");
+  });
+
+  it("posts above the moved transcript's receipt and the current store maximum", async () => {
+    const h = mounted();
+    h.manager.appendCustomMessageEntry("spider.decision", "Earlier answer", true, {
+      sessionId: h.id, id: "D8", answerSeq: 4, title: "Earlier decision",
+      answer: { kind: "custom", text: "Use another strategy." },
+    });
+    await h.start();
+    expect((await h.run(list)).details).toEqual({ open: [], closed: [] });
+    expect((await h.run(post)).details).toMatchObject({ id: "D9" });
+    expect((await h.run(post)).details).toMatchObject({ id: "D10" });
   });
 
   it("renders status set and view at the detail column and wraps expanded bullets under their text", async () => {

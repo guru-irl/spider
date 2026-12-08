@@ -1,13 +1,9 @@
 import machineIdentitySource from "../../db-core/src/roam/machine.ts?raw";
 import pairUpgradeSource from "./legacy-pair-upgrade.ts?raw";
-import diagnosticSnapshotSource from "./diagnostic-snapshot.ts?raw";
-import snapshotFileSource from "./diagnostic-snapshot-files.ts?raw";
-import snapshotProcessSource from "./diagnostic-snapshot-process.ts?raw";
 import publicationSource from "./intercom-publication.ts?raw";
 import causeCodeSource from "./cause-codes.ts?raw";
 import helperErrorSource from "../../intercom/src/helper-errors.ts?raw";
 import fixtureGuardSource from "../../db-core/src/db.ts?raw";
-import localStateSource from "../../db-core/src/roam/local-state.ts?raw";
 import localIdentitySource from "./local-identity.ts?raw";
 import configSource from "./config.ts?raw";
 import machineIdSource from "./machine-id.ts?raw";
@@ -19,16 +15,15 @@ export const BOOTSTRAP_HOME_SCRIPT = `process.stdout.write(JSON.stringify(requir
 
 // A fresh box may not have Spider installed. Run the pair inventory without
 // depending on the destination's previous release.
-const pairStart = pairUpgradeSource.indexOf("const LEGACY_JOURNAL_MAX_BYTES");
-const snapshotBody = (source: string) => source.replace(/^import .*\n/gm, "").replace(/^export /gm, "");
+const pairStart = pairUpgradeSource.indexOf("const MAX_EVIDENCE_ENTRIES");
+const pairSnapshotStart = pairUpgradeSource.indexOf("\n  journalSnapshot(", pairStart);
+const pairSnapshotEnd = pairUpgradeSource.indexOf("\n  result(): LegacyPairObservation", pairSnapshotStart);
 const publicationStart = publicationSource.indexOf("export function parsePublicationFailure");
 const publicationEnd = publicationSource.indexOf("\nexport function publicationText", publicationStart);
 const causeStart = causeCodeSource.indexOf("const nativeHcCodes");
 const causeEnd = causeCodeSource.indexOf("const revocationGateNames", causeStart);
 const guardStart = fixtureGuardSource.indexOf("function assertTestFixturePath");
 const guardEnd = fixtureGuardSource.indexOf("\nfunction isWindows", guardStart);
-const localStart = localStateSource.indexOf("const machine =");
-const localEnd = localStateSource.indexOf("\nfunction localValue", localStart);
 const remoteConfig = configSource
   .replace('import { readFileSync } from "node:fs";', "")
   .replace('import { basename, isAbsolute, resolve } from "node:path";', "")
@@ -42,16 +37,16 @@ const remoteIdentity = localIdentitySource
   .replace('import { parseConfig, withoutWorkspaceLimit } from "./config";', "")
   .replace('import type { RoamConfig } from "./contracts";', "")
   .replace(/^export /gm, "");
-if ([pairStart, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd, localStart, localEnd]
+if ([pairStart, pairSnapshotStart, pairSnapshotEnd, publicationStart, publicationEnd, causeStart, causeEnd, guardStart, guardEnd]
   .some(offset => offset < 0) || remoteConfig.includes("import ") || remoteIdentity.includes("import "))
   throw new Error("Cannot assemble legacy pair inventory");
 
 export const BOOTSTRAP_LEGACY_PAIR_SCRIPT: string = `
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, realpathSync, rmSync, statSync, truncateSync, writeSync } from "node:fs";
-import { constants as osConstants, endianness, homedir, platform, tmpdir } from "node:os";
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readFileSync, readSync, realpathSync } from "node:fs";
+import { constants as osConstants, homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 ${machineIdSource.replace(/^export /gm, "")}
@@ -69,97 +64,102 @@ function readLocalIdentity(root: string): RoamConfig {
 ${helperErrorSource}
 ${causeCodeSource.slice(causeStart, causeEnd)}
 ${publicationSource.slice(publicationStart, publicationEnd)}
-function openDbReadOnly(file) {
-  const raw = new DatabaseSync(file, { readOnly: true });
-  return { prepare: sql => raw.prepare(sql), pragma: sql => Object.values(raw.prepare("PRAGMA " + sql).get())[0], close: () => raw.close() };
+${pairUpgradeSource.slice(pairStart, pairSnapshotStart)}${pairUpgradeSource.slice(pairSnapshotEnd)}
+function openInventoryDb(file) {
+  assertTestFixturePath(file, "legacy inventory proof");
+  const uri = pathToFileURL(file);
+  // SQLite still takes its WAL read locks. The POSIX VFS must not initialize SHM.
+  uri.searchParams.set("readonly_shm", "1");
+  return new DatabaseSync(uri, { readOnly: true, timeout: 0 });
 }
-const openDiagnosticSnapshot = (() => {
-const snapshotFileSource = ${JSON.stringify(snapshotFileSource)};
-${snapshotBody(snapshotFileSource)}
-${snapshotBody(snapshotProcessSource)}
-${snapshotBody(diagnosticSnapshotSource)}
-  return openDiagnosticSnapshot;
-})();
-const localEntries = (() => {
-${localStateSource.slice(localStart, localEnd).replace("export function localEntries", "function localEntries")}
-  return localEntries;
-})();
-${pairUpgradeSource.slice(pairStart)}
+function catalogPath(value) {
+  if (!text(value, 4096) || !isAbsolute(value) || resolve(value) !== value) throw new Error("Invalid catalog path");
+  return value;
+}
+function readCatalogProjection(db, file) {
+  let remaining = MAX_DECODED_EVIDENCE_BYTES;
+  function bounded(columns, from, ...args) {
+    const sizes = db.prepare("SELECT " + textBytesSql(columns) + " AS bytes " + from + " LIMIT ?").all(...args, MAX_EVIDENCE_ENTRIES + 1);
+    if (sizes.length > MAX_EVIDENCE_ENTRIES) throw new Error("legacy-upgrade-unverified-catalog-entry-limit-1024");
+    for (const { bytes } of sizes) {
+      if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > remaining) throw new Error("Catalog evidence byte limit");
+      remaining -= bytes;
+    }
+    return sizes.length ? db.prepare("SELECT " + columns.join(",") + " " + from + " LIMIT ?").all(...args, sizes.length) : [];
+  }
+  const [identity, extra] = bounded(["store_key", "machine_id", "stream_id"], "FROM roam_meta WHERE id=1");
+  if (!identity || extra || !isMachineId(identity.machine_id) || !isMachineId(identity.stream_id) ||
+      identity.store_key !== null && identity.store_key !== "global") throw new Error("Invalid catalog identity");
+  const projects = bounded(["project_key", "db_path", "git_common_dir"], "FROM projects ORDER BY project_key");
+  const worktrees = bounded(["repo_key", "workspace_id", "path"], "FROM roam_workspace_maps ORDER BY repo_key,workspace_id");
+  const repos = bounded(["repo_key", "path"], "FROM roam_repo_maps ORDER BY repo_key");
+  const redirects = bounded(["peer_stream"], "FROM roam_cursors WHERE peer_machine='' AND peer_stream>=? AND peer_stream<? ORDER BY peer_stream",
+    "spider-local:mapping-redirect:", "spider-local:mapping-redirect;").map(({ peer_stream }) => {
+      const row = JSON.parse(peer_stream.slice("spider-local:mapping-redirect:".length));
+      if (!Array.isArray(row) || row.length !== 2 || !text(row[0], 4096)) throw new Error("Invalid catalog redirect");
+      return [row[0], catalogPath(row[1])];
+    });
+  const linkTable = db.prepare("SELECT type FROM sqlite_schema WHERE name='roam_store_links'").get();
+  if (linkTable && linkTable.type !== "table") throw new Error("Invalid store link table");
+  const linked = linkTable ? bounded(["store_key", "file", "storage", "dev", "ino", "machine_id", "stream_id"], "FROM roam_store_links ORDER BY store_key") : [];
+  const global = inspectLegacyPairRouteLedger(file, db, { verdictOnly: true });
+  return { identity, projects, worktrees, repos, redirects, linked, global };
+}
 function catalogRoutes(root) {
-  const file = join(root, "spider.db"), suffixes = ["", "-wal", "-shm", "-journal"];
-  const info = suffixes.map(suffix => { try { return lstatSync(file + suffix, { bigint: true }); }
-    catch (error) { if (error.code === "ENOENT") return null; throw error; } });
-  if (!info[0]) { if (info.slice(1).some(Boolean)) throw new Error("Orphan store sidecar");
-    return { files: [], rows: [], global: inspectLegacyPairRouteLedger(file) }; }
-  if (info[3] || info.some(stat => stat && (!stat.isFile() || stat.isSymbolicLink() || !owned(stat) || stat.nlink !== 1n ||
-      (stat.mode & 0o022n) !== 0n))) throw new Error("Unsafe global store");
-  if (info.some(stat => stat && stat.size > 268435456n)) throw new Error("legacy-upgrade-unverified-store-size-limit-256-mib");
-  const db = openDiagnosticSnapshot(file);
-  if (!db) throw new Error("Missing global snapshot");
-  try {
-    const bounded = sql => { const rows = db.prepare(sql + " LIMIT 1025").all(); if (rows.length > 1024) throw new Error("legacy-upgrade-unverified-catalog-entry-limit-1024"); return rows; };
-    const projects = bounded("SELECT project_key,db_path,git_common_dir FROM projects ORDER BY project_key");
-    const worktrees = bounded("SELECT repo_key,workspace_id,path FROM roam_workspace_maps ORDER BY repo_key,workspace_id");
-    const repos = bounded("SELECT repo_key,path FROM roam_repo_maps ORDER BY repo_key");
-    const redirects = localEntries({ prepare: sql => db.prepare(sql + " LIMIT 1025") }, "mapping-redirect");
-    if (redirects.length > 1024) throw new Error("legacy-upgrade-unverified-catalog-entry-limit-1024");
-    const files = [];
-    const path = value => {
-      if (typeof value !== "string" || value.length > 4096 || !isAbsolute(value) || resolve(value) !== value || /[\\u0000-\\u001f\\u007f]/.test(value))
-        throw new Error("Invalid catalog path");
-      return value;
-    };
-    for (const project of projects) {
-      files.push(path(project.db_path));
-      if (project.git_common_dir !== null) files.push(join(path(project.git_common_dir), "spider", "repo.db"));
-    }
-    const linked = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_store_links' AND type='table'").get()
-      ? bounded("SELECT store_key,file,dev,ino,machine_id,stream_id FROM roam_store_links ORDER BY store_key") : [];
-    const locators = new Map(redirects.map(redirect => [redirect.key, path(redirect.value)]));
-    for (const link of linked) {
-      const file = path(link.file), stat = lstatSync(file, { bigint: true });
-      if (!stat.isFile() || !owned(stat) || String(stat.dev) !== link.dev || String(stat.ino) !== link.ino || realpathSync(file) !== file ||
-          locators.has(link.store_key) && locators.get(link.store_key) !== file) throw new Error("Unverified store locator");
-      const store = openDiagnosticSnapshot(file);
-      if (!store) throw new Error("Missing store locator");
-      try {
-        const meta = store.prepare("SELECT store_key,machine_id,stream_id FROM roam_meta WHERE id=1").get();
-        if (!meta || meta.store_key !== link.store_key || meta.machine_id !== link.machine_id || meta.stream_id !== link.stream_id)
-          throw new Error("Store locator identity differs");
-      } finally { store.close(); }
-      files.push(file);
-      locators.set(link.store_key, file);
-    }
-    for (const worktree of worktrees) {
-      if (!locators.has("worktree:" + worktree.repo_key + ":" + worktree.workspace_id)) files.push(join(path(worktree.path), ".spider", "project.db"));
-    }
-    for (const repo of repos) {
-      if (locators.has("repo:" + repo.repo_key)) continue;
-      const directory = path(repo.path);
-      // Pre-cutover records can still identify a registered common directory.
-      // Do not execute Git in a checkout just to guess an unrecorded locator.
-      const project = projects.find(project => project.project_key === directory);
-      if (project?.git_common_dir) { files.push(join(path(project.git_common_dir), "spider", "repo.db")); continue; }
-      try {
-        if (realpathSync(directory) !== directory) throw new Error();
-        try { lstatSync(join(directory, ".git")); throw new Error(); }
-        catch (error) { if (error.code !== "ENOENT") throw error; }
-      } catch { throw new Error("legacy-upgrade-unverified-mapped-repository-unavailable"); }
-      files.push(join(directory, ".spider", "repo.db"));
-    }
-    files.push(...locators.values());
-    return { files, rows: [projects, worktrees, repos, redirects, linked], global: inspectLegacyPairRouteLedger(file, db, { verdictOnly: true }) };
-  } finally { db.close(); }
+  const file = join(root, "spider.db"), deadline = performance.now() + 1000;
+  const checkTime = () => { if (performance.now() >= deadline) throw new Error("Catalog proof deadline"); };
+  const catalog = readInventoryWal(file, "catalog", openInventoryDb, db => readCatalogProjection(db, file));
+  if (!catalog) return { files: [], projection: null, global: inspectLegacyPairRouteLedger(file), recheck: () => {
+    if (SQLITE_SUFFIXES.some(suffix => statIfPresent(file + suffix))) throw new EvidenceChanged();
+  } };
+  const { identity, projects, worktrees, repos, redirects, linked, global } = catalog.data;
+  const locators = new Map(), stores = [], files = [];
+  for (const [key, locator] of redirects) {
+    if (locators.has(key)) throw new Error("Duplicate catalog redirect");
+    locators.set(key, locator);
+  }
+  const linkKeys = new Set(), privateRoot = join(root, "roam", "stores");
+  for (const link of linked) {
+    checkTime();
+    const file = catalogPath(link.file), key = link.store_key;
+    if (!text(key, 4096) || key === "global" || linkKeys.has(key) || link.machine_id !== identity.machine_id || !isMachineId(link.stream_id) ||
+        locators.has(key) && locators.get(key) !== file) throw new Error("Unverified store locator");
+    if (link.storage === "private" ? file !== join(privateRoot, createHash("sha256").update(key).digest("hex") + ".db") :
+        link.storage !== "native" || file.startsWith(privateRoot + sep)) throw new Error("Invalid store location");
+    const store = readInventoryWal(file, "store", openInventoryDb, db => {
+      const meta = db.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND store_key COLLATE BINARY=? AND machine_id COLLATE BINARY=? AND stream_id COLLATE BINARY=?").get(key, link.machine_id, link.stream_id);
+      if (!meta) throw new Error("Store locator identity differs");
+    }, link);
+    if (!store) throw new Error("Missing store locator");
+    stores.push(store);
+    linkKeys.add(key);
+    locators.set(key, file);
+  }
+  for (const project of projects) {
+    files.push(catalogPath(project.db_path));
+    if (project.git_common_dir !== null) files.push(join(catalogPath(project.git_common_dir), "spider", "repo.db"));
+  }
+  for (const worktree of worktrees) {
+    if (!locators.has("worktree:" + worktree.repo_key + ":" + worktree.workspace_id)) files.push(join(catalogPath(worktree.path), ".spider", "project.db"));
+  }
+  for (const repo of repos) {
+    if (locators.has("repo:" + repo.repo_key)) continue;
+    const directory = catalogPath(repo.path);
+    // A registered common directory can identify pre-cutover state without Git.
+    const project = projects.find(project => project.project_key === directory);
+    if (project?.git_common_dir) { files.push(join(catalogPath(project.git_common_dir), "spider", "repo.db")); continue; }
+    try {
+      if (realpathSync(directory) !== directory || statIfPresent(join(directory, ".git"))) throw new Error();
+    } catch { throw new Error("legacy-upgrade-unverified-mapped-repository-unavailable"); }
+    files.push(join(directory, ".spider", "repo.db"));
+  }
+  files.push(...locators.values());
+  return { files, projection: [catalog.binding, identity, projects, worktrees, repos, redirects, linked, stores.map(store => store.binding)], global,
+    recheck: () => { for (const proof of [catalog, ...stores]) { checkTime(); proof.recheck(); } checkTime(); } };
 }
 function inspectPairEvidence(root, home, journalLimits?) {
   const observations = [inspectLegacyPairUpgrade(root, { home, skipGlobalLedger: true })];
-  const journal = inspectBootstrapLegacyPairJournal(root, file => {
-    assertTestFixturePath(file, "legacy journal proof");
-    const uri = pathToFileURL(file);
-    // SQLite still takes its WAL read locks. The POSIX VFS must not initialize SHM.
-    uri.searchParams.set("readonly_shm", "1");
-    return new DatabaseSync(uri, { readOnly: true, timeout: 0 });
-  }, journalLimits);
+  const journal = inspectBootstrapLegacyPairJournal(root, openInventoryDb, journalLimits);
   if (journal) observations.push(journal);
   const catalog = catalogRoutes(root), parents = new Set([root]);
   observations.push(catalog.global);
@@ -167,9 +167,10 @@ function inspectPairEvidence(root, home, journalLimits?) {
     const parent = dirname(file);
     if (!parents.has(parent)) { parents.add(parent); observations.push(inspectLegacyPairRouteLedger(file)); }
   }
+  catalog.recheck();
   const status = observations.some(item => item.inventory.status === "legacy-upgrade-unverified") ? "legacy-upgrade-unverified" :
     observations.some(item => item.inventory.status === "legacy-upgrade-blocked") ? "legacy-upgrade-blocked" : "legacy-upgrade-ready";
-  return { status, fingerprint: createHash("sha256").update(JSON.stringify([catalog.rows, observations])).digest("hex") };
+  return { status, fingerprint: createHash("sha256").update(JSON.stringify([catalog.projection, observations])).digest("hex") };
 }
 try {
   const request = readFileSync(0, "utf8");
@@ -180,16 +181,19 @@ try {
       !valid(input.home) || !valid(input.globalRoot) || input.home !== realpathSync(homedir()) ||
       !(input.globalRoot === input.home || input.globalRoot.startsWith(input.home + sep))) throw new Error("Invalid request");
   process.umask(0o077);
-  const first = inspectPairEvidence(input.globalRoot, input.home), second = inspectPairEvidence(input.globalRoot, input.home);
-  let value = first.fingerprint === second.fingerprint && first.status === second.status ? second.status : "legacy-upgrade-unverified";
-  if (value === "legacy-upgrade-ready") value = inspectLegacyPairServices(args => spawnSync("systemctl", args,
-    { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] }));
+  const first = inspectPairEvidence(input.globalRoot, input.home);
+  const services = first.status === "legacy-upgrade-ready" ? inspectLegacyPairServices(args => spawnSync("systemctl", args,
+    { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] })) : first.status;
+  // Re-read the catalog and its linked bindings after the service calls, just
+  // before publishing a ready result. No external lookup follows this proof.
+  const second = inspectPairEvidence(input.globalRoot, input.home);
+  const value = first.fingerprint === second.fingerprint && first.status === second.status ? services : "legacy-upgrade-unverified";
   process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
 } catch (error) {
   const reasons = ${JSON.stringify(Object.keys(LEGACY_PAIR_INVENTORY_FAILURES))};
   const value = error instanceof Error && reasons.includes(error.message) ? error.message : "legacy-upgrade-unverified";
   process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value,
-    ...(error instanceof JournalSidecarsChanged ? { createdSidecars: error.createdSidecars } : {}) }));
+    ...(error instanceof InventorySidecarsChanged ? { createdSidecars: error.createdSidecars } : {}) }));
 }
 `;
 

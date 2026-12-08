@@ -67,8 +67,8 @@ fi
     expect(result.stdout).not.toContain("fixture-secret");
     return JSON.parse(result.stdout);
   }
-  function inspectInProcess({ change, afterStat, limits, now = () => performance.now() }: {
-    change?: () => void; afterStat?: string; now?: () => number;
+  function inspectInProcess({ change, afterStat, beforeSqliteRead, limits, now = () => performance.now() }: {
+    change?: () => void; afterStat?: string; beforeSqliteRead?: true; now?: () => number;
     limits?: { operations?: number; actions?: number; decodedBytes?: number; milliseconds?: number };
   } = {}) {
     let passes = 0, changed = false, reply = "", fixtureError: unknown;
@@ -88,24 +88,31 @@ fi
           return stat;
         } };
       if (name === "node:os") return { ...actual, homedir: () => home };
+      if (name === "node:sqlite" && beforeSqliteRead) return { ...actual, DatabaseSync: class extends DatabaseSync {
+        override prepare(sql: string) { applyChange(); return super.prepare(sql); }
+      } };
       if (name === "node:child_process") return { ...actual, spawnSync: (file: string) => {
         if (file !== "systemctl") throw new Error("Unexpected inventory command");
         return { status: 0, stdout: "", stderr: "" };
       } };
       return actual;
     };
+    const mode = process.umask();
     try {
       runPairInventory(load, { env: process.env, getuid: process.getuid, platform: process.platform, execPath: process.execPath,
-        once: (event: string, cleanup: () => void) => {
+        umask: process.umask.bind(process), once: (event: string, cleanup: () => void) => {
           if (event !== "exit") throw new Error("Unexpected inventory process event");
           onExit.push(cleanup);
         }, stdout: { write: (value: string) => { reply += value; } } }, () => {
-        if (++passes === 2 && !afterStat) applyChange();
+        if (++passes === 2 && !afterStat && !beforeSqliteRead) applyChange();
       }, limits, { now });
-    } finally { for (const cleanup of onExit) cleanup(); }
+    } finally {
+      process.umask(mode);
+      for (const cleanup of onExit) cleanup();
+    }
     if (fixtureError) throw fixtureError;
     if (change) expect(changed).toBe(true);
-    if (change && !afterStat) expect(passes).toBe(2);
+    if (change && !afterStat && !beforeSqliteRead) expect(passes).toBe(2);
     return JSON.parse(reply);
   }
   return { root, home, globalRoot, write, inspect, inspectInProcess };
@@ -155,10 +162,15 @@ it.each([false, true])("remote pair inventory reads a valid box configuration (o
   expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: legacy ? "legacy-upgrade-blocked" : "legacy-upgrade-ready" });
 });
 
-it.each(["pending", "historical", "malformed"] as const)("remote pair inventory checks %s enrollment journal evidence", state => {
-  const f = fixture(), directory = join(f.globalRoot, "roam"); mkdirSync(directory, { mode: 0o700 });
+it.each(["pending", "historical", "malformed"] as const)("remote pair inventory checks %s enrollment journal evidence", state => withLiveJournal((f, file) => {
+  const suffixes = ["", "-wal", "-shm", "-journal"], bytes = () => suffixes.map(suffix => existsSync(file + suffix) ? readFileSync(file + suffix) : null);
+  const before = bytes();
+  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: state === "pending" ? "legacy-upgrade-blocked" :
+    state === "malformed" ? "legacy-upgrade-unverified" : "legacy-upgrade-ready" });
+  expect(bytes()).toEqual(before);
+}, journal => {
   const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222", third = "33333333-3333-4333-8333-333333333333";
-  const id = "pair-operation", pairId = "pair-fixture", graph = "a".repeat(64), journal = openJournal(join(directory, "journal.db"));
+  const id = "pair-operation", pairId = "pair-fixture", graph = "a".repeat(64);
   journal.begin({ id, machineId: hub, expectedEpoch: null, kind: "intercom-enrollment", args: { graphDigest: graph } });
   journal.record(id, "intercom-peer-consent", state === "malformed" ? { approved: true, graphDigest: graph, pairs: [pairId] } :
     { approved: true, graphDigest: graph, actor: "fixture", at: 1, fences: { [pairId]: null }, pairs: [{ pairId, edgeEpoch: "edge-fixture",
@@ -166,12 +178,7 @@ it.each(["pending", "historical", "malformed"] as const)("remote pair inventory 
       connector: { tunnelId: "tunnel-fixture", session: "fixture", remotePort: 2222 } }] });
   if (state === "historical") journal.record(id, "done", { code: 0, reason: "intercom-enrolled", operationId: id,
     home: null, epoch: null, repairCommand: null, value: { pairs: [pairId] } });
-  const journalFile = join(directory, "journal.db"), suffixes = ["", "-wal", "-shm", "-journal"];
-  const before = suffixes.map(suffix => existsSync(journalFile + suffix) ? readFileSync(journalFile + suffix) : null);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: state === "pending" ? "legacy-upgrade-blocked" :
-    state === "malformed" ? "legacy-upgrade-unverified" : "legacy-upgrade-ready" });
-  expect(suffixes.map(suffix => existsSync(journalFile + suffix) ? readFileSync(journalFile + suffix) : null)).toEqual(before);
-});
+}));
 
 function withLiveJournal(run: (f: ReturnType<typeof fixture>, file: string, writer: DatabaseSync) => void,
   seed?: (journal: ReturnType<typeof openJournal>) => void) {
@@ -237,6 +244,30 @@ it.each(["both", "WAL", "SHM"])("leaves a closed WAL journal unchanged without %
   const before = entries();
   expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-journal-sidecars-absent" });
   expect(entries()).toEqual(before);
+});
+
+it("holds and names an empty sidecar if the last journal holder closes before the read", () => {
+  const f = fixture(), directory = join(f.globalRoot, "roam"), file = join(directory, "journal.db");
+  openJournal(file);
+  const before = readFileSync(file), holder = new DatabaseSync(file);
+  try {
+    // No outstanding frames: the holder's own last close won't alter the main DB.
+    holder.prepare("SELECT 1 FROM roam_operations LIMIT 1").get();
+    expect(readdirSync(directory).sort()).toEqual(["journal.db", "journal.db-shm", "journal.db-wal"]);
+    const reply = f.inspectInProcess({ beforeSqliteRead: true, change: () => {
+      expect(process.umask()).toBe(0o077);
+      holder.close();
+      expect(readdirSync(directory).sort()).toEqual(["journal.db"]);
+    } });
+    expect(reply).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-journal-sidecar-changed-during-probe",
+      createdSidecars: ["journal.db-wal"] });
+    expect(readFileSync(file)).toEqual(before);
+    expect(readdirSync(directory).sort()).toEqual(["journal.db", "journal.db-wal"]);
+    const wal = lstatSync(`${file}-wal`);
+    expect(wal.size).toBe(0);
+    expect(wal.mode & 0o7777).toBe(0o600);
+    expect(wal.uid).toBe(process.getuid?.());
+  } finally { if (holder.isOpen) holder.close(); }
 });
 
 it.each([

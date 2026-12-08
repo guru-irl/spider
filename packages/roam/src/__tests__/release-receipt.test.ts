@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, posix, relative } from "node:path";
 import * as release from "../release-receipt";
 import { getProvisionRemoteScript } from "../provision-remote-script";
 import { RELEASE_ENTRIES } from "../release-request";
@@ -46,9 +46,9 @@ it.each(["normal", "unadmitted", "pushed", "absent", "unavailable", "corrupt reg
     const stamp = fault === "unterminated stamp" ? marker : marker + "\n";
     if (fault !== "missing stamp") put(join(root, "dist", "extension.js.ready"), stamp);
     const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
-    const setupFiles = RELEASE_ENTRIES.filter(name => name !== "dist/extension.js");
+    const setupFiles = RELEASE_ENTRIES.filter(name => name !== posix.join("dist", "extension.js"));
     const hashes = setupFiles.map(name => [name, hash(readFileSync(join(root, name)))]);
-    hashes.push(["dist/extension.js.ready", hash(stamp)]);
+    hashes.push([posix.join("dist", "extension.js.ready"), hash(stamp)]);
     const filesSha256 = hash(JSON.stringify(hashes));
     if (fault !== "no receipt") put(join(prefix, ".spider-published.json"), JSON.stringify({ version: 1,
       sha256: fault === "wrong archive digest" ? "b".repeat(64) : digest,
@@ -64,7 +64,7 @@ it.each(["normal", "unadmitted", "pushed", "absent", "unavailable", "corrupt reg
     const pane = fault !== "absent" && (usesPort || fault === "unavailable") ? seedPaneRegistry(globalRoot, oldRoot, fault === "unadmitted" ? fault :
       fault === "pushed" || fault === "unproved pushed root" ? "pushed" : "normal") : undefined;
     if (pane && fault === "corrupt registry") put(pane.registry, '{"version":');
-    if (pane && fault === "unproved pushed root") put(join(pane.packageRoot, "dist/herdr/viewer.mjs"), "wrong bytes");
+    if (pane && fault === "unproved pushed root") put(join(pane.packageRoot, "dist", "herdr", "viewer.mjs"), "wrong bytes");
     if (pane && fault === "changed previous artifact") put(pane.artifactFiles.at(-1)!, "wrong previous endpoint bytes");
     const artifacts = retainedPaneFiles(pane?.artifactFiles ?? []), originalRegistry = pane && readFileSync(pane.registry, "utf8");
     const entries = fault === "unavailable" ? readdirSync(home, { recursive: true }).sort() : [];

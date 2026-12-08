@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 
 export const fixtureHash = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
-const minimalPaneFiles = ["package.json", "dist/herdr/pane-endpoint.mjs", "dist/herdr/viewer.mjs", "dist/herdr/viewer-pi.mjs", "dist/herdr/remote-runtime.mjs"];
+const minimalPaneFiles = ["package.json", ...["pane-endpoint.mjs", "viewer.mjs", "viewer-pi.mjs", "remote-runtime.mjs"]
+  .map(file => posix.join("dist", "herdr", file))];
 
 export function fixtureSwitchScripts(release: string, race = false): Record<string, string> {
   const scripts = join(release, "scripts"), source = join(process.cwd(), "scripts");

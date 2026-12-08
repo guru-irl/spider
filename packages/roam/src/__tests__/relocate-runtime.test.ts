@@ -652,6 +652,46 @@ describe("v0 local runtime",()=>{
    if (signal) await completed.promise;
   }
  });
+ it("starts before the readiness deadline when placement lookup hangs near it", async () => {
+  const {f,local,placement,importSession} = await launchGateFixture();
+  expect(await local.activate(f.home,placement)).toEqual({ok:true,value:undefined});
+  const pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.useFakeTimers({toFake:["Date","performance","setTimeout","clearTimeout","setInterval","clearInterval"]});
+  onTestFinished(()=>{vi.useRealTimers();});
+  f.options.clock={...readyClock,now:()=>Date.now()};
+  f.options.limits={...f.options.limits,readyMs:5_000,controlMs:10_000};
+  const watching=deferred(); let notice!:()=>void;
+  const silent=vi.spyOn(nodeFs,"watch").mockImplementation(((_dir:unknown,_opts:unknown,listener:(event:"change",file:null)=>void)=>{
+   notice=()=>listener("change",null); watching.resolve();
+   return Object.assign(new EventEmitter(),{close(){}});
+  }) as unknown as typeof nodeFs.watch);
+  syncBuiltinESMExports();
+  onTestFinished(()=>{silent.mockRestore();syncBuiltinESMExports();});
+  vi.spyOn(hcApi,"observeCoreIdentity").mockImplementation(async()=>{
+   await vi.advanceTimersByTimeAsync(4_200);
+   return {coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity;
+  });
+  const entered=deferred(), answer=placementAnswer(); let signal:AbortSignal | undefined;
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async(_id,received)=>{
+   signal=received; entered.resolve(); return answer.promise;
+  }}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  f.io.fileLease=async()=>null;
+  f.io.launch=createLocalIO(f.options).launch;
+  const pending=local.start(f.home,placement,{waitForSessionRow:true});
+  try {
+   await watching.promise;
+   await importSession(); notice();
+   await entered.promise;
+   await vi.advanceTimersByTimeAsync(300);
+   expect(signal?.aborted).toBe(true);
+   expect(await pending).toEqual({ok:true,value:{terminal:"selected:t"}});
+   expect(runs).toHaveLength(1);
+  } finally { answer.resolve({}); await pending; }
+ });
  it("skips optional move placement when core observation spends the control allowance", async () => {
   const f=runtimeFixture(), pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi);

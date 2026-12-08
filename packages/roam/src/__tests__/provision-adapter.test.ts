@@ -678,13 +678,13 @@ function sealFixtureRelease(f: ReturnType<typeof fixture>) {
     bundleSha256: hash(bundle), filesSha256, marker: releaseBuildStamp.trim() }), { mode: 0o600, flag: "wx" });
 }
 
-function prepareSwitchoverRelease(f: ReturnType<typeof fixture>) {
+function prepareSwitchoverRelease(f: ReturnType<typeof fixture>, switchControl?: string) {
   const scripts = join(f.releaseRoot, "scripts");
   mkdirSync(join(f.releaseRoot, "dist", "intercom"), { recursive: true, mode: 0o700 });
   mkdirSync(scripts, { mode: 0o700 });
   writeFileSync(join(f.releaseRoot, "dist", "extension.js"), "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.releaseRoot, "dist", "intercom", "broker.mjs"), "broker", { mode: 0o600 });
-  writeFixtureSwitchScripts(f.releaseRoot);
+  writeFixtureSwitchScripts(f.releaseRoot, false, switchControl);
   copyFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), join(scripts, "extension-shim.mjs"));
   sealFixtureRelease(f);
 }
@@ -2486,6 +2486,43 @@ it.each(["normal", "pushed"] as const)("retains old release and pane artifacts w
   expect(readFileSync(old, "utf8")).toBe("legacy client");
   expect(existsSync(join(f.agentDir, "extensions", "spider.ts"))).toBe(true);
 }, 5000);
+
+it("recovers an interrupted switchover without rolling back a newer pane admission", async () => {
+  const f = fixture(), adapter = create!(f.options), control = join(f.home, "switch-control");
+  const put = (file: string, text: string) => writeFileSync(file, text, { mode: 0o600 });
+  put(control, "cut-before-done");
+  prepareSwitchoverRelease(f, control);
+  const roam = join(f.globalRoot, "roam"), active = join(roam, "active-release.json"), journal = join(roam, "switchover-op-1.json");
+  const oldRoot = join(f.npmPrefix, "older-release"), oldShim = "// previous deployment's shim\n", oldSettings = '{ "packages": ["npm:pi-intercom", "npm:other"] }\n';
+  const settings = join(f.agentDir, "settings.json"), shim = join(f.agentDir, "extensions", "spider.ts");
+  mkdirSync(dirname(shim), { mode: 0o700 });
+  const original = seedPaneRegistry(f.globalRoot, oldRoot, "normal");
+  put(active, JSON.stringify(oldRoot)); put(shim, oldShim); put(settings, oldSettings);
+
+  await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject({ code: "pane-registry-pending" });
+  expect(JSON.parse(readFileSync(journal, "utf8"))).toMatchObject({ state: "prepared", paneReceipt: { disposition: "advanced", after: { root: f.releaseRoot } } });
+  expect(JSON.parse(readFileSync(active, "utf8"))).toBe(f.releaseRoot);
+  const newer = seedPaneRegistry(f.globalRoot, f.releaseRoot, "normal", "-newer");
+  const artifactFiles = [...original.artifactFiles, ...newer.artifactFiles], artifacts = retainedPaneFiles(artifactFiles);
+  const oldRootWithNewerAdmission = newer.before.replace(JSON.stringify(f.releaseRoot), JSON.stringify(oldRoot));
+
+  // Stop at the boundary before retry activation so the restored deployment is observable.
+  put(control, "stop-after-recovery");
+  await expect(adapter.switchover(f.peer, "op-1")).rejects.toMatchObject({ code: "pane-registry-pending" });
+  expect(readFileSync(active, "utf8")).toBe(JSON.stringify(oldRoot));
+  expect(readFileSync(shim, "utf8")).toBe(oldShim);
+  expect(readFileSync(settings, "utf8")).toBe(oldSettings);
+  expect(readFileSync(newer.registry, "utf8")).toBe(oldRootWithNewerAdmission);
+  expect(JSON.parse(readFileSync(journal, "utf8")).state).toBe("rolled-back");
+
+  put(control, "normal");
+  await expect(adapter.switchover(f.peer, "op-1")).resolves.toMatchObject({ status: "migration-pending", registry: {
+    disposition: "advanced", before: { root: oldRoot, registrySha256: fixtureHash(oldRootWithNewerAdmission) },
+    after: { root: f.releaseRoot, registrySha256: fixtureHash(newer.before) },
+  } });
+  expect(readFileSync(newer.registry, "utf8")).toBe(newer.before);
+  expect(retainedPaneFiles(artifactFiles)).toEqual(artifacts);
+});
 
 it("explicit authenticated provisioning toggles only the enrolled hub's box flag", async () => {
   const f = fixture(), adapter = create!(f.options), hub = "00000000-0000-4000-8000-000000000001", file = join(f.globalRoot, "roam", "config.json");

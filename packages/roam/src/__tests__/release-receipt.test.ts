@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import * as release from "../release-receipt";
 import { getProvisionRemoteScript } from "../provision-remote-script";
 import { RELEASE_ENTRIES } from "../release-request";
@@ -61,13 +61,15 @@ it.each(["normal", "unadmitted", "pushed", "absent", "unavailable", "corrupt reg
     const oldRoot = join(home, "old-release"), settings = join(agentDir, "settings.json");
     put(prior, JSON.stringify(oldRoot)); put(priorShim, "prior shim\n");
     put(settings, '{ "packages": ["npm:pi-intercom"] }\n');
-    const pane = fault === "absent" ? undefined : seedPaneRegistry(globalRoot, oldRoot, fault === "unadmitted" ? fault :
-      fault === "pushed" || fault === "unproved pushed root" ? "pushed" : "normal");
+    const pane = fault !== "absent" && (usesPort || fault === "unavailable") ? seedPaneRegistry(globalRoot, oldRoot, fault === "unadmitted" ? fault :
+      fault === "pushed" || fault === "unproved pushed root" ? "pushed" : "normal") : undefined;
     if (pane && fault === "corrupt registry") put(pane.registry, '{"version":');
     if (pane && fault === "unproved pushed root") put(join(pane.packageRoot, "dist/herdr/viewer.mjs"), "wrong bytes");
     if (pane && fault === "changed previous artifact") put(pane.artifactFiles.at(-1)!, "wrong previous endpoint bytes");
     const artifacts = retainedPaneFiles(pane?.artifactFiles ?? []), originalRegistry = pane && readFileSync(pane.registry, "utf8");
-    const entries = readdirSync(home, { recursive: true }).sort();
+    const entries = fault === "unavailable" ? readdirSync(home, { recursive: true }).sort() : [];
+    const protectedFiles = fault === "unavailable" ? [prior, priorShim, settings, pane!.registry] : [];
+    const protectedBefore = retainedPaneFiles(protectedFiles);
 
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
       input: JSON.stringify({ action: "switchover", operationId: "install-1", machineId, home, globalRoot, agentDir, npmPrefix,
@@ -87,9 +89,14 @@ it.each(["normal", "unadmitted", "pushed", "absent", "unavailable", "corrupt reg
         expect(readFileSync(pane.registry, "utf8")).toBe(bytes);
         expect(receipt.registry).toMatchObject({ before: { root: pane.packageRoot, registrySha256: fixtureHash(pane.before) },
           after: { root: next, registrySha256: fixtureHash(bytes) } });
-        expect(receipt.registry.after.endpointEntriesSha256).toMatch(/^[a-f0-9]{64}$/);
-        expect(receipt.registry.after.endpointEntriesSha256).toBe(receipt.registry.before.endpointEntriesSha256);
-        expect(receipt.registry.after.artifactsSha256).toBe(receipt.registry.before.artifactsSha256);
+        const masked = pane.before.replace(JSON.stringify(pane.packageRoot), "null");
+        expect(receipt.registry.before.endpointEntriesSha256).toBe(fixtureHash(masked));
+        expect(receipt.registry.after.endpointEntriesSha256).toBe(fixtureHash(masked));
+        const fileProofs = pane.artifactFiles.map((file, i) => [relative(join(globalRoot, "herdr"), file), fixtureHash(artifacts[i].bytes), artifacts[i].mode & 0o7777] as const);
+        fileProofs.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+        const artifactHash = fixtureHash(JSON.stringify(fileProofs));
+        expect(receipt.registry.before.artifactsSha256).toBe(artifactHash);
+        expect(receipt.registry.after.artifactsSha256).toBe(artifactHash);
       } else {
         expect(receipt.registry).toEqual({ disposition: "absent", before: null, after: null });
         expect(existsSync(join(globalRoot, "herdr", "installation.json"))).toBe(false);
@@ -101,10 +108,14 @@ it.each(["normal", "unadmitted", "pushed", "absent", "unavailable", "corrupt reg
       expect(readFileSync(prior, "utf8")).toBe(JSON.stringify(oldRoot));
       expect(readFileSync(priorShim, "utf8")).toBe("prior shim\n");
       expect(readFileSync(settings, "utf8")).toBe('{ "packages": ["npm:pi-intercom"] }\n');
-      expect(readFileSync(pane!.registry, "utf8")).toBe(fault === "registry race" ? originalRegistry!.replace(/}$/, ',"fixtureWriterWon":true}') : originalRegistry);
+      if (pane) expect(readFileSync(pane.registry, "utf8")).toBe(fault === "registry race"
+        ? originalRegistry!.replace('"protocol": 1', '"protocol": 1, "fixtureWriterWon": true') : originalRegistry);
       if (fault === "registry race") expect(JSON.parse(readFileSync(journal, "utf8")).state).toBe("rolled-back");
       else expect(existsSync(journal)).toBe(false);
-      if (fault === "unavailable") expect(readdirSync(home, { recursive: true }).sort()).toEqual(entries);
+      if (fault === "unavailable") {
+        expect(readdirSync(home, { recursive: true }).sort()).toEqual(entries);
+        expect(retainedPaneFiles(protectedFiles)).toEqual(protectedBefore);
+      }
     }
     expect(retainedPaneFiles(pane?.artifactFiles ?? [])).toEqual(artifacts);
   }, 5000,

@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const fixtureHash = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
-export const minimalPaneFiles = ["package.json", "dist/herdr/pane-endpoint.mjs", "dist/herdr/viewer.mjs", "dist/herdr/viewer-pi.mjs", "dist/herdr/remote-runtime.mjs"];
+const minimalPaneFiles = ["package.json", "dist/herdr/pane-endpoint.mjs", "dist/herdr/viewer.mjs", "dist/herdr/viewer-pi.mjs", "dist/herdr/remote-runtime.mjs"];
 
 export function fixtureSwitchScripts(release: string, race = false): Record<string, string> {
   const scripts = join(release, "scripts"), source = join(process.cwd(), "scripts");
@@ -14,11 +14,11 @@ export function fixtureSwitchScripts(release: string, race = false): Record<stri
       export * from './intercom-switchover-real.mjs';
       import { createHash } from 'node:crypto';
       import { readFileSync, writeFileSync, renameSync, lstatSync } from 'node:fs';
-      import { isAbsolute, join } from 'node:path';
+      import { isAbsolute, join, relative } from 'node:path';
       const hash = bytes => createHash('sha256').update(bytes).digest('hex');
       const fail = code => { throw Object.assign(new Error(code), { code }); };
       const packageFiles = ${JSON.stringify(minimalPaneFiles)};
-      const proof = paths => paths.map(path => [hash(readFileSync(path)), lstatSync(path).mode & 0o777]);
+      const proof = paths => paths.map(path => [hash(readFileSync(path)), lstatSync(path).mode & 0o7777]);
       // Deliberately a fixture protocol, not the deployed package proof or lock.
       export async function requirePaneRegistry(globalRoot) {
         const dir = join(globalRoot, 'herdr'), registry = join(dir, 'installation.json');
@@ -35,32 +35,34 @@ export function fixtureSwitchScripts(release: string, race = false): Record<stri
           try { value = JSON.parse(text); } catch { fail('pane-registry-unsafe'); }
           if (value?.version !== 1 || typeof value.packageRoot !== 'string' || !isAbsolute(value.packageRoot)) fail('pane-registry-unsafe');
           const { packageRoot: root, endpoint, previousDigest } = value;
-          const retained = [];
+          const retained = new Map();
           const verifyPackage = (path, digest) => {
-            const evidence = proof(packageFiles.map(file => join(path, file)));
+            const paths = packageFiles.map(file => join(path, file)), evidence = proof(paths);
             if (hash(JSON.stringify(evidence)) !== digest) fail('pane-registry-unproved');
-            retained.push(evidence);
+            paths.forEach((file, index) => retained.set(relative(dir, file), evidence[index]));
           };
           const pushed = root.startsWith(join(dir, 'packages') + '/');
           try {
             if (pushed) verifyPackage(root, root.split('/').at(-1));
             for (const digest of [endpoint?.digest, previousDigest]) {
               if (!digest) continue;
-              const [[actual, mode]] = proof([join(dir, 'endpoints', 'pane-endpoint-' + digest + '.mjs')]);
+              const name = 'endpoints/pane-endpoint-' + digest + '.mjs';
+              const [[actual, mode]] = proof([join(dir, name)]);
               if (actual !== digest || mode !== 0o600) fail('pane-registry-unproved');
-              retained.push([actual, mode]);
+              retained.set(name, [actual, mode]);
             }
             if (endpoint?.package) verifyPackage(endpoint.package.root, endpoint.package.digest);
             if (endpoint?.fixturePreviousPackage) verifyPackage(endpoint.fixturePreviousPackage.root, endpoint.fixturePreviousPackage.digest);
           } catch { fail('pane-registry-unproved'); }
-          const rawEntries = text.slice(text.indexOf(',"packageRoot":') + ',"packageRoot":'.length + JSON.stringify(root).length, -1);
-          return { text, observation: { root, registrySha256: hash(text), endpointEntriesSha256: hash(rawEntries),
-            artifactsSha256: hash(JSON.stringify(retained)), verifiedPushedRoot: pushed } };
+          const masked = text.replace(',"packageRoot":' + JSON.stringify(root), ',"packageRoot":null');
+          const artifactEntries = [...retained.keys()].sort().map(name => [name, ...retained.get(name)]);
+          return { text, observation: { root, registrySha256: hash(text), endpointEntriesSha256: hash(masked),
+            artifactsSha256: hash(JSON.stringify(artifactEntries)), verifiedPushedRoot: pushed } };
         };
         return {
           async readTopLevelRoot() { return read().observation; },
           async switchTopLevelRoot({ expected, nextRoot }) {
-            if (${race}) publish(read().text.replace(/}$/, ',"fixtureWriterWon":true}'));
+            if (${race}) publish(read().text.replace('"protocol": 1', '"protocol": 1, "fixtureWriterWon": true'));
             const { text, observation: before } = read();
             if (JSON.stringify(before) !== JSON.stringify(expected)) fail('pane-registry-changed');
             if (before && before.root !== nextRoot) publish(text.replace(',"packageRoot":' + JSON.stringify(before.root), ',"packageRoot":' + JSON.stringify(nextRoot)));

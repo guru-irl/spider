@@ -2478,7 +2478,8 @@ it.each([
   { extra: { coreId: "another-core" }, valid: false },
   { extra: { unexpected: true }, valid: false },
   { extra: {}, valid: true },
-])("requires the exact receipt after fresh enrollment switchover: $extra", async ({ extra, valid }) => {
+  { extra: {}, valid: false, omitRegistry: true },
+])("requires exact registry and setup receipts after fresh enrollment switchover: $extra (omit registry: $omitRegistry)", async ({ extra, valid, omitRegistry }) => {
   const f = fixture(), hubMachineId = "22222222-2222-4222-8222-222222222222";
   const peer = { ...f.peer, agentDir: f.agentDir }, events: string[] = [];
   const enrollment = { version: 1 as const, alias: peer.alias, hubMachineId, machineId: peer.machineId, operationId: "op",
@@ -2486,7 +2487,8 @@ it.each([
       agentDir: f.agentDir, npmPrefix: f.npmPrefix } };
   const adapter = create!({ ...f.options, peer, enrollment, transport: {
     ...f.remote, async executeProvision(_target: Peer, request: Record<string, unknown>) {
-      events.push(String(request.action)); return { status: "migration-pending" };
+      events.push(String(request.action));
+      return { status: "migration-pending", ...(omitRegistry ? {} : { registry: { disposition: "absent", before: null, after: null } }) };
     },
     transport: { ...f.remote.transport, async exec(_target: Peer, argv: readonly string[], options: { stdin: Buffer }) {
       expect(argv).toEqual(["roam", "agent", "--v0", "setup"]);
@@ -2496,7 +2498,7 @@ it.each([
     } },
   } });
   const switched = adapter.switchover(peer, "op-1");
-  if (valid) await expect(switched).resolves.toEqual({ status: "migration-pending" });
+  if (valid) await expect(switched).resolves.toEqual({ status: "migration-pending", registry: { disposition: "absent", before: null, after: null } });
   else await expect(switched).rejects.toMatchObject({ code: "invalid-provision-reply" });
-  expect(events).toEqual(["switchover", "setup"]);
+  expect(events).toEqual(omitRegistry ? ["switchover"] : ["switchover", "setup"]);
 });

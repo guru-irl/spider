@@ -59,6 +59,7 @@ const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-r
     "invalid-request", "invalid-staging-name", "unsafe-path", "unsafe-staging", "invalid-chunk", "invalid-chunks",
     "chunk-mismatch", "too-large", "command-failed", "unsafe-context", "machine-mismatch", "invalid-limits", "invalid-file",
     "invalid-release", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch", "published-release-mismatch", "release-install-busy",
+    "registry-transaction-unavailable", "pane-registry-unsafe", "pane-registry-unproved", "pane-registry-changed", "pane-registry-busy", "pane-registry-pending",
     "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "sqlite-shim-guard-required", "sqlite-shim-pin-required", TARGET_SETUP_LOAD_FAILED, "unknown-provision-action", "provision-failed",
     "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth", "provider-unavailable",
@@ -661,12 +662,38 @@ async function run(): Promise<unknown> {
   const provision = join(roam, "provision"), stage = join(provision, operationId);
   const look = action === "install-look" ? parseLookWrite(request.look) : undefined;
   const liveReleaseStage = action === "release-observe" ? stage : undefined;
-  installerDirectory(home, roam, provision, true, undefined, liveReleaseStage);
-  installerDirectory(home, roam, stage, true, undefined, liveReleaseStage);
   if (requestFile === null ? action === "release" : action !== "release" || requestFile !== join(stage, "release-request")) bad("invalid-request");
   const maximum = request.maximum, chunkBytes = request.chunkBytes;
   if (!Number.isSafeInteger(maximum) || maximum <= 0 || maximum > 256 * 1024 * 1024 ||
       !Number.isSafeInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes > 1024 * 1024) bad("invalid-limits");
+  // A missing registry implementation must refuse before staging or changing anything.
+  const switchInput = action === "switchover" ? await (async () => {
+    const cli = text("cli"), release = resolve(dirname(cli), "..", "..");
+    if (!inside(npmPrefix, release)) bad("unsafe-release");
+    checkReleasePublication(home, npmPrefix, cli, maximum);
+    // Check before the transaction can recover a prior journal or write new state.
+    let checkedShim: string;
+    try {
+      const shimModule = await import(pathToFileURL(join(release, "scripts", "extension-shim.mjs")).href);
+      const shimSource: unknown = shimModule.extensionShim(join(release, "dist", "extension.js"));
+      if (typeof shimSource !== "string") throw new TypeError("Expected generated shim text");
+      checkedShim = shimSource;
+    } catch (cause) {
+      throw Object.assign(new Error("Cannot load target setup", { cause }), { code: ${JSON.stringify(TARGET_SETUP_LOAD_FAILED)} });
+    }
+    const prefix = ${JSON.stringify(sqliteGuardMarkerPrefix)};
+    const marker = checkedShim.split("\n", 2)[1] ?? "";
+    const version = marker.slice(prefix.length);
+    if (!marker.startsWith(prefix) || !/^[1-9]/.test(version) || /[^0-9]/.test(version)) bad("sqlite-shim-guard-required");
+    if (version === "1") bad("sqlite-shim-pin-required");
+    const switchover = await import(pathToFileURL(join(release, "scripts", "intercom-switchover.mjs")).href);
+    if (typeof switchover.requirePaneRegistry !== "function") bad("registry-transaction-unavailable");
+    const paneRegistry = await switchover.requirePaneRegistry(globalRoot);
+    if (!paneRegistry || typeof paneRegistry.readTopLevelRoot !== "function" || typeof paneRegistry.switchTopLevelRoot !== "function") bad("registry-transaction-unavailable");
+    return { release, checkedShim, switchover, paneRegistry };
+  })() : undefined;
+  installerDirectory(home, roam, provision, true, undefined, liveReleaseStage);
+  installerDirectory(home, roam, stage, true, undefined, liveReleaseStage);
   let unlock = () => {};
   if (action !== "release" && action !== "release-observe" && action !== "verify") {
     const intents = join(roam, "provision-intents"), intentDir = join(intents, operationId);
@@ -1161,31 +1188,13 @@ async function run(): Promise<unknown> {
       return verification;
     } finally { rmSync(probe, { recursive: true, force: true }); }
   }
-  if (action === "switchover") {
-    const cli = text("cli"), release = resolve(dirname(cli), "..", "..");
-    if (!inside(npmPrefix, release)) bad("unsafe-release");
-    checkReleasePublication(home, npmPrefix, cli, maximum);
+  if (switchInput) {
+    const { release, checkedShim, switchover, paneRegistry } = switchInput;
     ensurePrivate(home, agentDir, false, true);
-    // Check before the transaction can recover a prior journal or write new state.
-    let checkedShim: string;
-    try {
-      const shimModule = await import(pathToFileURL(join(release, "scripts", "extension-shim.mjs")).href);
-      const shimSource: unknown = shimModule.extensionShim(join(release, "dist", "extension.js"));
-      if (typeof shimSource !== "string") throw new TypeError("Expected generated shim text");
-      checkedShim = shimSource;
-    } catch (cause) {
-      throw Object.assign(new Error("Cannot load target setup", { cause }), { code: ${JSON.stringify(TARGET_SETUP_LOAD_FAILED)} });
-    }
-    const prefix = ${JSON.stringify(sqliteGuardMarkerPrefix)};
-    const marker = checkedShim.split("\n", 2)[1] ?? "";
-    const version = marker.slice(prefix.length);
-    if (!marker.startsWith(prefix) || !/^[1-9]/.test(version) || /[^0-9]/.test(version)) bad("sqlite-shim-guard-required");
-    if (version === "1") bad("sqlite-shim-pin-required");
-    const switchover = await import(pathToFileURL(join(release, "scripts", "intercom-switchover.mjs")).href);
     const activeFile = join(roam, "active-release.json"), extensionDir = join(agentDir, "extensions"), shim = join(extensionDir, "spider.ts");
     ensurePrivate(home, extensionDir, false, true);
     const base = switchover.filesystemSwitchoverPorts(activeFile);
-    const ports = { ...base,
+    const ports = { ...base, paneRegistry,
       async backup(file: string, value: string) {
         if (dirname(file) !== agentDir && dirname(file) !== extensionDir) bad("unsafe-path");
         const bytes = Buffer.from(value);
@@ -1222,10 +1231,10 @@ async function run(): Promise<unknown> {
         }
       },
     };
-    const result = await switchover.applyIntercomSwitchover({ operationId, release, settingsFiles: [join(agentDir, "settings.json")],
+    const result = await switchover.applyIntercomSwitchover({ operationId, release, paneRegistryRoot: globalRoot, settingsFiles: [join(agentDir, "settings.json")],
       journalFile: join(roam, "switchover-" + operationId + ".json"),
       legacyRoots: [join(agentDir, "npm", "node_modules", "pi-intercom"), join(agentDir, "node_modules", "pi-intercom")] }, ports);
-    return { status: result.status };
+    return { status: result.status, registry: result.registry };
   }
   bad("unknown-provision-action");
   } finally {

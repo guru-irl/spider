@@ -60,6 +60,7 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
       const live = await options.targetIsLive(display.target);
       if (!current(display)) return false;
       if (live === false) {
+        if (!await enabled(display) || !current(display)) return false;
         await options.stop(machine(display), display.leaseId);
         if (!current(display)) return false;
         display.target = null; display.bound = false; display.leaseId = randomUUID();
@@ -67,6 +68,7 @@ export function createPresentedAuxiliaryPanes(options: PresentedAuxiliaryOptions
       else if (live !== true) return false;
     }
     if (!display.target) {
+      if (!current(display) || await options.observed(display.reservation) !== true || !await enabled(display) || !current(display)) return false;
       const target = await options.launchTarget(display.kind, display.id, display.owner, display.leaseId);
       if (target.kind !== display.kind || target.sessionId !== display.owner.sessionId || target.generation !== display.owner.generation
         || display.kind === 'subagent' && target.runId !== display.id || display.kind === 'console' && target.consoleId !== display.id)

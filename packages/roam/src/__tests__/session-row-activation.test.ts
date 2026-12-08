@@ -3,12 +3,15 @@ import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
+import * as coreLayout from "@spider/db-core/roam/layout";
+import type { Json } from "@spider/db-core/roam/types";
 import { main } from "../cli";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import type { AgentPorts, Peer, RoamConfig, SessionRowReleaseArgs, SessionRowReleaseCommit, SessionRowReleaseRequest,
   SessionRowReleaseResult, Transport } from "../contracts";
-import { exchangeSessionRowRelease, SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseDigest, sessionRowReleaseWorkBinding } from "../session-row-activation";
+import * as release from "../session-row-activation";
+import { exchangeSessionRowRelease, parseSessionRowReleaseRequest, SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseDigest, sessionRowReleaseWorkBinding } from "../session-row-activation";
 import type { SessionRowReleaseStorePorts } from "../stores";
 import { assertCompatibleConsumers, type DiagnosticMachine, type SessionRowFleetPorts } from "../diagnostics";
 import * as controls from "../production-controls";
@@ -40,7 +43,7 @@ async function invoke(root: string, request: unknown, binding?: { agent: AgentPo
   return { exit, stderr, reply: stdout ? JSON.parse(stdout) as unknown : null };
 }
 
-function fixture({ loseReply = false, replyBytes = DEFAULT_LIMITS.replyBytes } = {}) {
+function fixture({ loseReply = false, replyBytes = DEFAULT_LIMITS.replyBytes, afterCommit = () => {} } = {}) {
   const root = privateRoot();
   const file = join(root, "private-effects.sqlite");
   function db<T>(use: (db: DatabaseSync) => T): T {
@@ -87,6 +90,7 @@ function fixture({ loseReply = false, replyBytes = DEFAULT_LIMITS.replyBytes } =
         db(handle => handle.prepare("INSERT INTO steps VALUES(?,?,?,?,?,?)")
           .run(target.storeKey, input.releaseId, input.request.action, step.workId, step.index, JSON.stringify(proof)));
         if (loseReply) { loseReply = false; throw new Error("Lost acknowledgement"); }
+        afterCommit();
         const saved = await this.readStep(target, input, step.index);
         if (!saved) throw new Error("Missing fixture receipt after commit");
         return saved.receipt;
@@ -103,6 +107,41 @@ it("hashes integer-like keys in the approved UTF-16 order", () => {
   // Independent SHA-256 of the contract domain and {"10":3,"2":1,"a":"é","z":2}.
   expect(sessionRowReleaseDigest("request", { z: 2, "10": 3, "2": 1, a: "é" }))
     .toBe("d67c5c31f7e24db07ac262eacb6f18494026b4b5de81cda0242adef74639f254");
+});
+
+// Pinned copy of B1's layout.ts encoder before the inactive core branch lands.
+// The integrated suite also compares the actual core export when it is present.
+function releaseJson(value: Json): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(releaseJson).join(",")}]`;
+  return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${releaseJson(value[key])}`).join(",")}}`;
+}
+
+it("matches the core encoder byte for byte on every approved request, frame and reply", () => {
+  const integrated = (coreLayout as { releaseJson?: (value: Json) => string }).releaseJson;
+  const b2 = (release as typeof release & { sessionRowReleaseCanonicalJson?: (value: unknown) => string }).sessionRowReleaseCanonicalJson;
+  const vectors: { name: string; domain: string; value: Json; hash?: string }[] = [
+    { name: "UTF-16 key order", domain: "request", value: { z: 2, "10": 3, "2": 1, a: "é", "𐀀": 4, "Ａ": 5 } },
+  ];
+  for (const [name, { operation: { args: { requestDigest, ...body } } }] of Object.entries(requests)) {
+    vectors.push({ name, domain: "request", value: body, hash: requestDigest });
+    if ("frame" in body.request && "inputDigest" in body.request) {
+      vectors.push({ name, domain: "frame", value: body.request.frame as Json, hash: body.request.inputDigest });
+    }
+  }
+  for (const [name, { value: { outcome: { value } } }] of Object.entries(replies)) {
+    vectors.push({ name, domain: "fixture", value });
+    if ("receiptDigest" in value && typeof value.receiptDigest === "string") {
+      const { receiptDigest, ...body } = value;
+      vectors.push({ name, domain: "receipt", value: body, hash: receiptDigest });
+    }
+  }
+  for (const { name, domain, value, hash } of vectors) {
+    const coreBytes = Buffer.from(releaseJson(value));
+    if (integrated) expect(Buffer.from(integrated(value)), `${domain}:${name}:core`).toEqual(coreBytes);
+    expect(b2?.(value), `${domain}:${name}`).toBe(coreBytes.toString("utf8"));
+    if (hash) expect(sessionRowReleaseDigest(domain, value), `${domain}:${name}:digest`).toBe(hash);
+  }
 });
 
 it("dispatches the pinned enrolled seed to the exact linked store and returns its progress receipt", async () => {
@@ -205,6 +244,138 @@ it.each([
   expect(f.calls()).toEqual([]);
 });
 
+function redigest(input: {
+  operation: { id: string; args: { requestDigest: string; request: object } };
+}) {
+  const { requestDigest: _, ...body } = input.operation.args;
+  const request = body.request as { frame?: unknown; inputDigest?: string };
+  if (request.frame) request.inputDigest = sessionRowReleaseDigest("frame", request.frame);
+  input.operation.args.requestDigest = sessionRowReleaseDigest("request", body);
+  input.operation.id = `p-${input.operation.args.requestDigest}`;
+  return input;
+}
+
+function alterRestore(to: (r: typeof requests.restore.operation.args.request) => void) {
+  const input = structuredClone(requests.restore);
+  to(input.operation.args.request);
+  return redigest(input);
+}
+
+const sampleMessage = requests.restore.operation.args.request.frame.page.rows[0]!;
+function messages(texts: readonly string[]) {
+  return texts.map((text, i) => ({ ...sampleMessage, seq: 4 + i, part: i,
+    row_key: `${sampleMessage.entry_at}:${sampleMessage.entry_id}:${i}`, text }));
+}
+
+it.each([
+  ["a frame over 256 KiB", () => alterRestore(r => {
+    r.frame.page.rows = messages(Array.from({ length: 3 }, () => "é".repeat(45_000)));
+    r.frame.page.through = 6;
+  })],
+  ["a record over 128 KiB", () => alterRestore(r => { r.frame.page.rows[0]!.text = "é".repeat(65_536); })],
+  ["257 rows", () => alterRestore(r => {
+    r.frame.page.rows = messages(Array.from({ length: 257 }, () => "a"));
+    r.frame.page.through = 260;
+  })],
+  ["step 16,384", () => alterRestore(r => { r.step.index = 16_384; Object.assign(r.step, { previousReceiptDigest: "1".repeat(64) }); })],
+  ["version 2", () => {
+    const input = structuredClone(requests.seed0);
+    input.operation.args.version = 2;
+    return redigest(input);
+  }],
+  ["no instance digest on a later page", () => {
+    const input = structuredClone(requests.inspect);
+    Object.assign(input.operation.args.request.page, { after: 4 });
+    return redigest(input);
+  }],
+  ["a conversation entry ID over 512 UTF-8 bytes", () => alterRestore(r => {
+    const row = r.frame.page.rows[0]!;
+    row.entry_id = "é".repeat(257);
+    row.row_key = `${row.entry_at}:${row.entry_id}:${row.part}`;
+  })],
+  ["a conversation entry timestamp over 512 UTF-8 bytes", () => alterRestore(r => {
+    const row = r.frame.page.rows[0]!;
+    row.entry_at = "é".repeat(257);
+    row.row_key = `${row.entry_at}:${row.entry_id}:${row.part}`;
+  })],
+  ["a conversation row key over 512 UTF-8 bytes", () => alterRestore(r => {
+    const row = r.frame.page.rows[0]!;
+    row.entry_id = "é".repeat(250);
+    row.row_key = `${row.entry_at}:${row.entry_id}:${row.part}`;
+  })],
+] as const)("rejects %s with valid digests before store access", async (_name, mutate) => {
+  const f = fixture();
+  const input = mutate();
+  f.admission.requestDigests.add(input.operation.args.requestDigest);
+  expect((await invoke(f.root, input, f.binding)).reply).toMatchObject({ value: { outcome: { code: 2, value: null } } });
+  expect(f.observations).toEqual([]);
+  expect(f.calls()).toEqual([]);
+});
+
+it("rejects 257 inspection proof items even when the store read succeeds", async () => {
+  const f = fixture();
+  const input = structuredClone(requests.inspect);
+  input.operation.args.request.page.limit = 256;
+  redigest(input);
+  f.admission.requestDigests.add(input.operation.args.requestDigest);
+  const result = structuredClone(replies.inspect.value.outcome.value);
+  result.requestDigest = input.operation.args.requestDigest;
+  result.proof.items = Array.from({ length: 257 }, () => result.proof.items[0]!);
+  f.binding.store.execute = async () => result as SessionRowReleaseResult;
+  expect((await invoke(f.root, input, f.binding)).reply).toMatchObject({ value: { outcome: { code: 3, value: null } } });
+  expect(f.observations).not.toEqual([]);
+  expect(f.committed()).toBe(0);
+});
+
+function frameRequest(frame: object, target: object, scope: object, source?: object) {
+  const base = requests.restore;
+  const basis = base.operation.args.request.basis;
+  return redigest({ ...base, operation: { ...base.operation, args: { ...base.operation.args, target,
+    request: { ...base.operation.args.request, frame, basis: { scope, sourceCut: { ...basis.sourceCut, ...(source && { source }) } } },
+  } } });
+}
+
+function contentRequest(useWorktree: boolean, overrides: { source?: string; hash?: string } = {}) {
+  const target = useWorktree ? requests.seed0.operation.args.target : requests.restore.operation.args.target;
+  return frameRequest({ family: "content", rows: [{ sourceIdentityDigest: "1".repeat(64), occurrence: 1,
+    source: "Fixture guide", hash: "fixture-hash", heading: null, chunk: "Text", is_code: 0, created_at: 1, ...overrides }] },
+  target, { kind: "repo-content", homesDigest: "2".repeat(64), recipientsDigest: "3".repeat(64) }, { ...target, machineId: context.hubMachineId });
+}
+
+it.each([true, false])("routes repo-scoped content only to the worktree store (worktree=%s)", worktree => {
+  const input = contentRequest(worktree);
+  expect(parseSessionRowReleaseRequest(JSON.stringify(input)) !== null).toBe(worktree);
+});
+
+it.each([
+  { hash: "é".repeat(257) }, { source: "/fixture/private-guide" }, { source: "~/fixture-guide" },
+  { source: "file:fixture-guide" }, { source: " HTTPS://example.invalid/a?b=c#part" },
+  { source: "C:\\fixture-guide" }, { source: "Fixture guide?query" }, { source: "Fixture guide#fragment" },
+])("refuses content with an oversized identity or unsanitized label (%j)", async overrides => {
+  const f = fixture();
+  // Exercise both target shapes: the valid worktree control below prevents a
+  // store-kind refusal from disguising a missing row validation check.
+  for (const worktree of [false, true]) {
+    const input = contentRequest(worktree, overrides);
+    f.admission.requestDigests.add(input.operation.args.requestDigest);
+    expect((await invoke(f.root, input, f.binding)).reply).toMatchObject({ value: { outcome: { code: 2, value: null } } });
+  }
+  expect(f.observations).toEqual([]);
+});
+
+it.each([
+  ["mismatched key", "github:example/fixture/2", "https://github.com/example/fixture/pull/1"],
+  ["noncanonical URL", "github:example/fixture/1", "https://github.com/Example/Fixture/pull/1"],
+  ["URL over 512 bytes", `github:${"p".repeat(485)}/fixture/1`, `https://github.com/${"p".repeat(485)}/fixture/pull/1`],
+])("rejects a tracked PR with %s before store access", async (_name, key, url) => {
+  const f = fixture();
+  const input = frameRequest({ family: "status_pull_requests", rows: [{ session_id: context.home.sessionId,
+    key, url, generation: requests.seed0.operation.args.releaseId }] }, requests.seed0.operation.args.target, requests.restore.operation.args.request.basis.scope);
+  f.admission.requestDigests.add(input.operation.args.requestDigest);
+  expect((await invoke(f.root, input, f.binding)).reply).toMatchObject({ value: { outcome: { code: 2, value: null } } });
+  expect(f.observations).toEqual([]);
+});
+
 it("refuses undecodable stdin before runtime selection", async () => {
   const f = fixture();
   const input = Buffer.concat([Buffer.from(seedText), Buffer.from([0xff])]);
@@ -241,6 +412,47 @@ it("refuses before store access when a committed reply cannot fit the configured
   expect(reply).toMatchObject({ value: { outcome: { code: 2, value: null } } });
   expect(f.observations).toEqual([]);
   expect(f.calls()).toEqual([]);
+});
+
+it("fits a small seed reply below the old fixed allowance on both ends", async () => {
+  const f = fixture({ replyBytes: 3000 });
+  const { config, transport, request } = outbound(f);
+  expect(await exchangeSessionRowRelease(config, transport, request, async () => true)).toEqual(replies.seed0.value.outcome);
+  expect(f.committed()).toBe(1);
+});
+
+it("accounts for two JSON-escaped store keys before dispatching a seed", async () => {
+  const f = fixture({ replyBytes: 4096 });
+  const input = structuredClone(requests.seed0);
+  const storeKey = `worktree:${'"\\'.repeat(248)}:main`;
+  input.operation.args.target.storeKey = storeKey;
+  input.operation.args.request.seedCut.source.storeKey = storeKey;
+  input.operation.args.request.home.sessionId = "a".repeat(256);
+  redigest(input);
+  f.admission.requestDigests.add(input.operation.args.requestDigest);
+  expect((await invoke(f.root, input, f.binding)).reply).toMatchObject({ value: { outcome: { code: 2, value: null } } });
+  expect(f.observations).toEqual([]);
+  expect(f.committed()).toBe(0);
+});
+
+it("measures the complete reply against the current limit after a read-back", async () => {
+  const wireBytes = Buffer.byteLength(`${JSON.stringify(replies.seed0)}\n`);
+  const f = fixture({ afterCommit() { f.binding.agent.config.limits.replyBytes = wireBytes - 1; } });
+  const result = await f.send("seed0");
+  expect(result.reply).toMatchObject({ value: { outcome: { code: 3, reason: "session-row-release-reconcile", value: null } } });
+  expect(f.committed()).toBe(1);
+  f.binding.agent.config.limits.replyBytes = DEFAULT_LIMITS.replyBytes;
+  expect((await f.send("seed0")).reply).toEqual(replies.seed0);
+  expect(f.committed()).toBe(1);
+});
+
+it("keeps a read-back seed receipt when the deadline passes during the store effect", async () => {
+  let tick = 0;
+  const now = vi.spyOn(performance, "now").mockImplementation(() => tick);
+  onTestFinished(() => now.mockRestore());
+  const f = fixture({ afterCommit() { tick = 30_001; } });
+  expect((await f.send("seed0")).reply).toEqual(replies.seed0);
+  expect(f.committed()).toBe(1);
 });
 
 it("refuses an unbound production request without opening a runtime or target", async () => {
@@ -317,6 +529,42 @@ it("rejects a self-consistent reply for another stream on the sender", async () 
   transport.exec = async () => Buffer.from(JSON.stringify(replies.wrongStream));
   await expect(exchangeSessionRowRelease(config, transport, request, async () => true)).rejects.toThrow();
   expect(f.committed()).toBe(0);
+});
+
+it("treats an older box's invalid-arguments reply as a refusal, not a receipt", async () => {
+  const f = fixture();
+  const { config, transport, request } = outbound(f);
+  transport.exec = async () => Buffer.from(JSON.stringify({ ok: false, refusal: {
+    code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Use the private v0 agent protocol.",
+  } }));
+  await expect(exchangeSessionRowRelease(config, transport, request, async () => true)).rejects.toThrow("Invalid release reply envelope");
+  expect(f.committed()).toBe(0);
+});
+
+it("delivers an admitted hold to the sender without a receipt digest", async () => {
+  const f = fixture();
+  const { config, transport } = outbound(f);
+  transport.exec = async () => Buffer.from(JSON.stringify(replies.feedHeld));
+  const result = await exchangeSessionRowRelease(config, transport, requests.inspect as SessionRowReleaseRequest, async () => true);
+  expect(result).toEqual(replies.feedHeld.value.outcome);
+  expect(result.value).not.toHaveProperty("receiptDigest");
+  expect(f.committed()).toBe(0);
+});
+
+it("keeps the sender's verified receipt when the deadline passes during exec", async () => {
+  let tick = 0;
+  const now = vi.spyOn(performance, "now").mockImplementation(() => tick);
+  onTestFinished(() => now.mockRestore());
+  const f = fixture();
+  const { config, transport, request } = outbound(f);
+  const exec = transport.exec;
+  transport.exec = async (...args) => {
+    const reply = await exec(...args);
+    tick = 30_001;
+    return reply;
+  };
+  expect(await exchangeSessionRowRelease(config, transport, request, async () => true)).toEqual(replies.seed0.value.outcome);
+  expect(f.committed()).toBe(1);
 });
 
 const fixtureBuild = { builtAt: "2026-12-01T00:00:00.000Z", sha: "1".repeat(40), version: "1.2.3" };

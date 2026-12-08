@@ -1245,7 +1245,7 @@ async function statusBatch(f: ReturnType<typeof statusFixture>) {
 
 it("shifts divergent status rows in owner order and saves each mapping once with the exact SQL result", async () => {
   const hub = versionedStatus(4, 6), local = [makeStatus(1, "Owner first", 90), makeStatus(4, "Owner second", 20), makeStatus(8, "Owner latest", 2)];
-  const f = statusFixture(hub, local), sibling = makeStatus(4, "Other session", 1, siblingSession);
+  const f = statusFixture(hub, local), sibling = makeStatus(4, "Other session", 1, siblingSession as SessionId);
   putStatus(f.owner, sibling);
   const source = openDbReadOnly(f.db(hubWorktree).raw.name, { busyTimeoutMs: 0 })!;
   try { expect(readBackfillStatusSource(source, hubWorktree, primary.home.sessionId)).toEqual(hub); }

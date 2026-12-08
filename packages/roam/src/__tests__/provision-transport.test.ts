@@ -307,6 +307,40 @@ it("accepts only a bounded, path-free permission-tightening count from the box",
   }
 }, 5000);
 
+it("accepts only switchover success with a registry receipt bound to the request", async () => {
+  const f = fixture(); f.consent();
+  const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
+  const request = { action: "switchover", operationId: "op-1", machineId: bootstrapPeer.machineId,
+    globalRoot: bootstrapPeer.globalRoot, node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi,
+    home: "/home/fixture", agentDir: "/home/fixture/.pi/agent", npmPrefix: "/home/fixture/.local" };
+  const reply = (value: unknown) => {
+    f.state.provisionReply = { version: 1, kind: "provision", value };
+    return port.executeProvision(handle, request);
+  };
+  const absent = { status: "migration-pending", registry: { disposition: "absent", before: null, after: null } };
+  const before = { root: "/home/fixture/.local/lib/spider-prior", registrySha256: "a".repeat(64),
+    endpointEntriesSha256: "b".repeat(64), artifactsSha256: "c".repeat(64), verifiedPushedRoot: false };
+  const after = { ...before, root: "/home/fixture/.local/lib/spider", registrySha256: "d".repeat(64) };
+  const advanced = { status: "applied", registry: { disposition: "advanced", before, after } };
+  const pushed = { ...before, root: `${request.globalRoot}/herdr/packages/${"e".repeat(64)}`, verifiedPushedRoot: true };
+  const retained = { status: "already", registry: { disposition: "verified-pushed-root", before: pushed, after: pushed } };
+  for (const value of [absent, advanced, retained]) {
+    await expect.soft(reply(value), value.registry.disposition).resolves.toEqual(value);
+  }
+  const otherPushed = { ...pushed, root: `/home/fixture/other-state/herdr/packages/${"e".repeat(64)}` };
+  for (const [name, value] of [
+    ["legacy success", { status: "applied" }],
+    ["malformed proof", { ...advanced, registry: { ...advanced.registry, after: { ...after, registrySha256: "bad" } } }],
+    ["wrong target release", { ...advanced, registry: { ...advanced.registry, after: { ...after, root: "/home/fixture/other-release" } } }],
+    ["wrong registry root", { ...retained, registry: { ...retained.registry, before: otherPushed, after: otherPushed } }],
+    ["extra field", { ...absent, extra: true }],
+    ["unknown status", { ...absent, status: "finished" }],
+    ["non-string status", { ...absent, status: ["migration-pending"] }],
+  ] as const) {
+    await expect.soft(reply(value), name).rejects.toMatchObject({ code: "invalid-provision-reply" });
+  }
+});
+
 it("validates destination permission paths from provisioning replies", async () => {
   const f = fixture(); f.consent(); const port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
   const request = { action: "switchover", operationId: "op-1", machineId: bootstrapPeer.machineId,

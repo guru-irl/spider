@@ -23,7 +23,7 @@ function fixture() {
 const installed = { pi: "/home/fixture/bin/pi", cli: "/home/fixture/cli.mjs", supervisor: "/home/fixture/supervisor.mjs" };
 const script = getProvisionRemoteScript();
 
-it.each(["valid proof", "missing stamp", "wrong archive digest", "corrupt bundle", "bad build header", "corrupt setup file", "no receipt"] as const)(
+it.each(["valid proof", "missing stamp", "unterminated stamp", "wrong archive digest", "corrupt bundle", "bad build header", "corrupt setup file", "no receipt"] as const)(
   "checks activation against the publication receipt: %s", fault => {
     const { directory: home, digest } = fixture(), npmPrefix = join(home, "prefix"), agentDir = join(home, "agent");
     const globalRoot = join(home, "global"), roam = join(globalRoot, "roam"), machineId = "11111111-1111-4111-8111-111111111111";
@@ -39,11 +39,12 @@ it.each(["valid proof", "missing stamp", "wrong archive digest", "corrupt bundle
     put(join(root, "scripts", "extension-shim.mjs"), readFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), "utf8"));
     put(join(root, "scripts", "intercom-switchover.mjs"), readFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), "utf8"));
     put(join(root, "dist", "extension.js"), fault === "corrupt bundle" ? bundle + "// changed\n" : bundle);
-    if (fault !== "missing stamp") put(join(root, "dist", "extension.js.ready"), marker + "\n");
+    const stamp = fault === "unterminated stamp" ? marker : marker + "\n";
+    if (fault !== "missing stamp") put(join(root, "dist", "extension.js.ready"), stamp);
     const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
     const setupFiles = RELEASE_ENTRIES.filter(name => name !== "dist/extension.js");
     const hashes = setupFiles.map(name => [name, hash(readFileSync(join(root, name)))]);
-    hashes.push(["dist/extension.js.ready", hash(marker + "\n")]);
+    hashes.push(["dist/extension.js.ready", hash(stamp)]);
     const filesSha256 = hash(JSON.stringify(hashes));
     if (fault !== "no receipt") put(join(prefix, ".spider-published.json"), JSON.stringify({ version: 1,
       sha256: fault === "wrong archive digest" ? "b".repeat(64) : digest,

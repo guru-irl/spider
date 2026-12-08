@@ -1,7 +1,8 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, lstatSync, renameSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { createRequire, stripTypeScriptTypes } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,13 +10,34 @@ import { compileFunction } from "node:vm";
 import { migrate, openDb } from "@spider/db-core";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { linkVerifiedStore } from "@spider/db-core/roam/store-links";
+import * as bytesClient from "../../../herdr/src/client/bytes";
+import * as coreClient from "../../../herdr/src/client/hc";
+import * as liveness from "../../../herdr/src/client/liveness";
+import { MessageStore } from "../../../subagents/src/message-store";
 import * as bootstrap from "../bootstrap-script";
+import { DEFAULT_LIMITS } from "../contracts";
 import { openJournal } from "../journal";
 import { inspectLegacyPairServices } from "../legacy-pair-upgrade";
 import { inspectLegacyUpgrade } from "../legacy-upgrade";
+import { provision } from "../provision";
+import { provisionDisposition, type ProvisionPorts } from "../provision-contracts";
+import { createTransport } from "../transport";
+import { bootstrapPeer, healthyInventory, inventoryEnvelope } from "./bootstrap-fixture";
 
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+const pairReply = (value: string) => ({ version: 1, kind: "legacy-pair", value });
+const readyPair = pairReply("legacy-upgrade-ready");
+const heldPair = pairReply("legacy-upgrade-unverified");
+const journalProofHold = pairReply("legacy-upgrade-unverified-journal-proof");
+const journalChangedHold = pairReply("legacy-upgrade-unverified-journal-changed-during-probe");
+const storeIdentityHold = pairReply("legacy-upgrade-unverified-catalog-store-identity");
+const storeChangedHold = pairReply("legacy-upgrade-unverified-catalog-store-changed-during-probe");
+const artifactProofHold = pairReply("legacy-upgrade-unverified-artifact-proof");
 
 // Run the emitted helper with real paths and SQLite. Supply the service reply
 // in process and schedule activity between the two observations, not by time.
@@ -67,8 +89,10 @@ fi
     expect(result.stdout).not.toContain("fixture-secret");
     return JSON.parse(result.stdout);
   }
-  function inspectInProcess({ change, afterStat, beforeSqliteRead, duringServiceProbe, onScratchDirectory, limits, now = () => performance.now() }: {
-    change?: () => void; afterStat?: string; beforeSqliteRead?: true | string; duringServiceProbe?: true; onScratchDirectory?: () => void;
+  function inspectInProcess({ change, afterStat, beforeSqliteRead, duringServiceProbe, onScratchDirectory, mapStat, limits, now = () => performance.now() }: {
+    change?: () => void; afterStat?: string; beforeSqliteRead?: true | string | ((db: DatabaseSync, sql: string) => boolean);
+    duringServiceProbe?: true; onScratchDirectory?: () => void;
+    mapStat?: (file: string, stat: BigIntStats) => void;
     now?: () => number; limits?: { operations?: number; actions?: number; decodedBytes?: number; milliseconds?: number };
   } = {}) {
     let passes = 0, changed = false, reply = "", fixtureError: unknown;
@@ -86,12 +110,14 @@ fi
         lstatSync: (file: string, options?: unknown) => {
           const stat = actual.lstatSync(file, options);
           if (file === afterStat) applyChange();
+          if (typeof stat.ino === "bigint") mapStat?.(file, stat);
           return stat;
         } };
       if (name === "node:os") return { ...actual, homedir: () => home };
       if (name === "node:sqlite" && beforeSqliteRead) return { ...actual, DatabaseSync: class extends DatabaseSync {
         override prepare(sql: string) {
-          if (beforeSqliteRead === true || this.location() === beforeSqliteRead) applyChange();
+          if (typeof beforeSqliteRead === "function" ? beforeSqliteRead(this, sql) :
+              beforeSqliteRead === true || this.location() === beforeSqliteRead) applyChange();
           return super.prepare(sql);
         }
       } };
@@ -121,10 +147,74 @@ fi
     // that reads a copy never reaches that callback, and must fail on its reply.
     if (change && typeof beforeSqliteRead !== "string") expect(changed).toBe(true);
     if (change && betweenPasses) expect(passes).toBe(2);
+    expect(reply).not.toContain(root);
+    expect(reply).not.toContain("fixture-secret");
     return JSON.parse(reply);
   }
   return { root, home, globalRoot, write, inspect, inspectInProcess };
 }
+
+async function expectProvisionHold(f: ReturnType<typeof fixture>, reply: unknown, reason: string) {
+  const peer = bootstrapPeer, home = "/home/fixture", core = { local: "fixture-local", remote: "fixture-remote" };
+  const inv = healthyInventory();
+  const releaseFile = f.write("source/release.tgz", "fixture release"), operationId = "inventory-attempt";
+  const releaseHash = createHash("sha256").update(readFileSync(releaseFile)).digest("hex");
+  const journal = openJournal(join(f.root, "hub-journal.db"));
+  const unexpected = vi.fn((): never => { throw new Error("Unexpected provision effect"); });
+  const confirmed = vi.fn(async () => false);
+  const pairInputs: unknown[] = [];
+  vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
+  vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, [command]) => {
+    if (command === "server") return { version: "0.1.16", core: { id: core.local } };
+    if (command === "machine") return { machines: [{ name: peer.alias, id: core.remote }] };
+    return unexpected();
+  });
+  vi.spyOn(bytesClient, "invokeBytes").mockImplementation(async (_binary, argv, _env, call) => {
+    if (argv.includes(bootstrap.BOOTSTRAP_SCRIPT)) return Buffer.from(JSON.stringify(inventoryEnvelope(inv)));
+    if (!argv.includes(bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT)) return unexpected();
+    pairInputs.push(JSON.parse(call.stdin!.toString()));
+    return Buffer.from(JSON.stringify(reply));
+  });
+  const ports: ProvisionPorts = {
+    transport: createTransport({ binary: "/fixture/hc", env: { HC_SOCKET: join(f.root, "fixture.sock") }, enrolled: [peer] }),
+    journal, limits: DEFAULT_LIMITS, hubMachineId: "00000000-0000-4000-8000-000000000002",
+    source: { agentRoot: dirname(releaseFile), releaseFile, piProviders: [] },
+    release: { pi: "1.2.0", intercom: "spider-owned", spiderSha256: releaseHash, nodeRange: "22.23.4 || 26.4.0" },
+    destination: { home, agentDir: `${home}/.pi/agent`, npmPrefix: `${home}/.local`, supervisor: `${home}/.local/bin/supervisor` },
+    withPeerLock: async (_machineId, work) => work(),
+    confirm: confirmed, present: unexpected, report: unexpected, verifyPeer: unexpected, resources: unexpected, bootId: unexpected,
+    persistPeer: unexpected, permissionTightening: unexpected, setParticipation: unexpected, assertCorePinReplaceIdle: unexpected,
+    bootstrap: { probeAgentDirectory: async () => ({ status: "default", core }),
+      previewSettings: async () => ({ fingerprint: "a".repeat(64), changedKeys: [] }), claimIdentity: unexpected },
+    transfer: { repairAgentDirectory: unexpected, enroll: unexpected, setEnabled: unexpected, cleanupSecrets: unexpected, installRelease: unexpected,
+      installFiles: unexpected, installCredentialFiles: unexpected, auth: unexpected, switchover: unexpected },
+  };
+  const result = await provision({ operation: { id: operationId, kind: "provision", args: {}, machineId: peer.machineId, expectedEpoch: null },
+    peer, selected: [], includeAuth: false, confirmedProviders: [], look: {} }, ports);
+  expect(result).toMatchObject({ code: 1, reason, value: null, repairCommand: null });
+  expect(result[provisionDisposition]).toBe(reason === "legacy-pair-present" ? "terminal" : "pending");
+  expect(pairInputs).toEqual([{ home, globalRoot: peer.globalRoot }]);
+  expect(confirmed).not.toHaveBeenCalled();
+  expect(unexpected).not.toHaveBeenCalled();
+  expect(journal.lookupOperation(operationId)).toBeNull();
+  expect(JSON.stringify(result)).not.toContain("fixture-secret");
+}
+
+it.each([
+  ["legacy-upgrade-blocked", "legacy-pair-present"],
+  ["legacy-upgrade-unverified", "legacy-pair-unverified"],
+  ["legacy-upgrade-unverified-store-size-limit-256-mib", "legacy-pair-unverified-store-size-limit-256-mib"],
+] as const)("keeps the older %s reply readable through provision", async (status, reason) => {
+  await expectProvisionHold(fixture(), pairReply(status), reason);
+});
+
+it.each([
+  ["arbitrary refusal text", { value: "legacy-upgrade-unverified-journal-proof (fixture-secret)" }],
+  ["extra fields on ready", { value: "legacy-upgrade-ready", details: "/private/fixture-secret/key" }],
+  ["unrecognized sidecar names", { value: "legacy-upgrade-unverified-store-sidecar-changed-during-probe (empty: /private/fixture-secret/store.db-wal)" }],
+] as const)("holds without exposing %s from a malformed inventory reply", async (_label, fields) => {
+  await expectProvisionHold(fixture(), { version: 1, kind: "legacy-pair", ...fields }, "legacy-pair-unverified");
+});
 
 it("the destination inventory starts and returns a refusal for an invalid request", () => {
   const result = spawnSync(process.execPath, ["--input-type=module-typescript", "-e", bootstrap.BOOTSTRAP_LEGACY_PAIR_SCRIPT], {
@@ -170,17 +260,19 @@ it.each([false, true])("remote pair inventory reads a valid box configuration (o
   expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: legacy ? "legacy-upgrade-blocked" : "legacy-upgrade-ready" });
 });
 
-it.each(["pending", "historical", "malformed"] as const)("remote pair inventory checks %s enrollment journal evidence", state => withLiveJournal((f, file) => {
+it.each(["pending", "historical", "malformed"] as const)("remote pair inventory checks %s enrollment journal evidence", async state => withLiveJournal(async (f, file) => {
   const suffixes = ["", "-wal", "-shm", "-journal"], bytes = () => suffixes.map(suffix => existsSync(file + suffix) ? readFileSync(file + suffix) : null);
-  const before = bytes();
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: state === "pending" ? "legacy-upgrade-blocked" :
-    state === "malformed" ? "legacy-upgrade-unverified" : "legacy-upgrade-ready" });
+  const before = bytes(), reply = f.inspect();
   expect(bytes()).toEqual(before);
+  if (state === "malformed") {
+    expect(reply).toEqual(journalProofHold);
+    await expectProvisionHold(f, reply, "legacy-pair-unverified-journal-proof");
+  } else expect(reply).toEqual(pairReply(state === "pending" ? "legacy-upgrade-blocked" : "legacy-upgrade-ready"));
 }, journal => {
   const hub = "11111111-1111-4111-8111-111111111111", box = "22222222-2222-4222-8222-222222222222", third = "33333333-3333-4333-8333-333333333333";
-  const id = "pair-operation", pairId = "pair-fixture", graph = "a".repeat(64);
+  const id = state === "malformed" ? "fixture-secret-operation" : "pair-operation", pairId = "pair-fixture", graph = "a".repeat(64);
   journal.begin({ id, machineId: hub, expectedEpoch: null, kind: "intercom-enrollment", args: { graphDigest: graph } });
-  journal.record(id, "intercom-peer-consent", state === "malformed" ? { approved: true, graphDigest: graph, pairs: [pairId] } :
+  journal.record(id, "intercom-peer-consent", state === "malformed" ? { approved: true, graphDigest: graph, pairs: [pairId], body: "fixture-secret" } :
     { approved: true, graphDigest: graph, actor: "fixture", at: 1, fences: { [pairId]: null }, pairs: [{ pairId, edgeEpoch: "edge-fixture",
       source: { machineId: box, alias: "first.invalid" }, target: { machineId: third, alias: "second.invalid" },
       connector: { tunnelId: "tunnel-fixture", session: "fixture", remotePort: 2222 } }] });
@@ -202,16 +294,39 @@ function withWalHolder<T>(file: string, run: (db: DatabaseSync) => T): T {
   try { return run(db); } finally { if (db.isOpen) db.close(); }
 }
 
-function withLiveJournal(run: (f: ReturnType<typeof fixture>, file: string, writer: DatabaseSync) => void,
-  seed?: (journal: ReturnType<typeof openJournal>) => void) {
+function withLiveJournal<T>(run: (f: ReturnType<typeof fixture>, file: string, writer: DatabaseSync) => T,
+  seed?: (journal: ReturnType<typeof openJournal>) => void): T {
   const f = fixture(), file = join(f.globalRoot, "roam", "journal.db"), journal = openJournal(file);
   seed?.(journal);
   const writer = new DatabaseSync(file);
   try {
     writer.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0; CREATE TABLE ordinary (value INTEGER); INSERT INTO ordinary VALUES (1)");
-    run(f, file, writer);
+    return run(f, file, writer);
   } finally { writer.close(); }
 }
+
+it.each(["between observations", "after the first journal read"])("holds when a pending enrollment commits %s", when => withLiveJournal((f, file, writer) => {
+  const id = "new-enrollment", hub = "11111111-1111-4111-8111-111111111111", pairId = "fixture-pair", graph = "a".repeat(64);
+  const digest = createHash("sha256").update(JSON.stringify({ args: { graphDigest: graph }, expectedEpoch: null,
+    kind: "intercom-enrollment", machineId: hub })).digest("hex");
+  const approval = JSON.stringify({ approved: true, actor: "fixture-secret", at: 1, graphDigest: graph, fences: { [pairId]: null }, pairs: [{
+    pairId, edgeEpoch: "fixture-edge", source: { machineId: "22222222-2222-4222-8222-222222222222", alias: "first.invalid" },
+    target: { machineId: "33333333-3333-4333-8333-333333333333", alias: "second.invalid" },
+    connector: { tunnelId: "fixture-tunnel", session: "fixture-session", remotePort: 2222 },
+  }] });
+  const reply = f.inspectInProcess({
+    // The bounded count query comes after the schema read, inside the same read transaction.
+    beforeSqliteRead: when === "after the first journal read" ? (db, sql) => db.location() === file && sql.includes("OFFSET 131072") : undefined,
+    change: () => {
+      writer.exec("BEGIN");
+      writer.prepare("INSERT INTO roam_operations(operation_id,kind,machine_id,digest) VALUES (?, 'intercom-enrollment', ?, ?)").run(id, hub, digest);
+      writer.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?, 'intercom-peer-consent', ?)").run(id, approval);
+      writer.exec("COMMIT");
+    },
+  });
+  expect(reply).toEqual(journalChangedHold);
+  expect(f.inspectInProcess()).toEqual(pairReply("legacy-upgrade-blocked"));
+}));
 
 it.each(["between observations", "after WAL metadata is read"])("allows an unrelated journal commit %s", when => withLiveJournal((f, file, writer) => {
   const second = new DatabaseSync(file);
@@ -251,7 +366,7 @@ it.each(["symlink", "hard link", "wrong mode", "rollback journal", "orphan WAL",
     if (kind === "wrong mode") chmodSync(file, 0o644);
     if (kind === "rollback journal") f.write("spider/roam/journal.db-journal", "rollback evidence");
   }
-  expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+  expect(f.inspectInProcess()).toEqual(journalProofHold);
 });
 
 it.each(["both", "WAL", "SHM"])("leaves a closed WAL journal unchanged without %s sidecars", missing => {
@@ -268,7 +383,7 @@ it.each(["both", "WAL", "SHM"])("leaves a closed WAL journal unchanged without %
   expect(entries()).toEqual(before);
 });
 
-it("holds and names an empty sidecar if the last journal holder closes before the read", () => {
+it.each(["real metadata", "reused WAL inode"])("holds and names an empty WAL when the journal holder closes before the read (%s)", async scenario => {
   const f = fixture(), directory = join(f.globalRoot, "roam"), file = join(directory, "journal.db");
   openJournal(file);
   const before = readFileSync(file), holder = new DatabaseSync(file);
@@ -276,13 +391,21 @@ it("holds and names an empty sidecar if the last journal holder closes before th
     // No outstanding frames: the holder's own last close won't alter the main DB.
     holder.prepare("SELECT 1 FROM roam_operations LIMIT 1").get();
     expect(readdirSync(directory).sort()).toEqual(["journal.db", "journal.db-shm", "journal.db-wal"]);
+    const walPath = `${file}-wal`, beforeWal = lstatSync(walPath, { bigint: true });
+    expect(beforeWal.size).toBe(0n);
     const reply = f.inspectInProcess({ beforeSqliteRead: true, change: () => {
       expect(process.umask()).toBe(0o077);
       holder.close();
       expect(readdirSync(directory).sort()).toEqual(["journal.db"]);
+    }, mapStat: (path, stat) => {
+      // A filesystem can reuse the inode and have coarse or missing birth times.
+      if (scenario === "reused WAL inode" && path === walPath && !holder.isOpen) {
+        stat.ino = beforeWal.ino;
+        stat.birthtimeNs = beforeWal.birthtimeNs;
+      }
     } });
-    expect(reply).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-journal-sidecar-changed-during-probe",
-      createdSidecars: ["journal.db-wal"] });
+    expect(reply).toEqual(pairReply("legacy-upgrade-unverified-journal-sidecar-changed-during-probe (empty: journal.db-wal)"));
+    await expectProvisionHold(f, reply, "legacy-pair-unverified-journal-sidecar-changed-during-probe (empty: journal.db-wal)");
     expect(readFileSync(file)).toEqual(before);
     expect(readdirSync(directory).sort()).toEqual(["journal.db", "journal.db-wal"]);
     const wal = lstatSync(`${file}-wal`);
@@ -298,7 +421,7 @@ it.each([
   ["decoded bytes", { decodedBytes: 900 }],
 ] as const)("holds when relevant journal evidence exceeds the %s budget", (_name, limits) => withLiveJournal(f => {
   expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" });
-  expect(f.inspectInProcess({ limits })).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+  expect(f.inspectInProcess({ limits })).toEqual(journalProofHold);
 }, journal => {
   for (const id of ["retired-a", "retired-b"]) {
     journal.begin({ id, machineId: "11111111-1111-4111-8111-111111111111", expectedEpoch: null,
@@ -309,9 +432,7 @@ it.each([
 
 it("holds when the journal proof reaches its deadline", () => withLiveJournal(f => {
   let now = 0;
-  expect(f.inspectInProcess({ limits: { milliseconds: 1 }, now: () => now++ })).toEqual({
-    version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified",
-  });
+  expect(f.inspectInProcess({ limits: { milliseconds: 1 }, now: () => now++ })).toEqual(journalProofHold);
 }));
 
 it("remote pair inventory reads committed enrollment from a live journal WAL", () => {
@@ -377,19 +498,32 @@ it.each(["local", "bridge"] as const)("compares a new %s mailbox route against t
     } });
     // The two observations disagree when a bridge route appears. That is a
     // hold, not proof that the installation can proceed.
-    expect(result).toEqual({ version: 1, kind: "legacy-pair", value: kind === "local" ? "legacy-upgrade-ready" : "legacy-upgrade-unverified" });
+    expect(result).toEqual(kind === "local" ? readyPair : pairReply("legacy-upgrade-unverified-artifacts-changed-during-probe"));
   } finally { db.close(); }
 });
 
-it("does not exempt a detached global mailbox receipt without a matching row", () => {
-  const f = fixture(), file = join(f.globalRoot, "spider.db"), db = openDb(file);
-  try { migrate(db, "global", { machineId: "00000000-0000-4000-8000-000000000001", globalRoot: f.globalRoot }); }
-  finally { db.close(); }
-  chmodSync(file, 0o600);
-  f.write(`spider/intercom-routes/1-${"0".repeat(64)}.json`, JSON.stringify({ kind: "local", messageId: "fixture-message" }));
-  withWalHolder(file, () => {
-    expect(f.inspectInProcess()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-blocked" });
-  });
+it.each([
+  ["local", "legacy-upgrade-ready"],
+  ["bridge", "legacy-upgrade-blocked"],
+] as const)("agrees with local inventory on a detached %s receipt from MessageStore", async (kind, status) => {
+  const f = fixture();
+  f.write("spider/roam/machine.json", JSON.stringify({ machineId: fixtureMachine }));
+  f.write("spider/roam/config.json", JSON.stringify({ enabled: false, role: "hub", machineId: fixtureMachine,
+    hubMachineId: fixtureMachine, coreUnit: "fixture.service" }));
+  const file = seedInventoryStore(f, "spider/spider.db", "global"), db = openDb(file, { checkpointOnClose: false });
+  try {
+    db.exec("PRAGMA synchronous=OFF; PRAGMA wal_autocheckpoint=0");
+    const id = new MessageStore(db).enqueue({ toSession: "recipient", body: "fixture-secret", route: { kind, messageId: "fixture-secret-id" } });
+    const routes = join(f.globalRoot, "intercom-routes"), [name] = readdirSync(routes), proof = join(routes, name);
+    const before = readFileSync(proof);
+    expect(db.prepare("DELETE FROM message_mirror WHERE id=?").run(id).changes).toBe(1);
+    const local = await inspectLegacyUpgrade(f.globalRoot);
+    expect(local.status).toBe(status);
+    if (kind === "local") expect(local.localMailbox).toEqual({ attached: 0, detached: 1 });
+    expect(f.inspectInProcess()).toEqual(pairReply(status));
+    expect(readFileSync(proof)).toEqual(before);
+    expect(db.prepare("SELECT id FROM message_mirror WHERE id=?").get(id)).toBeUndefined();
+  } finally { db.close(); }
 });
 
 it("remote pair inventory blocks a global route when the mailbox is missing", () => {
@@ -464,13 +598,11 @@ it("verifies a recorded store locator rather than discovering it through Git", (
     renameSync(file, `${file}.original`);
     writeFileSync(file, readFileSync(`${file}.original`), { mode: 0o600 });
     withWalHolder(file, () => {
-      expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+      expect(f.inspect()).toEqual(storeIdentityHold);
     });
   });
 });
 
-const readyPair = { version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" };
-const heldPair = { ...readyPair, value: "legacy-upgrade-unverified" };
 const fixtureMachine = "00000000-0000-4000-8000-000000000002";
 const alternateAuthority = "00000000-0000-4000-8000-000000000003";
 const fixtureStoreKey = "repo:fixture";
@@ -520,7 +652,7 @@ it.each(["between observations", "during the service probe"])("holds on a change
   withWalHolder(f.catalog, catalog => withWalHolder(f.store, () => withWalHolder(replacement, () => {
     const relink = () => catalog.prepare("UPDATE roam_store_links SET file=?,dev=?,ino=? WHERE store_key=?")
       .run(replacement, String(dev), String(ino), fixtureStoreKey);
-    expect(f.inspectInProcess({ change: relink, duringServiceProbe: when === "during the service probe" ? true : undefined })).toEqual(heldPair);
+    expect(f.inspectInProcess({ change: relink, duringServiceProbe: when === "during the service probe" ? true : undefined })).toEqual(storeChangedHold);
     // Both links pass alone. The change, not a malformed replacement, holds.
     expect(f.inspectInProcess()).toEqual(readyPair);
   })));
@@ -538,28 +670,30 @@ it("holds when the catalog inode changes even with the same rows and identity", 
         first.close();
         renameSync(replacement, file);
         next = openWalHolder(file);
-      } })).toEqual(heldPair);
+      } })).toEqual(storeChangedHold);
       expect(f.inspectInProcess()).toEqual(readyPair);
     });
   } finally { next?.close(); }
 });
 
 it.each([
-  ["key", "store_key", "repo:different"],
+  ["key", "store_key", "repo:fixture-secret"],
   ["machine", "machine_id", alternateAuthority],
   ["stream", "stream_id", alternateAuthority],
-] as const)("holds on a linked store whose %s differs from the catalog", (_case, column, wrong) => {
+] as const)("holds on a linked store whose %s differs from the catalog", async (_case, column, wrong) => {
   const f = inventoryStoreFixture();
-  withWalHolder(f.catalog, () => withWalHolder(f.store, store => {
+  const reply = withWalHolder(f.catalog, () => withWalHolder(f.store, store => {
     store.prepare(`UPDATE roam_meta SET ${column}=? WHERE id=1`).run(wrong);
-    expect(f.inspectInProcess()).toEqual(heldPair);
+    return f.inspectInProcess();
   }));
+  expect(reply).toEqual(storeIdentityHold);
+  await expectProvisionHold(f, reply, "legacy-pair-unverified-catalog-store-identity");
 });
 
 it("holds when the catalog authority changes without a locator change", () => {
   const f = inventoryStoreFixture();
   withWalHolder(f.catalog, catalog => withWalHolder(f.store, () => {
-    expect(f.inspectInProcess({ change: () => catalog.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run(alternateAuthority) })).toEqual(heldPair);
+    expect(f.inspectInProcess({ change: () => catalog.prepare("UPDATE roam_meta SET stream_id=? WHERE id=1").run(alternateAuthority) })).toEqual(storeChangedHold);
     expect(f.inspectInProcess()).toEqual(readyPair);
   }));
 });
@@ -593,7 +727,7 @@ it.each(["catalog", "store"] as const)("holds when the last %s holder closes in 
       holder.close();
       expect(existsSync(`${file}-wal`)).toBe(false);
       expect(existsSync(`${file}-shm`)).toBe(false);
-    } })).toEqual({ ...heldPair, value: "legacy-upgrade-unverified-store-sidecar-changed-during-probe", createdSidecars: [suffix] });
+    } })).toEqual(pairReply(`legacy-upgrade-unverified-store-sidecar-changed-during-probe (empty: ${suffix})`));
     expect(holder.isOpen).toBe(false);
     expect(readFileSync(file)).toEqual(bytes);
     expect(existsSync(`${file}-shm`)).toBe(false);
@@ -611,7 +745,7 @@ it.each(["readable-by-others", "hard link", "rollback journal"] as const)("holds
     if (kind === "readable-by-others") chmodSync(wal, 0o644);
     if (kind === "hard link") linkSync(wal, `${wal}.alias`);
     if (kind === "rollback journal") writeFileSync(`${f.store}-journal`, "unexpected rollback", { mode: 0o600 });
-    expect(f.inspectInProcess()).toEqual(heldPair);
+    expect(f.inspectInProcess()).toEqual(storeIdentityHold);
   }));
 });
 
@@ -626,10 +760,17 @@ it("remote pair inventory refuses an unavailable mapped repository", () => {
   });
 });
 
-it("names the 256 MiB global-store size limit", () => {
-  const f = fixture(), file = join(f.globalRoot, "spider.db");
-  writeFileSync(file, "", { mode: 0o600 }); truncateSync(file, 256 * 1024 * 1024 + 1);
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-store-size-limit-256-mib" });
+it("reads a catalog above the old copy cap without taking a snapshot", () => {
+  const f = fixture(), file = seedInventoryStore(f, "spider/spider.db", "global");
+  // Extend a valid catalog sparsely. The selected rows and SQLite pages are unchanged.
+  const size = 256 * 1024 * 1024 + 4096;
+  truncateSync(file, size);
+  withWalHolder(file, () => {
+    let copies = 0;
+    expect(f.inspectInProcess({ onScratchDirectory: () => copies++ })).toEqual(readyPair);
+    expect(copies).toBe(0);
+    expect(lstatSync(file).size).toBe(size);
+  });
 });
 
 it("names the 1024 catalog-entry limit", () => {
@@ -651,9 +792,9 @@ it.each([
   ["empty", "legacy-upgrade-ready"],
   ["file", "legacy-upgrade-blocked"],
   ["failed", "legacy-upgrade-blocked"],
-  ["bad-output", "legacy-upgrade-unverified"],
-  ["error", "legacy-upgrade-unverified"],
-  ["stderr", "legacy-upgrade-unverified"],
+  ["bad-output", "legacy-upgrade-unverified-artifact-proof"],
+  ["error", "legacy-upgrade-unverified-artifact-proof"],
+  ["stderr", "legacy-upgrade-unverified-artifact-proof"],
 ] as const)("remote pair inventory classifies service-manager output: %s", (manager, value) => {
   expect(fixture().inspect(manager)).toEqual({ version: 1, kind: "legacy-pair", value });
 });
@@ -686,13 +827,15 @@ it("remote pair inventory permits unrelated authorized keys and services", () =>
 
 it("remote pair inventory fails closed when host resources cannot be inspected", () => {
   const f = fixture();
-  expect(f.inspect("unavailable")).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+  expect(f.inspect("unavailable")).toEqual(artifactProofHold);
 });
 
-it("remote pair inventory fails closed on a symlinked authorization file", () => {
+it("remote pair inventory fails closed on a symlinked authorization file", async () => {
   const f = fixture(), target = f.write("other-key", "fixture-secret\n");
   mkdirSync(join(f.home, ".ssh"), { mode: 0o700 });
   symlinkSync(target, join(f.home, ".ssh/authorized_keys"));
-  expect(f.inspect()).toEqual({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified" });
+  const reply = f.inspect();
+  expect(reply).toEqual(artifactProofHold);
+  await expectProvisionHold(f, reply, "legacy-pair-unverified-artifact-proof");
   expect(readFileSync(target, "utf8")).toBe("fixture-secret\n");
 });

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { performance } from "node:perf_hooks";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb, openDbReadOnly, type Db } from "../db";
 import { migrate } from "../migrate";
@@ -9,6 +10,7 @@ import { batchRecord, HARD_BATCH_BYTES, parseRoamJson, validateBatch, writePriva
 import { createReplicaEffects } from "../roam/effects";
 import { ensureScopedStartupIndex, exportBatch, exportBulkRows, exportScopedExchange } from "../roam/export";
 import * as generated from "../roam/generated";
+import * as sessionLayout from "../roam/layout";
 import { prepareStore, validateRoamLayout } from "../roam/layout";
 import { readLocal } from "../roam/local-state";
 import { validateScopedFrame } from "../roam/scoped-codec";
@@ -112,7 +114,7 @@ function rowsOf<T extends BatchRecord = RecordChange>(artifact: Pick<BatchArtifa
   return bytes.trimEnd().split("\n").slice(1).map(line => JSON.parse(line) as T);
 }
 async function accept(dest: ReplicaFixture, artifact: BatchArtifact, applyOptions = options): Promise<void> {
-  const batch = await validateBatch(artifact, { storeKey: STORE, senderMachine: artifact.header.senderMachine,
+  const batch = await validateBatch(artifact, { storeKey: dest.storeKey, senderMachine: artifact.header.senderMachine,
     senderStream: artifact.header.senderStream, now: NOW, peerToHub: dest.machineId === HUB });
   expect(applyBatch(dest.db, batch, applyOptions)).toMatchObject({ through: artifact.header.through, sha256: artifact.sha256 });
 }
@@ -199,6 +201,32 @@ it("adds deterministic keys to populated pre-O schema 14 without recapturing row
   expect(db.pragma("schema_version")).toBe(layout);
 });
 
+it("adds missing decisions schema despite unrelated trigger drift and records capture off", () => {
+  const fixture = replica();
+  const { db } = fixture;
+  db.exec(preO);
+  insertSession(fixture);
+  seed(fixture);
+  insertDecision(db);
+  db.exec("DROP TABLE status_pull_requests; DROP TRIGGER roam_todos_capture_ai");
+  const before = ledger(db);
+  expect(db.prepare("SELECT capture_enabled FROM roam_meta").pluck().get()).toBe(1);
+  const migration = { machineId: HUB, globalRoot: fixture.root };
+  migrate(db, "worktree", migration);
+  db.prepare("INSERT INTO status_pull_requests(session_id,key,url,generation) VALUES (?,?,?,?)").run(SESSION, pr.key, pr.url, pr.generation);
+  expect(db.prepare("SELECT roam_key FROM status_pull_requests").pluck().get()).toBe(pr.roam_key);
+  expect(db.prepare("SELECT roam_key FROM decisions").pluck().get()).toBe(decision.roam_key);
+  expect(db.prepare("SELECT capture_enabled, problem FROM roam_meta").get()).toEqual({
+    capture_enabled: 0, problem: "Roaming trigger layout drift: roam_todos_capture_ai",
+  });
+  expect(validateRoamLayout(db, "worktree", "inspect")).toMatchObject({ captureSafe: false, needsWrite: false, triggerDrift: ["roam_todos_capture_ai"] });
+  expect(rowTriggers(db)).toEqual([]);
+  expect(ledger(db)).toEqual(before);
+  const version = db.pragma("schema_version");
+  migrate(db, "worktree", migration);
+  expect(db.pragma("schema_version")).toBe(version);
+});
+
 it("leaves capture and seeding off for inactive O rows without turning off core capture", () => {
   const fixture = replica();
   const { db } = fixture;
@@ -273,7 +301,7 @@ function prepareFixture(enableCore = false) {
   const guard = () => {
     if (pin().instanceDigest !== request.target.instanceDigest) throw new Error("Fixture link changed");
   };
-  return { ...fixture, request, guard };
+  return { ...fixture, storeKey, request, guard };
 }
 
 function schemaObjects(db: Db) {
@@ -417,11 +445,71 @@ it.each([
   insertRows(db);
   db.exec(sql);
   const before = schemaObjects(db);
+  const exec = vi.spyOn(db, "exec");
+  onTestFinished(() => exec.mockRestore());
   const { instanceDigest: _privateDigest, ...publicTarget } = request.target;
   expect(prepareStore(db, request, guard)).toEqual({ version: 1, action: "prepare-store", releaseId: request.releaseId,
     target: publicTarget, requestDigest: request.requestDigest, status: "held", code, lastReceiptDigest: null, feed: null });
+  // Rollback alone cannot tell whether an index build started before the audit.
+  expect(exec.mock.calls.filter(([statement]) => /^\s*CREATE\b/i.test(statement))).toEqual([]);
   expect(schemaObjects(db)).toEqual(before);
   expect(ledger(db)).toEqual([]);
+});
+
+it.each([
+  { label: "the default", limits: undefined, deadline: 5_000 },
+  { label: "a shorter injected limit", limits: { lockBudgetMs: 25 }, deadline: 25 },
+  { label: "a limit above the owner wait", limits: { lockBudgetMs: 60_000 }, deadline: 29_999 },
+])("stops before the second index when prepare spends $label", ({ limits, deadline }) => {
+  const { db, request, guard } = prepareFixture();
+  const before = schemaObjects(db);
+  const ownerWait = db.pragma("busy_timeout");
+  expect(ownerWait).toBe(30_000);
+  let now = 0;
+  let ddlWait: unknown;
+  const indexes: string[] = [];
+  const original = db.exec;
+  const exec = vi.spyOn(db, "exec").mockImplementation(sql => {
+    if (sql.startsWith("CREATE INDEX")) indexes.push(sql);
+    original(sql);
+    if (sql === legacyIndex) {
+      ddlWait = db.pragma("busy_timeout");
+      now = deadline;
+    }
+  });
+  onTestFinished(() => exec.mockRestore());
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    expect(prepareStore(db, request, guard, limits)).toMatchObject({ status: "held", code: "resource-hold" });
+  } finally { clock.mockRestore(); }
+  expect(indexes).toEqual([legacyIndex]);
+  expect(ddlWait).toBe(0);
+  expect(db.pragma("busy_timeout")).toBe(ownerWait);
+  expect(schemaObjects(db)).toEqual(before);
+  expect(db.raw.inTransaction).toBe(false);
+});
+
+it("refuses an invalid prepare budget without creating layout objects", () => {
+  const { db, request, guard } = prepareFixture();
+  const before = schemaObjects(db);
+  for (const lockBudgetMs of [0, -1, 0.5, Infinity, NaN]) {
+    expect(prepareStore(db, request, guard, { lockBudgetMs })).toMatchObject({ status: "held", code: "resource-hold" });
+    expect(schemaObjects(db)).toEqual(before);
+  }
+});
+
+it("leaves a competing writer and the prepare handle's timeout unchanged", () => {
+  const { db, request, guard } = prepareFixture();
+  const owner = openDb(db.raw.name, { fileMustExist: true, checkpointOnClose: false, busyTimeoutMs: 0 });
+  onTestFinished(() => owner.close());
+  db.raw.pragma("busy_timeout = 10");
+  const before = schemaObjects(db);
+  owner.raw.transaction(() => {
+    expect(prepareStore(db, request, guard, { lockBudgetMs: 5 })).toMatchObject({ status: "held", code: "busy" });
+    expect(db.pragma("busy_timeout")).toBe(10);
+    expect(schemaObjects(db)).toEqual(before);
+    expect(owner.raw.inTransaction).toBe(true);
+  }).immediate();
 });
 
 it("replays only the bound prepare receipt after reopen and refuses a conflicting request or lost index", () => {
@@ -763,6 +851,196 @@ it("returns an empty completion without a ledger effect and will not restart it 
   expect(after.versions).toEqual(before.versions);
   expect(after.meta).toEqual(before.meta);
   expect(after.receipts).toHaveLength(2);
+});
+
+type FixtureDeactivateInput = Omit<Parameters<typeof sessionLayout.deactivateStore>[1], "requestDigest">;
+function signDeactivate(input: FixtureDeactivateInput & { requestDigest?: string }) {
+  const { requestDigest: _digest, ...unsigned } = input;
+  return { ...unsigned, requestDigest: fixtureDigest("request", unsigned) };
+}
+
+// B-P-v1.1's deactivate vector binds a new release to the original activation.
+function deactivateArgs(prepare: Parameters<typeof prepareStore>[1], prepareReceiptDigest: string) {
+  return signDeactivate({ version: 1, releaseId: "00000000-0000-4000-8000-000000000005",
+    target: prepare.target, hubMachineId: prepare.hubMachineId, manifestDigest: prepare.manifestDigest,
+    request: { action: "deactivate-store", activationDigest: prepare.request.activationDigest, prepareReceiptDigest,
+      step: { workId: "00000000-0000-4000-8000-000000000033", index: 0, previousReceiptDigest: null } } });
+}
+
+function preparedForRemoval(f: ReturnType<typeof prepareFixture>) {
+  const receipt = prepareStore(f.db, f.request, f.guard);
+  if (receipt.status !== "complete") throw new Error(`Expected prepare to complete, got ${receipt.code}`);
+  return deactivateArgs(f.request, receipt.receiptDigest);
+}
+
+function removalState(db: Db) {
+  return { ...seedStoreState(db), sessions: db.prepare("SELECT * FROM roam_sessions ORDER BY session_id").all(),
+    applyReceipts: db.prepare("SELECT * FROM roam_receipts ORDER BY peer_machine, batch_id").all() };
+}
+
+it.each([false, true])("deactivates exactly the prepared group and replays after reopen (base capture=%s)", capture => {
+  const f = releaseSeedFixture(capture);
+  const { db, guard } = f;
+  releaseSeedRows(db);
+  const prepared = f.prepareEffect();
+  const seedArgs = f.requestAtCut(prepared);
+  expect(sessionSeed.seedStore(db, seedArgs, guard)).toMatchObject({ status: "complete", boundary: { committedRows: 3 } });
+  const args = deactivateArgs(f.prepare, prepared);
+  const before = removalState(db);
+  const removedNames = new Set(optionalTriggerSql(db).map(([name]) => name));
+  expect(removedNames.size).toBeGreaterThan(1);
+  const digests = { optionalGroupDigest: null, legacyStartupIndexDigest: fixtureDigest("index", legacyIndex),
+    sessionRowsStartupIndexDigest: fixtureDigest("index", sessionRowsIndex) };
+  const unsigned = { version: 1, action: "deactivate-store", releaseId: args.releaseId, target: args.target,
+    requestDigest: args.requestDigest, ...args.request.step, status: "complete",
+    proof: { layoutDigest: fixtureDigest("layout", digests), ...digests } };
+  const expected = { ...unsigned, receiptDigest: fixtureDigest("receipt", unsigned) };
+
+  sessionLayout.deactivateStore(db, args, guard); // Lose the reply and prove the result from the store.
+  const reopened = openDb(db.raw.name, { fileMustExist: true, checkpointOnClose: false });
+  onTestFinished(() => reopened.close());
+  const result = reopened.prepare(`SELECT request_digest, receipt_digest, receipt_json FROM ${receiptTable} WHERE action='deactivate-store'`).get() as
+    { request_digest: string; receipt_digest: string; receipt_json: string } | undefined;
+  expect(result?.request_digest).toBe(args.requestDigest);
+  expect(result?.receipt_digest).toBe(expected.receiptDigest);
+  expect(JSON.parse(result!.receipt_json)).toEqual(expected);
+  expect(startupIndexes(reopened)).toEqual([legacyIndex, sessionRowsIndex]);
+  expect(validateRoamLayout(reopened, "worktree", "inspect")).toMatchObject({ captureSafe: true, needsWrite: false, triggerDrift: [] });
+  const after = removalState(reopened);
+  expect(after.schema).toEqual(before.schema.filter(object => {
+    const { type, name } = object as { type: string; name: string };
+    return type !== "trigger" || !removedNames.has(name);
+  }));
+  const priorReceipts = reopened.prepare(`SELECT * FROM ${receiptTable} WHERE action != 'deactivate-store' ORDER BY release_id, action, work_id, step_index`).all();
+  expect({ ...after, schema: before.schema, receipts: priorReceipts }).toEqual(before);
+  expect(after.receipts).toHaveLength(before.receipts.length + 1);
+  expect(sessionLayout.deactivateStore(reopened, args, guard)).toEqual(expected);
+  expect(prepareStore(reopened, f.prepare, guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(sessionSeed.seedStore(reopened, seedArgs, guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(removalState(reopened)).toEqual(after);
+});
+
+it("rolls back group removal and the receipt together when authority lapses", () => {
+  const f = prepareFixture(true);
+  const args = preparedForRemoval(f);
+  const before = removalState(f.db);
+  const reader = openDbReadOnly(f.db.raw.name)!;
+  onTestFinished(() => reader.close());
+  let observed: ReturnType<typeof removalState> | undefined;
+  const result = sessionLayout.deactivateStore(f.db, args, () => {
+    f.guard();
+    if (f.db.prepare(`SELECT 1 FROM ${receiptTable} WHERE action='deactivate-store'`).get()) {
+      expect(optionalTriggerSql(f.db)).toEqual([]);
+      observed = removalState(reader);
+      throw new Error("fixture authority expired after removing the group");
+    }
+  });
+  expect(observed).toEqual(before);
+  expect(result).toMatchObject({ status: "held", code: "authority-stale" });
+  expect(removalState(reader)).toEqual(before);
+  expect(removalState(f.db)).toEqual(before);
+  expect(sessionLayout.deactivateStore(f.db, args, f.guard)).toMatchObject({ status: "complete" });
+  expect(optionalTriggerSql(reader)).toEqual([]);
+});
+
+it.each([
+  ["a partial group", "DROP TRIGGER roam_decisions_capture_ai"],
+  ["an edited group", "DROP TRIGGER roam_decisions_capture_ai; CREATE TRIGGER roam_decisions_capture_ai AFTER INSERT ON decisions BEGIN SELECT 1; END"],
+  ["a wrong startup predicate", `DROP INDEX idx_roam_changes_startup_session_rows; ${sessionRowsIndex.replace(", 'status_pull_requests'", "")}`],
+] as const)("refuses removal of %s without changing the store", (_condition, sql) => {
+  const f = prepareFixture(true);
+  const args = preparedForRemoval(f);
+  f.db.exec(sql);
+  const before = removalState(f.db);
+  expect(sessionLayout.deactivateStore(f.db, args, f.guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(removalState(f.db)).toEqual(before);
+});
+
+it.each([false, true])("does not treat an unreceipted group as prepared (present=%s)", installed => {
+  const f = prepareFixture();
+  if (installed) installGroup(f.db);
+  const before = schemaObjects(f.db);
+  expect(sessionLayout.deactivateStore(f.db, deactivateArgs(f.request, "a".repeat(64)), f.guard))
+    .toMatchObject({ status: "held", code: "not-prepared" });
+  expect(schemaObjects(f.db)).toEqual(before);
+});
+
+it("binds removal to the original prepare and the absent layout to its own exact receipt", () => {
+  const f = prepareFixture(true);
+  const args = preparedForRemoval(f);
+  const before = removalState(f.db);
+  const fork = signDeactivate({ ...args, request: { ...args.request, prepareReceiptDigest: "a".repeat(64) } });
+  expect(sessionLayout.deactivateStore(f.db, fork, f.guard)).toMatchObject({ status: "held", code: "not-prepared" });
+  const sameRelease = signDeactivate({ ...args, releaseId: f.request.releaseId });
+  expect(sessionLayout.deactivateStore(f.db, sameRelease, f.guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  expect(removalState(f.db)).toEqual(before);
+  expect(sessionLayout.deactivateStore(f.db, args, f.guard)).toMatchObject({ status: "complete" });
+  const absent = removalState(f.db);
+  expect(sessionLayout.deactivateStore(f.db, fork, f.guard)).toMatchObject({ status: "held", code: "step-conflict" });
+  const otherWork = signDeactivate({ ...args, request: { ...args.request, step: { ...args.request.step, workId: BOX_STREAM } } });
+  expect(sessionLayout.deactivateStore(f.db, otherWork, f.guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(removalState(f.db)).toEqual(absent);
+  f.db.exec("DROP INDEX idx_roam_changes_startup_session");
+  const missing = removalState(f.db);
+  expect(sessionLayout.deactivateStore(f.db, args, f.guard)).toMatchObject({ status: "held", code: "layout-drift" });
+  expect(removalState(f.db)).toEqual(missing);
+});
+
+it("keeps native rows, a tombstone, and an imported answer relayable in both inactive exporters", async () => {
+  const f = prepareFixture(true);
+  const { db, storeKey } = f;
+  insertDecision(db, 2);
+  db.prepare("UPDATE decisions SET state='answered', answer_json=?, answer_seq=1, answered_at=3, delivered_at=4").run(answer);
+  const displaced = db.prepare("SELECT * FROM decisions").get();
+  const args = preparedForRemoval(f);
+  db.prepare("INSERT INTO status_reports VALUES (?,2,?,2)").run(SESSION, report.report_json);
+  db.exec("DELETE FROM status_reports");
+
+  const hub = replica();
+  hub.db.prepare("UPDATE roam_meta SET store_key=?, hlc_ms=?").run(storeKey, NOW);
+  insertDecision(hub.db);
+  hub.db.prepare("UPDATE decisions SET number=2, state='answered', answer_json=?, answer_seq=1, answered_at=3, delivered_at=5").run(answer);
+  installGroup(hub.db);
+  expect(seedSession(hub.db, SESSION, 1, storeKey, LIMIT)).toEqual({ complete: true, through: 1 });
+  const incoming = await exportBatch(hub.db, { after: 0, targetBytes: LIMIT, batchId: "import-before-removal" }, policy);
+  const [imported] = rowsOf(incoming);
+  await accept(f, incoming, { ...options, sessionHome: () => ({ ...boxHome, machineId: HUB }) });
+  expect(readLocal(db, "decision-answer-collision", imported.changeId)).toEqual(displaced);
+  expect(db.prepare("SELECT deleted FROM roam_versions WHERE entity='status_reports'").pluck().get()).toBe(1);
+  const retained = await exportBatch(db, { after: 1, targetBytes: LIMIT, batchId: "retained-rows" }, policy);
+  const records = rowsOf(retained);
+  expect(records.map(row => [row.seq, row.entity, row.op])).toEqual([
+    [2, "status_reports", "put"], [3, "status_reports", "delete"], [4, "decisions", "put"],
+  ]);
+  expect(records[2]).toEqual({ ...imported, seq: 4 });
+  const before = removalState(db);
+  expect(sessionLayout.deactivateStore(db, args, f.guard)).toMatchObject({ status: "complete" });
+  const after = removalState(db);
+  expect({ ...after, schema: before.schema, receipts: before.receipts }).toEqual(before);
+  expect(readLocal(db, "decision-answer-collision", imported.changeId)).toEqual(displaced);
+
+  db.exec("UPDATE decisions SET revision=revision+1");
+  db.prepare("INSERT INTO status_reports VALUES (?,3,?,3)").run(SESSION, report.report_json);
+  db.prepare("INSERT INTO status_pull_requests(session_id,key,url,generation) VALUES (?,?,?,?)").run(SESSION, pr.key, pr.url, pr.generation);
+  expect(db.prepare("SELECT revision FROM decisions").pluck().get()).toBe(Number(imported.body!.revision) + 1);
+  expect(db.prepare("SELECT version FROM status_reports").pluck().get()).toBe(3);
+  expect(db.prepare("SELECT roam_key FROM status_pull_requests").pluck().get()).toBe(pr.roam_key);
+  expect(removalState(db).changes).toEqual(before.changes);
+  expect(removalState(db).versions).toEqual(before.versions);
+
+  for (const relayRefs of [false, true] as const) {
+    const position = { after: 1, batchId: `inactive-${relayRefs}`, ...(relayRefs ? { relayRefs } : {}) };
+    const ordinary = await exportBatch(db, { ...position, targetBytes: LIMIT }, policy);
+    const bulk = await exportBulkRows(db, { ...position, cutoffBytes: 1, maxBytes: LIMIT }, policy);
+    if (!bulk) throw new Error("Expected retained rows in the inactive bulk export");
+    const expected = relayRefs ? [...records.slice(0, 2), { seq: 4, relayedChangeId: imported.changeId }] : records;
+    for (const artifact of [ordinary, bulk]) {
+      expect(artifact.header).toMatchObject({ after: 1, through: 4, count: 3 });
+      expect(rowsOf<BatchRecord>(artifact)).toEqual(expected);
+    }
+  }
+  db.exec("UPDATE sessions SET name='After deactivation'");
+  expect(ledger(db).slice(before.changes.length)).toEqual([{ entity: "sessions", row_key: SESSION, op: "put" }]);
 });
 
 it("keeps keys immutable and fences local puts, updates, and deletes with the optional group installed", () => {

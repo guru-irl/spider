@@ -1212,46 +1212,46 @@ async function run(): Promise<unknown> {
     ensurePrivate(home, agentDir, false, true);
     const activeFile = join(roam, "active-release.json"), extensionDir = join(agentDir, "extensions"), shim = join(extensionDir, "spider.ts");
     ensurePrivate(home, extensionDir, false, true);
-    const base = switchover.filesystemSwitchoverPorts(activeFile);
+    const settings = join(agentDir, "settings.json"), journalFile = join(roam, "switchover-" + operationId + ".json");
+    const parentDirectory = (file: string) => {
+      const parent = dirname(file);
+      if (![agentDir, extensionDir, roam].includes(parent)) bad("unsafe-path");
+      rootPath(parent);
+    };
+    const readSwitchFile = async (file: string) => {
+      parentDirectory(file);
+      if (!exists(file)) return null;
+      const privateMode = file !== settings;
+      const { bytes, stat } = readFile(file, maximum, privateMode, false);
+      try {
+        if (privateMode && (stat.mode & 0o7777) !== 0o600) bad("invalid-switchover-journal");
+        const value = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        if (file === activeFile) {
+          const prior: unknown = JSON.parse(value);
+          if (prior !== null && (typeof prior !== "string" || !inside(home, prior) || prior.length > 4096 || /[\x00-\x1f\x7f]/.test(prior))) bad("invalid-switchover-journal");
+        }
+        return value;
+      } finally { bytes.fill(0); }
+    };
+    const base = switchover.filesystemSwitchoverPorts(activeFile, readSwitchFile);
     const ports = { ...base, paneRegistry,
+      async writeAtomic(file: string, text: string) {
+        if (file !== journalFile || Buffer.byteLength(text) > maximum) bad("invalid-switchover-journal");
+        return base.writeAtomic(file, text);
+      },
       async backup(file: string, value: string) {
-        if (dirname(file) !== agentDir && dirname(file) !== extensionDir) bad("unsafe-path");
+        parentDirectory(file);
         const bytes = Buffer.from(value);
-        const matches = () => {
-          const prior = readFile(file, maximum).bytes;
-          try { if (!prior.equals(bytes)) bad("missing-switchover-backup"); } finally { prior.fill(0); }
-        };
+        const matches = async () => { if (await readSwitchFile(file) !== value) bad("missing-switchover-backup"); };
         try {
-          if (exists(file)) matches();
+          if (exists(file)) await matches();
           else try { atomicWrite(file, bytes, 0o600, true); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; matches(); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; await matches(); }
         } finally { bytes.fill(0); }
       },
-      async activeRelease() {
-        const active = await base.activeRelease(), prior = readPrivateBytes(extensionDir, "spider.ts", 1024 * 1024);
-        const backup = shim + "." + operationId + ".bak";
-        if (prior) await base.backup(backup, prior.toString("utf8"));
-        return { active, hadShim: prior !== null, backup };
-      },
-      async activate(value: unknown) {
-        if (typeof value === "string") {
-          if (value !== release) bad("unsafe-release");
-          await base.writeAtomic(shim, checkedShim);
-          await base.activate(value);
-        } else {
-          const prior = value as { active: string | null; hadShim: boolean; backup: string };
-          if (!prior || prior.backup !== shim + "." + operationId + ".bak" || typeof prior.hadShim !== "boolean") bad("invalid-switchover-journal");
-          if (prior.hadShim) {
-            const bytes = readPrivateBytes(extensionDir, basename(prior.backup), 1024 * 1024);
-            if (!bytes) bad("missing-switchover-backup");
-            await base.writeAtomic(shim, bytes.toString("utf8"));
-          } else if (exists(shim)) { readPrivateBytes(extensionDir, "spider.ts", 1024 * 1024); unlinkSync(shim); }
-          await base.activate(prior.active);
-        }
-      },
     };
-    const result = await switchover.applyIntercomSwitchover({ operationId, release, paneRegistryRoot: globalRoot, settingsFiles: [join(agentDir, "settings.json")],
-      journalFile: join(roam, "switchover-" + operationId + ".json"),
+    const result = await switchover.applyIntercomSwitchover({ operationId, release, paneRegistryRoot: globalRoot, settingsFiles: [settings], journalFile,
+      activation: { shimFile: shim, shim: checkedShim, activeFile },
       legacyRoots: [join(agentDir, "npm", "node_modules", "pi-intercom"), join(agentDir, "node_modules", "pi-intercom")] }, ports);
     return { status: result.status, registry: result.registry };
   }

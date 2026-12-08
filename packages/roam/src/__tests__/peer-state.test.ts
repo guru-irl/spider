@@ -4,6 +4,8 @@ import { expect, it, onTestFinished } from "vitest";
 import { openDb, type Db } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { loadPeerState, sizedBytes, type PeerState } from "../peer-state";
+import { createSync } from "../sync";
+import { BOX, BOX3, HUB, network } from "./sync-fixture";
 
 const machine = "peer-fixture";
 const ceiling = 4 * 1024 * 1024;
@@ -17,6 +19,52 @@ function fixture(): Db {
   db = openDb(join(root, "peer.db"));
   db.exec("CREATE TABLE roam_cursors (peer_machine TEXT NOT NULL, peer_stream TEXT NOT NULL, last_seq INTEGER NOT NULL, PRIMARY KEY (peer_machine, peer_stream))");
   return db;
+}
+
+it("resumes the old one-byte artifact and drains the remaining backlog in a new batch", async () => {
+  const f = network();
+  onTestFinished(() => f.close());
+  const remote = f.remotes.get(BOX)!;
+  f.config.limits.targetBatchBytes = ceiling;
+  f.config.limits.applyTargetMs = 250;
+  for (const id of ["a", "b", "c", "d"]) {
+    f.global.db.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight',?,1)").run(id, id);
+  }
+  const batch = await f.stores.export("global", 0, 1, BOX3);
+  expect(batch.header).toMatchObject({ batchId: BOX3, after: 0, through: 1, count: 1 });
+  const pending = { id: BOX3, key: "global" as const, after: 0, targetBytes: 1, batch, exported: null };
+  dbWrite(f.global.db, { failures: 0, pulled: false, targetBytes: 1, pending: { "push:global": pending } });
+  const attempts: Array<{ pending: PeerState["pending"][string]; sha256: unknown }> = [];
+  f.hook((_peer, operation) => {
+    if (operation.kind !== "import" || operation.args.storeKey !== "global") return;
+    const state = readLocal<PeerState>(f.global.db, "sync-peer", BOX)!;
+    attempts.push({ pending: structuredClone(state.pending["push:global"]), sha256: operation.args.sha256 });
+  });
+  // Use a controlled slow receipt without replacing the real receiver or its durable receipt.
+  f.replyHook((_peer, operation, bytes) => {
+    if (operation.kind !== "import") return bytes;
+    const reply = JSON.parse(bytes.toString());
+    if (reply.code === 0) reply.value.applyMs = 420;
+    return Buffer.from(JSON.stringify(reply));
+  });
+  const sync = createSync({ config: f.config, globalDb: f.global.db, transport: f.transport,
+    journal: f.journal, clock: f.clock, stores: f.stores, stagingRoot: f.root });
+  await sync.syncGlobal(f.peers[0]);
+  expect(attempts[0]).toEqual({ pending, sha256: batch.sha256 });
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1].pending).toMatchObject({ key: "global", after: 1, targetBytes: 65_536,
+    batch: { header: { after: 1, through: 4, count: 3 } } });
+  expect(attempts[1].pending.id).not.toBe(BOX3);
+  expect(remote.global.db.prepare("SELECT uuid FROM global_memory ORDER BY uuid").all()).toEqual([
+    { uuid: "a" }, { uuid: "b" }, { uuid: "c" }, { uuid: "d" },
+  ]);
+  expect(remote.global.db.prepare("SELECT after_seq,through_seq FROM roam_receipts WHERE peer_machine=? ORDER BY after_seq").all(HUB))
+    .toEqual([{ after_seq: 0, through_seq: 1 }, { after_seq: 1, through_seq: 4 }]);
+  expect(readLocal<PeerState>(f.global.db, "sync-peer", BOX)).toMatchObject({ targetBytes: 65_536, pending: {} });
+});
+
+function dbWrite(db: Db, state: PeerState): void {
+  db.raw.transaction(() => writeLocal(db, "sync-peer", BOX, state)).immediate();
 }
 
 it("normalizes a persisted one-byte target before any receipt and saves it with the next update", () => {

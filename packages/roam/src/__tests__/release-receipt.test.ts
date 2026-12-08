@@ -1,7 +1,11 @@
 import { afterEach, expect, it } from "vitest";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
 import * as release from "../release-receipt";
+import { getProvisionRemoteScript } from "../provision-remote-script";
+import { RELEASE_ENTRIES } from "../release-request";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -17,6 +21,55 @@ function fixture() {
   return { directory, operationId: "install-1", digest: "a".repeat(64), owner: { pid: 123, bootId: "fixture-boot", start: "42" } };
 }
 const installed = { pi: "/home/fixture/bin/pi", cli: "/home/fixture/cli.mjs", supervisor: "/home/fixture/supervisor.mjs" };
+const script = getProvisionRemoteScript();
+
+it.each(["valid proof", "missing stamp", "wrong archive digest", "corrupt bundle", "bad build header", "corrupt setup file", "no receipt"] as const)(
+  "checks activation against the publication receipt: %s", fault => {
+    const { directory: home, digest } = fixture(), npmPrefix = join(home, "prefix"), agentDir = join(home, "agent");
+    const globalRoot = join(home, "global"), roam = join(globalRoot, "roam"), machineId = "11111111-1111-4111-8111-111111111111";
+    const prefix = join(npmPrefix, "spider-releases", digest), root = join(prefix, "node_modules", "@guru-irl", "spider");
+    const prior = join(roam, "active-release.json"), priorShim = join(agentDir, "extensions", "spider.ts");
+    function put(file: string, contents: string) {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      writeFileSync(file, contents, { mode: 0o600 });
+    }
+    const marker = fault === "bad build header" ? "SPIDER_BUILD_ID=invalid" : "SPIDER_BUILD_ID=abcdef1@2026-01-01T00:00:00.000Z v1.2.3";
+    const bundle = `// ${marker}\nexport default () => {};\n`;
+    for (const name of RELEASE_ENTRIES) put(join(root, name), "fixture");
+    put(join(root, "scripts", "extension-shim.mjs"), readFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), "utf8"));
+    put(join(root, "scripts", "intercom-switchover.mjs"), readFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), "utf8"));
+    put(join(root, "dist", "extension.js"), fault === "corrupt bundle" ? bundle + "// changed\n" : bundle);
+    if (fault !== "missing stamp") put(join(root, "dist", "extension.js.ready"), marker + "\n");
+    const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
+    const setupFiles = RELEASE_ENTRIES.filter(name => name !== "dist/extension.js");
+    const filesSha256 = hash(JSON.stringify(setupFiles.map(name => [name, hash(readFileSync(join(root, name)))])));
+    if (fault !== "no receipt") put(join(prefix, ".spider-published.json"), JSON.stringify({ version: 1,
+      sha256: fault === "wrong archive digest" ? "b".repeat(64) : digest,
+      marker, bundleSha256: hash(bundle), filesSha256 }));
+    if (fault === "corrupt setup file") {
+      const file = join(root, "scripts", "extension-shim.mjs");
+      put(file, readFileSync(file, "utf8") + "\n// changed\n");
+    }
+    put(join(roam, "machine.json"), JSON.stringify({ machineId }));
+    put(prior, JSON.stringify("/fixture/previous")); put(priorShim, "prior shim\n");
+
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      input: JSON.stringify({ action: "switchover", operationId: "install-1", machineId, home, globalRoot, agentDir, npmPrefix,
+        cli: join(root, "dist", "roam", "cli.mjs"), maximum: 1024 * 1024, chunkBytes: 32 }),
+      encoding: "utf8", env: { ...process.env, HOME: home }, timeout: 4000,
+    });
+    expect(child.status).toBe(0);
+    if (fault === "valid proof") {
+      expect(JSON.parse(child.stdout)).toMatchObject({ value: { status: "migration-pending" } });
+      expect(readFileSync(prior, "utf8")).toBe(JSON.stringify(root));
+    } else {
+      expect(JSON.parse(child.stdout)).toMatchObject({ error: "published-release-mismatch" });
+      expect(readFileSync(prior, "utf8")).toBe(JSON.stringify("/fixture/previous"));
+      expect(readFileSync(priorShim, "utf8")).toBe("prior shim\n");
+      expect(existsSync(join(roam, "switchover-install-1.json"))).toBe(false);
+    }
+  }, 5000,
+);
 
 it("runs effects once across a concurrent and a completed duplicate launch", () => {
   expect(api.beginRelease).toBeTypeOf("function"); expect(api.finishRelease).toBeTypeOf("function"); expect(api.inspectRelease).toBeTypeOf("function");

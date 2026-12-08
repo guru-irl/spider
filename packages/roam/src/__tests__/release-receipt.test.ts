@@ -1,11 +1,12 @@
 import { afterEach, expect, it } from "vitest";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import * as release from "../release-receipt";
 import { getProvisionRemoteScript } from "../provision-remote-script";
 import { RELEASE_ENTRIES } from "../release-request";
+import { fixtureHash, retainedPaneFiles, seedPaneRegistry, writeFixtureSwitchScripts } from "./fixtures/pane-registry-switch";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -23,7 +24,8 @@ function fixture() {
 const installed = { pi: "/home/fixture/bin/pi", cli: "/home/fixture/cli.mjs", supervisor: "/home/fixture/supervisor.mjs" };
 const script = getProvisionRemoteScript();
 
-it.each(["valid proof", "missing stamp", "unterminated stamp", "wrong archive digest", "corrupt bundle", "bad build header", "corrupt setup file", "no receipt"] as const)(
+it.each(["normal", "unadmitted", "pushed", "absent", "unavailable", "corrupt registry", "unproved pushed root", "changed previous artifact", "registry race",
+  "missing stamp", "unterminated stamp", "wrong archive digest", "corrupt bundle", "bad build header", "corrupt setup file", "no receipt"] as const)(
   "checks activation against the publication receipt: %s", fault => {
     const { directory: home, digest } = fixture(), npmPrefix = join(home, "prefix"), agentDir = join(home, "agent");
     const globalRoot = join(home, "global"), roam = join(globalRoot, "roam"), machineId = "11111111-1111-4111-8111-111111111111";
@@ -38,6 +40,8 @@ it.each(["valid proof", "missing stamp", "unterminated stamp", "wrong archive di
     for (const name of RELEASE_ENTRIES) put(join(root, name), "fixture");
     put(join(root, "scripts", "extension-shim.mjs"), readFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), "utf8"));
     put(join(root, "scripts", "intercom-switchover.mjs"), readFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), "utf8"));
+    const usesPort = ["normal", "unadmitted", "pushed", "absent", "corrupt registry", "unproved pushed root", "changed previous artifact", "registry race"].includes(fault);
+    if (usesPort) writeFixtureSwitchScripts(root, fault === "registry race");
     put(join(root, "dist", "extension.js"), fault === "corrupt bundle" ? bundle + "// changed\n" : bundle);
     const stamp = fault === "unterminated stamp" ? marker : marker + "\n";
     if (fault !== "missing stamp") put(join(root, "dist", "extension.js.ready"), stamp);
@@ -54,7 +58,16 @@ it.each(["valid proof", "missing stamp", "unterminated stamp", "wrong archive di
       put(file, readFileSync(file, "utf8") + "\n// changed\n");
     }
     put(join(roam, "machine.json"), JSON.stringify({ machineId }));
-    put(prior, JSON.stringify("/fixture/previous")); put(priorShim, "prior shim\n");
+    const oldRoot = join(home, "old-release"), settings = join(agentDir, "settings.json");
+    put(prior, JSON.stringify(oldRoot)); put(priorShim, "prior shim\n");
+    put(settings, '{ "packages": ["npm:pi-intercom"] }\n');
+    const pane = fault === "absent" ? undefined : seedPaneRegistry(globalRoot, oldRoot, fault === "unadmitted" ? fault :
+      fault === "pushed" || fault === "unproved pushed root" ? "pushed" : "normal");
+    if (pane && fault === "corrupt registry") put(pane.registry, '{"version":');
+    if (pane && fault === "unproved pushed root") put(join(pane.packageRoot, "dist/herdr/viewer.mjs"), "wrong bytes");
+    if (pane && fault === "changed previous artifact") put(pane.artifactFiles.at(-1)!, "wrong previous endpoint bytes");
+    const artifacts = retainedPaneFiles(pane?.artifactFiles ?? []), originalRegistry = pane && readFileSync(pane.registry, "utf8");
+    const entries = readdirSync(home, { recursive: true }).sort();
 
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
       input: JSON.stringify({ action: "switchover", operationId: "install-1", machineId, home, globalRoot, agentDir, npmPrefix,
@@ -62,15 +75,38 @@ it.each(["valid proof", "missing stamp", "unterminated stamp", "wrong archive di
       encoding: "utf8", env: { ...process.env, HOME: home }, timeout: 4000,
     });
     expect(child.status).toBe(0);
-    if (fault === "valid proof") {
-      expect(JSON.parse(child.stdout)).toMatchObject({ value: { status: "migration-pending" } });
+    const journal = join(roam, "switchover-install-1.json");
+    if (fault === "normal" || fault === "pushed" || fault === "unadmitted" || fault === "absent") {
+      const receipt = JSON.parse(child.stdout).value;
+      const disposition = fault === "pushed" ? "verified-pushed-root" : fault === "absent" ? "absent" : "advanced";
+      expect(receipt).toMatchObject({ status: "migration-pending", registry: { disposition } });
       expect(readFileSync(prior, "utf8")).toBe(JSON.stringify(root));
+      expect(JSON.parse(readFileSync(journal, "utf8"))).toMatchObject({ state: "done", result: { registry: receipt.registry } });
+      if (pane) {
+        const next = fault === "pushed" ? pane.packageRoot : root, bytes = pane.before.replace(JSON.stringify(pane.packageRoot), JSON.stringify(next));
+        expect(readFileSync(pane.registry, "utf8")).toBe(bytes);
+        expect(receipt.registry).toMatchObject({ before: { root: pane.packageRoot, registrySha256: fixtureHash(pane.before) },
+          after: { root: next, registrySha256: fixtureHash(bytes) } });
+        expect(receipt.registry.after.endpointEntriesSha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(receipt.registry.after.endpointEntriesSha256).toBe(receipt.registry.before.endpointEntriesSha256);
+        expect(receipt.registry.after.artifactsSha256).toBe(receipt.registry.before.artifactsSha256);
+      } else {
+        expect(receipt.registry).toEqual({ disposition: "absent", before: null, after: null });
+        expect(existsSync(join(globalRoot, "herdr", "installation.json"))).toBe(false);
+      }
     } else {
-      expect(JSON.parse(child.stdout)).toMatchObject({ error: "published-release-mismatch" });
-      expect(readFileSync(prior, "utf8")).toBe(JSON.stringify("/fixture/previous"));
+      const code = fault === "unavailable" ? "registry-transaction-unavailable" : fault === "corrupt registry" ? "pane-registry-unsafe" :
+        fault === "unproved pushed root" || fault === "changed previous artifact" ? "pane-registry-unproved" : fault === "registry race" ? "pane-registry-changed" : "published-release-mismatch";
+      expect(JSON.parse(child.stdout)).toMatchObject({ error: code });
+      expect(readFileSync(prior, "utf8")).toBe(JSON.stringify(oldRoot));
       expect(readFileSync(priorShim, "utf8")).toBe("prior shim\n");
-      expect(existsSync(join(roam, "switchover-install-1.json"))).toBe(false);
+      expect(readFileSync(settings, "utf8")).toBe('{ "packages": ["npm:pi-intercom"] }\n');
+      expect(readFileSync(pane!.registry, "utf8")).toBe(fault === "registry race" ? originalRegistry!.replace(/}$/, ',"fixtureWriterWon":true}') : originalRegistry);
+      if (fault === "registry race") expect(JSON.parse(readFileSync(journal, "utf8")).state).toBe("rolled-back");
+      else expect(existsSync(journal)).toBe(false);
+      if (fault === "unavailable") expect(readdirSync(home, { recursive: true }).sort()).toEqual(entries);
     }
+    expect(retainedPaneFiles(pane?.artifactFiles ?? [])).toEqual(artifacts);
   }, 5000,
 );
 

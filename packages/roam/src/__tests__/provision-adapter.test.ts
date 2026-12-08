@@ -19,6 +19,7 @@ import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 import { startTestBroker, stopTestBroker } from "@spider/intercom/test-support";
 import * as adapterModule from "../provision-adapter";
 import { UnsupportedProvisioningNodeError } from "../provision-remote-script";
+import { fixtureHash, fixtureSwitchScripts, retainedPaneFiles, seedPaneRegistry, writeFixtureSwitchScripts } from "./fixtures/pane-registry-switch";
 import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
 
 const roots: string[] = [];
@@ -683,7 +684,7 @@ function prepareSwitchoverRelease(f: ReturnType<typeof fixture>) {
   mkdirSync(scripts, { mode: 0o700 });
   writeFileSync(join(f.releaseRoot, "dist", "extension.js"), "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.releaseRoot, "dist", "intercom", "broker.mjs"), "broker", { mode: 0o600 });
-  copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+  writeFixtureSwitchScripts(f.releaseRoot);
   copyFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), join(scripts, "extension-shim.mjs"));
   sealFixtureRelease(f);
 }
@@ -1383,8 +1384,7 @@ it("blocks another operation while a prior background release is unresolved", as
 // release worker still checks the staged bytes, installs, and seals its receipt.
 function replyToInstallCommands(f: ReturnType<typeof fixture>, { interrupted = false, switchable = false } = {}): string {
   const log = join(f.root, "npm-calls");
-  const scripts = switchable ? Object.fromEntries(["extension-shim.mjs", "intercom-switchover.mjs"].map(name =>
-    [join(f.releaseRoot, "scripts", name), readFileSync(join(process.cwd(), "scripts", name), "utf8")])) : {};
+  const scripts = switchable ? fixtureSwitchScripts(f.releaseRoot) : {};
   f.launchState.workerPrelude = `import { EventEmitter as InstallChild } from 'node:events';
 import { dirname as installDir, join as installPath } from 'node:path';
 {
@@ -1401,7 +1401,7 @@ import { dirname as installDir, join as installPath } from 'node:path';
     }
     const global = args.includes('--global'), prefix = args[args.indexOf('--prefix') + 1];
     const files = global ? [installPath(prefix, 'bin/pi')] : ${JSON.stringify([...RELEASE_ENTRIES, "dist/extension.js.ready"])}.map(entry =>
-      installPath(prefix, 'node_modules/@guru-irl/spider', entry));
+      installPath(prefix, 'node_modules/@guru-irl/spider', entry)).concat(${JSON.stringify(Object.keys(scripts).filter(name => name.endsWith('/intercom-switchover-real.mjs')))});
     for (const target of files) {
       paFs.mkdirSync(installDir(target), { recursive: true, mode: 0o700 });
       const marker = ${JSON.stringify(releaseBuildStamp)};
@@ -2345,7 +2345,7 @@ it("activates Spider's own extension after installing filtered settings", async 
   const bundle = join(f.releaseRoot, "dist", "extension.js");
   writeFileSync(bundle, "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.releaseRoot, "dist", "intercom", "broker.mjs"), "broker", { mode: 0o600 });
-  copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+  writeFixtureSwitchScripts(f.releaseRoot);
   copyFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), join(scripts, "extension-shim.mjs"));
   writeFileSync(join(f.agentDir, "settings.json"), '{"packages":["npm:pi-intercom","npm:other"],"extensions":["old.ts"],"defaultProjectTrust":"never"}', { mode: 0o600 });
   const settings = { path: "settings.json", bytes: Buffer.from('{"theme":"sample"}'), mode: 0o600 as const };
@@ -2373,7 +2373,7 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
     writeFileSync(bundle, "export default () => {};", { mode: 0o600 });
     writeFileSync(f.peer.cli, "export {};", { mode: 0o600 });
     writeFileSync(join(dirname(bundle), "intercom", "broker.mjs"), "export {};", { mode: 0o600 });
-    copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+    writeFixtureSwitchScripts(f.releaseRoot);
     const prior = [
       [join(f.agentDir, "settings.json"), '{ "packages": ["npm:pi-intercom"] }\n'],
       [join(extensionDir, "spider.ts"), "// Prior shim\n// spider sqlite-addon-guard:v2\n"],
@@ -2413,13 +2413,13 @@ it.each(["no marker", "marker substring only", "version zero", "no generator", "
   }, 5000,
 );
 
-it("uses the existing switchover transaction and retains old package files", async () => {
+it.each(["normal", "pushed"] as const)("retains old release and pane artifacts when switching: %s", async kind => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
   const f = fixture(), adapter = create!(f.options), scripts = join(f.releaseRoot, "scripts");
   mkdirSync(join(f.releaseRoot, "dist", "intercom"), { recursive: true, mode: 0o700 }); mkdirSync(scripts, { mode: 0o700 });
   writeFileSync(join(f.releaseRoot, "dist", "extension.js"), "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.releaseRoot, "dist", "intercom", "broker.mjs"), "broker", { mode: 0o600 });
-  copyFileSync(join(process.cwd(), "scripts", "intercom-switchover.mjs"), join(scripts, "intercom-switchover.mjs"));
+  writeFixtureSwitchScripts(f.releaseRoot);
   copyFileSync(join(process.cwd(), "scripts", "extension-shim.mjs"), join(scripts, "extension-shim.mjs"));
   const legacy = join(f.agentDir, "npm", "node_modules", "pi-intercom"); mkdirSync(legacy, { recursive: true, mode: 0o700 });
   const old = join(legacy, "index.ts"); writeFileSync(old, "legacy client", { mode: 0o600 });
@@ -2438,9 +2438,15 @@ it("uses the existing switchover transaction and retains old package files", asy
   });
   const active = join(f.globalRoot, "roam", "active-release.json");
   writeFileSync(active, JSON.stringify(releaseA), { mode: 0o600 });
+  const pane = seedPaneRegistry(f.globalRoot, releaseA, kind), beforeArtifacts = retainedPaneFiles(pane.artifactFiles);
   sealFixtureRelease(f);
   const receipt = await adapter.switchover(f.peer, "op-1");
-  expect(receipt.status).toBe("migration-pending");
+  const nextRoot = kind === "pushed" ? pane.packageRoot : f.releaseRoot;
+  const after = pane.before.replace(JSON.stringify(pane.packageRoot), JSON.stringify(nextRoot));
+  expect(receipt).toMatchObject({ status: "migration-pending", registry: { disposition: kind === "pushed" ? "verified-pushed-root" : "advanced",
+    before: { root: pane.packageRoot, registrySha256: fixtureHash(pane.before) }, after: { root: nextRoot, registrySha256: fixtureHash(after) } } });
+  expect(readFileSync(pane.registry, "utf8")).toBe(after);
+  expect(retainedPaneFiles(pane.artifactFiles)).toEqual(beforeArtifacts);
   expect(JSON.parse(readFileSync(join(f.agentDir, "settings.json"), "utf8"))).toEqual({ packages: ["npm:other"] });
   expect(JSON.parse(readFileSync(active, "utf8"))).toBe(f.releaseRoot);
   expect(sentinels.map(file => {

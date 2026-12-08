@@ -4,13 +4,13 @@ import { PANE_ENDPOINT_BOOTSTRAP, PANE_SETUP_REPAIR } from '../../../herdr/src/p
 export { PANE_ENDPOINT_BOOTSTRAP };
 import { realpath, lstat, open, readFile, readdir, rename, unlink } from 'node:fs/promises';
 import { constants, type Stats } from 'node:fs';
-import { basename, join, isAbsolute, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, isAbsolute, relative, resolve, sep } from 'node:path';
 import { privateDirectory, readPrivateJson, syncStateDirectory, writePrivateJson, withProcessLock } from '../../../herdr/src/sessions/registry.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { atomicWrite, snapshot } from '../../../herdr/src/setup/backup.js';
+import { atomicWrite, jsonFields, snapshot } from '../../../herdr/src/setup/backup.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 import type { InstallFile } from '../../../herdr/src/setup/installer.js';
 import { PANE_PACKAGE_HEADER_LIMIT, PANE_PACKAGE_LIMIT, PANE_PACKAGE_MARKER, parsePanePackageHeader } from './pane-package.js';
@@ -38,6 +38,7 @@ const endpointFile = (digest: string) => `endpoints/pane-endpoint-${digest}.mjs`
 const sourceEndpoint = (root: string) => join(root, 'dist/herdr/pane-endpoint.mjs');
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const registryLimit = 16384;
+const registryLockKey = 'pane-installation';
 interface Installation {
   version: 1;
   packageRoot: string;
@@ -55,7 +56,7 @@ async function owned(path: string, directory: boolean, mode?: number): Promise<v
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw missingInstallation(); throw error; }
   if (info.isSymbolicLink() || (directory ? !info.isDirectory() : !info.isFile()) || await realpath(path) !== path || process.platform !== 'win32' && info.uid !== process.getuid?.()) throw new HerdrError('pane-installation-unsafe', 'Endpoint installation is not safely owned');
   if (process.platform !== 'win32') {
-    if (mode !== undefined && (info.mode & 0o777) !== mode) throw new HerdrError('pane-installation-unsafe', 'Endpoint installation must be private');
+    if (mode !== undefined && (info.mode & 0o7777) !== mode) throw new HerdrError('pane-installation-unsafe', 'Endpoint installation must be private');
     if (mode === undefined && (info.mode & 0o022)) throw new PaneInstallationPermissionsError([path]);
   }
 }
@@ -74,17 +75,23 @@ async function ensureStateDirectory(path: string, mode?: number): Promise<void> 
   try { await privateDirectory(path); await owned(path, true, mode); }
   catch { throw new HerdrError('pane-installation-unsafe', 'Installation state directory is not safely owned'); }
 }
+function isPrivatePaneFile(info: Stats): boolean {
+  return info.isFile() && info.nlink === 1 && (process.platform === 'win32' || info.uid === process.getuid?.() && (info.mode & 0o7777) === 0o600);
+}
 function checkRegistryFile(info: Stats): void {
-  if (!info.isFile() || info.nlink !== 1 || info.size > registryLimit || process.platform !== 'win32' && (info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o600)) throw unsafeRegistry();
+  if (!isPrivatePaneFile(info) || info.size > registryLimit) throw unsafeRegistry();
+}
+function parseInstallation(value: unknown): Installation {
+  const entry = value as Installation | null;
+  if (entry?.version === 1 && typeof entry.packageRoot === 'string' && isAbsolute(entry.packageRoot)) return entry;
+  throw unsafeRegistry();
 }
 async function readInstallation(registry: string): Promise<Installation | null> {
   try { checkRegistryFile(await lstat(registry)); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   try {
-    const entry = await readPrivateJson(registry, async handle => checkRegistryFile(await handle.stat()), registryLimit) as Installation | null;
-    if (entry?.version === 1 && typeof entry.packageRoot === 'string' && isAbsolute(entry.packageRoot)) return entry;
-  } catch { /* Do not expose private registry contents or paths. */ }
-  throw unsafeRegistry();
+    return parseInstallation(await readPrivateJson(registry, async handle => checkRegistryFile(await handle.stat()), registryLimit));
+  } catch { throw unsafeRegistry(); }
 }
 export function parseManagedPaneEndpoint(value: unknown): ManagedPaneEndpoint {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw unsafeRegistry();
@@ -126,7 +133,7 @@ export async function withPaneSourceRegistry<T>(globalRoot: string, work: (tx: P
   if (!isAbsolute(globalRoot)) throw unsafeRegistry();
   const root = join(globalRoot, 'herdr'), registry = join(root, 'installation.json');
   await owned(root, true);
-  return withProcessLock(root, 'pane-installation', async () => {
+  return withProcessLock(root, registryLockKey, async () => {
     const entry = await readInstallation(registry);
     if (!entry) throw missingInstallation();
     const { current, previous } = managedRefs(entry);
@@ -156,7 +163,7 @@ export async function withPanePackageLock<T>(globalRoot: string, kind: 'publish'
   const root = join(globalRoot, 'herdr');
   await ensureStateDirectory(root);
   if (kind === 'publish') return withProcessLock(root, 'pane-package-publish', () => work(null));
-  return withProcessLock(root, 'pane-installation', async () => work((await readInstallation(join(root, 'installation.json')))?.packageRoot ?? null));
+  return withProcessLock(root, registryLockKey, async () => work((await readInstallation(join(root, 'installation.json')))?.packageRoot ?? null));
 }
 function recordedDigest(entry: Installation | null): string | undefined {
   const digest = entry?.endpoint?.digest;
@@ -174,7 +181,7 @@ export async function recordPaneInstallation(globalRoot: string, packageRoot: st
     const canonical = await realpath(packageRoot); await owned(canonical, true);
     const root = join(globalRoot, 'herdr');
     await ensureStateDirectory(root);
-    await withProcessLock(root, 'pane-installation', async () => {
+    await withProcessLock(root, registryLockKey, async () => {
       const registry = join(root, 'installation.json'), current = await readInstallation(registry);
       if (!current) await writePrivateJson(registry, { version: 1, packageRoot: canonical });
       else if (current.packageRoot !== canonical) throw new HerdrError('pane-installation-unsafe', 'Installation registry does not belong to this installation');
@@ -217,13 +224,13 @@ export function isPushedPanePackage(root: string, packageRoot: string): boolean 
   return digestPattern.test(key) && packageRoot === join(pushedStore(root), key);
 }
 
-async function readPushedFile(path: string, limit: number, expectedSize?: number): Promise<Buffer> {
-  if (!constants.O_NOFOLLOW || process.getuid?.() === undefined) throw unsafePushedPackage();
+async function readPrivatePaneFile(path: string, error: () => HerdrError, checkSize: (size: number) => void): Promise<{ bytes: Buffer; mode: number }> {
+  if (!constants.O_NOFOLLOW || process.getuid?.() === undefined) throw error();
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o600 || info.nlink !== 1 ||
-      info.size > limit || (expectedSize !== undefined && info.size !== expectedSize)) throw unsafePushedPackage();
+    if (!isPrivatePaneFile(info)) throw error();
+    checkSize(info.size);
     const bytes = Buffer.alloc(info.size + 1);
     let offset = 0;
     while (offset < bytes.length) {
@@ -231,9 +238,24 @@ async function readPushedFile(path: string, limit: number, expectedSize?: number
       if (!bytesRead) break;
       offset += bytesRead;
     }
-    if (offset !== info.size) throw unsafePushedPackage();
-    return bytes.subarray(0, offset);
+    const current = await lstat(path);
+    if (offset !== info.size || current.dev !== info.dev || current.ino !== info.ino || current.size !== info.size ||
+        current.ctimeMs !== info.ctimeMs || current.mtimeMs !== info.mtimeMs || current.mode !== info.mode || current.nlink !== 1) throw error();
+    return { bytes: bytes.subarray(0, offset), mode: current.mode & 0o7777 };
   } finally { await handle.close(); }
+}
+
+async function readPushedFile(path: string, limit: number, expectedSize?: number): Promise<Buffer> {
+  const { bytes } = await readPrivatePaneFile(path, unsafePushedPackage, size => {
+    if (size > limit || (expectedSize !== undefined && size !== expectedSize)) throw unsafePushedPackage();
+  });
+  return bytes;
+}
+
+function parsePushedMarker(marker: Buffer, key: string): ReturnType<typeof parsePanePackageHeader> {
+  const header = parsePanePackageHeader(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(marker)));
+  if (header.packageKey !== key || 4 + marker.length + header.files.reduce((total, file) => total + file.size, 0) > PANE_PACKAGE_LIMIT) throw unsafePushedPackage();
+  return header;
 }
 
 async function readPushedPaneEndpoint(globalRoot: string, suppliedRoot: string, canonicalRoot: string): Promise<Buffer | undefined> {
@@ -253,8 +275,7 @@ async function readPushedPaneEndpoint(globalRoot: string, suppliedRoot: string, 
     await owned(physical, true);
     for (const dir of [canonicalRoot, join(canonicalRoot, 'dist'), join(canonicalRoot, 'dist/herdr')]) await owned(dir, true, 0o700);
     const marker = await readPushedFile(join(canonicalRoot, PANE_PACKAGE_MARKER), PANE_PACKAGE_HEADER_LIMIT);
-    const header = parsePanePackageHeader(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(marker)));
-    if (header.packageKey !== key || 4 + marker.length + header.files.reduce((total, file) => total + file.size, 0) > PANE_PACKAGE_LIMIT) throw unsafePushedPackage();
+    const header = parsePushedMarker(marker, key);
     const verify = async (path: string) => {
       const file = header.files.find(file => file.path === path)!;
       const bytes = await readPushedFile(join(canonicalRoot, path), file.size, file.size);
@@ -264,6 +285,203 @@ async function readPushedPaneEndpoint(globalRoot: string, suppliedRoot: string, 
     await verify('package.json');
     return await verify('dist/herdr/pane-endpoint.mjs');
   } catch { throw unsafePushedPackage(); }
+}
+
+export interface PaneRegistrySnapshot {
+  root: string;
+  registrySha256: string;
+  endpointEntriesSha256: string;
+  artifactsSha256: string;
+  verifiedPushedRoot: boolean;
+}
+export interface PaneRegistryProof {
+  before: PaneRegistrySnapshot | null;
+  after: PaneRegistrySnapshot | null;
+}
+export interface PaneRegistryPort {
+  readTopLevelRoot(): Promise<PaneRegistrySnapshot | null>;
+  switchTopLevelRoot(input: { expected: PaneRegistrySnapshot | null; nextRoot: string | null }): Promise<PaneRegistryProof>;
+}
+
+type RegistryRefusal = 'changed' | 'unsafe' | 'unproved' | 'busy' | 'pending';
+class PaneRegistryError extends HerdrError {
+  constructor(reason: RegistryRefusal) {
+    const code = `pane-registry-${reason}`;
+    super(code, code);
+  }
+}
+const registryPortUnsafe = () => new PaneRegistryError('unsafe');
+const registryUnproved = () => new PaneRegistryError('unproved');
+const errno = (error: unknown) => (error as NodeJS.ErrnoException | null)?.code;
+
+function checkPaneRegistryPath(path: string): void {
+  if (typeof path !== 'string' || path.length > 4096 || /[\x00-\x1f\x7f-\x9f]/.test(path) ||
+      !isAbsolute(path) || resolve(path) !== path || Buffer.from(path).toString('utf8') !== path) throw registryPortUnsafe();
+}
+
+async function checkPaneRegistryDirectory(path: string, optional = false, mode?: number, ancestor = false): Promise<void> {
+  const info = await lstat(path).catch(error => {
+    if (errno(error) === 'ENOENT' && optional) return null;
+    throw error;
+  });
+  if (!info) return;
+  const uid = process.getuid?.();
+  if (uid === undefined || !info.isDirectory() || (info.uid !== uid && !(ancestor && info.uid === 0)) ||
+      (mode === undefined ? (info.mode & 0o7022) !== 0 : (info.mode & 0o7777) !== mode)) throw registryPortUnsafe();
+}
+
+async function checkPaneRegistryRoot(path: string): Promise<void> {
+  checkPaneRegistryPath(path);
+  const ancestors: string[] = [];
+  for (let parent = dirname(path); parent !== path; parent = dirname(parent)) {
+    ancestors.push(parent);
+    if (dirname(parent) === parent) break;
+  }
+  for (const parent of ancestors.reverse()) await checkPaneRegistryDirectory(parent, false, undefined, true);
+  await checkPaneRegistryDirectory(path);
+  if (await realpath(path) !== path) throw registryPortUnsafe();
+}
+
+type ArtifactTuple = [path: string, sha256: string, mode: number];
+async function provePaneRegistryArtifacts(globalRoot: string, entry: Installation): Promise<{ artifactsSha256: string; verifiedPushedRoot: boolean }> {
+  const { current, previous } = managedRefs(entry);
+  if (Object.hasOwn(entry, 'previousDigest') && (typeof entry.previousDigest !== 'string' ||
+      entry.previousDigest.length !== 64 || !digestPattern.test(entry.previousDigest))) throw registryPortUnsafe();
+  const herdr = join(globalRoot, 'herdr');
+  const tuples = new Map<string, ArtifactTuple>();
+  const readArtifact = async (path: string, limit: number, expected?: { digest: string; size?: number }): Promise<Buffer> => {
+    const { bytes, mode } = await readPrivatePaneFile(join(herdr, path), registryPortUnsafe, size => {
+      if (size > limit || (expected?.size !== undefined && size !== expected.size)) throw registryUnproved();
+    });
+    const digest = sha256(bytes);
+    if (expected && digest !== expected.digest) throw registryUnproved();
+    tuples.set(path, [path, digest, mode]);
+    return bytes;
+  };
+  const verifiedPushedRoot = isPushedPanePackage(globalRoot, entry.packageRoot);
+  if (contains(pushedStore(globalRoot), entry.packageRoot) && !verifiedPushedRoot) throw registryPortUnsafe();
+  if (!verifiedPushedRoot) await checkPaneRegistryRoot(entry.packageRoot);
+
+  // Proof is file data only. Do not resolve dependencies, import endpoints, or repair artifacts.
+  try {
+    const legacy = recordedDigest(entry);
+    const retained = typeof entry.previousDigest === 'string' ? entry.previousDigest : undefined;
+    if (legacy || retained) {
+      await checkPaneRegistryDirectory(join(herdr, 'endpoints'), false, 0o700);
+      for (const digest of new Set([legacy, retained])) {
+        if (digest !== undefined) await readArtifact(endpointFile(digest), PANE_PACKAGE_LIMIT, { digest });
+      }
+    }
+    const packages = new Map<string, ManagedPaneEndpoint | null>();
+    if (verifiedPushedRoot) packages.set(`packages/${basename(entry.packageRoot)}`, null);
+    for (const ref of [current, previous]) if (ref) packages.set(ref.package, ref);
+    if (packages.size) await checkPaneRegistryDirectory(join(herdr, 'packages'));
+    for (const [path, ref] of packages) {
+      for (const subdir of ['', 'dist', 'dist/herdr']) await checkPaneRegistryDirectory(join(herdr, path, subdir), false, 0o700);
+      if (await realpath(join(herdr, path)) !== join(herdr, path)) throw registryPortUnsafe();
+      const marker = await readArtifact(`${path}/${PANE_PACKAGE_MARKER}`, PANE_PACKAGE_HEADER_LIMIT);
+      let header;
+      try { header = parsePushedMarker(marker, basename(path)); }
+      catch { throw registryUnproved(); }
+      for (const file of header.files) {
+        if (file.path === ref?.file && file.sha256 !== ref.digest) throw registryUnproved();
+        await readArtifact(`${path}/${file.path}`, file.size, { digest: file.sha256, size: file.size });
+      }
+    }
+  } catch (error) {
+    if (errno(error) === 'ENOENT') throw registryUnproved();
+    throw error;
+  }
+  const sorted = [...tuples.values()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return { artifactsSha256: sha256(Buffer.from(JSON.stringify(sorted))), verifiedPushedRoot };
+}
+
+async function provePaneRegistry(globalRoot: string, registry: string) {
+  const info = await lstat(registry).catch(error => {
+    if (errno(error) === 'ENOENT') return null;
+    throw error;
+  });
+  if (!info) return null;
+  checkRegistryFile(info);
+  const { bytes } = await readPrivatePaneFile(registry, registryPortUnsafe, size => { if (size > registryLimit) throw registryPortUnsafe(); });
+  // Keeping a BOM, if present, makes JSON.parse reject it instead of losing a byte prefix.
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  const entry = parseInstallation(JSON.parse(text));
+  const fields = jsonFields(text, text.search(/\S/));
+  if (new Set(fields.map(field => field.name)).size !== fields.length) throw registryPortUnsafe();
+  const root = fields.find(field => field.name === 'packageRoot');
+  if (!root || text[root.valueStart] !== '"') throw registryPortUnsafe();
+  checkPaneRegistryPath(entry.packageRoot);
+  const replaceRoot = (token: string) => Buffer.from(text.slice(0, root.valueStart) + token + text.slice(root.valueEnd));
+  const snapshot: PaneRegistrySnapshot = {
+    root: entry.packageRoot,
+    registrySha256: sha256(bytes),
+    endpointEntriesSha256: sha256(replaceRoot('null')),
+    ...await provePaneRegistryArtifacts(globalRoot, entry),
+  };
+  return { snapshot, replaceRoot };
+}
+
+function samePaneRegistry(a: PaneRegistrySnapshot | null, b: PaneRegistrySnapshot | null): boolean {
+  if (!a || !b) return a === b;
+  return a.root === b.root && a.registrySha256 === b.registrySha256 && a.endpointEntriesSha256 === b.endpointEntriesSha256 &&
+    a.artifactsSha256 === b.artifactsSha256 && a.verifiedPushedRoot === b.verifiedPushedRoot;
+}
+
+/** Bind the port without touching the state tree. Both operations join the existing publisher lock. */
+export async function createPaneRegistryPort(globalRoot: string): Promise<PaneRegistryPort> {
+  checkPaneRegistryPath(globalRoot);
+  const herdr = join(globalRoot, 'herdr'), registry = join(herdr, 'installation.json');
+  const locked = async <T>(work: (record: Awaited<ReturnType<typeof provePaneRegistry>>, publish: () => void) => Promise<T>): Promise<T> => {
+    try {
+      await checkPaneRegistryRoot(globalRoot);
+      await checkPaneRegistryDirectory(herdr, true);
+    } catch { throw registryPortUnsafe(); }
+    let entered = false, publicationPossible = false;
+    try {
+      await checkPaneRegistryDirectory(join(herdr, 'locks'), true);
+      await checkPaneRegistryDirectory(join(herdr, 'locks', sha256(Buffer.from(registryLockKey))), true);
+      return await withProcessLock(herdr, registryLockKey, async () => {
+        entered = true;
+        await checkPaneRegistryRoot(globalRoot);
+        await checkPaneRegistryDirectory(herdr);
+        return work(await provePaneRegistry(globalRoot, registry), () => { publicationPossible = true; });
+      });
+    } catch (error) {
+      if (error instanceof PaneRegistryError) throw error;
+      if (publicationPossible) throw new PaneRegistryError('pending');
+      throw new PaneRegistryError(entered ? 'unsafe' : 'busy');
+    }
+  };
+  return {
+    readTopLevelRoot: () => locked(async record => record?.snapshot ?? null),
+    switchTopLevelRoot: ({ expected, nextRoot }) => locked(async (record, publish) => {
+      const before = record?.snapshot ?? null;
+      if (!samePaneRegistry(before, expected)) throw new PaneRegistryError('changed');
+      if (!record) {
+        if (nextRoot !== null) throw new PaneRegistryError('changed');
+        return { before: null, after: null };
+      }
+      if (nextRoot === record.snapshot.root) return { before, after: before };
+      if (nextRoot === null || record.snapshot.verifiedPushedRoot) throw registryPortUnsafe();
+      await checkPaneRegistryRoot(nextRoot);
+      if (contains(pushedStore(globalRoot), nextRoot)) throw registryPortUnsafe();
+      const bytes = record.replaceRoot(JSON.stringify(nextRoot));
+      if (bytes.length > registryLimit) throw registryPortUnsafe();
+      publish();
+      try {
+        await atomicWrite(registry, bytes, 0o600, record.snapshot.registrySha256, true, true, herdr);
+      } catch (error) {
+        if (error instanceof HerdrError && error.code === 'concurrent-settings-edit') throw new PaneRegistryError('changed');
+        throw new PaneRegistryError('pending');
+      }
+      try {
+        const after = (await provePaneRegistry(globalRoot, registry))?.snapshot ?? null;
+        if (!samePaneRegistry(after, { ...record.snapshot, root: nextRoot, registrySha256: sha256(bytes) })) throw new PaneRegistryError('pending');
+        return { before, after };
+      } catch { throw new PaneRegistryError('pending'); }
+    }),
+  };
 }
 
 /** Resolve a pushed alias again under the lock, in case pruning retired it. */
@@ -289,7 +507,7 @@ export async function stagePaneEndpointInstallation(globalRoot: string, packageR
   const stateRoot = pushedCandidate ? physicalGlobal : globalRoot;
   const root = join(stateRoot, 'herdr'), registry = join(root, 'installation.json'), directory = join(root, 'endpoints');
   await ensureStateDirectory(root);
-  return withProcessLock(root, 'pane-installation', async () => {
+  return withProcessLock(root, registryLockKey, async () => {
     const current = await readInstallation(registry);
     const canonical = await canonicalStagePackage(globalRoot, packageRoot), source = sourceEndpoint(canonical);
     if (hasManagedEndpoint(current)) {

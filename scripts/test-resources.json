@@ -376,6 +376,7 @@
       "packages/host/src/__tests__/herdr-pane-installation.test.ts",
       "packages/host/src/__tests__/herdr-pane-package-bundle.test.ts",
       "packages/host/src/__tests__/herdr-pane-package.test.ts",
+      "packages/host/src/__tests__/herdr-pane-registry-port.test.ts",
       "packages/host/src/__tests__/herdr-pane-source-bootstrap.test.ts",
       "packages/host/src/__tests__/herdr-pane-source-registry.test.ts",
       "packages/host/src/__tests__/herdr-pane-source-setup.test.ts",

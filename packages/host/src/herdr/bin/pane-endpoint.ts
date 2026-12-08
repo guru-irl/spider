@@ -18,7 +18,7 @@ import { createPaneSourceEffects } from '../pane-source.js';
 import { isPushedPanePackage } from '../pane-installation.js';
 import { handleRemotePaneRequest, probePaneProcesses, readPaneSourceInventory, resolvePaneSourceOwner, type PaneEndpointPorts, type PaneSourceInventoryPorts } from '../pane-endpoint.js';
 
-export { stagePaneEndpointInstallation, withPanePackageLock, withPaneSourceRegistry } from '../pane-installation.js';
+export { createPaneRegistryPort, stagePaneEndpointInstallation, withPanePackageLock, withPaneSourceRegistry } from '../pane-installation.js';
 
 /** Parse before creating any source resources, including the hc client. */
 export async function runPaneEndpointCli(args: readonly string[], ports: () => Promise<PaneEndpointPorts>): Promise<string> {

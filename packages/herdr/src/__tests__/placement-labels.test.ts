@@ -78,7 +78,8 @@ it.each([
   ['the remaining allowance', 300, 300],
 ])('aborts an uncooperative lookup at %s and continues only once', async (_name, allowance, deadline) => {
   vi.useFakeTimers();
-  onTestFinished(() => { vi.useRealTimers(); });
+  const abort = vi.spyOn(AbortController.prototype, 'abort');
+  onTestFinished(() => { abort.mockRestore(); vi.useRealTimers(); });
   let signal: AbortSignal | undefined;
   let answer!: (labels: Record<string, string>) => void;
   const launches: Record<string, string>[] = [];
@@ -91,6 +92,7 @@ it.each([
   expect(launches).toEqual([]);
   await vi.advanceTimersByTimeAsync(1);
   expect(signal?.aborted).toBe(true);
+  expect(abort.mock.contexts.filter(controller => (controller as AbortController).signal === signal)).toHaveLength(1);
   expect(launches).toEqual([{}]);
   answer(placed('late-space', 'late-tab', 'park'));
   await pending;
@@ -109,9 +111,13 @@ it('ignores a placement returned synchronously when the deadline aborts the look
 });
 
 it('carries safe labels but discards untrusted extras and unsafe policies', async () => {
-  const labels = await carryPlacement(async () => ({ ...placed('sp-1', 'tb-1', 'park'),
-    'spider.session': 'other', 'spider.roam.epoch': '99', 'herdr.seen': '0' }), 'session-1');
+  let signal: AbortSignal | undefined;
+  const labels = await carryPlacement(async (_session, options) => {
+    signal = options.signal;
+    return { ...placed('sp-1', 'tb-1', 'park'), 'spider.session': 'other', 'spider.roam.epoch': '99', 'herdr.seen': '0' };
+  }, 'session-1');
   expect(labels).toEqual({ 'herdr.space': 'sp-1', 'herdr.tab': 'tb-1', 'herdr.close': 'park' });
+  expect(signal?.aborted).toBe(false);
   expect(await carryPlacement(async () => placed('sp-1', 'tb-1', 'unsafe'), 'session-1'))
     .toEqual({ 'herdr.space': 'sp-1', 'herdr.tab': 'tb-1' });
   expect(await carryPlacement(async () => placed('sp 1', 'tb-1', 'kill'), 'session-1')).toEqual({});
@@ -172,6 +178,24 @@ it('does not start a lookup after the remaining allowance is exhausted', async (
   const result = await carryPlacement(async () => { calls++; return placed('sp-1', 'tb-1'); }, 'session-1', 0);
   expect(result).toEqual({});
   expect(calls).toBe(0);
+});
+
+it('aborts a rejected lookup once before its follow-up work runs', async () => {
+  vi.useFakeTimers();
+  const abort = vi.spyOn(AbortController.prototype, 'abort');
+  onTestFinished(() => { abort.mockRestore(); vi.clearAllTimers(); vi.useRealTimers(); });
+  let received: AbortSignal | undefined, followUps = 0;
+  const result = await carryPlacement(async (_session, { signal }) => {
+    received = signal;
+    const timer = setTimeout(() => { followUps++; }, 1);
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    throw new Error('unavailable');
+  }, 'session-1');
+  expect(result).toEqual({});
+  expect(received?.aborted).toBe(true);
+  expect(abort.mock.contexts.filter(controller => (controller as AbortController).signal === received)).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(followUps).toBe(0);
 });
 
 it('continues without placement when the lookup fails or is absent', async () => {

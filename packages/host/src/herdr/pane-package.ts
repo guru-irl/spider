@@ -4,14 +4,13 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { entries } from '../../../../scripts/assert-bundle-herdr.mjs';
+import { PANE_PACKAGE_FILES } from '../../../herdr/src/panes/package-layout.js';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
 
 export type PanePackageFile = { path: string; size: number; sha256: string };
 export type PanePackageHeader = { version: 1; packageKey: string; files: PanePackageFile[] };
 export type PanePackage = { header: PanePackageHeader; endpointDigest: string; stdin: Buffer };
 
-export const PANE_PACKAGE_PATHS: readonly string[] = Object.freeze([...entries.map(name => `dist/herdr/${name}`), 'package.json'].sort());
 export const PANE_PACKAGE_MARKER = '.complete.json';
 export const PANE_PACKAGE_LIMIT: number = 6 * 1024 * 1024;
 export const PANE_PACKAGE_HEADER_LIMIT = 4096;
@@ -40,9 +39,9 @@ function checkFrameSize(headerSize: number, bodySize: number): void {
 export function parsePanePackageHeader(value: unknown): PanePackageHeader {
   if (!hasKeys(value, ['version', 'packageKey', 'files']) || value.version !== 1 ||
     typeof value.packageKey !== 'string' || !HEX.test(value.packageKey) ||
-    !Array.isArray(value.files) || value.files.length !== PANE_PACKAGE_PATHS.length) throw invalidHeader();
+    !Array.isArray(value.files) || value.files.length !== PANE_PACKAGE_FILES.length) throw invalidHeader();
   const rows: unknown[] = value.files;
-  const files = PANE_PACKAGE_PATHS.map((path, index): PanePackageFile => {
+  const files = PANE_PACKAGE_FILES.map((path, index): PanePackageFile => {
     const row = rows[index];
     if (!hasKeys(row, ['path', 'size', 'sha256']) || row.path !== path ||
       typeof row.size !== 'number' || !Number.isSafeInteger(row.size) || row.size < 0 ||
@@ -64,7 +63,7 @@ export async function readPanePackage(packageRoot: string, openFile: typeof open
     if (!constants.O_NOFOLLOW) throw invalidSource();
     let bodySize = 0;
     const files: PanePackageFile[] = [];
-    for (const path of PANE_PACKAGE_PATHS) {
+    for (const path of PANE_PACKAGE_FILES) {
       const handle = await openFile(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       handles.push(handle);
       const info = await handle.stat({ bigint: true });

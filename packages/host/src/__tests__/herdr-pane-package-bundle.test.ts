@@ -7,10 +7,11 @@ import { createServer } from 'node:net';
 import { delimiter, dirname, join } from 'node:path';
 import { expect, onTestFinished, test } from 'vitest';
 import { HerdrError } from '../../../herdr/src/client/parse.js';
-import type { CoreId } from '../../../herdr/src/contracts.js';
+import type { CoreId, HcArgvClient } from '../../../herdr/src/contracts.js';
+import { PANE_PACKAGE_FILES } from '../../../herdr/src/panes/package-layout.js';
 import { PANE_ENDPOINT_BOOTSTRAP } from '../herdr/pane-installation.js';
 import { PANE_PACKAGE_INSTALLER } from '../herdr/pane-package-installer.js';
-import { PANE_PACKAGE_PATHS, readPanePackage } from '../herdr/pane-package.js';
+import { readPanePackage } from '../herdr/pane-package.js';
 import { createPaneRemoteRequest } from '../herdr/pane-transport.js';
 import { fixtureRoot, syntheticRelease } from './herdr-pane-installation-fixture.js';
 
@@ -36,7 +37,7 @@ printf '%s\\n' '{"version":"0.1.22","core":{"id":"fixture-core"}}'
   }), { mode: 0o600 });
   await mkdir(join(source, 'dist/herdr'), { recursive: true });
   const endpoint = await readFile(new URL('../../../../dist/herdr/pane-endpoint.mjs', import.meta.url));
-  for (const file of PANE_PACKAGE_PATHS) {
+  for (const file of PANE_PACKAGE_FILES) {
     await writeFile(join(source, file), file === 'dist/herdr/pane-endpoint.mjs' ? endpoint : file === 'package.json' ? '{}' : '// fixture\n');
   }
   const pkg = await readPanePackage(source), { packageKey } = pkg.header, { endpointDigest: digest } = pkg;
@@ -84,7 +85,7 @@ printf '%s\\n' '{"version":"0.1.22","core":{"id":"fixture-core"}}'
   const route = { on: coreId, coreId, nodePath: process.execPath, globalRoot: root };
   const machine = { key: 'source.invalid', alias: 'source.invalid', label: 'source.invalid', coreId, machineId: null, state: 'connected' as const };
   const request = createPaneRemoteRequest({ buildDigest: digest, resolveMachine: async () => route,
-    exec: async (on, argv, options) => {
+    exec: async (on: Parameters<HcArgvClient['exec']>[0], argv: Parameters<HcArgvClient['exec']>[1], options: Parameters<HcArgvClient['exec']>[2]) => {
       expect(on).toBe(coreId);
       expect(argv.slice(0, 5)).toEqual(['/usr/bin/env', `SPIDER_GLOBAL_ROOT=${root}`, process.execPath, '-e', PANE_ENDPOINT_BOOTSTRAP]);
       expect(options?.stdin).toBeUndefined();

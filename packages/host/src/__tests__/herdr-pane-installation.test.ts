@@ -7,15 +7,16 @@ import { chmod, cp, lstat, mkdir, readdir, readFile, link, readlink, rename, rm,
 import { dirname, join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import * as installation from '../herdr/pane-installation.js';
+import { PANE_PACKAGE_FILES } from '../../../herdr/src/panes/package-layout.js';
 import { PANE_ENDPOINT_BOOTSTRAP, stagePaneEndpointInstallation, recordPaneInstallation, probeLocalPaneEndpoint } from '../herdr/pane-installation.js';
 import { fixtureRoot, syntheticRelease } from './herdr-pane-installation-fixture.js';
 import { createProductionPaneEndpointPorts } from '../herdr/bin/pane-endpoint.js';
 import { handleRemotePaneRequest } from '../herdr/pane-endpoint.js';
 import { inspectPaneInstallation } from '../herdr/pane-doctor.js';
 import { PANE_PACKAGE_INSTALLER, type PanePackageReceipt } from '../herdr/pane-package-installer.js';
-import { PANE_PACKAGE_PATHS, readPanePackage, type PanePackage } from '../herdr/pane-package.js';
+import { readPanePackage, type PanePackage } from '../herdr/pane-package.js';
 import { createRemotePaneInventoryReader } from '../../../herdr/src/panes/inventory.js';
-vi.mock('node:fs/promises', async importOriginal => {
+vi.mock('node:fs/promises', async (importOriginal: <T>() => Promise<T>) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, rename: vi.fn(actual.rename) };
 });
@@ -33,7 +34,7 @@ async function fixture(protocol = 1, reportedDigest?: string, options: {
   const bytes = Buffer.from(`import{appendFileSync}from'node:fs';export const createProductionPaneEndpointPorts=()=>({protocol:${protocol},buildDigest:DIGEST});export const runPaneEndpointCli=async(args,create)=>{const p=await create(),r=JSON.parse(args[1]);if(r.op==='handshake')return JSON.stringify({version:1,op:'handshake',protocol:p.protocol,buildDigest:p.buildDigest});appendFileSync(${JSON.stringify(marker)},'effect');return JSON.stringify({version:1,op:'renew-viewers',renewed:[]})};`);
   // Digest is supplied to the production factory, not embedded in its own bytes.
   const code = options.source?.(root) ?? bytes.toString().replace('()=>({protocol:', '(digest)=>({protocol:').replace('buildDigest:DIGEST', reportedDigest ? `buildDigest:${JSON.stringify(reportedDigest)}` : 'buildDigest:digest');
-  if (options.files) for (const path of PANE_PACKAGE_PATHS) {
+  if (options.files) for (const path of PANE_PACKAGE_FILES) {
     if (path !== 'dist/herdr/pane-endpoint.mjs') await writeFile(join(packageRoot, path), path === 'package.json' ? '{}' : `// ${path}\n`, { mode: 0o600 });
   }
   await writeFile(join(packageRoot, 'dist/herdr/pane-endpoint.mjs'), code, { mode: 0o600 });
@@ -201,7 +202,7 @@ test('setup quarantines a corrupted staged file and publishes a private verified
 test('setup resumes if publication fails after quarantine', async () => {
   const f = await fixture(), staged = newStagedPath(f), actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   await writeFile(staged, 'corrupted endpoint');
-  vi.mocked(fs.rename).mockImplementation(async (from, to) => {
+  vi.mocked(fs.rename).mockImplementation(async (from: Parameters<typeof fs.rename>[0], to: Parameters<typeof fs.rename>[1]) => {
     if (to === staged) throw Object.assign(new Error('publication failed'), { code: 'EIO' });
     return actual.rename(from, to);
   });
@@ -218,7 +219,7 @@ test('setup resumes if publication fails after quarantine', async () => {
 test('doctor names the corrupted file when setup cannot quarantine it', async () => {
   const f = await fixture(), staged = newStagedPath(f), actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   await writeFile(staged, 'corrupted endpoint');
-  vi.mocked(fs.rename).mockImplementation(async (from, to) => {
+  vi.mocked(fs.rename).mockImplementation(async (from: Parameters<typeof fs.rename>[0], to: Parameters<typeof fs.rename>[1]) => {
     if (from === staged) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
     return actual.rename(from, to);
   });
@@ -444,7 +445,7 @@ test('publishes private files, reuses their inodes and quarantines invalid packa
   expect(await readFile(f.smoke, 'utf8')).toBe('open\nload\nclose\n');
   expect(await readFile(join(f.dir, '.complete.json'))).toEqual(f.pkg.stdin.subarray(4, 4 + f.pkg.stdin.readUInt32BE(0)));
   for (const dir of [f.packages, f.dir, join(f.dir, 'dist'), join(f.dir, 'dist/herdr')]) expect((await stat(dir)).mode & 0o777).toBe(0o700);
-  for (const file of [...PANE_PACKAGE_PATHS, '.complete.json']) expect((await stat(join(f.dir, file))).mode & 0o777).toBe(0o600);
+  for (const file of [...PANE_PACKAGE_FILES, '.complete.json']) expect((await stat(join(f.dir, file))).mode & 0o777).toBe(0o600);
   const endpoint = join(f.dir, endpointPath), inode = (await stat(endpoint)).ino;
   expect(receipt(f.run())).toEqual({ ...expected, reused: true });
   expect((await stat(endpoint)).ino).toBe(inode);

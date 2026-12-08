@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { PANE_PACKAGE_HEADER_LIMIT, PANE_PACKAGE_LIMIT, PANE_PACKAGE_MARKER, PANE_PACKAGE_PATHS } from './pane-package.js';
+import { PANE_PACKAGE_FILES } from '../../../herdr/src/panes/package-layout.js';
+import { PANE_PACKAGE_HEADER_LIMIT, PANE_PACKAGE_LIMIT, PANE_PACKAGE_MARKER } from './pane-package.js';
 
 export type PanePackageReceipt = { ok: true; packageKey: string; endpointDigest: string; reused: boolean; pruned: number };
 export const PANE_PACKAGE_INSTALLER: string = String.raw`
@@ -11,7 +12,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const { createRequire } = require('node:module');
 const { pathToFileURL } = require('node:url');
 const CAP = ${PANE_PACKAGE_LIMIT}, HEADER = ${PANE_PACKAGE_HEADER_LIMIT};
-const MARKER = ${JSON.stringify(PANE_PACKAGE_MARKER)}, PATHS = ${JSON.stringify(PANE_PACKAGE_PATHS)};
+const MARKER = ${JSON.stringify(PANE_PACKAGE_MARKER)}, PATHS = ${JSON.stringify(PANE_PACKAGE_FILES)};
 const ENDPOINT = 'dist/herdr/pane-endpoint.mjs';
 const HEX = /^[a-f0-9]{64}$/;
 const ENTRY = /^(?:package\.json|dist\/herdr\/[a-z][a-z0-9-]*\.mjs)$/;

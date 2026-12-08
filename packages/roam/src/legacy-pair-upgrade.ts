@@ -563,7 +563,9 @@ type JournalProbe = { limits: JournalProbeLimits; checkTime: () => void };
 /** In the bootstrap transaction, bound the projection before decoding any payload. */
 function boundedEnrollmentProjection(db: EvidenceDatabase, { limits, checkTime }: JournalProbe) {
   checkTime();
-  if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" || db.prepare("PRAGMA encoding").get()?.encoding !== "UTF-8" ||
+  const mode = db.prepare("PRAGMA journal_mode").get() as { journal_mode?: unknown } | undefined;
+  const encoding = db.prepare("PRAGMA encoding").get() as { encoding?: unknown } | undefined;
+  if (mode?.journal_mode !== "wal" || encoding?.encoding !== "UTF-8" ||
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('roam_operations','roam_operation_actions')").all().length !== 2)
     throw new Error("Invalid journal layout");
   // N has an operation ID index, but no index on kind. Cap work on that scan
@@ -604,7 +606,7 @@ export function inspectLegacyPairJournal(db: EvidenceDatabase, probe?: JournalPr
   for (const operation of operations.slice(0, 256)) {
     const id = safeId(operation.operation_id), label = `legacy intercom enrollment operation ${id}`;
     try {
-      if (probe && !identifier(operation.operation_id)) throw new Error("Invalid enrollment operation");
+      if (!identifier(operation.operation_id)) throw new Error("Invalid enrollment operation");
       const actions = read.actions(operation.operation_id);
       if (actions.length > 2048) throw new Error("Enrollment action limit");
       hash.update(JSON.stringify([operation, actions])).update("\n");

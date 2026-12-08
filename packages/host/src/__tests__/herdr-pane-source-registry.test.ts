@@ -115,12 +115,12 @@ test('missing registry never invents a roam root', async () => {
   await expect(readFile(f.registry)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-test('local plan, probe and doctor identify managed admission without setup advice', async () => {
+test('managed setup is a no-op and doctor identifies admission without setup advice', async () => {
   const f = await fixture({ endpoint: endpoint('a') }), before = await readFile(f.registry);
   const expected = { code: 'pane-installation-managed', message: 'Managed by a Mac pane package.' };
   await expect(probeLocalPaneEndpoint(f.root, f.packageRoot)).rejects.toMatchObject(expected);
-  await expect(planPaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject(expected);
-  await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).rejects.toMatchObject(expected);
+  await expect(planPaneEndpointInstallation(f.root, f.packageRoot)).resolves.toMatchObject({ changed: false });
+  await expect(stagePaneEndpointInstallation(f.root, f.packageRoot)).resolves.toEqual([]);
   expect(await inspectPaneInstallation('local.invalid', () => probeLocalPaneEndpoint(f.root, f.packageRoot))).toEqual({ failures: [], information: [{ item: 'pane-installation', ...expected }] });
   expect(await readFile(f.registry)).toEqual(before);
   await expect(readFile(join(f.root, 'herdr/endpoints', 'marker'))).rejects.toMatchObject({ code: 'ENOENT' });

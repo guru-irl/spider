@@ -318,6 +318,16 @@ test('explicit setup names an unsafe private registry directory without followin
   await expect(readFile(staged)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
+test('setup moves the release root without rewriting a managed admission', async () => {
+  const previous = await fixture(), current = await fixture();
+  const endpoint = { package: `packages/${'a'.repeat(64)}`, file: endpointPath, digest: current.digest, protocol: 1, extra: 'retained' };
+  const prior = { package: `packages/${'b'.repeat(64)}`, file: endpointPath, digest: previous.digest, protocol: 1 };
+  const entry = { version: 1, packageRoot: previous.packageRoot, endpoint, previousEndpoint: prior, previousDigest: 'c'.repeat(64), extra: 'retained' };
+  await writeFile(previous.registry, JSON.stringify(entry));
+  await stagePaneEndpointInstallation(previous.root, current.packageRoot);
+  expect(JSON.parse(await readFile(previous.registry, 'utf8'))).toEqual({ ...entry, packageRoot: current.packageRoot });
+});
+
 test('setup replaces an earlier package root and digest with the current installation', async () => {
   const previous = await fixture(), current = await fixture();
   const entry = join(current.packageRoot, 'dist/herdr/pane-endpoint.mjs');

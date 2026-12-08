@@ -112,13 +112,14 @@ function managedRefs(entry: Installation): { current: ManagedPaneEndpoint | null
   if (previous?.package === current.package) throw unsafeRegistry();
   return { current, previous };
 }
-function refuseManaged(entry: Installation | null): void {
-  if (!entry) return;
+function hasManagedEndpoint(entry: Installation | null): boolean {
+  if (!entry) return false;
   // Legacy setup may repair older legacy formats. A managed field never falls back.
   const raw: unknown = entry.endpoint;
-  if ((raw && typeof raw === 'object' && Object.hasOwn(raw, 'package')) || Object.hasOwn(entry, 'previousEndpoint')) {
-    if (managedRefs(entry).current) throw new HerdrError('pane-installation-managed', 'Managed by a Mac pane package.');
-  }
+  return !!((raw && typeof raw === 'object' && Object.hasOwn(raw, 'package')) || Object.hasOwn(entry, 'previousEndpoint')) && !!managedRefs(entry).current;
+}
+function refuseManaged(entry: Installation | null): void {
+  if (hasManagedEndpoint(entry)) throw new HerdrError('pane-installation-managed', 'Managed by a Mac pane package.');
 }
 /** Caller verifies package contents; this transaction serializes admission only. */
 export async function withPaneSourceRegistry<T>(globalRoot: string, work: (tx: PaneSourceRegistryTxn) => Promise<T>): Promise<T> {
@@ -182,13 +183,22 @@ export async function recordPaneInstallation(globalRoot: string, packageRoot: st
 }
 /** Read-only checkpoint planning; endpoint admission still happens during explicit setup. */
 export async function planPaneEndpointInstallation(globalRoot: string, packageRoot: string): Promise<{ paths: readonly string[]; changed: boolean; files: readonly InstallFile[] }> {
-  refuseManaged(await readInstallation(join(globalRoot, 'herdr/installation.json')));
+  const registry = join(globalRoot, 'herdr/installation.json');
+  await readInstallation(registry);
   const canonical = await realpath(packageRoot);
   await inspectPackage(canonical);
+  const registryBefore = await snapshot(registry), current = await readInstallation(registry);
+  if (hasManagedEndpoint(current)) {
+    const physicalGlobal = await realpath(globalRoot);
+    if (contains(pushedStore(physicalGlobal), canonical)) throw unsafeRegistry();
+    const next = { ...current, packageRoot: canonical };
+    return { paths: [registry], changed: JSON.stringify(current) !== JSON.stringify(next), files: [
+      { path: registry, bytes: Buffer.from(JSON.stringify(next)), expected: registryBefore.hash, mode: 0o600 },
+    ] };
+  }
   const bytes = await readFile(sourceEndpoint(canonical)), digest = sha256(bytes);
-  const staged = join(globalRoot, 'herdr', endpointFile(digest)), registry = join(globalRoot, 'herdr/installation.json');
-  const stagedBefore = await snapshot(staged), registryBefore = await snapshot(registry);
-  const current = await readInstallation(registry), next = nextInstallation(current, canonical, digest);
+  const staged = join(globalRoot, 'herdr', endpointFile(digest));
+  const stagedBefore = await snapshot(staged), next = nextInstallation(current, canonical, digest);
   return { paths: [staged, registry], changed: stagedBefore.hash !== digest || JSON.stringify(current) !== JSON.stringify(next), files: [
     { path: staged, bytes, expected: stagedBefore.hash, mode: 0o600 },
     { path: registry, bytes: Buffer.from(JSON.stringify(next)), expected: registryBefore.hash, mode: 0o600 },
@@ -281,8 +291,14 @@ export async function stagePaneEndpointInstallation(globalRoot: string, packageR
   await ensureStateDirectory(root);
   return withProcessLock(root, 'pane-installation', async () => {
     const current = await readInstallation(registry);
-    refuseManaged(current);
     const canonical = await canonicalStagePackage(globalRoot, packageRoot), source = sourceEndpoint(canonical);
+    if (hasManagedEndpoint(current)) {
+      if (pushedCandidate || contains(pushedStore(physicalGlobal), canonical)) throw unsafeRegistry();
+      if (candidate !== canonical) await inspectPackage(canonical);
+      if (current!.packageRoot === canonical) return [];
+      await writePrivateJson(registry, { ...current, packageRoot: canonical }, undefined, registryLimit);
+      return [registry];
+    }
     const pushed = await readPushedPaneEndpoint(globalRoot, packageRoot, canonical);
     if (!pushed && (pushedCandidate || candidate !== canonical)) await inspectPackage(canonical);
     const bytes = pushed ?? await readFile(source), digest = sha256(bytes), staged = join(root, endpointFile(digest));

@@ -28,6 +28,8 @@ export type RoamingInventory =
 export const LEGACY_PAIR_INVENTORY_FAILURES = {
   "legacy-upgrade-unverified-journal-sidecars-absent": "legacy-pair-unverified-journal-sidecars-absent",
   "legacy-upgrade-unverified-journal-sidecar-changed-during-probe": "legacy-pair-unverified-journal-sidecar-changed-during-probe",
+  "legacy-upgrade-unverified-store-sidecars-absent": "legacy-pair-unverified-store-sidecars-absent",
+  "legacy-upgrade-unverified-store-sidecar-changed-during-probe": "legacy-pair-unverified-store-sidecar-changed-during-probe",
   "legacy-upgrade-unverified-store-size-limit-256-mib": "legacy-pair-unverified-store-size-limit-256-mib",
   "legacy-upgrade-unverified-catalog-entry-limit-1024": "legacy-pair-unverified-catalog-entry-limit-1024",
   "legacy-upgrade-unverified-mapped-repository-unavailable": "legacy-pair-unverified-mapped-repository-unavailable",

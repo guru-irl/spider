@@ -11,16 +11,25 @@ import { isMachineId } from "./machine-id";
 import { readLocalIdentity } from "./runtime";
 
 const LEGACY_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Local diagnostics keep using a private snapshot rather than opening the live journal. */
+export function openLegacyJournalSnapshot(root: string): Db | undefined {
+  return new MarkerObservation().journalSnapshot(root);
+}
+
 const MAX_EVIDENCE_ENTRIES = 1024;
 const MAX_MAILBOX_PROOF_BYTES = 1024;
 const MAX_DECODED_EVIDENCE_BYTES = 8 * 1024 * 1024;
-const JOURNAL_SIDECARS = ["-wal", "-shm"] as const;
-const JOURNAL_SUFFIXES = ["", ...JOURNAL_SIDECARS, "-journal"] as const;
-type JournalSidecarName = `journal.db${(typeof JOURNAL_SIDECARS)[number]}`;
+const SQLITE_SIDECARS = ["-wal", "-shm"] as const;
+const SQLITE_SUFFIXES = ["", ...SQLITE_SIDECARS, "-journal"] as const;
+const SIDECAR_LABEL = { journal: "journal.db", catalog: "spider.db", store: "linked-store" } as const;
+type InventoryDbRole = keyof typeof SIDECAR_LABEL;
+type InventorySidecarName = `${(typeof SIDECAR_LABEL)[InventoryDbRole]}${(typeof SQLITE_SIDECARS)[number]}`;
+type OpenInventoryDb = (file: string) => DatabaseSync;
 type JournalProbeLimits = { operations: number; actions: number; decodedBytes: number; milliseconds: number };
 const JOURNAL_PROBE_LIMITS: JournalProbeLimits = { operations: 256, actions: 2048, decodedBytes: MAX_DECODED_EVIDENCE_BYTES, milliseconds: 1000 };
 type EvidenceDatabase = Pick<Db, "prepare"> | Pick<DatabaseSync, "prepare">;
-type MailboxSnapshot = { file: string; db: Db; verdictOnly: boolean };
+type MailboxSnapshot = { file: string; db: EvidenceDatabase; verdictOnly: boolean };
 type MirrorRow = { id: number; from_session: string | null; to_session: string | null; kind: string | null; body: string | null;
   created_at: number; delivered_at?: number | null; read_at?: number | null };
 const mirrorText = ["from_session", "to_session", "kind", "body"] as const;
@@ -30,7 +39,7 @@ const directoryIdentity = (stat: BigIntStats): string =>
   [stat.dev, stat.ino, stat.mode & 0o170000n, stat.uid].join(":");
 const stamp = (stat: BigIntStats): string =>
   [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-const journalBinding = (stat: BigIntStats | null): string | null => stat &&
+const sqliteFileBinding = (stat: BigIntStats | null): string | null => stat &&
   [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink].join(":");
 
 function statIfPresent(file: string): BigIntStats | null {
@@ -55,10 +64,10 @@ class EvidenceChanged extends Error {
   constructor() { super("Evidence changed during inspection"); }
 }
 
-class JournalSidecarsChanged extends Error {
-  readonly createdSidecars: readonly JournalSidecarName[];
-  constructor(createdSidecars: readonly JournalSidecarName[]) {
-    super("legacy-upgrade-unverified-journal-sidecar-changed-during-probe");
+class InventorySidecarsChanged extends Error {
+  readonly createdSidecars: readonly InventorySidecarName[];
+  constructor(role: InventoryDbRole, createdSidecars: readonly InventorySidecarName[]) {
+    super(`legacy-upgrade-unverified-${role === "journal" ? "journal" : "store"}-sidecar-changed-during-probe`);
     this.createdSidecars = createdSidecars;
   }
 }
@@ -126,8 +135,66 @@ const digest = (value: unknown): value is string => typeof value === "string" &&
 const safeId = (value: unknown): string => typeof value === "string" ? value.replace(/[^A-Za-z0-9._:-]/g, "?").slice(0, 128) : "unknown";
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const owned = (stat: BigIntStats): boolean => typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
-const privateJournalFile = (stat: BigIntStats): boolean => stat.isFile() && !stat.isSymbolicLink() && owned(stat) && stat.nlink === 1n &&
+const privateSqliteFile = (stat: BigIntStats): boolean => stat.isFile() && !stat.isSymbolicLink() && owned(stat) && stat.nlink === 1n &&
   (process.platform === "win32" || (stat.mode & 0o7777n) === 0o600n);
+
+/** Only the fresh bootstrap process uses this reader. SQLite owns all data fds. */
+function readInventoryWal<T>(file: string, role: InventoryDbRole, open: OpenInventoryDb, read: (db: DatabaseSync) => T,
+  expected?: { dev: string; ino: string }): { data: T; binding: string; recheck: () => void } | undefined {
+  const before = SQLITE_SUFFIXES.map(suffix => statIfPresent(file + suffix));
+  const [main, wal, shm, rollback] = before;
+  if (before.some(info => info && !privateSqliteFile(info)) || rollback || !main && (wal || shm)) throw new Error("Unsafe SQLite evidence");
+  if (expected && (!main || String(main.dev) !== expected.dev || String(main.ino) !== expected.ino)) throw new EvidenceChanged();
+  if (!main) return undefined;
+  if (role === "catalog" && before.some(stat => stat && stat.size > 268435456n))
+    throw new Error("legacy-upgrade-unverified-store-size-limit-256-mib");
+  // Never open an idle WAL database. Its last holder may still exit after this
+  // check, so recheck even if SQLite fails before it acquires a read lock.
+  if (!wal || !shm) throw new Error(`legacy-upgrade-unverified-${role === "journal" ? "journal" : "store"}-sidecars-absent`);
+  const parent = dirname(file), directory = lstatSync(parent, { bigint: true });
+  if (!directory.isDirectory() || !owned(directory) || (directory.mode & 0o022n) !== 0n) throw new Error("Unsafe SQLite directory");
+  const parentBinding = directoryIdentity(directory), files = before.map(sqliteFileBinding);
+  const recheck = () => {
+    const after = SQLITE_SUFFIXES.map(suffix => statIfPresent(file + suffix));
+    const created: InventorySidecarName[] = [];
+    let changed = false;
+    for (const [index, suffix] of SQLITE_SIDECARS.entries()) {
+      const i = index + 1, old = before[i]!, next = after[i];
+      // An ordinary writer can extend either file on the same inode. Size is
+      // evidence of truncation or a new empty sidecar, not content stillness.
+      if (next && sqliteFileBinding(next) === files[i] && next.size >= old.size) continue;
+      changed = true;
+      if (next?.size === 0n && privateSqliteFile(next) && (next.dev !== old.dev || next.ino !== old.ino))
+        created.push(`${SIDECAR_LABEL[role]}${suffix}`);
+    }
+    if (changed) throw new InventorySidecarsChanged(role, created);
+    const current = lstatSync(parent, { bigint: true });
+    if (sqliteFileBinding(after[0]) !== files[0] || after[3] || current.mode !== directory.mode ||
+        directoryIdentity(current) !== parentBinding || realpathSync(parent) !== parent) throw new EvidenceChanged();
+  };
+  return withPinnedLegacyDirectory(parent, directory, () => {
+    recheck();
+    try {
+      const db = open(file);
+      try {
+        if (db.location() !== file) throw new EvidenceChanged();
+        recheck();
+        db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN");
+        if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" || db.prepare("PRAGMA encoding").get()?.encoding !== "UTF-8")
+          throw new Error("Unexpected SQLite mode or encoding");
+        const data = read(db);
+        recheck(); // The transaction still has its SQLite read locks here.
+        db.exec("ROLLBACK");
+        const binding = JSON.stringify([parentBinding, directory.mode.toString(), ...files.slice(0, role === "journal" ? 1 : 3)]);
+        return { data, binding, recheck };
+      } finally { db.close(); }
+    } finally {
+      recheck();
+      // Never remove even an empty sidecar. The next holder may be using it.
+    }
+  });
+}
+
 class MarkerObservation {
   private readonly hash = createHash("sha256");
   private readonly findings = new Set<string>();
@@ -339,67 +406,27 @@ class MarkerObservation {
       return before ? withPinnedLegacyDirectory(roam, before, () => observe(roam)) : undefined;
     });
   }
-  journal(root: string, open: (file: string) => DatabaseSync, overrides?: Partial<JournalProbeLimits>): LegacyPairObservation | undefined {
+  journal(root: string, open: OpenInventoryDb, overrides?: Partial<JournalProbeLimits>): LegacyPairObservation | undefined {
     const limits = { ...JOURNAL_PROBE_LIMITS, ...overrides }, deadline = performance.now() + limits.milliseconds;
     const checkTime = () => { if (performance.now() >= deadline) throw new Error("Journal proof deadline"); };
-    const observation = this.inJournalDirectory(root, roam => {
-      const file = join(roam, "journal.db");
-      const before = JOURNAL_SUFFIXES.map(suffix => statIfPresent(file + suffix));
-      if (before.some(info => info && !privateJournalFile(info)) || before[3] || !before[0] && (before[1] || before[2]))
-        throw new Error("Unsafe journal evidence");
-      if (!before[0]) return undefined;
-      // Do not open an idle journal. If its last holder exits after this
-      // check, SQLite can still create an empty WAL before taking a read lock.
-      if (!before[1] || !before[2]) throw new Error("legacy-upgrade-unverified-journal-sidecars-absent");
-      const bindings = before.map(journalBinding);
-      const verify = () => {
-        const after = JOURNAL_SUFFIXES.map(suffix => statIfPresent(file + suffix));
-        if (journalBinding(after[0]) !== bindings[0] || after[3]) throw new EvidenceChanged();
-        let changed = false;
-        const created: JournalSidecarName[] = [];
-        for (const [index, suffix] of JOURNAL_SIDECARS.entries()) {
-          const i = index + 1, old = before[i], next = after[i];
-          if (journalBinding(next) === bindings[i]) continue;
-          changed = true;
-          // Size may change on a live inode. Report only new empty files,
-          // without attributing a concurrent process's write to this probe.
-          if (next?.size === 0n && privateJournalFile(next) && (next.dev !== old?.dev || next.ino !== old?.ino))
-            created.push(`journal.db${suffix}`);
-        }
-        if (changed) throw new JournalSidecarsChanged(created);
-      };
+    const proof = this.inJournalDirectory(root, roam => {
       checkTime();
-      try {
-        const db = open(file);
-        try {
-          if (db.location() !== file) throw new EvidenceChanged();
-          verify();
-          db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN");
-          const proof = inspectLegacyPairJournal(db, { limits, checkTime });
-          verify(); // Check the binding while the read locks are held.
-          db.exec("ROLLBACK");
-          // Across passes compare the main binding and enrollment evidence,
-          // not the live sidecar stamps.
-          this.record("journal-binding", bindings[0]!);
-          this.record("journal-projection", proof.fingerprint);
-          return { inventory: proof.inventory, fingerprint: this.hash.digest("hex") };
-        } finally { db.close(); }
-      } finally {
-        // Check even if SQLite failed before acquiring a read lock. Never
-        // clean up a sidecar; the next holder may already be using it.
-        verify();
-      }
+      return readInventoryWal(join(roam, "journal.db"), "journal", open,
+        db => inspectLegacyPairJournal(db, { limits, checkTime }));
     });
     checkTime();
-    return observation;
+    if (!proof) return undefined;
+    this.record("journal-binding", proof.binding);
+    this.record("journal-projection", proof.data.fingerprint);
+    return { inventory: proof.data.inventory, fingerprint: this.hash.digest("hex") };
   }
   journalSnapshot(root: string): Db | undefined {
     const opened: { snapshot?: Db } = {};
     try {
       this.inJournalDirectory(root, roam => this.withStableEvidence(() => {
         const file = join(roam, "journal.db");
-        const before = JOURNAL_SUFFIXES.map(suffix => this.stat(file + suffix, `journal${suffix}`));
-        for (const info of before) if (info && (!privateJournalFile(info) || info.size > BigInt(LEGACY_JOURNAL_MAX_BYTES)))
+        const before = SQLITE_SUFFIXES.map(suffix => this.stat(file + suffix, `journal${suffix}`));
+        for (const info of before) if (info && (!privateSqliteFile(info) || info.size > BigInt(LEGACY_JOURNAL_MAX_BYTES)))
           throw new Error("Unsafe journal evidence");
         if (before[3] || !before[0] && before.slice(1).some(Boolean) ||
             (before[0]?.size ?? 0n) + (before[1]?.size ?? 0n) > BigInt(LEGACY_JOURNAL_MAX_BYTES)) throw new Error("Unverifiable journal evidence");
@@ -448,21 +475,16 @@ export function inspectLegacyPairServices(run: (args: readonly string[]) => { st
   } catch { return "legacy-upgrade-unverified"; }
 }
 
-/** Local diagnostics keep using a private snapshot rather than opening the live journal. */
-export function openLegacyJournalSnapshot(root: string): Db | undefined {
-  return new MarkerObservation().journalSnapshot(root);
-}
-
 /** Only the standalone bootstrap process may take this read transaction. */
-export function inspectBootstrapLegacyPairJournal(root: string, open: (file: string) => DatabaseSync, limits?: Partial<JournalProbeLimits>): LegacyPairObservation | undefined {
+export function inspectBootstrapLegacyPairJournal(root: string, open: OpenInventoryDb, limits?: Partial<JournalProbeLimits>): LegacyPairObservation | undefined {
   return new MarkerObservation().journal(root, open, limits);
 }
 
-/** Pass a snapshot only for the verified global store. All other ledgers stay conservative. */
-export function inspectLegacyPairRouteLedger(storeFile: string, globalSnapshot?: Db, options?: { verdictOnly: true }): LegacyPairObservation {
+/** Only the verified global DB can prove local mailbox receipts. */
+export function inspectLegacyPairRouteLedger(storeFile: string, globalDb?: EvidenceDatabase, options?: { verdictOnly: true }): LegacyPairObservation {
   const observation = new MarkerObservation();
-  const mailbox = globalSnapshot && basename(storeFile) === "spider.db" && resolve(storeFile) === storeFile
-    ? { file: storeFile, db: globalSnapshot, verdictOnly: options?.verdictOnly === true } : undefined;
+  const mailbox = globalDb && basename(storeFile) === "spider.db" && resolve(storeFile) === storeFile
+    ? { file: storeFile, db: globalDb, verdictOnly: options?.verdictOnly === true } : undefined;
   observation.routeLedger(dirname(storeFile), mailbox);
   return observation.result();
 }
@@ -563,10 +585,7 @@ type JournalProbe = { limits: JournalProbeLimits; checkTime: () => void };
 /** In the bootstrap transaction, bound the projection before decoding any payload. */
 function boundedEnrollmentProjection(db: EvidenceDatabase, { limits, checkTime }: JournalProbe) {
   checkTime();
-  const mode = db.prepare("PRAGMA journal_mode").get() as { journal_mode?: unknown } | undefined;
-  const encoding = db.prepare("PRAGMA encoding").get() as { encoding?: unknown } | undefined;
-  if (mode?.journal_mode !== "wal" || encoding?.encoding !== "UTF-8" ||
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('roam_operations','roam_operation_actions')").all().length !== 2)
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('roam_operations','roam_operation_actions')").all().length !== 2)
     throw new Error("Invalid journal layout");
   // N has an operation ID index, but no index on kind. Cap work on that scan
   // separately from the selected enrollment rows. No unrelated payloads are read.

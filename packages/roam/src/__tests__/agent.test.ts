@@ -308,7 +308,7 @@ it("a killed agent reconciles a committed import in a fresh process", async () =
         compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ESNext },
       }).outputText };
     }, resolve(specifier, context, next) {
-      if (context.parentURL?.endsWith(".ts") && (specifier.startsWith("./") || specifier.startsWith("../")) && !specifier.endsWith(".ts") && !specifier.endsWith(".js")) {
+      if (context.parentURL?.endsWith(".ts") && (specifier.startsWith("./") || specifier.startsWith("../")) && !/[.][cm]?[jt]s$/.test(specifier)) {
         return next(specifier + ".ts", context);
       }
       try { return next(specifier, context); }

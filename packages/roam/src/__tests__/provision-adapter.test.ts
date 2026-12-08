@@ -430,7 +430,10 @@ it("tightens hundreds of retained installer entries in one reuse without touchin
   }
   expect(lstatSync(outside).mode & 0o777).toBe(0o777);
   const receipt = JSON.parse(readFileSync(join(roots[1], "permission-tightening.json"), "utf8"));
-  expect(receipt).toEqual({ version: 1, changed: 1502 });
+  expect(receipt).toEqual({ version: 1, changed: 1002 });
+  const retained = join(f.releaseRoot, "..", "..", "..", "old-0");
+  expect(lstatSync(retained).mode & 0o777).toBe(0o777);
+  expect(lstatSync(join(retained, "file")).mode & 0o777).toBe(0o666);
   writeFileSync(join(roots[1], "permission-tightening.json"), JSON.stringify({ version: 1, changed: 999_999 }), { mode: 0o600 });
   chmodSync(join(f.npmPrefix, "old-0/file"), 0o666);
   chmodSync(join(f.npmPrefix, "old-1/file"), 0o666);
@@ -536,13 +539,13 @@ it("repairs old-umask npm output in both installer trees in one provisioning rou
   expect(installedInventory(f)).toMatchObject({ pi: f.peer.pi, spider: { installed: true } });
 }, 10_000);
 
-it("tightens an installer release inside a pre-existing user prefix", async () => {
+it("leaves a published tree's retained modes alone inside a pre-existing user prefix", async () => {
   const f = fixture(); releaseNpmWithDefaultModes(f);
   const adapter = create!(f.options); await adapter.installRelease(f.peer, f.input);
   const release = join(f.npmPrefix, "spider-releases", f.input.sha256), file = join(f.releaseRoot, "package.json");
   chmodSync(release, 0o775); chmodSync(file, 0o666);
   await expect(adapter.installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
-  expect(lstatSync(release).mode & 0o777).toBe(0o755); expect(lstatSync(file).mode & 0o777).toBe(0o644);
+  expect(lstatSync(release).mode & 0o777).toBe(0o775); expect(lstatSync(file).mode & 0o777).toBe(0o666);
   expect(lstatSync(f.npmPrefix).mode & 0o777).toBe(0o700);
 }, 10_000);
 
@@ -637,7 +640,10 @@ it.each(["prefix", "release", "release-child", "pi-file"] as const)("refuses an 
     expect(lstatSync(unsafe).mode & 0o777).toBe(kind === "pi-file" ? 0o664 : 0o775);
     expect(existsSync(log)).toBe(false);
     chmodSync(unsafe, kind === "pi-file" ? 0o644 : 0o755);
-    await expect(adapter.installRelease(f.peer, f.input)).resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
+    if (kind === "release" || kind === "release-child") {
+      await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "published-release-mismatch" });
+      expect(existsSync(log)).toBe(false);
+    } else await expect(adapter.installRelease(f.peer, f.input)).resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
   } finally { process.umask(previous); }
 }, 10_000);
 
@@ -665,7 +671,8 @@ function sealFixtureRelease(f: ReturnType<typeof fixture>) {
   const bundlePath = join(root, "dist", "extension.js"), bundle = "// " + releaseBuildStamp + readFileSync(bundlePath, "utf8");
   writeFileSync(bundlePath, bundle);
   writeFileSync(bundlePath + ".ready", releaseBuildStamp, { mode: 0o600, flag: "wx" });
-  const filesSha256 = hash(JSON.stringify(RELEASE_ENTRIES.filter(name => name !== "dist/extension.js").map(name => [name, hash(readFileSync(join(root, name)))])));
+  const entries = [...RELEASE_ENTRIES.filter(name => name !== "dist/extension.js"), "dist/extension.js.ready"];
+  const filesSha256 = hash(JSON.stringify(entries.map(name => [name, hash(readFileSync(join(root, name)))])));
   writeFileSync(join(root, "..", "..", "..", ".spider-published.json"), JSON.stringify({ version: 1, sha256: f.input.sha256,
     bundleSha256: hash(bundle), filesSha256, marker: releaseBuildStamp.trim() }), { mode: 0o600, flag: "wx" });
 }
@@ -1374,8 +1381,10 @@ it("blocks another operation while a prior background release is unresolved", as
 
 // This scenario needs the files npm installs, not npm or Pi startup. The real
 // release worker still checks the staged bytes, installs, and seals its receipt.
-function replyToInstallCommands(f: ReturnType<typeof fixture>, { interrupted = false } = {}): string {
+function replyToInstallCommands(f: ReturnType<typeof fixture>, { interrupted = false, switchable = false } = {}): string {
   const log = join(f.root, "npm-calls");
+  const scripts = switchable ? Object.fromEntries(["extension-shim.mjs", "intercom-switchover.mjs"].map(name =>
+    [join(f.releaseRoot, "scripts", name), readFileSync(join(process.cwd(), "scripts", name), "utf8")])) : {};
   f.launchState.workerPrelude = `import { EventEmitter as InstallChild } from 'node:events';
 import { dirname as installDir, join as installPath } from 'node:path';
 {
@@ -1397,7 +1406,7 @@ import { dirname as installDir, join as installPath } from 'node:path';
       paFs.mkdirSync(installDir(target), { recursive: true, mode: 0o700 });
       const marker = ${JSON.stringify(releaseBuildStamp)};
       const contents = target.endsWith('/dist/extension.js') ? '// ' + marker + 'export default () => {};\\n'
-        : target.endsWith('/dist/extension.js.ready') ? marker : 'fixture';
+        : target.endsWith('/dist/extension.js.ready') ? marker : (${JSON.stringify(scripts)})[target] ?? 'fixture';
       paFs.writeFileSync(target, contents, { mode: global ? 0o700 : 0o600 });
     }
     paFs.appendFileSync(${JSON.stringify(log)}, (global ? 'pi' : 'release') + '\\n');
@@ -1414,19 +1423,24 @@ import { dirname as installDir, join as installPath } from 'node:path';
 }
 
 it("reuses a fully published release across operations without repeating either npm install", async () => {
-  const f = fixture(), log = replyToInstallCommands(f);
+  const f = fixture(), log = replyToInstallCommands(f, { switchable: true });
   const expected = { pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor };
   await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toEqual(expected);
-  const files = [f.peer.pi, f.peer.cli, join(f.releaseRoot, "dist", "extension.js")];
+  const files = [f.peer.pi, ...[...RELEASE_ENTRIES, "dist/extension.js.ready", "../../../.spider-published.json"]
+    .map(file => join(f.releaseRoot, file))];
   const snapshot = () => files.map(file => {
     const info = lstatSync(file);
     return { ino: info.ino, ctime: info.ctimeMs, mode: info.mode, bytes: readFileSync(file) };
   });
   const before = snapshot(), uploadCount = f.writes.length;
   expect(readFileSync(log, "utf8")).toBe("release\npi\n");
-  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input)).resolves.toEqual(expected);
+  const second = create!({ ...f.options, operationId: "op-2" });
+  await expect(second.installRelease(f.peer, f.input)).resolves.toEqual(expected);
   expect(readFileSync(log, "utf8")).toBe("release\npi\n");
   expect(f.writes).toHaveLength(uploadCount);
+  expect(snapshot()).toEqual(before);
+  await expect(second.switchover(f.peer, "op-2")).resolves.toMatchObject({ status: "migration-pending" });
+  expect(JSON.parse(readFileSync(join(f.globalRoot, "roam", "active-release.json"), "utf8"))).toBe(f.releaseRoot);
   expect(snapshot()).toEqual(before);
 });
 

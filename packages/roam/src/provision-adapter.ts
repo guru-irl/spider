@@ -32,7 +32,7 @@ function failure(error: unknown, action: string, destination: ProvisionDestinati
     "enrollment-conflict", "unsafe-enrollment", "enrollment-identity-mismatch", "enrollment-publication-pending", "invalid-enrollment",
     "consent-required", "invalid-provision-request", "invalid-provision-reply", "invalid-request", "unsafe-path", "unsafe-staging", "unsafe-context",
     "invalid-chunk", "invalid-chunks", "chunk-mismatch", "too-large", "command-failed", "invalid-file", "invalid-release", "release-hash-mismatch",
-    "incomplete-release", "pi-version-mismatch", "unsafe-release", "invalid-switchover-journal",
+    "incomplete-release", "pi-version-mismatch", "published-release-mismatch", "release-install-busy", "unsafe-release", "invalid-switchover-journal",
     "missing-switchover-backup", "sqlite-shim-guard-required", "sqlite-shim-pin-required", "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth",
     "provider-unavailable", "unsupported-credential-command", "release-arguments-changed", "invalid-release-receipt", "release-evidence-unavailable", "release-evidence-unfiltered",
@@ -214,18 +214,24 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
           input.intercom !== "spider-owned" || !/^[0-9a-f]{64}$/.test(input.sha256) || digest(input.bytes) !== input.sha256) {
         throw new HerdrError("release-hash-mismatch", "The pinned release does not match the provisioning request");
       }
-      type Observation = Exclude<ReleaseObservation, { state: "absent" }> | { state: "absent"; prepared: boolean };
+      type Observation = Exclude<ReleaseObservation, { state: "absent" }> |
+        { state: "absent"; prepared: true } | { state: "absent"; prepared: false; published?: true };
       const params = { sha256: input.sha256, piVersion: input.pi, ...(input.allowRunningPi === true ? { allowRunningPi: true } : {}) };
       const observe = async (): Promise<Observation> => await action(target, "release-observe", params) as Observation;
       let observation = await observe();
       if (observation.state === "absent" && !observation.prepared) {
-        const { chunks, pieces } = split(input.bytes, "release", "archive"), names = chunks.map(chunk => chunk.name);
-        await action(target, "prepare", { names });
-        const destinationPeer = await handle(target);
-        for (let index = 0; index < chunks.length; index++) {
-          await transport.transport.write(destinationPeer, join(stage, chunks[index].name), pieces[index], limits.fileMs);
+        if (observation.published === true) {
+          // The destination rechecks publication under its installer lock.
+          await action(target, "release-prepare", { ...params, chunks: [] });
+        } else {
+          const { chunks, pieces } = split(input.bytes, "release", "archive"), names = chunks.map(chunk => chunk.name);
+          await action(target, "prepare", { names });
+          const destinationPeer = await handle(target);
+          for (let index = 0; index < chunks.length; index++) {
+            await transport.transport.write(destinationPeer, join(stage, chunks[index].name), pieces[index], limits.fileMs);
+          }
+          await action(target, "release-prepare", { ...params, chunks });
         }
-        await action(target, "release-prepare", { ...params, chunks });
         observation = await observe();
       }
       let launched = false, attempts = 0;
@@ -237,6 +243,10 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
         if (observation.state === "finished") return observation.value;
         if (observation.state === "failed") {
           if (typeof observation.reason !== "string") throw new HerdrError("invalid-provision-reply", "Invalid release failure receipt");
+          if (observation.reason === "published-release-mismatch" || observation.reason === "release-install-busy") {
+            // Leave the hub operation pending rather than persisting a new terminal outcome.
+            throw failure({ code: observation.reason }, "release", destination);
+          }
           throw new VerifiedReleaseFailure(observation.reason);
         }
         if (observation.state === "absent" && observation.prepared && !launched && attempts < 2) {

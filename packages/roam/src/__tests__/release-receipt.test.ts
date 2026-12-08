@@ -42,7 +42,9 @@ it.each(["valid proof", "missing stamp", "wrong archive digest", "corrupt bundle
     if (fault !== "missing stamp") put(join(root, "dist", "extension.js.ready"), marker + "\n");
     const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
     const setupFiles = RELEASE_ENTRIES.filter(name => name !== "dist/extension.js");
-    const filesSha256 = hash(JSON.stringify(setupFiles.map(name => [name, hash(readFileSync(join(root, name)))])));
+    const hashes = setupFiles.map(name => [name, hash(readFileSync(join(root, name)))]);
+    hashes.push(["dist/extension.js.ready", hash(marker + "\n")]);
+    const filesSha256 = hash(JSON.stringify(hashes));
     if (fault !== "no receipt") put(join(prefix, ".spider-published.json"), JSON.stringify({ version: 1,
       sha256: fault === "wrong archive digest" ? "b".repeat(64) : digest,
       marker, bundleSha256: hash(bundle), filesSha256 }));

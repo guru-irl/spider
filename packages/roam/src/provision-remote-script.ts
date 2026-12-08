@@ -58,7 +58,7 @@ const enrollmentConfigForRemote = `const parseRoamConfig = (() => {\nconst DEFAU
 const provisionReplyCodes = ["invalid-enrollment", "invalid-config", "core-pin-required", "core-pin-invalid", "core-pin-conflict", "core-pin-changed", "core-pin-in-use", "core-pin-busy", "unsafe-enrollment", "enrollment-identity-mismatch", "enrollment-conflict", "enrollment-publication-pending",
     "invalid-request", "invalid-staging-name", "unsafe-path", "unsafe-staging", "invalid-chunk", "invalid-chunks",
     "chunk-mismatch", "too-large", "command-failed", "unsafe-context", "machine-mismatch", "invalid-limits", "invalid-file",
-    "invalid-release", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch",
+    "invalid-release", "release-hash-mismatch", "incomplete-release", "pi-version-mismatch", "published-release-mismatch", "release-install-busy",
     "unsafe-release", "invalid-switchover-journal", "missing-switchover-backup", "sqlite-shim-guard-required", "sqlite-shim-pin-required", TARGET_SETUP_LOAD_FAILED, "unknown-provision-action", "provision-failed",
     "selection-not-allowed", "unsafe-destination", "invalid-destination-settings", "settings-preview-changed", "invalid-settings-preview",
     "credential-file-requires-consent", "provider-consent-required", "invalid-providers", "invalid-auth", "unsafe-auth", "provider-unavailable",
@@ -289,10 +289,11 @@ function permissionTighteningCount(stage: string): number {
 }
 const releaseChunkName = /^release-[a-f0-9]{32}-[0-9]{1,5}$/;
 const releaseTemporaryName = /^\.release-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.tmp$/;
-function installWalk(root: string, tighten: boolean, protectedParent = false, liveReleaseStage?: string): void {
+function installWalk(root: string, tighten: boolean, protectedParent = false, liveReleaseStage?: string, excluded: readonly string[] = []): void {
   const pending = [{ path: root, protected: protectedParent }];
   while (pending.length) {
     const next = pending.pop()!, path = next.path;
+    if (excluded.includes(path)) continue;
     // The worker can link, replace, or remove these entries while the observer walks.
     // Their consumers validate them separately; keep checking the rest of the tree.
     if (dirname(path) === liveReleaseStage) {
@@ -325,10 +326,10 @@ function installWalk(root: string, tighten: boolean, protectedParent = false, li
     } finally { closeSync(fd); }
   }
 }
-function installerDirectory(home: string, roam: string, root: string, privateMode = false, protectionRoot?: string, liveReleaseStage?: string): void {
+function installerDirectory(home: string, roam: string, root: string, privateMode = false, protectionRoot?: string, liveReleaseStage?: string, excluded?: readonly string[]): void {
   if (dirname(root) !== home) existingInstallDirectory(home, dirname(root), protectionRoot);
   if (exists(root)) {
-    if (installerOwned(roam, root)) installWalk(root, true, false, liveReleaseStage);
+    if (installerOwned(roam, root)) installWalk(root, true, false, liveReleaseStage, excluded);
     try { ensurePrivate(home, root, privateMode, true, protectionRoot); }
     catch (error) { if (error instanceof SelectedFilesError) throw error; bad(privateMode ? "unsafe-staging" : "unsafe-path"); }
     return;
@@ -360,12 +361,14 @@ function inspectInstallDirectory(home: string, target: string, protectionRoot?: 
 function existingInstallDirectory(home: string, target: string, protectionRoot?: string): boolean {
   return inspectInstallDirectory(home, target, protectionRoot).exists;
 }
+function retainedReleases(prefix: string): string[] {
+  return [join(prefix, "spider-releases"), join(prefix, "lib", "node_modules", "@guru-irl", "spider")];
+}
 function checkInstallPermissions(home: string, prefix: string, sha: string, roam: string): void {
   const pi = join(prefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent");
   const release = join(prefix, "spider-releases", sha);
   if (dirname(prefix) !== home) existingInstallDirectory(home, dirname(prefix));
-  if (exists(prefix) && installerOwned(roam, prefix)) installWalk(prefix, true);
-  if (exists(release) && installerOwned(roam, release)) installWalk(release, true);
+  if (exists(prefix) && installerOwned(roam, prefix)) installWalk(prefix, true, false, undefined, retainedReleases(prefix));
   existingInstallDirectory(home, prefix, prefix);
   const bin = join(prefix, "bin"), binSafety = inspectInstallDirectory(home, bin, prefix);
   if (binSafety.exists) {
@@ -404,6 +407,38 @@ function setPrivate(file: string): void {
   } finally { closeSync(fd); }
 }
 function digest(bytes: Buffer): string { return createHash("sha256").update(bytes).digest("hex"); }
+function releaseIdentity(home: string, npmPrefix: string, release: string, maximum: number): ReleaseIdentity {
+  const artifact = (entry: string, limit = maximum): Buffer => {
+    const file = join(release, entry);
+    if (!existingInstallDirectory(home, dirname(file), npmPrefix)) bad("incomplete-release");
+    const found = readFile(file, limit, false, false);
+    if (found.stat.mode & 0o7000) bad("incomplete-release");
+    return found.bytes;
+  };
+  try {
+    const bundle = artifact("dist/extension.js"), firstLine = bundle.subarray(0, 4096).indexOf(10);
+    if (firstLine < 0) bad("incomplete-release");
+    const header = /^(?:\/\/ )?(SPIDER_BUILD_ID=(?:unknown|[a-f0-9]{7,40})(?:-dirty)?@(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z) v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(bundle.subarray(0, firstLine).toString("utf8"));
+    if (!header || new Date(header[2]).toISOString() !== header[2]) bad("incomplete-release");
+    const marker = header[1], ready = artifact("dist/extension.js.ready", 4096), stamp = ready.toString("utf8");
+    if (stamp !== marker && stamp !== marker + "\n") bad("incomplete-release");
+    const files = RELEASE_ENTRIES.filter(entry => entry !== "dist/extension.js").map(entry => [entry, digest(artifact(entry))]);
+    files.push(["dist/extension.js.ready", digest(ready)]);
+    return { marker, bundleSha256: digest(bundle), filesSha256: digest(Buffer.from(JSON.stringify(files))) };
+  } catch { return bad("incomplete-release"); }
+}
+function checkReleasePublication(home: string, npmPrefix: string, cli: string, maximum: number): void {
+  try {
+    const release = resolve(dirname(cli), "..", ".."), installPrefix = resolve(release, "..", "..", ".."), sha = basename(installPrefix);
+    if (!/^[a-f0-9]{64}$/.test(sha) || installPrefix !== join(npmPrefix, "spider-releases", sha) ||
+        release !== join(installPrefix, "node_modules", "@guru-irl", "spider") || cli !== join(release, "dist", "roam", "cli.mjs") ||
+        !existingInstallDirectory(home, installPrefix, npmPrefix)) bad("published-release-mismatch");
+    // Read-only proof. A partial or unsafe receipt is a hold, never a repair.
+    const receipt = readFile(join(installPrefix, RELEASE_PUBLICATION_FILE), 8192, true, false);
+    if ((receipt.stat.mode & 0o7777) !== 0o600 ||
+        !matchesReleasePublication(JSON.parse(receipt.bytes.toString("utf8")), sha, releaseIdentity(home, npmPrefix, release, maximum))) bad("published-release-mismatch");
+  } catch { bad("published-release-mismatch"); }
+}
 function decode(value: unknown, maximum: number): Buffer {
   if (typeof value !== "string" || value.length > Math.ceil(maximum / 3) * 4 + 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) bad("invalid-chunk");
   const bytes = Buffer.from(value, "base64");
@@ -886,66 +921,96 @@ async function run(): Promise<unknown> {
       if (releaseRequestDigest(previous as ReleaseArguments) !== key.digest) bad("release-arguments-changed");
       if (previous.coreId !== coreId) bad("core-changed");
     }
+    const installPrefix = join(npmPrefix, "spider-releases", sha);
+    const release = join(installPrefix, "node_modules", "@guru-irl", "spider");
+    const expectedCli = join(release, "dist", "roam", "cli.mjs"), expectedSupervisor = join(release, "dist", "roam", "supervisor.mjs");
+    const pi = text("pi");
+    if (cli !== expectedCli || supervisor !== expectedSupervisor || pi !== join(npmPrefix, "bin", "pi")) bad("invalid-release");
+    const provePublication = () => checkReleasePublication(home, npmPrefix, cli, maximum);
     if (action === "release-prepare") {
       checkInstallPermissions(home, npmPrefix, sha, roam);
       if (saved) return true;
-      if (!Array.isArray(request.chunks) || !request.chunks.length || request.chunks.length > 10_000 ||
+      if (!Array.isArray(request.chunks) || request.chunks.length > 10_000 ||
           request.chunks.some((chunk: any) => !chunk || typeof chunk !== "object" || !/^release-[a-f0-9]{32}-[0-9]{1,5}$/.test(name(chunk.name)) ||
             !Number.isSafeInteger(chunk.size) || chunk.size < 0 || chunk.size > chunkBytes || !/^[a-f0-9]{64}$/.test(chunk.sha256))) bad("invalid-chunks");
+      if (!request.chunks.length) provePublication();
       const immutable = { action: "release", operationId, machineId, home, globalRoot, agentDir, npmPrefix, core, coreId,
-        node, pi: text("pi"), cli, supervisor, maximum, chunkBytes, timeout: request.timeout, sha256: sha, piVersion, ...(request.allowRunningPi === true ? { allowRunningPi: true } : {}), chunks: request.chunks };
+        node, pi, cli, supervisor, maximum, chunkBytes, timeout: request.timeout, sha256: sha, piVersion, ...(request.allowRunningPi === true ? { allowRunningPi: true } : {}), chunks: request.chunks };
       atomicWrite(join(stage, "release-request"), Buffer.from(JSON.stringify(immutable)), 0o600, true);
       return true;
     }
     if (action === "release-observe") {
+      const checkedObservation = (observation: ReleaseObservation): ReleaseObservation => {
+        if (observation.state === "finished") {
+          const value = observation.value;
+          if (value.pi !== pi || value.cli !== expectedCli || value.supervisor !== expectedSupervisor) bad("invalid-release-receipt");
+          checkInstallPermissions(home, npmPrefix, sha, roam);
+          provePublication();
+        }
+        if (observation.state === "finished" || observation.state === "failed") pruneReleaseChunks(stage);
+        return observation;
+      };
       const observation = inspectRelease(key, releaseRuntimeProbe);
-      if (observation.state === "absent" || observation.state === "finished") checkInstallPermissions(home, npmPrefix, sha, roam);
-      if (observation.state === "finished" || observation.state === "failed") { pruneReleaseChunks(stage); return observation; }
+      if (observation.state === "absent") checkInstallPermissions(home, npmPrefix, sha, roam);
+      if (observation.state === "finished" || observation.state === "failed") return checkedObservation(observation);
       const terminal = releaseTerminals(core, coreId, operationId, machineId);
       if (observation.state === "started") {
         const reconciled = terminal === "finished" ? inspectRelease(key, owner => {
           const state = releaseRuntimeProbe(owner); return state === "unknown" ? "absent" : state;
         }) : observation;
-        if (reconciled.state === "finished" || reconciled.state === "failed") pruneReleaseChunks(stage);
-        return reconciled;
+        return checkedObservation(reconciled);
       }
       if (terminal === "live") return { state: "started" };
       if (terminal === "finished") {
         const input = { ...key, owner: releaseRuntimeOwner() }, claim = beginRelease(input);
         if (claim.kind === "acquired") finishRelease(input, claim.token, { state: "failed", reason: "installer-interrupted" });
-        const finished = inspectRelease(key, releaseRuntimeProbe);
-        if (finished.state === "finished" || finished.state === "failed") pruneReleaseChunks(stage);
-        return finished;
+        return checkedObservation(inspectRelease(key, releaseRuntimeProbe));
       }
-      return { state: "absent", prepared: saved !== null };
+      if (saved) return { state: "absent", prepared: true };
+      if (exists(installPrefix)) { provePublication(); return { state: "absent", prepared: false, published: true }; }
+      return { state: "absent", prepared: false };
     }
     checkInstallPermissions(home, npmPrefix, sha, roam);
     releaseCore(core, coreId);
     const input = { ...key, owner: releaseRuntimeOwner() }, claim = beginRelease(input);
     if (claim.kind === "duplicate") return true;
-    let bytes: Buffer | null = null, piUsage: PiUsage | undefined;
+    let bytes: Buffer | null = null, piUsage: PiUsage | undefined, unlockInstall = () => {};
     const scanResult = () => piUsage ? { piUsage } : {};
     const archive = join(stage, "release-release.tgz");
     try {
-      installerDirectory(home, roam, npmPrefix);
-      bytes = assemble(stage, request.chunks, maximum);
-      if (digest(bytes) !== sha) bad("release-hash-mismatch");
-      atomicWrite(archive, bytes, 0o600, false, ".release-");
-      const installPrefix = join(npmPrefix, "spider-releases", sha);
-      installerDirectory(home, roam, installPrefix, false, npmPrefix);
-      const release = join(installPrefix, "node_modules", "@guru-irl", "spider");
-      const expectedCli = join(release, "dist", "roam", "cli.mjs"), expectedSupervisor = join(release, "dist", "roam", "supervisor.mjs");
-      if (cli !== expectedCli || supervisor !== expectedSupervisor || text("pi") !== join(npmPrefix, "bin", "pi")) bad("invalid-release");
+      installerDirectory(home, roam, npmPrefix, false, undefined, undefined, retainedReleases(npmPrefix));
+      // Distinct release digests share the Pi installation. One prefix lock
+      // fences both package publication and npm changes to the shared prefix.
+      const directory = join(npmPrefix, "spider-releases", ".locks", "installer");
+      ensurePrivate(home, directory, true, true, npmPrefix);
+      const lockInput = { directory, operationId: "release-install", digest: sha, owner: input.owner };
+      const lock = beginShortWrite(lockInput, releaseRuntimeProbe);
+      if (lock.kind === "busy") bad("release-install-busy");
+      unlockInstall = () => endShortWrite(lockInput, lock.token);
+      const published = exists(installPrefix);
+      if (published) provePublication();
       const npm = join(dirname(node), "npm");
       const env = { ...process.env, PATH: dirname(node) + ":" + (process.env.PATH ?? ""), SPIDER_GLOBAL_ROOT: globalRoot,
         npm_config_update_notifier: "false", npm_config_onnxruntime_node_install_cuda: "skip", npm_config_color: "false", npm_config_loglevel: "notice" };
       const timeout = Number.isSafeInteger(request.timeout) && request.timeout > 0 ? request.timeout : 600_000;
-      // Stage the new Spider release before npm touches the shared pi executable.
-      await npmCommand("release", npm, ["install", "--prefix", installPrefix, "--no-audit", "--no-fund", archive], env, timeout);
-      for (const file of RELEASE_ENTRIES.map(entry => join(release, entry))) {
-        const info = lstatSync(file); if (!info.isFile() || info.isSymbolicLink() || !own(info)) bad("incomplete-release");
+      if (!published) {
+        // A reuse request has no archive. It cannot become a fresh install if
+        // the directory vanishes between verification and lock acquisition.
+        if (!Array.isArray(request.chunks) || request.chunks.length === 0) bad("published-release-mismatch");
+        bytes = assemble(stage, request.chunks, maximum);
+        if (digest(bytes) !== sha) bad("release-hash-mismatch");
+        atomicWrite(archive, bytes, 0o600, false, ".release-");
+        try { mkdirSync(installPrefix, { mode: 0o700 }); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") bad("published-release-mismatch"); throw error; }
+        syncDirectory(dirname(installPrefix));
+        // Never run npm against a directory left behind by a previous worker.
+        await npmCommand("release", npm, ["install", "--prefix", installPrefix, "--no-audit", "--no-fund", archive], env, timeout);
+        installWalk(installPrefix, true);
+        const identity = releaseIdentity(home, npmPrefix, release, maximum);
+        atomicWrite(join(installPrefix, RELEASE_PUBLICATION_FILE), Buffer.from(JSON.stringify({ version: 1, sha256: sha, ...identity })), 0o600, true);
+        syncDirectory(installPrefix);
+        provePublication();
       }
-      const pi = text("pi");
       const piVersionProbe = () => spawnSync(pi, ["--version"], { env, encoding: "utf8", timeout: 15_000, maxBuffer: 4096 });
       const existingPi = exists(pi) ? piVersionProbe() : null;
       const piChanged = existingPi !== null && (existingPi.status !== 0 || existingPi.stdout?.trim() !== piVersion);
@@ -956,9 +1021,12 @@ async function run(): Promise<unknown> {
         piUsage = scanEnrollmentPi(agentDir, npmPrefix, config?.enabled === true);
         if (piUsage.roamingEnabled || piUsage.running > 0) bad("pi-in-use");
       }
-      await npmCommand("pi", npm, ["install", "--global", "--prefix", npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@" + piVersion], env, timeout);
-      checkInstallPermissions(home, npmPrefix, sha, roam);
-      const version = piVersionProbe();
+      const matchingPi = published && existingPi && !piChanged ? existingPi : null;
+      if (!matchingPi) {
+        await npmCommand("pi", npm, ["install", "--global", "--prefix", npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@" + piVersion], env, timeout);
+        checkInstallPermissions(home, npmPrefix, sha, roam);
+      }
+      const version = matchingPi ?? piVersionProbe();
       if (version.status !== 0 || version.stdout.trim() !== piVersion) bad("pi-version-mismatch");
       const value: InstalledRelease = { pi, cli: expectedCli, supervisor: expectedSupervisor, ...(piChanged ? { piChanged: true } : {}) };
       finishRelease(input, claim.token, { state: "finished", value, ...scanResult() });
@@ -978,6 +1046,7 @@ async function run(): Promise<unknown> {
         const finished = inspectRelease(key, releaseRuntimeProbe);
         if (finished.state === "finished" || finished.state === "failed") pruneReleaseChunks(stage);
       } catch { /* A later receipt observation retries cleanup. */ }
+      unlockInstall();
     }
   }
   if (action === "verify") {
@@ -987,6 +1056,12 @@ async function run(): Promise<unknown> {
     const release = resolve(dirname(text("cli")), "..", ".."), pi = text("pi");
     if (!inside(npmPrefix, release) || pi !== join(npmPrefix, "bin", "pi") || !Array.isArray(request.providers) ||
         !Array.isArray(request.files) || request.files.length > 10_000) bad("invalid-request");
+    // Standalone readiness can still inspect N or O. A new install must prove
+    // publication before probing any code from its package.
+    if (exists(join(stage, "release-request")) || (inside(join(npmPrefix, "spider-releases"), release) &&
+        exists(join(resolve(release, "..", "..", ".."), RELEASE_PUBLICATION_FILE)))) {
+      checkReleasePublication(home, npmPrefix, text("cli"), maximum);
+    }
     const probe = join(stage, "doctor-" + randomUUID()), agent = join(probe, "agent"), isolatedRoot = join(probe, "global");
     ensurePrivate(home, probe); ensurePrivate(home, agent); ensurePrivate(home, isolatedRoot);
     const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agent, SPIDER_GLOBAL_ROOT: isolatedRoot,
@@ -1087,9 +1162,10 @@ async function run(): Promise<unknown> {
     } finally { rmSync(probe, { recursive: true, force: true }); }
   }
   if (action === "switchover") {
-    ensurePrivate(home, agentDir, false, true);
     const cli = text("cli"), release = resolve(dirname(cli), "..", "..");
     if (!inside(npmPrefix, release)) bad("unsafe-release");
+    checkReleasePublication(home, npmPrefix, cli, maximum);
+    ensurePrivate(home, agentDir, false, true);
     // Check before the transaction can recover a prior journal or write new state.
     let checkedShim: string;
     try {

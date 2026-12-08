@@ -14,34 +14,50 @@ export function paneEndpointArgv(route: PaneEndpointRoute, buildDigest: string, 
 export function createPaneRemoteRequest(ports: {
   buildDigest: string; exec: HcArgvClient['exec']; resolveMachine(machine: PaneFolderMachine): Promise<PaneEndpointRoute>;
 }): (machine: PaneFolderMachine, request: RemotePaneRequest) => Promise<RemotePaneReply> {
+  const handshakes = new Map<CoreId, { key: string; promise: Promise<void> }>();
   return async (machine, request) => {
-    const deadline = performance.now() + 5000;
-    const route = await ports.resolveMachine(machine);
-    if (route.coreId !== machine.coreId || !route.on) throw new HerdrError('machine-changed', 'Selected machine changed');
-    panePath(route.nodePath);
-    const verify = async () => {
-      const current = await ports.resolveMachine(machine);
-      if (current.coreId !== route.coreId || current.on !== route.on || current.nodePath !== route.nodePath || current.globalRoot !== route.globalRoot) throw new HerdrError('machine-changed', 'Selected machine changed');
-    };
-    const call = async (value: RemotePaneRequest) => {
-      const timeoutMs = Math.floor(deadline - performance.now());
-      if (timeoutMs <= 0) throw new HerdrError('pane-timeout', 'Pane endpoint deadline exceeded');
-      let bytes: Buffer;
-      try { bytes = await ports.exec(route.on, paneEndpointArgv(route, ports.buildDigest, value), { timeoutMs, maxBytes: PANE_REPLY_LIMIT }); }
-      catch (error) {
-        const details = error instanceof HerdrError ? error.details as { stderr?: unknown } | undefined : undefined;
-        let code: unknown; try { code = JSON.parse(typeof details?.stderr === 'string' ? details.stderr.trim() : '').code; } catch { /* Preserve unrecognized transport failures. */ }
-        if (typeof code === 'string' && PANE_INSTALLATION_REFUSALS.includes(code as never)) throw new HerdrError(code, paneEndpointNeedsSetup(code) ? PANE_SETUP_REPAIR : 'Redeploy the source installation');
-        throw error;
+    try {
+      const deadline = performance.now() + 5000;
+      const buildDigest = ports.buildDigest;
+      const route = await ports.resolveMachine(machine);
+      if (route.coreId !== machine.coreId || !route.on) throw new HerdrError('machine-changed', 'Selected machine changed');
+      panePath(route.nodePath);
+      const verify = async () => {
+        const current = await ports.resolveMachine(machine);
+        if (current.coreId !== route.coreId || current.on !== route.on || current.nodePath !== route.nodePath || current.globalRoot !== route.globalRoot) throw new HerdrError('machine-changed', 'Selected machine changed');
+      };
+      const call = async (value: RemotePaneRequest) => {
+        const timeoutMs = Math.floor(deadline - performance.now());
+        if (timeoutMs <= 0) throw new HerdrError('pane-timeout', 'Pane endpoint deadline exceeded');
+        let bytes: Buffer;
+        try { bytes = await ports.exec(route.on, paneEndpointArgv(route, buildDigest, value), { timeoutMs, maxBytes: PANE_REPLY_LIMIT }); }
+        catch (error) {
+          const details = error instanceof HerdrError ? error.details as { stderr?: unknown } | undefined : undefined;
+          let code: unknown; try { code = JSON.parse(typeof details?.stderr === 'string' ? details.stderr.trim() : '').code; } catch { /* Preserve unrecognized transport failures. */ }
+          if (typeof code === 'string' && PANE_INSTALLATION_REFUSALS.includes(code as never)) throw new HerdrError(code, paneEndpointNeedsSetup(code) ? PANE_SETUP_REPAIR : 'Redeploy the source installation');
+          throw error;
+        }
+        if (bytes.length > PANE_REPLY_LIMIT) throw new HerdrError('pane-reply-limit', 'Pane endpoint reply exceeded its bound');
+        return parseRemotePaneReply(parseJson(bytes));
+      };
+      const key = JSON.stringify([route.coreId, route.on, route.nodePath, route.globalRoot ?? null, buildDigest, 1]);
+      let entry = handshakes.get(route.coreId);
+      if (!entry || entry.key !== key) {
+        const promise = (async () => {
+          const handshake = await call({ version: 1, op: 'handshake', protocol: 1, buildDigest });
+          if (handshake.op !== 'handshake' || handshake.protocol !== 1 || handshake.buildDigest !== buildDigest) throw new HerdrError('pane-build-mismatch', 'Pane endpoint protocol or digest differs');
+        })();
+        entry = { key, promise };
+        handshakes.set(route.coreId, entry);
       }
-      if (bytes.length > PANE_REPLY_LIMIT) throw new HerdrError('pane-reply-limit', 'Pane endpoint reply exceeded its bound');
-      return parseRemotePaneReply(parseJson(bytes));
-    };
-    const handshake = await call({ version: 1, op: 'handshake', protocol: 1, buildDigest: ports.buildDigest });
-    if (handshake.op !== 'handshake' || handshake.protocol !== 1 || handshake.buildDigest !== ports.buildDigest) throw new HerdrError('pane-build-mismatch', 'Pane endpoint protocol or digest differs');
-    await verify();
-    const reply = await call(request);
-    if (reply.op !== request.op) throw new HerdrError('pane-reply-mismatch', 'Pane endpoint replied to another operation');
-    await verify(); return reply;
+      await entry.promise;
+      await verify();
+      const reply = await call(request);
+      if (reply.op !== request.op) throw new HerdrError('pane-reply-mismatch', 'Pane endpoint replied to another operation');
+      await verify(); return reply;
+    } catch (error) {
+      handshakes.delete(machine.coreId);
+      throw error;
+    }
   };
 }

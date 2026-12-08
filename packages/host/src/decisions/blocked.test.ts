@@ -53,9 +53,9 @@ function fixture(options: { mode?: string; piVersion?: string; supported?: boole
   const ctx = { ...h.ctx, mode: options.mode ?? "tui", isIdle: () => idle, ui: { ...h.ctx.ui, custom } } as unknown as ExtensionContext;
   const activity = trackReloadActivity(h.pi as unknown as ExtensionAPI);
   const sessions = registerDecisionSessions(activity.pi, () => true, {
-    openStore(_cwd, id) {
+    openStore(_cwd, id, history) {
       const db = openDbAt(join(cwd, "project.db"), "worktree");
-      return { store: openDecisionStore(db, id), close: () => db.close() };
+      return { store: openDecisionStore(db, id, history), close: () => db.close() };
     },
   });
   const eventLog: unknown[] = [];

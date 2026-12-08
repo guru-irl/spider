@@ -72,7 +72,7 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   const runDb = closeAtFinish(openDbAt(runFile, 'worktree')), globalDb = closeAtFinish(openDbAt(globalFile, 'global'));
   const repoDb = missingRepo ? undefined : closeAtFinish(openDbAt(repoFile, 'repo'));
   const needsFile = join(root, 'needs.db'), needsDb = withNeeds ? closeAtFinish(openDbAt(needsFile, 'worktree')) : undefined;
-  const needsStore = needsDb ? openDecisionStore(needsDb, 'owner') : undefined;
+  const needsStore = needsDb ? openDecisionStore(needsDb, 'owner', { getSessionId: () => 'owner', getEntries: () => [] }) : undefined;
   let needsReads = 0;
   if (needsStore) {
     const read = needsStore.readNeeds.bind(needsStore);

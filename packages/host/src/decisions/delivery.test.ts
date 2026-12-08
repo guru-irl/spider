@@ -47,9 +47,9 @@ describe("decision delivery", () => {
   }
   function wire(pi: ExtensionAPI, admitted = () => true) {
     const sessions = registerDecisionSessions(pi, admitted, {
-      openStore(_cwd, sessionId) {
+      openStore(_cwd, sessionId, history) {
         const db = openDb();
-        return { store: openDecisionStore(db, sessionId, () => 12345), close: () => db.close() };
+        return { store: openDecisionStore(db, sessionId, history, () => 12345), close: () => db.close() };
       },
     }, () => delivery.wake());
     const delivery = installDecisionDelivery(pi, sessions.active);
@@ -401,13 +401,33 @@ describe("decision delivery", () => {
     }
   });
 
+  it("sends a new answer instead of accepting a moved transcript's old receipt", async () => {
+    const manager = persisted();
+    manager.appendCustomMessageEntry("spider.decision", modelAnswer, true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Cache strategy",
+      answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh.",
+    });
+    const target = controlled(fromDisk(manager));
+    target.emit("session_start", "resume");
+    expect(target.active().store.list()).toEqual([]);
+    const opened = target.active().store.post({ ...fields, title: "Compare latency" });
+    target.active().submit({ id: opened.id, revision: opened.revision, answer: { kind: "custom", text: "Measure writes first." } });
+    await nextTick();
+    expect(target.sent.map(message => message.details)).toEqual([expect.objectContaining({
+      id: "D2", answerSeq: 2, answer: { kind: "custom", text: "Measure writes first." },
+    })]);
+    target.emit("context");
+    expect(target.active().store.pendingAnswers()).toEqual([]);
+    expect(receipts(fromDisk(manager)).map(({ id, answerSeq }) => [id, answerSeq])).toEqual([["D1", 1], ["D2", 2]]);
+  });
+
   it.each(["stock", "windowed", "unreadable"])("does not redeliver an off-branch answer (%s)", async mode => {
     const manager = persisted();
     const fork = manager.getLeafId()!;
     const db = openDb();
     let saved: ReturnType<ReturnType<typeof openDecisionStore>["answer"]>;
     try {
-      const store = openDecisionStore(db, manager.getSessionId());
+      const store = openDecisionStore(db, manager.getSessionId(), manager);
       store.post(fields);
       saved = store.answer(draft("D1"));
     } finally { db.close(); }
@@ -434,7 +454,7 @@ describe("decision delivery", () => {
     const manager = persisted();
     const db = openDb();
     try {
-      const store = openDecisionStore(db, manager.getSessionId());
+      const store = openDecisionStore(db, manager.getSessionId(), manager);
       store.post(fields);
       store.answer(draft("D1"));
     } finally { db.close(); }

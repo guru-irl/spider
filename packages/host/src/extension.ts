@@ -939,7 +939,7 @@ async function dispatchWithDoctorSnapshot(
       throw error;
     }
     try {
-      const store = openDecisionStore(actionCtx.db, sessionId);
+      const store = openDecisionStore(actionCtx.db, sessionId, (ctx as ExtensionContext).sessionManager);
       actionCtx.decisionAccess = {
         store, canPost,
         pullRequests: {

@@ -1,13 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { openDbAt, paths, type Db } from "@spider/db-core";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { assertRecordChange } from "@spider/db-core/roam/codec";
 import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 import { portableEnvelope, type ScopedLedgerRow } from "@spider/db-core/roam/scoped-prefix";
 import { seedSession } from "@spider/db-core/roam/seed";
 import { parsePullRequest } from "./pull-requests";
+import { createHostSessionFixture } from "../__tests__/fixtures/pi-events";
+import { windowedHistory } from "../__tests__/fixtures/windowed-session";
+import { registerDecisionSessions } from "./session";
 import { openDecisionStore } from "./store";
 import type { AnswerDraft, DecisionFields, DecisionId, StatusReport } from "./types";
 
@@ -24,6 +29,7 @@ const fields: DecisionFields = {
 };
 const report: StatusReport = { headline: "Cache planning", done: [], now: ["Measure writes"], next: ["Choose a strategy"] };
 const date = 1_798_000_000_000;
+const emptyHistory = (sessionId: string) => ({ getSessionId: () => sessionId, getEntries: () => [] });
 
 function draft(id: DecisionId, revision = 1): AnswerDraft {
   return { id, revision, answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh." };
@@ -33,8 +39,8 @@ describe("decision store", () => {
   let path: string;
   let db: Db;
   let peer: Db;
-  const parent = () => openDecisionStore(db, "parent", () => date);
-  const fork = () => openDecisionStore(peer, "fork", () => date);
+  const parent = () => openDecisionStore(db, "parent", emptyHistory("parent"), () => date);
+  const fork = () => openDecisionStore(peer, "fork", emptyHistory("fork"), () => date);
   function reopen() {
     db.close();
     db = openDbAt(path, "worktree");
@@ -50,7 +56,7 @@ describe("decision store", () => {
   it("isolates session numbers and prunes reports", () => {
     expect([parent().post(fields).id, fork().post({ ...fields, title: "Fork's choice" }).id]).toEqual(["D1", "D1"]);
     expect(parent().list().map(row => row.title)).toEqual(["Cache strategy"]);
-    const other = openDecisionStore(db, "new");
+    const other = openDecisionStore(db, "new", emptyHistory("new"));
     expect(other.list()).toEqual([]);
     expect(other.viewStatus()).toBeNull();
     for (let n = 1; n <= 6; n++) parent().setStatus({ ...report, headline: `Report ${n}` });
@@ -75,7 +81,7 @@ describe("decision store", () => {
     store.post(fields);
     const second = store.post({ ...fields, recommended: { label: "Write-through", reason: "Fresher counts." } });
     const third = store.post(fields);
-    const otherWriter = openDecisionStore(peer, "parent", () => date);
+    const otherWriter = openDecisionStore(peer, "parent", emptyHistory("parent"), () => date);
     expect(otherWriter.update(second.id, { waiting: false }).revision).toBe(1);
     const updated = otherWriter.update(second.id, { question: "Should writes update cache?", recommended: null });
     expect(updated).toMatchObject({ revision: 2, seenRevision: 0 });
@@ -114,6 +120,78 @@ describe("decision store", () => {
   });
 });
 
+function destination(manager: SessionManager) {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "");
+  const cwd = mkdtempSync(join(paths.globalRoot, "decision-floors-"));
+  let db: Db | undefined;
+  onTestFinished(() => { db?.close(); vi.unstubAllEnvs(); rmSync(cwd, { recursive: true, force: true }); });
+  const target = db = openDbAt(join(cwd, "destination.db"), "worktree");
+  const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager });
+  const ctx = fixture.ctx as unknown as ExtensionContext;
+  const sessions = registerDecisionSessions(fixture.pi as unknown as ExtensionAPI, () => true, {
+    openStore(_cwd, sessionId, history) {
+      return { store: openDecisionStore(target, sessionId, history, () => date), close() {} };
+    },
+  });
+  onTestFinished(() => {
+    for (const shutdown of fixture.hooks.get("session_shutdown") ?? []) shutdown({ type: "session_shutdown", reason: "quit" }, ctx);
+  });
+  return {
+    db: target, manager: ctx.sessionManager,
+    start() {
+      for (const start of fixture.hooks.get("session_start") ?? []) start({ type: "session_start", reason: "resume" }, ctx);
+      return sessions.active()!;
+    },
+  };
+}
+
+function appendReceipt(manager: SessionManager, id: DecisionId, answerSeq: number, sessionId = manager.getSessionId()) {
+  return manager.appendCustomMessageEntry("spider.decision", `User decision ${id}: Cache strategy`, true,
+    { sessionId, id, answerSeq, title: fields.title, answer: { kind: "options", labels: ["Write-through"] } });
+}
+
+it("allocates above this session's physical receipt floors and local maxima", () => {
+  const transcript = SessionManager.inMemory();
+  appendReceipt(transcript, "D1", 1);
+  const fork = transcript.getLeafId()!;
+  const offBranch = appendReceipt(transcript, "D8", 4);
+  transcript.branch(fork);
+  appendReceipt(transcript, "D90", 90, "parent-session");
+  expect(transcript.getBranch().map(row => row.id)).not.toContain(offBranch);
+
+  const target = destination(transcript);
+  Object.assign(target.manager, windowedHistory(() => transcript.getEntries(), () => transcript.getLeafId()));
+  const session = target.start();
+  expect(session.store.list()).toEqual([]);
+  const first = session.store.post(fields);
+  const firstAnswer = session.submit(draft(first.id));
+  expect({ id: first.id, answerSeq: firstAnswer.answerSeq }).toEqual({ id: "D9", answerSeq: 5 });
+
+  const other = openDecisionStore(target.db, "another-session", emptyHistory("another-session"));
+  const unrelated = other.post(fields);
+  other.answer(draft(unrelated.id));
+  target.db.prepare("UPDATE decisions SET number = ?, answer_seq = ? WHERE session_id = ?").run(90, 90, "another-session");
+  const next = session.store.post(fields);
+  expect(session.submit(draft(next.id))).toMatchObject({ id: "D10", answerSeq: 6 });
+});
+
+it.each(["unreadable", "unattributed", "invalid identity"] as const)("does not allocate from %s receipt evidence", mode => {
+  const transcript = SessionManager.inMemory();
+  const target = destination(transcript);
+  const local = openDecisionStore(target.db, transcript.getSessionId(), transcript);
+  const existing = local.post(fields);
+  const receipt = mode === "unattributed"
+    ? transcript.appendCustomMessageEntry("spider.decision", "Unknown answer", true, { id: "D1", answerSeq: 1 })
+    : appendReceipt(transcript, "D1", mode === "invalid identity" ? 1.5 : 1);
+  Object.assign(target.manager, windowedHistory(() => transcript.getEntries(), () => transcript.getLeafId(), {
+    readBody(row) { if (mode === "unreadable" && row.id === receipt) throw Error("Fixture receipt unreadable"); },
+  }));
+  const session = target.start();
+  expect(() => session.store.post(fields)).toThrow(/history.*unavailable/i);
+  expect(() => session.submit(draft(existing.id))).toThrow(/history.*unavailable/i);
+  expect(session.store.list()).toEqual([existing]);
+});
+
 it("validates each portable change captured from the local decision store", () => {
   const fixture = createReplica("worktree", "11111111-1111-4111-8111-111111111111");
   onTestFinished(() => fixture.close());
@@ -123,7 +201,7 @@ it("validates each portable change captured from the local decision store", () =
   db.raw.transaction(() => {
     for (const trigger of GENERATED_SESSION_ROW_TRIGGERS) db.exec(trigger.sql);
   }).immediate();
-  const store = openDecisionStore(db, "session-a", () => date);
+  const store = openDecisionStore(db, "session-a", emptyHistory("session-a"), () => date);
   const pr = parsePullRequest("https://dev.azure.com/example/Mixed%20Project/_git/MixedRepo/pullrequest/42");
   if (!pr) throw new Error("Invalid fixture pull request");
   const ledger = db.prepare("SELECT *, body_json AS portable_json FROM roam_changes WHERE seq > ? ORDER BY seq");

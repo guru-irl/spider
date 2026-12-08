@@ -21,7 +21,7 @@ function fixture() {
   const db = openDbAt(join(dir, "project.db"), "worktree");
   onTestFinished(() => db.close());
   const changes: string[] = [];
-  const store = openDecisionStore(db, "session");
+  const store = openDecisionStore(db, "session", { getSessionId: () => "session", getEntries: () => [] });
   const access: DecisionAccess = { store, canPost: false, onChange: change => changes.push(change.kind),
     pullRequests: { origin: "git@github.com:Example/Repo.git", edited() {}, refresh() {} } };
   const run = (args: Parameters<typeof executeDecisionAction>[0]) => executeDecisionAction(args, access);
@@ -60,7 +60,7 @@ it("keeps pull requests separate from reports, versions, notifications, and othe
   run({ ...pr, add: [ado], remove: [gh] });
   expect(run(view)).toMatchObject({ details: { version: 1 } });
   expect(changes).toEqual(["status"]);
-  const other = openDecisionStore(db, "other");
+  const other = openDecisionStore(db, "other", { getSessionId: () => "other", getEntries: () => [] });
   expect(executeDecisionAction(pr, { store: other, canPost: false, onChange() {} })).toMatchObject({ text: "No pull requests." });
 });
 

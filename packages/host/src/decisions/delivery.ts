@@ -1,12 +1,12 @@
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { sessionHistory } from "../session-history.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sessionIdOf } from "../session-context";
 import { backgroundWarning } from "../warnings/index.js";
 import { answerText } from "./actions";
 import { hasDecisionUi, type DecisionSession } from "./session";
+import { DECISION_MESSAGE_TYPE, readDecisionReceipts } from "./store";
 import type { AnsweredDecision, DecisionAnswer, DecisionId } from "./types";
 
-export const DECISION_MESSAGE_TYPE = "spider.decision";
+export { DECISION_MESSAGE_TYPE } from "./store";
 export type DecisionMessageDetails = {
   sessionId: string; id: DecisionId; answerSeq: number; title: string; answer: DecisionAnswer; note?: string;
 };
@@ -61,24 +61,11 @@ export function installDecisionDelivery(
     const { session } = state;
     const pending = session.store.pendingAnswers();
     if (pending.length === 0 && !state.attempt) return pending;
-    const collect = (entries: Iterable<SessionEntry>) => {
-      const accepted = new Set<string>();
-      for (const entry of entries) {
-        if (entry.type !== "custom_message" || entry.customType !== DECISION_MESSAGE_TYPE) continue;
-        const details = entry.details as Partial<DecisionMessageDetails> | null | undefined;
-        if (details?.sessionId === session.sessionId && typeof details.id === "string" && typeof details.answerSeq === "number") {
-          accepted.add(receiptKey(details.id, details.answerSeq));
-        }
-      }
-      return accepted;
-    };
-    const manager = session.ctx.sessionManager, history = sessionHistory(manager);
-    // Evidence is physical: an abandoned branch can carry a delivered answer.
-    const read = history.kind === "windowed"
-      ? history.entries({ select: [{ type: "custom_message", customType: DECISION_MESSAGE_TYPE }] }, collect)
-      : history.kind === "stock" ? { kind: "known" as const, value: collect(manager.getEntries()) } : history;
-    if (read.kind === "unknown") throw new Error("Session history is unavailable");
-    const accepted = read.value;
+    const accepted = readDecisionReceipts(session.ctx.sessionManager, session.sessionId, receipts => {
+      const keys = new Set<string>();
+      for (const { id, answerSeq } of receipts) keys.add(receiptKey(id, answerSeq));
+      return keys;
+    });
     const unaccepted = pending.filter(decision => {
       if (!accepted.has(receiptKey(decision.id, decision.answerSeq))) return true;
       session.store.markDelivered(decision.id);

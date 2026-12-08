@@ -1,8 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { parsePullRequest, type PullRequestRef, type PullRequestResult, type PullRequestState, type StoredPullRequest } from "./pull-requests";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { Db } from "@spider/db-core";
 import type { SessionNeeds } from "@spider/herdr";
+import { sessionHistory } from "../session-history";
 import { readSessionNeeds } from "./needs";
 import type { AnswerDraft, AnsweredDecision, Decision, DecisionAnswer, DecisionFields, DecisionId, DecisionPatch, OpenDecision, StatusReport, StoredStatus, WithdrawnDecision } from "./types";
 
@@ -14,6 +16,45 @@ export class DecisionInputError extends Error {
 }
 
 export class DecisionDatabaseError extends Error {}
+
+export const DECISION_MESSAGE_TYPE = "spider.decision";
+export type DecisionReceiptHistory = Pick<ExtensionContext["sessionManager"], "getSessionId" | "getEntries">;
+type ReceiptIdentity = { id: DecisionId; number: number; answerSeq: number };
+
+export function readDecisionReceipts<T>(manager: DecisionReceiptHistory, sessionId: string,
+  consume: (receipts: Iterable<ReceiptIdentity>) => T): T {
+  function* receipts(entries: Iterable<SessionEntry>): Iterable<ReceiptIdentity> {
+    for (const entry of entries) {
+      if (entry.type !== "custom_message" || entry.customType !== DECISION_MESSAGE_TYPE) continue;
+      const details = entry.details as { sessionId?: unknown; id?: unknown; answerSeq?: unknown } | null | undefined;
+      if (typeof details?.sessionId !== "string" || !details.sessionId) throw Error("Unattributed decision receipt");
+      // A Pi fork inherits entries but not the original session's decisions.
+      if (details.sessionId !== sessionId) continue;
+      const { id, answerSeq } = details;
+      const number = typeof id === "string" ? Number(id.slice(1)) : NaN;
+      const canonicalId = `D${number}` as const;
+      if (!Number.isSafeInteger(number) || number < 1 || id !== canonicalId ||
+          typeof answerSeq !== "number" || !Number.isSafeInteger(answerSeq) || answerSeq < 1) {
+        throw Error("Invalid decision receipt identity");
+      }
+      yield { id: canonicalId, number, answerSeq };
+    }
+  }
+  try {
+    if (manager.getSessionId() !== sessionId) throw Error("Decision history belongs to a different session");
+    const history = sessionHistory(manager);
+    // No leaf selector: a delivered answer remains evidence on an abandoned branch.
+    if (history.kind === "windowed") {
+      const read = history.entries({ select: [{ type: "custom_message", customType: DECISION_MESSAGE_TYPE }] }, entries => consume(receipts(entries)));
+      if (read.kind === "known") return read.value;
+    } else if (history.kind === "stock") {
+      return consume(receipts(manager.getEntries()));
+    }
+  } catch (cause) {
+    throw new DecisionDatabaseError("Session history is unavailable", { cause });
+  }
+  throw new DecisionDatabaseError("Session history is unavailable");
+}
 
 function parseStoredJson<T>(json: string): T {
   try { return JSON.parse(json) as T; }
@@ -170,9 +211,19 @@ function fieldParams(fields: DecisionFields) {
   };
 }
 
-export function openDecisionStore(db: Db, sessionId: string, now: () => number = () => Date.now()): DecisionStore {
+export function openDecisionStore(db: Db, sessionId: string, history: DecisionReceiptHistory, now: () => number = () => Date.now()): DecisionStore {
   let needsVersion: ReturnType<Db['prepare']> | undefined, needsChanges: ReturnType<Db['prepare']> | undefined;
   const write = <T>(fn: () => T): T => db.withRetry(() => db.raw.transaction(fn).immediate());
+  function nextIdentity(field: "number" | "answerSeq", localMax: number): number {
+    const highest = readDecisionReceipts(history, sessionId, receipts => {
+      let max = localMax;
+      for (const receipt of receipts) max = Math.max(max, receipt[field]);
+      return max;
+    });
+    const next = highest + 1;
+    if (!Number.isSafeInteger(next)) throw new DecisionDatabaseError("No unused decision identity is available.");
+    return next;
+  }
   function expectOpen(id: DecisionId): OpenDecision {
     const row = db.prepare("SELECT * FROM decisions WHERE session_id = ? AND number = ? AND state = 'open'")
       .get(sessionId, Number(id.slice(1))) as DecisionRow | undefined;
@@ -207,9 +258,10 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     post(fields) {
       return write(() => {
-        const { number, open } = db.prepare(`SELECT COALESCE(max(number), 0) + 1 AS number,
-          count(*) FILTER (WHERE state = 'open') AS open FROM decisions WHERE session_id = ?`).get(sessionId) as { number: number; open: number };
+        const { maxNumber, open } = db.prepare(`SELECT COALESCE(max(number), 0) AS maxNumber,
+          count(*) FILTER (WHERE state = 'open') AS open FROM decisions WHERE session_id = ?`).get(sessionId) as { maxNumber: number; open: number };
         if (open >= OPEN_LIMIT) throw new DecisionInputError("decisions", `There are already ${OPEN_LIMIT} open decisions. Withdraw one or wait for an answer.`);
+        const number = nextIdentity("number", maxNumber);
         const time = now();
         db.prepare(`INSERT INTO decisions
           (session_id, number, title, why, question, options_json, recommended_json, multi_select, waiting, created_at, updated_at)
@@ -250,7 +302,8 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
         if (current.revision !== draft.revision) throw new DecisionInputError("revision", "This decision was updated. Review it before answering.");
         const answer = validateAnswer(draft.answer, current);
         const note = draft.note === undefined || draft.note === "" ? undefined : decisionText(draft.note, "note");
-        const answerSeq = db.prepare("SELECT COALESCE(max(answer_seq), 0) + 1 FROM decisions WHERE session_id = ?").pluck().get(sessionId) as number;
+        const maxAnswerSeq = db.prepare("SELECT COALESCE(max(answer_seq), 0) FROM decisions WHERE session_id = ?").pluck().get(sessionId) as number;
+        const answerSeq = nextIdentity("answerSeq", maxAnswerSeq);
         const answeredAt = now();
         db.prepare(`UPDATE decisions SET state = 'answered', answer_json = ?, note = ?, answer_seq = ?, answered_at = ?, updated_at = ?
           WHERE session_id = ? AND number = ?`).run(JSON.stringify(answer), note ?? null, answerSeq, answeredAt, answeredAt, sessionId, current.number);

@@ -4,12 +4,12 @@ import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import { cwdOf, sessionIdOf } from "../session-context";
 import type { DecisionChange } from "./actions";
 import { createPullRequestFetcher, PullRequestRefresh, type PullRequestFetcher } from "./pull-request-fetch";
-import { openDecisionStore, type DecisionStore } from "./store";
+import { openDecisionStore, type DecisionReceiptHistory, type DecisionStore } from "./store";
 import type { AnswerDraft, AnsweredDecision } from "./types";
 
 type OwnedStore = { store: DecisionStore; close(): void };
 export type DecisionSessionPorts = {
-  openStore?(cwd: string, sessionId: string): OwnedStore;
+  openStore?(cwd: string, sessionId: string, history: DecisionReceiptHistory): OwnedStore;
   canPost?(): boolean;
   fetchPullRequest?: PullRequestFetcher;
 };
@@ -85,10 +85,10 @@ export function resolveDecisionProject(cwd: string, sessionId: string, mode: "re
   return resolveProject(cwd, { sessionId, explicitCwd: !placed, mode });
 }
 
-function openSessionStore(cwd: string, sessionId: string): OwnedStore {
+function openSessionStore(cwd: string, sessionId: string, history: DecisionReceiptHistory): OwnedStore {
   const project = resolveDecisionProject(cwd, sessionId);
   const db = openProject(project.projectKey);
-  return { store: openDecisionStore(db, sessionId), close: () => db.close() };
+  return { store: openDecisionStore(db, sessionId, history), close: () => db.close() };
 }
 
 export function registerDecisionSessions(
@@ -110,7 +110,7 @@ export function registerDecisionSessions(
     const cwd = nativeDecisionCwd(ctx);
     if (!sessionId || !cwd) return;
     try {
-      const ownedStore = (ports.openStore ?? openSessionStore)(cwd, sessionId);
+      const ownedStore = (ports.openStore ?? openSessionStore)(cwd, sessionId, ctx.sessionManager);
       current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed, onAnswerSaved, ports.fetchPullRequest);
     } catch { /* Tool calls map database errors to the /doctor refusal. */ }
   });

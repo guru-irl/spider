@@ -17,8 +17,8 @@ import { parseTerminal } from '../../src/client/parse.js';
 
 async function ownerPresentation(f: PaneFixture, owner: PaneOwner): Promise<PanePresentation> {
   const reply = await f.request({ version: 1, op: 'open-existing', operationId: randomUUID(), sessionId: owner.row.sessionId, generation: owner.row.generation, slot: { ...f.anchor } });
-  expect(reply).toMatchObject({ kind: 'outcome', outcome: { status: 'complete' } });
-  return (await f.state()).presentations.find(row => row.target.sessionId === owner.row.sessionId)!;
+  expect(reply).toMatchObject({ kind: 'outcome', outcome: { status: 'complete', presentation: { role: 'agent' } } });
+  return (await f.state()).presentations.find(row => row.role === 'agent' && row.target.sessionId === owner.row.sessionId && row.target.generation === owner.row.generation)!;
 }
 async function openView(f: PaneFixture, row: Extract<PaneAgentRow, { unavailableReason: null }>, view: Extract<PaneServiceRequest, { op: 'open-auxiliary' }>['view']): Promise<PanePresentation> {
   const reply = await f.request({ version: 1, op: 'open-auxiliary', operationId: randomUUID(), sessionId: row.sessionId, generation: row.generation, view });
@@ -60,7 +60,7 @@ async function viewer(suite: Suite): Promise<void> {
     child: [held('B06-child-running', 'Child finished.')],
     second: [held('B06-second-running', 'Second child finished.')],
   });
-  const owner = await launchPaneOwner(f, 'dest'), parent = await ownerPresentation(f, owner);
+  const owner = await launchPaneOwner(f, 'dest');
   await owner.pi.prompt('[[e2e:spawn]]');
   const running = await childControl.ready('B06-child-running', deadline(30000)), secondRunning = await childControl.ready('B06-second-running', deadline(30000));
   expect(identityAlive(owner.pi.identity)).toBe(true);
@@ -68,12 +68,26 @@ async function viewer(suite: Suite): Promise<void> {
   const child = row.children.find(child => child.name === 'Visible child')!;
   const childIdentity = identityOf(running.pid), secondIdentity = identityOf(secondRunning.pid);
   suite.ledger.update(value => { value.processes.push({ ...childIdentity, label: 'pane-view-child', group: false }, { ...secondIdentity, label: 'pane-view-second-child', group: false }); });
-  const before = stableTerminal(await f.terminal(parent.target.address));
+  const before = stableTerminal(await f.terminal(row.target.address));
+  const visibleParent = async () => (await f.state()).presentations.some(binding => binding.role === 'agent' && binding.visibility === 'visible' && binding.launch === 'acknowledged'
+    && binding.target.sessionId === row.sessionId && binding.target.generation === row.generation);
+  expect(await visibleParent()).toBe(false);
+  const layoutBefore = await f.app('ls', {}) as PresentationDocument;
+  const originalTab = (layout: PresentationDocument) => presentationRows(layout).filter(pane => pane.space === f.anchor.space && pane.tab === f.anchor.tab);
+  expect(originalTab(layoutBefore)).not.toHaveLength(0);
   const p = await openView(f, row, { kind: 'subagent', runId: child.runId });
   expect(p.target).toMatchObject({ coreId: suite.cores!.dest.coreId, sessionId: owner.row.sessionId, generation: owner.row.generation, runId: child.runId, kind: 'subagent' });
-  expect(p.mode).toBe('proxy'); expect(p.target.terminalId).not.toBe(parent.target.terminalId);
-  expect(p.slot).toMatchObject({ space: parent.slot!.space, tab: parent.slot!.tab });
-  expect(presentationRows(await f.app('ls', {}) as PresentationDocument).filter(row => row.terminal === p.proxy)).toEqual([{ ...p.slot, terminal: p.proxy }]);
+  expect(p.mode).toBe('proxy'); expect(p.target.terminalId).not.toBe(row.target.terminalId);
+  expect(p.launch).toBe('acknowledged');
+  expect(p.slot).toMatchObject({ space: f.anchor.space });
+  expect(p.slot!.tab).not.toBe(f.anchor.tab);
+  const layoutAfter = await f.app('ls', {}) as PresentationDocument;
+  expect(layoutAfter.spaces.find(space => space.id === f.anchor.space)?.tabs.find(tab => tab.id === p.slot!.tab)?.name).toBe('Visible child');
+  expect(presentationRows(layoutAfter).filter(row => row.terminal === p.proxy)).toEqual([{ ...p.slot, terminal: p.proxy }]);
+  expect(await visibleParent()).toBe(false);
+  expect(stableTerminal(await f.terminal(row.target.address))).toEqual(before);
+  expect(originalTab(layoutAfter)).toEqual(originalTab(layoutBefore));
+  const parent = await ownerPresentation(f, owner);
   const target = await f.terminal(p.target.address);
   const viewIdentity = identityOf(target.pid);
   expect(target.state).toBe('live'); expect(JSON.stringify(target.argv)).toContain(join(f.packageRoot, 'dist/herdr/viewer.mjs'));

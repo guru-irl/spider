@@ -281,6 +281,8 @@ async function displayFixture() {
   };
   vi.spyOn(argvClient, 'createArgvClient').mockReturnValue({ run: unexpected, async exec(on, argv) {
     expect(on).toBe(remote.coreId);
+    // Every call carries the Mac build digest, which the source bootstrap pins.
+    expect(argv[3]).toBe(buildDigest);
     const request = parseRemotePaneRequest(JSON.parse(argv.at(-1)!));
     calls.push(request);
     return Buffer.from(JSON.stringify(await handleRemotePaneRequest(request, endpoint)));
@@ -452,7 +454,8 @@ test.each(['enabled', 'opted out'] as const)('dispose drains a pending viewer op
   }
   const after = f.calls.slice(calls);
   if (source === 'enabled') {
-    expect(after.map(({ op }) => op)).toEqual(['get', 'handshake', 'stop-viewer']);
+    // A cached handshake may skip the second handshake; the stop must still reach the endpoint.
+    expect(after.map(({ op }) => op).filter((op: string) => op !== 'handshake')).toEqual(['get', 'stop-viewer']);
     expect(after.at(-1)).toMatchObject({ op: 'stop-viewer', leaseId: launch.leaseId });
     expect(f.get(f.viewer.address)).toMatchObject({ state: 'finished' });
   } else {

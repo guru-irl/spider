@@ -24,7 +24,7 @@ import { isCoreAvailable } from '../../../herdr/src/client/liveness.js';
 import { HerdrError, object } from '../../../herdr/src/client/parse.js';
 import { observeFeedWriter } from '../../../herdr/src/feed/writer.js';
 import { MAX_FEED_BYTES, readPrivateText } from '../../../herdr/src/feed/publisher.js';
-import { parseFeed } from '../../../herdr/assets/shared/feed.js';
+import { cleanDisplayName, parseFeed } from '../../../herdr/assets/shared/feed.js';
 import type { CoreIdentity, HcClient, HerdrConfig, MachineName, Owner, OwnerPlacement, RunId, ConsoleId, TerminalAddress, TerminalHandle } from '../../../herdr/src/contracts.js';
 import { createPresentedAuxiliaryPanes } from '../../../herdr/src/panes/auxiliary.js';
 import { readAppPaneCapabilities } from '../../../herdr/src/panes/capabilities.js';
@@ -297,14 +297,20 @@ export function createPaneRuntime(input: {
     });
   };
   const auxiliary = app ? createPresentedAuxiliaryPanes({ hc, app, subagentViewer: async () => { throw new HerdrError('presented-view-required', 'Use the acknowledged presentation path'); }, discardSubagentViewer: async () => {}, placementRoot: root, appIdentity: config.mode === 'full' ? config.app.home : '', automaticSubagentPanes: config.automaticSubagentPanes, limit: config.limits.auxiliaryPanes, clock: Date.now,
-    ownerPresentation: async owner => {
-      const matches = (await store.read()).presentations.filter(p => p.role === 'agent' && p.target.kind === 'session' && p.visibility === 'visible'
+    ownerPresentation: async (owner, options) => {
+      const matches = (await store.read()).presentations.filter(p => p.role === 'agent' && p.target.kind === 'session'
         && p.target.sessionId === owner.sessionId && p.target.generation === owner.generation
         && p.target.coreId === owner.terminal.coreId && p.target.terminalId === owner.terminal.terminalId);
-      if (matches.length !== 1) return null;
-      const p = matches[0], local = await identity();
+      const visible = matches.filter(p => p.visibility === 'visible');
+      if (options?.allowIndependentTab) {
+        if (visible.length > 1) throw new HerdrError('owner-ambiguous', 'Owner has multiple visible presentations');
+        if (matches.some(p => p.visibility === 'closing')) throw new HerdrError('owner-closing', 'Owner presentation is closing');
+      }
+      if (visible.length !== 1) return null;
+      const p = visible[0], local = await identity();
       if (p.mode === 'native') return p.target.coreId === local.coreId ? paneAddress(p.target.terminalId) : null;
       if (!p.proxy || p.proxy.includes('/') && !p.proxy.startsWith(`${local.coreId}/`)) return null;
+      if (options?.allowIndependentTab && (p.launch !== 'acknowledged' || !p.slot?.pane)) return null;
       return p.proxy;
     },
     waitingPresentation: (kind, id, owner) => withWaitingClaim(kind, id, owner, async (operationId, path, inspect) => {
@@ -349,12 +355,37 @@ export function createPaneRuntime(input: {
       const slot = await app.ownerPlacement(reservation.viewer), display = await hc.get(reservation.viewer);
       const selected = await identity(), claim = await readPrivateJson(join(root, 'waiting', `${id}.json`));
       const row = claim && typeof claim === 'object' && !Array.isArray(claim) ? claim as Record<string, unknown> : null;
-      if (display.state !== 'live' || display.address !== reservation.viewer || reservation.viewer.includes('/') && !reservation.viewer.startsWith(`${selected.coreId}/`)
+      if (slot.pane !== reservation.pane || display.state !== 'live' || display.address !== reservation.viewer || reservation.viewer.includes('/') && !reservation.viewer.startsWith(`${selected.coreId}/`)
         || display.labels['spider.kind'] !== 'pane-proxy' || display.labels['spider.pane-id'] !== id || display.labels['spider.owner-generation'] !== reservation.owner.generation
         || !row || row.operationId !== id || row.coreId !== selected.coreId || row.generation !== reservation.owner.generation || typeof row.proxyOperationId !== 'string' || row.proxyOperationId !== display.labels['spider.pane-operation']) throw new HerdrError('pane-view-identity', 'Waiting display launch identity changed');
       const proxyOperationId = paneId(row.proxyOperationId);
-      await store.update(state => { const old = state.presentations.find(p => p.id === id); const p: PanePresentation = { id, proxyOperationId, revision: (old?.revision ?? 0) + 1, mode: 'proxy', role: reservation.kind === 'console' ? 'console' : 'subagent', target, proxy: reservation.viewer, slot, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null }; return { ...state, presentations: [...state.presentations.filter(p => p.id !== id), p] }; });
-      await hc.setLabels(reservation.viewer, { 'spider.target-core': target.coreId, 'spider.target-terminal': target.terminalId });
+      const updated = await store.update(state => {
+        const old = state.presentations.find(p => p.id === id);
+        if (old?.proxyOperationId === proxyOperationId && old.visibility !== 'visible') throw new HerdrError('pane-view-identity', 'Waiting display binding is retired');
+        if (old?.proxyOperationId === proxyOperationId && old.mode === 'proxy' && old.role === reservation.kind && old.proxy === reservation.viewer
+          && old.slot?.space === slot.space && old.slot.tab === slot.tab && old.slot.pane === slot.pane
+          && old.visibility === 'visible' && old.launch === 'acknowledged' && samePaneTarget(old.target, target)) return state;
+        const p: PanePresentation = { id, proxyOperationId, revision: (old?.revision ?? 0) + 1, mode: 'proxy', role: reservation.kind === 'console' ? 'console' : 'subagent', target, proxy: reservation.viewer, slot, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
+        return { ...state, presentations: [...state.presentations.filter(p => p.id !== id), p] };
+      });
+      const saved = updated.presentations.find(p => p.id === id)!;
+      const stillBound = async () => {
+        const p = (await store.read()).presentations.find(item => item.id === id);
+        return p?.revision === saved.revision && p.proxyOperationId === proxyOperationId && p.proxy === reservation.viewer
+          && p.visibility === 'visible' && p.launch === 'acknowledged' && samePaneTarget(p.target, target);
+      };
+      if (!await stillBound()) throw new HerdrError('pane-view-identity', 'Waiting display binding changed');
+      const labels = await hc.get(reservation.viewer);
+      if (labels.state !== 'live' || labels.address !== reservation.viewer || labels.labels['spider.kind'] !== 'pane-proxy'
+        || labels.labels['spider.pane-id'] !== id || labels.labels['spider.pane-operation'] !== proxyOperationId
+        || labels.labels['spider.owner-generation'] !== reservation.owner.generation) throw new HerdrError('pane-view-identity', 'Waiting display launch identity changed');
+      if (labels.labels['spider.target-core'] !== target.coreId || labels.labels['spider.target-terminal'] !== target.terminalId)
+        await hc.setLabels(reservation.viewer, { 'spider.target-core': target.coreId, 'spider.target-terminal': target.terminalId });
+      const verified = await hc.get(reservation.viewer);
+      if (verified.state !== 'live' || verified.address !== reservation.viewer || verified.labels['spider.kind'] !== 'pane-proxy'
+        || verified.labels['spider.pane-id'] !== id || verified.labels['spider.pane-operation'] !== proxyOperationId
+        || verified.labels['spider.owner-generation'] !== reservation.owner.generation || verified.labels['spider.target-core'] !== target.coreId
+        || verified.labels['spider.target-terminal'] !== target.terminalId || !await stillBound()) throw new HerdrError('pane-view-identity', 'Waiting display binding changed');
     },
     renew: async (key, leases) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'renew-viewers', leases }); },
     stop: async (key, leaseId) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'stop-viewer', leaseId }); },
@@ -567,14 +598,17 @@ export function createPaneRuntime(input: {
         const id = kind === 'subagent' ? (value.view as { runId: import('../../../herdr/src/contracts.js').RunId }).runId : console?.consoleId;
         if (!id) return refused('pane-view-unavailable');
         const automatic = value.mode === 'automatic';
-        const display = await auxiliary.openPresented(kind, id, row.owner, { timeoutMs: 5000, automatic, ownerRelative: !automatic });
+        const child = !automatic && kind === 'subagent' ? row.children.find(child => child.runId === id) : undefined;
+        const independentTab = child && row.owner.terminal.coreId !== (await identity()).coreId
+          ? { name: cleanDisplayName(child.name ?? '').trim().slice(0, 120).trim() || 'Subagent' } : undefined;
+        const display = await auxiliary.openPresented(kind, id, row.owner, { timeoutMs: 5000, automatic, ownerRelative: !automatic, independentTab });
         const presentation = display ? (await store.read()).presentations.find(p => p.proxy === display.viewer && p.role === kind && p.visibility === 'visible' && p.launch === 'acknowledged'
           && p.target.kind === kind && p.target.sessionId === row.sessionId && p.target.generation === row.generation
           && (kind === 'subagent' ? p.target.runId === id : p.target.consoleId === id)) ?? null : null;
         return { status: presentation ? 'complete' : 'pending', reason: presentation ? 'view-presented' : 'view-unplaced', presentation };
       }
       const state = await store.read();
-      let p = 'presentationId' in value ? state.presentations.find(p => p.id === value.presentationId) : value.op === 'open-existing' ? state.presentations.find(p => p.target.sessionId === value.sessionId && p.target.generation === value.generation) : null;
+      let p = 'presentationId' in value ? state.presentations.find(p => p.id === value.presentationId) : value.op === 'open-existing' ? state.presentations.find(p => p.role === 'agent' && p.target.sessionId === value.sessionId && p.target.generation === value.generation) : null;
       if (value.op === 'open-existing' && !p && 'sessionId' in value) {
         const matches = privateInventory.rows.filter(row => row.sessionId === value.sessionId && row.generation === value.generation);
         const row = matches.length === 1 ? matches[0] : null;

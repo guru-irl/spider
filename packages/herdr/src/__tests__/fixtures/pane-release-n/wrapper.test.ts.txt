@@ -1,0 +1,25 @@
+import { it, onTestFinished } from 'vitest';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+
+it('generates release N fixtures', async () => {
+  const scratch = resolve('.spider/scratch');
+  await mkdir(scratch, { recursive: true });
+  const root = await mkdtemp(join(scratch, 'n-'));
+  const output = process.env.PANE_FIXTURE_OUTPUT;
+  if (!output) throw new Error('Set PANE_FIXTURE_OUTPUT to a fresh absolute path');
+  const previous = { HOME: process.env.HOME, SPIDER_GLOBAL_ROOT: process.env.SPIDER_GLOBAL_ROOT, HC_SOCKET: process.env.HC_SOCKET };
+  onTestFinished(async () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  process.env.HOME = root;
+  process.env.SPIDER_GLOBAL_ROOT = root;
+  process.env.HC_SOCKET = join(root, 'core.sock');
+  // Deliberately import after the per-case environment is set. Vitest's setup
+  // already fences its own imports and the runner supplies a scratch HOME.
+  const { generate } = await import('./pane-release-n-generator.js');
+  await generate(root, output);
+});

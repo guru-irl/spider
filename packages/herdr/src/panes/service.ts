@@ -310,7 +310,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   }
   function needsOwner(request: PaneServiceRequest, state: Awaited<ReturnType<PanePlacementStore['read']>>): boolean {
     return request.op === 'open-auxiliary' || request.op === 'open-existing' && 'sessionId' in request && (() => {
-      const existing = state.presentations.find(p => p.target.sessionId === request.sessionId && p.target.generation === request.generation);
+      const existing = state.presentations.find(p => p.role === 'agent' && p.target.sessionId === request.sessionId && p.target.generation === request.generation);
       return !existing || !(request.slot ?? existing.slot);
     })();
   }

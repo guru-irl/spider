@@ -173,18 +173,21 @@ export function selectPlacementLabels(sessionId: string, sources: readonly Place
   return { [PLACEMENT_LABELS.space]: best.space, [PLACEMENT_LABELS.tab]: best.tab, ...(best.close ? { [PLACEMENT_LABELS.close]: best.close } : {}) };
 }
 
-/** Placement is a convenience: a failed, unsafe or slow lookup never blocks a launch. */
-async function carriedPlacement(ports: ExactSessionLaunchPorts, sessionId: string): Promise<Record<string, string>> {
-  const lookup = ports.placementLabels;
-  if (!lookup) return {};
+export type PlacementLookup = (sessionId: string, options: { signal: AbortSignal }) => Promise<Readonly<Record<string, string>>>;
+/**
+ * Placement is a convenience: a failed, unsafe or slow lookup never blocks a launch. The lookup races a timer,
+ * is aborted when the timer wins, and only the space, tab and close policy of its answer are kept.
+ */
+export async function carryPlacement(lookup: PlacementLookup | undefined, sessionId: string, timeoutMs = 5_000): Promise<Record<string, string>> {
+  if (!lookup || timeoutMs <= 0) return {};
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const timeout = new Promise<null>(resolveTimeout => { timer = setTimeout(() => { abort.abort(); resolveTimeout(null); }, ports.placementMs ?? 5_000); });
-    const found = await Promise.race([Promise.resolve().then(() => lookup.call(ports, sessionId, { signal: abort.signal })), timeout]);
+    const timeout = new Promise<null>(resolveTimeout => { timer = setTimeout(() => { abort.abort(); resolveTimeout(null); }, Math.min(5_000, timeoutMs)); });
+    const found = await Promise.race([Promise.resolve().then(() => lookup(sessionId, { signal: abort.signal })), timeout]);
     if (!found || typeof found !== 'object') return {};
     return selectPlacementLabels(sessionId, [{ labels: { ...found, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: sessionId } }]);
-  } catch { return {}; }
+  } catch { if (!abort.signal.aborted) abort.abort(); return {}; }
   finally { if (timer) clearTimeout(timer); }
 }
 
@@ -257,7 +260,7 @@ export async function launchExactSession(request: ExactSessionLaunchRequest, por
     let boot = '';
     try { const observed = await ports.bootId(); if (typeof observed === 'string') boot = observed.trim(); } catch { /* An unknown boot identity cannot fence a launch. */ }
     if (!boot) throw new HerdrError('process-identity-unavailable', 'Cannot verify the local boot identity');
-    const placement = await carriedPlacement(ports, request.sessionId);
+    const placement = await carryPlacement(ports.placementLabels?.bind(ports), request.sessionId, ports.placementMs);
     const id = await claimIdLock(root, request.sessionId, ports.processIdentity, ports.processInventory.probe,
       { bootId: async () => boot, exclusive: true, ...(recoverPending ? { recoverPending } : {}) });
     let lease: Awaited<ReturnType<SessionLeases['claim']>> | undefined, operationId: string | undefined, handoffFile: string | undefined, starting = false, retainPrepared = false;

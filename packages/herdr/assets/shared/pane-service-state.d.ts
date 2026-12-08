@@ -21,3 +21,17 @@ export function createPaneServiceState(config: PaneConfig, ports: {
   changed(): void;
 }): { state(): PaneState; refresh(): Promise<void>; close(): void };
 export function disableUnavailableRemoteActions<T extends { id: string; terminal?: string | null; machine?: string | null; ownerId?: string | null; action?: unknown }>(targets: T[], unavailable: boolean | undefined, localCoreId: string | undefined): T[];
+
+export interface ChildOpenKey {
+  sessionId: string; generation: string; runId: string;
+  coreId: string; terminalId: string; createdMs: number;
+}
+export function createSubagentOpenState(ports: {
+  timer: { after(ms: number, cb: () => void): { cancel(): void } };
+  changed(): void; refresh(): void;
+}): {
+  open(key: ChildOpenKey, request: () => Promise<import('../../src/panes/types.js').PaneActionOutcome>): Promise<void>;
+  state(key: ChildOpenKey): { kind: 'opening' } | { kind: 'error'; reason: string } | null;
+  reconcile(status: (key: ChildOpenKey) => 'open' | 'replaced' | 'waiting'): void;
+  close(): void;
+};

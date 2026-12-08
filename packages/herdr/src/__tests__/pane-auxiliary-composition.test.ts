@@ -31,7 +31,7 @@ async function fixture(cols = 120, rows = 40) {
   const binds: { reservation: PaneReservation; target: PaneTarget }[] = [];
   const published = new Map<TerminalAddress, { reservation: PaneReservation; target: PaneTarget; revision: number }>();
   const finalLabels = new Map<TerminalAddress, PaneTarget>();
-  const controls: { observed: boolean | null | undefined; live: boolean | null; failBind: boolean; finalBind?: () => Promise<void>; onObserve?: () => void; liveProbe?: () => Promise<void> } = { observed: undefined, live: true, failBind: false };
+  const controls: { observed: boolean | null | undefined; live: boolean | null; failBind: boolean; finalBind?: () => Promise<void>; onObserve?: () => void; liveProbe?: () => Promise<void>; onStop?: () => Promise<void> } = { observed: undefined, live: true, failBind: false };
   const listeners = new Set<(event: HcEvent) => void>(), actors: ReturnType<typeof createPresentedAuxiliaryPanes>[] = [];
   let focused = placement, sequence = 0, hold: (() => Promise<void>) | undefined;
   const insert = (address: TerminalAddress, target: OwnerPlacement, after?: TerminalAddress) => {
@@ -129,7 +129,7 @@ async function fixture(cols = 120, rows = 40) {
         finalLabels.set(reservation.viewer, target);
         timeline.push(`bound:${reservation.viewer}`);
       },
-      renew: async (_machine: string, leases: { leaseId: string; generation: Generation }[]) => { remoteCalls.push('renew'); renewed.push(...leases); }, stop: async (_machine: string, lease: string) => { remoteCalls.push('stop'); stopped.push(lease); },
+      renew: async (_machine: string, leases: { leaseId: string; generation: Generation }[]) => { remoteCalls.push('renew'); renewed.push(...leases); }, stop: async (_machine: string, lease: string) => { remoteCalls.push('stop'); stopped.push(lease); await controls.onStop?.(); },
     });
     actors.push(actor); return actor;
   };
@@ -325,6 +325,51 @@ test('does not return a bound display after its source is excluded during a prob
     expect(await opening).toBeNull();
     expect(f.renewed).toEqual([]);
     expect(f.launches).toHaveLength(1);
+  } finally { release(); await Promise.allSettled([opening]); await f.close(); }
+});
+
+test('does not stop or replace a target when its source is excluded during an end probe', async () => {
+  const f = await fixture(); let enabled = true;
+  const panes = f.makeActor(true, () => enabled);
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>((resolve: () => void) => { release = resolve; });
+  const started = new Promise<void>((resolve: () => void) => { entered = resolve; });
+  let opening: Promise<PaneReservation | null> | undefined;
+  try {
+    expect(await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).not.toBeNull();
+    f.controls.live = false;
+    f.controls.liveProbe = async () => { entered(); await gate; };
+    opening = panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 });
+    await started;
+    enabled = false; release();
+    expect(await opening).toBeNull();
+    expect(f.stopped).toEqual([]);
+    expect(f.launches).toHaveLength(1);
+    expect(f.renewed).toEqual([]);
+    expect(f.killed).toEqual([]);
+  } finally { release(); await Promise.allSettled([opening]); await f.close(); }
+});
+
+test('does not replace a target when its source is excluded during stop', async () => {
+  const f = await fixture(); let enabled = true;
+  const panes = f.makeActor(true, () => enabled);
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>((resolve: () => void) => { release = resolve; });
+  const started = new Promise<void>((resolve: () => void) => { entered = resolve; });
+  let opening: Promise<PaneReservation | null> | undefined;
+  try {
+    expect(await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).not.toBeNull();
+    const lease = f.launches[0].lease;
+    f.controls.live = false;
+    f.controls.onStop = async () => { entered(); await gate; };
+    opening = panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 });
+    await started;
+    enabled = false; release();
+    expect(await opening).toBeNull();
+    expect(f.stopped).toEqual([lease]);
+    expect(f.launches).toHaveLength(1);
+    expect(f.renewed).toEqual([]);
+    expect(f.killed).toEqual([]);
   } finally { release(); await Promise.allSettled([opening]); await f.close(); }
 });
 

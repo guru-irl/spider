@@ -117,20 +117,26 @@ function releaseJson(value: Json): string {
   return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${releaseJson(value[key])}`).join(",")}}`;
 }
 
-it("matches the core encoder byte for byte on every approved request, frame and reply", () => {
+it("matches the core encoder byte for byte on every approved release vector", () => {
   const integrated = (coreLayout as { releaseJson?: (value: Json) => string }).releaseJson;
   const b2 = (release as typeof release & { sessionRowReleaseCanonicalJson?: (value: unknown) => string }).sessionRowReleaseCanonicalJson;
   const vectors: { name: string; domain: string; value: Json; hash?: string }[] = [
     { name: "UTF-16 key order", domain: "request", value: { z: 2, "10": 3, "2": 1, a: "é", "𐀀": 4, "Ａ": 5 } },
+    { name: "context", domain: "fixture", value: context },
+    ...Object.entries(pinned.fixtureRows).map(([name, value]) => ({ name, domain: "history", value: value as unknown as Json })),
+    ...pinned.cases.map(value => ({ name: value.name, domain: "case", value: value as unknown as Json })),
   ];
-  for (const [name, { operation: { args: { requestDigest, ...body } } }] of Object.entries(requests)) {
+  for (const [name, request] of Object.entries(requests)) {
+    const { requestDigest, ...body } = request.operation.args;
+    vectors.push({ name, domain: "envelope", value: request });
     vectors.push({ name, domain: "request", value: body, hash: requestDigest });
     if ("frame" in body.request && "inputDigest" in body.request) {
       vectors.push({ name, domain: "frame", value: body.request.frame as Json, hash: body.request.inputDigest });
     }
   }
-  for (const [name, { value: { outcome: { value } } }] of Object.entries(replies)) {
-    vectors.push({ name, domain: "fixture", value });
+  for (const [name, reply] of Object.entries(replies)) {
+    const { value } = reply.value.outcome;
+    vectors.push({ name, domain: "reply", value: reply });
     if ("receiptDigest" in value && typeof value.receiptDigest === "string") {
       const { receiptDigest, ...body } = value;
       vectors.push({ name, domain: "receipt", value: body, hash: receiptDigest });
@@ -348,10 +354,11 @@ it.each([true, false])("routes repo-scoped content only to the worktree store (w
 });
 
 it.each([
-  { hash: "é".repeat(257) }, { source: "/fixture/private-guide" }, { source: "~/fixture-guide" },
-  { source: "file:fixture-guide" }, { source: " HTTPS://example.invalid/a?b=c#part" },
-  { source: "C:\\fixture-guide" }, { source: "Fixture guide?query" }, { source: "Fixture guide#fragment" },
-])("refuses content with an oversized identity or unsanitized label (%j)", async overrides => {
+  ["an oversized hash", { hash: "é".repeat(257) }], ["an absolute path", { source: "/fixture/private-guide" }],
+  ["a home path", { source: "~/fixture-guide" }], ["a file URI", { source: "file:fixture-guide" }],
+  ["an HTTP URL", { source: " HTTPS://example.invalid/a?b=c#part" }], ["a drive path", { source: "C:\\fixture-guide" }],
+  ["a query", { source: "Fixture guide?query" }], ["a fragment", { source: "Fixture guide#fragment" }],
+] as const)("refuses content with %s", async (_name, overrides) => {
   const f = fixture();
   // Exercise both target shapes: the valid worktree control below prevents a
   // store-kind refusal from disguising a missing row validation check.

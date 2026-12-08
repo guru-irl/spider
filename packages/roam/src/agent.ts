@@ -28,8 +28,8 @@ import { removeOutgoing, replicationHome } from "./stores";
 import { acquireBulkArtifactLease, acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, MissingStagedArtifactError, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError, verifyStagedFile } from "./staging";
 import type { StagingStore } from "./staging";
 import {
-  isSessionRowReleaseOperation, parseSessionRowReleaseOperation, parseSessionRowReleaseResult, releaseOperationId,
-  sessionRowReleaseOutcome, sessionRowReleaseReplyBound, UnadmittedSessionRowRelease,
+  encodeSessionRowReleaseReply, isSessionRowReleaseOperation, parseSessionRowReleaseOperation, parseSessionRowReleaseResult, releaseOperationId,
+  SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseOutcome, sessionRowReleaseReplyBound, UnadmittedSessionRowRelease,
 } from "./session-row-activation";
 
 type ImportRequest = { kind: "import"; key: StoreKey; sourceMachine: string; transferId: string;
@@ -550,14 +550,18 @@ export async function handleAgentOperation(operation: Operation, ports: AgentPor
 async function dispatchSessionRowRelease(operation: Operation, ports: AgentPorts): Promise<Outcome<SessionRowReleaseResult>> {
   const id = releaseOperationId(operation);
   const parsed = parseSessionRowReleaseOperation(operation);
-  const limit = ports.config.limits.replyBytes;
+  const configured = ports.config.limits.replyBytes;
+  const limit = Math.min(configured, SESSION_ROW_RELEASE_CONTROL_BYTES);
   if (!parsed || parsed.machineId !== ports.config.machineId ||
-      !Number.isSafeInteger(limit) || sessionRowReleaseReplyBound(parsed.args) > limit) return sessionRowReleaseOutcome(2, id);
+      !Number.isSafeInteger(configured) || sessionRowReleaseReplyBound(parsed.args) > limit) return sessionRowReleaseOutcome(2, id);
   if (!ports.sessionRowRelease) return sessionRowReleaseOutcome(1, id, null, true);
   try {
     const args = structuredClone(parsed.args);
     const result = parseSessionRowReleaseResult(await ports.sessionRowRelease(structuredClone(args)), args);
-    return result ? sessionRowReleaseOutcome(0, id, result) : sessionRowReleaseOutcome(3, id);
+    if (!result) return sessionRowReleaseOutcome(3, id);
+    const outcome = sessionRowReleaseOutcome(0, id, result);
+    return Buffer.byteLength(encodeSessionRowReleaseReply(outcome)) <= Math.min(limit, ports.config.limits.replyBytes)
+      ? outcome : sessionRowReleaseOutcome(3, id);
   } catch (error) {
     return sessionRowReleaseOutcome(error instanceof UnadmittedSessionRowRelease ? 1 : 3, id);
   }

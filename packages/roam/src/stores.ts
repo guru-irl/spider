@@ -46,7 +46,8 @@ export interface SessionRowReleaseStorePorts {
 // Standalone from createStorePort: a dry run or a refused release operation must not migrate,
 // register, open a writer, or reserve an ordinary replication journal entry.
 export function createSessionRowReleaseStorePort(config: RoamConfig, ports: SessionRowReleaseStorePorts): SessionRowReleasePort {
-  async function prove(args: SessionRowReleaseArgs): Promise<SessionRowReleasePin | SessionRowReleaseHold> {
+  async function prove(args: SessionRowReleaseArgs, remaining: () => number): Promise<SessionRowReleasePin | SessionRowReleaseHold> {
+    remaining();
     const admission = await ports.readAdmission(args);
     if (!admission || !config.enabled || config.machineId !== args.target.machineId ||
         args.hubMachineId !== config.hubMachineId || admission.authenticatedCaller !== config.hubMachineId ||
@@ -55,43 +56,45 @@ export function createSessionRowReleaseStorePort(config: RoamConfig, ports: Sess
         admission.releaseId !== args.releaseId || !admission.requestDigests.has(args.requestDigest)) throw new UnadmittedSessionRowRelease();
     if (!admission.compatible) return sessionRowReleaseHold(args, "unsupported-consumer");
     if (!admission.freshAuthority) return sessionRowReleaseHold(args, "authority-stale");
+    remaining();
     const pin = await ports.readPin(args.target.storeKey);
     if (!pin || !sameSessionRowReleaseStore(args.target, pin)) return sessionRowReleaseHold(args, "store-changed");
     const { request } = args;
     const home = request.action === "seed-store" ? request.home
       : "basis" in request && request.basis.scope.kind === "session" ? request.basis.scope.home : null;
-    if (home && !isDeepStrictEqual(home, await ports.readHome(home.sessionId))) return sessionRowReleaseHold(args, "home-changed");
+    if (home) {
+      remaining();
+      if (!isDeepStrictEqual(home, await ports.readHome(home.sessionId))) return sessionRowReleaseHold(args, "home-changed");
+    }
     return pin;
   }
   return async args => {
     const remaining = sessionRowReleaseDeadline(config.limits.controlMs);
-    const pin = await prove(args);
-    remaining();
+    const pin = await prove(args, remaining);
     if ("status" in pin) return pin;
     const { request } = args;
     let saved: SessionRowReleaseCommit | undefined;
     let predecessor: Extract<SessionRowReleaseCommit, { status: "progress" }> | undefined;
     if ("step" in request) {
       const binding = sessionRowReleaseWorkBinding(args);
-      const step = await ports.readStep(pin, args, request.step.index);
       remaining();
+      const step = await ports.readStep(pin, args, request.step.index);
       if (step && (step.receipt.requestDigest !== args.requestDigest || !isDeepStrictEqual(step.workBinding, binding)))
         return sessionRowReleaseHold(args, "step-conflict");
       saved = step?.receipt;
       if (!saved && request.step.index > 0) {
-        const previous = await ports.readStep(pin, args, request.step.index - 1);
         remaining();
+        const previous = await ports.readStep(pin, args, request.step.index - 1);
         if (!previous || !isDeepStrictEqual(previous.workBinding, binding) || !matchesSessionRowReleasePredecessor(previous.receipt, args))
           return sessionRowReleaseHold(args, "step-conflict");
         predecessor = previous.receipt;
       }
     }
-    const current = await prove(args);
-    remaining();
+    const current = await prove(args, remaining);
     if ("status" in current) return current;
     if (!sameSessionRowReleaseStore(pin, current)) return sessionRowReleaseHold(args, "store-changed");
+    if (!saved) remaining();
     const result = parseSessionRowReleaseResult(saved ?? await ports.execute(args, current, remaining), args);
-    remaining();
     if (!result || ("instanceDigest" in result.target && !sameSessionRowReleaseStore(current, result.target))) {
       throw new Error("Release store proof did not match");
     }

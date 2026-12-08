@@ -72,11 +72,14 @@ const page = shape({ family, after: nullable(position), limit: v => pos(v) && v 
 const undoFields = { entryId: isMachineId, format: oneOf(1, 2), sha256: digest };
 const undo = shape(undoFields);
 const bit = oneOf(0, 1), textOrNull = nullable(validUnicode);
-const message = shape({ type: oneOf("message"), seq, row_key: validUnicode, session_id: session, entry_at: validUnicode,
-  entry_id: validUnicode, part: seq, kind: oneOf("user", "assistant", "tool", "message"), label: textOrNull, text: validUnicode });
+const message = shape({ type: oneOf("message"), seq, row_key: safeKey, session_id: session, entry_at: safeKey,
+  entry_id: safeKey, part: seq, kind: oneOf("user", "assistant", "tool", "message"), label: textOrNull, text: validUnicode });
 const conversationSession = shape({ type: oneOf("session"), session_id: session, rev: seq, started_at: validUnicode,
   name: textOrNull, first_words: textOrNull });
-const contentRow = shape({ sourceIdentityDigest: digest, occurrence: pos, source: validUnicode, hash: textOrNull,
+// Labels are display text, not locators. The sender must scrub them before hashing the frame.
+const sourceLabel = (value: unknown): boolean => validUnicode(value) && value.trim().length > 0 &&
+  !/[\\/\u0000-\u001f\u007f?#]/u.test(value) && !/^(?:~|file:|https?:|[a-z]:)/i.test(value.trimStart());
+const contentRow = shape({ sourceIdentityDigest: digest, occurrence: pos, source: sourceLabel, hash: nullable(safeKey),
   heading: textOrNull, chunk: validUnicode, is_code: bit, created_at: integer });
 const decisionRow = shape({ session_id: session, number: pos, title: validUnicode, why: validUnicode, question: validUnicode,
   options_json: validUnicode, recommended_json: textOrNull, multi_select: bit, waiting: bit, state: oneOf("open", "answered", "withdrawn"),
@@ -85,7 +88,13 @@ const decisionRow = shape({ session_id: session, number: pos, title: validUnicod
 const statusRow = shape({ session_id: session, version: pos, report_json: validUnicode, created_at: integer });
 const adoptStatus = shape({ kind: oneOf("adopt-or-fill"), row: statusRow });
 const shiftStatus = shape({ kind: oneOf("shift-owner"), fromVersion: pos, toVersion: pos, fingerprint: digest });
-const trackedPr = shape({ session_id: session, key: prKey, url: validUnicode, generation: isMachineId });
+const trackedPrFields = shape({ session_id: session, key: prKey, url: safeKey, generation: isMachineId });
+const trackedPr = (value: unknown): boolean => {
+  if (!trackedPrFields(value)) return false;
+  const { key, url } = value as { key: string; url: string };
+  const ref = parsePullRequest(url);
+  return ref?.key === key && ref.url === url;
+};
 const frame: Record<string, Check> = {
   conversation: shape({ family: oneOf("conversation"), generation,
     page: shape({ after: seq, through: seq, rows: array(v => message(v) || conversationSession(v)) }) }),
@@ -128,6 +137,8 @@ function canonical(value: unknown, depth = 0): string {
   if (object(value)) return `{${Object.keys(value).sort().map(key => `${canonical(key)}:${canonical(value[key], depth + 1)}`).join(",")}}`;
   throw new Error("Invalid release JSON");
 }
+export { canonical as sessionRowReleaseCanonicalJson };
+
 export function sessionRowReleaseDigest(domain: string, value: unknown): SessionRowReleaseDigest {
   return createHash("sha256").update(`spider/roam/release-p/v1/${domain}\n${canonical(value)}`).digest("hex") as SessionRowReleaseDigest;
 }
@@ -194,8 +205,9 @@ function validBindings(args: SessionRowReleaseArgs): boolean {
     if (scope.kind === "repo-content" && forFamily !== null && forFamily !== "content" ||
         forFamily === "content" && scope.kind !== "repo-content") return false;
     const scopeOfStore = storeScope(binding.storeKey);
-    if (forFamily !== null && scopeOfStore !== (forFamily === "content" || forFamily === "conversation" ? "repo" : "worktree")) return false;
-    if (scope.kind === "repo-content" && scopeOfStore !== "repo") return false;
+    // Repo-content describes the roster, not the physical store that owns content and FTS.
+    if (forFamily !== null && scopeOfStore !== (forFamily === "conversation" ? "repo" : "worktree")) return false;
+    if (scope.kind === "repo-content" && scopeOfStore !== "worktree") return false;
   } else if (storeScope(binding.storeKey) !== "worktree") return false;
   if ((request.action === "prepare-store" || request.action === "deactivate-store" || request.action === "backup-backfill") && request.step.index !== 0) return false;
   if (request.action === "seed-store" &&
@@ -379,10 +391,23 @@ export function sessionRowReleaseOutcome(code: Outcome<unknown>["code"], operati
   value: SessionRowReleaseResult | null = null, unbound = false): Outcome<SessionRowReleaseResult> {
   return { code, reason: unbound ? UNBOUND : reasons[code], operationId, home: null, epoch: null, repairCommand: null, value };
 }
-// Store IDs can double in length on JSON escaping. The fixed allowance includes both pins in a seed
-// receipt and v0 framing. Inspection is the only result with a variable number of projection items.
-export function sessionRowReleaseReplyBound(args: SessionRowReleaseArgs): number {
-  return 4096 + (args.request.action === "inspect-backfill" ? 512 * args.request.page.limit : 0);
+export function encodeSessionRowReleaseReply(outcome: Outcome<SessionRowReleaseResult>): string {
+  return `${JSON.stringify({ ok: true, value: { version: 1, outcome } })}\n`;
+}
+
+// Reserve space for the fixed fields (up to nine digests, UUIDs, counters and v0 framing),
+// the actual escaped keys, and the largest still-unknown continuation position.
+export function sessionRowReleaseReplyBound({ target, request }: SessionRowReleaseArgs): number {
+  const bytes = (text: string) => Buffer.byteLength(JSON.stringify(text));
+  const key = bytes(target.storeKey);
+  const fixed = 1536;
+  const prPosition = 514; // Canonical PR keys are ASCII without JSON escapes, plus quotes.
+  if (request.action === "seed-store") return fixed + key + bytes(request.seedCut.source.storeKey) + bytes(request.home.sessionId) + prPosition;
+  const feedId = "basis" in request && request.basis.scope.kind === "session" ? bytes(request.basis.scope.home.sessionId) : 0;
+  const position = "page" in request && request.page.family === "status_pull_requests" ||
+    "frame" in request && request.frame.family === "status_pull_requests" ? prPosition : 0;
+  const items = request.action === "inspect-backfill" ? 512 * request.page.limit : 0;
+  return fixed + key + feedId + position + items;
 }
 
 export function sessionRowReleaseDeadline(controlMs: number): () => number {
@@ -431,7 +456,5 @@ export async function exchangeSessionRowRelease(config: RoamConfig, transport: T
   if (!isDeepStrictEqual(peer, enrolled[0]) || !await admit(peer, structuredClone(parsed.operation.args), remaining()))
     throw new Error("Release target is not admitted");
   const bytes = await transport.exec(peer, ["roam", "agent", "--v0"], { stdin, timeoutMs: remaining(), maxBytes });
-  const outcome = releaseReply(bytes, maxBytes, parsed.operation);
-  remaining();
-  return outcome;
+  return releaseReply(bytes, maxBytes, parsed.operation);
 }

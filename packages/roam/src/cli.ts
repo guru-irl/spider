@@ -41,7 +41,7 @@ import { listStoreKeys } from "./store-inventory";
 import { pruneMissingStores, StorePruneError } from "./store-prune";
 import { createSessionRowReleaseStorePort, createStorePort, type SessionRowReleaseStorePorts } from "./stores";
 import {
-  isSessionRowReleaseEnvelope, isSessionRowReleaseOperation, parseSessionRowReleaseRequest, releaseOperationId,
+  encodeSessionRowReleaseReply, isSessionRowReleaseEnvelope, isSessionRowReleaseOperation, parseSessionRowReleaseRequest, releaseOperationId,
   SESSION_ROW_RELEASE_CONTROL_BYTES, sessionRowReleaseOutcome,
 } from "./session-row-activation";
 import { loadHerdrConfig, startProductionHub } from "./production-hub";
@@ -304,7 +304,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         : !fixture ? sessionRowReleaseOutcome(1, request.operation.id, null, true)
         : await handleAgentOperation(request.operation, { ...fixture.agent,
           sessionRowRelease: createSessionRowReleaseStorePort(fixture.agent.config, fixture.store) });
-      io.out(`${JSON.stringify({ ok: true, value: { version: 1, outcome } })}\n`);
+      io.out(encodeSessionRowReleaseReply(outcome));
       return 0;
     }
     const result = await (options?.v0?.agent ?? runV0Agent)(input, root);

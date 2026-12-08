@@ -1278,5 +1278,305 @@
         }
       }
     }
-  }
+  },
+  "fixtureRows": {
+    "decisionD1": {
+      "hubStore": {
+        "machineId": "00000000-0000-4000-8000-000000000001",
+        "storeKey": "worktree:fixture:main",
+        "streamId": "00000000-0000-4000-8000-000000000011",
+        "instanceDigest": "43bdf747aa0a71adbbfdda290dff603cef34107a1a4a74e1bb26751e0b26d1d3"
+      },
+      "ownerStore": {
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "storeKey": "worktree:fixture:main",
+        "streamId": "00000000-0000-4000-8000-000000000012",
+        "instanceDigest": "10bdf374eb1823e94638a8410d38e298b5e7d634e714fb675978380b86a82931"
+      },
+      "home": {
+        "sessionId": "session-fixture",
+        "machineId": "00000000-0000-4000-8000-000000000002",
+        "homeEpoch": 7,
+        "moveId": "v0-00000000-0000-4000-8000-000000000006"
+      },
+      "displaced": {
+        "roam_key": "session-fixture/1",
+        "session_id": "session-fixture",
+        "number": 1,
+        "title": "Fixture choice",
+        "why": "Synthetic decision",
+        "question": "Which option?",
+        "options_json": "[{\"label\":\"A\",\"effect\":\"Choose A\"},{\"label\":\"B\",\"effect\":\"Choose B\"}]",
+        "recommended_json": null,
+        "multi_select": 0,
+        "waiting": 0,
+        "state": "answered",
+        "revision": 2,
+        "answer_json": "{\"kind\":\"options\",\"labels\":[\"A\"]}",
+        "note": null,
+        "withdraw_reason": null,
+        "created_at": 1,
+        "updated_at": 3,
+        "answer_seq": 1,
+        "answered_at": 3,
+        "delivered_at": 4
+      },
+      "winner": {
+        "roam_key": "session-fixture/1",
+        "session_id": "session-fixture",
+        "number": 1,
+        "title": "Fixture choice",
+        "why": "Synthetic decision",
+        "question": "Which option?",
+        "options_json": "[{\"label\":\"A\",\"effect\":\"Choose A\"},{\"label\":\"B\",\"effect\":\"Choose B\"}]",
+        "recommended_json": null,
+        "multi_select": 0,
+        "waiting": 0,
+        "state": "answered",
+        "revision": 2,
+        "answer_json": "{\"kind\":\"options\",\"labels\":[\"B\"]}",
+        "note": null,
+        "withdraw_reason": null,
+        "created_at": 1,
+        "updated_at": 3,
+        "answer_seq": 1,
+        "answered_at": 3,
+        "delivered_at": 4
+      },
+      "deliveryIdentity": {
+        "sessionId": "session-fixture",
+        "id": "D1",
+        "answerSeq": 1
+      },
+      "expected": "Hub receives B once. Its private archive retains A and D1:1. A destination-only archive is insufficient."
+    },
+    "feedPrefix": {
+      "exact": {
+        "type": "message",
+        "seq": 4,
+        "row_key": "2026-01-01T00:00:00.000Z:fixture:0",
+        "session_id": "session-fixture",
+        "entry_at": "2026-01-01T00:00:00.000Z",
+        "entry_id": "fixture",
+        "part": 0,
+        "kind": "user",
+        "label": null,
+        "text": "Synthetic replay example"
+      },
+      "divergent": {
+        "type": "message",
+        "seq": 4,
+        "row_key": "2026-01-01T00:00:00.000Z:fixture:0",
+        "session_id": "session-fixture",
+        "entry_at": "2026-01-01T00:00:00.000Z",
+        "entry_id": "fixture",
+        "part": 0,
+        "kind": "user",
+        "label": null,
+        "text": "Synthetic changed payload"
+      },
+      "feed": {
+        "sourceStream": "00000000-0000-4000-8000-000000000021",
+        "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "cursor": 3,
+        "head": 4,
+        "collision": null
+      },
+      "expected": "Exact row is adopted without a new FTS row. Divergence retains cursor 3 and holds at seq 4."
+    },
+    "contentOccurrences": {
+      "rows": [
+        {
+          "sourceIdentityDigest": "33bdcbee84f4f6a55a7ee60c5f1fc77465bc1f84d10bfec4b6b22cd409347f84",
+          "occurrence": 1,
+          "source": "restored:synthetic",
+          "hash": null,
+          "heading": null,
+          "chunk": "Identical synthetic chunk",
+          "is_code": 0,
+          "created_at": 1
+        },
+        {
+          "sourceIdentityDigest": "33bdcbee84f4f6a55a7ee60c5f1fc77465bc1f84d10bfec4b6b22cd409347f84",
+          "occurrence": 2,
+          "source": "restored:synthetic",
+          "hash": null,
+          "heading": null,
+          "chunk": "Identical synthetic chunk",
+          "is_code": 0,
+          "created_at": 1
+        }
+      ],
+      "expected": "Two proved occurrences with NULL paths and two correct FTS joins, never collapsed by payload equality."
+    },
+    "status": {
+      "matchingVersions": [
+        7,
+        8,
+        9,
+        10,
+        11
+      ],
+      "ownerVersionAfterExactAdoption": 12,
+      "provedShift": {
+        "fromVersion": 1,
+        "toVersion": 7,
+        "fingerprint": "5beccd5bfb942747737c0cdc2f239275366d9850043b3cd6e2b2feeb14fdf607"
+      },
+      "prunedVersion": 6
+    }
+  },
+  "cases": [
+    {
+      "name": "pinned-base-red",
+      "request": "seed0",
+      "expected": "Existing v0 data parser refuses unknown operation kind."
+    },
+    {
+      "name": "valid-enrolled",
+      "request": "seed0",
+      "reply": "seed0",
+      "expected": "Exactly one seed commit; matching store, stream, epoch, and progress receipt."
+    },
+    {
+      "name": "lost-reply-identical-retry",
+      "request": "seed0",
+      "reply": "seed0",
+      "expected": "Simulate crash after commit before reply; retry returns same receipt and no second effect."
+    },
+    {
+      "name": "proved-resume",
+      "request": "seed1",
+      "reply": "seed1",
+      "expected": "Accept exact predecessor, one new effect and completion."
+    },
+    {
+      "name": "wrongMachine",
+      "request": "wrongMachine",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongStore",
+      "request": "wrongStore",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongStream",
+      "request": "wrongStream",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongInstance",
+      "request": "wrongInstance",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongEpoch",
+      "request": "wrongEpoch",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "wrongPredecessor",
+      "request": "wrongPredecessor",
+      "expected": "No new effect or completion."
+    },
+    {
+      "name": "missing-capability",
+      "request": "seed0",
+      "contextOverride": {
+        "sessionRowReleaseV1": null
+      },
+      "expected": "Do not dispatch."
+    },
+    {
+      "name": "stale-authority",
+      "request": "seed0",
+      "contextOverride": {
+        "freshAuthority": false
+      },
+      "expected": "Do not dispatch."
+    },
+    {
+      "name": "incompatible-consumer",
+      "request": "seed0",
+      "contextOverride": {
+        "compatible": false
+      },
+      "expected": "Do not dispatch."
+    },
+    {
+      "name": "untrusted-caller",
+      "request": "seed0",
+      "contextOverride": {
+        "authenticatedCaller": "00000000-0000-4000-8000-000000000003"
+      },
+      "expected": "Caller ID in request does not authenticate sender."
+    },
+    {
+      "name": "unbound-production",
+      "request": "seed0",
+      "contextOverride": {
+        "handlerBound": false
+      },
+      "expected": "No core, target, or journal open."
+    },
+    {
+      "name": "same-step-conflict",
+      "request": "changedRestoreStep",
+      "contextOverride": {
+        "committedReply": "restore"
+      },
+      "expected": "Old receipt survives; changed same-step digest holds."
+    },
+    {
+      "name": "wrong-reply-stream",
+      "request": "seed0",
+      "reply": "wrongStream",
+      "expected": "Caller refuses a self-consistent receipt for another stream."
+    },
+    {
+      "name": "feed-collision",
+      "request": "inspect",
+      "reply": "feedHeld",
+      "expected": "No replay or cursor advance; scoped safe feed hold."
+    },
+    {
+      "name": "changed-departure",
+      "request": "restore",
+      "contextOverride": {
+        "departureDigest": "4cfbdb34532f35ddf5a44bcf78c6fa73781c0efce167dabfc896a752473e16bd"
+      },
+      "expected": "Hold before effect."
+    },
+    {
+      "name": "equal-count-changed-owner",
+      "request": "restore",
+      "contextOverride": {
+        "sourceProjectionDigest": "33c88387fbb2cb9e15a944a0579f56b8c822e8a20a56c7f40c2c1e71e644c1c8"
+      },
+      "expected": "Hold before effect."
+    },
+    {
+      "name": "offline-peer",
+      "contextOverride": {
+        "offline": "00000000-0000-4000-8000-000000000007"
+      },
+      "expected": "Later exact-eight gate holds before any restore, layout, seed, or transfer."
+    },
+    {
+      "name": "omitted-mac-pi",
+      "contextOverride": {
+        "missingKind": "top-level-pi"
+      },
+      "expected": "Later fleet proof refuses an incomplete census."
+    },
+    {
+      "name": "stale-supervisor",
+      "contextOverride": {
+        "installed": "P",
+        "loadedSupervisor": "N"
+      },
+      "expected": "Later fleet proof refuses a P pointer with loaded N."
+    }
+  ]
 }

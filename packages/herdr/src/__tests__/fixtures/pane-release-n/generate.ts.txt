@@ -1,0 +1,132 @@
+// Run only in the release N checkout. See README.md.
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { connect } from 'node:net';
+import { openDb, type Db } from '../../../db-core/src/db.js';
+import { migrate } from '../../../db-core/src/migrate.js';
+import { publishSessionFeed } from '../feed/publisher.js';
+import { startSessionEndpoint, type SessionEndpointPorts } from '../feed/ipc-server.js';
+import { createProcessPresence } from '../sessions/presence.js';
+import { createTerminalRegistry } from '../sessions/registry.js';
+import type { Owner, RunCursor, RunId, RunSummary, RunViewFrame, SessionFeed } from '../contracts.js';
+
+const owner: Owner = {
+  sessionId: 'fixture-owner' as Owner['sessionId'], generation: 'fixture-generation' as Owner['generation'],
+  terminal: { coreId: 'fixture-core' as Owner['terminal']['coreId'], terminalId: 'fixture-terminal' as Owner['terminal']['terminalId'], address: 'fixture-terminal' as Owner['terminal']['address'], socket: 'synthetic/core.sock', sessionNamespace: 'fixture-namespace' },
+  cwd: '/__synthetic__/project', sessionFile: null, name: 'Fixture owner',
+};
+const run = (id: string, name: string, status: RunSummary['status'], startedAt: number, finishedAt: number | null): RunSummary => ({
+  id: id as RunId, ownerSessionId: owner.sessionId, name, status, childMode: 'rpc', canSteer: status === 'running', startedAt, finishedAt, viewer: null, result: status === 'done' ? 'Fixture result' : null,
+});
+const rows = [run('fixture-run-a', 'Fixture alpha', 'running', 1000, null), run('fixture-run-b', 'Fixture beta', 'running', 1100, null), run('fixture-run-c', 'Fixture gamma', 'done', 900, 1200)];
+const feed: SessionFeed = {
+  version: 1, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1300, owner,
+  placement: null, lifecycle: 'live', status: { native: null, effective: 'working', message: null },
+  runs: { rows, total: rows.length, truncated: false }, todos: { rows: [], total: 0, truncated: false },
+  triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'unavailable' },
+  approvals: [], notifications: [], ipc: null, errors: [],
+};
+
+// Copy the actual writer's bytes, not a reconstruction of its result.
+async function copyOnlyRecord(directory: string, destination: string): Promise<void> {
+  const files = (await readdir(directory)).filter(name => name.endsWith('.json'));
+  if (files.length !== 1) throw new Error(`Expected one record in ${directory}`);
+  await writeFile(destination, await readFile(join(directory, files[0])));
+}
+
+// Capture exact newline-terminated frames written by the N server.
+async function frames(address: string, capability: string, request: object, count: number): Promise<string[]> {
+  return await new Promise((resolve, reject) => {
+    const socket = connect(address); let pending = ''; const lines: string[] = [];
+    socket.on('error', reject);
+    socket.on('end', () => { if (lines.length < count) reject(new Error('Endpoint ended before all frames arrived')); });
+    socket.on('connect', () => socket.write(JSON.stringify({ v: 1, capability, request }) + '\n'));
+    socket.on('data', data => {
+      pending += data.toString('utf8');
+      for (;;) {
+        const at = pending.indexOf('\n'); if (at < 0) break;
+        lines.push(pending.slice(0, at + 1)); pending = pending.slice(at + 1);
+        if (lines.length === count) { socket.destroy(); resolve(lines); return; }
+      }
+    });
+  });
+}
+
+// SQLite creates FTS shadow tables from the virtual table declarations. Dump
+// those declarations, but not the implementation tables they create implicitly.
+function dump(db: Db): string {
+  const objects = db.prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid").all() as { type: string; name: string; sql: string }[];
+  const shadow = new Set((db.prepare('PRAGMA table_list').all() as { name: string; type: string }[]).filter(row => row.type === 'shadow').map(row => row.name));
+  const tables = objects.filter(row => row.type === 'table' && !shadow.has(row.name));
+  const quoteIdentifier = (name: string) => '"' + name.replaceAll('"', '""') + '"';
+  const lines = ['PRAGMA foreign_keys=OFF;', 'BEGIN;'];
+  for (const table of tables) lines.push(table.sql + ';');
+  for (const table of tables) {
+    const values = db.prepare(`SELECT * FROM ${quoteIdentifier(table.name)}`).all() as Record<string, unknown>[];
+    for (const row of values) {
+      const columns = Object.keys(row);
+      const literals = columns.map(column => db.prepare('SELECT quote(?) AS value').get(row[column]) as { value: string });
+      lines.push(`INSERT INTO ${quoteIdentifier(table.name)} (${columns.map(quoteIdentifier).join(', ')}) VALUES (${literals.map(value => value.value).join(', ')});`);
+    }
+  }
+  for (const object of objects) if ((object.type === 'index' || object.type === 'trigger') && !shadow.has(object.name)) lines.push(object.sql + ';');
+  lines.push(`PRAGMA user_version=${Number(db.pragma('user_version'))};`, 'COMMIT;', '');
+  return lines.join('\n');
+}
+
+function database(root: string, scope: 'global' | 'worktree'): string {
+  const db = openDb(join(root, `${scope}.db`));
+  try {
+    migrate(db, scope, { globalRoot: root, machineId: 'fixture-machine' });
+    // Migration creates a random stream identity. Pin it before writing rows.
+    db.prepare('UPDATE roam_meta SET stream_id = ? WHERE id = 1').run('00000000-0000-4000-8000-000000000001');
+    if (scope === 'worktree') {
+      db.prepare('INSERT INTO runs (id, session_id, agent, name, status, child_mode, started_at, origin_machine) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(rows[0].id, owner.sessionId, 'fixture-agent', rows[0].name, rows[0].status, rows[0].childMode, rows[0].startedAt, 'fixture-machine');
+    } else {
+      db.prepare('INSERT INTO session_homes (session_id, machine_id, epoch, updated_at) VALUES (?, ?, ?, ?)').run(owner.sessionId, 'fixture-machine', 17, 1300);
+    }
+    return dump(db);
+  } finally { db.close(); }
+}
+
+export async function generate(root: string, output: string): Promise<void> {
+  await mkdir(output); await mkdir(root, { recursive: true });
+  const herdr = join(root, 'h');
+  await publishSessionFeed(herdr, feed);
+  const feedPath = join(herdr, 'sessions', owner.sessionId, 'session.json');
+  await writeFile(join(output, 'live-feed.json'), await readFile(feedPath));
+  const retained = rows.map((row, i) => i < 2 ? { ...row, status: 'done' as const, canSteer: false, finishedAt: 1400 + i, result: 'Fixture result' } : row);
+  await publishSessionFeed(herdr, { ...feed, revision: 2, updatedAt: 1500, status: { native: 'done', effective: 'done', message: null }, runs: { rows: retained, total: retained.length, truncated: false } });
+  await writeFile(join(output, 'retained-feed.json'), await readFile(feedPath));
+
+  await createProcessPresence(herdr).record({ pid: 4242, startIdentity: 'fixture-start', sessionFile: null, sessionId: owner.sessionId, sessionName: owner.name, kind: 'top-level', mode: 'interactive', hcAddress: owner.terminal.address });
+  await copyOnlyRecord(join(herdr, 'processes'), join(output, 'presence-top-level.json'));
+  await createTerminalRegistry(herdr).record({ owner, recordedAt: 1300, coreStartedAt: 800, environment: { agentDirectory: '/__synthetic__/agent', extensionArguments: [] } });
+  await copyOnlyRecord(join(herdr, 'terminals'), join(output, 'terminal-owner.json'));
+
+  const ports: SessionEndpointPorts = {
+    currentOwner: () => owner, liveCapabilities: () => ({ native: null, effective: 'working' }),
+    ownsRun: (id: RunId) => id === rows[0].id, ownsJob: () => false, openView() {}, openRun: () => null, openJob: () => null,
+    steerRun: () => ({ accepted: true, delivered: false, queued: false, delivery: 'accepted but not confirmed' }),
+    subscribeRun: (id: RunId, _cursor: RunCursor | null, emit: (frame: RunViewFrame) => void) => {
+      emit({ runId: id, cursor: 'fixture-cursor-1' as RunCursor, kind: 'snapshot', data: { run: rows[0], view: { protocol: 2 } } });
+      emit({ runId: id, cursor: 'fixture-cursor-2' as RunCursor, kind: 'event', data: { text: 'Synthetic transcript text.\n', events: [] } });
+      return { dispose() {} };
+    },
+  };
+  const endpoint = await startSessionEndpoint(owner, ports, herdr);
+  try {
+    const capability = await readFile(endpoint.descriptor.capabilityFile, 'utf8');
+    const request = { generation: owner.generation, runId: rows[0].id };
+    const [accepted] = await frames(endpoint.descriptor.address, capability, { ...request, op: 'steerRun', text: 'Continue the fixture.' }, 1);
+    const [refused] = await frames(endpoint.descriptor.address, capability, { ...request, op: 'steerRun', text: '/fixture' }, 1);
+    const [snapshot, event] = await frames(endpoint.descriptor.address, capability, { ...request, op: 'subscribeRun', cursor: null, view: 2 }, 2);
+    await writeFile(join(output, 'steer-accepted.json'), accepted);
+    await writeFile(join(output, 'steer-refused.json'), refused);
+    await writeFile(join(output, 'subscribe-run-snapshot.json'), snapshot);
+    await writeFile(join(output, 'subscribe-run-events.json'), event);
+  } finally { await endpoint.dispose(); }
+  await writeFile(join(output, 'project-n.sql'), database(root, 'worktree'));
+  await writeFile(join(output, 'global-n.sql'), database(root, 'global'));
+}

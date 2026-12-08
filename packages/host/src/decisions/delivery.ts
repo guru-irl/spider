@@ -1,12 +1,13 @@
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { sessionHistory } from "../session-history.js";
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sessionIdOf } from "../session-context";
 import { backgroundWarning } from "../warnings/index.js";
 import { answerText } from "./actions";
 import { hasDecisionUi, type DecisionSession } from "./session";
+import { DECISION_MESSAGE_TYPE, DecisionHistoryError, readDecisionReceipts, type DecisionReceipt } from "./store";
 import type { AnsweredDecision, DecisionAnswer, DecisionId } from "./types";
 
-export const DECISION_MESSAGE_TYPE = "spider.decision";
+export { DECISION_MESSAGE_TYPE } from "./store";
 export type DecisionMessageDetails = {
   sessionId: string; id: DecisionId; answerSeq: number; title: string; answer: DecisionAnswer; note?: string;
 };
@@ -29,11 +30,19 @@ type Attempt = { kind: "sending"; decision: AnsweredDecision; target: SendTarget
 type Activation = {
   session: DecisionSession;
   run: number;
+  warnedConflicts: Set<string>;
   attempt?: Attempt;
   cancelWake?: () => void;
   manualCompactionFinishing?: boolean;
 };
-const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
+const receiptKey = ({ id, answerSeq }: Pick<DecisionMessageDetails, "id" | "answerSeq">) => `${id}:${answerSeq}`;
+
+function matchesReceipt(receipt: DecisionReceipt, decision: AnsweredDecision): boolean {
+  // Content also binds the question, which the receipt details don't carry.
+  // Keep the existing format and compare exact payloads, without normalizing history.
+  return receipt.content === makeDecisionMessage(decision).content && receipt.title === decision.title &&
+    isDeepStrictEqual(receipt.answer, decision.answer) && receipt.note === decision.note;
+}
 
 export function installDecisionDelivery(
   pi: Pick<ExtensionAPI, "on" | "sendMessage">,
@@ -53,40 +62,56 @@ export function installDecisionDelivery(
     if (!current(state)) return;
     backgroundWarning(state.session.ctx, message, "decisions");
   }
+  function readFailure(state: Activation, error: unknown): void {
+    const advice = error instanceof DecisionHistoryError ? error.message : "Run /doctor.";
+    notifyFailure(state, `Could not read saved decision answers. ${advice}`);
+  }
   function fail(state: Activation, decision: AnsweredDecision): void {
     state.attempt = { kind: "failed", decision };
     notifyFailure(state, `Answer ${decision.id} was saved but not delivered. Spider can try again when you reopen the session.`);
   }
-  function reconcile(state: Activation): AnsweredDecision[] {
+  function reconcile(state: Activation): AnsweredDecision | undefined {
     const { session } = state;
     const pending = session.store.pendingAnswers();
-    if (pending.length === 0 && !state.attempt) return pending;
-    const collect = (entries: Iterable<SessionEntry>) => {
-      const accepted = new Set<string>();
-      for (const entry of entries) {
-        if (entry.type !== "custom_message" || entry.customType !== DECISION_MESSAGE_TYPE) continue;
-        const details = entry.details as Partial<DecisionMessageDetails> | null | undefined;
-        if (details?.sessionId === session.sessionId && typeof details.id === "string" && typeof details.answerSeq === "number") {
-          accepted.add(receiptKey(details.id, details.answerSeq));
+    if (pending.length === 0 && !state.attempt) return;
+    const byKey = new Map(pending.map(decision => [receiptKey(decision), decision]));
+    const attemptedKey = state.attempt && receiptKey(state.attempt.decision);
+    const { evidence, attemptHasReceipt } = readDecisionReceipts(session.ctx.sessionManager, session.sessionId, receipts => {
+      const evidence = new Map<string, "match" | "conflict">();
+      let attemptHasReceipt = false;
+      for (const receipt of receipts) {
+        const key = receiptKey(receipt);
+        if (key === attemptedKey) attemptHasReceipt = true;
+        const decision = byKey.get(key);
+        // A divergent duplicate makes the identity ambiguous even if another receipt matches.
+        if (decision && evidence.get(key) !== "conflict") {
+          evidence.set(key, matchesReceipt(receipt, decision) ? "match" : "conflict");
         }
       }
-      return accepted;
-    };
-    const manager = session.ctx.sessionManager, history = sessionHistory(manager);
-    // Evidence is physical: an abandoned branch can carry a delivered answer.
-    const read = history.kind === "windowed"
-      ? history.entries({ select: [{ type: "custom_message", customType: DECISION_MESSAGE_TYPE }] }, collect)
-      : history.kind === "stock" ? { kind: "known" as const, value: collect(manager.getEntries()) } : history;
-    if (read.kind === "unknown") throw new Error("Session history is unavailable");
-    const accepted = read.value;
-    const unaccepted = pending.filter(decision => {
-      if (!accepted.has(receiptKey(decision.id, decision.answerSeq))) return true;
-      session.store.markDelivered(decision.id);
-      return false;
+      return { evidence, attemptHasReceipt };
     });
-    const attempted = state.attempt?.decision;
-    if (attempted && accepted.has(receiptKey(attempted.id, attempted.answerSeq))) state.attempt = undefined;
-    return unaccepted;
+    if (attemptedKey && (attemptHasReceipt || !byKey.has(attemptedKey))) state.attempt = undefined;
+    let head: AnsweredDecision | undefined;
+    let blocked = false;
+    for (const decision of pending) {
+      const key = receiptKey(decision);
+      switch (evidence.get(key)) {
+        case "match":
+          session.store.markDelivered(decision.id);
+          break;
+        case "conflict":
+          blocked = true;
+          if (!state.warnedConflicts.has(key)) {
+            state.warnedConflicts.add(key);
+            notifyFailure(state, `Answer ${decision.id}: The delivery receipt conflicts with the saved answer. Delivery is on hold. Keep this session's history and ask for help resolving the conflict.`);
+          }
+          break;
+        case undefined:
+          if (!blocked) head ??= decision;
+          break;
+      }
+    }
+    return head;
   }
   function send(state: Activation, decision: AnsweredDecision, target: SendTarget): void {
     const message = makeDecisionMessage(decision);
@@ -108,8 +133,8 @@ export function installDecisionDelivery(
     }
     state.manualCompactionFinishing = false;
     let head: AnsweredDecision | undefined;
-    try { [head] = reconcile(state); }
-    catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+    try { head = reconcile(state); }
+    catch (error) { readFailure(state, error); return; }
     if (!head) return;
     send(state, head, running ? state.run : "triggeredTurn");
   }
@@ -138,8 +163,8 @@ export function installDecisionDelivery(
     if (!state || (!state.attempt && !settled)) return;
     if (state.attempt?.kind === "sending") {
       let head: AnsweredDecision | undefined;
-      try { [head] = reconcile(state); }
-      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      try { head = reconcile(state); }
+      catch (error) { readFailure(state, error); return; }
       // A live context hook can queue a steer before Pi polls for it again.
       // Deferring that send lets the run settle and can start an extra turn.
       if (!state.attempt && head && !settled && ctx.signal?.aborted === false) {
@@ -159,10 +184,10 @@ export function installDecisionDelivery(
       reset();
       const session = active();
       if (disposed || !session || session.sessionId !== sessionIdOf(ctx) || !session.admitted()) return;
-      const state = activation = { session, run: 0 };
+      const state = activation = { session, run: 0, warnedConflicts: new Set<string>() };
       // Even a headless activation can acknowledge messages already in the transcript.
-      try { if (reconcile(state).length > 0) wake(); }
-      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); }
+      try { if (reconcile(state)) wake(); }
+      catch (error) { readFailure(state, error); }
     }),
     pi.on("session_shutdown", reset),
     pi.on("before_agent_start", (event, ctx) => {
@@ -171,10 +196,14 @@ export function installDecisionDelivery(
       ++state.run;
       const attempt = state.attempt;
       if (attempt?.kind === "nextPrompt" && event.messageType === "user") {
+        let head: AnsweredDecision | undefined;
+        try { head = reconcile(state); }
+        catch (error) { readFailure(state, error); return; }
+        if (state.attempt !== attempt || !head || receiptKey(head) !== receiptKey(attempt.decision)) return;
         // Return a message for this run only. A failed preflight cannot leave a
         // second copy in Pi's nextTurn queue for the next recovery to race with.
-        state.attempt = { kind: "sending", decision: attempt.decision, target: state.run };
-        return { message: makeDecisionMessage(attempt.decision) };
+        state.attempt = { kind: "sending", decision: head, target: state.run };
+        return { message: makeDecisionMessage(head) };
       }
       if (attempt?.kind !== "sending" || attempt.target !== "triggeredTurn" ||
         event.messageType !== "custom" || event.message.customType !== DECISION_MESSAGE_TYPE) return;
@@ -192,7 +221,7 @@ export function installDecisionDelivery(
       // No settle after a failed preflight. Reconcile before releasing the
       // stale attempt, and never release a trigger Pi hasn't started yet.
       try { reconcile(state); }
-      catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+      catch (error) { readFailure(state, error); return; }
       state.attempt = undefined;
       wake();
     }),
@@ -203,8 +232,8 @@ export function installDecisionDelivery(
       const state = stateFor(ctx);
       if (!state) return;
       try {
-        if (reconcile(state).length === 0) return;
-      } catch { notifyFailure(state, "Could not read saved decision answers. Run /doctor."); return; }
+        if (!reconcile(state)) return;
+      } catch (error) { readFailure(state, error); return; }
       state.manualCompactionFinishing = event.reason === "manual";
       wake();
     }),

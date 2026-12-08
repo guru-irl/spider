@@ -106,6 +106,20 @@ it.each([60, 100])("omits decision hints when none are waiting at %i columns", w
   expect(app.rows(width).find(row => row.includes("Esc close"))?.trim()).toBe("Esc close   Option+Shift+S open from chat");
 });
 
+it("escapes legacy format characters in names, reports and waiting titles", () => {
+  const legacy: StatusView = { ...report, sessionName: "Café\u2066work", report: {
+    headline: "Work\u202eplan", done: ["Résumé\u200bdone"], now: ["測試\u2060now"], next: ["Next\u061cstep"], risks: [],
+  } };
+  const app = fixture({ reports: [legacy, { ...peer, sessionName: "Peer\u202ename" }] });
+  app.change([legacy, { ...peer, sessionName: "Peer\u202ename" }], [{ id: "D1", title: "Choose\u200boption" }]);
+  const text = app.rows(120).join("\n");
+  for (const value of ["Café\\u2066work", "Work\\u202eplan", "Résumé\\u200bdone", "測試\\u2060now", "Next\\u061cstep", "Choose\\u200boption", "Peer\\u202ename"]) {
+    expect(text).toContain(value);
+  }
+  expect(text).not.toMatch(/\p{Cf}/u);
+  expect(legacy.report.headline).toBe("Work\u202eplan");
+});
+
 it("shows the current report and new items since the last view", () => {
   const app = fixture({ previousView: {
     reports: [{ sessionId: "stock", report: { ...report.report, done: ["Profiled the endpoint.", "Check the release path."], now: ["Compare cache reads."] } }],

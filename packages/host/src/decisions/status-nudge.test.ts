@@ -31,9 +31,9 @@ afterEach(() => {
 });
 function wire(pi: ExtensionAPI, now: () => number, minutes = () => 20) {
   const sessions = registerDecisionSessions(pi, () => true, {
-    openStore(root, id) {
+    openStore(root, id, history) {
       const db = openDbAt(join(root, "project.db"), "worktree");
-      return { store: openDecisionStore(db, id), close: () => db.close() };
+      return { store: openDecisionStore(db, id, history), close: () => db.close() };
     },
   });
   const dispose = installStatusNudge(pi, { active: sessions.active, minutes, now });

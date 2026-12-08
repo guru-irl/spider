@@ -43,7 +43,11 @@ export function sessionStatusView(session: DecisionSession): StatusView | undefi
   const status = session.store.viewStatus();
   if (!status) return;
   const name = session.ctx.sessionManager.getSessionName();
-  const display = name ? stripTerminalSequences(name).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ").trim() : "";
+  const display = name ? stripTerminalSequences(name).replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/gu, " ")
+    .replace(/\p{Cf}/gu, char => {
+      const point = char.codePointAt(0)!;
+      return point <= 0xffff ? `\\u${point.toString(16).padStart(4, "0")}` : `\\u{${point.toString(16)}}`;
+    }).trim() : "";
   return { sessionId: session.sessionId, sessionName: display || "Untitled session", createdAt: status.createdAt, report: status.report };
 }
 

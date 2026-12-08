@@ -35,7 +35,7 @@ function fixture(fetcher: PullRequestFetcher) {
   onTestFinished(() => rmSync(dir, { force: true, recursive: true }));
   const db = openDbAt(join(dir, "project.db"), "worktree");
   onTestFinished(() => db.close());
-  const store = openDecisionStore(db, "session");
+  const store = openDecisionStore(db, "session", { getSessionId: () => "session", getEntries: () => [] });
   let now = 0;
   const redraws: (string | null)[][] = [];
   const displayed = () => store.listPullRequests().map(pullRequestView);

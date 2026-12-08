@@ -1,5 +1,5 @@
 import { installFixtureWarningFooter, loggedWarnings } from '../__tests__/fixtures/warning-log.js';
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
@@ -36,7 +36,7 @@ function receipts(manager: SessionManager) {
 describe("decision delivery", () => {
   let cwd: string;
   const cleanup: (() => void | Promise<void>)[] = [];
-  const openDb = () => openDbAt(join(cwd, "project.db"), "worktree");
+  const openDb = (file = "project.db") => openDbAt(join(cwd, file), "worktree");
   const fromDisk = (manager: SessionManager) => SessionManager.open(manager.getSessionFile()!);
   function persisted() {
     const manager = SessionManager.create(cwd, join(cwd, "sessions"));
@@ -45,11 +45,11 @@ describe("decision delivery", () => {
     expect(manager.getSessionFile()).toBeTruthy();
     return manager;
   }
-  function wire(pi: ExtensionAPI, admitted = () => true) {
-    const sessions = registerDecisionSessions(pi, admitted, {
-      openStore(_cwd, sessionId) {
-        const db = openDb();
-        return { store: openDecisionStore(db, sessionId, () => 12345), close: () => db.close() };
+  function wire(pi: ExtensionAPI, dbFile?: string) {
+    const sessions = registerDecisionSessions(pi, () => true, {
+      openStore(_cwd, sessionId, history) {
+        const db = openDb(dbFile);
+        return { store: openDecisionStore(db, sessionId, history, () => 12345), close: () => db.close() };
       },
     }, () => delivery.wake());
     const delivery = installDecisionDelivery(pi, sessions.active);
@@ -96,7 +96,7 @@ describe("decision delivery", () => {
       session.dispose();
     });
   }
-  function controlled(manager: SessionManager, mode = "tui", persist = true, throws = false) {
+  function controlled(manager: SessionManager, mode = "tui", persist = true, throws = false, dbFile?: string) {
     const notices: string[] = [];
     const fixture = createHostSessionFixture({ cwd, sessionId: manager.getSessionId(), sessionManager: manager, hasUI: mode !== "print", notify: message => notices.push(message) });
     const ctx = { ...fixture.ctx, mode, ui: { ...fixture.ctx.ui, custom: async () => undefined } } as unknown as ExtensionContext;
@@ -104,12 +104,12 @@ describe("decision delivery", () => {
     fixture.setPersistMessages(persist);
     const send = fixture.pi.sendMessage;
     if (throws) fixture.pi.sendMessage = message => { send(message); throw new Error("fixture send fails"); };
-    const active = wire(fixture.pi as unknown as ExtensionAPI);
-    function emit(type: string, reason?: SessionStartEvent["reason"] | "quit") {
-      for (const handler of fixture.hooks.get(type) ?? []) handler({ type, reason }, ctx);
+    const active = wire(fixture.pi as unknown as ExtensionAPI, dbFile);
+    function emit(type: string, reason?: SessionStartEvent["reason"] | "quit", event?: Record<string, unknown>) {
+      return (fixture.hooks.get(type) ?? []).map(handler => handler({ type, reason, ...event }, ctx));
     }
-    cleanup.push(() => emit("session_shutdown", "quit"));
-    return { active, emit, sent: fixture.sent as Array<{ details: DecisionMessageDetails }>, notices, manager: ctx.sessionManager };
+    cleanup.push(() => { emit("session_shutdown", "quit"); });
+    return { active, emit, sent: fixture.sent as ReturnType<typeof makeDecisionMessage>[], notices, manager: ctx.sessionManager };
   }
   beforeEach(() => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "");
@@ -401,13 +401,144 @@ describe("decision delivery", () => {
     }
   });
 
+  it("sends a new answer once across a move, reopen and return", async () => {
+    const manager = persisted();
+    const home = controlled(manager);
+    home.emit("session_start", "startup");
+    home.active().store.post(fields);
+    home.active().submit(draft("D1"));
+    await nextTick();
+    home.emit("agent_settled");
+    expect(home.active().store.pendingAnswers()).toEqual([]);
+    home.emit("session_shutdown", "quit");
+
+    const movedFile = join(cwd, "moved.jsonl");
+    copyFileSync(manager.getSessionFile()!, movedFile);
+    const target = controlled(SessionManager.open(movedFile), "tui", true, false, "away.db");
+    target.emit("session_start", "resume");
+    expect(target.active().store.list()).toEqual([]);
+    const opened = target.active().store.post({ ...fields, title: "Compare latency" });
+    target.active().submit({ id: opened.id, revision: opened.revision, answer: { kind: "custom", text: "Measure writes first." } });
+    await nextTick();
+    expect(target.sent.map(message => message.details)).toEqual([expect.objectContaining({
+      id: "D2", answerSeq: 2, answer: { kind: "custom", text: "Measure writes first." },
+    })]);
+    // Close after Pi has saved the receipt but before SQLite acknowledges it.
+    expect(target.active().store.pendingAnswers()).toMatchObject([{ id: "D2", deliveredAt: null }]);
+    target.emit("session_shutdown", "quit");
+    const reopened = controlled(SessionManager.open(movedFile), "tui", true, false, "away.db");
+    reopened.emit("session_start", "resume");
+    await nextTick();
+    expect(reopened.active().store.pendingAnswers()).toEqual([]);
+    expect(reopened.sent).toEqual([]);
+    reopened.emit("session_shutdown", "quit");
+
+    // Return the physical transcript to the parked home. Pre-activation, D2
+    // exists only in that transcript and the away store, not in the home DB.
+    const returnedFile = join(cwd, "returned.jsonl");
+    copyFileSync(movedFile, returnedFile);
+    const returned = controlled(SessionManager.open(returnedFile));
+    returned.emit("session_start", "resume");
+    await nextTick();
+    expect(returned.sent).toEqual([]);
+    expect(returned.active().store.list()).toMatchObject([{ id: "D1", deliveredAt: 12345 }]);
+    const next = returned.active().store.post(fields);
+    returned.active().submit(draft(next.id));
+    await nextTick();
+    returned.emit("agent_settled");
+    expect(returned.sent.map(message => message.details)).toMatchObject([{ id: "D3", answerSeq: 3 }]);
+    expect(returned.active().store.pendingAnswers()).toEqual([]);
+    expect(receipts(SessionManager.open(returnedFile)).map(({ id, answerSeq }) => [id, answerSeq]))
+      .toEqual([["D1", 1], ["D2", 2], ["D3", 3]]);
+  });
+
+  it.each(["answer", "note", "title", "question", "duplicate"] as const)(
+    "holds a pre-P pending answer when its receipt differs in %s", async mismatch => {
+      const manager = persisted();
+      const db = openDb();
+      try {
+        const store = openDecisionStore(db, manager.getSessionId(), manager);
+        // Commit rows before appending the conflicting old history. This
+        // models pre-P reuse without bypassing validation or forging a row.
+        store.post(fields);
+        const first = store.answer(draft("D1"));
+        store.post(fields);
+        const second = store.answer(draft("D2"));
+        store.post(fields);
+        store.answer(draft("D3"));
+        const original = makeDecisionMessage(first);
+        if (mismatch === "duplicate") {
+          manager.appendCustomMessageEntry(original.customType, original.content, original.display, original.details);
+        }
+        const foreign = makeDecisionMessage({ ...first, ...(
+          mismatch === "note" ? { note: "Check the write count." } :
+          mismatch === "title" ? { title: "Compare latency" } :
+          mismatch === "question" ? { question: "Which write path?" } :
+          // Same rendered answer as D1, but a different saved answer kind.
+          mismatch === "answer" ? { answer: { kind: "custom", text: "Write-through" } } :
+          { answer: { kind: "options", labels: ["No cache"] } }
+        ) });
+        const fork = manager.getLeafId()!;
+        manager.appendCustomMessageEntry(foreign.customType, foreign.content, foreign.display, foreign.details);
+        manager.branch(fork);
+        const valid = makeDecisionMessage(second);
+        manager.appendCustomMessageEntry(valid.customType, valid.content, valid.display, valid.details);
+      } finally { db.close(); }
+
+      for (const reason of ["reload", "resume"] as const) {
+        const live = controlled(fromDisk(manager));
+        live.emit("session_start", reason);
+        live.emit("agent_settled");
+        await nextTick();
+        expect(live.sent).toEqual([]);
+        expect(live.active().store.pendingAnswers()).toMatchObject([
+          { id: "D1", answerSeq: 1, deliveredAt: null, answer: { kind: "options", labels: ["Write-through"] } },
+          { id: "D3", deliveredAt: null },
+        ]);
+        expect(live.active().store.list()[1]).toMatchObject({ id: "D2", deliveredAt: 12345 });
+        const warnings = loggedWarnings(manager.getSessionId(), "decisions");
+        expect(warnings).toContainEqual(expect.stringMatching(/D1.*receipt.*conflict/i));
+        const warning = warnings.find(message => /D1.*receipt.*conflict/i.test(message));
+        expect(warning).toMatch(/keep.*history/i);
+        expect(warning).not.toContain("/doctor");
+        live.emit("session_shutdown", "quit");
+      }
+      expect(receipts(fromDisk(manager)).map(row => row.id)).toEqual(mismatch === "duplicate" ? ["D1", "D1", "D2"] : ["D1", "D2"]);
+    },
+  );
+
+  it.each(["conflict", "unreadable", "matching"] as const)("rechecks %s history before retrying an interrupted send", async mode => {
+    const manager = persisted();
+    const live = controlled(manager, "tui", false);
+    let unreadableId: string | undefined;
+    if (mode === "unreadable") Object.assign(live.manager, windowedHistory(() => manager.getEntries(), () => manager.getLeafId(), {
+      readBody(row) { if (row.id === unreadableId) throw Error("Fixture receipt unreadable"); },
+    }));
+    live.emit("session_start", "startup");
+    live.active().store.post(fields);
+    const saved = live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent).toHaveLength(1);
+    live.emit("before_agent_start", undefined, { messageType: "custom", message: live.sent[0] });
+    live.emit("agent_settled"); // The first attempt did not append a receipt.
+
+    const evidence = makeDecisionMessage(mode === "conflict" ? { ...saved, note: "Different answer note." } : saved);
+    unreadableId = manager.appendCustomMessageEntry(evidence.customType, evidence.content, evidence.display, evidence.details);
+    expect(live.emit("before_agent_start", undefined, { messageType: "user" })).toEqual([undefined]);
+    expect(live.active().store.pendingAnswers().map(row => row.id)).toEqual(mode === "matching" ? [] : ["D1"]);
+    if (mode !== "matching") expect(loggedWarnings(manager.getSessionId(), "decisions")).toContainEqual(expect.stringMatching(
+      mode === "conflict" ? /D1.*receipt.*conflict/i : /Could not read saved decision answers/,
+    ));
+    expect(receipts(fromDisk(manager))).toHaveLength(1);
+  });
+
   it.each(["stock", "windowed", "unreadable"])("does not redeliver an off-branch answer (%s)", async mode => {
     const manager = persisted();
     const fork = manager.getLeafId()!;
     const db = openDb();
     let saved: ReturnType<ReturnType<typeof openDecisionStore>["answer"]>;
     try {
-      const store = openDecisionStore(db, manager.getSessionId());
+      const store = openDecisionStore(db, manager.getSessionId(), manager);
       store.post(fields);
       saved = store.answer(draft("D1"));
     } finally { db.close(); }
@@ -427,14 +558,21 @@ describe("decision delivery", () => {
     expect(live.active().store.pendingAnswers().map(row => row.id)).toEqual(mode === "unreadable" ? ["D1"] : []);
     expect(full).toHaveBeenCalledTimes(mode === "stock" ? 1 : 0);
     if (mode !== "stock") expect(body.mock.calls.map(([row]) => row.id)).toEqual([receipt]);
-    if (mode === "unreadable") expect(loggedWarnings(manager.getSessionId(), "decisions")).toEqual([expect.stringMatching(/Could not read saved decision answers/)]);
+    if (mode === "unreadable") {
+      const warnings = loggedWarnings(manager.getSessionId(), "decisions");
+      expect(warnings).toEqual([expect.stringMatching(/Could not read saved decision answers/)]);
+      expect(warnings[0]).toMatch(/can't read.*earlier history/i);
+      expect(warnings[0]).toMatch(/decisions.*hold.*protect.*numbers/i);
+      expect(warnings[0]).toMatch(/reopen.*session/i);
+      expect(warnings[0]).not.toContain("/doctor");
+    }
   });
 
   it("does not send a pending answer in an RPC activation with dialog UI", async () => {
     const manager = persisted();
     const db = openDb();
     try {
-      const store = openDecisionStore(db, manager.getSessionId());
+      const store = openDecisionStore(db, manager.getSessionId(), manager);
       store.post(fields);
       store.answer(draft("D1"));
     } finally { db.close(); }

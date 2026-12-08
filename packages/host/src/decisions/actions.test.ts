@@ -11,7 +11,7 @@ import { createHostSessionFixture, hostUnitPorts } from "../__tests__/fixtures/p
 import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
 import { renderSpiderResult } from "../render-result";
 import { executeDecisionAction } from "./actions";
-import { openDecisionStore } from "./store";
+import { openDecisionStore, type DecisionReceiptHistory } from "./store";
 
 const options = [
   { label: "Write-through", effect: "Update the cache on each write." },
@@ -49,12 +49,16 @@ describe("registered decision actions", () => {
       ui: { ...fixture.ctx.ui, custom: async () => undefined,
       theme: accentFixtureTheme(), setTheme: () => ({ success: true }), setWidget() {}, setFooter() {}, getEditorText: () => "" } };
     let tool!: Tool;
+    const commands = new Map<string, () => unknown>();
+    fixture.pi.registerCommand = ((name: string, definition: { handler(args: string, context: unknown): unknown }) => {
+      commands.set(name, () => definition.handler("", ctx));
+    }) as unknown as typeof fixture.pi.registerCommand;
     fixture.pi.registerTool = ((definition: Tool & { name: string }) => {
       if (definition.name === "spider") tool = definition;
     }) as typeof fixture.pi.registerTool;
-    const openStore = vi.fn((_cwd: string, sessionId: string) => {
+    const openStore = vi.fn((_cwd: string, sessionId: string, history: DecisionReceiptHistory) => {
       const db = openDbAt(projectDbPath(), "worktree");
-      return { store: openDecisionStore(db, sessionId), close: () => db.close() };
+      return { store: openDecisionStore(db, sessionId, history), close: () => db.close() };
     });
     spiderExtension(fixture.pi as never, answerController ? { ...hostUnitPorts, decisions: { openStore, canPost: () => canPost } } : hostUnitPorts);
     const emit = async (type: string, reason: string) => {
@@ -62,14 +66,14 @@ describe("registered decision actions", () => {
     };
     shutdown.push(() => emit("session_shutdown", "quit"));
     return {
-      tool, openStore, ctx, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
+      tool, commands, openStore, ctx, manager, id: manager.getSessionId(), start: () => emit("session_start", "startup"),
       run: (args: Record<string, unknown>, context: unknown = ctx) => tool.execute("decision-call", args, undefined, undefined, context),
     };
   }
-  function openProjectStore(id: string) {
+  function openProjectStore(manager: SessionManager) {
     const db = openDbAt(projectDbPath(), "worktree");
     handles.push(db);
-    return openDecisionStore(db, id);
+    return openDecisionStore(db, manager.getSessionId(), manager);
   }
   beforeEach(() => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "");
@@ -110,7 +114,7 @@ describe("registered decision actions", () => {
     expect(listed.details).toMatchObject({ open: [{ id: "D1", why: validWhy, options }], closed: [] });
     expect(text(listed)).toContain(validWhy);
     expect((await h.run({ ...update, question: "Use a cache?" })).details).toMatchObject({ id: "D1", state: "open" });
-    openProjectStore(h.id).answer({ id: "D1", revision: 2, answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh." });
+    openProjectStore(h.manager).answer({ id: "D1", revision: 2, answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh." });
     expect((await h.run(list)).details).toEqual({ open: [], closed: [{ id: "D1", title: "Cache strategy", state: "answered", answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh." }] });
     expect((await h.run(post)).details).toMatchObject({ id: "D2" });
     expect((await h.run({ ...withdraw, id: "D2" })).details).toEqual({ id: "D2", state: "withdrawn" });
@@ -122,6 +126,18 @@ describe("registered decision actions", () => {
     const viewed = await h.run(view);
     expect(text(viewed)).toContain("Measure writes");
     expect(plain(h.tool.renderResult(viewed, { expanded: true }, theme, { args: view }).render(90))).toContain("Cache planning");
+  });
+
+  it("posts above the moved transcript's receipt and the current store maximum", async () => {
+    const h = mounted();
+    h.manager.appendCustomMessageEntry("spider.decision", "Earlier answer", true, {
+      sessionId: h.id, id: "D8", answerSeq: 4, title: "Earlier decision",
+      answer: { kind: "custom", text: "Use another strategy." },
+    });
+    await h.start();
+    expect((await h.run(list)).details).toEqual({ open: [], closed: [] });
+    expect((await h.run(post)).details).toMatchObject({ id: "D9" });
+    expect((await h.run(post)).details).toMatchObject({ id: "D10" });
   });
 
   it("renders status set and view at the detail column and wraps expanded bullets under their text", async () => {
@@ -189,7 +205,7 @@ describe("registered decision actions", () => {
     const refused = await h.run(post);
     expect(refused.isError).toBe(true);
     expect(text(refused)).toMatch(/nobody can answer.*final reply/i);
-    expect(openProjectStore(h.id).list()).toEqual([]);
+    expect(openProjectStore(h.manager).list()).toEqual([]);
   });
 
   it("explains when a TUI has no ready decision answer controller", async () => {
@@ -198,7 +214,7 @@ describe("registered decision actions", () => {
     const refused = text(await h.run(post));
     expect(refused).toMatch(/decisions are not available yet.*final reply/i);
     expect(refused).not.toContain("Nobody can answer");
-    expect(openProjectStore(h.id).list()).toEqual([]);
+    expect(openProjectStore(h.manager).list()).toEqual([]);
   });
 
   it.each(["rpc", "print"])("keeps posting refused and still saves and reads status in a production %s activation", async mode => {
@@ -218,7 +234,7 @@ describe("registered decision actions", () => {
     expect(refused.isError).toBe(true);
     expect(refused.details).toMatchObject({ field: "decisions" });
     expect(text(refused)).toMatch(/8 open.*withdraw.*wait/i);
-    expect(openProjectStore(h.id).list()).toHaveLength(8);
+    expect(openProjectStore(h.manager).list()).toHaveLength(8);
   });
 
   it("treats nullish scope placeholders as absent", async () => {
@@ -237,17 +253,17 @@ describe("registered decision actions", () => {
       .toMatchObject({ id: "D1" });
     expect((await h.run({ ...update, recommended: { label: "Write-through", reason: "Fresher counts." } })).isError).toBe(false);
     expect((await h.run({ ...update, title: null, options: undefined, recommended: null })).isError).toBe(false);
-    const [row] = openProjectStore(h.id).list();
+    const [row] = openProjectStore(h.manager).list();
     expect(row).toMatchObject({ title: post.title, options, multiSelect: false, waiting: false, revision: 3 });
     expect(row.recommended).toBeUndefined();
     expect((await h.run({ ...status, risks: null })).details).toMatchObject({ version: 1 });
-    expect(openProjectStore(h.id).viewStatus()?.report).not.toHaveProperty("risks");
+    expect(openProjectStore(h.manager).viewStatus()?.report).not.toHaveProperty("risks");
   });
 
   it("refuses invalid fields before saving", async () => {
     const h = mounted();
     await h.start();
-    const store = openProjectStore(h.id);
+    const store = openProjectStore(h.manager);
     await h.run(post);
     await h.run(post);
     await h.run({ ...withdraw, id: "D2" });
@@ -293,6 +309,56 @@ describe("registered decision actions", () => {
     expect((await h.run({ ...status, risks: [] })).isError).toBe(false);
   });
 
+  it("holds both tool posts and pane answers with actionable unreadable-history advice", async () => {
+    const h = mounted();
+    await h.start();
+    expect((await h.run(post)).details).toMatchObject({ id: "D1" });
+    type Pane = { render(width: number): string[]; handleInput(data: string): void };
+    const view: { overlay?: Pane } = {};
+    const custom = (factory: (tui: unknown, theme: unknown, keys: unknown, done: () => void) => unknown) => new Promise<void>(resolve => {
+      view.overlay = factory({ terminal: { rows: 38 }, requestRender() {} }, accentFixtureTheme(), {}, resolve) as Pane;
+    });
+    h.ctx.ui.custom = custom as unknown as typeof h.ctx.ui.custom;
+    h.commands.get("decisions")!();
+    const overlay = view.overlay;
+    if (!overlay) throw new Error("Decision pane did not open");
+    const unreadable = vi.spyOn(h.ctx.sessionManager, "getEntries").mockImplementation(() => { throw new Error("Fixture history unavailable"); });
+    try {
+      overlay.handleInput("1");
+      overlay.handleInput("\r");
+      const pane = plain(overlay.render(120));
+      const refused = await h.run(post);
+      expect(refused.isError).toBe(true);
+      for (const message of [pane, text(refused)]) {
+        expect(message).toMatch(/can't read[\s\S]*earlier history/i);
+        expect(message).toMatch(/decisions[\s\S]*hold[\s\S]*protect[\s\S]*numbers/i);
+        expect(message).toMatch(/reopen[\s\S]*session/i);
+        expect(message).not.toContain("/doctor");
+      }
+      expect(openProjectStore(h.manager).list()).toMatchObject([{ id: "D1", state: "open" }]);
+    } finally { unreadable.mockRestore(); overlay.handleInput("\x1b"); }
+  });
+
+  it("returns input errors for oversized and hidden-format tool writes", async () => {
+    const h = mounted();
+    await h.start();
+    const over = `${"é".repeat(4096)}x`;
+    for (const [args, field] of [
+      [{ ...post, why: over }, "why"],
+      [{ ...post, title: "Cache\u202estrategy" }, "title"],
+      [{ ...post, options: [{ ...options[0], label: "Write\u200bthrough" }, options[1]] }, "options[0].label"],
+      [{ ...status, headline: "Cache\u2066planning" }, "headline"],
+      [{ ...status, now: ["Measure\u2060writes"] }, "now[0]"],
+    ] as const) {
+      const refused = await h.run(args);
+      expect(refused.isError, field).toBe(true);
+      expect(refused.details).toMatchObject({ field });
+    }
+    const store = openProjectStore(h.manager);
+    expect(store.list()).toEqual([]);
+    expect(store.viewStatus()).toBeNull();
+  });
+
   it("does not give database advice for an unexpected action error", async () => {
     const h = mounted("print", false);
     expect((await h.run(status)).details).toMatchObject({ version: 1 });
@@ -319,7 +385,7 @@ describe("registered decision actions", () => {
     const db = openDbAt(projectDbPath(), "worktree");
     try {
       db.exec("DROP TABLE status_reports");
-      const access = { store: openDecisionStore(db, "sqlite-error"), canPost: false, onChange: () => {} };
+      const access = { store: openDecisionStore(db, "sqlite-error", { getSessionId: () => "sqlite-error", getEntries: () => [] }), canPost: false, onChange: () => {} };
       expect(executeDecisionAction({ action: "status", op: "view" }, access)).toEqual({ error: "Session database unavailable. Run /doctor." });
     } finally { db.close(); }
   });
@@ -333,7 +399,7 @@ describe("registered decision actions", () => {
     const global = openGlobal();
     try { bindSession(global, h.id, bound); } finally { global.close(); }
     expect((await h.run(status)).details).toMatchObject({ version: 1 });
-    expect(openProjectStore(h.id).viewStatus()?.report.headline).toBe(status.headline);
+    expect(openProjectStore(h.manager).viewStatus()?.report.headline).toBe(status.headline);
     expect(existsSync(join(bound, ".spider", "project.db"))).toBe(false);
     const db = openDbAt(projectDbPath(), "worktree");
     try { db.exec("UPDATE status_reports SET report_json = 'not-json'"); } finally { db.close(); }

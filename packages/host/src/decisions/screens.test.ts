@@ -457,7 +457,7 @@ it("shows only the current session's report and age when a peer in the project h
   const peerHeadline = "The peer's tests are ready.";
   try {
     now.mockReturnValue(3_600_000 + 30 * 60_000);
-    openDecisionStore(db, "peer-id").setStatus({ ...report, headline: peerHeadline });
+    openDecisionStore(db, "peer-id", { getSessionId: () => "peer-id", getEntries: () => [] }).setStatus({ ...report, headline: peerHeadline });
   } finally { db.close(); }
   now.mockReturnValue(3_600_000 + 35 * 60_000);
   await app.stop("reload");
@@ -498,7 +498,7 @@ it("does not show a status link or overlay report when only a peer has posted", 
   const app = await mount();
   const db = openProject(resolveProject(app.cwd, { explicitCwd: true }).projectKey);
   try {
-    const peer = openDecisionStore(db, "peer-id");
+    const peer = openDecisionStore(db, "peer-id", { getSessionId: () => "peer-id", getEntries: () => [] });
     const first = "Peer report arrived while this session was idle.";
     peer.setStatus({ ...report, headline: first });
     vi.advanceTimersByTime(60_000);

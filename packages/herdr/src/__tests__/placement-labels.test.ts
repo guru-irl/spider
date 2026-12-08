@@ -78,7 +78,7 @@ it.each([
   ['the remaining allowance', 300, 300],
 ])('aborts an uncooperative lookup at %s and continues only once', async (_name, allowance, deadline) => {
   vi.useFakeTimers();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   let signal: AbortSignal | undefined;
   let answer!: (labels: Record<string, string>) => void;
   const launches: Record<string, string>[] = [];
@@ -100,7 +100,7 @@ it.each([
 
 it('ignores a placement returned synchronously when the deadline aborts the lookup', async () => {
   vi.useFakeTimers();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   const pending = carryPlacement((_session, { signal }) => new Promise(resolve => {
     signal.addEventListener('abort', () => resolve(placed('late-space', 'late-tab', 'park')));
   }), 'session-1', 300);

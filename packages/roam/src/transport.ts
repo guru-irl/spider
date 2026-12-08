@@ -13,6 +13,7 @@ import { getProvisionRemoteScript, isProvisionAction, isProvisionCause, isProvis
 import { validIntercomReadiness } from './intercom-readiness';
 import { isCorePinStatus } from './enrollment';
 import { isPiUsage, releaseReason, releaseValue } from './release-receipt';
+import { parsePaneRegistrySwitchReceipt } from '../../../scripts/intercom-switchover.mjs';
 import { isMachineId } from './machine-id';
 import { normalizeConfiguredClis, normalizeCoreUnit, parseBootstrapInventory, sanitizeBootstrapError } from './bootstrap-reply';
 import type { BootstrapPeer, CallOptions, Journal, Peer, Transport } from './contracts';
@@ -547,7 +548,10 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
             !('changed' in value) || !isPermissionTighteningCount(value.changed)) throw new HerdrError('invalid-provision-reply', 'Invalid permission summary');
       } else if (request.action === 'switchover') {
         const value = object(reply.value);
-        if (Object.keys(value).length !== 1 || !['applied', 'already', 'migration-pending'].includes(String(value.status))) {
+        const release = posix.resolve(posix.dirname(request.cli), '..', '..');
+        if (Object.keys(value).length !== 2 || !Object.hasOwn(value, 'status') || !Object.hasOwn(value, 'registry') ||
+            typeof value.status !== 'string' || !['applied', 'already', 'migration-pending'].includes(value.status) ||
+            !parsePaneRegistrySwitchReceipt(value.registry, request.globalRoot, release)) {
           throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
         }
       } else if (request.action === 'verify') {

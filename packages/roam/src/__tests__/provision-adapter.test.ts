@@ -1382,7 +1382,7 @@ it("blocks another operation while a prior background release is unresolved", as
 
 // This scenario needs the files npm installs, not npm or Pi startup. The real
 // release worker still checks the staged bytes, installs, and seals its receipt.
-function replyToInstallCommands(f: ReturnType<typeof fixture>, { interrupted = false, switchable = false } = {}): string {
+function replyToInstallCommands(f: ReturnType<typeof fixture>, { interrupted = false, switchable = false, fails = false } = {}): string {
   const log = join(f.root, "npm-calls");
   const scripts = switchable ? fixtureSwitchScripts(f.releaseRoot) : {};
   f.launchState.workerPrelude = `import { EventEmitter as InstallChild } from 'node:events';
@@ -1400,6 +1400,7 @@ import { dirname as installDir, join as installPath } from 'node:path';
       throw new Error('Unexpected release fixture command');
     }
     const global = args.includes('--global'), prefix = args[args.indexOf('--prefix') + 1];
+    if (!global && paFs.readdirSync(prefix).length !== 0) throw new Error('npm received a nonempty release prefix');
     const files = global ? [installPath(prefix, 'bin/pi')] : ${JSON.stringify([...RELEASE_ENTRIES, "dist/extension.js.ready"])}.map(entry =>
       installPath(prefix, 'node_modules/@guru-irl/spider', entry)).concat(${JSON.stringify(Object.keys(scripts).filter(name => name.endsWith('/intercom-switchover-real.mjs')))});
     for (const target of files) {
@@ -1414,7 +1415,11 @@ import { dirname as installDir, join as installPath } from 'node:path';
     const child = new InstallChild();
     child.stderr = new InstallChild();
     child.kill = () => false;
-    queueMicrotask(() => child.emit('close', 0, null));
+    queueMicrotask(() => {
+      const failed = !global && ${fails};
+      if (failed) child.stderr.emit('data', Buffer.from('npm error code E404\\n'));
+      child.emit('close', failed ? 1 : 0, null);
+    });
     return child;
   };
   paSync();
@@ -1442,6 +1447,31 @@ it("reuses a fully published release across operations without repeating either 
   await expect(second.switchover(f.peer, "op-2")).resolves.toMatchObject({ status: "migration-pending" });
   expect(JSON.parse(readFileSync(join(f.globalRoot, "roam", "active-release.json"), "utf8"))).toBe(f.releaseRoot);
   expect(snapshot()).toEqual(before);
+});
+
+it("can install and switch the same digest after npm fails in a fresh release directory", async () => {
+  const f = fixture(), log = replyToInstallCommands(f, { fails: true });
+  const releases = join(f.npmPrefix, "spider-releases");
+  const first = create!(f.options);
+  await expect(first.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
+  const receipt = join(f.globalRoot, "roam", "provision", "op-1", "release-receipt.json");
+  const failed = readFileSync(receipt, "utf8");
+  expect(JSON.parse(failed)).toMatchObject({ state: "failed", reason: "npm-install-failed", diagnostic: { step: "release", npmCode: "E404" } });
+  expect(readFileSync(log, "utf8")).toBe("release\n");
+
+  replyToInstallCommands(f, { switchable: true });
+  const next = create!({ ...f.options, operationId: "op-2" });
+  await expect(next.installRelease(f.peer, f.input)).resolves.toEqual({ pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor });
+  expect(readFileSync(log, "utf8")).toBe("release\nrelease\npi\n");
+  const archived = join(releases, ".failed");
+  const entries = readdirSync(archived);
+  expect(entries).toEqual([expect.stringMatching(new RegExp(`^${f.input.sha256}-[0-9a-f-]+$`))]);
+  const failedPrefix = join(archived, entries[0]);
+  expect(readFileSync(join(failedPrefix, "node_modules", "@guru-irl", "spider", "dist", "roam", "cli.mjs"), "utf8")).toBe("fixture");
+  expect(existsSync(join(failedPrefix, ".spider-published.json"))).toBe(false);
+  expect(readFileSync(receipt, "utf8")).toBe(failed);
+  await expect(next.switchover(f.peer, "op-2")).resolves.toEqual({ status: "migration-pending", registry: { disposition: "absent", before: null, after: null } });
+  expect(JSON.parse(readFileSync(join(f.globalRoot, "roam", "active-release.json"), "utf8"))).toBe(f.releaseRoot);
 });
 
 const fixtureProcfs = String.raw`{

@@ -8,6 +8,7 @@ import { parsePublicationFailure } from "./intercom-publication";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import type { LegacyUpgradeInventory } from "./legacy-upgrade";
 import { isMachineId } from "./machine-id";
+import { LEGACY_PAIR_SIDECAR_CHANGES, type LegacyPairFailureDetail } from "./provision-contracts";
 import { readLocalIdentity } from "./runtime";
 
 const LEGACY_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
@@ -20,11 +21,8 @@ export function openLegacyJournalSnapshot(root: string): Db | undefined {
 const MAX_EVIDENCE_ENTRIES = 1024;
 const MAX_MAILBOX_PROOF_BYTES = 1024;
 const MAX_DECODED_EVIDENCE_BYTES = 8 * 1024 * 1024;
-const SQLITE_SIDECARS = ["-wal", "-shm"] as const;
-const SQLITE_SUFFIXES = ["", ...SQLITE_SIDECARS, "-journal"] as const;
-const SIDECAR_LABEL = { journal: "journal.db", catalog: "spider.db", store: "linked-store" } as const;
-type InventoryDbRole = keyof typeof SIDECAR_LABEL;
-type InventorySidecarName = `${(typeof SIDECAR_LABEL)[InventoryDbRole]}${(typeof SQLITE_SIDECARS)[number]}`;
+const SQLITE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
+type InventoryDbRole = keyof typeof LEGACY_PAIR_SIDECAR_CHANGES;
 type OpenInventoryDb = (file: string) => DatabaseSync;
 type JournalProbeLimits = { operations: number; actions: number; decodedBytes: number; milliseconds: number };
 const JOURNAL_PROBE_LIMITS: JournalProbeLimits = { operations: 256, actions: 2048, decodedBytes: MAX_DECODED_EVIDENCE_BYTES, milliseconds: 1000 };
@@ -64,11 +62,13 @@ class EvidenceChanged extends Error {
   constructor() { super("Evidence changed during inspection"); }
 }
 
-class InventorySidecarsChanged extends Error {
-  readonly createdSidecars: readonly InventorySidecarName[];
-  constructor(role: InventoryDbRole, createdSidecars: readonly InventorySidecarName[]) {
-    super(`legacy-upgrade-unverified-${role === "journal" ? "journal" : "store"}-sidecar-changed-during-probe`);
-    this.createdSidecars = createdSidecars;
+const inventoryHoldStatus = (detail: LegacyPairFailureDetail) => `legacy-upgrade-unverified-${detail}` as const;
+
+class InventoryHold extends Error {
+  readonly status: ReturnType<typeof inventoryHoldStatus>;
+  constructor(detail: LegacyPairFailureDetail) {
+    super(detail);
+    this.status = inventoryHoldStatus(detail);
   }
 }
 
@@ -146,35 +146,36 @@ function readInventoryWal<T>(file: string, role: InventoryDbRole, open: OpenInve
   if (before.some(info => info && !privateSqliteFile(info)) || rollback || !main && (wal || shm)) throw new Error("Unsafe SQLite evidence");
   if (expected && (!main || String(main.dev) !== expected.dev || String(main.ino) !== expected.ino)) throw new EvidenceChanged();
   if (!main) return undefined;
-  if (role === "catalog" && before.some(stat => stat && stat.size > 268435456n))
-    throw new Error("legacy-upgrade-unverified-store-size-limit-256-mib");
   // Never open an idle WAL database. Its last holder may still exit after this
   // check, so recheck even if SQLite fails before it acquires a read lock.
-  if (!wal || !shm) throw new Error(`legacy-upgrade-unverified-${role === "journal" ? "journal" : "store"}-sidecars-absent`);
+  if (!wal || !shm) throw new InventoryHold(role === "journal" ? "journal-sidecars-absent" : "store-sidecars-absent");
   const parent = dirname(file), directory = lstatSync(parent, { bigint: true });
   if (!directory.isDirectory() || !owned(directory) || (directory.mode & 0o022n) !== 0n) throw new Error("Unsafe SQLite directory");
   const parentBinding = directoryIdentity(directory), files = before.map(sqliteFileBinding);
+  let openingStarted = false;
   const recheck = () => {
-    const after = SQLITE_SUFFIXES.map(suffix => statIfPresent(file + suffix));
-    const created: InventorySidecarName[] = [];
-    let changed = false;
-    for (const [index, suffix] of SQLITE_SIDECARS.entries()) {
-      const i = index + 1, old = before[i]!, next = after[i];
-      // An ordinary writer can extend either file on the same inode. Size is
-      // evidence of truncation or a new empty sidecar, not content stillness.
-      if (next && sqliteFileBinding(next) === files[i] && next.size >= old.size) continue;
-      changed = true;
-      if (next?.size === 0n && privateSqliteFile(next) && (next.dev !== old.dev || next.ino !== old.ino))
-        created.push(`${SIDECAR_LABEL[role]}${suffix}`);
+    const [nextMain, nextWal, nextShm, nextRollback] = SQLITE_SUFFIXES.map(suffix => statIfPresent(file + suffix));
+    // A writer can extend either file on the same inode. Only a smaller size
+    // indicates a truncation. Do not use WAL or SHM timestamps for stability.
+    if (!nextWal || !nextShm || sqliteFileBinding(nextWal) !== files[1] || sqliteFileBinding(nextShm) !== files[2] ||
+        nextWal.size < wal.size || nextShm.size < shm.size) {
+      const replacedOrEmptied = (old: BigIntStats, next: BigIntStats | null, possiblyReused = false) =>
+        next?.size === 0n && privateSqliteFile(next) && (next.dev !== old.dev || next.ino !== old.ino || old.size !== 0n || possiblyReused);
+      // SQLite can recreate an empty WAL under the old inode number, but this
+      // read-only SHM connection cannot recreate a lost SHM. Name the empty
+      // WAL seen after the loss rather than claiming which process made it.
+      const emptyWal = replacedOrEmptied(wal, nextWal, openingStarted && !nextShm);
+      const emptyShm = replacedOrEmptied(shm, nextShm);
+      throw new InventoryHold(LEGACY_PAIR_SIDECAR_CHANGES[role][emptyWal ? (emptyShm ? "both" : "wal") : (emptyShm ? "shm" : "none")]);
     }
-    if (changed) throw new InventorySidecarsChanged(role, created);
     const current = lstatSync(parent, { bigint: true });
-    if (sqliteFileBinding(after[0]) !== files[0] || after[3] || current.mode !== directory.mode ||
+    if (sqliteFileBinding(nextMain) !== files[0] || nextRollback || current.mode !== directory.mode ||
         directoryIdentity(current) !== parentBinding || realpathSync(parent) !== parent) throw new EvidenceChanged();
   };
   return withPinnedLegacyDirectory(parent, directory, () => {
     recheck();
     try {
+      openingStarted = true;
       const db = open(file);
       try {
         if (db.location() !== file) throw new EvidenceChanged();
@@ -266,7 +267,10 @@ class MarkerObservation {
         typeof proof.messageId !== "string" || proof.messageId.length === 0 || proof.messageId.length > 256) return false;
     if (snapshot.verdictOnly) {
       const size = snapshot.db.prepare(`SELECT ${textBytesSql([...mirrorText, "created_at"])} AS bytes FROM message_mirror WHERE id=?`).get(id) as { bytes: number } | undefined;
-      if (!size) return false; // A detached receipt cannot prove its row digest.
+      // Local sends can leave a receipt after their mirror row is removed.
+      // Match the local inventory: validate the receipt, but exclude it from
+      // the legacy projection when there is no row to compare.
+      if (!size) return true;
       if (!Number.isSafeInteger(size.bytes) || size.bytes < 0) throw new Error("Invalid mailbox proof size");
       this.mailboxBytes += size.bytes + bytes.length;
       if (this.mailboxBytes > MAX_DECODED_EVIDENCE_BYTES) throw new Error("Mailbox evidence byte limit");

@@ -25,15 +25,31 @@ export type RoamingInventory =
   | { rootExists: true; rootSafe: false; identityExists: true | null; machineId: null }
   | { rootExists: true; rootSafe: true; identityExists: false; machineId: null }
   | { rootExists: true; rootSafe: true; identityExists: true; machineId: Peer["machineId"] | null };
-export const LEGACY_PAIR_INVENTORY_FAILURES = {
-  "legacy-upgrade-unverified-journal-sidecars-absent": "legacy-pair-unverified-journal-sidecars-absent",
-  "legacy-upgrade-unverified-journal-sidecar-changed-during-probe": "legacy-pair-unverified-journal-sidecar-changed-during-probe",
-  "legacy-upgrade-unverified-store-sidecars-absent": "legacy-pair-unverified-store-sidecars-absent",
-  "legacy-upgrade-unverified-store-sidecar-changed-during-probe": "legacy-pair-unverified-store-sidecar-changed-during-probe",
-  "legacy-upgrade-unverified-store-size-limit-256-mib": "legacy-pair-unverified-store-size-limit-256-mib",
-  "legacy-upgrade-unverified-catalog-entry-limit-1024": "legacy-pair-unverified-catalog-entry-limit-1024",
-  "legacy-upgrade-unverified-mapped-repository-unavailable": "legacy-pair-unverified-mapped-repository-unavailable",
+function sidecarChangeDetails<Area extends "journal" | "store", Label extends string>(area: Area, label: Label) {
+  const detail = `${area}-sidecar-changed-during-probe` as const;
+  return { none: detail, wal: `${detail} (empty: ${label}-wal)`, shm: `${detail} (empty: ${label}-shm)`,
+    both: `${detail} (empty: ${label}-wal, ${label}-shm)` } as const;
+}
+// The exact v1 envelope carries a single allowlisted value. Even the names of
+// empty sidecars are fixed labels, never derived from the remote path.
+export const LEGACY_PAIR_SIDECAR_CHANGES = {
+  journal: sidecarChangeDetails("journal", "journal.db"),
+  catalog: sidecarChangeDetails("store", "spider.db"),
+  store: sidecarChangeDetails("store", "linked-store"),
 } as const;
+const legacyPairFailureDetails = [
+  "journal-proof", "journal-changed-during-probe", "journal-sidecars-absent",
+  "catalog-store-identity", "catalog-store-changed-during-probe", "store-sidecars-absent",
+  "artifact-proof", "artifacts-changed-during-probe",
+  "catalog-entry-limit-1024", "mapped-repository-unavailable",
+  "store-size-limit-256-mib", // Read the old refusal without enforcing the old copy cap.
+  ...Object.values(LEGACY_PAIR_SIDECAR_CHANGES).flatMap(changes => Object.values(changes)),
+] as const;
+export type LegacyPairFailureDetail = typeof legacyPairFailureDetails[number];
+export const LEGACY_PAIR_INVENTORY_FAILURES = Object.fromEntries(legacyPairFailureDetails.map(detail =>
+  [`legacy-upgrade-unverified-${detail}`, `legacy-pair-unverified-${detail}`])) as {
+  [Detail in LegacyPairFailureDetail as `legacy-upgrade-unverified-${Detail}`]: `legacy-pair-unverified-${Detail}`;
+};
 export type LegacyPairStatus = "legacy-upgrade-ready" | "legacy-upgrade-blocked" | "legacy-upgrade-unverified" | keyof typeof LEGACY_PAIR_INVENTORY_FAILURES;
 export interface Inventory {
   /** Present when provisioning requests the destination's read-only pair inventory. */

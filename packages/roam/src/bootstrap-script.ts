@@ -8,7 +8,7 @@ import localIdentitySource from "./local-identity.ts?raw";
 import configSource from "./config.ts?raw";
 import machineIdSource from "./machine-id.ts?raw";
 import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";
-import { LEGACY_PAIR_INVENTORY_FAILURES } from "./provision-contracts";
+import { LEGACY_PAIR_SIDECAR_CHANGES } from "./provision-contracts";
 import { selectedRemoteSource } from "./selected-remote-source";
 
 export const BOOTSTRAP_HOME_SCRIPT = `process.stdout.write(JSON.stringify(require("node:fs").realpathSync(require("node:os").homedir())));`;
@@ -64,6 +64,7 @@ function readLocalIdentity(root: string): RoamConfig {
 ${helperErrorSource}
 ${causeCodeSource.slice(causeStart, causeEnd)}
 ${publicationSource.slice(publicationStart, publicationEnd)}
+const LEGACY_PAIR_SIDECAR_CHANGES = ${JSON.stringify(LEGACY_PAIR_SIDECAR_CHANGES)};
 ${pairUpgradeSource.slice(pairStart, pairSnapshotStart)}${pairUpgradeSource.slice(pairSnapshotEnd)}
 function openInventoryDb(file) {
   assertTestFixturePath(file, "legacy inventory proof");
@@ -80,7 +81,7 @@ function readCatalogProjection(db, file) {
   let remaining = MAX_DECODED_EVIDENCE_BYTES;
   function bounded(columns, from, ...args) {
     const sizes = db.prepare("SELECT " + textBytesSql(columns) + " AS bytes " + from + " LIMIT ?").all(...args, MAX_EVIDENCE_ENTRIES + 1);
-    if (sizes.length > MAX_EVIDENCE_ENTRIES) throw new Error("legacy-upgrade-unverified-catalog-entry-limit-1024");
+    if (sizes.length > MAX_EVIDENCE_ENTRIES) throw new InventoryHold("catalog-entry-limit-1024");
     for (const { bytes } of sizes) {
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > remaining) throw new Error("Catalog evidence byte limit");
       remaining -= bytes;
@@ -150,27 +151,38 @@ function catalogRoutes(root) {
     if (project?.git_common_dir) { files.push(join(catalogPath(project.git_common_dir), "spider", "repo.db")); continue; }
     try {
       if (realpathSync(directory) !== directory || statIfPresent(join(directory, ".git"))) throw new Error();
-    } catch { throw new Error("legacy-upgrade-unverified-mapped-repository-unavailable"); }
+    } catch { throw new InventoryHold("mapped-repository-unavailable"); }
     files.push(join(directory, ".spider", "repo.db"));
   }
   files.push(...locators.values());
   return { files, projection: [catalog.binding, identity, projects, worktrees, repos, redirects, linked, stores.map(store => store.binding)], global,
     recheck: () => { for (const proof of [catalog, ...stores]) { checkTime(); proof.recheck(); } checkTime(); } };
 }
+function inventoryProof<T>(detail: LegacyPairFailureDetail, observe: () => T): T {
+  try { return observe(); }
+  catch (error) {
+    if (error instanceof InventoryHold) throw error;
+    throw new InventoryHold(detail);
+  }
+}
+const proofFingerprint = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 function inspectPairEvidence(root, home, journalLimits?) {
-  const observations = [inspectLegacyPairUpgrade(root, { home, skipGlobalLedger: true })];
-  const journal = inspectBootstrapLegacyPairJournal(root, openInventoryDb, journalLimits);
-  if (journal) observations.push(journal);
-  const catalog = catalogRoutes(root), parents = new Set([root]);
-  observations.push(catalog.global);
+  const marker = inspectLegacyPairUpgrade(root, { home, skipGlobalLedger: true });
+  const journal = inventoryProof("journal-proof", () => inspectBootstrapLegacyPairJournal(root, openInventoryDb, journalLimits));
+  const catalog = inventoryProof("catalog-store-identity", () => catalogRoutes(root)), parents = new Set([root]);
+  const artifacts = [marker, catalog.global];
   for (const file of [join(root, "roam", "stores", "replica.db"), ...catalog.files]) {
     const parent = dirname(file);
-    if (!parents.has(parent)) { parents.add(parent); observations.push(inspectLegacyPairRouteLedger(file)); }
+    if (!parents.has(parent)) { parents.add(parent); artifacts.push(inspectLegacyPairRouteLedger(file)); }
   }
-  catalog.recheck();
-  const status = observations.some(item => item.inventory.status === "legacy-upgrade-unverified") ? "legacy-upgrade-unverified" :
-    observations.some(item => item.inventory.status === "legacy-upgrade-blocked") ? "legacy-upgrade-blocked" : "legacy-upgrade-ready";
-  return { status, fingerprint: createHash("sha256").update(JSON.stringify([catalog.projection, observations])).digest("hex") };
+  inventoryProof("catalog-store-identity", catalog.recheck);
+  const journalStatus = journal?.inventory.status;
+  const status = journalStatus === "legacy-upgrade-unverified" ? inventoryHoldStatus("journal-proof") :
+    artifacts.some(item => item.inventory.status === "legacy-upgrade-unverified") ? inventoryHoldStatus("artifact-proof") :
+    journalStatus === "legacy-upgrade-blocked" || artifacts.some(item => item.inventory.status === "legacy-upgrade-blocked")
+      ? "legacy-upgrade-blocked" : "legacy-upgrade-ready";
+  return { status, journal: journal?.fingerprint ?? null, stores: proofFingerprint(catalog.projection),
+    artifacts: proofFingerprint(artifacts.map(item => item.fingerprint)) };
 }
 try {
   const request = readFileSync(0, "utf8");
@@ -182,18 +194,23 @@ try {
       !(input.globalRoot === input.home || input.globalRoot.startsWith(input.home + sep))) throw new Error("Invalid request");
   process.umask(0o077);
   const first = inspectPairEvidence(input.globalRoot, input.home);
-  const services = first.status === "legacy-upgrade-ready" ? inspectLegacyPairServices(args => spawnSync("systemctl", args,
-    { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] })) : first.status;
-  // Re-read the catalog and its linked bindings after the service calls, just
-  // before publishing a ready result. No external lookup follows this proof.
+  let value = first.status;
+  if (value === "legacy-upgrade-ready") {
+    const services = inspectLegacyPairServices(args => spawnSync("systemctl", args,
+      { encoding: "utf8", timeout: 5000, maxBuffer: 65536, stdio: ["ignore", "pipe", "pipe"] }));
+    value = services === "legacy-upgrade-unverified" ? inventoryHoldStatus("artifact-proof") : services;
+  }
+  // Re-read the same evidence after the service calls, just before publishing
+  // a ready result. No external lookup follows this proof.
   const second = inspectPairEvidence(input.globalRoot, input.home);
-  const value = first.fingerprint === second.fingerprint && first.status === second.status ? services : "legacy-upgrade-unverified";
+  if (first.journal !== second.journal) throw new InventoryHold("journal-changed-during-probe");
+  if (first.stores !== second.stores) throw new InventoryHold("catalog-store-changed-during-probe");
+  if (first.artifacts !== second.artifacts) throw new InventoryHold("artifacts-changed-during-probe");
+  if (first.status !== second.status) value = "legacy-upgrade-unverified";
   process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
 } catch (error) {
-  const reasons = ${JSON.stringify(Object.keys(LEGACY_PAIR_INVENTORY_FAILURES))};
-  const value = error instanceof Error && reasons.includes(error.message) ? error.message : "legacy-upgrade-unverified";
-  process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value,
-    ...(error instanceof InventorySidecarsChanged ? { createdSidecars: error.createdSidecars } : {}) }));
+  const value = error instanceof InventoryHold ? error.status : "legacy-upgrade-unverified";
+  process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
 }
 `;
 

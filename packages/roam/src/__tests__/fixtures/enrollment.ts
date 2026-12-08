@@ -194,7 +194,7 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
             ...(remote.piUsage ? { piUsage: remote.piUsage } : {}) };
         break;
       case "release-prepare": remote.prepared = true; value = true; break;
-      case "switchover": value = { status: "migration-pending" }; break;
+      case "switchover": value = { status: "migration-pending", registry: { disposition: "absent", before: null, after: null } }; break;
       case "verify":
         expect(request.inspectPairUnits).toBeUndefined();
         value = { piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true, bundledIntercom: true,

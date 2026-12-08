@@ -1,0 +1,1 @@
+{"runId":"fixture-run-a","cursor":"fixture-cursor-1","kind":"snapshot","data":{"run":{"id":"fixture-run-a","ownerSessionId":"fixture-owner","name":"Fixture alpha","status":"running","childMode":"rpc","canSteer":true,"startedAt":1000,"finishedAt":null,"viewer":null,"result":null},"view":{"protocol":2}}}

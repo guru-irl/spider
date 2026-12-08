@@ -204,7 +204,9 @@ async function removeProvisionSource(root: string, operationId: string): Promise
 const safe = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, "?");
 const legacyPairGuide = "docs/guide/roaming-upgrade.md#retire-old-pair-connections-before-choosing-the-release";
 function reportLegacyPairRefusal(reason: string, err: (text: string) => void): void {
-  err(`${reason}. Follow the retirement steps in ${legacyPairGuide}.\n`);
+  const guidance = reason === "legacy-pair-present" ? `Follow the retirement steps in ${legacyPairGuide}.` :
+    "No legacy pair was confirmed. Retry the upgrade.";
+  err(`${reason}. ${guidance}\n`);
 }
 function reportPermissionTightening(count: number | null, out: (text: string) => void): void {
   out(count === null ? "Installer permission tightenings: unavailable for this saved operation.\n"

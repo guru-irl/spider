@@ -43,8 +43,8 @@ if ([pairStart, pairSnapshotStart, pairSnapshotEnd, publicationStart, publicatio
 
 export const BOOTSTRAP_LEGACY_PAIR_SCRIPT: string = `
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readFileSync, readSync, realpathSync } from "node:fs";
-import { constants as osConstants, homedir } from "node:os";
+import { closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, realpathSync, rmSync, writeSync } from "node:fs";
+import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
@@ -66,11 +66,11 @@ ${causeCodeSource.slice(causeStart, causeEnd)}
 ${publicationSource.slice(publicationStart, publicationEnd)}
 const LEGACY_PAIR_SIDECAR_CHANGES = ${JSON.stringify(LEGACY_PAIR_SIDECAR_CHANGES)};
 ${pairUpgradeSource.slice(pairStart, pairSnapshotStart)}${pairUpgradeSource.slice(pairSnapshotEnd)}
-function openInventoryDb(file) {
-  assertTestFixturePath(file, "legacy inventory proof");
+function openInventoryDb(file, privateCopy) {
+  if (privateCopy) assertTestDbPath(file);
   const uri = pathToFileURL(file);
-  // SQLite still takes its WAL read locks. The POSIX VFS must not initialize SHM.
-  uri.searchParams.set("readonly_shm", "1");
+  // SQLite still takes its WAL read locks. Only a private copy may initialize SHM.
+  if (!privateCopy) uri.searchParams.set("readonly_shm", "1");
   return new DatabaseSync(uri, { readOnly: true, timeout: 0 });
 }
 function catalogPath(value) {

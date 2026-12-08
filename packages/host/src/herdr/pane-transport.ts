@@ -40,6 +40,7 @@ export function createPaneRemoteRequest(ports: {
         if (bytes.length > PANE_REPLY_LIMIT) throw new HerdrError('pane-reply-limit', 'Pane endpoint reply exceeded its bound');
         return parseRemotePaneReply(parseJson(bytes));
       };
+      // A source-side release change under the same paths is still refused: the bootstrap pins the digest on every call.
       const key = JSON.stringify([route.coreId, route.on, route.nodePath, route.globalRoot ?? null, buildDigest, 1]);
       let entry = handshakes.get(route.coreId);
       if (!entry || entry.key !== key) {

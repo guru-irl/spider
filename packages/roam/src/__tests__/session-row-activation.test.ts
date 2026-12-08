@@ -251,9 +251,7 @@ it.each([
   expect(f.calls()).toEqual([]);
 });
 
-function redigest(input: {
-  operation: { id: string; args: { requestDigest: string; request: object } };
-}) {
+function redigest<T extends { operation: { id: string; args: { requestDigest: string; request: object } } }>(input: T): T {
   const { requestDigest: _, ...body } = input.operation.args;
   const request = body.request as { frame?: unknown; inputDigest?: string };
   if (request.frame) request.inputDigest = sessionRowReleaseDigest("frame", request.frame);

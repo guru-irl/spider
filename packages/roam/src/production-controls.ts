@@ -162,7 +162,7 @@ function requireRelease(condition: unknown, reason: ActivationHold): asserts con
 const objectRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const fields = (value: unknown, names: readonly string[]): value is Record<string, unknown> => objectRecord(value) &&
   Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
-const bounded = (value: unknown): value is unknown[] => Array.isArray(value) && value.length <= MAX_RELEASE_WORK;
+const bounded = (value: unknown): value is readonly unknown[] => Array.isArray(value) && value.length <= MAX_RELEASE_WORK;
 const canon = sessionRowReleaseCanonicalJson;
 function sortedSet<T>(entries: readonly T[], reason: ActivationHold): T[] {
   requireRelease(bounded(entries), "limit-exceeded");

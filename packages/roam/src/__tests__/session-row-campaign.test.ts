@@ -13,12 +13,12 @@ import { seedSession } from "@spider/db-core/roam/seed";
 import type { ExportPolicy, RecordChange } from "@spider/db-core/roam/types";
 import { main } from "../cli";
 import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig, type SessionRowReleaseArgs,
-  type SessionRowReleaseHome, type SessionRowReleasePin, type SessionRowReleaseResult, type Transport } from "../contracts";
+  type SessionRowReleaseHome, type SessionRowReleasePin, type Transport } from "../contracts";
 import * as controls from "../production-controls";
 import type { SessionRowActivationPorts, SessionRowActivationControl, SessionRowApplyWork, SessionRowDecisionDivergence } from "../production-controls";
 import type { SessionRowFleetSource } from "../remote-observations";
 import { sessionRowReleaseDigest as digest, sessionRowReleaseHold } from "../session-row-activation";
-import * as stores from "../stores";
+import { prepareSessionRowStore } from "../stores";
 import { countFixtureRemovals, fixtureReceipt, fixtureReceiptSchema, fixtureStep, optionalIndex, proveFixtureUnprepared,
   runFixtureLayout } from "./fixtures/session-row-campaign-layout";
 import pinned from "./fixtures/session-row-release.json";
@@ -38,10 +38,7 @@ const archiveKey = `${awayHome.sessionId}/1`;
 const localKey = `${localHome.sessionId}/1`;
 const owners = new Map([[hubId, localHome], [boxId, awayHome]]);
 const policy: ExportPolicy = { encode: (_entity, body) => body };
-type PrepareInput = Omit<SessionRowReleaseArgs, "target" | "request"> & { target: SessionRowReleasePin;
-  request: Extract<SessionRowReleaseArgs["request"], { action: "prepare-store" }> };
-type CorePrepare = (db: Db, args: PrepareInput, guard: () => void, options: { lockBudgetMs: number }) => unknown;
-type PrepareLimits = { lockBudgetMs: number; ownerBusyWaitMs: number };
+type PrepareLimits = Parameters<typeof prepareSessionRowStore>[3];
 
 function fleet() {
   const build = { sha: "1".repeat(40), builtAt: "2026-12-01T00:00:00.000Z", version: "1.2.3" };
@@ -259,9 +256,6 @@ function fixture() {
       } else expect(saved).toMatchObject({ phase: request.phase === "admit" ? "verified" : "applying", releaseId: receivedId });
       const receipt = sql(pin, db => {
         if (request.action === "prepare-store" && request.phase === "admit") {
-          const { prepareSessionRowStore } = stores as typeof stores & { prepareSessionRowStore?: (
-            db: Db, args: PrepareInput, guard: () => void, limits: PrepareLimits, prepare: CorePrepare) => SessionRowReleaseResult };
-          if (!prepareSessionRowStore) stop();
           return prepareSessionRowStore(db, { ...input, request, target: pin }, effect.assertCurrent, prepareLimits,
             (db, args, guard, options) => {
               prepareBudgets.push(options.lockBudgetMs);
@@ -608,10 +602,6 @@ it("does not accept a requested deactivation as controller approval", async () =
   expect(f.removals()).toEqual([0, 0]);
 });
 
-function prepareInBackground(control: SessionRowActivationControl, pin: SessionRowReleasePin): Promise<unknown> | undefined {
-  return (control as SessionRowActivationControl & { prepareLinkedWorktree?: (pin: SessionRowReleasePin) => Promise<unknown> })
-    .prepareLinkedWorktree?.(pin);
-}
 const startupIndexNames = ["idx_roam_changes_startup_session", optionalIndex];
 function startupIndexes(f: Fixture, pin: SessionRowReleasePin) {
   return f.sql(pin, db => db.prepare("SELECT name,sql FROM sqlite_schema WHERE type='index' AND name IN (?,?) ORDER BY name")
@@ -624,7 +614,7 @@ it("prepares one newly linked worktree without seeding or rereading E and remove
   f.put(pin, "decisions", { body: "Stays local", delivery: "D1:1" }, "session-unhomed/1");
   expect(startupIndexes(f, pin)).toEqual([]);
   const before = f.sql(pin, db => db.prepare("SELECT capture_enabled,stream_id FROM roam_meta").get(), true);
-  const prepared = await prepareInBackground(control, pin);
+  const prepared = await control.prepareLinkedWorktree(pin);
   expect(prepared).toMatchObject({ status: "prepared", receiptDigest: expect.stringMatching(/^[0-9a-f]{64}$/) });
   expect(f.prepareBudgets).toEqual([2_999]);
   const indexes = startupIndexes(f, pin);
@@ -639,33 +629,33 @@ it("prepares one newly linked worktree without seeding or rereading E and remove
   }, true);
   expect(f.read(pin, "decisions", "session-unhomed/1")).toEqual({ body: "Stays local", delivery: "D1:1" });
   const saved = readFileSync(f.statePath, "utf8");
-  expect(await prepareInBackground(control, pin)).toEqual(prepared);
+  expect(await control.prepareLinkedWorktree(pin)).toEqual(prepared);
   expect(f.prepareBudgets).toEqual([2_999]);
   expect(readFileSync(f.statePath, "utf8")).toBe(saved);
   expect(await run(control, "--deactivate")).toEqual(deactivated(f));
   expect(f.sql(pin, countFixtureRemovals, true)).toBe(1);
   expect(f.sql(pin, sessionRowsActive, true)).toBe(false);
   expect(startupIndexes(f, pin)).toEqual(indexes);
-  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "release-hold" });
+  expect(await control.prepareLinkedWorktree(pin)).toEqual({ status: "held", reason: "release-hold" });
   expect(f.prepareBudgets).toEqual([2_999]);
 });
 
 it("does not schedule a layout before activation", async () => {
   const f = fixture(), control = (await f.restart())!, pin = f.future();
   const before = readdirSync(f.root);
-  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "release-hold" });
+  expect(await control.prepareLinkedWorktree(pin)).toEqual({ status: "held", reason: "release-hold" });
   expect(readdirSync(f.root)).toEqual(before);
   expect(startupIndexes(f, pin)).toEqual([]);
   expect(f.prepareBudgets).toEqual([]);
 });
 
-it.each(["offline consumer", "unlinked worktree", "changed instance"] as const)("leaves no layout or work intent for a %s", async issue => {
+it.each(["offline consumer", "unlinked worktree", "changed instance"] as const)("leaves no layout or work intent on %s", async issue => {
   const f = fixture(), control = await activate(f), pin = f.future();
   const state = readFileSync(f.statePath, "utf8");
   if (issue === "offline consumer") f.offline.add(uuid(8));
   if (issue === "unlinked worktree") f.futureLinks.delete(pin.storeKey);
   if (issue === "changed instance") f.futureLinks.set(pin.storeKey, { ...pin, instanceDigest: fact("new instance") });
-  expect(await prepareInBackground(control, pin)).toEqual({ status: "held",
+  expect(await control.prepareLinkedWorktree(pin)).toEqual({ status: "held",
     reason: issue === "offline consumer" ? "unsupported-consumer" : "store-changed" });
   expect(readFileSync(f.statePath, "utf8")).toBe(state);
   expect(startupIndexes(f, pin)).toEqual([]);
@@ -676,7 +666,7 @@ it("does not start B1 without a positive budget below the owner wait", async () 
   const f = fixture(), control = await activate(f), pin = f.future();
   f.prepareLimits.ownerBusyWaitMs = 1;
   const state = readFileSync(f.statePath, "utf8");
-  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "resource-hold" });
+  expect(await control.prepareLinkedWorktree(pin)).toEqual({ status: "held", reason: "resource-hold" });
   expect(readFileSync(f.statePath, "utf8")).toBe(state);
   expect(f.prepareBudgets).toEqual([]);
   expect(startupIndexes(f, pin)).toEqual([]);
@@ -687,7 +677,7 @@ it("does not start B1 without a positive budget below the owner wait", async () 
 
 it.each(startupIndexNames)("holds instead of recreating a missing prepared index %s", async name => {
   const f = fixture(), control = await activate(f), pin = f.future();
-  expect(await prepareInBackground(control, pin)).toMatchObject({ status: "prepared" });
+  expect(await control.prepareLinkedWorktree(pin)).toMatchObject({ status: "prepared" });
   f.sql(pin, db => db.exec(`DROP INDEX ${name}`));
   const restart = (await f.restart())!;
   expect(await run(restart, "--apply", f.activationDigest)).toMatchObject({ reply: { status: "held" } });
@@ -699,12 +689,12 @@ it.each(startupIndexNames)("holds instead of recreating a missing prepared index
 it("reopens a future layout receipt on restart instead of executing a lost prepare again", async () => {
   const f = fixture(), control = await activate(f), pin = f.future();
   f.loseAck("prepare-store", boxId);
-  expect(await prepareInBackground(control, pin)).toEqual({ status: "held", reason: "session-row-activation-reconcile" });
+  expect(await control.prepareLinkedWorktree(pin)).toEqual({ status: "held", reason: "session-row-activation-reconcile" });
   expect(f.sql(pin, sessionRowsActive, true)).toBe(true);
   expect(control.beginAffected()).toEqual(blocked);
   const restarted = (await f.restart())!;
   expect(await run(restarted, "--apply", f.activationDigest)).toMatchObject({ reply: { reason: "release-work-unsettled" } });
-  expect(await prepareInBackground(restarted, pin)).toMatchObject({ status: "prepared" });
+  expect(await restarted.prepareLinkedWorktree(pin)).toMatchObject({ status: "prepared" });
   expect(f.prepareBudgets).toEqual([2_999]);
   expect(restarted.beginAffected()).toEqual(blocked);
   expect(await run(restarted, "--apply", f.activationDigest)).toMatchObject({ reply: { status: "applied" } });
@@ -716,7 +706,7 @@ it("reopens a future layout receipt on restart instead of executing a lost prepa
 it("deactivation reconciles a future prepare whose commit was never acknowledged", async () => {
   const f = fixture(), control = await activate(f), pin = f.future();
   f.loseAck("prepare-store", boxId);
-  expect(await prepareInBackground(control, pin)).toMatchObject({ status: "held" });
+  expect(await control.prepareLinkedWorktree(pin)).toMatchObject({ status: "held" });
   expect(f.sql(pin, sessionRowsActive, true)).toBe(true);
   const restarted = (await f.restart())!;
   expect(await run(restarted, "--deactivate")).toEqual(deactivated(f));

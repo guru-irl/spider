@@ -111,7 +111,7 @@ export type SessionRowApplyWork = { target: SessionRowReleasePin; workId: string
 type ReleaseHistory = {
   completedScopes: readonly (Scope & { receiptSetDigest: Digest; verificationDigest: Digest })[];
   divergences: readonly SessionRowDecisionDivergence[]; archives: readonly ReleaseArchive[];
-  /** Complete enrolled layout and owner roster from the catalog and current homes. Keep the original work IDs across retries. */
+  /** Original enrolled layout and owner roster for this activation. Keep its scope and work IDs across retries. */
   work: readonly SessionRowApplyWork[];
   assertCurrent(): void;
 };
@@ -120,10 +120,14 @@ type ReleaseEffect = { fleet: SessionRowFleetProof; assertCurrent(): void };
 type ReadBack = { assertCurrent(): void };
 type StepReadBack = ReadBack & { receipt: SessionRowReleaseCommit };
 type DeactivationApproval = { releaseId: string; activationDigest: Digest };
-type DeactivationPorts = {
-  approval: DeactivationApproval;
+type UnpreparedProof = {
   /** Prove this prepare never committed on the current pin. Reject partial groups and wrong indexes without DDL or repair. */
   readUnprepared(prepare: SessionRowReleaseArgs, effect: ReleaseEffect): Promise<ReadBack>;
+};
+type DeactivationPorts = UnpreparedProof & { approval: DeactivationApproval };
+type LinkedPreparationPorts = UnpreparedProof & {
+  /** Read-only proof of the exact enrolled link, not a legacy mapping or a newly created store. */
+  readLinked(target: SessionRowReleasePin, effect: ReleaseEffect): Promise<ReadBack | null>;
 };
 export interface SessionRowActivationPorts {
   source: SessionRowFleetSource;
@@ -139,7 +143,8 @@ export interface SessionRowActivationPorts {
   /** Return only complete E read-backs (keys, FTS, around, order, delivery and PR membership as applicable). */
   readHistory(binding: ReleaseBinding & { activationDigest: Digest | null }, fleet: SessionRowFleetProof): Promise<ReleaseHistory | null>;
   deactivation?: DeactivationPorts;
-  /** Null must prove the exact step absent. An unknown outcome or stale layout is not absence. */
+  preparation?: LinkedPreparationPorts;
+  /** Read the exact step and current effect proof, including both index definitions for a layout. Null must prove absence. */
   readStep(args: SessionRowReleaseArgs, effect: ReleaseEffect): Promise<StepReadBack | null>;
   /** Pin the proved route and store. Pass assertCurrent into the synchronous catalog and owner guard. */
   execute(args: SessionRowReleaseArgs, effect: ReleaseEffect): Promise<SessionRowReleaseResult>;
@@ -151,8 +156,11 @@ export type SessionRowActivationResult = { code: 0; status: "planned"; planDiges
   | { code: 0; status: "restored" | "applied" | "deactivated"; activationDigest: Digest }
   | { code: 1 | 3; status: "held"; reason: ActivationHold; pending: readonly StoreRef[] };
 type ReleaseAdmission = { ok: false; reason: "release-hold" } | { ok: true; finish(): void };
+type LinkedPreparationResult = { status: "prepared"; receiptDigest: Digest } | { status: "held"; reason: ActivationHold };
 export interface SessionRowActivationControl {
   command(input: SessionRowActivationCommand): Promise<SessionRowActivationResult>;
+  /** One resident background slice. Never call this from a move or ordinary store open. */
+  prepareLinkedWorktree(target: SessionRowReleasePin): Promise<LinkedPreparationResult>;
   /** Call synchronously before admitting Move, force-home, conflicting Start/Stop or affected sync. */
   beginAffected(): ReleaseAdmission;
   /** Admit new optional seeds, including first-home seeds, only while active. Keep the admission until receipt or settlement. */
@@ -175,6 +183,7 @@ const fields = (value: unknown, names: readonly string[]): value is Record<strin
   Object.keys(value).length === names.length && names.every(name => Object.hasOwn(value, name));
 const bounded = (value: unknown): value is readonly unknown[] => Array.isArray(value) && value.length <= MAX_RELEASE_WORK;
 const canon = sessionRowReleaseCanonicalJson;
+const layoutKey = ({ machineId, storeKey }: StoreRef) => canon([machineId, storeKey]);
 function sortedSet<T>(entries: readonly T[], reason: ActivationHold): T[] {
   requireRelease(bounded(entries), "limit-exceeded");
   const byKey = new Map(entries.map(value => [canon(value), value]));
@@ -203,7 +212,7 @@ function applyWork(work: readonly SessionRowApplyWork[], fleet: SessionRowFleetP
     workIds.add(item.workId);
     const pin = canon(item.target);
     if (item.action === "prepare-store") {
-      const key = canon([item.target.machineId, item.target.storeKey]);
+      const key = layoutKey(item.target);
       requireRelease(!layouts.has(key), "store-changed");
       layouts.add(key);
       prepared.add(pin);
@@ -261,8 +270,12 @@ type StepTip = Pick<SessionRowReleaseCommit, "index" | "previousReceiptDigest" |
 const stepTip = ({ index, previousReceiptDigest, receiptDigest, status }: SessionRowReleaseCommit): StepTip =>
   ({ index, previousReceiptDigest, receiptDigest, status });
 type SavedWork = { expected: SessionRowApplyWork; tip: StepTip | null };
+type SavedPreparation = { target: SessionRowReleasePin; workId: string; receiptDigest: Digest | null };
+type LayoutWork = SavedPreparation & { phase: "apply" | "admit" };
 type CampaignBase = ReleaseBinding & { version: 1; fenceGeneration: number; work: readonly SavedWork[];
-  activationDigest: Digest | null; archiveReceiptDigests: readonly Digest[] };
+  activationDigest: Digest | null; archiveReceiptDigests: readonly Digest[];
+  /** Future links join the removal roster, not the approved history and apply set. */
+  linkedPreparations?: readonly SavedPreparation[] };
 type RemovalWork = { workId: string } & ({ kind: "never-prepared" } | {
   kind: "remove"; prepareReceiptDigest: Digest; inactiveLayoutDigest: Digest; receiptDigest: Digest | null;
 });
@@ -271,13 +284,19 @@ type DeactivationState = CampaignBase & { phase: "deactivating" | "deactivated";
   deactivation: { releaseId: string; work: readonly RemovalWork[] | null } };
 type ActivationState = CampaignBase & { phase: "restoring" | "restored" | "applying" | "verified"; deactivation?: never };
 type CampaignState = ActivationState | DeactivationState;
-const layoutsOf = (state: CampaignBase) => state.work.filter(row => row.expected.action === "prepare-store");
+function layoutsOf(state: CampaignBase): LayoutWork[] {
+  return [
+    ...state.work.flatMap(({ expected, tip }): LayoutWork[] => expected.action !== "prepare-store" ? [] :
+      [{ target: expected.target, workId: expected.workId, phase: "apply", receiptDigest: tip?.receiptDigest ?? null }]),
+    ...(state.linkedPreparations ?? []).map(row => ({ ...row, phase: "admit" as const })),
+  ];
+}
 function pendingRemovals(state: CampaignState, layouts = layoutsOf(state)) {
   const recorded = state.deactivation?.work;
   const pending = new Map<string, StoreRef>();
-  for (const [i, { expected }] of layouts.entries()) {
+  for (const [i, { target, workId }] of layouts.entries()) {
     const item = recorded?.[i];
-    if (!item || item.kind === "remove" && item.receiptDigest === null) pending.set(expected.workId, storeRef(expected.target));
+    if (!item || item.kind === "remove" && item.receiptDigest === null) pending.set(workId, storeRef(target));
   }
   return pending;
 }
@@ -292,12 +311,24 @@ function validTip(value: unknown): boolean {
 function parseCampaignState(value: unknown): CampaignState {
   const removing = objectRecord(value) && (value.phase === "deactivating" || value.phase === "deactivated");
   const keys = ["version", "phase", "fenceGeneration", "releaseId", "manifestDigest", "planDigest", "activationDigest", "archiveReceiptDigests", "work"];
-  requireRelease(fields(value, removing ? [...keys, "deactivation"] : keys) &&
+  const linked = objectRecord(value) && Object.hasOwn(value, "linkedPreparations");
+  requireRelease(fields(value, [...keys, ...(removing ? ["deactivation"] : []), ...(linked ? ["linkedPreparations"] : [])]) &&
     value.version === 1 && Number.isSafeInteger(value.fenceGeneration) && Number(value.fenceGeneration) > 0 &&
     isMachineId(value.releaseId) && isSessionRowReleaseDigest(value.manifestDigest) && isSessionRowReleaseDigest(value.planDigest) &&
     bounded(value.work) && bounded(value.archiveReceiptDigests) && value.archiveReceiptDigests.every(isSessionRowReleaseDigest) &&
     value.work.every(row => fields(row, ["expected", "tip"]) && validWork(row.expected) && (row.tip === null || validTip(row.tip))), stateError);
   const state = value as CampaignState;
+  if (linked) {
+    const rows = state.linkedPreparations;
+    requireRelease(state.phase !== "restoring" && state.phase !== "restored" && bounded(rows) &&
+      rows.length + state.work.length <= MAX_RELEASE_WORK && rows.every(row => fields(row, ["target", "workId", "receiptDigest"]) &&
+        isSessionRowReleasePin(row.target) && storeScope(row.target.storeKey) === "worktree" && isMachineId(row.workId) &&
+        (row.receiptDigest === null || isSessionRowReleaseDigest(row.receiptDigest))) &&
+      rows.filter(row => row.receiptDigest === null).length <= 1, stateError);
+    const layouts = layoutsOf(state);
+    requireRelease(new Set(layouts.map(row => layoutKey(row.target))).size === layouts.length &&
+      new Set([...state.work.map(row => row.expected.workId), ...rows.map(row => row.workId)]).size === state.work.length + rows.length, stateError);
+  }
   if (!removing) {
     requireRelease(state.phase === "restoring" ? state.activationDigest === null && !state.work.length && !state.archiveReceiptDigests.length
       : ["restored", "applying", "verified"].includes(state.phase) && isSessionRowReleaseDigest(state.activationDigest), stateError);
@@ -310,17 +341,21 @@ function parseCampaignState(value: unknown): CampaignState {
   const layouts = layoutsOf(state);
   requireRelease(removal.work === null ? state.phase === "deactivating" : bounded(removal.work) && removal.work.length === layouts.length &&
     removal.work.every((row, i) => {
-      const { expected, tip } = layouts[i]!;
-      if (!objectRecord(row) || row.workId !== expected.workId) return false;
-      if (row.kind === "never-prepared") return fields(row, ["kind", "workId"]) && tip === null;
+      const { workId, receiptDigest } = layouts[i]!;
+      if (!objectRecord(row) || row.workId !== workId) return false;
+      if (row.kind === "never-prepared") return fields(row, ["kind", "workId"]) && receiptDigest === null;
       return row.kind === "remove" && fields(row, ["kind", "workId", "prepareReceiptDigest", "inactiveLayoutDigest", "receiptDigest"]) &&
         isSessionRowReleaseDigest(row.prepareReceiptDigest) && isSessionRowReleaseDigest(row.inactiveLayoutDigest) &&
-        (tip === null || tip.receiptDigest === row.prepareReceiptDigest) &&
+        (receiptDigest === null || receiptDigest === row.prepareReceiptDigest) &&
         (isSessionRowReleaseDigest(row.receiptDigest) || row.receiptDigest === null && state.phase === "deactivating");
     }), stateError);
   return state;
 }
 
+function prepareRequest(state: CampaignState, hub: string, { target, workId, phase }: LayoutWork) {
+  return releaseRequest(state, hub, target, state.releaseId, { action: "prepare-store", phase,
+    activationDigest: state.activationDigest, step: { workId, index: 0, previousReceiptDigest: null } });
+}
 function applyRequest(state: CampaignState, work: SessionRowApplyWork, hubMachineId: string, index: number, previousReceiptDigest: Digest | null): SessionRowReleaseArgs {
   const { target, workId, action } = work;
   const common = { phase: "apply", activationDigest: state.activationDigest, step: { workId, index, previousReceiptDigest } };
@@ -346,6 +381,17 @@ function verifiedCommit(args: SessionRowReleaseArgs, value: unknown): SessionRow
   if (result?.status === "held") throw new ActivationHeld(result.code);
   requireRelease(result && "receiptDigest" in result, "session-row-activation-reconcile");
   return result;
+}
+function readPrepared(args: SessionRowReleaseArgs, observed: StepReadBack, expected: Digest | null) {
+  const receipt = verifiedCommit(args, observed.receipt);
+  requireRelease(receipt.action === "prepare-store" && (expected === null || receipt.receiptDigest === expected), "step-conflict");
+  const { layoutDigest, ...layout } = receipt.proof;
+  requireRelease(sessionRowReleaseDigest("layout", layout) === layoutDigest &&
+    layout.legacyStartupIndexDigest !== layout.sessionRowsStartupIndexDigest, "layout-drift");
+  return { prepareReceiptDigest: receipt.receiptDigest, inactiveLayoutDigest: sessionRowReleaseDigest("layout", { ...layout, optionalGroupDigest: null }) };
+}
+function activationHold(error: unknown): ActivationHold {
+  return error instanceof ActivationHeld ? error.reason : error instanceof SessionRowFleetHeld ? error.code : stateError;
 }
 
 /** Resident, hub-owned campaign. The CLI and the receiver have no production binding yet. */
@@ -375,7 +421,15 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
     // An existing directory without a complete record can be an interrupted publication.
     return parseCampaignState(value);
   }
-  let admission: "inactive" | "held" | { mode: "active" | "p-inactive"; manifestDigest: Digest } = "held";
+  async function saveState<T extends CampaignState>(next: T): Promise<T> {
+    if (!await stateDirectory()) await privateDirectory(directory);
+    await writePrivateJson(file, next, undefined, MAX_STATE_BYTES);
+    await syncStateDirectory(roaming);
+    requireRelease(isDeepStrictEqual(await readState(), next), stateError);
+    return next;
+  }
+  let admission: "inactive" | "held" | { mode: "active"; manifestDigest: Digest; maxLinkedPreparations: number }
+    | { mode: "p-inactive"; manifestDigest: Digest } = "held";
   try { if (await readState() === null) admission = "inactive"; }
   catch { /* A malformed or unreadable record is not an inactive proof. */ }
   let affected = 0;
@@ -390,6 +444,104 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
     await ports.sync.drain();
     requireRelease(affected === 0, "release-work-unsettled");
     await ports.sync.assertSettled();
+  }
+
+  async function observeStep(args: SessionRowReleaseArgs, effect: ReleaseEffect) {
+    effect.assertCurrent();
+    const observed = await ports.readStep(structuredClone(args), effect);
+    effect.assertCurrent();
+    observed?.assertCurrent();
+    return observed;
+  }
+
+  async function prepareLinkedWorktree(target: SessionRowReleasePin): Promise<LinkedPreparationResult> {
+    try {
+      requireRelease(admission === "held" || typeof admission !== "string" && admission.mode === "active", "release-hold");
+      requireRelease(isSessionRowReleasePin(target) && storeScope(target.storeKey) === "worktree", "store-changed");
+      const pin = structuredClone(target), preparation = ports.preparation;
+      requireRelease(preparation, "session-row-activation-unbound");
+      return await releaseLock<LinkedPreparationResult>(async () => {
+        const open = admission;
+        const saved = await readState().catch(error => { admission = "held"; throw error; });
+        requireRelease(saved?.phase === "verified", "release-hold");
+        const rows = saved.linkedPreparations ?? [], pending = rows.find(row => row.receiptDigest === null);
+        const prior = layoutsOf(saved).find(row => layoutKey(row.target) === layoutKey(pin));
+        requireRelease(!prior || sameSessionRowReleaseStore(pin, prior.target), "store-changed");
+        requireRelease(prior?.phase !== "apply" || prior.receiptDigest !== null, "not-prepared");
+        requireRelease(!pending || prior?.workId === pending.workId, "release-work-unsettled");
+        const active = typeof open !== "string" && open.mode === "active" && open.manifestDigest === saved.manifestDigest;
+        // After an interrupted slice, only its already-recorded work may be reconciled while held.
+        requireRelease(active || open === "held" && pending, "release-hold");
+        requireRelease(prior || active && rows.length < open.maxLinkedPreparations, "limit-exceeded");
+        const layout: LayoutWork = prior ?? { target: pin, workId: randomUUID(), phase: "admit", receiptDigest: null };
+        const config = ports.source.readConfig(), hub = config.machineId;
+        requireRelease(config.enabled && config.role === "hub" && hub === config.hubMachineId, "mac-hub-required");
+        const args = prepareRequest(saved, hub, layout);
+        const atEffect = await fleet.enter();
+        return atEffect<LinkedPreparationResult>(async proof => {
+          requireRelease(proof.round.members.some(member => member.machineId === pin.machineId), "store-changed");
+          const assertAuthority = () => {
+            proof.assertCurrent();
+            requireRelease(proof.round.manifestDigest === saved.manifestDigest && ports.source.approvedManifestDigest === saved.manifestDigest &&
+              ports.approval.releaseId === saved.releaseId && ports.approval.planDigest === saved.planDigest &&
+              ports.preparation === preparation, "authority-stale");
+          };
+          assertAuthority();
+          const linked = await preparation.readLinked(structuredClone(pin), { fleet: proof, assertCurrent: assertAuthority });
+          requireRelease(linked, "store-changed");
+          const effect = { fleet: proof, assertCurrent() { assertAuthority(); linked.assertCurrent(); } };
+          if (layout.receiptDigest !== null) {
+            const observed = await observeStep(args, effect);
+            requireRelease(observed, "not-prepared");
+            return { status: "prepared", receiptDigest: readPrepared(args, observed, layout.receiptDigest).prepareReceiptDigest };
+          }
+
+          // Fence affected traffic for the possible layout effect. Persist the
+          // work ID before dispatch so deactivation also sees an unknown commit.
+          admission = "held";
+          let unsettled = pending !== undefined;
+          try {
+            await drain();
+            effect.assertCurrent();
+            const { phase: _phase, ...intent } = layout;
+            const planned = pending ? rows : [...rows, intent];
+            let observed = pending ? await observeStep(args, effect) : null;
+            if (!observed) {
+              unsettled = true;
+              if (!pending) await saveState({ ...saved, linkedPreparations: planned });
+              effect.assertCurrent();
+              const reply = parseSessionRowReleaseResult(await ports.execute(structuredClone(args), effect), args);
+              requireRelease(reply, stateError);
+              if (reply.status === "held") {
+                const absent = await preparation.readUnprepared(structuredClone(args), effect);
+                effect.assertCurrent();
+                absent.assertCurrent();
+                const { linkedPreparations: _, ...campaign } = saved;
+                const remaining = rows.filter(row => row.workId !== layout.workId);
+                await saveState(remaining.length ? { ...campaign, linkedPreparations: remaining } : campaign);
+                effect.assertCurrent();
+                absent.assertCurrent();
+                unsettled = false;
+                return { status: "held", reason: reply.code };
+              }
+              requireRelease(reply.action === "prepare-store" && reply.status === "complete", stateError);
+              observed = await observeStep(args, effect);
+              requireRelease(observed && observed.receipt.receiptDigest === reply.receiptDigest, stateError);
+            }
+            const { prepareReceiptDigest: receiptDigest } = readPrepared(args, observed, null);
+            await saveState({ ...saved, linkedPreparations: planned.map(row => row.workId === layout.workId ? { ...row, receiptDigest } : row) });
+            effect.assertCurrent();
+            observed.assertCurrent();
+            unsettled = false;
+            return { status: "prepared", receiptDigest };
+          } finally {
+            if (!unsettled) admission = open;
+          }
+        });
+      });
+    } catch (error) {
+      return { status: "held", reason: activationHold(error) };
+    }
   }
 
   type Progress = { state?: CampaignState; planned?: readonly Scope[]; pendingRemoval?: Map<string, StoreRef> };
@@ -420,30 +572,16 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
       effect.assertCurrent();
       return run(effect);
     });
-    const prepareArgs = (row: SavedWork) => applyRequest(saved, row.expected, hub, 0, null);
-    const removalArgs = (row: SavedWork, item: RemoveLayout) =>
-      releaseRequest(saved, hub, row.expected.target, releaseId, { action: "deactivate-store",
+    const prepareArgs = (row: LayoutWork) => prepareRequest(saved, hub, row);
+    const removalArgs = (row: LayoutWork, item: RemoveLayout) =>
+      releaseRequest(saved, hub, row.target, releaseId, { action: "deactivate-store",
         activationDigest, prepareReceiptDigest: item.prepareReceiptDigest, step: { workId: item.workId, index: 0, previousReceiptDigest: null } });
-    async function observe(args: SessionRowReleaseArgs, effect: ReleaseEffect) {
-      effect.assertCurrent();
-      const observed = await ports.readStep(structuredClone(args), effect);
-      effect.assertCurrent();
-      observed?.assertCurrent();
-      return observed;
-    }
-    async function neverPrepared(row: SavedWork, effect: ReleaseEffect) {
+    async function neverPrepared(row: LayoutWork, effect: ReleaseEffect) {
       effect.assertCurrent();
       const proof = await port!.readUnprepared(prepareArgs(row), effect);
       effect.assertCurrent();
       proof.assertCurrent();
       return proof;
-    }
-    function readPrepared(args: SessionRowReleaseArgs, observed: StepReadBack, expected: Digest | null) {
-      const receipt = verifiedCommit(args, observed.receipt);
-      requireRelease(receipt.action === "prepare-store" && (expected === null || receipt.receiptDigest === expected), "step-conflict");
-      const { layoutDigest, ...layout } = receipt.proof;
-      requireRelease(sessionRowReleaseDigest("layout", layout) === layoutDigest, "layout-drift");
-      return { prepareReceiptDigest: receipt.receiptDigest, inactiveLayoutDigest: sessionRowReleaseDigest("layout", { ...layout, optionalGroupDigest: null }) };
     }
     function readRemoved(args: SessionRowReleaseArgs, value: unknown, item: RemoveLayout) {
       const receipt = verifiedCommit(args, value);
@@ -453,20 +591,22 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
       return receipt.receiptDigest;
     }
 
-    // Freeze the complete original prepare roster before any removal. A lost
-    // prepare reply may hide a commit, even when the hub tip is still null.
+    // Freeze both the original and the background prepare roster. A lost
+    // prepare reply may hide a commit, even when no hub receipt is recorded.
     const originalWork = saved.work.map(row => row.expected);
     const recorded = state.deactivation.work;
     const work = await atStore(async effect => {
-      requireRelease(isDeepStrictEqual(applyWork(originalWork, effect.fleet), originalWork), "store-changed");
+      const enrolled = new Set(effect.fleet.round.members.map(member => member.machineId));
+      requireRelease(isDeepStrictEqual(applyWork(originalWork, effect.fleet), originalWork) &&
+        layouts.every(row => enrolled.has(row.target.machineId)), "store-changed");
       if (recorded !== null) return [...recorded];
       const work: RemovalWork[] = [];
       for (const row of layouts) {
-        const args = prepareArgs(row), workId = row.expected.workId;
-        const observed = await observe(args, effect);
-        if (observed) work.push({ kind: "remove", workId, ...readPrepared(args, observed, row.tip?.receiptDigest ?? null), receiptDigest: null });
+        const args = prepareArgs(row), { workId, receiptDigest } = row;
+        const observed = await observeStep(args, effect);
+        if (observed) work.push({ kind: "remove", workId, ...readPrepared(args, observed, receiptDigest), receiptDigest: null });
         else {
-          requireRelease(row.tip === null, "not-prepared");
+          requireRelease(receiptDigest === null, "not-prepared");
           await neverPrepared(row, effect);
           work.push({ kind: "never-prepared", workId });
         }
@@ -483,14 +623,14 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
     // not mistake an absent group with a missing receipt for an inactive store.
     if (recorded !== null) for (const [i, item] of work.entries()) {
       const row = layouts[i]!;
-      pending.set(item.workId, storeRef(row.expected.target));
+      pending.set(item.workId, storeRef(row.target));
       const receiptDigest = await atStore(async effect => {
         if (item.kind === "never-prepared") { await neverPrepared(row, effect); return null; }
         const args = removalArgs(row, item);
-        const removed = await observe(args, effect);
+        const removed = await observeStep(args, effect);
         if (removed) return readRemoved(args, removed.receipt, item);
         requireRelease(item.receiptDigest === null, stateError);
-        const prepare = prepareArgs(row), observed = await observe(prepare, effect);
+        const prepare = prepareArgs(row), observed = await observeStep(prepare, effect);
         requireRelease(observed, "not-prepared");
         requireRelease(readPrepared(prepare, observed, item.prepareReceiptDigest).inactiveLayoutDigest === item.inactiveLayoutDigest, "layout-drift");
         return null;
@@ -502,7 +642,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
       if (item.kind === "never-prepared" || item.receiptDigest !== null) { pending.delete(item.workId); continue; }
       const args = removalArgs(layouts[i]!, item);
       const receiptDigest = await atStore(async effect => {
-        const observed = await observe(args, effect);
+        const observed = await observeStep(args, effect);
         return readRemoved(args, observed?.receipt ?? await ports.execute(structuredClone(args), effect), item);
       });
       await record(i, item, receiptDigest);
@@ -512,13 +652,13 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
     await atStore(async effect => {
       const checks: (() => void)[] = [];
       for (const [i, item] of work.entries()) {
-        const row = layouts[i]!, target = storeRef(row.expected.target);
+        const row = layouts[i]!, target = storeRef(row.target);
         pending.set(item.workId, target);
         let proof: ReadBack;
         if (item.kind === "never-prepared") proof = await neverPrepared(row, effect);
         else {
           requireRelease(item.receiptDigest !== null, stateError);
-          const args = removalArgs(row, item), observed = await observe(args, effect);
+          const args = removalArgs(row, item), observed = await observeStep(args, effect);
           requireRelease(observed, stateError);
           readRemoved(args, observed.receipt, item);
           proof = observed;
@@ -564,11 +704,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
         requireRelease(isMachineId(releaseId) && isSessionRowReleaseDigest(planDigest) &&
           (!state || state.releaseId === releaseId && state.manifestDigest === manifestDigest && state.planDigest === planDigest), "plan-unapproved");
         async function persist<T extends CampaignState>(next: T): Promise<T> {
-          if (!await stateDirectory()) await privateDirectory(directory);
-          await writePrivateJson(file, next, undefined, MAX_STATE_BYTES);
-          await syncStateDirectory(roaming);
-          requireRelease(isDeepStrictEqual(await readState(), next), stateError);
-          progress.state = next;
+          progress.state = await saveState(next);
           return next;
         }
         if (input.kind === "deactivate") return deactivate(state, hubMachineId, progress, persist);
@@ -576,6 +712,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
         if (restoring) requireRelease(input.digest === planDigest && (!state || state.phase === "restoring" || state.phase === "restored"), "plan-unapproved");
         else requireRelease(state && !state.deactivation && state.phase !== "restoring" && state.activationDigest === input.digest, "activation-unapproved");
         if (state) admission = "held";
+        requireRelease(!state?.linkedPreparations?.some(row => row.receiptDigest === null), "release-work-unsettled");
         const { plan, planDigest: recomputed } = await readPlan(state?.planDigest ?? null);
         requireRelease(recomputed === planDigest, "history-unverified");
         progress.planned = plan.scopes;
@@ -590,7 +727,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
           const history = await ports.readHistory({ ...binding, activationDigest: restoring ? null : saved.activationDigest }, proof);
           requireRelease(history, "history-unverified");
           const work = applyWork(history.work, proof);
-          requireRelease(work.length + plan.scopes.length <= MAX_RELEASE_WORK, "limit-exceeded");
+          requireRelease(work.length + plan.scopes.length + (saved.linkedPreparations?.length ?? 0) <= MAX_RELEASE_WORK, "limit-exceeded");
           const layoutPins = sortedSet(work.filter(row => row.action === "prepare-store").map(row => row.target), "store-changed");
           const projection = historyProjection(plan, history, binding, hubMachineId);
           const activationDigest = sessionRowReleaseDigest("activation", { manifestDigest, planDigest, layoutPins, ...projection });
@@ -659,10 +796,17 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
             const observed = await verifyTip(state!, expected, tip, effect);
             checks.push(() => observed.assertCurrent());
           }
+          for (const row of state!.linkedPreparations ?? []) {
+            const args = prepareRequest(state!, hubMachineId, { ...row, phase: "admit" });
+            const observed = await observeStep(args, effect);
+            requireRelease(row.receiptDigest && observed, "not-prepared");
+            readPrepared(args, observed, row.receiptDigest);
+            checks.push(() => observed.assertCurrent());
+          }
           for (const check of checks) check();
           await persist({ ...state as ActivationState, phase: "verified" });
           for (const check of checks) check();
-          admission = { mode: "active", manifestDigest };
+          admission = { mode: "active", manifestDigest, maxLinkedPreparations: MAX_RELEASE_WORK - plan.scopes.length - state!.work.length };
         });
         return { code: 0, status: "applied", activationDigest };
 
@@ -679,7 +823,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
         }
       });
     } catch (error) {
-      const reason = error instanceof ActivationHeld ? error.reason : error instanceof SessionRowFleetHeld ? error.code : stateError;
+      const reason = activationHold(error);
       const state = progress.state;
       const work = state?.work.filter(item => item.tip?.status !== "complete");
       const stores = state?.work.length ? (work?.length ? work : state.work).map(row => row.expected.target) : (progress.planned ?? []).map(row => row.target);
@@ -691,7 +835,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
     }
   }
   return {
-    command, beginAffected,
+    command, beginAffected, prepareLinkedWorktree,
     beginSeed() {
       return typeof admission !== "string" && admission.mode === "active" ? beginAffected() : { ok: false, reason: "release-hold" };
     },

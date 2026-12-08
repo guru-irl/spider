@@ -26,6 +26,26 @@ import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { listStoreKeys, StoreInventoryError } from "./store-inventory";
 import { acquireBulkArtifactLease, acquireTransferLease, defaultStagingRoot, openStaging, openOutgoingStaging, privateDirectory, readPrivate } from "./staging";
 
+type PrepareArgs = Omit<SessionRowReleaseArgs, "target" | "request"> & {
+  target: SessionRowReleasePin;
+  request: Extract<SessionRowReleaseArgs["request"], { action: "prepare-store" }>;
+};
+
+/** Called by the admitted layout writer with the exact linked handle and its catalog and owner guard. */
+export function prepareSessionRowStore(db: Db, args: PrepareArgs, guard: () => void,
+  limits: { lockBudgetMs: number; ownerBusyWaitMs: number },
+  prepareStore: (db: Db, args: PrepareArgs, guard: () => void, options: { lockBudgetMs: number }) => unknown): SessionRowReleaseResult {
+  const { lockBudgetMs, ownerBusyWaitMs } = limits;
+  if (!Number.isSafeInteger(lockBudgetMs) || lockBudgetMs < 1 || !Number.isSafeInteger(ownerBusyWaitMs) || ownerBusyWaitMs < 2)
+    return sessionRowReleaseHold(args, "resource-hold");
+  guard();
+  const result = parseSessionRowReleaseResult(prepareStore(db, args, guard, {
+    lockBudgetMs: Math.min(lockBudgetMs, ownerBusyWaitMs - 1, 29_999),
+  }), args);
+  if (!result) throw new Error("Release prepare proof did not match");
+  return result;
+}
+
 export interface SessionRowReleaseStorePorts {
   /** Trusted admission, never reconstructed from operation fields. */
   readAdmission(request: SessionRowReleaseArgs): Promise<{

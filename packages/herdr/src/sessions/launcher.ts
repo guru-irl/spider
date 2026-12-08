@@ -187,7 +187,7 @@ export async function carryPlacement(lookup: PlacementLookup | undefined, sessio
     const found = await Promise.race([Promise.resolve().then(() => lookup(sessionId, { signal: abort.signal })), timeout]);
     if (!found || typeof found !== 'object') return {};
     return selectPlacementLabels(sessionId, [{ labels: { ...found, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: sessionId } }]);
-  } catch { return {}; }
+  } catch { if (!abort.signal.aborted) abort.abort(); return {}; }
   finally { if (timer) clearTimeout(timer); }
 }
 

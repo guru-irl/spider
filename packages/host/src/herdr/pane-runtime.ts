@@ -355,12 +355,37 @@ export function createPaneRuntime(input: {
       const slot = await app.ownerPlacement(reservation.viewer), display = await hc.get(reservation.viewer);
       const selected = await identity(), claim = await readPrivateJson(join(root, 'waiting', `${id}.json`));
       const row = claim && typeof claim === 'object' && !Array.isArray(claim) ? claim as Record<string, unknown> : null;
-      if (display.state !== 'live' || display.address !== reservation.viewer || reservation.viewer.includes('/') && !reservation.viewer.startsWith(`${selected.coreId}/`)
+      if (slot.pane !== reservation.pane || display.state !== 'live' || display.address !== reservation.viewer || reservation.viewer.includes('/') && !reservation.viewer.startsWith(`${selected.coreId}/`)
         || display.labels['spider.kind'] !== 'pane-proxy' || display.labels['spider.pane-id'] !== id || display.labels['spider.owner-generation'] !== reservation.owner.generation
         || !row || row.operationId !== id || row.coreId !== selected.coreId || row.generation !== reservation.owner.generation || typeof row.proxyOperationId !== 'string' || row.proxyOperationId !== display.labels['spider.pane-operation']) throw new HerdrError('pane-view-identity', 'Waiting display launch identity changed');
       const proxyOperationId = paneId(row.proxyOperationId);
-      await store.update(state => { const old = state.presentations.find(p => p.id === id); const p: PanePresentation = { id, proxyOperationId, revision: (old?.revision ?? 0) + 1, mode: 'proxy', role: reservation.kind === 'console' ? 'console' : 'subagent', target, proxy: reservation.viewer, slot, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null }; return { ...state, presentations: [...state.presentations.filter(p => p.id !== id), p] }; });
-      await hc.setLabels(reservation.viewer, { 'spider.target-core': target.coreId, 'spider.target-terminal': target.terminalId });
+      const updated = await store.update(state => {
+        const old = state.presentations.find(p => p.id === id);
+        if (old?.proxyOperationId === proxyOperationId && old.visibility !== 'visible') throw new HerdrError('pane-view-identity', 'Waiting display binding is retired');
+        if (old?.proxyOperationId === proxyOperationId && old.mode === 'proxy' && old.role === reservation.kind && old.proxy === reservation.viewer
+          && old.slot?.space === slot.space && old.slot.tab === slot.tab && old.slot.pane === slot.pane
+          && old.visibility === 'visible' && old.launch === 'acknowledged' && samePaneTarget(old.target, target)) return state;
+        const p: PanePresentation = { id, proxyOperationId, revision: (old?.revision ?? 0) + 1, mode: 'proxy', role: reservation.kind === 'console' ? 'console' : 'subagent', target, proxy: reservation.viewer, slot, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
+        return { ...state, presentations: [...state.presentations.filter(p => p.id !== id), p] };
+      });
+      const saved = updated.presentations.find(p => p.id === id)!;
+      const stillBound = async () => {
+        const p = (await store.read()).presentations.find(item => item.id === id);
+        return p?.revision === saved.revision && p.proxyOperationId === proxyOperationId && p.proxy === reservation.viewer
+          && p.visibility === 'visible' && p.launch === 'acknowledged' && samePaneTarget(p.target, target);
+      };
+      if (!await stillBound()) throw new HerdrError('pane-view-identity', 'Waiting display binding changed');
+      const labels = await hc.get(reservation.viewer);
+      if (labels.state !== 'live' || labels.address !== reservation.viewer || labels.labels['spider.kind'] !== 'pane-proxy'
+        || labels.labels['spider.pane-id'] !== id || labels.labels['spider.pane-operation'] !== proxyOperationId
+        || labels.labels['spider.owner-generation'] !== reservation.owner.generation) throw new HerdrError('pane-view-identity', 'Waiting display launch identity changed');
+      if (labels.labels['spider.target-core'] !== target.coreId || labels.labels['spider.target-terminal'] !== target.terminalId)
+        await hc.setLabels(reservation.viewer, { 'spider.target-core': target.coreId, 'spider.target-terminal': target.terminalId });
+      const verified = await hc.get(reservation.viewer);
+      if (verified.state !== 'live' || verified.address !== reservation.viewer || verified.labels['spider.kind'] !== 'pane-proxy'
+        || verified.labels['spider.pane-id'] !== id || verified.labels['spider.pane-operation'] !== proxyOperationId
+        || verified.labels['spider.owner-generation'] !== reservation.owner.generation || verified.labels['spider.target-core'] !== target.coreId
+        || verified.labels['spider.target-terminal'] !== target.terminalId || !await stillBound()) throw new HerdrError('pane-view-identity', 'Waiting display binding changed');
     },
     renew: async (key, leases) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'renew-viewers', leases }); },
     stop: async (key, leaseId) => { const machine = await findMachine(key); await request({ ...machine, coreId: machine.coreId! }, { version: 1, op: 'stop-viewer', leaseId }); },

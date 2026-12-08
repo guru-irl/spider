@@ -11,7 +11,7 @@ import { createViewerLauncher, registerHerdrViewers } from '../viewers/register.
 import * as hostPorts from '../../../host/src/herdr/ports.js';
 import { openRunView } from '../../../host/src/herdr/ports.js';
 import type { PanePresentation, PaneServiceRequest, PaneTarget } from '../panes/types.js';
-import type { AppClient, AppPaneInspection, ConsoleId, CoreId, HcClient, HcEvent, HcRunRequest, Owner, OwnerPlacement, RunId, TerminalAddress, TerminalSummary } from '../contracts.js';
+import type { AppClient, AppPaneInspection, ConsoleId, CoreId, Generation, HcClient, HcEvent, HcRunRequest, Owner, OwnerPlacement, PaneReservation, RunId, TerminalAddress, TerminalSummary } from '../contracts.js';
 
 const run1 = 'run-1' as RunId, run2 = 'run-2' as RunId, consoleId = ('console-' + 'a'.repeat(64)) as ConsoleId;
 async function fixture(cols = 120, rows = 40) {
@@ -27,6 +27,11 @@ async function fixture(cols = 120, rows = 40) {
   const terminals = new Map<TerminalAddress, TerminalSummary>(displays.map(address => [address, terminal(address, { 'spider.kind': 'pane-proxy' })]));
   const lookups: TerminalAddress[] = [], killed: TerminalAddress[] = [], timeline: string[] = [];
   const launches: { owner: Owner; id: RunId | ConsoleId; lease: string }[] = [], stopped: string[] = [], remoteCalls: string[] = [];
+  const renewed: { leaseId: string; generation: Generation }[] = [];
+  const binds: { reservation: PaneReservation; target: PaneTarget }[] = [];
+  const published = new Map<TerminalAddress, { reservation: PaneReservation; target: PaneTarget; revision: number }>();
+  const finalLabels = new Map<TerminalAddress, PaneTarget>();
+  const controls: { observed: boolean | null | undefined; live: boolean | null; failBind: boolean; finalBind?: () => Promise<void>; onObserve?: () => void; liveProbe?: () => Promise<void> } = { observed: undefined, live: true, failBind: false };
   const listeners = new Set<(event: HcEvent) => void>(), actors: ReturnType<typeof createPresentedAuxiliaryPanes>[] = [];
   let focused = placement, sequence = 0, hold: (() => Promise<void>) | undefined;
   const insert = (address: TerminalAddress, target: OwnerPlacement, after?: TerminalAddress) => {
@@ -104,21 +109,31 @@ async function fixture(cols = 120, rows = 40) {
       ownerPresentation: async owner => displays[owners.findIndex(actual => actual.sessionId === owner.sessionId)] ?? null,
       waitingPresentation: async (_kind, _id, owner) => hc.run({ argv: ['waiting-display'], cwd: null, parent: null, background: true, noNotify: true, outliveParent: true,
         labels: { 'spider.kind': 'pane-proxy', 'spider.session': owner.sessionId } }),
-      observed: async reservation => layout.get(reservation.viewer)?.pane === reservation.pane,
+      observed: async (reservation: PaneReservation) => { controls.onObserve?.(); return controls.observed === undefined ? layout.get(reservation.viewer)?.pane === reservation.pane : controls.observed; },
       sourceEnabled: async () => sourceEnabled(),
-      targetIsLive: async () => { remoteCalls.push('targetIsLive'); return true; },
-      async launchTarget(kind, id, owner, leaseId) {
+      targetIsLive: async (_target: PaneTarget) => { remoteCalls.push('targetIsLive'); await controls.liveProbe?.(); return controls.live; },
+      async launchTarget(kind: 'subagent' | 'console', id: RunId | ConsoleId, owner: Owner, leaseId: string) {
         remoteCalls.push('launch'); launches.push({ owner, id, lease: leaseId }); timeline.push(`launch:${id}`);
-        return { coreId: owner.terminal.coreId, terminalId: `view-${id}`, address: `${owner.terminal.coreId}/view-${id}`, createdMs: 1,
+        return { coreId: owner.terminal.coreId, terminalId: `view-${id}-${launches.length}`, address: `${owner.terminal.coreId}/view-${id}-${launches.length}`, createdMs: launches.length,
           identityLabels: {}, alias: `box-${owners.indexOf(owner) + 1}.invalid`, machineId: null, kind, sessionId: owner.sessionId,
           generation: owner.generation, homeEpoch: null, runId: kind === 'subagent' ? id : null, consoleId: kind === 'console' ? id : null, name: null, cwd: null } as PaneTarget;
       },
-      bindTarget: async reservation => { timeline.push(`bound:${reservation.viewer}`); },
-      renew: async () => { remoteCalls.push('renew'); }, stop: async (_machine, lease) => { remoteCalls.push('stop'); stopped.push(lease); },
+      bindTarget: async (reservation: PaneReservation, target: PaneTarget, _options: { observe: boolean }) => {
+        if (layout.get(reservation.viewer)?.pane !== reservation.pane) throw new HerdrError('fixture-unobserved', 'Pane not acknowledged');
+        binds.push({ reservation, target });
+        const previous = published.get(reservation.viewer);
+        if (!previous || previous.reservation !== reservation || previous.target !== target)
+          published.set(reservation.viewer, { reservation, target, revision: (previous?.revision ?? 0) + 1 });
+        await controls.finalBind?.();
+        if (controls.failBind) throw new HerdrError('fixture-bind-failed', 'Final label write failed');
+        finalLabels.set(reservation.viewer, target);
+        timeline.push(`bound:${reservation.viewer}`);
+      },
+      renew: async (_machine: string, leases: { leaseId: string; generation: Generation }[]) => { remoteCalls.push('renew'); renewed.push(...leases); }, stop: async (_machine: string, lease: string) => { remoteCalls.push('stop'); stopped.push(lease); },
     });
     actors.push(actor); return actor;
   };
-  return { files, owners, displays, placement, layout, terminals, tabs, lookups, killed, timeline, launches, stopped, remoteCalls, app, hc, insert, makeActor,
+  return { files, owners, displays, placement, layout, terminals, tabs, lookups, killed, timeline, launches, stopped, remoteCalls, renewed, binds, published, finalLabels, controls, app, hc, insert, makeActor,
     holdAcknowledgement(wait: (() => Promise<void>) | undefined) { hold = wait; },
     async close() { for (const actor of actors) await actor.dispose(); await files.close(); },
   };
@@ -173,6 +188,144 @@ test('two box owners sharing a Mac tab reserve capacity once', async () => {
     expect(f.lookups).not.toContain(f.owners[1].terminal.address);
     expect(f.displays.every(address => f.layout.has(address))).toBe(true);
   } finally { release(); await first.catch(() => {}); await f.close(); }
+});
+
+test('does not renew a source target after its bind fails', async () => {
+  const f = await fixture(), panes = f.makeActor();
+  f.controls.failBind = true;
+  try {
+    await expect(panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).rejects.toMatchObject({ code: 'fixture-bind-failed' });
+    const parent = f.layout.get(f.displays[0]);
+    await panes.tick();
+    expect(f.renewed).toEqual([]);
+    expect(f.launches).toHaveLength(1);
+    expect(f.published.get(f.binds[0].reservation.viewer)).toEqual({ ...f.binds[0], revision: 1 });
+    expect(f.finalLabels.has(f.binds[0].reservation.viewer)).toBe(false);
+    expect(f.launches[0].lease).toBeTruthy();
+    expect(f.stopped).toEqual([]);
+    expect(f.killed).toEqual([]);
+    expect(f.layout.get(f.displays[0])).toEqual(parent);
+  } finally { await f.close(); }
+});
+
+test('binds the same verified source target after an interrupted bind', async () => {
+  const f = await fixture(), panes = f.makeActor();
+  f.controls.failBind = true;
+  try {
+    await expect(panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).rejects.toMatchObject({ code: 'fixture-bind-failed' });
+    const first = f.binds[0], lease = f.launches[0].lease;
+    f.controls.failBind = false;
+    const result = await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 });
+    expect(result).toBe(first.reservation);
+    expect(f.binds).toHaveLength(2);
+    expect(f.binds[1]).toEqual(first);
+    expect(f.published.get(first.reservation.viewer)).toEqual({ ...first, revision: 1 });
+    expect(f.finalLabels.get(first.reservation.viewer)).toBe(first.target);
+    expect(f.launches).toHaveLength(1);
+    await panes.tick();
+    expect(f.renewed).toEqual([{ leaseId: lease, generation: f.owners[0].generation }]);
+    expect(f.stopped).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test.each(['liveness', 'observation'] as const)('does not rebind an unproved target or an unobserved display: %s', async (unknown: 'liveness' | 'observation') => {
+  const f = await fixture(), panes = f.makeActor();
+  f.controls.failBind = true;
+  try {
+    await expect(panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).rejects.toMatchObject({ code: 'fixture-bind-failed' });
+    f.controls.failBind = false;
+    if (unknown === 'liveness') f.controls.live = null; else f.controls.observed = null;
+    await panes.tick();
+    expect(await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).toBeNull();
+    expect(f.binds).toHaveLength(1);
+    expect(f.launches).toHaveLength(1);
+    expect(f.renewed).toEqual([]);
+    expect(f.stopped).toEqual([]);
+    expect(f.killed).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test('retires an unbound display when its pane is proved hidden', async () => {
+  const f = await fixture(), panes = f.makeActor();
+  f.controls.failBind = true;
+  try {
+    await expect(panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).rejects.toMatchObject({ code: 'fixture-bind-failed' });
+    const { reservation } = f.binds[0], lease = f.launches[0].lease;
+    f.controls.observed = false;
+    await panes.tick();
+    expect(f.stopped).toEqual([lease]);
+    expect(f.killed).toEqual([reservation.viewer]);
+    expect(f.renewed).toEqual([]);
+    expect(f.layout.has(f.displays[0])).toBe(true);
+  } finally { await f.close(); }
+});
+
+test('replaces a proved-ended target instead of retrying its bind', async () => {
+  const f = await fixture(), panes = f.makeActor();
+  f.controls.failBind = true;
+  try {
+    await expect(panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).rejects.toMatchObject({ code: 'fixture-bind-failed' });
+    const old = f.binds[0], lease = f.launches[0].lease;
+    f.controls.failBind = false; f.controls.live = false;
+    await panes.tick();
+    expect(f.stopped).toEqual([lease]);
+    expect(f.launches).toHaveLength(2);
+    expect(f.launches[1].lease).not.toBe(lease);
+    expect(f.binds[1].reservation).toBe(old.reservation);
+    expect(f.binds[1].target.address).not.toBe(old.target.address);
+    expect(f.renewed).toEqual([{ leaseId: f.launches[1].lease, generation: f.owners[0].generation }]);
+  } finally { await f.close(); }
+});
+
+test('binds the same verified source target once for a concurrent tick and click', async () => {
+  const f = await fixture(), panes = f.makeActor();
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>((resolve: () => void) => { release = resolve; });
+  const started = new Promise<void>((resolve: () => void) => { entered = resolve; });
+  let clicked!: () => void, settled = false;
+  const clickObserved = new Promise<void>((resolve: () => void) => { clicked = resolve; });
+  let ticking: Promise<void> | undefined, opening: Promise<PaneReservation | null> | undefined;
+  f.controls.failBind = true;
+  try {
+    await expect(panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).rejects.toMatchObject({ code: 'fixture-bind-failed' });
+    f.controls.failBind = false;
+    f.controls.finalBind = async () => { entered(); await gate; };
+    ticking = panes.tick();
+    expect(await Promise.race([started.then(() => true), ticking.then(() => false)])).toBe(true);
+    f.controls.onObserve = () => { f.controls.onObserve = undefined; clicked(); };
+    opening = panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 });
+    void opening.then(() => { settled = true; });
+    await clickObserved;
+    expect(settled).toBe(false);
+    expect(f.binds).toHaveLength(2);
+    expect(f.renewed).toEqual([]);
+    release();
+    const [, result] = await Promise.all([ticking, opening]);
+    expect(result).toBe(f.binds[0].reservation);
+    expect(f.binds).toHaveLength(2);
+    expect(f.binds[1]).toEqual(f.binds[0]);
+    expect(f.launches).toHaveLength(1);
+    expect(f.renewed).toEqual([{ leaseId: f.launches[0].lease, generation: f.owners[0].generation }]);
+  } finally { release(); await Promise.allSettled([ticking, opening]); await f.close(); }
+});
+
+test('does not return a bound display after its source is excluded during a probe', async () => {
+  const f = await fixture(); let enabled = true;
+  const panes = f.makeActor(true, () => enabled);
+  let release!: () => void, entered!: () => void;
+  const gate = new Promise<void>((resolve: () => void) => { release = resolve; });
+  const started = new Promise<void>((resolve: () => void) => { entered = resolve; });
+  let opening: Promise<PaneReservation | null> | undefined;
+  try {
+    expect(await panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 })).not.toBeNull();
+    f.controls.liveProbe = async () => { entered(); await gate; };
+    opening = panes.openPresented('subagent', run1, f.owners[0], { timeoutMs: 2000 });
+    await started;
+    enabled = false; release();
+    expect(await opening).toBeNull();
+    expect(f.renewed).toEqual([]);
+    expect(f.launches).toHaveLength(1);
+  } finally { release(); await Promise.allSettled([opening]); await f.close(); }
 });
 
 test('release after source opt-out frees the local pane without remote calls', async () => {

@@ -20,7 +20,8 @@ function clampTargetBytes(bytes: number, ceiling: number): number {
 }
 export function loadPeerState(db: Db, machine: string, initialBytes: number): PeerState {
   const state = readLocal<PeerState>(db, "sync-peer", machine) ?? { failures: 0, pulled: false, targetBytes: initialBytes, pending: {} };
-  return { ...state, targetBytes: clampTargetBytes(state.targetBytes, initialBytes) };
+  const targetBytes = Number.isSafeInteger(state.targetBytes) && state.targetBytes > 0 ? state.targetBytes : initialBytes;
+  return { ...state, targetBytes: clampTargetBytes(targetBytes, initialBytes) };
 }
 export function savePeerState(db: Db, machine: string, state: PeerState): void {
   db.raw.transaction(() => writeLocal(db, "sync-peer", machine, state)).immediate();

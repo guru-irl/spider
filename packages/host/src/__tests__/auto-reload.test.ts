@@ -16,6 +16,7 @@ import { agentsHostFixture } from "./fixtures/agents-host.js";
 import { accentFixtureTheme } from "./fixtures/accent-theme.js";
 import { clearActions } from "../dispatch.js";
 import { registerAutoReload } from "../auto-reload.js";
+import { configValues } from "../control.js";
 import * as reloadModule from "../auto-reload.js";
 import * as slashModule from "../slash.js";
 import * as intercomModule from "@spider/intercom";
@@ -352,7 +353,7 @@ type ExtensionMode = ExtensionContext["mode"];
 type Command = { handler: (args: string, context: ExtensionCommandContext) => Promise<void> };
 type Hook = (event: unknown, context: ExtensionContext) => unknown;
 
-function fixtureHarness(directory: string, loaded: typeof initial = initial, query = "?build=fixture", busy: () => boolean = () => false, boxBundle?: string, nativeReload: (expected?: string) => NativeReloadCheck = () => ({ kind: "ok" })) {
+function fixtureHarness(directory: string, loaded: typeof initial = initial, query = "?build=fixture", busy: () => boolean = () => false, boxBundle?: string, nativeReload: (expected?: string) => NativeReloadCheck = () => ({ kind: "ok" }), idleRestartEnabled?: () => boolean) {
   const file = boxBundle ?? join(directory, "extension.js");
   if (!boxBundle) installReadyBuild(file, loaded);
   const hooks = new Map<string, Hook[]>();
@@ -391,7 +392,7 @@ function fixtureHarness(directory: string, loaded: typeof initial = initial, que
     },
   } as unknown as ExtensionAPI;
   const bundle = { identity: loaded, url: `${pathToFileURL(file).href}${query}` };
-  const registration = registerAutoReload(pi, bundle, () => state.enabled, () => state.admitted, reloadWouldInterrupt, busy, undefined, nativeReload);
+  const registration = registerAutoReload(pi, bundle, () => state.enabled, () => state.admitted, reloadWouldInterrupt, busy, undefined, nativeReload, idleRestartEnabled);
   const emit = async (name: string, event: unknown = { type: name }) => {
     for (const handler of hooks.get(name) ?? []) await handler(event, context);
   };
@@ -1174,7 +1175,7 @@ describe("automatic reload", () => {
 });
 
 describe("box update watcher", () => {
-  function setup(writableAncestor = false) {
+  function setup(writableAncestor = false, idleRestartEnabled?: () => boolean) {
     vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     vi.useFakeTimers();
     const root = join(process.cwd(), ".spider", "scratch", "auto-reload-tests");
@@ -1202,7 +1203,7 @@ describe("box update watcher", () => {
     box.install("c", banner(updated));
     box.activate("a");
     const loadedA = () => {
-      const harness = fixtureHarness(directory, initial, "?build=fixture", () => false, box.bundle("a"));
+      const harness = fixtureHarness(directory, initial, "?build=fixture", () => false, box.bundle("a"), undefined, idleRestartEnabled);
       activations.push(harness);
       return harness;
     };
@@ -1216,6 +1217,68 @@ describe("box update watcher", () => {
     expect(harness.sent).toEqual([]);
     expect(harness.reload).not.toHaveBeenCalled();
   }
+
+  const idle = { sessionId: "auto-reload-test", homeEpoch: 2, owner: { bootId: "test-boot", pid: process.pid, startTime: "kernel-birth" },
+    overlayClosed: true, childrenSettled: true, jobsSettled: true, moveAndStopIdle: true };
+
+  it("defaults to notice-only even for a verified update and an idle owner", async () => {
+    const box = setup(), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    const local = join(old.context.cwd, "local-config");
+    mkdirSync(local);
+    expect(configValues(old.context.cwd, local).config["reload.idleRestart"]).toBe(false);
+    writeFileSync(join(local, "config.json"), JSON.stringify({ "reload.idleRestart": true }));
+    expect(configValues(old.context.cwd, local).config["reload.idleRestart"]).toBe(false);
+    expect(old.registration.readIdleRestart(old.context, idle)).toBeUndefined();
+    expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
+    noReload(old);
+  });
+
+  it.each(["streaming", "compacting", "pending", "editor", "admitted", "enabled", "bash", "prompt"] as const)("defers idle restart while Pi is blocked by %s", async blocker => {
+    const box = setup(false, () => true), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    if (blocker === "editor") old.state.editor = " "; // Whitespace is still an unsaved draft.
+    else if (blocker === "bash") await old.emit("user_bash", { command: "fixture-command", excludeFromContext: false });
+    else if (blocker === "prompt") await old.emit("ui_prompt_start");
+    else old.state[blocker] = blocker !== "admitted" && blocker !== "enabled";
+    expect(old.registration.readIdleRestart(old.context, idle)).toBeUndefined();
+    noReload(old);
+  });
+
+  it.each(["overlayClosed", "childrenSettled", "jobsSettled", "moveAndStopIdle"] as const)("requires positive %s evidence even when Pi is idle", async key => {
+    const box = setup(false, () => true), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll(2);
+    expect(old.registration.readIdleRestart(old.context, { ...idle, [key]: false })).toBeUndefined();
+    expect(old.registration.readIdleRestart(old.context, { ...idle, [key]: undefined })).toBeUndefined();
+  });
+
+  it("offers the observed target only while the flag and the disk evidence still agree", async () => {
+    let on = true;
+    const box = setup(false, () => on), { old } = box;
+    await old.emit("session_start", { reason: "startup" });
+    box.activate("b");
+    await poll();
+    expect(old.registration.readIdleRestart(old.context, idle)).toBeUndefined();
+    await poll();
+    expect(old.registration.readIdleRestart(old.context, idle)).toEqual({ version: 1, sessionId: "auto-reload-test", homeEpoch: 2,
+      owner: idle.owner, target: { release: box.release("b"), digest: "b".repeat(64), key: expect.any(String) } });
+    expect(old.registration.readIdleRestart(old.context, { ...idle, owner: undefined })).toBeUndefined();
+    expect(old.registration.readIdleRestart(old.context, { ...idle, owner: { ...idle.owner, pid: 0 } })).toBeUndefined();
+    expect(old.registration.readIdleRestart(old.context, { ...idle, homeEpoch: 0 })).toBeUndefined();
+    expect(old.registration.readIdleRestart(old.context, { ...idle, sessionId: "another-session" })).toBeUndefined();
+    on = false;
+    expect(old.registration.readIdleRestart(old.context, idle)).toBeUndefined();
+    on = true;
+    box.activate("a");
+    expect(old.registration.readIdleRestart(old.context, idle)).toBeUndefined();
+    noReload(old);
+  });
 
   it.each(["idle", "busy"] as const)("notices a verified target once without reloading: %s", async owner => {
     const box = setup(), { old } = box;

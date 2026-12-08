@@ -41,6 +41,7 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "ui.spiderGlyphs": false,
   "copyButtons.enabled": true,
   "reload.auto": true,
+  "reload.idleRestart": false,
   "tools.structured": false,
   ...USAGE_DEFAULTS,
   ...COMPACTION_DEFAULTS,
@@ -71,7 +72,7 @@ export const REVIEWER_CONFIG_KEYS: readonly string[] = Object.freeze([
 ]);
 
 export const GLOBAL_ONLY_CONFIG_KEYS: readonly string[] = Object.freeze([
-  "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", ACCENT_KEY, "conversations.enabled",
+  "subagents.extensions", "subagents.profiles.reviewer.excludeTools", "herdr.config", "herdr.enabled", ACCENT_KEY, "conversations.enabled", "reload.idleRestart",
   ...REVIEWER_CONFIG_KEYS,
 ]);
 
@@ -394,7 +395,7 @@ export function controlConfig(op: "get" | "set" | "unset", cwd: ConfigProject, k
   if (op === "set" && key === "subagents.profiles.reviewer.excludeTools" && !isToolSelectorList(value)) {
     throw new Error(`${key} must be a JSON array of nonempty tool selectors without whitespace or commas`);
   }
-  if (op === "set" && INPUT_APPEARANCE_BOOLEAN_KEYS.includes(key) && typeof value !== "boolean") {
+  if (op === "set" && (INPUT_APPEARANCE_BOOLEAN_KEYS.includes(key) || key === "reload.idleRestart") && typeof value !== "boolean") {
     throw new Error(`${key} must be a boolean`);
   }
   if (op === "set" && key === "ui.icons" && !isIconStyle(value)) {

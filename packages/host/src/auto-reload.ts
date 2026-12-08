@@ -4,6 +4,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { paths, preflightNativeReload } from "@spider/db-core";
+import type { ProcessIdentity } from "@spider/db-core/roam/types";
+import { isBoxRestartOffer, type BoxRestartOffer } from "@spider/roam/planned-restart";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
@@ -51,6 +53,16 @@ function readReadyBuild(url: string, box = false): BuildIdentity | null {
 type BoxBundle = { file: string; prefix: string };
 type ReloadTarget = { key: string; identity: BuildIdentity };
 export type PendingBoxUpdate = Readonly<{ release: string; digest: string; key: string; identity: Readonly<BuildIdentity> }>;
+export interface BoxIdleRestartEvidence {
+  sessionId: string;
+  homeEpoch: number;
+  owner: Readonly<ProcessIdentity>;
+  overlayClosed: boolean;
+  childrenSettled: boolean;
+  jobsSettled: boolean;
+  moveAndStopIdle: boolean;
+}
+
 type BoxObservation = { kind: "same" } | { kind: "different"; target: PendingBoxUpdate } | { kind: "unverified" };
 const restartNotice = "Spider update ready. Restart required.";
 const unverifiedSqliteNotice = "Spider could not verify its SQLite library. Restart Pi.";
@@ -172,8 +184,15 @@ export function registerAutoReload(
   busy: () => boolean = () => false,
   interactive: InteractiveReloadActivity = { busy, commandActive: busy, overlayActive: () => false },
   preflight: typeof preflightNativeReload = preflightNativeReload,
-): { isAutomaticReload: () => boolean; activity: ReloadActivity; pendingBoxUpdate: () => PendingBoxUpdate | undefined } {
+  idleRestartEnabled: (cwd: string) => boolean = () => false,
+): {
+  isAutomaticReload: () => boolean;
+  activity: ReloadActivity;
+  pendingBoxUpdate: () => PendingBoxUpdate | undefined;
+  readIdleRestart(ctx: ExtensionContext, proof?: Partial<BoxIdleRestartEvidence>): BoxRestartOffer | undefined;
+} {
   let automaticReload = false;
+  let activeManager: ExtensionContext["sessionManager"] | undefined;
   let pendingBox: PendingBoxUpdate | undefined;
   let promptDepth = 0;
   let pendingBash: PendingBash[] = [];
@@ -230,8 +249,7 @@ export function registerAutoReload(
     }
     return pending.length > 0;
   };
-  // The idle restart workflow will read this target and revalidate it before acting.
-  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => pendingBox, activity: {
+  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => pendingBox, readIdleRestart, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
@@ -279,6 +297,25 @@ export function registerAutoReload(
         eligibleAdmission() && (!requireEnabled || enabled(ctx.cwd)) && !busy() && !wouldInterrupt(ctx.sessionManager.getSessionId());
     } catch { return false; }
   };
+  /** Read-only offer gate. Callers still need to fence new work and recheck at exit. */
+  function readIdleRestart(ctx: ExtensionContext, proof?: Partial<BoxIdleRestartEvidence>): BoxRestartOffer | undefined {
+    try {
+      if (!activeManager || ctx.sessionManager !== activeManager || shared.active !== owner || !box) return;
+      const target = activation.pendingBoxUpdate();
+      if (!target || idleRestartEnabled(ctx.cwd) !== true || !enabled(ctx.cwd) || !eligible(ctx) || !eligibleAdmission()) return;
+      const sessionId = ctx.sessionManager.getSessionId();
+      if (proof?.owner?.pid !== process.pid || proof.sessionId !== sessionId || proof.overlayClosed !== true ||
+          proof.childrenSettled !== true || proof.jobsSettled !== true || proof.moveAndStopIdle !== true) return;
+      if (ctx.isIdle() !== true || ctx.hasPendingMessages() !== false || ctx.ui.getEditorText() !== "" ||
+          promptDepth > 0 || busy() || interactive.busy() || interactive.overlayActive() || inspectBash(ctx, true) ||
+          wouldInterrupt(sessionId)) return;
+      const observed = readBoxObservation(box, loadedKey);
+      if (observed.kind !== "different" || observed.target.key !== target.key) return;
+      const { release, digest, key } = observed.target;
+      const offer = { version: 1, sessionId, homeEpoch: proof.homeEpoch, owner: { ...proof.owner }, target: { release, digest, key } };
+      if (isBoxRestartOffer(offer)) return offer;
+    } catch { /* Unavailable evidence cannot establish an idle restart. */ }
+  }
   const clearBoxObservation = (verifiedRollback = false) => {
     previous = undefined;
     pendingBox = undefined;
@@ -307,6 +344,7 @@ export function registerAutoReload(
     return false;
   };
   const stop = () => {
+    activeManager = undefined;
     clearInterval(timer); timer = undefined;
     stopInput?.(); stopInput = undefined;
     clearBoxObservation();
@@ -423,6 +461,7 @@ export function registerAutoReload(
     // A direct or old-shim import cannot replace its cached module on reload.
     if (!eligible(ctx) || !new URL(bundle.url).searchParams.get("build")) return;
     shared.active = owner;
+    activeManager = ctx.sessionManager;
     if (!box) stopInput = ctx.ui.onTerminalInput?.(() => { activity(); return undefined; });
     timer = setInterval(() => {
       try {

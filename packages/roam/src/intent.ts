@@ -5,6 +5,7 @@ import { assertTestConfigPath } from "@spider/db-core";
 import type { ProcessIdentity } from "@spider/db-core/roam/types";
 import { hash, jsonFiles, privateDirectory, readPrivateJson, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import type { HostIntent } from "./contracts";
+import { isBoxRestartOffer, sameOwner, type PlannedRestart } from "./planned-restart";
 
 /** Migration key for automatic read fences written by older supervisors. Never use for deliberate stops. */
 export const LEGACY_AUTOMATIC_READ_SUSPENSION = "Cannot verify hosting state";
@@ -13,7 +14,7 @@ export type Supervision =
   | { kind: "idle"; nextAttemptAt: number | null }
   | { kind: "launching"; operationId: string; phase: "reserved" | "invoking" }
   | { kind: "live"; identity: ProcessIdentity; stableSince: number };
-export interface IntentState { intent: HostIntent; failures: readonly number[]; supervision: Supervision }
+export interface IntentState { intent: HostIntent; failures: readonly number[]; supervision: Supervision; plannedRestart?: PlannedRestart }
 export interface VersionedIntent { version: number; value: IntentState }
 export type IntentUpdate = { kind: "updated"; version: number } | { kind: "stale"; currentVersion: number | null };
 export interface IntentStore {
@@ -33,6 +34,12 @@ function validate(id: string, value: unknown): asserts value is IntentState {
       !text(intent.file) || !isAbsolute(intent.file) || !text(intent.cwd) || !isAbsolute(intent.cwd) ||
       !(intent.moveId === null || text(intent.moveId)) || !Array.isArray(state.failures) || !state.failures.every(time) ||
       !run || typeof run !== "object") throw new Error("Invalid hosting intent");
+  const plan = state.plannedRestart;
+  if (plan !== undefined && (!plan || !isBoxRestartOffer(plan.offer) || plan.offer.sessionId !== id || plan.offer.homeEpoch !== intent.epoch ||
+      !(plan.phase === "offered" || plan.phase === "acknowledged") ||
+      !(run.kind === "live" && run.identity && sameOwner(plan.offer.owner, run.identity) || run.kind === "launching" && plan.phase === "acknowledged"))) {
+    throw new Error("Invalid planned restart");
+  }
   if (run.kind === "idle" && optionalTime(run.nextAttemptAt)) return;
   if (run.kind === "launching" && typeof run.operationId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(run.operationId) &&
       (run.phase === "reserved" || run.phase === "invoking")) return;

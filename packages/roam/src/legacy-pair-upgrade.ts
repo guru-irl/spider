@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import type { Db } from "@spider/db-core";
 import { parsePublicationFailure } from "./intercom-publication";
 import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
@@ -12,14 +13,25 @@ import { readLocalIdentity } from "./runtime";
 const LEGACY_JOURNAL_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_EVIDENCE_ENTRIES = 1024;
 const MAX_MAILBOX_PROOF_BYTES = 1024;
-type MailboxSnapshot = { file: string; db: Db };
+const MAX_DECODED_EVIDENCE_BYTES = 8 * 1024 * 1024;
+const JOURNAL_SIDECARS = ["-wal", "-shm"] as const;
+const JOURNAL_SUFFIXES = ["", ...JOURNAL_SIDECARS, "-journal"] as const;
+type JournalSidecarName = `journal.db${(typeof JOURNAL_SIDECARS)[number]}`;
+const JOURNAL_PROBE_LIMITS = { operations: 256, actions: 2048, decodedBytes: MAX_DECODED_EVIDENCE_BYTES, milliseconds: 1000 };
+type JournalProbeLimits = typeof JOURNAL_PROBE_LIMITS;
+type EvidenceDatabase = Pick<Db, "prepare"> | Pick<DatabaseSync, "prepare">;
+type MailboxSnapshot = { file: string; db: Db; verdictOnly: boolean };
 type MirrorRow = { id: number; from_session: string | null; to_session: string | null; kind: string | null; body: string | null;
-  created_at: number; delivered_at: number | null; read_at: number | null };
+  created_at: number; delivered_at?: number | null; read_at?: number | null };
+const mirrorText = ["from_session", "to_session", "kind", "body"] as const;
+const textBytesSql = (columns: readonly string[]) => columns.map(column => `coalesce(octet_length(${column}),0)`).join("+");
 
 const directoryIdentity = (stat: BigIntStats): string =>
   [stat.dev, stat.ino, stat.mode & 0o170000n, stat.uid].join(":");
 const stamp = (stat: BigIntStats): string =>
   [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+const journalBinding = (stat: BigIntStats | null): string | null => stat &&
+  [stat.dev, stat.ino, stat.mode, stat.uid, stat.nlink].join(":");
 
 function statIfPresent(file: string): BigIntStats | null {
   try { return lstatSync(file, { bigint: true }); }
@@ -41,6 +53,14 @@ function readEntryNames(file: string, limit: number): string[] {
 class EvidenceChanged extends Error {
   readonly code = "legacy-evidence-changed";
   constructor() { super("Evidence changed during inspection"); }
+}
+
+class JournalSidecarsChanged extends Error {
+  readonly createdSidecars: readonly JournalSidecarName[];
+  constructor(createdSidecars: readonly JournalSidecarName[]) {
+    super("legacy-upgrade-unverified-journal-sidecar-changed-during-probe");
+    this.createdSidecars = createdSidecars;
+  }
 }
 
 /** An ENOENT is absence only after proving the nearest existing ancestor is safe. */
@@ -106,6 +126,8 @@ const digest = (value: unknown): value is string => typeof value === "string" &&
 const safeId = (value: unknown): string => typeof value === "string" ? value.replace(/[^A-Za-z0-9._:-]/g, "?").slice(0, 128) : "unknown";
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const owned = (stat: BigIntStats): boolean => typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
+const privateJournalFile = (stat: BigIntStats): boolean => stat.isFile() && !stat.isSymbolicLink() && owned(stat) && stat.nlink === 1n &&
+  (process.platform === "win32" || (stat.mode & 0o7777n) === 0o600n);
 class MarkerObservation {
   private readonly hash = createHash("sha256");
   private readonly findings = new Set<string>();
@@ -113,10 +135,11 @@ class MarkerObservation {
   private readonly evidence = new Map<string, string | null>();
   private readonly directoryEntries = new Map<string, string[]>();
   private count = 0;
+  private mailboxBytes = 0;
   private readonly mailbox = { attached: 0, detached: 0 };
 
   private record(label: string, value: string): void { this.hash.update(label).update("\0").update(value).update("\n"); }
-  private stat(file: string, label: string, kind: "evidence" | "ancestor" = "evidence"): BigIntStats | null {
+  private stat(file: string, label: string, kind: "evidence" | "ancestor" = "evidence", fingerprint = true): BigIntStats | null {
     const stat = statIfPresent(file);
     const value = stat ? (kind === "ancestor" ? directoryIdentity(stat) : stamp(stat)) : null;
     if (kind === "evidence") {
@@ -124,7 +147,7 @@ class MarkerObservation {
       if (before !== undefined && before !== value) throw new EvidenceChanged();
       this.evidence.set(file, value);
     }
-    this.record(label, value ?? "absent");
+    if (fingerprint) this.record(label, value ?? "absent");
     return stat;
   }
   private withStableEvidence(observe: () => void): void {
@@ -143,8 +166,8 @@ class MarkerObservation {
       this.directoryEntries.clear();
     }
   }
-  private directory(file: string, label: string, privateMode: boolean, kind: "evidence" | "ancestor" = "evidence"): BigIntStats | null {
-    const stat = this.stat(file, label, kind);
+  private directory(file: string, label: string, privateMode: boolean, kind: "evidence" | "ancestor" = "evidence", fingerprint = true): BigIntStats | null {
+    const stat = this.stat(file, label, kind, fingerprint);
     if (!stat) { verifyMissingLegacyDirectory(file); return null; }
     const mode = stat.mode & 0o7777n;
     if (!stat.isDirectory() || stat.isSymbolicLink() || !owned(stat) || realpathSync(file) !== file ||
@@ -174,10 +197,21 @@ class MarkerObservation {
     catch { return false; }
     if (!object(proof) || Object.keys(proof).length !== 2 || !Object.hasOwn(proof, "messageId") || proof.kind !== "local" ||
         typeof proof.messageId !== "string" || proof.messageId.length === 0 || proof.messageId.length > 256) return false;
-    const row = snapshot.db.prepare("SELECT id,from_session,to_session,kind,body,created_at,delivered_at,read_at FROM message_mirror WHERE id=?").get(id) as MirrorRow | undefined;
+    if (snapshot.verdictOnly) {
+      const size = snapshot.db.prepare(`SELECT ${textBytesSql([...mirrorText, "created_at"])} AS bytes FROM message_mirror WHERE id=?`).get(id) as { bytes: number } | undefined;
+      if (!size) return false; // A detached receipt cannot prove its row digest.
+      if (!Number.isSafeInteger(size.bytes) || size.bytes < 0) throw new Error("Invalid mailbox proof size");
+      this.mailboxBytes += size.bytes + bytes.length;
+      if (this.mailboxBytes > MAX_DECODED_EVIDENCE_BYTES) throw new Error("Mailbox evidence byte limit");
+    }
+    const flags = snapshot.verdictOnly ? "" : ",delivered_at,read_at";
+    const row = snapshot.db.prepare(`SELECT id,from_session,to_session,kind,body,created_at${flags} FROM message_mirror WHERE id=?`).get(id) as MirrorRow | undefined;
+    if (snapshot.verdictOnly && (!row || row.id !== id || !Number.isSafeInteger(row.created_at) ||
+        mirrorText.some(column => row[column] !== null && typeof row[column] !== "string"))) return false;
     // Match MessageStore's original source path and payload, not the snapshot filename.
     const digest = row && createHash("sha256").update(JSON.stringify([snapshot.file, row.id, row.from_session, row.to_session, row.kind, row.body, row.created_at])).digest("hex");
     const classification = !row ? "detached" : digest === match[2] ? "attached" : "mismatch";
+    if (snapshot.verdictOnly) return classification === "attached";
     this.record("local-mailbox", JSON.stringify([classification, createHash("sha256").update(bytes).digest("hex"), digest, row?.delivered_at, row?.read_at]));
     if (classification === "mismatch") return false;
     this.mailbox[classification]++;
@@ -185,7 +219,10 @@ class MarkerObservation {
   }
   private scan(file: string, label: string, privateMode: boolean, pairRoot: boolean, depth = 0, pairNamespace = pairRoot, mailbox?: MailboxSnapshot): void {
     if (depth > 8) throw new Error("Evidence nesting limit");
-    const before = this.directory(file, label, privateMode);
+    // Pin all files for this pass. Only unproved routes affect the bootstrap's
+    // fingerprint across passes, since ordinary local mail can come and go.
+    const fingerprint = !mailbox?.verdictOnly;
+    const before = this.directory(file, label, privateMode, "evidence", fingerprint);
     if (!before) return;
     const fd = openSync(file, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -198,7 +235,7 @@ class MarkerObservation {
       this.count += names.length;
       this.directoryEntries.set(file, names);
       for (const name of names) {
-        const child = join(file, name), childLabel = `${label}/${name}`, current = this.stat(child, childLabel);
+        const child = join(file, name), childLabel = `${label}/${name}`, current = this.stat(child, childLabel, "evidence", fingerprint);
         if (!current) throw new Error("Evidence entry disappeared");
         if (pairRoot && ["queue.db-wal", "queue.db-shm", "queue.db-journal"].includes(name) && !queue)
           this.unknown.add("legacy intercom queue sidecar without queue");
@@ -209,6 +246,7 @@ class MarkerObservation {
           throw new Error("Unsafe evidence entry");
         }
         if (mailbox && (before.mode & 0o7777n) === 0o700n && this.localProof(child, name, current, mailbox)) continue;
+        if (!fingerprint) this.record(childLabel, stamp(current));
         this.findings.add(finding);
         if (current.isDirectory()) this.scan(child, childLabel, privateMode, false, depth + 1, pairNamespace);
       }
@@ -292,28 +330,83 @@ class MarkerObservation {
       }));
     } catch { this.unknown.add("legacy intercom route ledger unavailable"); }
   }
-  journal(root: string): Db | undefined {
+  private inJournalDirectory<T>(root: string, observe: (roam: string) => T): T | undefined {
     if (!isAbsolute(root) || resolve(root) !== root) throw new Error("Unsafe journal root");
+    const rootBefore = this.directory(root, "journal-root", false, "ancestor");
+    if (!rootBefore) return undefined;
+    return withPinnedLegacyDirectory(root, rootBefore, () => {
+      const roam = join(root, "roam"), before = this.directory(roam, "journal-directory", true, "ancestor");
+      return before ? withPinnedLegacyDirectory(roam, before, () => observe(roam)) : undefined;
+    });
+  }
+  journal(root: string, open: (file: string) => DatabaseSync, overrides?: Partial<JournalProbeLimits>): LegacyPairObservation | undefined {
+    const limits = { ...JOURNAL_PROBE_LIMITS, ...overrides }, deadline = performance.now() + limits.milliseconds;
+    const checkTime = () => { if (performance.now() >= deadline) throw new Error("Journal proof deadline"); };
+    const observation = this.inJournalDirectory(root, roam => {
+      const file = join(roam, "journal.db");
+      const before = JOURNAL_SUFFIXES.map(suffix => statIfPresent(file + suffix));
+      if (before.some(info => info && !privateJournalFile(info)) || before[3] || !before[0] && (before[1] || before[2]))
+        throw new Error("Unsafe journal evidence");
+      if (!before[0]) return undefined;
+      // Do not open an idle journal. If its last holder exits after this
+      // check, SQLite can still create an empty WAL before taking a read lock.
+      if (!before[1] || !before[2]) throw new Error("legacy-upgrade-unverified-journal-sidecars-absent");
+      const bindings = before.map(journalBinding);
+      const verify = () => {
+        const after = JOURNAL_SUFFIXES.map(suffix => statIfPresent(file + suffix));
+        if (journalBinding(after[0]) !== bindings[0] || after[3]) throw new EvidenceChanged();
+        let changed = false;
+        const created: JournalSidecarName[] = [];
+        for (const [index, suffix] of JOURNAL_SIDECARS.entries()) {
+          const i = index + 1, old = before[i], next = after[i];
+          if (journalBinding(next) === bindings[i]) continue;
+          changed = true;
+          // Size may change on a live inode. Report only new empty files,
+          // without attributing a concurrent process's write to this probe.
+          if (next?.size === 0n && privateJournalFile(next) && (next.dev !== old?.dev || next.ino !== old?.ino))
+            created.push(`journal.db${suffix}`);
+        }
+        if (changed) throw new JournalSidecarsChanged(created);
+      };
+      checkTime();
+      try {
+        const db = open(file);
+        try {
+          if (db.location() !== file) throw new EvidenceChanged();
+          verify();
+          db.exec("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; BEGIN");
+          const proof = inspectLegacyPairJournal(db, { limits, checkTime });
+          verify(); // Check the binding while the read locks are held.
+          db.exec("ROLLBACK");
+          // Across passes compare the main binding and enrollment evidence,
+          // not the live sidecar stamps.
+          this.record("journal-binding", bindings[0]!);
+          this.record("journal-projection", proof.fingerprint);
+          return { inventory: proof.inventory, fingerprint: this.hash.digest("hex") };
+        } finally { db.close(); }
+      } finally {
+        // Check even if SQLite failed before acquiring a read lock. Never
+        // clean up a sidecar; the next holder may already be using it.
+        verify();
+      }
+    });
+    checkTime();
+    return observation;
+  }
+  journalSnapshot(root: string): Db | undefined {
     const opened: { snapshot?: Db } = {};
     try {
-      const rootBefore = this.directory(root, "journal-root", false, "ancestor");
-      if (!rootBefore) return undefined;
-      withPinnedLegacyDirectory(root, rootBefore, () => {
-        const roam = join(root, "roam"), roamBefore = this.directory(roam, "journal-directory", true, "ancestor");
-        if (!roamBefore) return;
-        withPinnedLegacyDirectory(roam, roamBefore, () => this.withStableEvidence(() => {
-          const file = join(roam, "journal.db"), suffixes = ["", "-wal", "-shm", "-journal"];
-          const before = suffixes.map(suffix => this.stat(file + suffix, `journal${suffix}`));
-          for (const info of before) if (info && (!info.isFile() || info.isSymbolicLink() || !owned(info) || info.nlink !== 1n ||
-              info.size > BigInt(LEGACY_JOURNAL_MAX_BYTES) || process.platform !== "win32" && (info.mode & 0o7777n) !== 0o600n))
-            throw new Error("Unsafe journal evidence");
-          if (before[3] || !before[0] && before.slice(1).some(Boolean) ||
-              (before[0]?.size ?? 0n) + (before[1]?.size ?? 0n) > BigInt(LEGACY_JOURNAL_MAX_BYTES)) throw new Error("Unverifiable journal evidence");
-          if (!before[0]) return;
-          opened.snapshot = openDiagnosticSnapshot(file);
-          if (!opened.snapshot) throw new Error("Journal disappeared");
-        }));
-      });
+      this.inJournalDirectory(root, roam => this.withStableEvidence(() => {
+        const file = join(roam, "journal.db");
+        const before = JOURNAL_SUFFIXES.map(suffix => this.stat(file + suffix, `journal${suffix}`));
+        for (const info of before) if (info && (!privateJournalFile(info) || info.size > BigInt(LEGACY_JOURNAL_MAX_BYTES)))
+          throw new Error("Unsafe journal evidence");
+        if (before[3] || !before[0] && before.slice(1).some(Boolean) ||
+            (before[0]?.size ?? 0n) + (before[1]?.size ?? 0n) > BigInt(LEGACY_JOURNAL_MAX_BYTES)) throw new Error("Unverifiable journal evidence");
+        if (!before[0]) return;
+        opened.snapshot = openDiagnosticSnapshot(file);
+        if (!opened.snapshot) throw new Error("Journal disappeared");
+      }));
       return opened.snapshot;
     } catch (error) {
       opened.snapshot?.close();
@@ -355,16 +448,21 @@ export function inspectLegacyPairServices(run: (args: readonly string[]) => { st
   } catch { return "legacy-upgrade-unverified"; }
 }
 
-/** Inspect the shared journal without following or modifying its source paths. */
+/** Local diagnostics keep using a private snapshot rather than opening the live journal. */
 export function openLegacyJournalSnapshot(root: string): Db | undefined {
-  return new MarkerObservation().journal(root);
+  return new MarkerObservation().journalSnapshot(root);
+}
+
+/** Only the standalone bootstrap process may take this read transaction. */
+export function inspectBootstrapLegacyPairJournal(root: string, open: (file: string) => DatabaseSync, limits?: Partial<JournalProbeLimits>): LegacyPairObservation | undefined {
+  return new MarkerObservation().journal(root, open, limits);
 }
 
 /** Pass a snapshot only for the verified global store. All other ledgers stay conservative. */
-export function inspectLegacyPairRouteLedger(storeFile: string, globalSnapshot?: Db): LegacyPairObservation {
+export function inspectLegacyPairRouteLedger(storeFile: string, globalSnapshot?: Db, options?: { verdictOnly: true }): LegacyPairObservation {
   const observation = new MarkerObservation();
   const mailbox = globalSnapshot && basename(storeFile) === "spider.db" && resolve(storeFile) === storeFile
-    ? { file: storeFile, db: globalSnapshot } : undefined;
+    ? { file: storeFile, db: globalSnapshot, verdictOnly: options?.verdictOnly === true } : undefined;
   observation.routeLedger(dirname(storeFile), mailbox);
   return observation.result();
 }
@@ -456,19 +554,65 @@ function enrollmentFinding(operation: EnrollmentOperation, actions: readonly Enr
   return approval.pairs.every(id => cancelled.has(id)) ? "ready" : "blocked";
 }
 
-/** Classify exact enrollment operations from the caller's existing private journal snapshot. */
-export function inspectLegacyPairJournal(db: Db): LegacyPairObservation {
+const operationsSql = "FROM roam_operations WHERE kind='intercom-enrollment' ORDER BY operation_id";
+const actionsSql = "WHERE operation_id=? ORDER BY seq";
+const operationColumns = ["operation_id", "machine_id", "expected_epoch", "digest", "result_json"];
+const actionColumns = ["seq", "action", "result_json"];
+type JournalProbe = { limits: JournalProbeLimits; checkTime: () => void };
+
+/** In the bootstrap transaction, bound the projection before decoding any payload. */
+function boundedEnrollmentProjection(db: EvidenceDatabase, { limits, checkTime }: JournalProbe) {
+  checkTime();
+  if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal" || db.prepare("PRAGMA encoding").get()?.encoding !== "UTF-8" ||
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('roam_operations','roam_operation_actions')").all().length !== 2)
+    throw new Error("Invalid journal layout");
+  // N has an operation ID index, but no index on kind. Cap work on that scan
+  // separately from the selected enrollment rows. No unrelated payloads are read.
+  if (db.prepare("SELECT 1 FROM roam_operations LIMIT 1 OFFSET 131072").get()) throw new Error("Journal scan limit");
+  let bytesRemaining = limits.decodedBytes, actionsRemaining = limits.actions;
+  function rows<T>(from: string, columns: readonly string[], limit: number, ...args: string[]): T[] {
+    checkTime();
+    const sizes = db.prepare(`SELECT ${textBytesSql(columns)} AS bytes ${from} LIMIT ?`).all(...args, limit + 1) as { bytes: number }[];
+    if (sizes.length > limit) throw new Error("Journal row limit");
+    for (const { bytes } of sizes) {
+      if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > bytesRemaining) throw new Error("Journal evidence byte limit");
+      bytesRemaining -= bytes;
+    }
+    checkTime();
+    return sizes.length ? db.prepare(`SELECT ${columns} ${from} LIMIT ?`).all(...args, sizes.length) as T[] : [];
+  }
+  return {
+    operations: () => rows<EnrollmentOperation>(operationsSql, operationColumns, limits.operations),
+    actions: (id: string) => {
+      const actions = rows<EnrollmentAction>(`FROM roam_operation_actions INDEXED BY roam_operation_actions_id ${actionsSql}`,
+        actionColumns, actionsRemaining, id);
+      actionsRemaining -= actions.length;
+      return actions;
+    },
+  };
+}
+
+/** Classify the caller's one SQLite view of enrollment operations and actions. */
+export function inspectLegacyPairJournal(db: EvidenceDatabase, probe?: JournalProbe): LegacyPairObservation {
   const hash = createHash("sha256"), findings: string[] = [], unknown: string[] = [];
-  const operations = db.prepare("SELECT operation_id,machine_id,expected_epoch,digest,result_json FROM roam_operations WHERE kind='intercom-enrollment' ORDER BY operation_id LIMIT 257").all() as EnrollmentOperation[];
+  const read = probe ? boundedEnrollmentProjection(db, probe) : {
+    operations: () => db.prepare(`SELECT ${operationColumns} ${operationsSql} LIMIT 257`).all() as EnrollmentOperation[],
+    actions: (id: string) => db.prepare(`SELECT ${actionColumns} FROM roam_operation_actions ${actionsSql} LIMIT 2049`).all(id) as EnrollmentAction[],
+  };
+  const operations = read.operations();
   if (operations.length > 256) unknown.push("legacy intercom enrollment inventory exceeds limit");
   for (const operation of operations.slice(0, 256)) {
     const id = safeId(operation.operation_id), label = `legacy intercom enrollment operation ${id}`;
     try {
-      const actions = db.prepare("SELECT seq,action,result_json FROM roam_operation_actions WHERE operation_id=? ORDER BY seq LIMIT 2049").all(operation.operation_id) as EnrollmentAction[];
+      if (probe && !identifier(operation.operation_id)) throw new Error("Invalid enrollment operation");
+      const actions = read.actions(operation.operation_id);
       if (actions.length > 2048) throw new Error("Enrollment action limit");
       hash.update(JSON.stringify([operation, actions])).update("\n");
       if (enrollmentFinding(operation, actions) === "blocked") findings.push(label);
-    } catch { unknown.push(`${label} unavailable`); }
+    } catch (error) {
+      if (probe) throw error;
+      unknown.push(`${label} unavailable`);
+    }
   }
   const inventory: LegacyUpgradeInventory = unknown.length ? { status: "legacy-upgrade-unverified", findings: [...unknown, ...findings] }
     : findings.length ? { status: "legacy-upgrade-blocked", findings } : { status: "legacy-upgrade-ready", findings: [] };

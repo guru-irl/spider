@@ -17,8 +17,8 @@ import { selectedRemoteSource } from "./selected-remote-source";
 
 export const BOOTSTRAP_HOME_SCRIPT = `process.stdout.write(JSON.stringify(require("node:fs").realpathSync(require("node:os").homedir())));`;
 
-// A fresh box may not have Spider installed. Send the same read-only pair inventory
-// used by doctor rather than depending on the destination's previous release.
+// A fresh box may not have Spider installed. Run the pair inventory without
+// depending on the destination's previous release.
 const pairStart = pairUpgradeSource.indexOf("const LEGACY_JOURNAL_MAX_BYTES");
 const snapshotBody = (source: string) => source.replace(/^import .*\n/gm, "").replace(/^export /gm, "");
 const publicationStart = publicationSource.indexOf("export function parsePublicationFailure");
@@ -53,6 +53,7 @@ import { constants as osConstants, endianness, homedir, platform, tmpdir } from 
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 ${machineIdSource.replace(/^export /gm, "")}
 const { parseConfig, withoutWorkspaceLimit } = (() => {
 const DEFAULT_LIMITS = ${JSON.stringify(DEFAULT_LIMITS)};
@@ -147,13 +148,19 @@ function catalogRoutes(root) {
       files.push(join(directory, ".spider", "repo.db"));
     }
     files.push(...locators.values());
-    return { files, rows: [projects, worktrees, repos, redirects, linked], global: inspectLegacyPairRouteLedger(file, db) };
+    return { files, rows: [projects, worktrees, repos, redirects, linked], global: inspectLegacyPairRouteLedger(file, db, { verdictOnly: true }) };
   } finally { db.close(); }
 }
-function inspectPairEvidence(root, home) {
+function inspectPairEvidence(root, home, journalLimits?) {
   const observations = [inspectLegacyPairUpgrade(root, { home, skipGlobalLedger: true })];
-  const journal = openLegacyJournalSnapshot(root);
-  if (journal) try { observations.push(inspectLegacyPairJournal(journal)); } finally { journal.close(); }
+  const journal = inspectBootstrapLegacyPairJournal(root, file => {
+    assertTestFixturePath(file, "legacy journal proof");
+    const uri = pathToFileURL(file);
+    // SQLite still takes its WAL read locks. The POSIX VFS must not initialize SHM.
+    uri.searchParams.set("readonly_shm", "1");
+    return new DatabaseSync(uri, { readOnly: true, timeout: 0 });
+  }, journalLimits);
+  if (journal) observations.push(journal);
   const catalog = catalogRoutes(root), parents = new Set([root]);
   observations.push(catalog.global);
   for (const file of [join(root, "roam", "stores", "replica.db"), ...catalog.files]) {
@@ -172,6 +179,7 @@ try {
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).sort().join() !== "globalRoot,home" ||
       !valid(input.home) || !valid(input.globalRoot) || input.home !== realpathSync(homedir()) ||
       !(input.globalRoot === input.home || input.globalRoot.startsWith(input.home + sep))) throw new Error("Invalid request");
+  process.umask(0o077);
   const first = inspectPairEvidence(input.globalRoot, input.home), second = inspectPairEvidence(input.globalRoot, input.home);
   let value = first.fingerprint === second.fingerprint && first.status === second.status ? second.status : "legacy-upgrade-unverified";
   if (value === "legacy-upgrade-ready") value = inspectLegacyPairServices(args => spawnSync("systemctl", args,
@@ -180,7 +188,8 @@ try {
 } catch (error) {
   const reasons = ${JSON.stringify(Object.keys(LEGACY_PAIR_INVENTORY_FAILURES))};
   const value = error instanceof Error && reasons.includes(error.message) ? error.message : "legacy-upgrade-unverified";
-  process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value }));
+  process.stdout.write(JSON.stringify({ version: 1, kind: "legacy-pair", value,
+    ...(error instanceof JournalSidecarsChanged ? { createdSidecars: error.createdSidecars } : {}) }));
 }
 `;
 

@@ -48,6 +48,10 @@ Installing a compatible build does not turn on decision, status report, or track
 
 Apply requires fresh proof of the installed and loaded fleet and the completed history restore. For each displaced decision, it checks the original archived row and delivery identity in the hub store against the current owner's winner. An archive on the destination alone is not enough. The hub holds new moves and affected sync while it prepares and seeds stores. After an interruption, it reads each store's receipt before sending another step. It opens traffic only after reading back all layouts and seed completions.
 
+With separate controller approval, `activate-session-rows --deactivate` stops new seeds and removes only the optional triggers. The hub keeps moves and affected sync held until it reads back every removal receipt and verifies both startup indexes on each prepared store. If a removal is interrupted, the same command resumes from those receipts. Its `--json` output identifies pending stores. An older apply digest cannot reopen the retired activation.
+
+The compatible build stays installed after deactivation. Ordinary sync continues from the existing cursors and exports the optional rows it already recorded. New decision, report, and tracked PR writes stay local. Deactivation preserves delivered answers and does not replay them.
+
 Until the resident hub and enrolled receivers have these proof sources bound, `activate-session-rows` refuses without opening a store. Ordinary core replication and the separate conversation feed do not use this command.
 
 ## Recover a v0 home after global database loss

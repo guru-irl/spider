@@ -93,6 +93,7 @@ const HELP = `Usage: spider <command>
   spider roam activate-session-rows --plan [--json]
   spider roam activate-session-rows --restore <plan-digest> [--json]
   spider roam activate-session-rows --apply <activation-digest> [--json]
+  spider roam activate-session-rows --deactivate [--json]
 
 For machine-readable output, --json must come last except with stop and start.
 Stop and start accept their flags in any order. Use -- before a session name starting with a dash.
@@ -201,12 +202,13 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
   if (argv[0] === "roam" && argv[1] === "activate-session-rows") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
     const [flag, digest] = args;
-    const command: SessionRowActivationCommand | null = flag === "--plan" && args.length === 1 ? { kind: "plan" }
+    const command: SessionRowActivationCommand | null = args.length === 1 && flag === "--plan" ? { kind: "plan" }
+      : args.length === 1 && flag === "--deactivate" ? { kind: "deactivate" }
       : args.length === 2 && isSessionRowReleaseDigest(digest) && (flag === "--restore" || flag === "--apply")
         ? { kind: flag === "--restore" ? "restore" : "apply", digest } : null;
     if (!command) {
       if (json) io.out(`${JSON.stringify({ code: 2, reason: "invalid-arguments" })}\n`);
-      else io.err("Use spider roam activate-session-rows --plan, --restore <plan-digest>, or --apply <activation-digest>.\n");
+      else io.err("Use spider roam activate-session-rows --plan, --restore <plan-digest>, --apply <activation-digest>, or --deactivate.\n");
       return 2;
     }
     const run = options?.v0?.sessionRowActivation;

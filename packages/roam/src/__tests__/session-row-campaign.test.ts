@@ -224,14 +224,15 @@ function fixture() {
       } else expect(saved).toMatchObject({ phase: "applying", releaseId: receivedId });
       const receipt = sql(pin, db => {
         if (request.action !== "seed-store") return runFixtureLayout(db, input, pin, effect.assertCurrent);
-        if (step.index === 0) {
-          // Keep the bounded seed acknowledgement controlled, but put its rows
-          // in the real ledger that the two exporters and receivers consume.
-          expect(seedSession(db, request.home.sessionId, request.home.homeEpoch, pin.storeKey, 64 * 1024).complete).toBe(true);
-        }
-        return fixtureReceipt(db, input, { status: pin.machineId === boxId && step.index === 0 ? "progress" : "complete",
-          proof: { home: request.home, sourceCut: request.seedCut, seedDigest: fact(step) },
-          boundary: { family: "decisions", through: 1, committedRows: step.index === 0 ? 1 : 0 } });
+        return db.raw.transaction(() => {
+          // Keep the controlled seed reply atomic with the real ledger rows.
+          if (step.index === 0) expect(seedSession(db, request.home.sessionId, request.home.homeEpoch, pin.storeKey, 64 * 1024).complete).toBe(true);
+          const receipt = fixtureReceipt(db, input, { status: pin.machineId === boxId && step.index === 0 ? "progress" : "complete",
+            proof: { home: request.home, sourceCut: request.seedCut, seedDigest: fact(step) },
+            boundary: { family: "decisions", through: 1, committedRows: step.index === 0 ? 1 : 0 } });
+          effect.assertCurrent();
+          return receipt;
+        }).immediate();
       });
       if (receipt.status === "held") return receipt;
       commits.push(`${pin.machineId}:${request.action}:${step.index}`);

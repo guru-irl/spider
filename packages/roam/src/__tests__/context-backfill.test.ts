@@ -4,15 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, onTestFinished } from "vitest";
-import { openDb, type Db } from "@spider/db-core";
+import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
-import { withStoreLinkFence } from "@spider/db-core/roam/store-links";
-import * as pinnedModule from "../context-backfill";
 import { beginConversationFeed, conversationFeedHead, conversationFeedPosition } from "@spider/db-core/roam/conversation-feed";
 import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
+import { withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import { conversationHits, readAround } from "../../../context/src/conversations/search";
 import { legacyFeedCases, legacySession, preBackfillConversations, siblingSession } from "../../../db-core/src/__tests__/fixtures/pre-backfill-conversations";
-import { applyContextBackfill, backfillLayoutInactive, inspectBackfill, planContextBackfill, type BackfillApproval, type BackfillBasis,
+import { applyBackfillConversationPage, applyContextBackfill, backfillLayoutInactive, inspectBackfill, planContextBackfill,
+  type BackfillApproval, type BackfillBasis,
   type BackfillDeparture, type BackfillDigest, type BackfillInspection, type BackfillInspectionArgs,
   type BackfillInspectionResult, type BackfillPorts, type BackfillPin, type BackfillSessionScope } from "../context-backfill";
 import type { RelocateHome, RelocateId, SessionId } from "../relocate/types";
@@ -22,6 +22,7 @@ import vectors from "./fixtures/context-backfill-v1.json";
 // agreement test, the fixture reads real SQLite rows for both source and owner proofs.
 const approvedInspect = vectors.inspectArgs as unknown as BackfillInspectionArgs;
 const approvedReply = vectors.inspected as unknown as Extract<BackfillInspectionResult, { status: "observed" }>;
+const fixedFeed = approvedReply.proof.feed!;
 const { hubMachineId, manifestDigest, releaseId } = approvedInspect;
 const { source: hubRepo } = approvedInspect.request.basis.sourceCut;
 const boxRepo = approvedReply.target;
@@ -53,6 +54,13 @@ function fixture(fixedVector = false) {
       if (pin.storeKey.startsWith("repo:")) {
         db.prepare("INSERT INTO conversation_messages VALUES (?, 4, ?)").run(primary.home.sessionId, "Synthetic source conversation");
         db.prepare("INSERT INTO content VALUES (1, ?)").run("Synthetic chunk");
+        // Keep the E-1 wire vector exact. The E-2 cases get receipts from the real receiver.
+        if (pin === boxRepo) {
+          db.exec(`CREATE TABLE conversation_feed(scope TEXT PRIMARY KEY, source_stream TEXT, target_stream TEXT,
+            generation TEXT, cursor INTEGER, head INTEGER, collision INTEGER, blocked_through INTEGER, active INTEGER)`);
+          db.prepare("INSERT INTO conversation_feed VALUES (?,?,?,?,?,?,NULL,NULL,1)")
+            .run(primary.home.sessionId, fixedFeed.sourceStream, pin.streamId, fixedFeed.generation, fixedFeed.cursor, fixedFeed.head);
+        }
       } else {
         db.prepare("INSERT INTO decisions VALUES (?, ?, ?)").run(winner.session_id, winner.number,
           pin.machineId === hubMachineId ? displaced.answer_json : winner.answer_json);
@@ -113,10 +121,13 @@ function fixture(fixedVector = false) {
       const { source, through } = basis.sourceCut;
       return withStore(source, true, db => {
         if (!backfillLayoutInactive(db)) return { status: "held", code: "layout-drift" };
-        return { status: "observed", cut: { source, through,
+        const repo = source.storeKey.startsWith("repo:");
+        const conversation = repo && basis.scope.kind === "session"
+          ? { generation: fixedFeed.generation, head: basis.scope.home.sessionId === primary.home.sessionId ? fixedFeed.head : 0 }
+          : null;
+        return { status: "observed", conversation, cut: { source, through,
           projectionDigest: fixedVector && basis.scope.kind === "session" && source.storeKey === hubRepo.storeKey
-            ? approvedInspect.request.basis.sourceCut.projectionDigest
-            : sourceProjection(db, basis.scope, source.storeKey.startsWith("repo:")) } };
+            ? approvedInspect.request.basis.sourceCut.projectionDigest : sourceProjection(db, basis.scope, repo) } };
       });
     },
     async inspect(args) {
@@ -126,7 +137,7 @@ function fixture(fixedVector = false) {
       return withStore(requested, true, db => {
         db.exec("BEGIN");
         try {
-          return inspectBackfill(args, { pin, db, readProof(request): BackfillInspection {
+          return inspectBackfill(args, { pin, db, readProof(request): Omit<BackfillInspection, "feed"> {
             const { basis, page, undo } = request;
             if (fixedVector && page.family === "conversation") return approvedReply.proof;
             const items = rows(db, page.family, basis.scope).map(row => ({ keyDigest: digest(row.ordinal),
@@ -140,9 +151,7 @@ function fixture(fixedVector = false) {
               db.prepare("SELECT answer_json FROM decisions WHERE session_id=? AND number=?").get(record.session_id, record.number)?.answer_json === record.answer_json);
             return { departureProofDigest: basis.scope.kind === "session" ? departures.get(basis.scope.home.moveId!)!.scope.departureDigest : basis.scope.homesDigest,
               schemaDigest: digest("inactive fixture schema"), projectionDigest: digest(items),
-              nextAfter: null, feed: page.family === "conversation" && basis.scope.kind === "session" && basis.scope.home.sessionId === primary.home.sessionId
-                ? approvedReply.proof.feed : null,
-              items, undo: undo !== null && proved ? { ...undo, through: 1, tail: "sql-proved" } : null };
+              nextAfter: null, items, undo: undo !== null && proved ? { ...undo, through: 1, tail: "sql-proved" } : null };
           } });
         } finally { db.exec("ROLLBACK"); }
       });
@@ -310,10 +319,14 @@ function realFeedFixture(divergence: Parameters<typeof preBackfillConversations>
   f.ports.inspect = async args => {
     if (args.request.page.family !== "conversation") return inspect(args);
     f.argsSent.push(args);
-    return owner.raw.transaction(() => inspectBackfill(args, { pin: boxRepo, db: owner, readProof() {
-      return { departureProofDigest: departure.scope.departureDigest, schemaDigest: digest("fixture repo schema"),
-        projectionDigest: digest(conversationRows(owner)), items: [], nextAfter: null, feed: null, undo: null };
-    } })).deferred();
+    const db = openDbReadOnly(owner.raw.name, { busyTimeoutMs: 0 });
+    if (!db) throw new Error("Fixture owner database is missing");
+    try {
+      return db.raw.transaction(() => inspectBackfill(args, { pin: boxRepo, db, readProof() {
+        return { departureProofDigest: departure.scope.departureDigest, schemaDigest: digest("fixture repo schema"),
+          projectionDigest: digest(conversationRows(db)), items: [], nextAfter: null, undo: null };
+      } })).deferred();
+    } finally { db.close(); }
   };
   const snapshot = () => ({ rows: conversationRows(owner),
     writes: owner.prepare("SELECT total_changes()").pluck().get(),
@@ -384,8 +397,7 @@ function conversationBatch(divergence: Parameters<typeof preBackfillConversation
       return run(f.owner);
     },
   };
-  // Keep the pinned-baseline run an assertion failure while the export is absent.
-  const submit = (candidate = work) => Reflect.get(pinnedModule, "applyBackfillConversationPage")?.(candidate, store);
+  const submit = (candidate = work) => applyBackfillConversationPage(candidate, store);
   return { ...f, catalog, work, writes, submit };
 }
 

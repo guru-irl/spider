@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
+import type { Db } from "@spider/db-core";
 import { isRoamUuid } from "@spider/db-core/roam/codec";
+import {
+  applyConversationPage, decodeConversationPage, isConversationGeneration,
+  type ConversationFeedHead, type ConversationFeedPosition,
+} from "@spider/db-core/roam/conversation-feed";
 import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 import { validUnicode } from "@spider/db-core/roam/hlc";
+import { withStoreLinkFence } from "@spider/db-core/roam/store-links";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { parseMoveStores } from "./relocate/folder-registry";
 import { parseMoveId } from "./relocate/journal";
@@ -27,8 +33,7 @@ type Undo = { entryId: string; format: 1 | 2; sha256: BackfillDigest };
 type Inspect = { action: "inspect-backfill"; basis: BackfillBasis; page: Page; undo: Undo | null };
 export type BackfillInspectionArgs = { version: 1; hubMachineId: MachineId; manifestDigest: BackfillDigest;
   releaseId: string; target: Target; request: Inspect; requestDigest: BackfillDigest };
-type Feed = { sourceStream: string; generation: string; cursor: number; head: number;
-  collision: { seq: number; through: number } | null };
+type Feed = ConversationFeedPosition & { sourceStream: string; generation: string };
 type Item = { keyDigest: BackfillDigest; ordinal: number; rowFingerprint: BackfillDigest | null;
   state: "present" | "deleted" | "absent"; evidence: "sql" | "undo-1" | "undo-2" | "feed" };
 export type BackfillInspection = { departureProofDigest: BackfillDigest; schemaDigest: BackfillDigest;
@@ -55,19 +60,27 @@ export interface BackfillPorts {
   homes: Pick<HomeStore, "list">;
   /** Validate the finalized checkpoint, installed links and cut before projecting them. */
   readDeparture(moveId: RelocateId): Promise<BackfillDeparture | null>;
-  /** Recompute relevant history and check trigger absence in the pinned hub read snapshot. */
-  readSourceCut(basis: BackfillBasis): Promise<{ status: "observed"; cut: Cut } | Held>;
+  /** Recompute history and check trigger absence in the pinned hub read snapshot.
+   * For a conversation scope, the projection binds its generation and offered head. */
+  readSourceCut(basis: BackfillBasis): Promise<{ status: "observed"; cut: Cut; conversation: ConversationFeedHead | null } | Held>;
   /** B2's checked inspect-only caller on the existing enrolled hub route. */
   inspect(args: BackfillInspectionArgs): Promise<BackfillInspectionResult>;
 }
 type ReadSqlite = { prepare(sql: string): { get(...params: string[]): unknown } };
-type InspectionStore = { pin: BackfillPin; db: ReadSqlite; readProof(request: Inspect): BackfillInspection };
+type InspectionStore = { pin: BackfillPin; db: ReadSqlite; readProof(request: Inspect): Omit<BackfillInspection, "feed"> };
+type ConversationPage = ReturnType<typeof decodeConversationPage>;
+type ConversationWork = { target: BackfillPin; basis: BackfillBasis & { scope: BackfillSessionScope }; feed: Feed;
+  frame: { family: "conversation"; generation: string; page: ConversationPage } };
+type ConversationStore = { catalog: Db;
+  /** Under the catalog fence, verify the plan, backup receipt, authority, and inactive linked store before a writable open. */
+  withVerifiedWrite<T>(work: ConversationWork, run: (db: Db) => T): T | Held };
 type PlannedScope = { target: BackfillPin; basis: BackfillBasis; destinationProjectionDigest: BackfillDigest; workDigest: BackfillDigest };
 type WorkGroup = { target: BackfillPin; sourceCut: Cut; scopes: readonly PlannedScope[] };
 export type ContextBackfillPlan = Held | { status: "planned"; planDigest: BackfillDigest;
   scopes: readonly PlannedScope[]; groups: readonly WorkGroup[]; unprovedCandidates: readonly SessionId[] };
 
 const MAX_SCOPES = 4096, MAX_PAGES = 16_384, MAX_PAGE_ITEMS = 256, MAX_PAGE_BYTES = 256 * 1024;
+const MAX_FRAME_ROW_BYTES = 128 * 1024;
 const worktreeFamilies = ["decisions", "status_reports", "status_pull_requests"] as const;
 const triggerNames = GENERATED_SESSION_ROW_TRIGGERS.map(trigger => trigger.name);
 const held = (code: HoldCode): Held => ({ status: "held", code });
@@ -173,6 +186,30 @@ async function enumerateWork(hub: MachineId, roster: readonly AwayHome[], ports:
   return work;
 }
 
+function feedHold(sessionId: SessionId, feed: Feed): Held | null {
+  const { generation, cursor, head, collision } = feed;
+  if (!isConversationGeneration(generation) || !isSeq(cursor) || !isSeq(head) || head < cursor) return held("coverage-unproved");
+  if (collision === null) return null;
+  if (!isSeq(collision.seq) || !isSeq(collision.through) || collision.seq <= cursor || collision.through < collision.seq || collision.through > head)
+    return held("coverage-unproved");
+  return { status: "held", code: "feed-collision", feed: { sessionId, cursor, collisionSeq: collision.seq } };
+}
+
+/** The search status reader can fall back to repo coverage. Backfill cannot. */
+function recordedFeed(db: ReadSqlite, sessionId: SessionId, sourceStream: string, targetStream: string): Feed | Held | null {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='conversation_feed'").get()) return null;
+  const row = db.prepare(`SELECT scope,source_stream AS sourceStream,target_stream AS targetStream,generation,cursor,head,
+    collision,blocked_through AS blockedThrough FROM conversation_feed WHERE active=1 AND scope IN ('',?) ORDER BY scope LIMIT 1`)
+    .get(sessionId) as (ConversationFeedHead & { scope: string; sourceStream: string; targetStream: string; cursor: number;
+      collision: number | null; blockedThrough: number | null }) | undefined;
+  if (!row) return null;
+  if (row.scope !== sessionId || (row.collision === null) !== (row.blockedThrough === null)) return held("coverage-unproved");
+  if (row.targetStream !== targetStream) return held("store-changed");
+  if (row.sourceStream !== sourceStream) return held("cut-changed");
+  return { sourceStream, generation: row.generation, cursor: row.cursor, head: row.head,
+    collision: row.collision === null ? null : { seq: row.collision, through: row.blockedThrough! } };
+}
+
 function inspectionHold(request: Inspect, proof: BackfillInspection): Held | null {
   const { scope, sourceCut } = request.basis;
   if (!isDigest(proof.departureProofDigest) || scope.kind === "session" && proof.departureProofDigest !== scope.departureDigest)
@@ -182,13 +219,9 @@ function inspectionHold(request: Inspect, proof: BackfillInspection): Held | nul
   if (request.undo === null ? undo !== null : undo === null || undo.entryId !== request.undo.entryId ||
       undo.format !== request.undo.format || undo.sha256 !== request.undo.sha256) return held("undo-unverified");
   if (!proof.feed) return null;
-  const { sourceStream, generation, cursor, head, collision } = proof.feed;
-  if (scope.kind !== "session" || request.page.family !== "conversation" || sourceStream !== sourceCut.source.streamId ||
-      !/^[a-f0-9]{32}$/.test(generation) || !isSeq(cursor) || !isSeq(head) || head < cursor) return held("cut-changed");
-  if (collision === null) return null;
-  if (!isSeq(collision.seq) || !isSeq(collision.through) || collision.seq <= cursor || collision.through < collision.seq || collision.through > head)
-    return held("coverage-unproved");
-  return { status: "held", code: "feed-collision", feed: { sessionId: scope.home.sessionId, cursor, collisionSeq: collision.seq } };
+  if (scope.kind !== "session" || request.page.family !== "conversation" || proof.feed.sourceStream !== sourceCut.source.streamId)
+    return held("cut-changed");
+  return feedHold(scope.home.sessionId, proof.feed);
 }
 
 function progress(page: Page, proof: BackfillInspection): boolean {
@@ -219,7 +252,11 @@ export function inspectBackfill(args: BackfillInspectionArgs, store: InspectionS
     if (!same(target, storeRef(store.pin)) || args.target.instanceDigest !== null && args.target.instanceDigest !== store.pin.instanceDigest)
       return refuse("store-changed");
     if (!backfillLayoutInactive(store.db)) return refuse("layout-drift");
-    const proof = store.readProof(args.request);
+    const { basis: { scope, sourceCut }, page } = args.request;
+    const feed = scope.kind === "session" && page.family === "conversation"
+      ? recordedFeed(store.db, scope.home.sessionId, sourceCut.source.streamId, target.streamId) : null;
+    if (feed && "status" in feed) return refuse(feed.code);
+    const proof = { ...store.readProof(args.request), feed };
     const problem = inspectionHold(args.request, proof);
     if (problem) return refuse(problem.code, problem.feed);
     return { ...base, status: "observed", target: store.pin, proof };
@@ -277,6 +314,12 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
           const args = inspectArgs(approval, item, page, pinned.has(pin));
           const proof = checkedReply(args, target, await ports.inspect(args));
           if ("status" in proof) return proof;
+          if (family === "conversation") {
+            const from = source.conversation;
+            if (!from || !isConversationGeneration(from.generation) || !isSeq(from.head)) return held("coverage-unproved");
+            if (!proof.feed && from.head !== 0) return held("coverage-unproved");
+            if (proof.feed && (proof.feed.generation !== from.generation || proof.feed.head !== from.head)) return held("cut-changed");
+          }
           if (proof.items.length > pageLimit || Buffer.byteLength(canonical(proof)) > MAX_PAGE_BYTES) return held("limit-exceeded");
           if (!progress(page, proof)) return held("coverage-unproved");
           if (schema !== undefined && schema !== proof.schemaDigest) return held("layout-drift");
@@ -308,7 +351,51 @@ export async function planContextBackfill(approval: BackfillApproval, ports: Bac
   } catch { return held("coverage-unproved"); }
 }
 
-/** E-1 can reprove a dry-run digest, but cannot back up, restore, or activate. */
+/** One page of already admitted work. No offer reset, parallel cursor, or release receipt. */
+export function applyBackfillConversationPage(work: ConversationWork, store: ConversationStore):
+  Held | { status: "received"; position: ConversationFeedPosition } {
+  const { target, basis: { scope, sourceCut }, feed, frame } = work;
+  const { sessionId, machineId } = scope.home;
+  if (target.machineId !== machineId || !target.storeKey.startsWith("repo:") || target.storeKey !== sourceCut.source.storeKey)
+    return held("store-changed");
+  if (feed.sourceStream !== sourceCut.source.streamId || frame.generation !== feed.generation) return held("cut-changed");
+  const before = feedHold(sessionId, feed);
+  if (before) return before;
+  if (frame.page.after !== feed.cursor || frame.page.through <= feed.cursor) return held("cut-changed");
+  const offer = { scope: sessionId, sourceStream: feed.sourceStream, targetStream: target.streamId, generation: feed.generation, head: feed.head };
+  let page: ConversationPage;
+  try {
+    if (Buffer.byteLength(canonical(frame)) > MAX_PAGE_BYTES) return held("limit-exceeded");
+    page = decodeConversationPage(Buffer.from(JSON.stringify(frame.page)), offer, feed.cursor);
+    if (page.rows.some(row => Buffer.byteLength(JSON.stringify(row)) > MAX_FRAME_ROW_BYTES)) return held("limit-exceeded");
+  } catch { return held("nonportable-row"); }
+
+  try {
+    // Share the ordinary receiver's catalog fence and take its store writer lock
+    // before comparing the receipt. The feed can advance while E is planning.
+    return withStoreLinkFence(store.catalog, () => store.withVerifiedWrite(work, db => db.raw.transaction(() => {
+      if (!db.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND machine_id=? AND store_key=? AND stream_id=?")
+        .get(target.machineId, target.storeKey, target.streamId)) return held("store-changed");
+      if (!backfillLayoutInactive(db)) return held("layout-drift");
+      const saved = recordedFeed(db, sessionId, offer.sourceStream, offer.targetStream);
+      if (!saved) return held("coverage-unproved");
+      if ("status" in saved) return saved;
+      if (saved.generation !== feed.generation) return held("cut-changed");
+      const problem = feedHold(sessionId, saved);
+      if (problem) return problem;
+      if (!same(saved, feed)) return held("cut-changed");
+
+      const position = applyConversationPage(db, offer, page);
+      return feedHold(sessionId, { ...position, sourceStream: offer.sourceStream, generation: offer.generation }) ??
+        { status: "received" as const, position };
+    }).immediate()));
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    return held(typeof code === "string" && /^SQLITE_(BUSY|LOCKED)/.test(code) ? "busy" : "coverage-unproved");
+  }
+}
+
+/** Reprove the dry run. Release-level writes and completion stay disabled until admitted backup and receipt work. */
 export async function applyContextBackfill(approval: BackfillApproval, ports: BackfillPorts, planDigest: string, pageLimit?: number): Promise<Held> {
   if (!isDigest(planDigest)) return held("coverage-unproved");
   const current = await planContextBackfill(approval, ports, pageLimit);

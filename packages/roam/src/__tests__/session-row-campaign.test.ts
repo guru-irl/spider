@@ -98,12 +98,12 @@ function fixture() {
     } finally { db.close(); }
   }
   const read = (pin: SessionRowReleasePin, table: "decisions" | "archive" | "emitted", key = archiveKey) => sql(pin, db => {
-    if (table === "archive") return db.prepare("SELECT body,delivery FROM archive WHERE key=?").get(key);
+    if (table === "archive") return db.prepare("SELECT body,delivery FROM archive WHERE key=?").get(key) as typeof original | undefined;
     const select = table === "decisions" ? `SELECT json_extract(answer_json,'$.text') AS body, 'D'||number||':'||answer_seq AS delivery
       FROM decisions WHERE roam_key=?` : `SELECT json_extract(json_extract(body_json,'$.answer_json'),'$.text') AS body,
       'D'||json_extract(body_json,'$.number')||':'||json_extract(body_json,'$.answer_seq') AS delivery
       FROM roam_changes WHERE entity='decisions' AND row_key=? ORDER BY seq DESC LIMIT 1`;
-    return db.prepare(select).get(key);
+    return db.prepare(select).get(key) as typeof original | undefined;
   }, true);
   const options = JSON.stringify([{ label: "One", effect: "First choice" }, { label: "Two", effect: "Second choice" }]);
   const put = (pin: SessionRowReleasePin, table: "decisions" | "archive", row: typeof original, key = archiveKey) => sql(pin, db => {

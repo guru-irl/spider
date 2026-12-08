@@ -2,7 +2,7 @@ import type { Db } from "@spider/db-core";
 import { ensureScopedStartupIndex } from "@spider/db-core/roam/export";
 import { GENERATED_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated";
 import * as coreLayout from "@spider/db-core/roam/layout";
-import type { SessionRowReleaseArgs, SessionRowReleaseCommit, SessionRowReleasePin } from "../../contracts";
+import type { SessionRowReleaseArgs, SessionRowReleaseCommit, SessionRowReleasePin, SessionRowReleaseResult } from "../../contracts";
 import { parseSessionRowReleaseResult, sessionRowReleaseDigest as digest, sessionRowReleaseHold } from "../../session-row-activation";
 
 type LayoutAction = "prepare-store" | "deactivate-store";
@@ -71,7 +71,7 @@ export function fixtureReceipt(db: Db, args: SessionRowReleaseArgs, result: obje
   db.prepare("INSERT INTO fixture_steps VALUES (?,?,?,?,?)").run(releaseId, request.action, request.step.workId, request.step.index, JSON.stringify(checked));
   return checked;
 }
-export function runFixtureLayout(db: Db, args: SessionRowReleaseArgs, pin: SessionRowReleasePin, guard: () => void) {
+export function runFixtureLayout(db: Db, args: SessionRowReleaseArgs, pin: SessionRowReleasePin, guard: () => void): SessionRowReleaseResult {
   const { request } = args;
   if (request.action !== "prepare-store" && request.action !== "deactivate-store") throw new Error("Expected a layout action");
   if (core.prepareStore || core.deactivateStore) {

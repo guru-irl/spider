@@ -269,7 +269,8 @@ type RemovalWork = { workId: string } & ({ kind: "never-prepared" } | {
 type RemoveLayout = Extract<RemovalWork, { kind: "remove" }>;
 type DeactivationState = CampaignBase & { phase: "deactivating" | "deactivated"; activationDigest: Digest;
   deactivation: { releaseId: string; work: readonly RemovalWork[] | null } };
-type CampaignState = (CampaignBase & { phase: "restoring" | "restored" | "applying" | "verified"; deactivation?: never }) | DeactivationState;
+type ActivationState = CampaignBase & { phase: "restoring" | "restored" | "applying" | "verified"; deactivation?: never };
+type CampaignState = ActivationState | DeactivationState;
 const layoutsOf = (state: CampaignBase) => state.work.filter(row => row.expected.action === "prepare-store");
 function pendingRemovals(state: CampaignState, layouts = layoutsOf(state)) {
   const recorded = state.deactivation?.work;
@@ -432,7 +433,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
     }
     async function neverPrepared(row: SavedWork, effect: ReleaseEffect) {
       effect.assertCurrent();
-      const proof = await port.readUnprepared(prepareArgs(row), effect);
+      const proof = await port!.readUnprepared(prepareArgs(row), effect);
       effect.assertCurrent();
       proof.assertCurrent();
       return proof;
@@ -620,7 +621,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
 
         const activationDigest = input.digest;
         await atEffect(proof => ready(proof, state!));
-        state = await persist({ ...state, phase: "applying" });
+        state = await persist({ ...state as ActivationState, phase: "applying" });
         for (let i = 0; i < state.work.length; i++) {
           const { expected, tip } = state.work[i]!;
           let previous: SessionRowReleaseCommit | null = tip === null ? null : await atEffect(async proof => {
@@ -659,7 +660,7 @@ export async function createSessionRowActivation(root: string, ports: SessionRow
             checks.push(() => observed.assertCurrent());
           }
           for (const check of checks) check();
-          await persist({ ...state!, phase: "verified" });
+          await persist({ ...state as ActivationState, phase: "verified" });
           for (const check of checks) check();
           admission = { mode: "active", manifestDigest };
         });

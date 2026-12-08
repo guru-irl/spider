@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { EndpointEvidence, FleetPin, KitChecks, MachineReceipt, PostInstall, Preflight, TarMember } from './fixtures/release-p-kit.js';
+import { pChecks as checks } from './fixtures/release-p-kit.js';
+import type { EndpointEvidence, FleetPin, MachineReceipt, PostInstall, Preflight, TarMember } from './fixtures/release-p-kit.js';
 import { fleetFixture, hash, installedFixture, machineFixture, MiB, oChecks, oldMarker, preflightFixture, sealPaneFixture, tarFixture } from './fixtures/release-p-kit-data.js';
-
-const checks: KitChecks = oChecks;
 
 // Observe the proposed effect at the edge of the synthetic caller. No effect
 // port exists in the proof code or in the draft release kit.

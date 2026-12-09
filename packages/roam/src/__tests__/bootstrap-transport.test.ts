@@ -197,7 +197,7 @@ it.each([
   const test = fixture();
   test.state.pairReplies = ["legacy-upgrade-unverified-journal-changed-during-probe", second]
     .map(value => Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value })));
-  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" });
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture", timeoutMs: 30_000, maxBytes: 65_536 });
   expect(value.legacyPairs).toBe(expected);
   expect(test.calls.filter(call => call.argv.includes("--input-type=module-typescript"))).toHaveLength(2);
 });
@@ -206,7 +206,7 @@ it("does not send the pair inventory retry to a replacement core", async () => {
   const test = fixture();
   test.state.changeIdentityDuringPair = true;
   test.state.pairReplies = [Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-journal-changed-during-probe" }))];
-  await expect(test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" }))
+  await expect(test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture", timeoutMs: 30_000, maxBytes: 65_536 }))
     .rejects.toMatchObject({ code: "core-changed" });
   expect(test.calls.filter(call => call.argv.includes("--input-type=module-typescript"))).toHaveLength(1);
 });

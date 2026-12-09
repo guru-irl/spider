@@ -31,6 +31,40 @@ const select = (child: string) => ['layout.select', { stack: 'panel-body', child
 const show = ['layout.show', { id: 'panel' }], hide = ['layout.hide', { id: 'panel' }];
 const write = (filter: string, space = 'a') => ['shared', `spider.dock-view/${space}`, { view: 'notifications', filter }];
 
+describe('Machines rail dock interactions', () => {
+  it('opens Machines in the spider panel and closes on a second press', () => {
+    const s = scene();
+    expect(s.click('machines')).toEqual([['shared', 'spider.dock-view/a', { view: 'machines' }], select('spider'), show]);
+    expect(s.pressed()).toBe('machines');
+    expect(s.click('machines')).toEqual([hide]);
+    expect(s.pressed()).toBeNull();
+    expect(s.click('machines')).toEqual([select('spider'), show]);
+  });
+
+  it('restores Machines per space and follows native panel visibility', () => {
+    const s = scene('spider', false);
+    s.ports.setShared('spider.dock-view/a', { view: 'machines' });
+    s.ports.setShared('spider.dock-view/b', { view: 'notifications', filter: 'status' });
+    expect(s.pressed('a')).toBe('machines');
+    expect(s.pressed('b')).toBe('status');
+    s.body.active = 'files';
+    expect(s.pressed('a')).toBe('files');
+    s.body.active = 'spider'; s.panel.hidden = true;
+    expect(s.pressed('a')).toBeNull();
+  });
+
+  it('switches Machines and existing spider views without hiding the panel', () => {
+    const s = scene('spider', false);
+    expect(s.click('machines')).toEqual([['shared', 'spider.dock-view/a', { view: 'machines' }]]);
+    expect(s.click('status')).toEqual([write('status')]);
+    expect(s.pressed()).toBe('status');
+    expect(s.click('machines')).toEqual([['shared', 'spider.dock-view/a', { view: 'machines' }]]);
+    expect(s.click('sessions')).toEqual([['shared', 'spider.dock-view/a', { view: 'sessions' }]]);
+    expect(s.pressed()).toBe('sessions');
+    expect(s.panel.hidden).toBe(false);
+  });
+});
+
 describe('notification rail dock interactions', () => {
   it('opens a registered panel, follows native selection, and hides it on another press', () => {
     const s = scene();

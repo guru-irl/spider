@@ -50,7 +50,7 @@ it('packs the native, pane-enabled, and 0.1.18 look assets and the space icons',
     'packages/herdr/assets/mods/spider-rail/main.js',
     'packages/herdr/assets/mods/spider-rail/mod.json',
     'packages/herdr/assets/mods/spider-rail/LICENSE-APACHE-2.0.txt',
-    ...['folder_open', 'compare_arrows', 'terminal', 'notifications', 'balance', 'route']
+    ...['folder_open', 'compare_arrows', 'terminal', 'dns', 'notifications', 'balance', 'route']
       .map(icon => `packages/herdr/assets/mods/spider-rail/icons/${icon}.svg`),
   ];
   expect(required.filter(path => !files.includes(path))).toEqual([]);

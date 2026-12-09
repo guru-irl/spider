@@ -539,7 +539,7 @@ const modIcons = await Promise.all([
   ...['spider-mark', 'spider-wordmark'].map(async name => [`mods/spider-chrome/${name}.svg`, await source(`look/brand/${name}.svg`)]),
   ...['bot', 'list', 'corner-up-left', ...new Set([...spaceIdentities.values()].map(({ shape }) => `space-${shape}`))]
     .map(async name => [`mods/spider-agents/${name}.svg`, await source(`agents/${name}.svg`)]),
-  ...['folder_open', 'compare_arrows', 'terminal', 'notifications', 'balance', 'route']
+  ...['folder_open', 'compare_arrows', 'terminal', 'dns', 'notifications', 'balance', 'route']
     .map(async name => [`mods/spider-rail/icons/${name}.svg`, await source(`mods/spider-rail/icons/${name}.svg`)]),
   ['mods/spider-tabs/spider.svg', await source('tabs/spider.svg')],
 ]);

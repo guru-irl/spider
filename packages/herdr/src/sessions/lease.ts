@@ -56,7 +56,7 @@ export async function assessSessionLiveness(file: string, ports: ProcessInventor
   const matches = async (r: PresenceRecord) => Boolean(sessionId && r.sessionId === sessionId || r.sessionFile !== null && await canonicalSessionFile(r.sessionFile) === canonical);
   for (const r of snapshot.records) if (await matches(r)) live.push(r.pid);
   for (const r of snapshot.uncertain) if (await matches(r)) uncertain.push(r.pid);
-  const candidates = (await ports.processes()).filter(p => !snapshot.records.some(r => r.pid === p.pid && r.startIdentity === p.startIdentity && (r.sessionFile !== null || r.sessionId !== null))).map(p => p.pid);
+  const candidates = (await ports.processes()).map(p => p.pid);
   if (candidates.length && ports.sessionHolders) uncertain.push(...await ports.sessionHolders(canonical, candidates, sessionId));
   const lease = await ports.leases.get(canonical);
   if (lease && !(lease.bootId && bootId && bootIdChanged(lease.bootId, bootId))) { const p = await ports.probe(lease.pid); if (p.kind === 'unknown') uncertain.push(lease.pid); else if (p.kind === 'live' && p.startIdentity === lease.startIdentity) live.push(lease.pid); }

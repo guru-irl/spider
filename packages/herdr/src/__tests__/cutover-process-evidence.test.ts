@@ -23,6 +23,14 @@ test('an unrecorded process proved to hold the session is refused', async () => 
   expect(await assessSessionLiveness(file, inventory([123]))).toEqual({ kind: 'uncertain', pids: [123] });
 });
 
+test('a process recorded for another session still blocks if it holds this file', async () => {
+  const ports = inventory([123]);
+  ports.presence.list = async () => [{ version: 1, pid: 123, startIdentity: 'start', sessionId: 'other' as SessionId, sessionFile: '/fixture/other.jsonl', sessionName: null, kind: 'top-level', mode: 'tui', hcAddress: null, extensionArguments: [] }];
+  ports.processes = async () => [{ pid: 123, startIdentity: 'start', classification: 'pi' }];
+  ports.probe = async () => ({ kind: 'live', startIdentity: 'start' });
+  expect(await assessSessionLiveness(file, ports)).toEqual({ kind: 'uncertain', pids: [123] });
+});
+
 test('an uncertain presence naming the selected session ID is refused', async () => {
   const ports = inventory([]);
   ports.presence.list = async () => [{ version: 1, pid: 123, startIdentity: 'start', sessionId: 'selected' as SessionId, sessionFile: null, sessionName: null, kind: 'top-level', mode: 'tui', hcAddress: null, extensionArguments: [] }];

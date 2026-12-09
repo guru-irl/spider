@@ -27,7 +27,7 @@ function fixture(badProbe = false) {
 
 test('bootstrap completes when the fake core keeps ordinary jobs live', async () => {
   vi.useFakeTimers();
-  onTestFinished(() => vi.useRealTimers());
+  onTestFinished(() => { vi.useRealTimers(); });
   const f = fixture();
   f.files.set(f.target.runtimePath, f.bytes);
   const address = 'remote.invalid/live-job' as TerminalAddress;
@@ -39,6 +39,9 @@ test('bootstrap completes when the fake core keeps ordinary jobs live', async ()
   const outcome = installRemoteRuntime(client, f.target, f.bytes).then(() => 'completed', error => error.message);
   await vi.advanceTimersByTimeAsync(10_025);
   expect(await outcome).toBe('completed');
+  const job = await client.run({ on: f.target.on, argv: ['/usr/bin/node', f.target.runtimePath, '/fixture/request.json'], cwd: null,
+    labels: { 'spider.kind': 'exec' }, background: true, outliveParent: true, noNotify: true, parent: null });
+  expect(job.address).toBe('remote.invalid/live-job');
 });
 
 test('installs and verifies the runtime on the selected destination', async () => {

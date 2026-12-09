@@ -260,6 +260,6 @@ export interface ProvisionPorts extends DoctorPorts {
     /** Credential file staging is removed on success and failure. */
     installCredentialFiles(peer: Peer, files: readonly SelectedFile[], providers: readonly string[], expectedSettingsFingerprint?: string): Promise<void>;
     auth(peer: Peer, operationId: string): AuthPorts;
-    switchover(peer: Peer, operationId: string): Promise<{ status: string }>;
+    switchover(peer: Peer, operationId: string): Promise<{ status: string; launcherWarning?: boolean }>;
   };
 }

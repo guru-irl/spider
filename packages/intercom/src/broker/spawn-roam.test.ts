@@ -43,6 +43,16 @@ test("an occupied legacy socket is never replaced by a newly spawned broker", as
   } finally { await broker.close(); }
 });
 
+it.each(["", "stale\n", "123garbage\n"])("checks startup rather than refusing the malformed pid record %j", async contents => {
+  const agentDir = mkdtempSync(path.join(path.resolve(".spider/scratch"), "spawn-agent-"));
+  try {
+    const intercomDir = path.join(agentDir, "intercom");
+    mkdirSync(intercomDir, { mode: 0o700 });
+    writeFileSync(path.join(intercomDir, "broker.pid"), contents, { mode: 0o600 });
+    await assert.rejects(() => spawnBrokerIfNeeded("/nonexistent-fixture-command", [], { agentDir }), /Failed to spawn.*ENOENT/);
+  } finally { rmSync(agentDir, { recursive: true, force: true }); }
+}, 5000);
+
 test("an aborted startup does not create runtime files", async () => {
   const agentDir = mkdtempSync(path.join(path.resolve(".spider/scratch"), "spawn-agent-"));
   const abort = new AbortController(); abort.abort();

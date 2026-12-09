@@ -101,6 +101,7 @@ it("keeps healthy links up with one unreachable box and an unknown core", async 
     expect(f.service.currentLink(b.machineId)).toBeNull();
     expect(f.service.currentLink(c.machineId)).toBeNull();
     expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, state: "up", topologyRefusal: null }));
+    expect(f.observations).toContainEqual(expect.objectContaining({ id: c.machineId, state: "down", failure: "unreachable", topologyRefusal: null }));
   } finally { await f.service.stop(); }
 });
 
@@ -197,6 +198,84 @@ it("remembers a neighbour's hub route while the neighbour is unreachable, then c
   } finally { await f.service.stop(); }
 });
 
+it("keeps refusing a core after its peer changes cores or is removed, until that core is verified safe", async () => {
+  const f = fixture([a, b]);
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  f.inventory.set(b.machineId, { machines: [{ id: "hub-default" }] });
+  try {
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    f.actualCores.set(b.machineId, "replacement");
+    f.inventory.set(b.machineId, { machines: [{ name: "unknown" }] });
+    await vi.advanceTimersByTimeAsync(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    f.setPeers([a]);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    f.setPeers([a, c]);
+    f.actualCores.set(c.machineId, "core-beta");
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+  } finally { await f.service.stop(); }
+});
+
+it("uses the last readable box routes to refuse an active link when a neighbour gains a hub route", async () => {
+  const f = fixture([a, b]);
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  try {
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    const read = f.linkPorts.readBoxMachines;
+    f.linkPorts.readBoxMachines = async (pin, signal) => {
+      if (pin.handle.machineId === a.machineId) throw new Error("inventory unavailable");
+      return read(pin, signal);
+    };
+    f.inventory.set(b.machineId, { machines: [{ id: "hub-default" }] });
+    f.polls.get(b.machineId)!("unreachable");
+    await vi.advanceTimersByTimeAsync(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, topologyRefusal: "box-route-to-hub" }));
+  } finally { await f.service.stop(); }
+});
+
+it("renegotiates only the peer whose helper changed and retires a revoked route", async () => {
+  const f = fixture([a, b]);
+  try {
+    await f.service.refresh();
+    const first = f.service.currentLink(a.machineId)!, second = f.service.currentLink(b.machineId)!;
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    f.setPeers([a, { ...b, cli: "/new-helper" }]);
+    expect(f.service.currentLink(a.machineId)).toBe(first);
+    expect(f.service.currentLink(b.machineId)).toBeNull();
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBe(first);
+    expect(f.service.currentLink(b.machineId)?.generation).toEqual(expect.any(String));
+    expect(f.service.currentLink(b.machineId)?.generation).not.toBe(second.generation);
+    f.setPeers([a]);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBe(first);
+    expect(f.service.currentLink(b.machineId)).toBeNull();
+  } finally { await f.service.stop(); }
+});
+
+it("keeps an established link on a transient route read error but not an unsafe publication", async () => {
+  const f = fixture([a]);
+  try {
+    await f.service.refresh();
+    const link = f.service.currentLink(a.machineId);
+    expect(link).not.toBeNull();
+    f.linkPorts.readPeers = () => { throw Object.assign(new Error("read interrupted"), { code: "EINTR" }); };
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBe(link);
+    f.linkPorts.readPeers = () => { throw new Error("Unsafe intercom configuration"); };
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+  } finally { await f.service.stop(); }
+});
+
 it("does not refuse a healthy box because its pinned neighbour has an incomplete inventory", async () => {
   const f = fixture([a, b]);
   f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
@@ -208,7 +287,7 @@ it("does not refuse a healthy box because its pinned neighbour has an incomplete
   } finally { await f.service.stop(); }
 });
 
-it("reports a failed local broker check as unreachable", async () => {
+it("requires a broker to open a link but keeps the generation through a failed readiness check", async () => {
   const f = fixture([a]);
   const broker = f.linkPorts.localBroker;
   try {
@@ -221,8 +300,11 @@ it("reports a failed local broker check as unreachable", async () => {
     const link = f.service.currentLink(a.machineId)!;
     expect(link).not.toBeNull();
     f.linkPorts.localBroker = async () => { throw new Error("broker has stopped"); };
+    expect(await f.service.checkCurrent(link)).toBe(true);
+    expect(f.service.currentLink(a.machineId)).toBe(link);
+    f.linkPorts.localBroker = async () => ({ kind: "ready", instanceId: "replacement" });
     expect(await f.service.checkCurrent(link)).toBe(false);
-    expect(f.observations.at(-1)).toMatchObject({ failure: "unreachable" });
+    expect(f.service.currentLink(a.machineId)).toBeNull();
   } finally { await f.service.stop(); }
 });
 

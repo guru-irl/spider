@@ -78,6 +78,20 @@ it("replacing a token keeps admission closed and only the new token clears it", 
   expect((await fx.lookup(sessionId)).pin).toEqual({ kind: "resident" });
 });
 
+it("reads active and absent fences when the private directory is read-only", async () => {
+  await fx.register(sessionId);
+  const fenced = await fx.lookup(sessionId);
+  await fx.register("ordinary");
+  const open = await fx.lookup("ordinary");
+  expect(await fence()).toEqual(ack());
+  const dir = join(fx.intercomDir, "resident-fences");
+  chmodSync(dir, 0o500);
+  try {
+    expect(await fx.request({ kind: "recheck", endpoint: open })).toEqual({ kind: "checked" });
+    expect(await fx.request({ kind: "recheck", endpoint: fenced })).toEqual({ kind: "refused", code: "changed" });
+  } finally { chmodSync(dir, 0o700); }
+});
+
 it("refuses an unsafe directory and a damaged marker without acknowledging a write", async () => {
   await fx.register(sessionId);
   const pin = await fx.lookup(sessionId);

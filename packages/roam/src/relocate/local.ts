@@ -10,7 +10,7 @@ import { assertPinnedMoveLinks, contextStoreLinks, localContextPlacement } from 
 import { discoverOrdinarySource } from "./ordinary-source";
 import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalog";
 import { rememberHerdrPlacement, withDurablePlacement } from "./herdr-placement";
-import { localShellInspection, removeRestoredShells, type ShellInspection } from "./restored-shell";
+import { localShellInspection, removeRestoredShells, shellProgram, type ShellInspection } from "./restored-shell";
 import { convertedLegacyArrival } from "./context-cutover";
 import { localRecordRows, readManagedPlacementValue, safePid, writeLocalRecord } from "./local-records";
 import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
@@ -45,7 +45,7 @@ import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
 import { piLaunchArgv, toolPath } from "./launch-environment";
 
 type LocalLaunch = { sessionId: string; machineId: string; epoch: number; cwd: string; file: string };
-type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; labelled?: true; kind?: string; labels?: unknown; launch?: LocalLaunch };
+type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; labelled?: true; plainShell?: true; kind?: string; labels?: unknown; launch?: LocalLaunch };
 export type LocalDurableTerminal = { pid: number; core: CoreIdentity; identity: string; createdAt: number };
 function finishedTerminal(terminal: string, row: Record<string,unknown>): LocalTerminal {
   const signaled = Number.isSafeInteger(row.signal) && (row.signal as number) > 0;
@@ -210,6 +210,10 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
           if (pid !== null && (!Number.isSafeInteger(pid) || (pid as number) <= 0)) throw new Error("Unknown terminal process");
           if (pidFilter !== undefined && pid !== pidFilter) return null;
           const terminal: LocalTerminal = {terminal:row.address,state:"live",pid:pid as number|null};
+          const program = shellProgram(detail?.argv);
+          const foreground = detail?.foreground && typeof detail.foreground === "object" ? detail.foreground as Record<string, unknown> : null;
+          if (pid !== null && program && foreground && foreground.pid === pid && typeof foreground.name === "string" &&
+              basename(foreground.name).replace(/^-/, "") === program) terminal.plainShell = true;
           if (includeLaunch && labelled) terminal.labelled = true;
           if (labels && typeof labels === "object") {
             const tags = labels as Record<string,unknown>;
@@ -297,7 +301,7 @@ export async function checkMacSourceWriters(id: SessionId, options: RelocateAdap
   } catch { return unverifiedStop("set-home --force"); }
 }
 export function relocationStopTimeout(): Extract<V0Result<void>, { ok: false }> {
-  return refusal("stop-timeout", "The source did not stop within the readiness deadline.", "Retry the move to continue Stop from its saved checkpoint.");
+  return refusal("stop-timeout", "The source did not stop within the readiness deadline.", "Retry Stop to continue from its saved checkpoint.");
 }
 const terminalName = (t: LocalTerminal): string => t.pid === null ? `terminal ${t.terminal} (PID unavailable)` : `PID ${t.pid} (pi)`;
 
@@ -368,7 +372,17 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       }
       target = root;
       substep = "read-tree";
-      const {descendants:children,groups} = await io.tree(pid, moving ? { verifyAncestry: true } : undefined);
+      let {descendants:children,groups} = await io.tree(pid, moving ? { verifyAncestry: true } : undefined);
+      if (moving && children.some(child => child.ancestryVerified === false)) {
+        const retry = await io.tree(pid, { verifyAncestry: true });
+        children = [
+          ...children.map(child => child.ancestryVerified === false
+            ? retry.descendants.find(next => next.pid === child.pid && next.startIdentity === child.startIdentity && next.ancestryVerified !== false) ?? child
+            : child),
+          ...retry.descendants.filter(next => !children.some(child => child.pid === next.pid && child.startIdentity === next.startIdentity)),
+        ];
+        groups = [...new Set([...groups, ...retry.groups])];
+      }
       substep = "recheck-owner";
       if (!await stillOwned()) return busy([processName(root)]);
       // Preflight every descendant before signalling any. Recheck each target

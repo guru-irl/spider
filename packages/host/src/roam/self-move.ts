@@ -5,6 +5,8 @@ import { listStoreLinks, privateStateRoot } from "@spider/db-core/roam/store-lin
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { invokeCli } from "@spider/herdr/client/hc";
 import { object } from "@spider/herdr/client/parse";
+import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import { bootIdChanged, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { needsFailedCleanup } from "@spider/herdr/jobs/cleanup";
 import { jobJournalRoot } from "@spider/herdr/jobs/store";
 import { resolveControlMachine } from "@spider/roam/commands";
@@ -12,6 +14,7 @@ import type { RoamConfig } from "@spider/roam/contracts";
 import { parseV0Control } from "@spider/roam/relocate/cli";
 import { readExactHome, sameManagedHome } from "@spider/roam/relocate/home";
 import { localHerdrConnection } from "@spider/roam/relocate/local";
+import { localProcessTree } from "@spider/roam/relocate/local-process";
 import { inspectBackgroundScratch } from "@spider/roam/relocate/local-writers";
 import { requestV0Services, V0SessionCallError } from "@spider/roam/relocate/service";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
@@ -30,7 +33,7 @@ type SelfMoveQueued = { text: string; details: { queued: true; destinationMachin
 
 const refusal = (code: string, error: string): SelfMoveRefusal => ({ code, error });
 const notLocal = refusal("not-local-home", "This session's roaming state can't be verified for a self-move. Run spider roam status, or move it with spider roam relocate from the Mac.");
-const paneRequired = refusal("herdr-pane-required", "For a first self-move, Herdr must have started Pi directly in its pane, and Pi must be running with its interactive UI. Close Pi, then run spider roam relocate <session> <machine> from the Mac.");
+const paneRequired = refusal("herdr-pane-required", "For a first self-move, Pi must be admitted and running with its interactive UI in a Herdr pane. Close Pi, then run spider roam relocate <session> <machine> from the Mac.");
 const homeChanged = refusal("home-changed", "The session home changed before the move could start.");
 const runningSubagents = refusal("subagents-running", "Wait for the session's subagents and their completion notices before moving.");
 const runningJobs = refusal("background-jobs-running", "Wait for the session's background jobs before moving.");
@@ -103,8 +106,18 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     try {
       const { binary, env } = localHerdrConnection(root);
       const pane = object(await invokeHerdr(binary, ["get", address, "--json"], env, undefined, undefined, { timeoutMs: 5_000, signal }));
-      // The hub matches the admission lock PID to the pane root, not to a shell's children.
-      return pane.address === address && pane.state === "live" && pane.pid === process.pid;
+      if (pane.address !== address || pane.state !== "live") return false;
+      if (pane.pid === process.pid) return true;
+      if (typeof pane.pid !== "number" || !Number.isSafeInteger(pane.pid) || pane.pid <= 1) return false;
+      const id = ctx.sessionManager.getSessionId(), lockRoot = join(root, "herdr");
+      const lock = await inspectIdLock(lockRoot, id), birth = processStartIdentity(process.pid);
+      if (!lock || lock.pendingOperationId !== null || lock.identity.pid !== process.pid || !birth ||
+          lock.identity.startIdentity !== birth || bootIdChanged(lock.bootId, await localBootId())) return false;
+      const tree = await localProcessTree(pane.pid, { verifyAncestry: true, targetPid: process.pid, allowSelf: true });
+      const current = await inspectIdLock(lockRoot, id);
+      return tree.descendants.some(child => child.pid === process.pid && child.startIdentity === birth && child.ancestryVerified !== false) &&
+        current?.pendingOperationId === null && current.identity.pid === process.pid && current.identity.startIdentity === birth &&
+        current.bootId === lock.bootId && processStartIdentity(process.pid) === birth;
     } catch { return false; }
   }
 

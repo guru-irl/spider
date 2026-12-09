@@ -697,8 +697,10 @@ describe("v0 local runtime",()=>{
    f.setProbe({kind:"live",pi:true,startIdentity:"pi-42"});
    let stopped = false;
    vi.mocked(hcApi.invokeCli).mockImplementation(async (_binary, argv) => {
-    if (argv[0] !== "ls") throw new Error("unexpected native request");
-    return {terminals: argv.includes("--label") || stopped ? [] : [{address:"t12",state:"live",agent:"pi",pid:42,labels:{}}]};
+    const terminal = {address:"t12",state:"live",agent:"pi",pid:42,labels:{}};
+    if (argv[0] === "ls") return {terminals: argv.includes("--label") || stopped ? [] : [terminal]};
+    if (argv[0] === "get" && argv[1] === "t12" && !stopped) return terminal;
+    throw new Error("unexpected native request");
    });
    const signal = f.io.signal;
    f.io.signal = async (pid, kind) => { await signal(pid, kind); stopped = true; f.setProbe({kind:"absent"}); f.setLock(null); };
@@ -877,11 +879,39 @@ describe("v0 local runtime",()=>{
   vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[{address:"t7",state:"finished",reason:"exited",signal:15},{address:"peer/t1",state:"live"}]});
   expect(await createLocalIO(f.options).terminals(id)).toEqual([{terminal:"t7",state:"finished",pid:null}]);
  });
+ it.each(["shell", "starting Pi", "shell with Pi child", "shell with admitted Pi"] as const)("checks a restored label during move: %s", async mode => {
+  const f = runtimeFixture(), {moving} = localCheckout(f);
+  const labels = {"spider.kind":"session","spider.session":id,"spider.machine":box,"spider.roam.epoch":"3"};
+  vi.mocked(hcApi.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "ls"
+   ? {terminals:[{address:"restored",state:"live",pid:42,labels}]}
+   : {address:"restored",identity:"same-terminal",state:"live",pid:42,keep:true,foreground:{name:"bash"},labels,cwd:f.options.root,
+     argv:mode === "starting Pi" ? ["pi","--session",join(f.options.root,"ordinary.jsonl")] : ["/bin/bash"]});
+  f.io.terminals = createLocalIO(f.options).terminals;
+  let childLive = mode === "shell with Pi child" || mode === "shell with admitted Pi";
+  f.io.probe = async pid => pid === 42 ? {kind:"live",startIdentity:"shell",pi:false} : childLive && pid === 43
+   ? {kind:"live",startIdentity:"child-pi",pi:true} : {kind:"absent"};
+  f.io.tree = async pid => ({descendants:pid === 42 && childLive ? [{pid:43,startIdentity:"child-pi",command:"pi"}] : [],groups:[]});
+  if (mode === "shell with admitted Pi") {
+   f.setLock({identity:{pid:43,startIdentity:"child-pi"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});
+   f.io.signal = async pid => { f.signalled.push(pid); if (pid === 43) { childLive = false; f.setLock(null); } };
+  }
+  const result = await createLocalRuntime(f.options,f.io).stop(id,moving);
+  if (mode === "shell" || mode === "shell with admitted Pi") expect(result).toEqual({ok:true,value:undefined});
+  else expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+  expect(f.signalled).toEqual(mode === "shell with admitted Pi" ? [43] : []);
+ });
+ it.each([false,true])("unknown terminal state only fences its own session (related=%s)", async related => {
+  const f = runtimeFixture();
+  vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[{address:"t7",state:"future-state",pid:42,
+   labels:{"spider.session":related ? id : "another-session"}}]});
+  f.io.terminals = createLocalIO(f.options).terminals;
+  expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:related ? "unknown" : "free"});
+ });
  it("does not let a finished core-restart terminal block ownership checks", async () => {
   const f = runtimeFixture();
   const {moving} = localCheckout(f);
   vi.mocked(hcApi.invokeCli).mockResolvedValue({terminals:[{address:"t7",state:"finished",reason:"stopped_by_restart",exit_code:null,signal:null}]});
-  const local = createLocalRuntime(f.options);
+  const local = createLocalRuntime(f.options,{...f.io,terminals:createLocalIO(f.options).terminals});
   expect(await local.owner(id)).toEqual({kind:"free"});
   expect(await local.stop(id,moving)).toEqual({ok:true,value:undefined});
  });
@@ -1099,7 +1129,7 @@ describe("v0 local runtime",()=>{
   expect(f.signalled).toEqual([]);
   expect(await local.owner(id)).toEqual({kind:"live",pid:42,terminal:"core:t"});
  });
- it.each(["moved to the Mac", "missing"] as const)("stops the returning box pi with a malformed placement when its home is %s", async state => {
+ it.each(["moved to the Mac", "missing", "unreadable"] as const)("checks the returning box pi with a malformed placement when its home is %s", async state => {
   const f = runtimeFixture(), local = createLocalRuntime(f.options,f.io);
   writeLocal(f.options.globalDb,"relocate-managed",id,{sessionId:id,file:"/old/s.jsonl"});
   f.setLock({identity:{pid:42,startIdentity:"pi-42"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});
@@ -1111,8 +1141,9 @@ describe("v0 local runtime",()=>{
   await loop.tick();
   expect(f.signalled).toEqual([]);
   f.setHome(state === "missing" ? null : {...f.home,machineId:hub,epoch:4});
+  if (state === "unreadable") f.options.homes.read = async () => { throw new Error("database unreadable"); };
   await loop.tick();
-  expect(f.signalled).toEqual([42]);
+  expect(f.signalled).toEqual(state === "moved to the Mac" ? [42] : []);
   expect(f.launches).toEqual([]);
  });
  it("stops the returning box pi with a malformed placement when its home is stopped", async () => {
@@ -1173,6 +1204,12 @@ describe("v0 local runtime",()=>{
   expect(stop).not.toHaveBeenCalled();
   expect(report).toHaveBeenCalledExactlyOnceWith(broken,expect.objectContaining({code:"destination-copy-missing",nextStep:expect.stringContaining("Restore")}));
  });
+ it("an unattributable placement does not mark another session's placement invalid", async () => {
+  const f = runtimeFixture();
+  f.options.globalDb.prepare("INSERT INTO roam_cursors (peer_machine,peer_stream,last_seq) VALUES ('',?,0)")
+   .run('spider-local:relocate-managed:[null,');
+  expect(await createLocalRuntime(f.options,f.io).entries()).toEqual([{sessionId:id,home:f.home,placement:null}]);
+ });
  it("activation waits for an in-flight supervisor stop before updating membership",async()=>{
   const f=runtimeFixture(),worktree=createReplica("worktree",box);fixtures.push(worktree);
   const placement={...f.placement,repoKey:"fixture-repo",workspaceId:"fixture-workspace",stores:["global",worktree.storeKey]} as SessionPlacement;
@@ -1199,7 +1236,7 @@ describe("v0 local runtime",()=>{
   expect(worktree.db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id)).toEqual({epoch:3,state:"active"});
   expect(f.launches).toHaveLength(0);
  });
- it.each(["release", "deadline"] as const)("keeps source Stop queued behind an in-flight launch until %s", async event => {
+ it.each(["source release", "source deadline", "supervisor release", "supervisor deadline"] as const)("keeps Stop queued behind an in-flight launch until %s", async event => {
   const f = runtimeFixture(), starter = createLocalRuntime(f.options,f.io), stopper = createLocalRuntime(f.options,f.io);
   const moving = {...f.home,epoch:4,state:"moving" as const,destination:hub,moveId:f.home.moveId!};
   const inLaunch = deferred(), finish = deferred();
@@ -1208,16 +1245,18 @@ describe("v0 local runtime",()=>{
   let stopped: ReturnType<typeof stopper.stop> | undefined;
   try {
    expect(await Promise.race([inLaunch.promise, started])).toBeUndefined();
-   f.options.homes.read = async () => moving;
+   const generic = event.startsWith("supervisor");
+   f.options.homes.read = async () => generic ? {...f.home,machineId:hub} : moving;
    const readyMs = DEFAULT_LIMITS.readyMs;
    f.options.limits = { ...f.options.limits, readyMs };
    f.options.clock = { ...readyClock, now: () => Date.now() };
    vi.useFakeTimers({toFake:["Date","setTimeout","clearTimeout"]});
-   stopped = stopper.stop(id,moving);
+   let settled = false;
+   stopped = stopper.stop(id,generic ? null : moving).finally(() => { settled = true; });
    // Drive past the process lock's default budget while the launch still owns it.
    await vi.advanceTimersByTimeAsync(5_000);
-   expect(await Promise.race([stopped, Promise.resolve(undefined)])).toBeUndefined();
-   if (event === "release") {
+   expect(settled).toBe(false);
+   if (event.endsWith("release")) {
     finish.resolve();
     expect(await stopped).toEqual({ok:true,value:undefined});
    } else {

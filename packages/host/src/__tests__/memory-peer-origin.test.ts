@@ -58,7 +58,7 @@ async function receiveMemory(hub: MemoryStore, cleanup: (fn: () => void) => void
   const source = createReplica(scope, PEER);
   const table = scope === "global" ? "global_memory" : "memory";
   cleanup(() => source.close());
-  const { uuid } = addMemory(source.db, scope, { category: "convention", content: CONTENT, source: "user" });
+  const { uuid } = addMemory(source.db, scope, { category: "convention", content: CONTENT, source: "user", status: "staged" });
   source.db.prepare(`UPDATE ${table} SET machine_id = ? WHERE uuid = ?`).run(HUB, uuid);
   enableMemoryCapture(source.db, source.storeKey);
   enableMemoryCapture(hub.db, hub.storeKey);
@@ -246,9 +246,9 @@ it("ignores a losing version when finding the origin of unchanged peer text", as
   onTestFinished(() => older.close());
   const newer = createReplica("global", PEER);
   onTestFinished(() => newer.close());
-  const { uuid } = addMemory(older.db, "global", { category: "convention", content: "Old fixture text." });
+  const { uuid } = addMemory(older.db, "global", { category: "convention", content: "Old fixture text.", status: "staged" });
   newer.db.prepare(`INSERT INTO global_memory (uuid, category, content, scope, status, source, created_at)
-    VALUES (?, 'convention', ?, 'global', 'active', 'user', 1)`).run(uuid, CONTENT);
+    VALUES (?, 'convention', ?, 'global', 'staged', 'user', 1)`).run(uuid, CONTENT);
   // Pin the newer clock ahead of the older one without depending on which time
   // SQLite samples while the two fixtures are being created.
   enableMemoryCapture(older.db, older.storeKey);

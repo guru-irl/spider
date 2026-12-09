@@ -16,6 +16,7 @@ import { assertBatchHeader, batchRecord, HARD_BATCH_BYTES, parseRoamJson, storeS
 import { validUnicode } from "@spider/db-core/roam/hlc";
 import { bulkOffer, bulkStagingCap, isStoreArtifactKind, parseBulkEncoding, storeArtifactKind, type BulkEncoding, type StoreBatchArtifact } from "./bulk-format";
 import { bulkApplyLease, exportStoreBatch, receiveBulk } from "./bulk-transfer";
+import { enqueueMemoryReplay } from "@spider/db-core/roam/export";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import type { ApplyReceipt, BatchHeader, JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, ArtifactManifest, Limits, Operation, Outcome } from "./contracts";
@@ -30,7 +31,7 @@ import type { StagingStore } from "./staging";
 
 type ImportRequest = { kind: "import"; key: StoreKey; sourceMachine: string; transferId: string;
   artifact: string; sha256: string; header: BatchHeader; bulk?: BulkEncoding };
-type ExportRequest = { kind: "export"; key: StoreKey; after: number; targetBytes: number; batchId: string; relayRefs?: true; bulkBytes?: number };
+type ExportRequest = { kind: "export"; key: StoreKey; after: number; targetBytes: number; batchId: string; relayRefs?: true; bulkBytes?: number; memoryReplayBefore?: number };
 type AssembleRequest = { kind: "assemble"; sourceMachine: string; transferId: string; artifact: string; sha256: string };
 type Request = { kind: "release-export"; exportId: string; sha256: string } | { kind: "stores" } | { kind: "inventory"; key: StoreKey } | { kind: "enable-capture"; key: StoreKey } | { kind: "recheck-store"; key: StoreKey } | ImportRequest | ExportRequest | AssembleRequest
   | { kind: "split"; artifact: string; digest: string; head: string; pageBytes: number; index: number }
@@ -80,17 +81,27 @@ function parseRequest(operation: Operation, ports: AgentPorts): Request {
   }
   if (operation.kind === "export") {
     const relayRefs = "relayRefsV1" in args;
+    const memoryReplay = "memoryReplayV1" in args;
+    const key = storeKey(args.storeKey);
     const bulk = "bulkStoreV1" in args;
     const bulkBytes = bulkOffer(args.bulkStoreV1);
-    fields(args, ["storeKey", "after", "targetBytes", "batchId", ...(relayRefs ? ["relayRefsV1"] : []), ...(bulk ? ["bulkStoreV1"] : [])]);
+    fields(args, ["storeKey", "after", "targetBytes", "batchId", ...(relayRefs ? ["relayRefsV1"] : []), ...(bulk ? ["bulkStoreV1"] : []), ...(memoryReplay ? ["memoryReplayV1"] : [])]);
     if ((bulk && bulkBytes === undefined) || (relayRefs && (args.relayRefsV1 !== true || ports.config.role !== "box")) ||
         typeof args.after !== "number" || !Number.isSafeInteger(args.after) || args.after < 0 ||
         typeof args.targetBytes !== "number" || !Number.isSafeInteger(args.targetBytes) || args.targetBytes < 1 ||
         args.targetBytes > ports.config.limits.hardBatchBytes || !validUnicode(args.batchId) || !args.batchId) {
       throw new Error("Invalid export request");
     }
-    return { kind: "export", key: storeKey(args.storeKey), after: args.after, targetBytes: args.targetBytes, batchId: args.batchId,
-      ...(relayRefs && { relayRefs: true }), ...(bulkBytes !== undefined && { bulkBytes }) };
+    let memoryReplayBefore: number | undefined;
+    if (memoryReplay) {
+      const cut = args.memoryReplayV1;
+      if (ports.config.role !== "box" || storeScope(key) === "worktree" || typeof cut !== "number" ||
+          !Number.isSafeInteger(cut) || cut < 0 || cut > args.after) throw new Error("Invalid memory replay cut");
+      memoryReplayBefore = cut;
+    }
+    return { kind: "export", key, after: args.after, targetBytes: args.targetBytes, batchId: args.batchId,
+      ...(relayRefs && { relayRefs: true }), ...(memoryReplayBefore !== undefined && { memoryReplayBefore }),
+      ...(bulkBytes !== undefined && { bulkBytes }) };
   }
   if (operation.kind === "split") {
     fields(args, ["artifactId", "manifestDigest", "head", "pageBytes", "index"]);
@@ -154,7 +165,7 @@ function inventory(ports: AgentPorts, key: StoreKey): JsonObject {
   const cap = bulkStagingCap(ports.config.limits);
   return { protocol: 1, schema: 14, machineId: meta.machine_id, storeKey: key, stream: meta.stream_id,
     through, captureEnabled: meta.capture_enabled === 1, roamable: meta.roamable === 1, ...(cap > 0 && { bulkStoreV1: cap }),
-    ...(ports.config.role === "box" && { relayRefsV1: true }),
+    ...(ports.config.role === "box" && { relayRefsV1: true, ...(storeScope(key) !== "worktree" && { memoryReplayV1: true }) }),
     ...(key.startsWith("worktree:") ? { sessions: (db.prepare("SELECT id FROM sessions ORDER BY id").all() as { id: string }[]).map(row => row.id) } : {}) };
 }
 function receiptRow(db: Store["db"], machine: string, batchId: string): ReceiptRow | undefined {
@@ -238,6 +249,7 @@ async function exportValue(operation: Operation, request: ExportRequest, ports: 
   const store = openStore(ports, request.key);
   let saved = ports.journal.read(operation.id).find(action => action.action === "export-snapshot");
   if (!saved) {
+    if (request.memoryReplayBefore !== undefined) enqueueMemoryReplay(store.db, request.memoryReplayBefore);
     const batch = await exportStoreBatch(store.db, request, store.policy, ports.config.limits);
     try {
       ports.journal.record(operation.id, "export-snapshot", { file: batch.file, byteLength: batch.byteLength,

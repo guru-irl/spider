@@ -8,6 +8,8 @@ import { SESSION_ROW_ENTITIES } from "../session-row-keys";
 import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, privateBatchDirectory, storeScope, writePrivateBatch } from "./codec";
 import { HARD_BULK_BYTES, HARD_BULK_ROWS, HARD_BULK_APPLY_ROWS } from "./bulk-codec";
 import { sessionRowsActive } from "./layout";
+import { readLocal, writeLocal } from "./local-state";
+import { MEMORY_REPLAY_PREFIX } from "./memory-replay";
 import { peerRowSkip } from "./row-authority";
 import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit, scopedRowLimit } from "./scoped-codec";
 import {
@@ -58,6 +60,30 @@ function headAtCursor(db: Db, after: number): number {
     throw new Error("Roaming export cursor points to a sequence gap");
   }
   return max;
+}
+
+/** Re-publish the box's current winners already past the hub's cursor. The
+ * alias adds a delivery position, not a new clock or a new logical edit. */
+export function enqueueMemoryReplay(db: Db, after: number): void {
+  db.raw.transaction(() => {
+    const meta = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1").get() as Meta;
+    if (!meta.store_key || meta.roamable !== 1 || meta.problem !== null) throw new Error("Roaming store is not ready for export");
+    const scope = storeScope(meta.store_key);
+    if (scope === "worktree") throw new Error("Memory replay requires a memory store");
+    const marker = "memory-replay-v1";
+    if (readLocal(db, marker, meta.stream_id) === true) return;
+    headAtCursor(db, after);
+    if (after > 0) db.prepare(`INSERT INTO roam_changes
+      (change_id, entity, row_key, op, hlc_ms, hlc_count, origin_machine, origin_stream,
+       writer_session, writer_epoch, schema_version, body_json, wire_json)
+      SELECT ? || c.change_id, c.entity, c.row_key, c.op, c.hlc_ms, c.hlc_count, c.origin_machine, c.origin_stream,
+        c.writer_session, c.writer_epoch, c.schema_version, c.body_json, c.wire_json
+      FROM roam_versions v JOIN roam_changes c ON c.change_id = v.change_id
+      WHERE v.entity = ? AND c.origin_machine = ? AND c.seq <= ? AND substr(c.change_id, 1, ?) <> ?
+      ORDER BY c.seq`).run(MEMORY_REPLAY_PREFIX, scope === "global" ? "global_memory" : "memory",
+        meta.machine_id, after, MEMORY_REPLAY_PREFIX.length, MEMORY_REPLAY_PREFIX);
+    writeLocal(db, marker, meta.stream_id, true);
+  }).immediate();
 }
 
 function encodedHeader(header: BatchHeader): Buffer { return Buffer.from(`${JSON.stringify(header)}\n`); }

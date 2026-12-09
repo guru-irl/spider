@@ -264,7 +264,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     }).immediate();
   }
   function attempt(peer: Peer, direction: "pull" | "push", key: StoreKey, after: number, through?: number,
-    capabilities?: Pick<PendingBatch, "relayRefs" | "bulkBytes">): PendingBatch | undefined {
+    capabilities?: Pick<PendingBatch, "relayRefs" | "bulkBytes" | "memoryReplayBefore">): PendingBatch | undefined {
     const name = `${direction}:${key}`;
     return updatePeerState(peer, state => {
       if (state.pending[name]) return state.pending[name];
@@ -344,13 +344,17 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       throw new QuarantinedStore(info.sessions as string[]);
     if (info.roamable !== true) throw new SyncFailure(1, "Peer store is quarantined or invalid");
     let acceptRelayRefs = config.role === "hub" && !movePriority && info.relayRefsV1 === true;
+    const memoryReplayAvailable = info.memoryReplayV1 === true;
+    // Only replay rows consumed before this pull, not fresh rows from a pending export we resume.
+    const memoryReplayBefore = config.role === "hub" && !movePriority && storeScope(key) !== "worktree" && memoryReplayAvailable
+      ? stores.cursor(key, peer.machineId, info.stream) : undefined;
     const availableBulk = bulkBytes(info.bulkStoreV1);
     let offer = availableBulk;
     for (;;) {
       remaining?.();
       const cursor = stores.cursor(key, peer.machineId, info.stream);
       const pending = attempt(peer, "pull", key, cursor, exchange?.cut.through,
-        { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(offer !== undefined && { bulkBytes: offer }) });
+        { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(memoryReplayBefore !== undefined && { memoryReplayBefore }), ...(offer !== undefined && { bulkBytes: offer }) });
       if (!pending) break;
       if (pending.abandonBulk) {
         await supersededPull(peer, pending, pending.exported, movePriority, remaining, move);
@@ -360,9 +364,16 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (lostBulkOffer(pending, availableBulk) && (cursor === pending.after || !pending.exported)) {
         abandonBulk(peer, "pull", pending); continue;
       }
-      const value = pending.exported ?? await remote(peer, "export", { storeKey: key, after: pending.after,
-        targetBytes: pending.targetBytes, batchId: pending.id, ...(pending.relayRefs && { relayRefsV1: true }),
-        ...(pending.bulkBytes !== undefined && { bulkStoreV1: pending.bulkBytes }) }, pending.id, remaining, move);
+      let value: JsonObject;
+      try {
+        value = pending.exported ?? await remote(peer, "export", { storeKey: key, after: pending.after,
+          targetBytes: pending.targetBytes, batchId: pending.id, ...(pending.relayRefs && { relayRefsV1: true }),
+          ...(pending.memoryReplayBefore !== undefined && { memoryReplayV1: pending.memoryReplayBefore }),
+          ...(pending.bulkBytes !== undefined && { bulkStoreV1: pending.bulkBytes }) }, pending.id, remaining, move);
+      } catch (error) {
+        if (!(pending.memoryReplayBefore !== undefined && !memoryReplayAvailable && error instanceof SyncFailure && error.code === 1)) throw error;
+        abandonBulk(peer, "pull", pending); continue;
+      }
       const header: unknown = value.header;
       assertBatchHeader(header);
       if (header.storeKey !== key || header.senderMachine !== peer.machineId || header.senderStream !== info.stream || header.after !== pending.after || header.batchId !== pending.id) throw new SyncFailure(1, "Conflicting export header");

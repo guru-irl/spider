@@ -32,7 +32,7 @@ function fixture() {
 
 it("requests body-less echoes only when the box advertises support", async () => {
   const { f, remote, sync } = fixture();
-  addMemory(f.global.db, "global", { category: "insight", content: "Hub note" });
+  const hubNote = addMemory(f.global.db, "global", { category: "insight", content: "Hub note" });
   expect((await sync.sync()).filter(row => row.code !== 0)).toEqual([]);
   const legacy = await remote.stores.export("global", 0, f.config.limits.targetBatchBytes, "legacy");
   const cursor = remote.stores.head("global");
@@ -46,7 +46,7 @@ it("requests body-less echoes only when the box advertises support", async () =>
   expect(result.artifact.byteLength).toBeLessThan(full.byteLength);
   expect(full.byteLength).toBeGreaterThan(legacy.byteLength);
   expect(f.stores.cursor("global", BOX, cursor.stream)).toBe(2);
-  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([own.uuid]);
+  expect(listActive(f.global.db, "global").map(row => row.uuid).sort()).toEqual([hubNote.uuid, own.uuid].sort());
 });
 
 it("syncs with an old box that rejects unknown export arguments", async () => {
@@ -88,7 +88,7 @@ it.each([false, true])("keeps the original export arguments after interruption (
   const retry = f.calls.slice(next).find(({ operation }) => operation.id === first.id)!.operation;
   expect(retry.args).toEqual(first.args);
   expect(first.args.relayRefsV1).toBe(advertised ? true : undefined);
-  expect(first.args.memoryReplayV1).toBe(advertised ? true : undefined);
+  expect(first.args.memoryReplayV1).toBe(advertised ? 0 : undefined);
   expect(first.args.bulkStoreV1).toEqual(expect.any(Number));
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(1);
 });
@@ -101,7 +101,7 @@ it("uses a fresh legacy export when both offers disappear before export delivery
   });
   expect(await sync.sync()).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
   const first = f.calls.find(({ operation }) => operation.kind === "export" && operation.args.storeKey === "global")!.operation;
-  expect(first.args).toMatchObject({ after: 0, relayRefsV1: true, memoryReplayV1: true, bulkStoreV1: expect.any(Number) });
+  expect(first.args).toMatchObject({ after: 0, relayRefsV1: true, memoryReplayV1: 0, bulkStoreV1: expect.any(Number) });
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(0);
   hideCapabilities();
   f.hook((_peer, op) => {

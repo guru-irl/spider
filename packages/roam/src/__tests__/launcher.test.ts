@@ -7,6 +7,8 @@ import type { Journal } from "../contracts";
 import { openJournal } from "../journal";
 import * as launcher from "../launcher";
 import { createLaunchTracker } from "../launcher";
+import { withDurablePlacement } from "../relocate/herdr-placement";
+import { createReplica } from "@spider/db-core/testutil";
 import { claimIdLock, inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { readLaunchHandoff, removeLaunchHandoff } from "@spider/herdr/sessions/launch-handoff";
 import { createSessionLeases, type ProcessInventoryPorts, type ProcessProbe } from "@spider/herdr/sessions/lease";
@@ -374,6 +376,27 @@ it("exact launch carries the placement the hc adapter finds, under the roam labe
     expect(asked).toEqual(["session-1"]);
     expect(f.calls[0].terminal?.labels).toMatchObject({ "herdr.space": "sp-1", "herdr.tab": "tb-1", "herdr.close": "park",
       "spider.session": "session-1", "spider.roam.epoch": "1" });
+  } finally { await f.release(); }
+}, 5000);
+
+it("runs restored-terminal cleanup after the exact terminal starts", async () => {
+  const f = await exactFixture(), db = createReplica("global", "10e674f6-9567-4109-a66c-a6870586c3e1");
+  let cleanup!: (terminal: string) => void;
+  const cleaned = new Promise<string>(resolve => { cleanup = resolve; });
+  try {
+    const hc = withDurablePlacement(f.hc, db.db, async (_request, result) => { cleanup(result.terminal); });
+    await launcher.createExactLaunchAdapter({ base: f.base, journal: f.journal, hc, clock: f.clock }).launch(f.request);
+    expect(await cleaned).toBe("terminal-1");
+  } finally { await f.release(); db.close(); }
+}, 5000);
+
+it("exact launch uses saved placement when no terminal remains", async () => {
+  const f = await exactFixture();
+  try {
+    const hc = { ...f.hc, async placementLabels() { return {}; },
+      placementFallback() { return { "herdr.space": "sp-saved", "herdr.tab": "tb-saved", "herdr.close": "park" }; } };
+    await launcher.createExactLaunchAdapter({ base: f.base, journal: f.journal, hc, clock: f.clock }).launch(f.request);
+    expect(f.calls[0].terminal?.labels).toMatchObject({ "herdr.space": "sp-saved", "herdr.tab": "tb-saved", "herdr.close": "park" });
   } finally { await f.release(); }
 }, 5000);
 

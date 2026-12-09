@@ -58,7 +58,7 @@ function runtimeFixture(machine = box) {
  let now = 0;
  const journal = openJournal(join(db.root,"journal.db"));
  const run: RelocateAdapterOptions["git"]["run"] = async()=>{throw new Error("unexpected git");};
- const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,claimFree:async()=>{},signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async request=>{launches.push(request);return {terminal:"core:t"};}};
+ const io: LocalIO = {inspect:async()=>lock,probe:async()=>probe,claimFree:async()=>{},bootId:async()=>"boot",signal:async pid=>{signalled.push(pid);},shutdown:async()=>({ delivered: false }),pause:async()=>{now+=10;},terminals:async()=>terminals,tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async request=>{launches.push(request);return {terminal:"core:t"};}};
  const options: RelocateAdapterOptions = {root:db.root,globalDb:db.db,homes:{read:async()=>current,list:async()=>current?[current]:[],initialize:async()=>home,compareAndSwap:async()=>({kind:"conflict",home:current})},journal,config:{enabled:false,role:machine === hub ? "hub" : "box",machineId:machine,hubMachineId:hub,peers:[],discoveryRoots:[],coreUnit:"core",syncMs:10000,limits:{...DEFAULT_LIMITS,readyMs:30},intercom:disabledIntercom()},sync:{start(){},stop(){},sync:async()=>[],barriers:async()=>true},transport:{resolve:async p=>p,bootstrapProbe:async()=>{throw new Error("unused");},exec:async()=>{throw new Error("unexpected remote");},run:async()=>({terminal:"t"}),read:async()=>Buffer.alloc(0),write:async()=>{}},clock:{now:()=>now,later:(_ms,_fn)=>()=>{}},git:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null},workspaceImport:{run,journal,limits:DEFAULT_LIMITS,scratch:join(db.root,"git"),worktreeCommand:null,resolveCommonRepository:async()=>null,lastExportedSnapshot:async()=>null,verifiedArtifactPath:async()=>null},limits:{...DEFAULT_LIMITS,readyMs:30}};
  return {options,io,home,placement,launches,signalled,setHome:(v:typeof current)=>current=v,setLock:(v:typeof lock)=>lock=v,setProbe:(v:typeof probe)=>probe=v,setTerminals:(v:typeof terminals)=>terminals=v};
 }
@@ -72,6 +72,7 @@ function supervisorRace(f: ReturnType<typeof runtimeFixture>, mismatch?: "sessio
  f.options.config.machineId = destination;
  const s = state(), p = ports(s);
  f.io.launch = async launch => { f.launches.push(launch); return {terminal:"core:t"}; };
+ f.io.probe = async () => f.launches.length ? {kind:"live",startIdentity:"pi-42",pi:true} : {kind:"absent"};
  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv) => {
   if (argv[0] === "ls") return {terminals:f.launches.length ? [{address:"core:t",state:"live",pid:42}] : []};
   const launch = f.launches.at(-1);
@@ -191,6 +192,182 @@ async function launchGateFixture(mode: "relocated" | "returned" | "reassigned" |
 }
 
 describe("v0 local runtime",()=>{
+ it.each(["session", "job", "subagent-viewer"])("starts past a non-Pi %s terminal", async kind => {
+  const {f,local,placement} = await launchGateFixture("new");
+  const pi = join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const labels = {"spider.kind":kind,"spider.session":id,"spider.machine":box,"spider.roam.epoch":"3","herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park"};
+  const calls: string[][] = []; let finished=false;
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   calls.push([...argv]);
+   if (argv[0] === "ls") return {terminals:[{address:"t7",state:finished?"finished":"live",pid:42}]};
+   if (argv[0] === "get") return {address:"t7",identity:"terminal-identity",state:finished?"finished":"live",pid:42,argv:["/bin/bash"],keep:true,created_ms:5,labels};
+   if (argv[0] === "run") return {address:"selected:t"};
+   if (argv[0] === "keep" || argv[0] === "rm") return {};
+   if (argv[0] === "kill") {finished=true;return {};}
+   throw new Error("unexpected hc call");
+  });
+  const native = createLocalIO(f.options,{shell:async()=>"shell-42",tree:async()=>({descendants:[],groups:[]})}); f.io.terminals = native.terminals; f.io.launch = native.launch;
+  f.io.fileLease = async()=>null;
+  f.io.probe = async()=>({kind:"live",startIdentity:"shell-42",pi:false});
+  f.io.tree = async()=>({descendants:[],groups:[]});
+  expect(await local.start(f.home,placement)).toEqual({ok:true,value:{terminal:"selected:t"}});
+  const run = calls.find(args=>args[0] === "run")!;
+  if (kind === "session") expect(run).toEqual(expect.arrayContaining(["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]));
+  const operations=calls.map(args=>args[0]);
+  if (kind === "session") {
+   expect(operations.indexOf("run")).toBeLessThan(operations.indexOf("keep"));
+   expect(calls.find(args=>args[0]==="keep")).toEqual(["keep","t7","--off","--json"]);
+   expect(operations.indexOf("keep")).toBeLessThan(operations.indexOf("kill"));
+   expect(operations.indexOf("kill")).toBeLessThan(operations.indexOf("rm"));
+  } else expect(operations).not.toContain("kill");
+ });
+ it.each(["non-shell", "child", "changed"] as const)("leaves a restored terminal with a %s alone",async mode=>{
+  const {f,local,placement}=await launchGateFixture("new");
+  const pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const calls:string[][]=[];
+  const labels={"spider.kind":"session","spider.session":id,"herdr.space":"sp-1","herdr.tab":"tb-1"};
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   calls.push([...argv]);
+   if(argv[0]==="ls")return {terminals:[{address:"t7",state:"live",pid:42}]};
+   if(argv[0]==="get")return {address:"t7",identity:mode === "changed" && calls.some(args=>args[0]==="keep") ? "replacement" : "terminal-identity",state:"live",pid:42,keep:true,argv:[mode === "non-shell" ? "/usr/bin/node" : "/bin/bash"],labels};
+   if(argv[0]==="run")return {address:"selected:t"};
+   if(argv[0]==="keep")return {};
+   throw new Error("unexpected hc call");
+  });
+  const native=createLocalIO(f.options,{shell:async()=>"shell",tree:async()=>({descendants:mode === "child" ? [{pid:43,startIdentity:"child",command:"node"}] : [],groups:[]})});
+  f.io.terminals=native.terminals; f.io.launch=native.launch; f.io.fileLease=async()=>null;
+  f.io.probe=async()=>({kind:"live",startIdentity:"shell",pi:false});
+  f.io.tree=async()=>({descendants:[{pid:43,startIdentity:"child",command:"node"}],groups:[]});
+  expect(await local.start(f.home,placement)).toEqual({ok:true,value:{terminal:"selected:t"}});
+  expect(calls.some(args=>args[0]==="kill" || args[0]==="rm")).toBe(false);
+  if (mode === "child") expect(calls.filter(args=>args[0]==="keep")).toEqual([["keep","t7","--off","--json"],["keep","t7","--json"]]);
+  else if (mode === "changed") expect(calls.filter(args=>args[0]==="keep")).toEqual([["keep","t7","--off","--json"]]);
+  else expect(calls.some(args=>args[0]==="keep")).toBe(false);
+ });
+ it("starts past a session shell with non-Pi children without killing it", async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  f.setTerminals([{terminal:"t7",state:"live",pid:42,kind:"session"}]);
+  f.io.probe=async()=>({kind:"live",startIdentity:"shell",pi:false});
+  f.io.tree=async()=>({descendants:[{pid:43,startIdentity:"child",command:"node"}],groups:[]});
+  expect(await local.start(f.home,f.placement)).toEqual({ok:true,value:{terminal:"core:t"}});
+  expect(f.signalled).toEqual([]);
+ });
+ it("reclaims an ID lock when its PID was reused", async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  claimFixtureLock(f);
+  f.setProbe({kind:"live",startIdentity:"reused",pi:false});
+  f.io.claimFree=async()=>f.setLock(null);
+  expect(await local.owner(id)).toEqual({kind:"free"});
+ });
+ it.each([null,42])("does not treat an unverified terminal PID %s as a Pi owner",async pid=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  f.setTerminals([{terminal:"t7",state:"live",pid,kind:"session"}]);
+  f.io.probe=async()=>({kind:"unknown"});
+  expect(await local.owner(id)).toEqual({kind:"free"});
+ });
+ it("does not start while a labelled session terminal has a Pi descendant", async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  f.setTerminals([{terminal:"t7",state:"live",pid:42,kind:"session"}]);
+  f.io.probe=async pid=>pid === 43 ? {kind:"live",startIdentity:"pi",pi:true} : {kind:"live",startIdentity:"shell",pi:false};
+  f.io.tree=async()=>({descendants:[{pid:43,startIdentity:"pi",command:"pi"}],groups:[]});
+  expect(await local.owner(id)).toEqual({kind:"unknown"});
+  expect((await local.start(f.home,f.placement)).ok).toBe(false);
+  expect(f.launches).toHaveLength(0);
+ });
+ it("finds the ID-locked Pi inside its labelled terminal",async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  f.setLock({identity:{pid:43,startIdentity:"pi"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});
+  f.setTerminals([{terminal:"t7",state:"live",pid:42,kind:"session"}]);
+  f.io.probe=async pid=>pid === 43 ? {kind:"live",startIdentity:"pi",pi:true} : {kind:"live",startIdentity:"shell",pi:false};
+  f.io.tree=async()=>({descendants:[{pid:43,startIdentity:"pi",command:"pi"}],groups:[]});
+  expect(await local.owner(id)).toEqual({kind:"live",pid:43,terminal:"t7"});
+ });
+ it("ignores a Pi descendant whose PID has been reused",async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  f.setTerminals([{terminal:"t7",state:"live",pid:42,kind:"session"}]);
+  f.io.probe=async pid=>({kind:"live",startIdentity:pid === 43 ? "new" : "shell",pi:false});
+  f.io.tree=async()=>({descendants:[{pid:43,startIdentity:"old",command:"pi"}],groups:[]});
+  expect(await local.owner(id)).toEqual({kind:"free"});
+ });
+ it("rechecks for a Pi in the labelled terminal after placement lookup",async()=>{
+  const {f,local,placement}=await launchGateFixture("new");
+  const pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const entered=deferred(), answer=placementAnswer();
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>{entered.resolve();return answer.promise;}}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
+  let isPi=false;
+  f.setTerminals([{terminal:"t7",state:"live",pid:42,kind:"session"}]);
+  f.io.probe=async()=>({kind:"live",startIdentity:"process",pi:isPi});
+  f.io.fileLease=async()=>null; f.io.launch=createLocalIO(f.options).launch;
+  const pending=local.start(f.home,placement);
+  onTestFinished(()=>{answer.resolve({});});
+  await entered.promise; isPi=true; answer.resolve({});
+  expect(await pending).toMatchObject({ok:false,refusal:{code:"start-pending"}});
+  expect(runs.filter(args=>args[0]==="run")).toHaveLength(0);
+ });
+ it("remembers a live session's changed placement after its terminal disappears",async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io), pi=join(f.options.root,"pi");
+  writeFileSync(pi,"#!/bin/sh\n",{mode:0o700}); vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  let present=true; const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return {terminals:present?[{address:"t7",state:"live",pid:42}]:[]};
+   if(argv[0]==="get")return {address:"t7",state:"live",pid:42,created_ms:5,labels:{"spider.kind":"session","spider.session":id,"herdr.space":"sp-moved","herdr.tab":"tb-moved","herdr.close":"kill"}};
+   if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
+   throw new Error("unexpected hc call");
+  });
+  const native=createLocalIO(f.options); f.io.terminals=native.terminals;
+  claimFixtureLock(f);
+  expect(await local.owner(id)).toEqual({kind:"live",pid:42,terminal:"t7"});
+  present=false; f.setLock(null);
+  await native.launch({home:f.home,placement:f.placement});
+  expect(runs[0]).toEqual(expect.arrayContaining(["herdr.space=sp-moved","herdr.tab=tb-moved","herdr.close=kill"]));
+ });
+ it("uses saved placement when the terminal lookup times out",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi); f.options.limits={...f.options.limits,controlMs:4_000};
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  let hang=false; const entered=deferred(), answer=placementAnswer();
+  const original=launcherApi.createLocalExactHc;
+  vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>{
+   if (hang) { entered.resolve(); return answer.promise; }
+   return {"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park"};
+  }}));
+  const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
+  await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  hang=true; vi.useFakeTimers({toFake:["Date","performance","setTimeout","clearTimeout"]});
+  onTestFinished(()=>{answer.resolve({});vi.useRealTimers();});
+  const pending=createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  await entered.promise; await vi.advanceTimersByTimeAsync(4_000);
+  await pending;
+  expect(runs[1]).toEqual(expect.arrayContaining(["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]));
+ });
+ it("reapplies placement from a successful launch after the old terminal is removed",async()=>{
+  const f=runtimeFixture(),pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
+  vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  let previous=true; const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return {terminals:previous?[{address:"t7",state:"finished"}]:[]};
+   if(argv[0]==="get")return {address:"t7",state:"finished",created_ms:5,labels:{"spider.kind":"session","spider.session":id,"herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park"}};
+   if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
+   throw new Error("unexpected hc call");
+  });
+  await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  previous=false;
+  await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
+  expect(runs).toHaveLength(2);
+  expect(runs[1]).toEqual(expect.arrayContaining(["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]));
+ });
  it("waits for the committed worktree row for a relocated session",async()=>{
   const {f,loop,report,sessionRow,importSession} = await launchGateFixture();
   expect(await f.options.homes.read(id)).toEqual(f.home);
@@ -632,7 +809,7 @@ describe("v0 local runtime",()=>{
    placementLabels: async (_id, received) => { signal=received; entered.resolve(); const labels=await late.promise; completed.resolve(); return labels; },
   }));
   const runs:string[][]=[];
-  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
   const pending=createLocalIO(f.options).launch({home:f.home,placement:f.placement});
   try {
    await entered.promise;
@@ -678,7 +855,7 @@ describe("v0 local runtime",()=>{
    signal=received; entered.resolve(); return answer.promise;
   }}));
   const runs:string[][]=[];
-  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
   f.io.fileLease=async()=>null;
   f.io.launch=createLocalIO(f.options).launch;
   const pending=local.start(f.home,placement,{waitForSessionRow:true});
@@ -708,7 +885,7 @@ describe("v0 local runtime",()=>{
    lookups++; return {"herdr.space":"sp-1","herdr.tab":"tb-1"};
   }}));
   const runs:string[][]=[];
-  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
   expect(await createLocalIO(f.options).launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
   expect(lookups).toBe(0);
   expect(runs).toHaveLength(1);
@@ -725,7 +902,7 @@ describe("v0 local runtime",()=>{
   const original=launcherApi.createLocalExactHc;
   vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>labels}));
   const runs:string[][]=[];
-  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
   expect(await createLocalIO(f.options).launch({home:f.home,placement:f.placement})).toEqual({terminal:"selected:t"});
   expect(runs).toHaveLength(1);
   expect(runs[0].filter((_value,index,all)=>all[index-1]==="--label")).toEqual([...expected,"spider.kind=session",`spider.session=${id}`,`spider.machine=${box}`,"spider.roam.epoch=3"]);
@@ -739,7 +916,7 @@ describe("v0 local runtime",()=>{
   const original=launcherApi.createLocalExactHc;
   vi.spyOn(launcherApi,"createLocalExactHc").mockImplementation(input=>({...original(input),placementLabels:async()=>{entered.resolve();return answer.promise;}}));
   const runs:string[][]=[];
-  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{runs.push([...argv]);return {address:"selected:t"};});
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{if(argv[0]==="ls")return {terminals:[]}; runs.push([...argv]);return {address:"selected:t"};});
   f.io.fileLease=async()=>null;
   f.io.launch=createLocalIO(f.options).launch;
   const pending=local.start(f.home,placement);
@@ -796,7 +973,7 @@ describe("v0 local runtime",()=>{
   vi.stubEnv("PATH","/fixture/login/bin:/usr/bin:/bin"); vi.stubEnv("FAKE_PROVIDER_KEY","must-not-be-forwarded");
   vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
   let program: readonly string[] = [];
-  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv) => {program = argv.slice(argv.indexOf("--")+1); return {address:"selected:t"};});
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv) => {if(argv[0]==="ls")return {terminals:[]}; program = argv.slice(argv.indexOf("--")+1); return {address:"selected:t"};});
   await createLocalIO(f.options).launch({home:f.home,placement:f.placement});
   const [toolPath,agentDir,root,child,ssh,secret,...args] = execFileSync(program[0],[...program.slice(1)],{encoding:"utf8",env:{PATH:"/usr/bin:/bin"}}).trimEnd().split("\n");
   expect(toolPath.split(delimiter)).toContain("/fixture/login/bin");
@@ -973,7 +1150,7 @@ describe("v0 local runtime",()=>{
  });
  it("lost launch reply does not spawn a second pi",async()=>{
   const f=runtimeFixture(),local=createLocalRuntime(f.options,f.io);
-  f.io.launch=async request=>{f.launches.push(request);f.setTerminals([{terminal:"core:t",state:"live",pid:null}]);throw new Error("lost reply");};
+  f.io.launch=async request=>{f.launches.push(request);f.setTerminals([{terminal:"core:t",state:"live",pid:42,kind:"session"}]);f.setProbe({kind:"live",startIdentity:"pi-42",pi:true});throw new Error("lost reply");};
   expect(await local.start(f.home,f.placement)).toMatchObject({ok:false,refusal:{code:"start-pending"}});
   expect(await local.start(f.home,f.placement)).toMatchObject({ok:false,refusal:{code:"start-pending"}});
   expect(await local.owner(id)).toEqual({kind:"unknown"});expect(f.launches).toHaveLength(1);

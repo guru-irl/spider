@@ -260,7 +260,7 @@ describe("v0 local runtime",()=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
   claimFixtureLock(f);
   f.setProbe({kind:"live",startIdentity:"reused",pi:false});
-  f.io.claimFree=async()=>f.setLock(null);
+  f.io.claimFree=async()=>{f.setLock(null);};
   expect(await local.owner(id)).toEqual({kind:"free"});
  });
  it.each([null,42])("does not treat an unverified terminal PID %s as a Pi owner",async pid=>{

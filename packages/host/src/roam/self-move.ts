@@ -14,7 +14,6 @@ import type { RoamConfig } from "@spider/roam/contracts";
 import { parseV0Control } from "@spider/roam/relocate/cli";
 import { readExactHome, sameManagedHome } from "@spider/roam/relocate/home";
 import { localHerdrConnection } from "@spider/roam/relocate/local";
-import { localProcessTree } from "@spider/roam/relocate/local-process";
 import { inspectBackgroundScratch } from "@spider/roam/relocate/local-writers";
 import { requestV0Services, V0SessionCallError } from "@spider/roam/relocate/service";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
@@ -24,6 +23,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import type { SpiderArgs } from "../dispatch";
 import { localMachineLabel } from "../intercom-cards";
 import { backgroundWarning } from "../warnings/index";
+import { localProcessTree } from "@spider/roam/relocate/local-process";
 import type { Admission } from "./admission";
 import { readHostJobJournals } from "./evidence";
 

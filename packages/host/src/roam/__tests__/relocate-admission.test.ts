@@ -136,6 +136,19 @@ it.each(["corrupt", "directory"])("an existing %s global DB fails closed", async
     expect(await loadRelocateAdmission(id, paths.globalRoot)).toEqual({ kind: "unavailable" });
   } finally { setGlobalDbPathForTests(null); f.close(); }
 });
+it("an unreadable away-home fence cannot be mistaken for an absent fence", async ({ onTestFinished }) => {
+  const f = createReplica("global", local);
+  onTestFinished(() => f.close());
+  mkdirSync(join(f.root, "roam"), { mode: 0o700 });
+  writeFileSync(join(f.root, "roam", "away-homes"), "not a directory", { mode: 0o600 });
+  const unavailable = await loadRelocateAdmission(id, f.root);
+  expect(unavailable).toEqual({ kind: "unavailable", fenceUnreadable: true });
+  const session = fixture(unavailable);
+  await session.emit("session_start");
+  expect(await session.emit("input")).toEqual({ action: "handled" });
+  expect(session.ports.load).not.toHaveBeenCalled();
+});
+
 it("production lookup reads v0 homes without legacy admission",async()=>{
   const f=createReplica("global",local),db=openDb(join(f.root,"spider.db"));
   migrate(db,"global",{machineId:local,globalRoot:f.root});
@@ -457,7 +470,7 @@ it("unavailable managed home blocks admission", async () => {
   const f = fixture({ kind: "unavailable" }); await f.emit("session_start"); expect(f.gate.inspect().kind).toBe("blocked");
   for (const port of [f.ports.prepare, f.ports.load, f.ports.ready, f.ports.lock]) expect(port).not.toHaveBeenCalled();
   const thrown = fixture({ kind: "unmanaged" }); vi.mocked(thrown.ports.v0Lookup!).mockRejectedValueOnce(new Error("DB unavailable"));
-  await thrown.emit("session_start"); expect(thrown.gate.inspect().kind).toBe("blocked"); expect(thrown.ports.load).not.toHaveBeenCalled();
+  await thrown.emit("session_start"); expect(thrown.gate.inspect().kind).toBe("ordinary"); expect(thrown.ports.load).toHaveBeenCalledOnce();
   const legacy = fixture({ kind: "unmanaged" }); await legacy.emit("session_start"); expect(legacy.gate.inspect().kind).toBe("ordinary");
   expect(legacy.ports.prepare).toHaveBeenCalledOnce(); expect(legacy.ports.load).toHaveBeenCalledOnce(); expect(legacy.ports.v0Ready).not.toHaveBeenCalled();
 });

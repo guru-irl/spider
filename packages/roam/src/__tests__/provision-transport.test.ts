@@ -114,6 +114,19 @@ it("consent-fences private-mode repair and validates its per-path JSON result", 
   await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
 });
 
+it("accepts a launcher warning in the switchover reply but rejects untrusted extra data", async () => {
+  const f = fixture(), port = create!(f.options, f.journal); f.consent();
+  const handle = await port.transport.resolve(bootstrapPeer);
+  const request = { action: "switchover", operationId: "op-1", machineId: bootstrapPeer.machineId, globalRoot: bootstrapPeer.globalRoot,
+    node: bootstrapPeer.node, pi: bootstrapPeer.pi, cli: bootstrapPeer.cli, home: "/home/fixture", agentDir: "/home/fixture/.pi/agent" };
+  f.state.provisionReply = { version: 1, kind: "provision", value: { status: "applied", launcherWarning: true } };
+  await expect(port.executeProvision(handle, request)).resolves.toEqual({ status: "applied", launcherWarning: true });
+  for (const value of [{ status: "applied", launcherWarning: "private" }, { status: "applied", launcherWarning: true, extra: "private" }]) {
+    f.state.provisionReply = { version: 1, kind: "provision", value };
+    await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });
+  }
+});
+
 it("rejects the retired pair-unit repair action even with consent", async () => {
   const f = fixture(), port = create!(f.options, f.journal), handle = await port.transport.resolve(bootstrapPeer);
   const request = { action: "pair-unit-repair", operationId: "op-1", machineId: bootstrapPeer.machineId, globalRoot: bootstrapPeer.globalRoot,

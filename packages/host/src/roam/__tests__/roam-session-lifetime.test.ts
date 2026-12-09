@@ -89,9 +89,11 @@ it("cancels a pending start rather than attempting ownership after shutdown", as
   onTestFinished(() => { loading.resolve(nonparticipant); return gate.close(); });
   const pending = f.emit("session_start");
   await started.promise;
+  const turn = f.emit("before_agent_start");
   await f.end();
   loading.resolve(nonparticipant);
   await expect(pending).resolves.toBeUndefined();
+  await expect(turn).resolves.toBeUndefined();
   expect(warnOnce).not.toHaveBeenCalled();
   expect(lock).not.toHaveBeenCalled();
 });

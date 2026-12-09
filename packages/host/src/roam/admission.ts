@@ -31,7 +31,7 @@ import { consumeManagedLaunch, type ManagedLaunch } from "@spider/roam/relocate/
 import { createV0Runtime } from "@spider/roam/relocate/runtime";
 import { cutoverBeforePiResolution } from "@spider/roam/relocate/context-cutover";
 import { createLocalSessionMachinePorts } from "@spider/roam/relocate/local";
-import { loadRelocateAdmission, prepareRelocateAdmission, RelocateLaunchRefused, type LocalHomeAdmission } from "./relocate-admission";
+import { HOME_LOOKUP_BUSY_TIMEOUT_MS, loadRelocateAdmission, prepareRelocateAdmission, RelocateLaunchRefused, type LocalHomeAdmission } from "./relocate-admission";
 import { serveRelocateShutdown } from "./relocate-control";
 import { inspectLiveOwner } from "./live-owner";
 import { createStopIntent, type StopIntent } from "../shutdown-intent";
@@ -63,6 +63,7 @@ export interface AdmissionPorts {
     participating: boolean; captureSafe: boolean; unfinishedFreeze: boolean; initialConflict: boolean;
     freezeRecovery?: { moveId: string; epoch: number } }>;
   lock(sessionId: string, file: string): Promise<() => Promise<void>>;
+  activate?(sessionId: string, file: string): Promise<() => Promise<void>>;
   setContext?(ctx: ExtensionContext | undefined): void;
   prepare?: ParticipantAdmissionHooks["prepare"];
   ready?(sessionId: string, file: string, epoch: number, home: Home | null): Promise<void>;
@@ -75,6 +76,9 @@ export interface AdmissionPorts {
 
 const VERIFY = "Cannot verify this session's home. Retry or run /spider roam doctor for details.";
 const ID_LOCK = "Cannot lock this session on this machine. Close any other copy of this session, then reopen it. If none is open, run /spider roam doctor.";
+const CHECKING = "Session admission is still being checked. Retry when startup finishes.";
+const ADMISSION_WAIT_MS = 30_000;
+const HOME_RETRY_MS = 500;
 const FROZEN = "This session is frozen for a move. Run /spider roam doctor for details.";
 class JournalUnavailableError extends Error {
   constructor() { super("Cannot read or validate roam/journal.db. Run /spider roam doctor for details."); }
@@ -114,7 +118,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   let admission: Admission = { kind: initialLaunch === undefined && !reloadLaunch ? "ordinary" : "pending", home: null, blockers: [] };
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission);
   let sessionId = "", sessionFile = "", epoch: number | null = null, participating = false, generation = 0;
-  let ownershipVerified = false;
+  let ownershipVerified = false, moveReady = false;
   let discoverable = false, captureVersion: string | null = null, preparationPending = false;
   let held: { sessionId: string; file: string; release: () => Promise<void>; valid: boolean } | undefined;
   let pinned: { sessionId: string; release: () => Promise<void>; valid: boolean } | undefined;
@@ -172,6 +176,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     const previous = held;
     if (!previous) return;
     previous.valid = false;
+    moveReady = false;
     await previous.release();
     if (held === previous) held = undefined;
   }
@@ -189,10 +194,30 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     const ticket = ++generation, launch = initialLaunch;
     let result: Admission | undefined, admitted = false, stage = "eligibility";
     let setupFailure: MoveSetupFailure | undefined;
+    let unsafeParticipantStore = false;
+    const warn = (detail: string) => {
+      if (ticket !== generation || session !== current) return;
+      try { ports.warnOnce(id, detail); } catch { /* A stale pane cannot report a warning. */ }
+    };
     const setupFailed = (stage: MoveSetupStage, error: unknown) => {
       setupFailure = moveSetupFailure(stage, error);
       try { ports.setupDiagnostic?.(id, setupFailure); } catch { /* Diagnostics cannot close ordinary admission. */ }
       return moveSetupMessage(setupFailure);
+    };
+    const acquire = async (enableMoves = true) => {
+      const unlock = await ports.lock(id, file);
+      let deactivate: (() => Promise<void>) | undefined;
+      try {
+        if (enableMoves) deactivate = await ports.activate?.(id, file);
+        moveReady = enableMoves;
+      } catch (error) {
+        const detail = setupFailed("move-bindings", error);
+        if (!late) warn(detail);
+        moveReady = false;
+      }
+      held = { sessionId: id, file, valid: true, release: async () => {
+        try { await deactivate?.(); } finally { await unlock(); }
+      } };
     };
     const publishResult = (kind: Admission["kind"], home: Home | null, detail?: string) => {
       if (ticket !== generation) return;
@@ -226,9 +251,21 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         v0Managed = false;
         const lookupHome = () => ports.v0Lookup?.(id as SessionId);
         if (ports.v0Lookup || launch) {
-          let lookup: LocalHomeAdmission;
-          try { lookup = await lookupHome() ?? { kind: "unavailable" }; }
-          catch { lookup = { kind: "unavailable" }; }
+          const deadline = Date.now() + ADMISSION_WAIT_MS;
+          const probeHome = async (): Promise<LocalHomeAdmission> => {
+            try { return await lookupHome() ?? { kind: "unavailable" }; }
+            catch { return { kind: "unavailable" }; }
+          };
+          let lookup = await probeHome();
+          // Retry a generic failure once. Only confirmed catalog contention warrants polling.
+          if (ticket === generation && lookup.kind === "unavailable" && !lookup.awayMachine && !lookup.fenceUnreadable && !lookup.retryable) {
+            lookup = await probeHome();
+          }
+          while (ticket === generation && lookup.kind === "unavailable" && lookup.retryable && Date.now() + HOME_RETRY_MS < deadline) {
+            await new Promise<void>(resolve => setTimeout(resolve, HOME_RETRY_MS));
+            if (ticket !== generation || Date.now() >= deadline) break;
+            lookup = await probeHome();
+          }
           if (ticket !== generation) return;
           const away = lookup.kind === "unavailable" && lookup.awayMachine;
           const arg = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(id) ? id : "<session>";
@@ -240,7 +277,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           const v0Message = away
             ? `The last recorded away home is ${away}. Restore spider.db or re-sync it from a peer if it is missing or stale. Then run spider roam set-home ${arg} mac --force on the Mac to recover the local copy.`
-            : "Cannot verify a local running home. Restore the local home before starting this session.";
+            : lookup.kind === "unavailable" && lookup.fenceUnreadable
+              ? "Cannot read the away-home fence. Run /spider roam doctor for details."
+              : "Cannot verify a local running home. Restore the local home before starting this session.";
           if (lookup.kind === "virgin-local" && !launch) {
             v0Managed = true;
             if (handoffRequired || ports.expectedEpoch !== null || !pinned?.valid || observedV0.has(id)) {
@@ -265,7 +304,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
                 const detail = stopped ? `This session has a stopped home. Check spider roam status on the Mac; after Stop is confirmed, run spider roam start ${arg}.` : v0Message;
                 await release(); publishResult("blocked", home, detail); return;
               }
-              if (!held) held = { sessionId: id, file, release: await ports.lock(id, file), valid: true };
+              if (!held) await acquire();
               if (ticket !== generation) { await release(); return; }
               const current = await lookupHome();
               if (ticket !== generation) { await release(); return; }
@@ -291,7 +330,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
               }
               epoch = home.epoch; participating = true; ownershipVerified = true;
               handoffRequired = false; freeze = undefined; admitted = true;
-              publishResult("ordinary", home);
+              publishResult("ordinary", home, setupFailure && moveSetupMessage(setupFailure));
               if (!late) watchSignals();
             } catch (error) {
               await closeV0Control(); await release();
@@ -314,7 +353,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           if (ticket !== generation) return;
           if (error instanceof JournalUnavailableError) publishResult("blocked", null, error.message);
           else if (handoffRequired || observed.has(id) || ports.knownParticipant(id)) publishResult("blocked", null, initialAdmissionFailure("load", error, id));
-          else { if (!late) ports.warnOnce(id, VERIFY); publishResult("ordinary", null, late ? initialAdmissionFailure("load", error, id) : undefined); }
+          else { if (!late) warn(VERIFY); publishResult("ordinary", null, late ? initialAdmissionFailure("load", error, id) : undefined); }
           return;
         }
         if (ticket !== generation) return;
@@ -327,17 +366,17 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           if (preparationFailed) {
             const detail = moveSetupMessage(setupFailure!);
-            if (!late) ports.warnOnce(id, detail);
+            if (!late) warn(detail);
             freeze = undefined; publishResult("ordinary", null, detail); return;
           }
           try {
             if (!late && ports.lockUntracked?.() && interactive && file && isAbsolute(file) && process.env.PI_SUBAGENT_CHILD !== "1" && !held?.valid) {
-              held = { sessionId: id, file, release: await ports.lock(id, file), valid: true };
+              await acquire();
               if (ticket !== generation) { await release(); return; }
             }
           } catch (error) {
             if (ticket !== generation) return;
-            ports.warnOnce(id, setupFailed("ownership", error));
+            warn(setupFailed("ownership", error));
           }
           freeze = undefined; publishResult("ordinary", null, setupFailure ? moveSetupMessage(setupFailure) : undefined);
           if (!setupFailure) { try { ports.setupDiagnostic?.(id, null); } catch { /* Best-effort diagnostic cleanup. */ } }
@@ -347,7 +386,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         }
         if (!late) observed.add(id);
         const home = state.home;
-        if (preparationFailed || preparationPending) { publishResult("blocked", home, initialAdmissionFailure("prepare", preparationFailure, id)); return; }
+        if (preparationPending) { publishResult("blocked", home, initialAdmissionFailure("prepare", preparationFailure, id)); return; }
+        // If a held binding loses its store proof, restart Pi to retry move setup.
+        if (preparationFailed) moveReady = false;
         epoch = home?.epoch ?? state.states[0]?.epoch ?? null;
         if (state.initialConflict) { publishResult("blocked", home, "This session has conflicting initial homes. Run /spider roam doctor for details."); return; }
         const frozenState = state.states.find(row => row.state === "frozen");
@@ -365,8 +406,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             const machine = await ports.localMachine();
             if (ticket !== generation || !machine || (home ? home.sessionId !== id || home.machineId !== machine : state.origin !== machine || epoch !== 1)) return;
             if (!held) {
-              const unlock = await ports.lock(id, file);
-              held = { sessionId: id, file, release: unlock, valid: true };
+              await acquire(!preparationFailed);
               handoffRequired = false;
               if (ticket !== generation) { await release(); return; }
             }
@@ -376,6 +416,13 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           return;
         }
         if (state.unfinishedFreeze || frozenState) { publishResult("control-only", home, FROZEN); return; }
+        // These preparation failures come from a box participant without a home.
+        // The private store isn't verified, and not every native fallback has a fence.
+        if (setupFailure && ["participant-store-mapping-failed", "participant-stores-unavailable", "participant-seed-failed"].includes(setupFailure.causeCode)) {
+          unsafeParticipantStore = true;
+          publishResult("blocked", home, moveSetupMessage(setupFailure));
+          return;
+        }
         if (!state.captureSafe || !state.states.length || state.states.some(row => row.sessionId !== id || row.state !== "active" || row.epoch !== epoch) ||
           epoch === null || ports.expectedEpoch !== null && ports.expectedEpoch !== epoch) {
           publishResult("blocked", home, VERIFY); return;
@@ -390,8 +437,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           if (!file) { publishResult("blocked", home, VERIFY); return; }
           if (!held) {
             stage = "lock";
-            const unlock = await ports.lock(id, file);
-            held = { sessionId: id, file, release: unlock, valid: true };
+            await acquire(!preparationFailed);
             handoffRequired = false;
             if (ticket !== generation) { await release(); return; }
           }
@@ -401,8 +447,9 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           if (ticket !== generation) return;
           if (reopening) freeze = undefined;
           admitted = true;
-          try { ports.setupDiagnostic?.(id, null); } catch { /* Best-effort diagnostic cleanup. */ }
-          publishResult("ordinary", home);
+          if (preparationFailed && !late) warn(moveSetupMessage(setupFailure!));
+          if (!setupFailure) { try { ports.setupDiagnostic?.(id, null); } catch { /* Best-effort diagnostic cleanup. */ } }
+          publishResult("ordinary", home, setupFailure ? moveSetupMessage(setupFailure) : undefined);
           if (!late) watchSignals();
         } catch (error) {
           if (ticket === generation) {
@@ -418,7 +465,13 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         if (late && ticket === generation) {
           if (admitted && result) {
             participating = true; observed.add(id);
-            publish(result.kind, result.home); watchSignals();
+            publish(result.kind, result.home, result.blockers[0]?.detail, result.setupFailure);
+            if (result.setupFailure) warn(moveSetupMessage(result.setupFailure));
+            watchSignals();
+          } else if (unsafeParticipantStore && result) {
+            observed.add(id);
+            publish(result.kind, result.home, result.blockers[0]?.detail, result.setupFailure);
+            if (result.blockers[0]) warn(result.blockers[0].detail);
           } else if (v0Managed && result) {
             participating = false; ownershipVerified = false; epoch = null; discoverable = false;
             publish(result.kind, result.home, result.blockers[0]?.detail);
@@ -429,25 +482,29 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             try { await release(); } catch { detail = `late-admission-lock-release-failed. ${detail}`; }
             if (ticket === generation) {
               participating = false; ownershipVerified = false; epoch = null; discoverable = false;
-              publish("ordinary", null, detail); ports.warnOnce(id, detail);
+              publish("ordinary", null, detail); warn(detail);
             }
           }
         }
       }
     });
   }
-  const notify = (ctx: ExtensionContext) => {
-    const message = reason();
-    if (ctx.hasUI) ctx.ui.notify(message, "warning");
-    else process.stderr.write(message + "\n");
+  const notify = (ctx: ExtensionContext, message: string) => {
+    try {
+      if (ctx.hasUI) ctx.ui.notify(message, "warning");
+      else process.stderr.write(message + "\n");
+    } catch { /* The pane may be stale; warnings must not interrupt admission. */ }
   };
 
   pi.on("session_start", (_event, ctx) => {
     const manager = ctx?.sessionManager;
-    session = { id: manager?.getSessionId?.() ?? "", file: manager?.getSessionFile?.() ?? "",
+    const current = session = { id: manager?.getSessionId?.() ?? "", file: manager?.getSessionFile?.() ?? "",
       interactive: ctx?.mode === "tui" && ctx.hasUI, header: manager?.getHeader?.(), shutdown: ctx?.shutdown };
     if (ctx) ports.setContext?.(ctx);
-    return start(session);
+    const starting = start(current), ticket = generation;
+    return starting.then(() => {
+      if (ctx && session === current && ticket === generation && !ordinaryWorkAllowed()) notify(ctx, reason());
+    });
   });
   pi.on("session_shutdown", async event => {
     if (event.reason === "reload" && admittedLaunch?.sessionId === sessionId) reloadState[RELOAD_LAUNCH] = admittedLaunch;
@@ -462,12 +519,29 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (control) await control.close();
     if (!v0Managed && !signalled && event.reason !== "reload" && participating && ordinaryWorkAllowed()) await ports.stopped?.(sessionId);
   });
-  pi.on("input", (_event, ctx) => {
-    if (ordinaryWorkAllowed()) return undefined;
-    notify(ctx); return { action: "handled" };
+  async function awaitAdmission<T>(ctx: ExtensionContext, refuse: (sameSession: boolean) => T): Promise<T | undefined> {
+    const current = session, ticket = generation;
+    if (admission.kind === "pending") {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          (async () => { for (;;) { const current = transition; await current; if (current === transition) return; } })(),
+          new Promise<void>(resolve => { timer = setTimeout(resolve, ADMISSION_WAIT_MS); }),
+        ]);
+      } finally { if (timer) clearTimeout(timer); }
+    }
+    if (session !== current) return refuse(false);
+    if (ordinaryWorkAllowed()) return;
+    if (ticket === generation) notify(ctx, admission.kind === "pending" ? CHECKING : reason());
+    return refuse(true);
+  }
+  pi.on("input", (_event, ctx) => awaitAdmission(ctx, () => ({ action: "handled" as const })));
+  const guardTurn = (ctx: ExtensionContext) => awaitAdmission(ctx, sameSession => {
+    if (!sameSession) return;
+    try { ctx.abort(); } catch { /* Pi may already have invalidated the context. */ }
   });
-  pi.on("before_agent_start", (_event, ctx) => { if (!ordinaryWorkAllowed()) ctx.abort(); });
-  pi.on("turn_start", (_event, ctx) => { if (!ordinaryWorkAllowed()) ctx.abort(); });
+  pi.on("before_agent_start", (_event, ctx) => guardTurn(ctx));
+  pi.on("turn_start", (_event, ctx) => guardTurn(ctx));
   pi.on("tool_call", () => ordinaryWorkAllowed() ? undefined : { block: true, reason: reason() });
   pi.on("user_bash", () => ordinaryWorkAllowed() ? undefined : {
     result: { output: reason(), exitCode: 1, cancelled: false, truncated: false },
@@ -538,7 +612,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     async freeze(moveId, expectedEpoch) {
       if (v0Managed) throw new Error("V0 sessions stop without a freeze fence.");
       const sameFreeze = freeze?.moveId === moveId && freeze.epoch === expectedEpoch && admission.kind === "control-only";
-      if (!session || !participating || !ownershipVerified || !held?.valid || !moveId || epoch !== expectedEpoch || (!ordinaryWorkAllowed() && !sameFreeze) ||
+      if (!session || !participating || !ownershipVerified || !moveReady || !held?.valid || !moveId || epoch !== expectedEpoch || (!ordinaryWorkAllowed() && !sameFreeze) ||
           freeze && (freeze.moveId !== moveId || freeze.epoch !== expectedEpoch)) throw new Error(VERIFY);
       ++generation; freeze = { moveId, epoch: expectedEpoch }; publish("control-only", admission.home, FROZEN);
       await sequence(async () => {});
@@ -683,10 +757,10 @@ export function createAdmissionPorts(options: ParticipantLockOptions = {}, reque
   return {
     ...productionParticipantAdmission(() => context?.cwd),
     async v0Lookup(id) {
-      if (!cutoverBeforePiResolution(paths.globalRoot, id)) return { kind: "legacy-record-unconverted" };
+      if (!cutoverBeforePiResolution(paths.globalRoot, id, HOME_LOOKUP_BUSY_TIMEOUT_MS)) return { kind: "legacy-record-unconverted" };
       const cwd = context?.cwd;
       const result = await loadRelocateAdmission(id, paths.globalRoot);
-      if (result.kind === "unavailable" && cwd) {
+      if (result.kind === "unavailable" && !result.retryable && cwd) {
         // Global failure must not erase accessible legacy participation evidence.
         // This is discovery only: the unavailable v0 result still blocks admission.
         let worktree: Db | undefined;

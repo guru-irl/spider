@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -63,12 +63,14 @@ afterEach(async () => {
   for (const broker of [...brokers]) {
     try { await stopTestBroker(broker); forget(brokers, broker); } catch (error) { errors.push(error); }
   }
+  vi.unstubAllEnvs();
   if (errors.length) throw new AggregateError(errors, "Fixture processes did not stop");
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 function fixture(capture = true) {
   const root = mkdtempSync(join(resolve(".spider/scratch"), "hub-entry-")); roots.push(root);
+  vi.stubEnv("HOME", root); vi.stubEnv("PATH", "/usr/bin:/bin");
   mkdirSync(join(root, "roam"), { mode: 0o700 }); mkdirSync(join(root, "herdr"), { mode: 0o700 });
   writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
   writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: HUB,
@@ -84,7 +86,7 @@ function fixture(capture = true) {
     core: { binary: hc, config: join(root, "core.toml") }, agentDirectory: root, globalRoot: root,
     shellRc: join(root, "shellrc"), spaces: [], machines: [] }), { mode: 0o600 });
   const env: NodeJS.ProcessEnv & { HOME: string; SPIDER_GLOBAL_ROOT: string; HC_SOCKET: string } =
-    { ...process.env, SPIDER_ROAM_PI: process.execPath, HOME: root, SPIDER_GLOBAL_ROOT: root, HC_SOCKET: join(root, "absent-core.sock") };
+    { ...process.env, PATH: "/usr/bin:/bin", SPIDER_ROAM_PI: process.execPath, HOME: root, SPIDER_GLOBAL_ROOT: root, HC_SOCKET: join(root, "absent-core.sock") };
   const cli = join(built, "roam", "cli.mjs"), socket = join(root, "roam", "hub.sock");
   return { root, marker, env, cli, socket };
 }
@@ -534,11 +536,12 @@ it.each([false, true])("remote doctor retains disabled-box unit information and 
     for (const selector of [["--", alias], ["--machine", alias]]) {
       const result = await command(f, ["roam", "doctor", ...selector]);
       expect(result.code, result.err).toBe(0);
-      expect(result.out).toBe(`Roaming is disabled.\nRecorded core unit fixture (diagnostic only).\n${enabled ? `peer-enabled-mismatch:${BOX}\n` : ""}`);
+      expect(result.out).toBe(`Roaming is disabled.\npi-launcher-missing: Upgrade this box to install the roaming Pi launcher at ~/bin/pi.\nRecorded core unit fixture (diagnostic only).\n${enabled ? `peer-enabled-mismatch:${BOX}\n` : ""}`);
     }
     const json = await command(f, ["roam", "doctor", "--machine", alias, "--json"]);
     expect(json.code, json.err).toBe(0);
     expect(JSON.parse(json.out)).toMatchObject({ reason: "roaming-disabled", value: { enabled: false, consumers: [], diagnostics: [
+      { reason: "pi-launcher-missing: Upgrade this box to install the roaming Pi launcher at ~/bin/pi.", severity: "warning", repairCommand: null },
       { reason: "Recorded core unit fixture (diagnostic only).", severity: "info", repairCommand: null },
       ...(enabled ? [{ reason: `peer-enabled-mismatch:${BOX}`, severity: "warning", repairCommand: "spider roam enable" }] : []),
     ] } });

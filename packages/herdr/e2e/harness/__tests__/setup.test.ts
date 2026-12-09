@@ -23,6 +23,8 @@ async function fixture() {
   const calls: unknown[] = [], own = (path: string) => ownedPath(root, path);
   const unexpected = (): never => { throw new Error('unexpected setup mock call'); };
   const directories = fencedDirectories(root), env = { TMPDIR: directories.TMPDIR };
+  const destinationHome = own(join(root, 'dest-home'));
+  await mkdir(destinationHome, { mode: 0o700 });
   const packedRoot = own(join(root, 'packed')), id = storyId('S05');
   const suite: Suite = {
     root, directories, env, story: id, options: { tier: 'ci', story: id },
@@ -40,7 +42,7 @@ async function fixture() {
   };
   const cores: Cores = {
     local: { side: 'local', namespace: 'setup-mock-local', socket: own(join(root, 'local.sock')), env, coreId: 'setup-mock-local', pid: 2147483647 },
-    dest: { side: 'dest', namespace: 'setup-mock-dest', socket: own(join(root, 'dest.sock')), env, coreId: 'setup-mock-dest', pid: 2147483647 },
+    dest: { side: 'dest', namespace: 'setup-mock-dest', socket: own(join(root, 'dest.sock')), env: { ...env, HOME: destinationHome }, coreId: 'setup-mock-dest', pid: 2147483647 },
     machine: 'dest.invalid', wrapper: own(join(root, 'bin/hc')), recordLog: own(join(root, 'hc.jsonl')), viaLog: own(join(root, 'via.jsonl')), hc: unexpected, records: unexpected,
   };
   const config = installationConfig({ ...suite, cores }, join(root, 'bin/app'));
@@ -120,7 +122,7 @@ describe('setup helper boundary', () => {
     const { suite, cores, root } = await fixture();
     const config = installationConfig({ ...suite, cores }, join(root, 'bin/app'));
     expect(config.spaces).toEqual([]);
-    expect(config.machines).toMatchObject([{ name: 'dest.invalid', runtime: { directory: join(root, 'r'), commands: { shell: ['/bin/sh'] } } }]);
+    expect(config.machines).toMatchObject([{ name: 'dest.invalid', runtime: { directory: join(root, 'dest-home', 'r'), commands: { shell: ['/bin/sh'] } } }]);
     const invalid: Suite = { ...suite, cores: { ...cores } };
     // Deliberately corrupt a runtime scalar to exercise validation, not the mock's structural type.
     Reflect.set(invalid.cores!, 'machine', 'invalid\u0000machine');

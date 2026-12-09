@@ -4,7 +4,9 @@ import { expect, onTestFinished, test } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
+import { assertRemoteRuntimeLocation, RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
+import type { CoreId, HcClient, MachineName, MachineSummary } from '../contracts.js';
 
 function fixture() {
   const base = resolve('.spider/scratch/runtime-location'); mkdirSync(base, { recursive: true });
@@ -19,6 +21,28 @@ function fixture() {
   };
   return { home, parent, directory, file, check };
 }
+
+function probeLocation(on: string, extra: MachineSummary[] = []) {
+  const machine: MachineSummary = { id: 'Core-A' as CoreId, name: 'box.invalid' as MachineName, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null };
+  const unexpected = async (): Promise<never> => { throw new Error('Unexpected core operation'); };
+  const hc = withRuntimeLocationProbe({ identity: unexpected, caller: unexpected, machines: async () => [machine, ...extra],
+    run: unexpected, get: unexpected, read: unexpected, kill: unexpected, rm: unexpected, setLabels: unexpected,
+    fileRead: unexpected, fileWrite: unexpected, events: () => { throw new Error('Unexpected core subscription'); } } satisfies HcClient);
+  return assertRemoteRuntimeLocation(hc, { on: on as MachineName, nodePath: process.execPath, runtimePath: '/fixture/runtime.mjs', directory: '/fixture/programs' });
+}
+
+test('probes a destination configured by its exact core ID', async () => {
+  await expect(probeLocation('Core-A')).resolves.toBeUndefined();
+});
+
+test('does not case-fold core IDs', async () => {
+  await expect(probeLocation('core-a')).rejects.toMatchObject({ code: 'runtime-bootstrap-failed' });
+});
+
+test('refuses a core ID that also names a different destination', async () => {
+  const other: MachineSummary = { id: 'other-core' as CoreId, name: 'other.invalid' as MachineName, aliases: ['core-a'], state: 'connected', sessionNamespace: 'fixture', runtime: null };
+  await expect(probeLocation('Core-A', [other])).rejects.toMatchObject({ code: 'runtime-bootstrap-failed', message: expect.stringContaining('ambiguous') });
+});
 
 test('creates a private runtime root under a safe home', () => {
   const f = fixture();

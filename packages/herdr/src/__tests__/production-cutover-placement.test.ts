@@ -17,7 +17,7 @@ import { createTerminalRegistry, writePrivateJson } from '../sessions/registry.j
 import { readCutoverRecovery, setupSpaces } from '../spaces/setup.js';
 import { shellQuote } from '../sessions/resume.js';
 import type { SetupRequest } from '../setup/installer.js';
-import { fixture, until, realCoreAvailable, registerJournalCrashTests } from './production-cutover-fixture.js';
+import { fixture, until, realCoreAvailable, recordSelectedOwner, registerJournalCrashTests } from './production-cutover-fixture.js';
 
 afterEach(() => vi.unstubAllEnvs());
 if (process.env.SPIDER_HERDR_E2E === '1' && !realCoreAvailable) console.warn('Skipping isolated core acceptance: hc is not installed');
@@ -55,10 +55,12 @@ for (const mode of ['fake', 'hc'] as const) {
     const f = await fixture(mode); vi.stubEnv('PATH', join(f.root, 'bin') + ':' + process.env.PATH);
     const ports = createProductionHerdrCliPorts(f.root, f.h.localEnv);
     try {
-      await writeFile(join(f.root, 'bin/ps'), '#!/bin/sh\nif [ "$1" = -U ]; then printf "999 pi pi\\n"; exit 0; fi\nexec /bin/ps "$@"\n');
+      const releaseOwner = await recordSelectedOwner(f.request.config.globalRoot, f.file);
       const journal = await readJournal(f.request.journalRoot); journal.cutoverPending = true; await saveJournal(f.request.journalRoot, journal);
       let now = 0; const spaces = ports.spacePorts(f.request);
-      await expect(setupSpaces(f.request.config, { ...spaces, clock: () => now, waitForChange: async () => { now += 30 * 60 * 1000; } })).rejects.toMatchObject({ code: 'cutover-deadline' });
+      try {
+        await expect(setupSpaces(f.request.config, { ...spaces, clock: () => now, waitForChange: async () => { now += 30 * 60 * 1000; } })).rejects.toMatchObject({ code: 'cutover-deadline' });
+      } finally { await releaseOwner(); }
       const parts = await ports.setupParts(f.request); expect((await parts.preflight(f.request)).cutoverProvedAbsent).toBe(true);
       await rollbackHerdr(f.request, parts); expect((await readJournal(f.request.journalRoot)).cutoverPending).toBe(false);
       expect((await readCutoverRecovery(spaces.journalRoot)).entries).toEqual([]);

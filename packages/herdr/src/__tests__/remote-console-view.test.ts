@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { buildRuntimeArtifact } from './runtime-artifact.js';
 import { runRemoteConsole } from '../remote/runtime.js';
 import { createFixtureRoot } from '../../e2e/harness/environment.js';
 
@@ -243,9 +244,11 @@ it('keeps the tool header within a narrow terminal', async () => {
 it('loads and renders without Intl using a code-point fallback', async () => {
   const f = await fixture(20); const job = await f.job('fallback', 'command');
   await job.stream('stdout', '漢 output\n'); await job.finish('exited', 0);
-  const moduleUrl = new URL('../remote/runtime.ts', import.meta.url).href;
+  const artifact = join(f.directory, 'remote-runtime.mjs');
+  await writeFile(artifact, await buildRuntimeArtifact());
+  const moduleUrl = pathToFileURL(artifact).href;
   const script = `globalThis.Intl = undefined; const { runRemoteConsole } = await import(${JSON.stringify(moduleUrl)}); await runRemoteConsole(${JSON.stringify(f.directory)}, { signal: AbortSignal.timeout(500), pollMs: 5, columns: 20, write: text => process.stdout.write(text) });`;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 5000, cwd: fileURLToPath(new URL('../../../..', import.meta.url)) });
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 5000, cwd: f.directory });
   expect(result.status, result.stderr).toBe(0);
   expect(plain(result.stdout)).toContain('│ 漢 output');
   expect(plain(result.stdout)).toContain('✓ exit 0');

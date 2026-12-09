@@ -44,7 +44,9 @@ try {
 `;
 
 export async function remoteRuntimeProbe(hc: HcClient, target: Pick<RuntimeTarget, 'on' | 'nodePath'>, argv: string[], allowLocal = false): Promise<string> {
-  const machines = (await hc.machines()).filter(machine => [machine.name, ...machine.aliases].some(name => name.toLowerCase() === target.on.toLowerCase()));
+  const name = target.on.toLowerCase();
+  const machines = (await hc.machines()).filter(machine => String(machine.id) === target.on ||
+    [machine.name, ...machine.aliases].some(alias => alias.toLowerCase() === name));
   if (machines.length !== 1) throw new HerdrError('runtime-bootstrap-failed', 'Runtime probe destination is missing or ambiguous');
   const expectedCore = machines[0].id, stream = hc.events();
   let address: TerminalAddress | null = null, confirmed = false;

@@ -97,7 +97,7 @@ it('shutdown, signals and session switches stay resumable until a shell prompt r
   const entry = fileURLToPath(new URL('./fixtures/resume-shutdown-process.ts', import.meta.url));
   await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/command-env.ts', import.meta.url)) } }, build: { ssr: entry, outDir: root, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'shutdown-process.mjs' } } } });
   for (const reason of ['quit', 'SIGTERM', 'SIGHUP', 'SIGKILL', 'reload', 'new', 'resume', 'fork', 'core-loss'] as const) {
-    const state = join(root, reason); await mkdir(state);
+    const state = join(root, reason); await mkdir(state, { mode: 0o700 });
     await writeFile(join(state, 's1.jsonl'), JSON.stringify({ type: 'session', version: 3, id: 's1', cwd: state }) + '\n');
     const start = async (mode = 'tui') => {
       const child = spawn(process.execPath, [join(root, 'shutdown-process.mjs'), state, mode], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
@@ -411,7 +411,7 @@ it('active switching refuses a target held by another recorded live process with
   } finally { await f.registration.dispose(); }
 });
 
-it('the production CLI distinguishes everyday resume from internal cutover checks', async () => {
+it('the production CLI allows unrecorded Pi processes but refuses a known cutover owner', async () => {
   const { createProductionHerdrCliPorts } = await import('../../../host/src/herdr/ports.js'); const { runHerdrCli } = await import('../setup/cli.js');
   const file = await session(), bin = join(root, 'bin'); await mkdir(bin);
   await writeFile(join(bin, 'ps'), '#!/bin/sh\nif [ "$1" = -U ]; then printf "999 pi pi\\n"; exit 0; fi\nexec /bin/ps "$@"\n'); await chmod(join(bin, 'ps'), 0o700);
@@ -426,6 +426,11 @@ it('the production CLI distinguishes everyday resume from internal cutover check
   try {
     expect((await cli.doctorParts(await cli.request(configPath))).globalRoot).toBe(root);
     expect(await runHerdrCli(args, cli), errors.join('\n')).toBe(0); expect(errors).toEqual([]);
+    expect(await runHerdrCli([...args, '--cutover'], cli), errors.join('\n')).toBe(0); expect(errors).toEqual([]);
+    const startIdentity = processStartTime(process.pid);
+    if (!startIdentity) throw new Error('Expected a live fixture worker');
+    await createProcessPresence(join(root, 'herdr')).record({ pid: process.pid, startIdentity, sessionId: 's1' as SessionId,
+      sessionFile: file, sessionName: 'fixture owner', kind: 'top-level', hcAddress: null });
     expect(await runHerdrCli([...args, '--cutover'], cli)).toBe(1); expect(errors.join('\n')).toContain('session-may-be-live');
     expect(await runHerdrCli([...args, '--cutover', '--cutover'], cli)).toBe(2);
   } finally { await cli.dispose(); }

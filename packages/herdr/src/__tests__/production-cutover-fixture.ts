@@ -13,6 +13,9 @@ import { cacheFixture, testBundleOptions } from '../../../../scripts/test-bundle
 import { createHerdrHarness } from './isolated.js';
 import { writeFixturePaneEndpoint } from './endpoint-fixture.js';
 import { writePrivateJson } from '../sessions/registry.js';
+import { createProcessPresence } from '../sessions/presence.js';
+import { processStartTime } from '../../../subagents/src/process-identity.js';
+import type { SessionId } from '../contracts.js';
 import { readCutoverRecovery } from '../spaces/setup.js';
 import { shellQuote } from '../sessions/resume.js';
 import type { SetupRequest } from '../setup/installer.js';
@@ -21,6 +24,17 @@ export async function until(read: () => Promise<boolean>, timeout = 15000): Prom
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) { if (await read()) return; await delay(25); }
   throw new Error('Isolated fixture did not reach the required state');
+}
+
+// The worker stays alive throughout the test. Cutover must wait on the
+// matching presence record, not on a bare PID from the process listing.
+export async function recordSelectedOwner(globalRoot: string, sessionFile: string): Promise<() => Promise<void>> {
+  const presence = createProcessPresence(join(globalRoot, 'herdr'));
+  const startIdentity = processStartTime(process.pid);
+  if (!startIdentity) throw new Error('Expected a live fixture worker');
+  const identity = { pid: process.pid, startIdentity };
+  await presence.record({ ...identity, sessionId: 'selected' as SessionId, sessionFile, sessionName: 'Selected', kind: 'top-level', hcAddress: null });
+  return () => presence.remove(identity);
 }
 
 export function cutoverAppScript(node: string, cli: string, layout: string): string {

@@ -172,7 +172,7 @@ export async function remoteStory(original: Suite, options: { secondMachine?: bo
   runtime.cwd = destinationCwd;
   if (options.secondMachine) {
     const second = await secondDestination(suite);
-    config.machines.push({ ...primary, name: second, aliases: [], runtime: { ...runtime, directory: suite.options.tier === 'remote' ? destinationPath(suite, join(destinationRoot(suite), 'runtime-second')) : join(suite.cores!.dest.env.HOME, 'runtime-second') } });
+    config.machines.push({ ...primary, name: second, aliases: [], runtime: { ...runtime, directory: suite.options.tier === 'remote' ? destinationPath(suite, join(destinationRoot(suite), 'runtime-second')) : join(suite.root, 'eh', 'runtime-second') } });
   }
   const absent = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'machines'].map(name => join(config.app.home, 'mods', `spider-${name}`));
   absent.push(join(config.app.home, 'layouts/Spider.json'));

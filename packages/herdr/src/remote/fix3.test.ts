@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { join, dirname, resolve } from 'node:path';
 import { createProductionHerdrCliPorts, createHostHerdrPorts } from '../../../host/src/herdr/ports.js';
 import { writeFixturePaneEndpoint } from '../__tests__/endpoint-fixture.js';
+import { withRuntimeLocationProbe } from '../__tests__/runtime-location-fixture.js';
 import { setupHerdr, type SetupParts, type SetupRequest } from '../setup/installer.js';
 import { parseHerdrConfig } from '../config.js';
 import { prepareRemoteProgram } from '../../../context/src/remote-plan.js';
@@ -36,7 +37,8 @@ async function fixture(nodeVersion?: string) {
   const on = 'destination.invalid' as MachineName;
   const owner = { sessionId: 'session', generation: 'generation', terminal: { address: 'agent', coreId: 'core', terminalId: 'agent', socket: join(root, 'unused.sock'), sessionNamespace: 'isolated' }, cwd: root, name: null, sessionFile: null } as Owner;
   const unsupported = async (): Promise<never> => { throw new Error('Unexpected core operation'); };
-  const hc: HcClient = { identity: unsupported, caller: unsupported, machines: async () => [], run: unsupported, get: unsupported, read: unsupported, kill: unsupported, rm: unsupported, setLabels: unsupported, events: () => { throw new Error('Unexpected core subscription'); },
+  const hc: HcClient = { identity: unsupported, caller: unsupported,
+    machines: async () => [{ id: 'destination-core' as CoreId, name: on, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null }], run: unsupported, get: unsupported, read: unsupported, kill: unsupported, rm: unsupported, setLabels: unsupported, events: () => { throw new Error('Unexpected core subscription'); },
     fileRead: async (_on, path) => { try { return await readFile(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw Object.assign(new Error('File not found'), { code: 'not_found' }); throw error; } }, fileWrite: async (_on, path, bytes) => { await mkdir(dirname(path), { recursive: true }); await writeFile(path, bytes, { mode: 0o600 }); } };
   const runtimeDirectory = join(root, 'remote/programs');
   const config = parseHerdrConfig({ app: { binary: '/unused', home: join(root, 'app') }, core: { binary: '/unused', config: join(root, 'core.toml') }, agentDirectory: join(root, 'agent'), globalRoot: join(root, 'global'), shellRc: join(root, 'shellrc'), spaces: [], machines: [{ name: on, nodePath: process.execPath, runtime: { directory: runtimeDirectory, cwd: root, commands: { javascript: [process.execPath], shell: ['/bin/sh'] } } }] });
@@ -49,6 +51,7 @@ async function fixture(nodeVersion?: string) {
   const runtimeParts = await production.setupParts(request);
   const parts: SetupParts = { ...runtimeParts, hc,
     runtimeInventory: async () => ({ unreachable: [], missing: [], ambiguous: [] }),
+    verifyRuntimeLocation: async () => {},
     preflight: async () => ({ fingerprint: 'runtime-only', coreIdentity: owner.terminal, mods: [], targets: nodeVersion ? [{ machine: on, nodePath: process.execPath, coreStartedAt: 'start' }] : [], retiredTerminals: [], layoutExport: true }),
     stageLook: async () => [], installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
     probeMachineNode: async () => nodeVersion ?? process.version,
@@ -76,7 +79,7 @@ async function fixture(nodeVersion?: string) {
     await hc.fileWrite(on, join(record.remoteDirectory, 'release.json'), Buffer.from(JSON.stringify({ version: 1, jobId: record.id, nonce: request.nonce, requestSha256: sha256(bytes) })));
     return { child, finished };
   };
-  const ports: RemoteExecutionPorts = { hc, target: async () => target, prepare: prepareRemoteProgram, environmentPolicy: env => env, clock: Date.now,
+  const ports: RemoteExecutionPorts = { hc: withRuntimeLocationProbe(hc), target: async () => target, prepare: prepareRemoteProgram, environmentPolicy: env => env, clock: Date.now,
     jobs: { start: async (prepare, owner, machine) => {
       const program = await prepare();
       const id = `job-${++count}` as JobId;
@@ -137,6 +140,7 @@ test.each(['source', 'command'] as const)('a retry uses a fresh directory and th
   const jobs = createJobMonitor({ hc: f.hc, outputCollector: f.output.outputCollector, journalRoot: join(f.root, 'retry-journal'),
     observedJobMessages: async () => [], notifier: () => {}, clock: Date.now });
   f.ports.jobs = jobs;
+  f.ports.hc = withRuntimeLocationProbe(f.hc);
   try {
     const result = await executeRemote({ source, on: f.target.on, owner: f.owner }, f.ports);
     expect(firstLogExists).toBe(true);
@@ -175,6 +179,7 @@ test('a lost release acknowledgement leaves the real payload running and recover
   const root = join(f.root, 'uncertain-journal');
   const jobs = createJobMonitor({ hc: f.hc, outputCollector: f.output.outputCollector, journalRoot: root, observedJobMessages: async () => [], notifier: notice => { notices.push(notice); }, clock: Date.now });
   f.ports.jobs = jobs;
+  f.ports.hc = withRuntimeLocationProbe(f.hc);
   try {
     const result = await executeRemote({ source: { kind: 'code', language: 'javascript', code: `require('node:fs').appendFileSync(${JSON.stringify(marker)},'run\\n');console.log('completed');process.exitCode=17` }, on: f.target.on, owner: f.owner }, f.ports);
     expect(result).toMatchObject({ outcome: 'unknown', exitCode: null, backgroundJob: { id: result.remote.jobId } });

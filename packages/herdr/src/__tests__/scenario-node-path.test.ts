@@ -17,7 +17,7 @@ it('acceptance setup probes with the configured destination Node executable', as
     // This scenario tests Node preflight only, not runtime installation or payloads.
     await acceptanceSetup(h, {
       machines: [{ name: 'remote.invalid' as MachineName, aliases: [], nodePath, runtime: { directory: h.directories.remote, cwd: null, commands: {} } }],
-      parts: { ensureRuntime: async () => [], bootstrapRuntime: async () => {} },
+      parts: { ensureRuntime: async () => [], verifyRuntimeLocation: async () => {}, bootstrapRuntime: async () => {} },
     });
     expect(await readFile(receipt, 'utf8')).toBe('--version\n');
     const probes = (await h.calls()).filter(call => call.argv[0] === 'run' && call.argv.includes('spider.kind=setup-probe'));

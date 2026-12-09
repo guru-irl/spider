@@ -7,7 +7,7 @@ import { readJournal, saveJournal } from '../setup/backup.js';
 import { rollbackHerdr } from '../setup/installer.js';
 import { writePrivateJson } from '../sessions/registry.js';
 import { readCutoverRecovery } from '../spaces/setup.js';
-import { fixture, until, realCoreAvailable, registerJournalCrashTests } from './production-cutover-fixture.js';
+import { fixture, until, realCoreAvailable, recordSelectedOwner, registerJournalCrashTests } from './production-cutover-fixture.js';
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -105,15 +105,20 @@ for (const mode of ['fake', 'hc'] as const) {
   test(`Ctrl-C before the first tab permits rollback then setup (${mode})`, async () => {
     const f = await fixture(mode);
     try {
-      const ps = join(f.root, 'bin/ps');
-      await writeFile(ps, '#!/bin/sh\nif [ "$1" = -U ]; then printf "999 pi pi\\n"; exit 0; fi\nexec /bin/ps "$@"\n');
+      const releaseOwner = await recordSelectedOwner(f.request.config.globalRoot, f.file);
       const command = f.run(['setup-cutover']); let output = ''; command.child.stderr.on('data', bytes => output += bytes);
-      await until(async () => output.includes('/reload in that session'));
-      command.child.kill('SIGINT'); const aborted = await command.result; expect(aborted.code).not.toBe(0);
+      try {
+        await until(async () => output.includes(`Close session Selected (PID ${process.pid}) before cutover.`));
+        command.child.kill('SIGINT');
+        const aborted = await command.result; expect(aborted.code).not.toBe(0);
+      } finally {
+        if (command.child.exitCode === null && command.child.signalCode === null) command.child.kill('SIGKILL');
+        await command.result;
+        await releaseOwner();
+      }
       expect((await readCutoverRecovery(join(f.request.config.globalRoot, 'herdr/spaces'))).createdTabs).toEqual([]);
       expect((await readJournal(f.request.journalRoot)).cutoverPending).toBe(true);
       const rollback = await f.run(['rollback', '--config', f.request.configPath]).result; expect(rollback.code, rollback.stderr).toBe(0);
-      await writeFile(ps, '#!/bin/sh\nif [ "$1" = -U ]; then exit 0; fi\nexec /bin/ps "$@"\n');
       const again = await f.run(['setup-cutover']).result; expect(again.code, again.stderr).toBe(0); await f.stopOwners();
     } finally { await f.h.close(); }
     expect(await f.h.remainingOwnedResources()).toEqual([]);

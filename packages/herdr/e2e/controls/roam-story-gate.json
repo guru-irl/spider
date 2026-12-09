@@ -24,6 +24,7 @@
   "packages/herdr/src/panes/store.ts",
   "packages/herdr/src/panes/types.ts",
   "packages/herdr/src/remote/console.ts",
+  "packages/herdr/src/remote/runtime-location.ts",
   "packages/herdr/src/remote/runtime.ts",
   "packages/herdr/src/remote/transfer.ts",
   "packages/herdr/src/roam-placement.ts",

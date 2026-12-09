@@ -1,4 +1,5 @@
 import { fixtureInput } from '../../../../scripts/test-fixture-input.js';
+import { RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
 import { buildRuntimeArtifact } from './runtime-artifact.js';
 import { runPanelScene } from './acceptance/i.js';
 // SPDX-License-Identifier: MIT
@@ -93,7 +94,7 @@ export function assertNoNativeNotes(calls: readonly { argv: readonly string[] }[
 
 export function observeSecondSetup(localWrites: number, calls: readonly { argv: readonly string[] }[]): SetupFacts['secondSetup'] {
   return { writes: localWrites + calls.filter(c => c.argv[0] === 'file' && c.argv[1] === 'write').length,
-    launches: calls.filter(c => c.argv[0] === 'run').length };
+    launches: calls.filter(c => c.argv[0] === 'run' && !c.argv.includes(RUNTIME_LOCATION_CHECK)).length };
 }
 
 async function filesBelow(root: string): Promise<string[]> {
@@ -112,7 +113,7 @@ async function waitFor<T>(observe: () => Promise<T | null>, description: string)
 }
 
 /** L1's transaction against isolated external ports. Feature claims remain in B through K. */
-export async function acceptanceSetup(h: HerdrHarness, runtimeSetup?: { machines: HerdrConfig['machines']; parts: Pick<SetupParts, 'ensureRuntime' | 'bootstrapRuntime'> }): Promise<Omit<SetupFacts, 'remainingOwnedResources'>> {
+export async function acceptanceSetup(h: HerdrHarness, runtimeSetup?: { machines: HerdrConfig['machines']; parts: Pick<SetupParts, 'ensureRuntime' | 'verifyRuntimeLocation' | 'bootstrapRuntime'> }): Promise<Omit<SetupFacts, 'remainingOwnedResources'>> {
   assert(h.owner && h.localCoreId && h.remoteCoreId);
   assert.notEqual(h.localCoreId, h.remoteCoreId, 'Local and fake-remote cores must be independent');
   const root = join(h.root, 'complete-setup'); await mkdir(root);
@@ -197,7 +198,8 @@ setInterval(()=>{},1000);
         return version;
       } finally { await h.hc.kill(terminal.address).catch(() => {}); await h.hc.rm(terminal.address); }
     },
-    verifyRuntimeLocation: async () => {}, ensureRuntime: async (request, context) => { if (runtimeSetup) installedRuntimes = await runtimeSetup.parts.ensureRuntime(request, context); return installedRuntimes; },
+    verifyRuntimeLocation: (request, runtime) => runtimeSetup?.parts.verifyRuntimeLocation(request, runtime) ?? Promise.resolve(),
+    ensureRuntime: async (request, context) => { if (runtimeSetup) installedRuntimes = await runtimeSetup.parts.ensureRuntime(request, context); return installedRuntimes; },
     bootstrapRuntime: async (request, context, runtimes) => {
       if (runtimeSetup) {
         await runtimeSetup.parts.bootstrapRuntime(request, context, runtimes);

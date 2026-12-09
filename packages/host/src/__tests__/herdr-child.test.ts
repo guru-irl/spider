@@ -76,7 +76,7 @@ it('child host starts only its own remote execution and job monitor, never paren
     for (const { path, bytes } of f.endpointBaseline) expect(await readFile(path)).toEqual(bytes);
     const calls = (await f.h.calls()).slice(f.setupCallCount);
     expect(calls.filter(c => ['label', 'set-labels'].includes(c.argv[0]))).toEqual([]);
-    const launches = calls.filter(call => call.argv[0] === 'run' && call.argv.includes('--on'));
+    const launches = calls.filter(call => call.argv[0] === 'run' && call.argv.includes('--on') && !call.argv.includes('spider.kind=setup-probe'));
     const labels = launches.map(call => Object.fromEntries(call.argv.flatMap((arg, index) => arg === '--label' ? [call.argv[index + 1]!.split('=', 2)] : [])));
     expect(labels.map(label => [label['spider.kind'], label['spider.job'] ?? null])).toEqual([
       ['exec', exec.details.remote?.jobId], ['exec-file', file.details.remote?.jobId], ...batch.details.map(result => ['batch', result.remote?.jobId]),

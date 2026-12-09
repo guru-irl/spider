@@ -14,7 +14,8 @@ import { setupHerdr, type SetupRequest } from '../setup/installer.js';
 import { createJobMonitor } from '../jobs/monitor.js';
 import { executeRemote, type RemoteExecutionPorts } from '../remote/execute.js';
 import { installRuntimeDirectory, sha256 } from '../remote/runtime.js';
-import type { HcClient, JobHandle, JobPort, MachineName, Owner } from '../contracts.js';
+import type { CoreId, HcClient, JobHandle, JobPort, MachineName, Owner } from '../contracts.js';
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); for (const close of cleanups.splice(0).reverse()) await close(); });
@@ -63,13 +64,15 @@ async function cacheFixture() {
   const runtime = { path: '/fixture/runtime.mjs', sha256: sha256(bytes) };
   let targetPath = runtime.path, reads = 0, failure: Error | undefined, sequence = 0;
   const unexpected = async (): Promise<never> => { throw new Error('Unexpected HC operation'); };
-  const hc: HcClient = { identity: unexpected, caller: unexpected, machines: unexpected, run: unexpected, get: unexpected, read: unexpected,
+  const hc = withRuntimeLocationProbe({ identity: unexpected, caller: unexpected,
+    machines: async () => [{ id: 'destination-core' as CoreId, name: on, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null }],
+    run: unexpected, get: unexpected, read: unexpected,
     kill: unexpected, rm: unexpected, setLabels: unexpected, fileWrite: unexpected,
     fileRead: async (_machine, path) => {
       reads++; if (failure) throw failure;
       if (path !== runtime.path) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
       return bytes;
-    }, events: () => { throw new Error('Unexpected HC events'); } };
+    }, events: () => { throw new Error('Unexpected HC events'); } } satisfies HcClient);
   const jobs: JobPort = { start: async prepare => {
     await prepare(); const id = `job-${++sequence}` as JobHandle['id'];
     const localDirectory = join(root, id); await mkdir(localDirectory);

@@ -38,7 +38,7 @@ afterEach(async context => {
     processes.clear(); launchDiagnostics.clear(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
   }
 });
-async function runtime(code: string, options: { args?: string[]; deadline?: number; argv?: string[]; cwd?: string | null; digest?: string; direct?: boolean; console?: boolean; slowChunkWrites?: boolean; initialReleaseSha?: string } = {}) {
+async function runtime(code: string, options: { args?: string[]; releaseWindowMs?: number; deadline?: number; argv?: string[]; cwd?: string | null; digest?: string; direct?: boolean; console?: boolean; slowChunkWrites?: boolean; initialReleaseSha?: string } = {}) {
   const base = resolve('.spider/scratch/h'); await mkdir(base, { recursive: true });
   const parent = await mkdtemp(join(base, 'runtime-')); roots.push(parent);
   const root = join(parent, 'a'.repeat(32)); await mkdir(root, { mode: 0o700 });
@@ -47,7 +47,7 @@ async function runtime(code: string, options: { args?: string[]; deadline?: numb
   const nonce = '0123456789abcdef0123456789abcdef';
   const consoleDirectory = join(parent, '.consoles', 'agent');
   if (options.console) { await mkdir(consoleDirectory, { recursive: true }); await writeFile(join(consoleDirectory, 'heartbeat.json'), JSON.stringify({ version: 1, at: Date.now() })); }
-  const request = { version: 1, jobId: 'job', nonce, programNonce, argv: options.argv ?? [process.execPath, source, ...(options.args ?? [])], cwd: options.cwd === undefined ? root : options.cwd, env: {}, files: [{ path: marker, sha256: hash(programNonce) }, { path: source, sha256: options.digest ?? hash(code) }], releaseWindowMs: options.deadline === undefined ? 10000 : Math.max(1, options.deadline - Date.now()), ...(options.console ? { consoleDirectory } : {}) };
+  const request = { version: 1, jobId: 'job', nonce, programNonce, argv: options.argv ?? [process.execPath, source, ...(options.args ?? [])], cwd: options.cwd === undefined ? root : options.cwd, env: {}, files: [{ path: marker, sha256: hash(programNonce) }, { path: source, sha256: options.digest ?? hash(code) }], releaseWindowMs: options.releaseWindowMs ?? (options.deadline === undefined ? 10000 : Math.max(1, options.deadline - Date.now())), ...(options.console ? { consoleDirectory } : {}) };
   const requestPath = join(root, 'request.json'); const bytes = JSON.stringify(request);
   await writeFile(requestPath, bytes); await writeFile(requestPath + '.sha256', hash(bytes));
   const wrapper = join(root, 'wrapper.mjs'), artifact = join(root, 'remote-runtime.mjs');
@@ -263,7 +263,7 @@ describe('destination runtime', () => {
     expect((await job.log('stdout')).toString()).toBe('direct artifact\n'); expect(await job.receipt()).toMatchObject({ exitCode: 23, outcome: 'exited' });
   });
   it('an owner crash before release expires without starting the payload', async () => {
-    const job = await runtime("require('fs').writeFileSync('started','yes'); console.log('wrong')", { deadline: Date.now() + 60000 });
+    const job = await runtime("require('fs').writeFileSync('started','yes'); console.log('wrong')", { releaseWindowMs: 100 });
     expect((await job.finished).code).toBe(124);
     expect(await job.started()).toBe(false); expect(await job.log('stdout')).toHaveLength(0);
     expect(await job.receipt()).toMatchObject({ outcome: 'release-timeout', exitCode: null });

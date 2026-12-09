@@ -12,7 +12,11 @@ export interface MachineStatusPorts {
   macBuild(): Promise<{ sha: string } | null>;
   localName(): string;
   now(): number;
+  deadline?: number;
+  dispose?(): void;
 }
+
+export class SshUnavailableError extends Error {}
 
 type Release = { id: string; label: string; newest: boolean | null };
 type Machine = { name: string; state: 'connected' | 'unreachable' | 'unknown'; reason?: string; herdrVersion?: string; sinceMs?: number; tunnel: 'up' | 'down' | 'direct' | 'via' | 'unknown'; release: Release | null; local?: true };
@@ -33,7 +37,7 @@ async function bounded<T>(fn: () => Promise<T>, ms: number): Promise<T> {
 }
 
 export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{ version: 1; machines: Machine[]; releases: (Release & { count: number })[]; errors: string[] }> {
-  const deadline = ports.now() + 4000;
+  const deadline = Math.min(ports.now() + 4000, ports.deadline ?? Infinity);
   const remaining = (max: number) => Math.max(0, Math.min(max, deadline - ports.now()));
   const errors: string[] = [];
   const error = (text: string) => { if (errors.length < 64) errors.push(safe(text)); };
@@ -73,7 +77,10 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
       if (!portText || !Number.isInteger(port) || port < 1 || port > 65535) return 'unknown';
       const listening = await listenersPromise;
       return listening === null ? 'unknown' : listening(host, port) ? 'up' : 'down';
-    } catch { return 'unknown'; }
+    } catch (cause) {
+      if (cause instanceof SshUnavailableError && !errors.includes('SSH executable unavailable')) error('SSH executable unavailable');
+      return 'unknown';
+    }
   });
   const [config, archive, recorded, build, tunnelValues, localVersion] = await Promise.all([configPromise, archivePromise, recordedPromise, buildPromise, Promise.all(tunnels), localVersionPromise]);
   const peers: Peer[] = [];

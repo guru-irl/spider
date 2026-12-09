@@ -3,10 +3,10 @@
 import { encodePaneServiceReply, encodeRemotePaneReply, paneId, parsePaneServiceRequest, parseRemotePaneRequest, PANE_REPLY_LIMIT } from '../panes/codec.js';
 import type { PaneServiceRequest, PaneServiceReply, RemotePaneRequest, RemotePaneReply } from '../panes/types.js';
 import type { PaneProxyInput } from '../panes/proxy.js';
-import { isAbsolute, join } from 'node:path';
-import { execFile } from 'node:child_process';
-import { createReadStream } from 'node:fs';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { execFile, type ChildProcess } from 'node:child_process';
+import { constants, createReadStream } from 'node:fs';
+import { access, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { isCoreAvailable } from '../client/liveness.js';
@@ -20,16 +20,41 @@ import { HerdrError } from '../client/parse.js';
 import { changedSetupFilesNotice, VIEW_ON_MAC_MESSAGE } from '../notices.js';
 import { ipcFailureReply } from '../feed/ipc-client.js';
 import { runAdminCli, ADMIN_USAGE } from '../ssh/admin-cli.js';
-import { collectMachineStatus, type MachineStatusPorts } from '../machines/status.js';
+import { collectMachineStatus, SshUnavailableError, type MachineStatusPorts } from '../machines/status.js';
 type ReadCommand = (file: string, args: readonly string[], timeout: number) => Promise<string>;
 
 /** Real adapters only read local data; ssh resolves configuration without connecting. */
 export function createMachineStatusPorts(root: string, options: { env?: Readonly<NodeJS.ProcessEnv>; runFile?: ReadCommand; coreAvailable?: () => Promise<boolean> } = {}): MachineStatusPorts {
   const env = options.env ?? process.env;
-  const runFile: ReadCommand = options.runFile ?? ((file, args, timeout) => new Promise((resolve, reject) => {
-    execFile(file, [...args], { env: { ...env }, timeout, maxBuffer: 1024 * 1024, encoding: 'utf8' }, (error, stdout) => error ? reject(error) : resolve(stdout));
+  const children = new Set<ChildProcess>();
+  let disposed = false;
+  const execute: ReadCommand = options.runFile ?? ((file, args, timeout) => new Promise((resolve, reject) => {
+    const child = execFile(file, [...args], { env: { ...env }, timeout, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, encoding: 'utf8' }, (error, stdout) => error ? reject(error) : resolve(stdout));
+    children.add(child);
+    child.once('exit', () => children.delete(child));
+    child.once('close', () => children.delete(child));
   }));
+  const runFile: ReadCommand = (file, args, timeout) => disposed ? Promise.reject(new Error('Machine status disposed')) : execute(file, args, timeout);
   const available = options.coreAvailable ?? (() => isCoreAvailable(env));
+  let sshPath: Promise<string> | undefined;
+  const findSsh = () => sshPath ??= (async () => {
+    const guard = resolve(root, 'herdr', 'ssh');
+    const realGuard = await realpath(guard).catch(() => guard);
+    const within = (base: string, dir: string) => { const part = relative(base, dir); return part === '' || (!part.startsWith(`..${sep}`) && part !== '..' && !isAbsolute(part)); };
+    for (const entry of (env.PATH ?? '').split(delimiter)) {
+      const dir = resolve(entry || '.');
+      if (within(guard, dir)) continue;
+      try {
+        const realDir = await realpath(dir);
+        if (within(realGuard, realDir)) continue;
+        const candidate = join(dir, 'ssh');
+        if (!(await stat(candidate)).isFile()) continue;
+        await access(candidate, constants.X_OK);
+        return candidate;
+      } catch { /* Continue searching PATH. */ }
+    }
+    throw new SshUnavailableError('SSH executable unavailable');
+  })();
   const json = async (path: string): Promise<unknown> => {
     try {
       const info = await stat(path);
@@ -56,7 +81,7 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
       if (left <= 0) throw new Error('deadline');
       return runFile('hc', ['machine', 'ls', '--json'], left);
     },
-    sshConfig: (target, ms) => runFile('ssh', ['-G', '--', target], ms),
+    sshConfig: async (target, ms) => runFile(await findSsh(), ['-G', '--', target], ms),
     async localHerdrVersion(ms) {
       const started = Date.now();
       if (!await available()) throw new Error('Herdr core is not running');
@@ -104,13 +129,23 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
     },
     async macBuild() {
       const directory = join(root, 'herdr', 'processes');
-      const file = await latest(directory, name => name.endsWith('.json') ? join(directory, name) : null);
-      if (!file) return null;
-      const value = await json(file);
-      if (!value || typeof value !== 'object' || !('build' in value) || !value.build || typeof value.build !== 'object' || !('sha' in value.build) || typeof value.build.sha !== 'string' || !/^[a-f0-9]{7,40}$/i.test(value.build.sha)) return null;
-      return { sha: value.build.sha };
+      let names: string[];
+      try { names = await readdir(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+      let best: { sha: string; mtime: number } | null = null;
+      for (const name of names) {
+        if (!name.endsWith('.json')) continue;
+        const file = join(directory, name);
+        try {
+          const info = await stat(file);
+          if (!info.isFile() || info.size > 1024 * 1024 || (best && info.mtimeMs <= best.mtime)) continue;
+          const value = await json(file);
+          if (value && typeof value === 'object' && 'build' in value && value.build && typeof value.build === 'object' && 'sha' in value.build && typeof value.build.sha === 'string' && /^[a-f0-9]{7,40}$/i.test(value.build.sha)) best = { sha: value.build.sha, mtime: info.mtimeMs };
+        } catch (error) { if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      }
+      return best ? { sha: best.sha } : null;
     },
     localName: () => hostname().replace(/\.local$/i, ''), now: () => Date.now(),
+    dispose() { disposed = true; for (const child of children) child.kill('SIGKILL'); children.clear(); },
   };
 }
 export interface MemoryReviewTarget { scope: 'global' | 'repo'; repoKey: string | null; uuid: string }
@@ -176,7 +211,8 @@ export async function runHerdrCli(argv: readonly string[], ports?: HerdrCliPorts
     if (argv[0] === 'machines') {
       if (argv.length !== 2 || argv[1] !== '--json') throw new HerdrError('cli-usage', 'usage: machines --json');
       if (!ports?.machines) throw new HerdrError('setup-composition-unavailable', 'Machine status composition is required');
-      stdout(JSON.stringify(await collectMachineStatus(ports.machines)) + '\n');
+      try { stdout(JSON.stringify(await collectMachineStatus(ports.machines)) + '\n'); }
+      finally { ports.machines.dispose?.(); }
       return 0;
     }
     if (argv[0] === 'panes') {

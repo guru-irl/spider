@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import nodeFs, { chmodSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { join, sep } from "node:path";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import type { ExportPolicy, Home, StoreKey } from "@spider/db-core/roam/types";
-import { addMemory, approvePending, listActive, listPending, searchMemoryFts } from "@spider/memory";
+import { addMemory, listActive, listPending, searchMemoryFts } from "@spider/memory";
 import { resolveInitialConflict } from "../homes";
 import { runLocalDoctor } from "../local-diagnostics";
 import { createHomeStore, readManagedHome } from "../relocate/home";
@@ -28,6 +29,29 @@ function fixture(ids?: string[]) {
   vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(f.root);
   return { ...f, sync: createSync({ config: f.config, globalDb: f.global.db, transport: f.transport,
     journal: f.journal, clock: f.clock, stores: f.stores }) };
+}
+
+function memoryFixture(ids?: string[]) {
+  const f = fixture(ids);
+  const roots = [f.global.root];
+  for (const remote of f.remotes.values()) {
+    remote.global.db.exec("DELETE FROM projects");
+    roots.push(remote.global.root);
+  }
+  // These cases check database commits and the regular transfer path, not files
+  // surviving a crash. Keep real writes and limit the flush bypass to fixtures.
+  const descriptors = new Set<number>();
+  const { openSync, closeSync, fsyncSync } = nodeFs;
+  const open = vi.spyOn(nodeFs, "openSync").mockImplementation((file, flags, mode) => {
+    const fd = openSync(file, flags, mode);
+    if (typeof file === "string" && roots.some(root => file === root || file.startsWith(root + sep))) descriptors.add(fd);
+    return fd;
+  });
+  const close = vi.spyOn(nodeFs, "closeSync").mockImplementation(fd => { descriptors.delete(fd); closeSync(fd); });
+  const flush = vi.spyOn(nodeFs, "fsyncSync").mockImplementation(fd => { if (!descriptors.has(fd)) fsyncSync(fd); });
+  syncBuiltinESMExports();
+  onTestFinished(() => { flush.mockRestore(); close.mockRestore(); open.mockRestore(); syncBuiltinESMExports(); });
+  return f;
 }
 
 it("receipts a box's re-export of a hub home without writing the home again", async () => {
@@ -111,11 +135,11 @@ it("keeps peer authority when a batch includes a hub-authored row", async () => 
   expect(f.stores.cursor("global", BOX, stream)).toBe(through);
   expect(f.stores.head("global").through).toBe(hubHead + 1);
   expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(hubHome);
-  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
   expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=0, unauthorized=0`);
 });
 
-it("syncs a box's own global memory into the hub's approval queue", async () => {
+it("keeps a box-accepted memory active on the hub", async () => {
   const f = fixture();
   const box = f.remotes.get(BOX)!;
   const remembered = addMemory(box.global.db, "global", { category: "convention", content: "Keep fixture labels short" });
@@ -123,12 +147,12 @@ it("syncs a box's own global memory into the hub's approval queue", async () => 
   const result = await f.sync.sync();
   expect(result.length).toBeGreaterThan(0);
   expect(result.every(row => row.code === 0)).toBe(true);
-  expect(listActive(f.global.db, "global").map(({ status, content }) => ({ status, content }))).toEqual([]);
-  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(listActive(f.global.db, "global").map(({ status, content }) => ({ status, content })))
+    .toEqual([{ status: "active", content: "Keep fixture labels short" }]);
+  expect(listPending(f.global.db, "global")).toEqual([]);
   expect(f.global.db.prepare("SELECT origin_machine FROM roam_versions WHERE entity='global_memory' AND row_key=?").get(remembered.uuid))
     .toEqual({ origin_machine: BOX });
   expect(listActive(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
-  expect(approvePending(f.global.db, "global", remembered.uuid, "user")?.status).toBe("active");
   expect((await f.sync.sync()).every(row => row.code === 0)).toBe(true);
   expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
   expect(listActive(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
@@ -148,7 +172,7 @@ it("keeps hub-authored memory active at the hub and box", async () => {
   }
 });
 
-it("stages repository memory before indexing it for active recall", async () => {
+it("indexes box-accepted repo memory for active recall", async () => {
   const f = fixture();
   const source = createReplica("repo", BOX);
   fixtures.push(source);
@@ -158,10 +182,65 @@ it("stages repository memory before indexing it for active recall", async () => 
 
   expect((await f.stores.accept(source.storeKey, batch)).through).toBe(1);
   const target = f.stores.openStore(source.storeKey).db;
-  expect(searchMemoryFts(target, "repo", "workspace").map(({ status, content }) => ({ status, content }))).toEqual([]);
-  expect(listPending(target, "repo").map(row => row.uuid)).toEqual([remembered.uuid]);
-  expect(approvePending(target, "repo", remembered.uuid, "user")?.status).toBe("active");
+  expect(listPending(target, "repo")).toEqual([]);
   expect(searchMemoryFts(target, "repo", "workspace").map(row => row.uuid)).toEqual([remembered.uuid]);
+});
+
+it("accepts a box's archive and delete of hub-authored memories", async () => {
+  const f = memoryFixture();
+  const { db } = f.remotes.get(BOX)!.global;
+  const add = f.global.db.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,'insight',?,1)");
+  add.run("archive-me", "Keep this in history");
+  add.run("delete-me", "Remove this entirely");
+  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  db.prepare("UPDATE global_memory SET status='archived' WHERE uuid='archive-me'").run();
+  db.prepare("DELETE FROM global_memory WHERE uuid='delete-me'").run();
+  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect(f.global.db.prepare("SELECT uuid,status FROM global_memory").all()).toEqual([{ uuid: "archive-me", status: "archived" }]);
+});
+
+it("repairs consumed memory changes and republishes them without restamping newer edits", async () => {
+  const f = memoryFixture([BOX, BOX2]);
+  const box = f.remotes.get(BOX)!, other = f.remotes.get(BOX2)!;
+  const hub = f.global.db, source = box.global.db;
+  const insert = "INSERT INTO global_memory(uuid,category,content,status,created_at) VALUES (?,'insight',?,?,1)";
+  hub.prepare(insert).run("archive-me", "Keep this in history", "active");
+  const push = await f.stores.export("global", 0, 16_384, randomUUID());
+  await box.stores.accept("global", push);
+  source.prepare(insert).run("accepted", "Accepted on the box", "active");
+  source.prepare(insert).run("pending", "Still pending review", "staged");
+  source.prepare(insert).run("recent-edit", "Old content", "active");
+  const initial = await exportBatch(source, { after: 0, targetBytes: 16_384, batchId: randomUUID() }, portable);
+  await f.stores.accept("global", initial);
+  // Recreate the old receiver's projection and the cursor it committed after
+  // skipping a cross-author archive. No changes are pending at that cursor.
+  hub.exec(`UPDATE roam_meta SET importing=1;
+    UPDATE global_memory SET status='staged' WHERE uuid IN ('accepted', 'recent-edit');
+    UPDATE roam_changes SET body_json=json_set(body_json,'$.status','staged') WHERE row_key IN ('accepted', 'recent-edit');
+    UPDATE roam_meta SET importing=0;`);
+  source.prepare("UPDATE global_memory SET status='archived' WHERE uuid='archive-me'").run();
+  const { stream, through } = box.stores.head("global");
+  hub.prepare("UPDATE roam_cursors SET last_seq=? WHERE peer_machine=? AND peer_stream=?").run(through, BOX, stream);
+  const legacy = await f.stores.export("global", 0, 16_384, randomUUID());
+  await other.stores.accept("global", legacy);
+  hub.prepare("UPDATE global_memory SET content='Newer accepted content',status='active' WHERE uuid='recent-edit'").run();
+  expect(hub.prepare("SELECT status FROM global_memory WHERE uuid='archive-me'").pluck().get()).toBe("active");
+  expect(hub.prepare("SELECT status FROM global_memory WHERE uuid='accepted'").pluck().get()).toBe("staged");
+
+  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([]);
+  const read = "SELECT uuid,status,content FROM global_memory ORDER BY uuid";
+  expect(hub.prepare(read).all()).toEqual([
+    { uuid: "accepted", status: "active", content: "Accepted on the box" },
+    { uuid: "archive-me", status: "archived", content: "Keep this in history" },
+    { uuid: "pending", status: "staged", content: "Still pending review" },
+    { uuid: "recent-edit", status: "active", content: "Newer accepted content" },
+  ]);
+  for (const remote of [box, other]) expect(remote.global.db.prepare(read).all()).toEqual(hub.prepare(read).all());
+  // A further sync has nothing to apply at any of the three stores.
+  const heads = [f.stores, box.stores, other.stores].map(stores => stores.head("global"));
+  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect([f.stores, box.stores, other.stores].map(stores => stores.head("global"))).toEqual(heads);
 });
 
 it("does not discover an origin from an out-of-sequence receive", async () => {
@@ -183,7 +262,7 @@ it("receipts a genuine third-machine relay without importing it a second time", 
   const remembered = addMemory(other.global.db, "global", { category: "insight", content: "Keep fixture notes with the project" });
   expect((await f.sync.sync(BOX2)).every(row => row.code === 0)).toBe(true);
   expect((await f.sync.sync(BOX)).every(row => row.code === 0)).toBe(true);
-  expect(listPending(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(listActive(box.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
   const { stream, through } = box.stores.head("global");
   expect(through).toBe(1);
 
@@ -191,7 +270,7 @@ it("receipts a genuine third-machine relay without importing it a second time", 
   expect((await f.sync.sync(BOX)).every(row => row.code === 0)).toBe(true);
   expect(f.stores.cursor("global", BOX, stream)).toBe(through);
   expect(f.stores.head("global").through).toBe(1);
-  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
+  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([remembered.uuid]);
   expect(warnings).toHaveBeenCalledWith(`Roaming skipped rows from ${BOX}: relayed=1, home=0, unauthorized=0`);
 });
 

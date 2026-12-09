@@ -97,14 +97,18 @@ it("unproved or oversize repo delta waits for full sync before the first prompt"
     expect(returned.receipt(returned.scoped, "repo")).toBeNull();
     expect(returned.scoped.global.prepare("SELECT status FROM global_memory WHERE uuid='new-global'").get()).toBeUndefined();
     const returnedPrompt = await firstPrompt(returned, returned.scoped);
+    expect(returnedPrompt.sections.spider_memory).toContain("Hub keeps this fact");
+    expect(returnedPrompt.sections.spider_memory).not.toContain("New global fact");
+    expect(returnedPrompt.sections.spider_memory).not.toContain("New bound repo fact");
     await returned.sync(returned.scoped);
     await returned.sync(returned.full);
+    const syncedPrompt = await firstPrompt(returned, returned.scoped);
     const fullPrompt = await firstPrompt(returned, returned.full);
-    expect(returned.scoped.global.prepare("SELECT status FROM global_memory WHERE uuid='new-global'").pluck().get()).toBe("staged");
-    expect(returned.scoped.repo.prepare("SELECT status FROM memory WHERE uuid='new-repo'").pluck().get()).toBe("staged");
-    expect(returnedPrompt.sections.spider_memory).toBe(fullPrompt.sections.spider_memory);
+    expect(returned.scoped.global.prepare("SELECT status FROM global_memory WHERE uuid='new-global'").pluck().get()).toBe("active");
+    expect(returned.scoped.repo.prepare("SELECT status FROM memory WHERE uuid='new-repo'").pluck().get()).toBe("active");
+    expect(syncedPrompt.sections.spider_memory).toBe(fullPrompt.sections.spider_memory);
     expect(fullPrompt.sections.spider_memory).toContain("Hub keeps this fact");
-    expect(fullPrompt.sections.spider_memory).not.toContain("New global fact");
-    expect(fullPrompt.sections.spider_memory).not.toContain("New bound repo fact");
+    expect(fullPrompt.sections.spider_memory).toContain("New global fact");
+    expect(fullPrompt.sections.spider_memory).toContain("New bound repo fact");
   } finally { returned.close(); }
 });

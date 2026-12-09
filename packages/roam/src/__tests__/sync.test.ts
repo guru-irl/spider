@@ -107,7 +107,7 @@ it("syncs only the two admitted cuts without advancing the peer watermark", asyn
   expect(received.prepare("SELECT after_seq,through_seq FROM roam_receipts WHERE peer_machine=? ORDER BY after_seq").all(BOX)).toEqual([
     { after_seq: 0, through_seq: 1 }, { after_seq: 1, through_seq: 2 },
   ]);
-  expect(f.stores.openStore(repoKey).db.prepare("SELECT uuid,status FROM memory ORDER BY uuid").all()).toEqual([{ uuid: "saved-memory", status: "staged" }]);
+  expect(f.stores.openStore(repoKey).db.prepare("SELECT uuid,status FROM memory ORDER BY uuid").all()).toEqual([{ uuid: "saved-memory", status: "active" }]);
   expect(f.global.db.prepare("SELECT uuid FROM global_memory WHERE uuid='global-other'").all()).toEqual([]);
   expect(f.stores.list(BOX)).not.toContain(unrelated.key);
 }, 20_000);

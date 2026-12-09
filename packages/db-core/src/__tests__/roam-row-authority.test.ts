@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "../roam/row-authority";
+import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip } from "../roam/row-authority";
 
 const hub = "hub", box = "box", other = "other";
 const todo = { entity: "todos", op: "put", writerSession: "session" } as const;
@@ -21,11 +21,13 @@ describe("roaming row authority", () => {
     expect(hubMayPublishHome(hub, hub, hub)).toBe(true);
   });
 
-  it("never uses the incoming session identity to authorize a different stored row", () => {
-    const existing = { author: hub, sessionId: "another-session" };
-    expect(peerMayWrite(box, removeTodo, existing, { machineId: box })).toBe(false);
-    expect(peerMayWrite(box, todo, existing, { machineId: box })).toBe(false);
-  });
+  it.each(["todos", "decisions", "status_reports", "status_pull_requests"] as const)(
+    "rejects a put or delete of %s owned by another session", entity => {
+      const existing = { author: hub, sessionId: "another-session" };
+      expect(peerMayWrite(box, { ...todo, entity }, existing, { machineId: box })).toBe(false);
+      expect(peerMayWrite(box, { ...removeTodo, entity }, existing, { machineId: box })).toBe(false);
+    },
+  );
 
   it("lets the current home update or delete existing session rows", () => {
     const existing = { author: hub, sessionId: todo.writerSession };
@@ -50,11 +52,13 @@ describe("roaming row authority", () => {
     expect(peerMayWrite(box, { ...put, op: "delete" }, null, { machineId: box })).toBe(false);
   });
 
-  it("does not give a peer write access to hub or third-machine memory", () => {
-    expect(peerMayWrite(box, memory, { author: hub, sessionId: null }, null)).toBe(false);
-    expect(peerMayWrite(box, { ...memory, op: "put" }, { author: other, sessionId: null }, null)).toBe(false);
-    expect(peerMayWrite(box, memory, { author: null, sessionId: null }, null)).toBe(false);
-    expect(peerMayWrite(box, memory, { author: box, sessionId: null }, null)).toBe(true);
+  it.each(["memory", "global_memory"] as const)("lets an enrolled peer put or delete %s regardless of the row author", entity => {
+    for (const author of [hub, other, box, null]) {
+      const existing = { author, sessionId: null };
+      expect(peerMayWrite(box, { ...memory, entity }, existing, null)).toBe(true);
+      expect(peerMayWrite(box, { ...memory, entity, op: "put" }, existing, null)).toBe(true);
+    }
+    expect(peerMayWrite(box, { ...memory, entity }, null, null)).toBe(true);
   });
 
   it("allows discovery of new rows, but never a delete of an unknown row", () => {
@@ -70,12 +74,5 @@ describe("roaming row authority", () => {
     expect(peerMayRecordOriginConflict(box, hub, box, { origin: other, author: hub })).toBe(false);
     expect(peerMayRecordOriginConflict(box, hub, other, { origin: other, author: other })).toBe(false);
     expect(peerMayRecordOriginConflict(box, hub, box, { origin: box, author: box })).toBe(false);
-  });
-
-  it.each(["memory", "global_memory"] as const)("stages %s without changing its content or reviving archived rows", entity => {
-    expect(stagePeerMemoryBody(entity, { status: "active", content: "Keep fixture labels short" }))
-      .toEqual({ status: "staged", content: "Keep fixture labels short" });
-    expect(stagePeerMemoryBody(entity, { status: "archived" })).toEqual({ status: "archived" });
-    expect(stagePeerMemoryBody(entity, null)).toBeNull();
   });
 });

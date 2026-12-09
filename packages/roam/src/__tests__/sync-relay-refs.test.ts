@@ -2,7 +2,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { exportBatch } from "@spider/db-core/roam/export";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import { addMemory, listPending } from "@spider/memory";
+import { addMemory, listActive } from "@spider/memory";
 import { handleAgentOperation } from "../agent";
 import { createSync } from "../sync";
 import * as staging from "../staging";
@@ -22,6 +22,7 @@ function fixture() {
       if (op.kind !== "inventory" && op.kind !== "cursor") return bytes;
       const reply = JSON.parse(bytes.toString());
       delete reply.value.relayRefsV1;
+      delete reply.value.memoryReplayV1;
       if (bulk) delete reply.value.bulkStoreV1;
       return Buffer.from(JSON.stringify(reply));
     });
@@ -45,7 +46,7 @@ it("requests body-less echoes only when the box advertises support", async () =>
   expect(result.artifact.byteLength).toBeLessThan(full.byteLength);
   expect(full.byteLength).toBeGreaterThan(legacy.byteLength);
   expect(f.stores.cursor("global", BOX, cursor.stream)).toBe(2);
-  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([own.uuid]);
+  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([own.uuid]);
 });
 
 it("syncs with an old box that rejects unknown export arguments", async () => {
@@ -87,6 +88,7 @@ it.each([false, true])("keeps the original export arguments after interruption (
   const retry = f.calls.slice(next).find(({ operation }) => operation.id === first.id)!.operation;
   expect(retry.args).toEqual(first.args);
   expect(first.args.relayRefsV1).toBe(advertised ? true : undefined);
+  expect(first.args.memoryReplayV1).toBe(advertised ? true : undefined);
   expect(first.args.bulkStoreV1).toEqual(expect.any(Number));
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(1);
 });
@@ -99,7 +101,7 @@ it("uses a fresh legacy export when both offers disappear before export delivery
   });
   expect(await sync.sync()).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
   const first = f.calls.find(({ operation }) => operation.kind === "export" && operation.args.storeKey === "global")!.operation;
-  expect(first.args).toMatchObject({ after: 0, relayRefsV1: true, bulkStoreV1: expect.any(Number) });
+  expect(first.args).toMatchObject({ after: 0, relayRefsV1: true, memoryReplayV1: true, bulkStoreV1: expect.any(Number) });
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(0);
   hideCapabilities();
   f.hook((_peer, op) => {
@@ -111,7 +113,7 @@ it("uses a fresh legacy export when both offers disappear before export delivery
   expect(fresh.id).not.toBe(first.id);
   expect(fresh.args).toMatchObject({ after: 0, batchId: fresh.id });
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(1);
-  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([note.uuid]);
+  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([note.uuid]);
 });
 
 it.each([false, true])("retries a missing proof with a fresh legacy export (release interrupted=%s)", async interrupted => {
@@ -138,5 +140,5 @@ it.each([false, true])("retries a missing proof with a fresh legacy export (rele
   const receipts = f.global.db.prepare("SELECT batch_id FROM roam_receipts WHERE peer_machine=?").all(BOX);
   expect(receipts).toEqual([{ batch_id: retries[1].id }]);
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(2);
-  expect(listPending(f.global.db, "global").map(row => row.uuid)).toEqual([own.uuid]);
+  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([own.uuid]);
 });

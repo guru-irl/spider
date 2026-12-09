@@ -71,13 +71,14 @@ test('machine status uses the globally selected core binary after socket preflig
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve); });
   const selected = join(root, 'hc');
   const calls: string[] = [];
-  const spy = vi.spyOn(childProcess, 'execFile').mockImplementation(((binary: string, args: string[], _options: unknown, callback: (error: Error | null, output: string) => void) => {
+  const spy = vi.spyOn(childProcess, 'spawn').mockImplementation(((binary: string, args: readonly string[]) => {
     calls.push(`${binary} ${args.join(' ')}`);
-    const child = new EventEmitter();
+    const stream = () => Object.assign(new EventEmitter(), { destroy: () => undefined });
+    const child = Object.assign(new EventEmitter(), { stdout: stream(), stderr: stream(), pid: undefined, unref: () => undefined, kill: () => true });
     const output = binary === selected && args[0] === 'machine' ? '{"machines":[]}' : binary === selected && args[0] === 'server' ? '{"version":"1.2.3"}' : '';
-    Promise.resolve().then(() => { callback(null, output); child.emit('close'); });
+    Promise.resolve().then(() => { if (output) child.stdout.emit('data', Buffer.from(output)); child.emit('close', output ? 0 : 1, null); });
     return child;
-  }) as typeof childProcess.execFile);
+  }) as unknown as typeof childProcess.spawn);
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
   const ports = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot, HC_SOCKET: socket });

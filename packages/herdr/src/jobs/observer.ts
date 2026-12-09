@@ -162,7 +162,7 @@ export class PayloadReleaseError extends HerdrError {
 export async function releaseRemoteJob(job: JobRecord & { runId?: RunId }, ports: PayloadReleasePorts): Promise<void> {
   if (!('address' in job.phase)) throw new HerdrError('job-not-launched', 'Payload release requires the original job terminal');
   const address = job.phase.address, startedAt = ports.clock();
-  const deadline = Math.min(ports.releaseDeadlineAt, startedAt + 10000);
+  const deadline = ports.releaseDeadlineAt;
   const beforeReleaseMs = Math.max(0, startedAt - (ports.requestedAt ?? startedAt));
   let checks = 0, notFound = 0, first: ReleaseObservation | undefined, last: ReleaseObservation | undefined;
   const observe = (value: ReleaseObservation) => { first ??= value; last = value; };

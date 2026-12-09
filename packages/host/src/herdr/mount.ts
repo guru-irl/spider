@@ -68,7 +68,7 @@ import { ACCENTS, storedAccent } from '../accent/palette.js';
 import { sessionAccent } from '../accent/index.js';
 import { sessionHistory } from '../session-history.js';
 import { mountChildHerdr } from './child.js';
-import { coreStartedAt, disabledHerdrEnvironment, verifiedHerdrFile, readAppLayout, createHostHerdrPorts, createProcessInventory, explicitExtensionArguments, readJobJournal, openRunView, type HostHerdrOptions, type HostHerdrPorts } from './ports.js';
+import { coreStartedAt, disabledHerdrEnvironment, verifiedHerdrFile, readAppLayout, createHostHerdrPorts, installRemoteRuntime, createProcessInventory, explicitExtensionArguments, readJobJournal, openRunView, type HostHerdrOptions, type HostHerdrPorts } from './ports.js';
 
 export const RECORDED_TRANSCRIPT_QUERY = "SELECT payload FROM run_events WHERE run_id=? AND +session_id=? AND type='child_transcript' ORDER BY id DESC LIMIT 1";
 
@@ -713,7 +713,8 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       const bytes = await readFile(join(options.packageRoot, 'dist/herdr/remote-runtime.mjs'));
       runtimePaths.set(resolved.on, runtimeInstallPath(machine.runtime.directory, bytes));
       return { on: resolved.on, ...machine.runtime, nodePath: machine.nodePath ?? 'node', environment: {}, runtimePath: runtimePath(resolved.on), runtimeSha256: (await import('@spider/herdr/remote/runtime')).sha256(bytes) };
-    }, environmentPolicy: env => environment(env), logSink: async (job, readerOptions) => need(output).logReader(job.id, readerOptions), clock: Date.now }), hc, () => need(config).machines, () => join(need(config).globalRoot, 'herdr/copy-cleanup')) : undefined;
+    }, installRuntime: async target => installRemoteRuntime(hc, target, await readFile(join(options.packageRoot, 'dist/herdr/remote-runtime.mjs'))),
+    environmentPolicy: env => environment(env), logSink: async (job, readerOptions) => need(output).logReader(job.id, readerOptions), clock: Date.now }), hc, () => need(config).machines, () => join(need(config).globalRoot, 'herdr/copy-cleanup')) : undefined;
   }, jobIdsForToolResult,
     monitorOptions: () => ({ hc, ...(app ? { app } : {}), clock: Date.now, journalRoot: journalRoot(), outputCollector: need(output).outputCollector, reportError: report, recordCleanupError: error => options.reportError?.(error),
       onMachineAvailable: listener => need(client).onMachineAvailable(listener),

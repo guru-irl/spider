@@ -32,6 +32,7 @@ export async function startCutover(initial: SessionManifest, ports: CutoverPorts
     reused.clear();
     const inventory = await inventorySnapshot(ports.processInventory);
     const messages = new Set<string>();
+    const blockingPids = new Set<number>();
     let blocked = false;
     for (const target of manifest.sessions) {
       refuseExplicitExtensions(target.name ?? target.sessionId ?? target.file ?? 'unresolved session', target.extensionArguments);
@@ -39,15 +40,14 @@ export async function startCutover(initial: SessionManifest, ports: CutoverPorts
       const existing = await ports.alreadyLaunched?.(target);
       if (ports.excludeFiles?.has(target.file)) continue;
       if (existing) { reused.set(target.file, existing); continue; }
-      const liveness = await assessSessionLiveness(target.file, ports.processInventory);
-      if (liveness.kind !== 'free') { blocked = true; messages.add(`Close selected session ${target.name ?? target.sessionId ?? target.file}; PIDs: ${liveness.pids.join(', ')}`); }
+      const liveness = await assessSessionLiveness(target.file, ports.processInventory, undefined, target.sessionId ?? undefined);
+      if (liveness.kind !== 'free') { blocked = true; for (const pid of liveness.pids) blockingPids.add(pid); messages.add(`Close selected session ${target.name ?? target.sessionId ?? target.file}; PIDs: ${liveness.pids.join(', ')}`); }
     }
     manifest = include(manifest);
     const unknownMessages = new Set<string>();
     if (manifest.sessions.some(target => !target.file || !reused.has(target.file))) {
-      if (inventory.unknownPids.length || inventory.uncertainPids.length) blocked = true;
-      for (const pid of inventory.unknownPids) unknownMessages.add(`Unrecorded pi PID ${pid}: /reload in that session, or closing it, clears this block.`);
-      for (const pid of inventory.uncertainPids) unknownMessages.add(`Selected owner PID ${pid} has an uncertain process identity; close it or restore its presence record.`);
+      for (const pid of inventory.unknownPids) if (blockingPids.has(pid)) unknownMessages.add(`Unrecorded pi PID ${pid}: /reload in that session, or closing it, clears this block.`);
+      for (const pid of inventory.uncertainPids) if (blockingPids.has(pid)) unknownMessages.add(`Selected owner PID ${pid} has an uncertain process identity; close it or restore its presence record.`);
     }
     const blockingRecords = inventory.records.filter(record => manifest.sessions.some(target => (target.sessionId && target.sessionId === record.sessionId || target.file && target.file === record.sessionFile) && (!target.file || !reused.has(target.file))));
     const currentLive = JSON.stringify(blockingRecords.map(record => [record.pid, record.sessionName ?? record.sessionId ?? '(unnamed)']).sort((a, b) => Number(a[0]) - Number(b[0])));
@@ -78,7 +78,7 @@ export async function startCutover(initial: SessionManifest, ports: CutoverPorts
     if (ports.signal?.aborted) throw new HerdrError('aborted', 'Cutover aborted before allocation');
     const target = selection as ResolvedSession;
     const existing = reused.get(target.file); if (existing) { launched.push(existing); continue; }
-    if ((await assessSessionLiveness(target.file, ports.processInventory)).kind !== 'free') throw new HerdrError('session-may-be-live', 'A concurrent writer appeared before tab allocation');
+    if ((await assessSessionLiveness(target.file, ports.processInventory, undefined, target.sessionId ?? undefined)).kind !== 'free') throw new HerdrError('session-may-be-live', 'A concurrent writer appeared before tab allocation');
     const result = await ports.launchLeasedSession(target);
     await ports.launched?.(target, result); launched.push(result);
   }

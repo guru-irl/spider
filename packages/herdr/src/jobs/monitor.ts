@@ -14,7 +14,7 @@ import { createJobStore, ensurePrivateDirectory, MAX_BYTES, type JournalJob, typ
 import { jobPruneCandidates } from './prune.js';
 import { HerdrError } from '../client/parse.js';
 import { createJobHandoff, prepareJobRecovery, reconcileJobRecovery, type ChildJobWriter, type JobHandoff, type CloseAgentConsoles } from './handoff.js';
-import { HERDR_LABELS, HERDR_KINDS } from '../contracts.js';
+import { HERDR_LABELS, HERDR_KINDS, REMOTE_RELEASE_WINDOW_MS } from '../contracts.js';
 import type { AppClient, HcCallOptions, HcClient, JobHandle, JobFinish, JobId, JobPort, JobRecord, MachineName, Owner, PreparedProgram, RunId, TerminalAddress, TerminalFinish, TerminalSummary } from '../contracts.js';
 
 /** C verifies receipt digests before returning this port value. D checks the nonce binding and original event. */
@@ -814,7 +814,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
               job.remoteDirectory = launch.program.directory; job.nonce = launch.nonce; await persist();
               let address: TerminalAddress;
               try {
-                job.releaseDeadlineAt = options.clock() + 10000;
+                job.releaseDeadlineAt = options.clock() + REMOTE_RELEASE_WINDOW_MS;
                 runIssued = true;
                 const terminal = await options.hc.run({ argv: launch.program.argv, cwd: launch.program.cwd, on, parent: null, labels: { [HERDR_LABELS.session]: nextOwner.sessionId, [HERDR_LABELS.ownerCore]: nextOwner.terminal.coreId, [HERDR_LABELS.ownerTerminal]: nextOwner.terminal.terminalId, [HERDR_LABELS.kind]: job.kind, [HERDR_LABELS.job]: id, [HERDR_LABELS.machine]: on, ...(options.child ? { [HERDR_LABELS.run]: options.child.id } : {}) }, outliveParent: true, background: true, noNotify: true });
                 address = terminal.address;

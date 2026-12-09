@@ -47,9 +47,9 @@ export async function launchSession(request: SessionLaunchRequest, ports: Sessio
   if (selected) environment = selected.environment;
   if (!recorded) refuseExplicitExtensions(request.sessionId, environment.extensionArguments);
   const policy = ports.leasePolicy ?? { mode: 'cutover' };
-  const live = policy.mode === 'bookkeeping' ? { kind: 'free' as const } : policy.mode === 'switch' ? await recordedSessionLiveness(file, ports.processInventory, request.sessionId) : await assessSessionLiveness(file, ports.processInventory);
+  const live = policy.mode === 'bookkeeping' ? { kind: 'free' as const } : policy.mode === 'switch' ? await recordedSessionLiveness(file, ports.processInventory, request.sessionId) : await assessSessionLiveness(file, ports.processInventory, undefined, request.sessionId);
   if (live.kind !== 'free') throw new HerdrError('session-may-be-live', `Session is held by PID ${live.pids.join(', ')}. Close that session before resuming it.`);
-  const lease = await ports.leases.claim(file, ports.processIdentity, ports.processInventory, policy);
+  const lease = await ports.leases.claim(file, ports.processIdentity, ports.processInventory, policy.mode === 'cutover' ? { ...policy, sessionId: request.sessionId } : policy);
   let starting = false;
   try {
     const header = await readSessionHeader(file); if (header.id !== request.sessionId) throw new HerdrError('session-id-mismatch', 'Session file identity changed');
@@ -284,7 +284,7 @@ export async function launchExactSession(request: ExactSessionLaunchRequest, por
         if (oldLease) await ports.leases.release(previous.pendingFile, oldLease.token, { mode: 'cutover' });
       }
       const verified = await verifyExactFile(request, sessionBytes);
-      lease = await ports.leases.claim(file, ports.processIdentity, ports.processInventory, { mode: 'cutover', bootId: boot });
+      lease = await ports.leases.claim(file, ports.processIdentity, ports.processInventory, { mode: 'cutover', bootId: boot, sessionId: request.sessionId });
       let limits: Awaited<ReturnType<ExactSessionLaunchPorts['limits']>>;
       try { limits = await ports.limits(); } catch { throw new HerdrError('launch-limits-unavailable', 'Cannot verify the local file limits'); }
       operationId = request.operationId ?? randomUUID();

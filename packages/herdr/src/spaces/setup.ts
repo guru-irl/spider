@@ -197,7 +197,7 @@ async function recordedOwnerHasStopped(entry: JournalTab & { result: LaunchedSes
   if (process.kind === 'unknown' || process.kind === 'live' && process.startIdentity === entry.result.startIdentity) return false;
   const readOnly = { ...ports.processInventory, presence: { ...ports.processInventory.presence, remove: async () => {} } };
   const inventory = selectedProcessInventory(config, readOnly, [entry.target]);
-  return (await assessSessionLiveness(entry.target.file, inventory)).kind === 'free'
+  return (await assessSessionLiveness(entry.target.file, inventory, undefined, entry.target.sessionId)).kind === 'free'
     && (await recordedSessionLiveness(entry.target.file, inventory, entry.target.sessionId)).kind === 'free';
 }
 
@@ -238,7 +238,7 @@ async function sessionIsNotRunning(entry: JournalTab & { result: LaunchedSession
   if (process.kind === 'unknown' || process.kind === 'live' && process.startIdentity === entry.result.startIdentity) return false;
   const readOnly = { ...ports.processInventory, presence: { ...ports.processInventory.presence, remove: async () => {} } };
   const inventory = selectedProcessInventory(config, readOnly, [entry.target]);
-  return (await assessSessionLiveness(entry.target.file, inventory)).kind === 'live'
+  return (await assessSessionLiveness(entry.target.file, inventory, undefined, entry.target.sessionId)).kind === 'live'
     || (await recordedSessionLiveness(entry.target.file, inventory, entry.target.sessionId)).kind === 'live';
 }
 
@@ -718,7 +718,7 @@ export async function setupSpaces(config: HerdrConfig, ports: SpaceSetupPorts, o
           excluded.add(entry.target.sessionId); excludedFiles.add(entry.target.file); return null;
         }
         const inventory = selectedProcessInventory(config, ports.processInventory, [{ file: entry.target.file, sessionId: entry.target.sessionId }]);
-        const live = await assessSessionLiveness(entry.target.file, inventory), sameId = await recordedSessionLiveness(entry.target.file, inventory, entry.target.sessionId);
+        const live = await assessSessionLiveness(entry.target.file, inventory, undefined, entry.target.sessionId), sameId = await recordedSessionLiveness(entry.target.file, inventory, entry.target.sessionId);
         const process = entry.result ? await ports.processInventory.probe(entry.result.pid) : null;
         if (error instanceof HerdrError && error.code === 'owner-session-switched' && live.kind === 'free' && sameId.kind === 'free' && tab && row && !entry.manuallyMoved) {
           replacementAnchors.set(entry.target.file, { space: entry.placement.space, tab: tab.id, terminal: entry.placement.terminal, name: tab.name });

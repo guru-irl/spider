@@ -31,7 +31,7 @@ import { createRemoteFileResolver } from './remote-file.js';
 import { resolveMachine } from './machine.js';
 import { withRemoteCopy } from './copy.js';
 import { killOwnedJob, findOwnedKillJobs } from './kill-job.js';
-import { disabledHerdrEnvironment, createHostHerdrPorts, type HostHerdrOptions, type HostHerdrPorts } from './ports.js';
+import { disabledHerdrEnvironment, createHostHerdrPorts, installRemoteRuntime, type HostHerdrOptions, type HostHerdrPorts } from './ports.js';
 import { controlConfig } from '../control.js';
 import { paths } from '@spider/db-core';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
@@ -196,7 +196,7 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
       const bytes = need(runtimeBytes);
       runtimePaths.set(resolved.on, runtimeInstallPath(machine.runtime.directory, bytes));
       return { on: resolved.on, ...machine.runtime, nodePath: machine.nodePath ?? 'node', environment: {}, runtimePath: runtimePath(resolved.on), runtimeSha256: sha256(bytes) };
-    } }), hc, () => need(config).machines, () => join(need(config).globalRoot, 'herdr/copy-cleanup')) : undefined;
+    }, installRuntime: target => installRemoteRuntime(hc, target, need(runtimeBytes)) }), hc, () => need(config).machines, () => join(need(config).globalRoot, 'herdr/copy-cleanup')) : undefined;
   }, monitorOptions: () => ({ hc, clock: Date.now, journalRoot: jobJournalRoot(need(config).globalRoot), outputCollector: need(output).outputCollector, reportError: report,
     onMachineAvailable: listener => need(client).onMachineAvailable(listener),
     child: { id: process.env.PI_SUBAGENT_RUN_ID as import('@spider/herdr').RunId, pid: process.pid, startIdentity: need(childIdentity) },

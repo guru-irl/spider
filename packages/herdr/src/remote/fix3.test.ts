@@ -48,7 +48,7 @@ async function fixture(nodeVersion?: string) {
   const production = createProductionHerdrCliPorts(request.packageRoot, { ...process.env, HC_SESSION: 'isolated', HC_SOCKET: owner.terminal.socket, HC_TERMINAL_SOCKET: owner.terminal.socket, XDG_STATE_HOME: root, XDG_CONFIG_HOME: join(root, 'config') });
   const runtimeParts = await production.setupParts(request);
   const parts: SetupParts = { ...runtimeParts, hc,
-    runtimeInventory: async () => ({ unreachable: [], missing: [] }),
+    runtimeInventory: async () => ({ unreachable: [], missing: [], ambiguous: [] }),
     preflight: async () => ({ fingerprint: 'runtime-only', coreIdentity: owner.terminal, mods: [], targets: nodeVersion ? [{ machine: on, nodePath: process.execPath, coreStartedAt: 'start' }] : [], retiredTerminals: [], layoutExport: true }),
     stageLook: async () => [], installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
     probeMachineNode: async () => nodeVersion ?? process.version,
@@ -214,9 +214,9 @@ test('slow request uploads do not spend the runtime release budget', async () =>
     expect(actual).toHaveProperty('handle');
     if (!('handle' in actual)) return;
     expect(JSON.parse(await readFile(join(actual.handle.remoteDirectory, 'release.json'), 'utf8'))).toMatchObject({ jobId: actual.handle.id });
-    expect(JSON.parse(await readFile(join(actual.handle.remoteDirectory, 'request.json'), 'utf8'))).toMatchObject({ releaseWindowMs: 10000 });
+    expect(JSON.parse(await readFile(join(actual.handle.remoteDirectory, 'request.json'), 'utf8'))).toMatchObject({ releaseWindowMs: 60000 });
     const journal = await createJobStore(join(f.root, 'slow-upload-journal'), f.owner.sessionId).read();
-    expect(journal.jobs[0].releaseDeadlineAt).toBe(23000);
+    expect(journal.jobs[0].releaseDeadlineAt).toBe(73000);
   } finally { await jobs.shutdown('reload'); clock.mockRestore(); }
 }, 5000);
 

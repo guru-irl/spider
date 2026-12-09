@@ -200,7 +200,9 @@ export async function cancelExitedIdLockHandoff(root: string, sessionId: string,
 
 export async function claimIdLock(root: string, sessionId: string, identity: ProcessIdentity, probe: (pid: number) => Promise<ProcessProbe>, options: { bootId?: () => Promise<string>; handoff?: IdLockHandoff; exclusive?: boolean; recoverPending?: string } = {}): Promise<IdLockHandle> {
   if (typeof sessionId !== 'string' || !sessionId || sessionId.includes('\0') || !validIdentity(identity)) throw new HerdrError('invalid-session-id-lock', 'Session ID and process identity are required');
-  const bootId = await (options.bootId ?? localBootId)().then(value => value.trim()).catch(() => '');
+  const readBootId = () => (options.bootId ?? localBootId)().then(value => value.trim()).catch(() => '');
+  const bootId = await readBootId() || await readBootId();
+  if (!bootId) throw new HerdrError('session-id-owner', 'Cannot determine this machine\'s boot identity');
   const stateRoot = resolve(root);
   await privateDirectory(stateRoot);
   await checkPrivate(stateRoot, true);
@@ -249,7 +251,6 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
       if (previous.handoff && (!options.exclusive || options.recoverPending !== previous.handoff.operationId)) {
         throw new HerdrError('session-id-owner', 'Session ID handoff has not been reconciled');
       }
-      if (!previous.bootId || !bootId) throw new HerdrError('session-id-owner', 'Cannot prove the session ID owner absent');
       // Old macOS records contain formatted kern.boottime, not a UUID. A format
       // change alone is not evidence of a reboot; keep probing the prior owner.
       const sameOrUnknownBoot = !bootIdChanged(previous.bootId, bootId);

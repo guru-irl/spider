@@ -16,6 +16,7 @@ function fixture(badProbe = false) {
     fileWrite: async (_on: MachineName, path: string, value: Buffer) => { files.set(path, value); },
     run: async (request: HcRunRequest) => { requests.push(request); return { address: `${on}/t${requests.length}` as TerminalAddress, coreId: 'core' }; },
     events: () => ({ ready: Promise.resolve(), lookup: async (address: TerminalAddress) => ({ address, state: 'finished', exitCode: 0, labels: { 'spider.kind': 'setup-probe' } }), dispose: async () => {} }),
+    get: async (address: TerminalAddress) => ({ address, state: 'finished', labels: { 'spider.kind': 'setup-probe' } }),
     read: async () => JSON.stringify({ directory, uid: 1000, mode: badProbe ? 0o777 : 0o700, nodeVersion: 'v22.19.0', nodePath: '/usr/bin/node' }),
     kill: async () => {}, rm: async (address: string) => { removed.push(address); },
   } as unknown as HcClient;
@@ -32,6 +33,14 @@ test('installs and verifies the runtime on the selected destination', async () =
   ]);
   expect(f.requests.every(request => request.on === f.target.on && request.noNotify)).toBe(true);
   expect(f.removed).toEqual(['remote.invalid/t1', 'remote.invalid/t2']);
+});
+
+test('does not overwrite different bytes at the versioned runtime path', async () => {
+  const f = fixture();
+  f.files.set(f.target.runtimePath, Buffer.from('corrupt runtime'));
+  await expect(installRemoteRuntime(f.hc, f.target, f.bytes)).rejects.toMatchObject({ code: 'runtime-install-digest-mismatch' });
+  expect(f.files.get(f.target.runtimePath)?.toString()).toBe('corrupt runtime');
+  expect(f.requests).toEqual([]);
 });
 
 test('does not accept an unsafe runtime root or an untrusted artifact', async () => {

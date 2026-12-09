@@ -11,6 +11,7 @@ export interface RemoteExecutionPorts {
   hc: HcClient; jobs: JobPort;
   prepare(source: RemoteSource, target: RuntimeTarget): Promise<PreparedProgram>;
   target(on: MachineName, owner: Owner): Promise<RuntimeTarget>;
+  installRuntime?(target: RuntimeTarget): Promise<void>;
   environmentPolicy: ExecutionEnvironmentPolicy;
   /** Read through the job monitor's single collector; do not open a second write sink for this job. */
   logSink(job: JobHandle, options: { maxCaptureBytes: number; onData?: (text: string) => void }): Promise<RemoteLogReader>;
@@ -51,13 +52,16 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
   let check = checks.get(checkKey);
   if (!check) {
     check = (async () => {
-      let bytes: Buffer;
-      try { bytes = await ports.hc.fileRead(request.on, target.runtimePath); }
-      catch (error) {
-        if (!isMissingFile(error)) throw error;
-        throw new RemoteRuntimeError('runtime-not-installed', `Remote runtime on ${request.on} is missing; rerun spider herdr setup`);
+      const read = async () => {
+        try { return await ports.hc.fileRead(request.on, target.runtimePath); }
+        catch (error) { if (isMissingFile(error)) return null; throw error; }
+      };
+      let bytes = await read();
+      if (!bytes && ports.installRuntime) {
+        await ports.installRuntime(target);
+        bytes = await read();
       }
-      if (sha256(bytes) !== target.runtimeSha256) throw new RemoteRuntimeError('runtime-not-installed', `Remote runtime on ${request.on} is outdated; rerun spider herdr setup`);
+      if (!bytes || sha256(bytes) !== target.runtimeSha256) throw new RemoteRuntimeError('runtime-not-installed', `Remote runtime on ${request.on} is missing or outdated; rerun spider herdr setup`);
     })();
     checks.set(checkKey, check);
   }

@@ -563,9 +563,9 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       if (file.snapshotOnly) file.bytes = Buffer.from(JSON.stringify(plannedAppSettings(request).planned));
     }
     const inventory = await parts.runtimeInventory?.(request);
-    if (inventory?.missing.length)
-      throw new HerdrError('machine-not-found', `No unique entry in the local core inventory for: ${inventory.missing.join(', ')}`);
-    const deferred = new Set(inventory?.unreachable);
+    if (inventory?.ambiguous.length)
+      throw new HerdrError('machine-not-found', `Multiple entries in the local core inventory for: ${inventory.ambiguous.join(', ')}`);
+    const deferred = new Set([...(inventory?.unreachable ?? []), ...(inventory?.missing ?? [])]);
     if (request.dryRun) {
       if (migration) fileActions.push({ path: legacyPath, action: 'remove' });
       const cutover = [...(cutoverNeeded ? preflight.cutoverActions ?? ['Recheck recorded sessions and open only closed selections'] : []), ...(selectionMode ? [`Select the ${SPIDER_LAYOUT} layout${selectionMode === 'look' ? ' and installed theme' : ''}`] : [])];

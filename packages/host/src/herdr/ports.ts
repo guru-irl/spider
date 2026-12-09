@@ -41,6 +41,7 @@ import { checkThemeContrast, type PiThemeData } from '@spider/herdr/look/contras
 import { readGlobalHerdrTemplateFiles } from '@spider/herdr/templates/register';
 import { inspectHerdrShortcutCollisions } from '@spider/herdr/shortcuts/register';
 import { HerdrLabelContract, HERDR_KINDS, HERDR_LABELS } from '@spider/herdr';
+import { REMOTE_RELEASE_WINDOW_MS } from '@spider/herdr/contracts';
 import { readLayer, configValues } from '../control.js';
 import { paths } from '@spider/db-core';
 import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type LaunchObservation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
@@ -73,7 +74,7 @@ import { sha256, type RuntimeRequest } from '@spider/herdr/remote/runtime';
 import { checkRemoteNodeVersion, isRuntimeRootProbe } from '@spider/herdr/remote/node-version';
 import type { JobMonitorOptions } from '@spider/herdr/jobs/monitor';
 import { readChildJobJournals } from '@spider/herdr/jobs/handoff';
-import type { HcClient, HerdrConfig, JobRecord, JobId, Owner, RunId, SessionId } from '@spider/herdr';
+import type { HcClient, HerdrConfig, JobRecord, JobId, Owner, RunId, SessionId, RuntimeTarget } from '@spider/herdr';
 import type { HostViewOptions } from './views.js';
 import type { HostDataSourceOptions } from './data-source.js';
 import { HerdrError, object } from '@spider/herdr/client/parse';
@@ -160,6 +161,58 @@ async function legacyCancellation(job: JobRecord): Promise<'pending' | 'sent' | 
   } catch { return null; }
 }
 
+export async function installRemoteRuntime(hc: HcClient, target: RuntimeTarget, bytes: Buffer): Promise<void> {
+  if (sha256(bytes) !== target.runtimeSha256 || runtimeInstallPath(target.directory, bytes) !== target.runtimePath)
+    throw new HerdrError('runtime-install-invalid', 'Runtime artifact does not match the selected destination');
+  let existing: Buffer | null;
+  try { existing = await hc.fileRead(target.on, target.runtimePath); }
+  catch (error) { if (!missingTransportFile(error)) throw error; existing = null; }
+  if (existing && sha256(existing) !== target.runtimeSha256)
+    throw new HerdrError('runtime-install-digest-mismatch', 'Existing versioned runtime has different bytes');
+  if (!existing) {
+    await hc.fileWrite(target.on, target.runtimePath, bytes);
+    if (sha256(await hc.fileRead(target.on, target.runtimePath)) !== target.runtimeSha256)
+      throw new HerdrError('runtime-install-digest-mismatch', 'Installed runtime digest does not match');
+  }
+  for (const operation of ['--install', '--probe']) {
+    const stream = hc.events();
+    let address: TerminalAddress | null = null, confirmed = false, completed = false;
+    try {
+      await stream.ready;
+      const launch = { ...probeLaunch({ machine: target.on, nodePath: target.nodePath, coreStartedAt: '' }), argv: [target.nodePath, target.runtimePath, operation, target.directory] };
+      const terminal = await hc.run(launch);
+      if (!terminal.address.startsWith(`${target.on}/`) && !terminal.address.startsWith(`${terminal.coreId}/`))
+        throw new HerdrError('runtime-bootstrap-failed', 'Runtime probe returned a different destination');
+      address = terminal.address;
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        const row = await stream.lookup(address);
+        if (row && (row.address !== address || row.labels[HERDR_LABELS.kind] !== HERDR_KINDS.setupProbe))
+          throw new HerdrError('runtime-bootstrap-failed', 'Runtime probe identity changed');
+        if (row) confirmed = true;
+        if (row?.state === 'finished') {
+          if (row.exitCode !== 0) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime bootstrap failed');
+          const result: unknown = JSON.parse(await hc.read(address, { lines: 100 }));
+          if (!isRuntimeRootProbe(result, target.directory)) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime directory probe failed');
+          completed = true;
+          break;
+        }
+        await new Promise<void>(resolve => setTimeout(resolve, 25));
+      }
+      if (!completed) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime probe timed out');
+    } finally {
+      if (address && confirmed) try {
+        const row = await hc.get(address);
+        if (row.address === address && row.labels[HERDR_LABELS.kind] === HERDR_KINDS.setupProbe) {
+          if (row.state === 'live') await hc.kill(address);
+          await hc.rm(address);
+        }
+      } catch { /* Leave an uncertain terminal untouched. */ }
+      await stream.dispose();
+    }
+  }
+}
+
 export interface HostPortOptions {
   config: HerdrConfig; hc: HcClient; runtimeBytes: Buffer; runtimePath(on: string): string;
 }
@@ -203,7 +256,7 @@ export function createHostHerdrPorts(options: HostPortOptions): HostHerdrPorts {
         await mkdir(job.localDirectory, { recursive: true });
         for (const file of program.files) await options.hc.fileWrite(job.machine, file.path, file.bytes);
         const nonce = randomBytes(16).toString('hex');
-        const request: RuntimeRequest = { version: 1, jobId: job.id, nonce, programNonce: program.files.find(f => f.path.endsWith('/.spider-program'))?.bytes.toString() ?? '', argv: program.argv, cwd: program.cwd, env: program.env, files: program.files.map(f => ({ path: f.path, sha256: f.sha256 })), releaseWindowMs: 10_000, ...(program.consoleDirectory ? { consoleDirectory: program.consoleDirectory } : {}) };
+        const request: RuntimeRequest = { version: 1, jobId: job.id, nonce, programNonce: program.files.find(f => f.path.endsWith('/.spider-program'))?.bytes.toString() ?? '', argv: program.argv, cwd: program.cwd, env: program.env, files: program.files.map(f => ({ path: f.path, sha256: f.sha256 })), releaseWindowMs: REMOTE_RELEASE_WINDOW_MS, ...(program.consoleDirectory ? { consoleDirectory: program.consoleDirectory } : {}) };
         const bytes = Buffer.from(JSON.stringify(request)), requestPath = join(job.remoteDirectory, 'request.json');
         await options.hc.fileWrite(job.machine, requestPath, bytes);
         await options.hc.fileWrite(job.machine, requestPath + '.sha256', Buffer.from(sha256(bytes)));
@@ -496,16 +549,17 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     return files;
   };
   const runtimeInventory = async (request: SetupRequest): Promise<RuntimeInventory> => {
-    const unreachable: MachineName[] = [], missing: MachineName[] = [];
+    const unreachable: MachineName[] = [], missing: MachineName[] = [], ambiguous: MachineName[] = [];
     if (request.config.machines.length) {
       const inventory = await client(request).machines();
       for (const { name } of request.config.machines) {
         const matches = inventory.filter(row => row.name === name || String(row.id) === String(name));
-        if (matches.length !== 1) missing.push(name);
+        if (matches.length === 0) missing.push(name);
+        else if (matches.length > 1) ambiguous.push(name);
         else if (matches[0].state !== 'connected') unreachable.push(name);
       }
     }
-    return { unreachable, missing };
+    return { unreachable, missing, ambiguous };
   };
   const targets = async (request: SetupRequest) => {
     const identity = await client(request).identity(); const epoch = await coreStartedAt(request.config.core.binary, env);
@@ -1318,11 +1372,11 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
                 if (owner.sessionId === entry.target.sessionId) placements.push({ terminal: entry.placement.terminal, sessionId: owner.sessionId });
                 continue;
               }
-              const live = await assessSessionLiveness(entry.target.file, selectedProcessInventory(request.config, spaces.processInventory));
+              const live = await assessSessionLiveness(entry.target.file, selectedProcessInventory(request.config, spaces.processInventory), undefined, entry.target.sessionId);
               const process = entry.result ? await spaces.processInventory.probe(entry.result.pid) : null;
               if (live.kind !== 'free' || process?.kind === 'unknown' || process?.kind === 'live' && process.startIdentity === entry.result!.startIdentity) throw new HerdrError('cutover-reconciliation-required', 'A recorded tab still has a possible session owner');
             }
-            for (const intent of recovery.pendingIntents ?? []) if ((await assessSessionLiveness(intent.target.file, selectedProcessInventory(request.config, spaces.processInventory))).kind !== 'free') throw new HerdrError('cutover-reconciliation-required', 'An unresolved allocation still has a possible writer');
+            for (const intent of recovery.pendingIntents ?? []) if ((await assessSessionLiveness(intent.target.file, selectedProcessInventory(request.config, spaces.processInventory), undefined, intent.target.sessionId)).kind !== 'free') throw new HerdrError('cutover-reconciliation-required', 'An unresolved allocation still has a possible writer');
             cutoverProvedAbsent = verified.length === 0 && !recovery.conflicts?.length && !recovery.unplacedSessions?.length;
             recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.entries.flatMap(entry => { const result = verified.find(r => r.sessionId === entry.target.sessionId) ?? entry.result; return result ? [[result.sessionId, result.startIdentity]] : []; })), placements, ...(stopped.length ? { stopped } : {}) };
           } else if (recovery.recoveredCutover) recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.recoveredCutover.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: recovery.recoveredCutover.placements, ...(recovery.recoveredCutover.stopped ? { stopped: recovery.recoveredCutover.stopped } : {}) };
@@ -1489,7 +1543,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           }
           const close: typeof recovery.createdTabs = [], panes: import('@spider/herdr/contracts').PaneId[] = [];
           for (const entry of entries) {
-            const live = await assessSessionLiveness(entry.target.file, selectedProcessInventory(request.config, spaces.processInventory)), process = entry.result ? await spaces.processInventory.probe(entry.result.pid) : null;
+            const live = await assessSessionLiveness(entry.target.file, selectedProcessInventory(request.config, spaces.processInventory), undefined, entry.target.sessionId), process = entry.result ? await spaces.processInventory.probe(entry.result.pid) : null;
             if (live.kind !== 'free' || process?.kind === 'unknown' || process?.kind === 'live' && process.startIdentity === entry.result!.startIdentity) throw new HerdrError('cutover-owner-live', 'Close the created session owner before rolling back its tab');
             // A session can switch files while remaining in the same terminal.
             for (const record of (await spaces.processInventory.presence.list()).filter(p => p.kind === 'top-level' && p.hcAddress === entry.placement.terminal)) {

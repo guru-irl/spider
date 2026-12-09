@@ -293,16 +293,29 @@ it.each([
   await f.releaseChild();
 }, 5000);
 
-it.each(['unknown', 'reused'] as const)('an unreadable or unidentified replacement keeps a stale file lease blocking: %s', async mode => {
+it.each(['unknown', 'reused'] as const)('an unreadable owner or proved replacement keeps a file lease blocking: %s', async mode => {
   const f = await exactFixture();
   const prior = { pid: 500, startIdentity: 'old-start' };
   await f.leases.claim(f.file, prior, f.inventory, { mode: 'cutover', bootId: 'boot-fixture' });
   probes.set(prior.pid, mode === 'unknown' ? { kind: 'unknown' } : { kind: 'live', startIdentity: 'new-start' });
   // A live replacement must appear in the inventory, not just the PID probe.
-  if (mode === 'reused') f.inventory.processes = async () => [{ pid: prior.pid, startIdentity: 'new-start', classification: 'pi' }];
+  if (mode === 'reused') {
+    f.inventory.processes = async () => [{ pid: prior.pid, startIdentity: 'new-start', classification: 'pi' }];
+    f.inventory.sessionHolders = async () => [prior.pid];
+  }
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'session-may-be-live' });
   expect(f.spawned).toEqual([]);
   expect(await f.leases.get(f.file)).toMatchObject(prior);
+}, 5000);
+
+it('launches an exact session when an unrecorded pi does not hold its file', async () => {
+  const f = await exactFixture();
+  f.inventory.processes = async () => [{ pid: 500, startIdentity: 'unrelated', classification: 'pi' }];
+  f.inventory.sessionHolders = async () => [];
+  try {
+    await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
+    expect(f.spawned).toHaveLength(1);
+  } finally { await f.releaseChild(); }
 }, 5000);
 
 it('reclaims a reused file-lease PID only when its live replacement is registered to another session', async () => {

@@ -22,7 +22,7 @@ beforeEach(async () => {
   await mkdir(resolve('.spider/scratch/h'), { recursive: true }); root = await mkdtemp(resolve('.spider/scratch/h/g3-')); files = []; probes = new Map(); messages = []; listed = []; writers = []; ticks = 0; waits = 0; unknown = false; fail = false; notes = true; nextPid = 500;
   config = { enabled: true, app: { binary: 'fixture', home: root }, core: { binary: 'fixture', config: join(root, 'core.toml') }, agentDirectory: root, globalRoot: root, shellRc: join(root, 'rc'), layout: 'tabs', spaces: [{ name: 'Space A', sessions: [] }], machines: [], limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 }, retention: { foregroundDays: 7 }, admin: { wrappers: [] } };
   layout = { spaces: [] }; splits = [];
-  const processInventory = { presence: createProcessPresence(root), leases: createSessionLeases(root), processes: async () => unknown ? [{ pid: 999, startIdentity: 'unknown', classification: 'pi' as const }] : [], probe: async (pid: number) => probes.get(pid) ?? { kind: 'absent' as const } };
+  const processInventory = { presence: createProcessPresence(root), leases: createSessionLeases(root), processes: async () => unknown ? [{ pid: 999, startIdentity: 'unknown', classification: 'pi' as const }] : [], probe: async (pid: number) => probes.get(pid) ?? { kind: 'absent' as const }, sessionHolders: async (_file: string, pids: readonly number[]) => unknown ? pids : [] };
   const results = new Map<string, LaunchedSession>(); const errors = new Map<string, Error>();
   const parked = new Map<string, { terminal: TerminalAddress; ownerSessionId: string | null }>(); let focused: string | undefined; let nextTab = 0; const placeholders = new Set<string>();
   async function allocate(name: string, spaceName: string, spaceId: SpaceId | null, argv: readonly string[], existingTab?: LayoutSnapshot['spaces'][number]['tabs'][number]) {
@@ -136,9 +136,16 @@ it('an unrelated recorded live session remains open while selected closed files 
   await ports.processInventory.presence.record({ pid: 100, startIdentity: 'start:100', sessionFile: other, sessionName: 'unrelated', kind: 'top-level', hcAddress: null }); probes.set(100, { kind: 'live', startIdentity: 'start:100' });
   await writeFile(other, 'invalid live file'); await setupSpaces(config, ports); expect(writers).toEqual(['selected']); expect(waits).toBe(0); expect(probes.get(100)?.kind).toBe('live');
 });
-it('unclassified pi and live writers without open fds reach the 30-minute deadline', async () => {
+it('an unrecorded pi proved to hold the selected file reaches the deadline', async () => {
   await addSession('s1', 'named'); unknown = true; ports.waitForChange = async () => { ticks += 30 * 60 * 1000; };
   await expect(setupSpaces(config, ports)).rejects.toMatchObject({ code: 'cutover-deadline' }); expect(writers).toEqual([]); expect(layout.spaces).toEqual([]);
+});
+it('cutover proceeds when an unrecorded pi does not hold a selected file', async () => {
+  await addSession('s1', 'named'); unknown = true;
+  ports.processInventory.sessionHolders = async () => [];
+  await setupSpaces(config, ports);
+  expect(writers).toEqual(['s1']);
+  expect(waits).toBe(0);
 });
 it('notes must be disabled before any fresh terminal allocation', async () => {
   await addSession('s1', 'named'); notes = false; await expect(setupSpaces(config, ports)).rejects.toMatchObject({ code: 'notes-enabled' }); expect(layout.spaces).toEqual([]);

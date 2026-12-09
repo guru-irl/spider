@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, test } from 'vitest';
 import { assessSessionLiveness, type ProcessInventoryPorts } from '../sessions/lease.js';
+import type { SessionId } from '../contracts.js';
 
 const file = '/fixture/session.jsonl';
 function inventory(holders: number[]): ProcessInventoryPorts {
@@ -20,4 +21,11 @@ test('an unrelated unrecorded process does not block a session', async () => {
 
 test('an unrecorded process proved to hold the session is refused', async () => {
   expect(await assessSessionLiveness(file, inventory([123]))).toEqual({ kind: 'uncertain', pids: [123] });
+});
+
+test('an uncertain presence naming the selected session ID is refused', async () => {
+  const ports = inventory([]);
+  ports.presence.list = async () => [{ version: 1, pid: 123, startIdentity: 'start', sessionId: 'selected' as SessionId, sessionFile: null, sessionName: null, kind: 'top-level', mode: 'tui', hcAddress: null, extensionArguments: [] }];
+  ports.probe = async () => ({ kind: 'unknown' });
+  expect(await assessSessionLiveness(file, ports, undefined, 'selected' as SessionId)).toEqual({ kind: 'uncertain', pids: [123] });
 });

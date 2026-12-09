@@ -30,11 +30,18 @@ async function fixture(initial: Buffer | null) {
     execute: () => executeRemote({ on, owner, source: { kind: 'code', language: 'javascript', code: '0' } }, ports) };
 }
 
-test.each([null, Buffer.from('old runtime')])('repairs a missing or stale runtime before launch', async initial => {
-  const f = await fixture(initial);
+test('installs a missing versioned runtime before launch', async () => {
+  const f = await fixture(null);
   f.ports.installRuntime = async () => { f.install(f.bytes); };
   expect(await f.execute()).toMatchObject({ outcome: 'exited', stdout: 'ok\n' });
   expect(f.launches()).toBe(1);
+});
+
+test('does not replace mismatched bytes at the content-addressed runtime path', async () => {
+  const f = await fixture(Buffer.from('corrupt runtime'));
+  f.ports.installRuntime = async () => { f.install(f.bytes); };
+  await expect(f.execute()).rejects.toMatchObject({ code: 'runtime-not-installed' });
+  expect(f.launches()).toBe(0);
 });
 
 test('does not launch if installation fails or installs the wrong bytes', async () => {

@@ -17,6 +17,7 @@ export type Generation = Id<'generation'>;
 export type SpaceId = Id<'space'>;
 export type TabId = Id<'tab'>;
 export type PaneId = Id<'pane'>;
+export const REMOTE_RELEASE_WINDOW_MS = 60_000;
 export interface Disposable { dispose(): void | Promise<void> }
 export type AcceptanceMode = "fake" | "hc" | "app";
 export interface PendingCounts { queued: number; running: number; paused: number; waiting: number }

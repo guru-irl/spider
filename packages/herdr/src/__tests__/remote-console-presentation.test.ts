@@ -2,6 +2,7 @@
 import { expect, test, vi } from 'vitest';
 import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { readRetainedAgentConsole, ensureAgentConsole, openAgentConsoleView, openSourceAgentConsoleView, createPaneConsoleDiscovery, startWithAgentConsole } from '../remote/console.js';
 import { encodeRuntimePublication, runRemoteConsole } from '../remote/runtime.js';
 import { openPaneConsole, stopPaneViewer, type PaneViewPorts } from '../../../host/src/herdr/pane-views.js';
@@ -134,16 +135,18 @@ test('leased remote console exits at expiry and preserves retained output', asyn
   } finally { await f.close(); }
 });
 
-test('console display lease expires after its clock allowance without signalling payloads', async () => {
+test('console display lease expires without renewal and does not signal payloads', async () => {
   const f = await fixture(), directory = join(f.root, '.consoles', 'timed'); await mkdir(directory, { recursive: true });
   const file = join(f.root, 'timed-lease'); const start = Date.now();
   await writeFile(join(directory, 'head.json'), encodeRuntimePublication({ version: 1, count: 0 }), { mode: 0o600 });
   await writeFile(file, JSON.stringify({ version: 1, sessionId: f.owner.sessionId, generation: f.owner.generation, consoleId: 'console-one', expiresAt: start + 20000 }), { mode: 0o600 });
-  let reads = 0, finished = false; const clock = vi.spyOn(Date, 'now').mockImplementation(() => reads++ < 2 ? start : start + 25000);
+  let reads = 0, ticks = 0, finished = false;
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => reads++ < 2 ? start : start + 25000);
+  const monotonic = vi.spyOn(performance, 'now').mockImplementation(() => ticks++ < 2 ? 0 : 25000);
   try { await runRemoteConsole(directory, { displayLeaseFile: file, sessionId: f.owner.sessionId, generation: f.owner.generation, consoleId: 'console-one', pollMs: 1, write: () => {} }).then(() => { finished = true; });
     expect(finished).toBe(true); expect(f.killed).toEqual([]); expect(f.launches).toEqual([]);
     expect(await readFile(join(directory, 'head.json'), 'utf8')).toContain('count');
-  } finally { clock.mockRestore(); await f.close(); }
+  } finally { monotonic.mockRestore(); clock.mockRestore(); await f.close(); }
 });
 test('close console leaves all payloads live', async () => {
   const f = await fixture(); const payloads = [{ state: 'live' }, { state: 'live' }];

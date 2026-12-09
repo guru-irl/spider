@@ -117,6 +117,7 @@ export interface DoctorRuntimeAvailability {
 export interface RuntimeInventory {
   unreachable: readonly MachineName[];
   missing: readonly MachineName[];
+  ambiguous: readonly MachineName[];
 }
 export interface LaunchObservation extends Pick<TerminalSummary, 'address' | 'state' | 'parent' | 'notify'> {
   machineOrCore: string;
@@ -201,7 +202,11 @@ export async function doctorHerdr(request: DoctorRequest, parts: DoctorParts, se
       const inventory = await parts.runtimeInventory?.(request);
       for (const machine of inventory?.missing ?? []) {
         missingRuntimes.add(machine);
-        fail('runtime-availability', 'machine-not-found', `Machine ${machine} has no unique entry in the local core inventory.`, 'Correct the machine name in the setup configuration or the local Herdr core, then rerun doctor.');
+        fail('runtime-availability', 'machine-not-found', `Machine ${machine} is missing from the local core inventory.`, 'Correct the machine name in the setup configuration or the local Herdr core, then rerun doctor.');
+      }
+      for (const machine of inventory?.ambiguous ?? []) {
+        missingRuntimes.add(machine);
+        fail('runtime-availability', 'machine-not-found', `Machine ${machine} has multiple entries in the local core inventory.`, 'Remove the duplicate entries, then rerun doctor.');
       }
       for (const machine of inventory?.unreachable ?? []) deferredRuntimes.add(machine);
       const pending = new Set((await readJournal(request.journalRoot)).pendingRuntimes);

@@ -5,10 +5,10 @@ import { constants } from 'node:fs';
 import type { HerdrConfig, SessionId } from '../contracts.js';
 import { HerdrError } from '../client/parse.js';
 import { canonicalSessionFile, type TerminalRegistry } from '../sessions/registry.js';
-import { assessSessionLiveness, inventorySnapshot, type ProcessInventoryPorts } from '../sessions/lease.js';
+import { recordedSessionLiveness, type ProcessInventoryPorts } from '../sessions/lease.js';
 import { readSessionHeader } from '../sessions/launcher.js';
 export interface SessionDiscoveryPorts { processInventory: ProcessInventoryPorts; registry: TerminalRegistry; listSessionFiles(config: HerdrConfig): Promise<readonly string[]>; reportSkipped?(count: number): void }
-/** Unselected recorded owners are irrelevant; unrecorded pi remains blocking for a nonempty selection. */
+/** Unselected recorded owners are irrelevant to a selected session. */
 export function selectedProcessInventory(config: HerdrConfig, inventory: ProcessInventoryPorts, selections: readonly { file: string | null; sessionId: SessionId | null }[] = []): ProcessInventoryPorts {
   const selectors = config.spaces.flatMap(space => space.sessions);
   const files = new Set([...selectors.flatMap(selector => 'file' in selector ? [selector.file] : []), ...selections.flatMap(s => s.file ? [s.file] : [])]);
@@ -88,7 +88,7 @@ export async function discoverSessions(config: HerdrConfig, ports: SessionDiscov
     liveRecords.push(record);
   }
   const inventory = selectedProcessInventory(config, ports.processInventory);
-  const snapshot = await inventorySnapshot(inventory); const mappings = await ports.registry.list();
+  const mappings = await ports.registry.list();
   const needsNames = config.spaces.some(space => space.sessions.some(selector => 'name' in selector));
   const candidates = new Set(needsNames ? await ports.listSessionFiles(config) : []);
   const explicit = new Set(config.spaces.flatMap(space => space.sessions.flatMap(selector => 'file' in selector ? [selector.file] : [])));
@@ -96,14 +96,13 @@ export async function discoverSessions(config: HerdrConfig, ports: SessionDiscov
   for (const space of config.spaces) for (const selector of space.sessions) if ('file' in selector) candidates.add(selector.file);
   for (const r of liveRecords) if (r.sessionFile !== null) candidates.add(r.sessionFile);
   const rows: { file: string; sessionId: SessionId | null; name: string | null; cwd: string | null; extensionArguments: readonly string[] }[] = [];
-  const unsafe = snapshot.unknownPids.length > 0 || snapshot.uncertainPids.length > 0;
   for (const path of candidates) {
     try {
     const file = await canonicalSessionFile(path); if (rows.some(r => r.file === file)) continue;
     const live = liveRecords.filter(r => r.sessionFile === file);
     const mapping = mappings.filter(m => m.owner.sessionFile === file).sort((a, b) => b.recordedAt - a.recordedAt)[0];
     const extensionArguments = live.length ? live.flatMap(r => r.extensionArguments) : mapping?.environment.extensionArguments ?? [];
-    if (live.length || unsafe || (await assessSessionLiveness(file, inventory)).kind !== 'free') {
+    if (live.length || (await recordedSessionLiveness(file, inventory)).kind !== 'free') {
       rows.push({ file, sessionId: live[0]?.sessionId ?? mapping?.owner.sessionId ?? null, name: live[0]?.sessionName ?? mapping?.owner.name ?? null, cwd: mapping?.owner.cwd ?? null, extensionArguments });
     } else rows.push({ ...await readSessionMetadata(file), extensionArguments });
     } catch (error) { if (explicit.has(path)) throw error; skipped++; }
@@ -114,7 +113,7 @@ export async function discoverSessions(config: HerdrConfig, ports: SessionDiscov
     const selectedFile = 'file' in selector ? await canonicalSessionFile(selector.file) : null;
     const matches = rows.filter(r => selectedFile !== null ? r.file === selectedFile : 'name' in selector && r.name === selector.name && (!selector.sessionId || r.sessionId === null || r.sessionId === selector.sessionId));
     if (matches.length > 1) throw new HerdrError('session-selector-ambiguous', 'Duplicate session names require an exact session ID');
-    if (!matches.length && !unsafe) throw new HerdrError('session-selector-missing', 'Configured session selector has no match');
+    if (!matches.length) throw new HerdrError('session-selector-missing', 'Configured session selector has no match');
     const row = matches[0] ?? { file: selectedFile, sessionId: 'sessionId' in selector ? selector.sessionId as SessionId ?? null : null, name: 'name' in selector ? selector.name : null, cwd: null, extensionArguments: [] };
     if (row.file !== null && sessions.some(s => s.file === row.file)) throw new HerdrError('session-selector-duplicate', 'A session file cannot occupy two configured tabs');
     unresolved ||= row.file === null || row.sessionId === null || row.cwd === null;

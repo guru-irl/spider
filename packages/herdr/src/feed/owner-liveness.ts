@@ -43,7 +43,11 @@ export function processTree(): ProcessTree | null {
 }
 
 export async function probeOwnerProcess(pid: number): Promise<ProcessProbe> {
-  try { process.kill(pid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? { kind: 'absent' } : { kind: 'unknown' }; }
+  try { process.kill(pid, 0); } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return { kind: 'absent' };
+    if (code !== 'EPERM') return { kind: 'unknown' };
+  }
   const startIdentity = processStartTime(pid);
   return startIdentity ? { kind: 'live', startIdentity } : { kind: 'unknown' };
 }

@@ -10,6 +10,7 @@ import { constants } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { performance } from 'node:perf_hooks';
+import { REMOTE_RELEASE_WINDOW_MS } from '../contracts.js';
 
 export const RAW_CHUNK_BYTES: number = 48 * 1024;
 export type PayloadStream = 'stdout' | 'stderr';
@@ -93,7 +94,7 @@ export function parseRuntimeRequest(value: unknown, directory: string): RuntimeR
     return { path: f.path, sha256: f.sha256 };
   });
   if (v.consoleDirectory !== undefined && (typeof v.consoleDirectory !== 'string' || !isAbsolute(v.consoleDirectory) || dirname(resolve(v.consoleDirectory)) !== join(dirname(directory), '.consoles'))) throw new RemoteRuntimeError('runtime-console-invalid', 'Console directory must belong to the runtime root');
-  return { version: 1, jobId: v.jobId, nonce: v.nonce, programNonce: v.programNonce, argv: v.argv, cwd: v.cwd as string | null, env: safeEnv, files, releaseWindowMs: Math.min(v.releaseWindowMs, 10000), ...(typeof v.consoleDirectory === 'string' ? { consoleDirectory: v.consoleDirectory } : {}) };
+  return { version: 1, jobId: v.jobId, nonce: v.nonce, programNonce: v.programNonce, argv: v.argv, cwd: v.cwd as string | null, env: safeEnv, files, releaseWindowMs: Math.min(v.releaseWindowMs, REMOTE_RELEASE_WINDOW_MS), ...(typeof v.consoleDirectory === 'string' ? { consoleDirectory: v.consoleDirectory } : {}) };
 }
 /** Never copy the local PATH. Inherit the destination's environment and remove transport capabilities. */
 export function destinationEnvironment(inherited: Readonly<NodeJS.ProcessEnv>, overrides: Readonly<NodeJS.ProcessEnv>, tmpDir: string): NodeJS.ProcessEnv {
@@ -435,6 +436,7 @@ export async function runRemoteConsole(directory: string, options: RemoteConsole
   type Active = { command: ConsoleCommand; tag: number; tagged: boolean; nextChunk: number; offsets: Record<PayloadStream, number>; decoders: Record<PayloadStream, StringDecoder> };
   const active = new Map<string, Active>();
   let next: number | undefined; let lastHeartbeat = -Infinity; let nextTag = 1;
+  let observedLease: { file: string; expiresAt: number; since: number } | undefined;
   const columns = () => {
     const value = options.columns ?? process.stdout.columns;
     return Number.isInteger(value) && value > 0 ? value : undefined;
@@ -510,10 +512,12 @@ export async function runRemoteConsole(directory: string, options: RemoteConsole
         const info = await lstat(file);
         if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || process.platform !== 'win32' && (info.mode & 0o077)) return;
         const lease = JSON.parse((await readBoundedFile(file, 65536)).toString());
-        // Leases carry the source clock, not this console machine's clock.
-        const skewMs = 5000;
         if (lease.version !== 1 || lease.sessionId !== options.sessionId || lease.generation !== options.generation || lease.consoleId !== options.consoleId
-          || !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= 0 || lease.expiresAt <= now - skewMs || lease.expiresAt > now + 20000 + skewMs) return;
+          || !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt <= 0) return;
+        const observedAt = performance.now();
+        if (!observedLease || observedLease.file !== file || observedLease.expiresAt !== lease.expiresAt)
+          observedLease = { file, expiresAt: lease.expiresAt, since: observedAt };
+        else if (observedAt - observedLease.since >= 20000) return;
       } catch { return; }
     }
     try {

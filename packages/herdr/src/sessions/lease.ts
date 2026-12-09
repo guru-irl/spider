@@ -12,10 +12,10 @@ import { bootIdChanged } from './id-lock.js';
 export interface ProcessIdentity { pid: number; startIdentity: string }
 export type ProcessProbe = { kind: 'absent' } | { kind: 'unknown' } | { kind: 'live'; startIdentity: string };
 export interface PiProcess { pid: number; startIdentity: string | null; classification: 'pi' | 'uncertain' }
-export interface ProcessInventoryPorts { presence: ProcessPresenceStore; leases: SessionLeases; processes(): Promise<readonly PiProcess[]>; probe(pid: number): Promise<ProcessProbe> }
+export interface ProcessInventoryPorts { presence: ProcessPresenceStore; leases: SessionLeases; processes(): Promise<readonly PiProcess[]>; probe(pid: number): Promise<ProcessProbe>; sessionHolders?(file: string, pids: readonly number[], sessionId?: string): Promise<readonly number[]> }
 export type SessionLiveness = { kind: 'free' } | { kind: 'live' | 'uncertain'; pids: number[] };
 export interface SessionLease extends ProcessIdentity { version: 1; file: string; token: string; bootId?: string }
-export type SessionLeasePolicy = { mode: 'cutover'; bootId?: string } | { mode: 'bookkeeping' } | { mode: 'switch'; sessionId?: SessionId };
+export type SessionLeasePolicy = { mode: 'cutover'; bootId?: string; sessionId?: string } | { mode: 'bookkeeping' } | { mode: 'switch'; sessionId?: SessionId };
 export interface SessionLeases {
   readonly root: string;
   get(file: string): Promise<SessionLease | null>;
@@ -50,10 +50,14 @@ export async function inventorySnapshot(ports: ProcessInventoryPorts): Promise<{
   }
   return { records, unknownPids: [...new Set(unknownPids)], uncertainPids: [...new Set(uncertainPids)] };
 }
-export async function assessSessionLiveness(file: string, ports: ProcessInventoryPorts, bootId?: string): Promise<SessionLiveness> {
-  const canonical = await canonicalSessionFile(file); const snapshot = await inventorySnapshot(ports);
-  const uncertain = [...snapshot.unknownPids, ...snapshot.uncertainPids]; const live: number[] = [];
-  for (const r of snapshot.records) if (r.sessionFile !== null && await canonicalSessionFile(r.sessionFile) === canonical) live.push(r.pid);
+export async function assessSessionLiveness(file: string, ports: ProcessInventoryPorts, bootId?: string, sessionId?: string): Promise<SessionLiveness> {
+  const canonical = await canonicalSessionFile(file); const snapshot = await presenceSnapshot(ports);
+  const uncertain: number[] = [], live: number[] = [];
+  const matches = async (r: PresenceRecord) => Boolean(sessionId && r.sessionId === sessionId || r.sessionFile !== null && await canonicalSessionFile(r.sessionFile) === canonical);
+  for (const r of snapshot.records) if (await matches(r)) live.push(r.pid);
+  for (const r of snapshot.uncertain) if (await matches(r)) uncertain.push(r.pid);
+  const candidates = (await ports.processes()).filter(p => !snapshot.records.some(r => r.pid === p.pid && r.startIdentity === p.startIdentity && (r.sessionFile !== null || r.sessionId !== null))).map(p => p.pid);
+  if (candidates.length && ports.sessionHolders) uncertain.push(...await ports.sessionHolders(canonical, candidates, sessionId));
   const lease = await ports.leases.get(canonical);
   if (lease && !(lease.bootId && bootId && bootIdChanged(lease.bootId, bootId))) { const p = await ports.probe(lease.pid); if (p.kind === 'unknown') uncertain.push(lease.pid); else if (p.kind === 'live' && p.startIdentity === lease.startIdentity) live.push(lease.pid); }
   if (uncertain.length) return { kind: 'uncertain', pids: [...new Set(uncertain)] };
@@ -98,7 +102,7 @@ export function createSessionLeases(root: string): SessionLeases {
       const write = async (canonical: string) => {
         const bootId = policy.mode === 'cutover' ? policy.bootId : undefined;
         if (policy.mode !== 'bookkeeping') {
-          const live = policy.mode === 'switch' ? await recordedSessionLiveness(canonical, inventory, policy.sessionId) : await assessSessionLiveness(canonical, inventory, bootId);
+          const live = policy.mode === 'switch' ? await recordedSessionLiveness(canonical, inventory, policy.sessionId) : await assessSessionLiveness(canonical, inventory, bootId, policy.sessionId);
           if (live.kind !== 'free') throw new HerdrError('session-may-be-live', `Session is held by PID ${live.pids.join(', ')}. Close that session before switching or resuming it.`);
         }
         const lease = validate({ version: 1, file: canonical, ...process, ...(bootId !== undefined ? { bootId } : {}), token: randomBytes(32).toString('hex') }); await writePrivateJson(path(canonical), lease); return lease;

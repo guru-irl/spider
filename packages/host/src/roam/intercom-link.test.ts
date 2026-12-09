@@ -156,11 +156,11 @@ it("retries a correction by exact IDs even when the target machine ID is the loc
   expect(await link.prepareLinkTarget(miss.suggestion)).toEqual({ kind: "refused", code: "no-match" });
 });
 
-it("replies to the box named in the broker's live grant, not by a new lookup", async () => {
+it("replies to the box named in the broker's grant on the current generation without a new lookup", async () => {
   const { link, request } = enrolledBox();
   request.mockImplementation(async (_agent, frame) => {
     if (frame.kind === "linkGeneration") return { kind: "linkGeneration", generation: "current" };
-    if (frame.kind === "getReplyGrant") return { kind: "replyGrant", generation: "current", remainingMs: 10_000,
+    if (frame.kind === "getReplyGrant") return { kind: "replyGrant", generation: "before-reconnect", remainingMs: 10_000,
       recipient: frame.recipient, asker: { machineId: otherId, sessionId: "asker", scopeId: null, endpointEpoch: "other", pin: { kind: "resident" } } };
     if (frame.kind !== "submitLink" || frame.hubId !== hubId || frame.operation.kind !== "deliver") throw new Error("Expected a reply on the hub's poll");
     const op = frame.operation;

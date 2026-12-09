@@ -68,7 +68,7 @@ function fixture(identity: Partial<Pick<RoamConfig, "role" | "machineId" | "hubM
   vi.spyOn(transport, "readIntercomHubCoreIds").mockResolvedValue(new Set(["hub-core"]));
   vi.spyOn(transport, "createIntercomLinkTransport").mockReturnValue({
     transport: { exec, resolve: unused, bootstrapProbe: unused, run: unused, read: unused, write: unused },
-    pin: async handle => ({ handle, coreId: "box-core" }), checkPin: async () => true,
+    pin: async handle => ({ handle, coreId: "box-core" }), checkPin: async () => "same",
     readBoxMachines: async () => Buffer.from('{"machines":[]}'),
   });
   return { root, peer, agentDir, submitted, resultSubmitted: resultSubmitted.promise };

@@ -49,7 +49,7 @@ function fixture(peers: Peer[] = [a, b]) {
     async readHubCoreIds() { return new Set(["hub-default", "hub-other-namespace"]); },
     async pin(peer) { return { handle: { ...peer }, coreId: actualCores.get(peer.machineId) ?? `core-${peer.machineId}` }; },
     async readBoxMachines(pin) { return inventory.get(pin.handle.machineId) ?? { machines: [] }; },
-    async checkPin(pin) { return pin.coreId === (actualCores.get(pin.handle.machineId) ?? `core-${pin.handle.machineId}`); },
+    async checkPin(pin) { return pin.coreId === (actualCores.get(pin.handle.machineId) ?? `core-${pin.handle.machineId}`) ? "same" : "changed"; },
     async localBroker() { return localSupported ? { kind: "ready", instanceId: broker("hub") } : { kind: "unsupported" }; },
     async probe(pin) {
       const id = pin.handle.machineId;
@@ -198,7 +198,7 @@ it("remembers a neighbour's hub route while the neighbour is unreachable, then c
   } finally { await f.service.stop(); }
 });
 
-it("keeps refusing a core after its peer changes cores or is removed, until that core is verified safe", async () => {
+it.each(["verified safe", "expired"])("keeps refusing an orphaned core until its evidence is %s", async reason => {
   const f = fixture([a, b]);
   f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
   f.inventory.set(b.machineId, { machines: [{ id: "hub-default" }] });
@@ -213,8 +213,12 @@ it("keeps refusing a core after its peer changes cores or is removed, until that
     f.setPeers([a]);
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).toBeNull();
-    f.setPeers([a, c]);
-    f.actualCores.set(c.machineId, "core-beta");
+    if (reason === "expired") {
+      await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 + 5000);
+    } else {
+      f.setPeers([a, c]);
+      f.actualCores.set(c.machineId, "core-beta");
+    }
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).not.toBeNull();
   } finally { await f.service.stop(); }
@@ -237,6 +241,26 @@ it("uses the last readable box routes to refuse an active link when a neighbour 
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).toBeNull();
     expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, topologyRefusal: "box-route-to-hub" }));
+  } finally { await f.service.stop(); }
+});
+
+it("uses the last hub core list to detect a loop but not to open or renew a link", async () => {
+  const f = fixture([a, b]);
+  try {
+    await f.service.refresh();
+    const healthy = f.service.currentLink(a.machineId);
+    expect(healthy).not.toBeNull();
+    f.linkPorts.readHubCoreIds = async () => { throw new Error("inventory unavailable"); };
+    f.inventory.set(b.machineId, { machines: [{ id: "hub-default" }] });
+    f.setPeers([a, b, c]);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBe(healthy);
+    expect(f.service.currentLink(b.machineId)).toBeNull();
+    expect(f.observations).toContainEqual(expect.objectContaining({ id: b.machineId, topologyRefusal: "box-route-to-hub" }));
+    expect(f.service.currentLink(c.machineId)).toBeNull();
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
   } finally { await f.service.stop(); }
 });
 
@@ -341,11 +365,26 @@ it("rejects an active generation on pin change and drops a revoked route without
     const active = f.service.currentLink(a.machineId)!;
     f.actualCores.set(a.machineId, "new-core");
     expect(await f.service.checkCurrent(active)).toBe(false);
+    expect(f.observations.at(-1)).toMatchObject({ id: a.machineId, failure: "changed" });
     expect(f.service.currentLink(a.machineId)).toBeNull();
     f.setPeers([b]);
     await f.service.refresh();
     expect(await f.service.checkCurrent(active)).toBe(false);
     expect(f.service.currentLink(a.machineId)).toBeNull();
+  } finally { await f.service.stop(); }
+});
+
+it("keeps a link through an inconclusive pin check but retires it on a confirmed change", async () => {
+  const f = fixture([a]);
+  try {
+    await f.service.refresh();
+    const active = f.service.currentLink(a.machineId)!;
+    vi.spyOn(f.linkPorts, "checkPin").mockResolvedValueOnce("unknown").mockResolvedValueOnce("changed");
+    expect(await f.service.checkCurrent(active)).toBe(true);
+    expect(f.service.currentLink(a.machineId)).toBe(active);
+    expect(await f.service.checkCurrent(active)).toBe(false);
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    expect(f.observations.at(-1)).toMatchObject({ failure: "changed" });
   } finally { await f.service.stop(); }
 });
 
@@ -486,10 +525,10 @@ it("inventories a running core while an idle hc client has no Unix socket", asyn
 
 it("reads machine inventory from the route's actual pinned namespace and refuses a different core", async () => {
   const signal = new AbortController().signal;
-  let remoteCore = "box-core";
+  let remoteCore = "box-core", advertisedCore = "box-core";
   vi.spyOn(hc, "invokeCli").mockImplementation(async (_binary, argv) => argv[0] === "server"
     ? { version: "0.1.16", core: { id: "local-core" } }
-    : { machines: [{ id: "box-core", name: a.alias, session: "box-namespace", state: "connected" }] });
+    : { machines: [{ id: advertisedCore, name: a.alias, session: "box-namespace", state: "connected" }] });
   const calls: string[][] = [];
   const exec = async (_on: string, argv: readonly string[]) => {
     calls.push([...argv]);
@@ -504,9 +543,37 @@ it("reads machine inventory from the route's actual pinned namespace and refuses
   const prefix = ["/usr/bin/env", "HC_SESSION=box-namespace", "/hc"];
   expect(calls.slice(1)).toEqual([[...prefix, "server", "status", "--json"], [...prefix, "machine", "ls", "--json"],
     [...prefix, "server", "status", "--json"]]);
+  vi.useFakeTimers();
+  vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+    const aborter = new AbortController();
+    setTimeout(() => aborter.abort(), ms);
+    return aborter.signal;
+  });
+  let statusStarted!: () => void;
+  const started = new Promise<void>(resolve => { statusStarted = resolve; });
+  vi.mocked(hc.invokeCli).mockImplementationOnce(async (_binary, _argv, _env, _maxBytes, _input, options) => {
+    statusStarted();
+    return new Promise((_resolve, reject) => options?.signal?.addEventListener("abort", () => reject(new Error("probe timed out")), { once: true }));
+  });
+  const pending = transport.checkPin(pin, signal);
+  await started;
+  await vi.runAllTimersAsync();
+  expect(await pending).toBe("unknown");
+  expect(await transport.checkPin(pin, signal)).toBe("same");
+  advertisedCore = "replacement";
+  expect(await transport.checkPin(pin, signal)).toBe("changed");
+  await vi.runAllTimersAsync();
+  advertisedCore = "box-core";
   remoteCore = "unexpected-core";
+  // The preflight probes a different core, so the inventory command never runs.
   await expect(transport.readBoxMachines(pin, signal)).rejects.toMatchObject({ code: "core-changed" });
   expect(calls.slice(4)).toEqual([[...prefix, "server", "status", "--json"]]);
+  advertisedCore = "replacement";
+  await expect(transport.transport.exec(pin.handle, ["roam", "observe"], { timeoutMs: 1000, maxBytes: 1024 }))
+    .rejects.toMatchObject({ code: "core-changed" });
+  expect(calls).toHaveLength(5);
+  advertisedCore = "box-core";
+  expect(await transport.checkPin(pin, signal)).toBe("changed");
 });
 
 

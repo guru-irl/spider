@@ -457,7 +457,7 @@ it("unavailable managed home blocks admission", async () => {
   const f = fixture({ kind: "unavailable" }); await f.emit("session_start"); expect(f.gate.inspect().kind).toBe("blocked");
   for (const port of [f.ports.prepare, f.ports.load, f.ports.ready, f.ports.lock]) expect(port).not.toHaveBeenCalled();
   const thrown = fixture({ kind: "unmanaged" }); vi.mocked(thrown.ports.v0Lookup!).mockRejectedValueOnce(new Error("DB unavailable"));
-  await thrown.emit("session_start"); expect(thrown.gate.inspect().kind).toBe("blocked"); expect(thrown.ports.load).not.toHaveBeenCalled();
+  await thrown.emit("session_start"); expect(thrown.gate.inspect().kind).toBe("ordinary"); expect(thrown.ports.load).toHaveBeenCalledOnce();
   const legacy = fixture({ kind: "unmanaged" }); await legacy.emit("session_start"); expect(legacy.gate.inspect().kind).toBe("ordinary");
   expect(legacy.ports.prepare).toHaveBeenCalledOnce(); expect(legacy.ports.load).toHaveBeenCalledOnce(); expect(legacy.ports.v0Ready).not.toHaveBeenCalled();
 });

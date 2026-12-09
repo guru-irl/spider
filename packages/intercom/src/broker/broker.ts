@@ -162,6 +162,7 @@ type V0AskRoute = {
 );
 
 interface LinkAskWaiter extends Omit<LinkThread, "askId"> {
+  hubId: string | null;
   /** The remote peer the waiting broker has reserved this slot for. */
   originMachineId: string;
   local: ConnectedSession;
@@ -172,6 +173,7 @@ interface LinkAskWaiter extends Omit<LinkThread, "askId"> {
 }
 
 interface PinnedReplyGrant extends Omit<LinkThread, "askId"> {
+  hubId: string | null;
   originMachineId: string;
   local: ConnectedSession;
   deadline: number;
@@ -1124,7 +1126,7 @@ class IntercomBroker {
     const result = machineId ? await this.withCheckedLinkEndpoint(asker, machineId,
       () => signal.aborted || performance.now() >= deadline, local => {
         const box = this.enrolledPollBox();
-        if (box && this.relayLinks.currentGeneration(box.hubId) !== generation) return { kind: "refused", code: "changed" } as const;
+        if (box && this.relayLinks.currentGeneration(box.hubId) === null) return { kind: "refused", code: "changed" } as const;
         const now = performance.now();
         for (const [id, waiter] of this.linkAskWaiters) {
           if (now >= waiter.deadline) this.finishLinkAsk(id, { kind: "no_reply", id });
@@ -1136,7 +1138,7 @@ class IntercomBroker {
         const deadline = performance.now() + timeoutMs;
         const timer = setTimeout(() => this.finishLinkAsk(askId, { kind: "no_reply", id: askId }), timeoutMs);
         timer.unref();
-        this.linkAskWaiters.set(askId, { originMachineId: recipient.machineId, asker, recipient, generation, local, socket, requestId, deadline, timer });
+        this.linkAskWaiters.set(askId, { hubId: box?.hubId ?? null, originMachineId: recipient.machineId, asker, recipient, generation, local, socket, requestId, deadline, timer });
         writeMessage(socket, { type: "roam_link_result", requestId, kind: "waiting", id: askId });
         return null;
       }) : { kind: "refused", code: "home-unreadable" };
@@ -1144,7 +1146,7 @@ class IntercomBroker {
   }
 
   private acceptLinkDelivery(target: ConnectedSession, delivery: HubLinkDelivery, bytes: number,
-    record: (outcome: RemoteAttempt["outcome"]) => boolean): LinkOutcome {
+    record: (outcome: RemoteAttempt["outcome"]) => boolean, hubId: string | null): LinkOutcome {
     const { message, from, fromName, originLabel } = delivery;
     const id = message.id;
     const now = performance.now();
@@ -1156,7 +1158,8 @@ class IntercomBroker {
         this.finishLinkAsk(askId, { kind: "no_reply", id: askId });
         return { kind: "refused", code: "asker-no-longer-waiting", id };
       }
-      if (waiter.generation !== delivery.generation || waiter.local !== target || !samePinnedEndpoint(waiter.asker, delivery.target) || !samePinnedEndpoint(waiter.recipient, from))
+      if (waiter.hubId !== hubId || (hubId === null && waiter.generation !== delivery.generation) ||
+          waiter.local !== target || !samePinnedEndpoint(waiter.asker, delivery.target) || !samePinnedEndpoint(waiter.recipient, from))
         return { kind: "refused", code: "changed", id };
       return this.finishLinkAsk(askId, { kind: "replied", id: askId, replyId: id, text: message.text, originLabel })
         ? { kind: "socket_delivered", id } : { kind: "refused", code: "offline", id };
@@ -1182,7 +1185,7 @@ class IntercomBroker {
       } });
       recordLinkTiming(id, "accepted");
       if (delivery.delivery === "ask") this.linkReplyGrants.set(id, {
-        originMachineId: from.machineId, asker: from, recipient: delivery.target, generation: delivery.generation, local: target, deadline: now + delivery.timeoutMs,
+        hubId, originMachineId: from.machineId, asker: from, recipient: delivery.target, generation: delivery.generation, local: target, deadline: now + delivery.timeoutMs,
       });
       return { kind: "socket_delivered", id };
     } catch { return { kind: "unknown", id }; }
@@ -1213,7 +1216,7 @@ class IntercomBroker {
             }
             ids.add(delivery.operationId);
           }
-          return this.acceptLinkDelivery(local, delivery, bytes, record);
+          return this.acceptLinkDelivery(local, delivery, bytes, record, relayId ?? null);
         });
     if (outcome.kind === "refused") record(outcome.code);
     return { ...outcome, id: message.id };
@@ -1224,7 +1227,8 @@ class IntercomBroker {
     const { askId, delivery, asker, recipient, generation } = thread;
     const record = delivery === "ask" ? this.linkAskWaiters.get(askId) : this.linkReplyGrants.get(askId);
     const refusal = (): LinkRefusal => ({ kind: "refused", code: delivery === "ask" ? "asker-no-longer-waiting" : "changed" });
-    if (!record || record.local !== local || record.generation !== generation ||
+    const hubId = this.enrolledPollBox()?.hubId ?? null;
+    if (!record || record.local !== local || record.hubId !== hubId || (hubId === null && record.generation !== generation) ||
         !samePinnedEndpoint(record.asker, asker) || !samePinnedEndpoint(record.recipient, recipient)) return refusal();
     const remaining = Math.floor(record.deadline - performance.now());
     if (remaining <= 0) return refusal();
@@ -1302,8 +1306,9 @@ class IntercomBroker {
       return this.withCheckedLinkEndpoint(request.recipient, machineId, expired, (local): LinkBrokerReply => {
         const grant = this.linkReplyGrants.get(request.askId);
         const box = this.enrolledPollBox();
-        if (!grant || grant.local !== local || !samePinnedEndpoint(grant.recipient, request.recipient) ||
-            box && this.relayLinks.currentGeneration(box.hubId) !== grant.generation)
+        const generation = box ? this.relayLinks.currentGeneration(box.hubId) : grant?.generation;
+        if (!grant || !generation || grant.hubId !== (box?.hubId ?? null) ||
+            grant.local !== local || !samePinnedEndpoint(grant.recipient, request.recipient))
           return { kind: "refused", code: "changed" };
         const remainingMs = Math.floor(grant.deadline - performance.now());
         if (remainingMs <= 0) {
@@ -1311,7 +1316,7 @@ class IntercomBroker {
           return { kind: "refused", code: "changed" };
         }
         if (request.consume) this.linkReplyGrants.delete(request.askId);
-        return { kind: "replyGrant", asker: grant.asker, recipient: grant.recipient, generation: grant.generation, remainingMs };
+        return { kind: "replyGrant", asker: grant.asker, recipient: grant.recipient, generation, remainingMs };
       });
     }
     if (request.kind === "recheck") {
@@ -1856,12 +1861,7 @@ class IntercomBroker {
             resolved && !resolved.remote && this.intakeClosed(sessionAddress(resolved, fromSession.scopeId ?? null)))) {
           this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
         }
-        // A resident on this broker can use direct delivery during a bridge
-        // outage. A known home still requires the bridge's placement check.
         const local = resolved && !resolved.remote ? resolved : null;
-        if (local?.homeEpoch != null && !this.bridgeMachineId) {
-          this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
-        }
         const localHome = this.bridgeMachineId && local && (this.intakeState !== undefined || local.homeEpoch != null) ? local : null;
         if (localHome) resolved = { remote: true, id: sessionAddress(localHome, fromSession.scopeId ?? null).sessionId, address: sessionAddress(localHome, fromSession.scopeId ?? null),
           machineId: this.bridgeMachineId!, machineAlias: this.bridgeMachineAlias!, homeEpoch: localHome.homeEpoch ?? null,
@@ -1910,8 +1910,13 @@ class IntercomBroker {
             break;
           }
           const target = targets[0];
-          if (this.intakeClosed(sessionAddress(target.info, target.scopeId ?? null)) || this.intakeClosed(sessionAddress(fromSession.info, fromSession.scopeId ?? null))) {
+          const address = sessionAddress(target.info, target.scopeId ?? null);
+          if (this.intakeClosed(address) || this.intakeClosed(sessionAddress(fromSession.info, fromSession.scopeId ?? null))) {
             this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
+          }
+          // During an outage use the final exact target, not the display name.
+          if (this.requiresBridgeDuringOutage(target.info)) {
+            this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
           }
           const fingerprint = this.deliveryFingerprint(message, target.info.id);
           if (this.replayOrReject(socket, currentKey, message.id, fingerprint)) {
@@ -1991,6 +1996,9 @@ class IntercomBroker {
           }
           const disconnectedTarget = disconnectedTargets[0]!;
           const target = disconnectedTarget.info;
+          if (this.requiresBridgeDuringOutage(target)) {
+            this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
+          }
           const fingerprint = this.deliveryFingerprint(message, target.id);
           if (this.replayOrReject(socket, currentKey, message.id, fingerprint)) {
             break;
@@ -2009,6 +2017,9 @@ class IntercomBroker {
           }
           const liveMailboxTarget = this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
           if (liveMailboxTarget) {
+            if (this.requiresBridgeDuringOutage(liveMailboxTarget.info)) {
+              this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
+            }
             const deliveredMessage: Message = {
               ...message,
               brokerReceivedAt,
@@ -2602,6 +2613,10 @@ class IntercomBroker {
     return Array.from(this.disconnectedSessions.entries())
       .filter(([, session]) => sameScope(session.scopeId, scopeId) && session.info.id.startsWith(nameOrId))
       .map(([, session]) => session);
+  }
+
+  private requiresBridgeDuringOutage(recipient: LocalSessionInfo): boolean {
+    return !this.bridgeMachineId && (recipient.homeEpoch != null || this.residentFences.has(sessionAddress(recipient).sessionId));
   }
 
   private findUniqueLiveSessionForDisconnectedSession(disconnected: DisconnectedSession, senderKey?: string): ConnectedSession | null {

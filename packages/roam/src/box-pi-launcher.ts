@@ -2,6 +2,7 @@ import * as launcherFs from "node:fs";
 import * as launcherPath from "node:path";
 import { homedir as launcherHome } from "node:os";
 import { atomicWrite } from "./selected-files";
+import type { Diagnostic } from "./contracts";
 
 // This also recognizes launchers installed before provisioning wrote them.
 const launcherMarker = "# Installed by spider roam: `pi` on this box starts the roaming Pi with";
@@ -74,7 +75,7 @@ export function installBoxPiLauncher(home: string, paths: { agentDir: string; gl
 }
 
 /** Inspect the real PATH lookup without running any candidate or honoring SPIDER_ROAM_PI. */
-export function boxPiLauncherDiagnostics(home = launcherHome(), path = process.env.PATH) {
+export function boxPiLauncherDiagnostics(home: string = launcherHome(), path: string | undefined = process.env.PATH): Diagnostic[] {
   const bin = launcherPath.join(home, "bin"), file = launcherPath.join(bin, "pi");
   const warning = (reason: string) => [{ severity: "warning" as const, reason, repairCommand: null }];
   const directory = launcherDirectory(bin);

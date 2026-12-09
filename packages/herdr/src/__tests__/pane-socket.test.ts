@@ -15,7 +15,7 @@ vi.mock('node:fs/promises', async original => { const actual = await original<ty
 const actualLstat = vi.mocked(lstat).getMockImplementation()!;
 const cleanup: (() => Promise<unknown>)[] = [];
 afterEach(async () => { vi.mocked(lstat).mockImplementation(actualLstat); for (const close of cleanup.splice(0).reverse()) await close(); });
-async function fixture(addressForm: 'short' | 'prefixed' = 'prefixed') {
+async function fixture(addressForm: 'short' | 'prefixed' = 'prefixed', beforePublish: Promise<void> = Promise.resolve()) {
   const base = join(paths.scratch('worktree', process.cwd()), 'b3', 'socket'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(join(base, 's-')); cleanup.push(() => rm(root, { recursive: true, force: true }));
   const core = createServer(s => s.end()); const socket = join(root, 'c.sock');
@@ -29,13 +29,13 @@ async function fixture(addressForm: 'short' | 'prefixed' = 'prefixed') {
   const launchHelper = vi.fn(async () => {
     currentAddress = `${addressForm === 'prefixed' ? 'core-local/' : ''}t${++next}` as TerminalAddress;
     starts.push(new Promise<void>((resolve, reject) => setTimeout(() => {
-      void servePaneRequests(stateRoot, service).then(server => { running = server; resolve(); }, reject);
+      void servePaneRequests(stateRoot, service).then(async server => { await beforePublish; running = server; resolve(); }, reject);
     }, 100)));
     return currentAddress;
   });
   const probeHelper = vi.fn(async (address: TerminalAddress) => ({ address, parent: null, labels: { 'spider.kind': 'pane-service' }, state: ended.has(address) ? 'finished' as const : 'live' as const, status: null, exitCode: null, reason: null, signal: null, finishedAt: null }));
   const options: PaneServiceConnectOptions = { root: stateRoot, identity: { coreId: 'core-local' as never, socket, sessionNamespace: 'test' }, startIfMissing: true, launchHelper, probeHelper };
-  return { root, options, service, launchHelper, probeHelper, stopHelper: async () => { if (currentAddress) ended.add(currentAddress); await running?.close(); } };
+  return { root, options, service, launchHelper, probeHelper, waitForStarts: () => Promise.all(starts), stopHelper: async () => { await Promise.all(starts); await running?.close(); if (currentAddress) ended.add(currentAddress); } };
 }
 const snapshotRequest = { version: 1, op: 'snapshot', operationId: 'snapshot-fixture' } as const;
 async function snapshotFrame(root: string): Promise<string> {
@@ -153,7 +153,18 @@ test('lost service launch reply does not relaunch', async () => {
   expect(f.launchHelper).toHaveBeenCalledTimes(1);
 });
 test.each(['short', 'prefixed'] as const)('proved ended %s helper can restart once on the still-live selected core', async addressForm => {
-  const f = await fixture(addressForm); await connectPaneService(f.options); await f.stopHelper();
+  let publish!: () => void;
+  const beforePublish = new Promise<void>(resolve => { publish = resolve; });
+  const f = await fixture(addressForm, beforePublish);
+  try {
+    // The listener can answer readiness before the fixture receives its server handle.
+    await connectPaneService(f.options);
+    const stopped = f.stopHelper();
+    publish();
+    await stopped;
+    await f.waitForStarts();
+    await expect(lstat(join(f.options.root, 'service.sock'))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { publish(); }
   const [a, b] = await Promise.all([connectPaneService(f.options), connectPaneService(f.options)]);
   expect(f.launchHelper).toHaveBeenCalledTimes(2); expect(await a.request({ version: 1, op: 'snapshot', operationId: 's1' })).toEqual(await b.request({ version: 1, op: 'snapshot', operationId: 's2' }));
 });

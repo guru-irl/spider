@@ -832,11 +832,33 @@ describe("v0 transfer stop boundary",()=>{
   expect(result).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 44 (bash)"), nextStep: "Close these, then rerun relocate."}});
   expect(f.signals).toEqual([42]);
  });
- it("refuses to signal an ordinary pi even when it owns the session ID lock", async () => {
+ it.each([false,true])("stops an admitted Pi with no matching terminal only if its birth matches (reused=%s)", async reused => {
   const f = stopFixture();
   f.io.terminals = async () => [];
-  expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 42 (pi)")}});
-  expect(f.signals).toEqual([]);
+  if (reused) f.io.probe = async () => ({kind:"live",startIdentity:"different-birth",pi:true});
+  const result = await stopLocalSession(id,null,f.io,f.clock,30);
+  if (reused) expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+  else expect(result).toEqual({ok:true,value:undefined});
+  expect(f.signals).toEqual(reused ? [] : [42]);
+ });
+ it.each(["tool", "Pi", "unverified ancestry", "reused PID"] as const)("a move escalates only for a verified surviving tool: %s", async kind => {
+  const f = stopFixture();
+  const child = {pid:43,startIdentity:"tool-43",command:kind === "Pi" ? "pi" : "node",
+   ...(kind === "unverified ancestry" ? {ancestryVerified:false as const} : {})};
+  const probe = f.io.probe, signals: Array<[number,string]> = [];
+  let childLive = true;
+  f.io.tree = async () => ({descendants:[child],groups:[]});
+  f.io.probe = async pid => pid !== child.pid ? probe(pid) : childLive ? {kind:"live",pi:kind === "Pi",
+   startIdentity:kind === "reused PID" && f.clock.now() >= 20 ? "replacement" : child.startIdentity} : {kind:"absent"};
+  f.io.signal = async (pid, signal) => {
+   signals.push([pid,signal]);
+   if (pid === child.pid && signal === "SIGKILL") childLive = false;
+  };
+  const moving = {sessionId:id,machineId:hub,epoch:2,state:"moving" as const,destination:box,moveId:"v0-test" as RelocateId,updatedAt:1};
+  const result = await stopLocalSession(id,moving,f.io,f.clock,50);
+  if (kind === "tool" || kind === "reused PID") expect(result).toEqual({ok:true,value:undefined});
+  else expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+  expect(signals.filter(([, signal]) => signal === "SIGKILL")).toEqual(kind === "tool" ? [[43,"SIGKILL"]] : []);
  });
  it("stops a blocked Spider launch that never acquired the ID lock", async () => {
   const f = stopFixture();

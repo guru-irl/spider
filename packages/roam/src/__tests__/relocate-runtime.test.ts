@@ -228,6 +228,25 @@ describe("v0 local runtime",()=>{
    expect(operations.indexOf("kill")).toBeLessThan(operations.indexOf("rm"));
   } else expect(operations).not.toContain("kill");
  });
+ it("leaves the shell if the replacement terminal exits before cleanup",async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  f.setLock({identity:{pid:43,startIdentity:"pi-43"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});
+  f.setProbe({kind:"live",startIdentity:"pi-43",pi:true});
+  f.setTerminals([{terminal:"selected:t",state:"live",pid:43,kind:"session"}]);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  const calls:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   calls.push([...argv]);
+   if(argv[0]==="ls")return {terminals:[{address:"t7",state:"live",pid:42}]};
+   if(argv[0]==="get" && argv[1]==="selected:t")return {address:"selected:t",state:"finished",pid:43};
+   if(argv[0]==="get")return {address:"t7",identity:"terminal-identity",state:"live",pid:42,keep:true,argv:["/bin/bash"],labels:{"spider.kind":"session","spider.session":id}};
+   if(argv[0]==="keep" || argv[0]==="kill")return {};
+   throw new Error("unexpected hc call");
+  });
+  f.io.cleanup=createLocalIO(f.options,{shell:async()=>"shell",tree:async()=>({descendants:[],groups:[]})}).cleanup;
+  expect(await local.owner(id)).toMatchObject({kind:"live",terminal:"selected:t"});
+  expect(calls.some(args=>args[0]==="keep" || args[0]==="kill")).toBe(false);
+ });
  it.each(["non-shell", "child", "changed"] as const)("leaves a restored terminal with a %s alone",async mode=>{
   const {f,local,placement}=await launchGateFixture("new");
   const pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
@@ -238,6 +257,7 @@ describe("v0 local runtime",()=>{
   vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
    calls.push([...argv]);
    if(argv[0]==="ls")return {terminals:[{address:"t7",state:"live",pid:42}]};
+   if(argv[0]==="get" && argv[1]==="selected:t")return {address:"selected:t",state:"live",pid:43,labels};
    if(argv[0]==="get")return {address:"t7",identity:mode === "changed" && calls.some(args=>args[0]==="keep") ? "replacement" : "terminal-identity",state:"live",pid:42,keep:true,argv:[mode === "non-shell" ? "/usr/bin/node" : "/bin/bash"],labels};
    if(argv[0]==="run")return {address:"selected:t"};
    if(argv[0]==="keep")return {};
@@ -248,7 +268,7 @@ describe("v0 local runtime",()=>{
   f.io.probe=async()=>({kind:"live",startIdentity:"shell",pi:false});
   f.io.tree=async()=>({descendants:[{pid:43,startIdentity:"child",command:"node"}],groups:[]});
   expect(await local.start(f.home,placement)).toEqual({ok:true,value:{terminal:"selected:t"}});
-  await f.io.cleanup!(id,"selected:t");
+  await f.io.cleanup!(id,"selected:t",43);
   expect(calls.some(args=>args[0]==="kill" || args[0]==="rm")).toBe(false);
   if (mode === "child") expect(calls.filter(args=>args[0]==="keep")).toEqual([["keep","t7","--off","--json"],["keep","t7","--json"]]);
   else if (mode === "changed") expect(calls.filter(args=>args[0]==="keep")).toEqual([["keep","t7","--off","--json"]]);

@@ -422,10 +422,17 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
         try {
           const reply = runtime.journal.read(operationId).filter(row => row.action === "exact-terminal").at(-1);
           const terminal = reply?.result.terminalId;
-          if (typeof terminal === "string") await removeRestoredShells({sessionId:intent.sessionId,replacement:terminal,coreId:currentCore,
-            core:()=>hc.coreId(new AbortController().signal),
-            invoke:argv=>invokeCoreCli(options.coreState.pin.binary,argv,env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}),
-            inspection:localShellInspection});
+          if (typeof terminal === "string" && "pid" in launched) {
+            const row = await invokeCoreCli(options.coreState.pin.binary,["get",terminal,"--json"],env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}) as {address?:unknown;state?:unknown;pid?:unknown};
+            const lock = await inspectIdLock(join(root,"herdr"),intent.sessionId), process = await system.inventory.probe(launched.pid);
+            if (row.address === terminal && row.state === "live" && row.pid === launched.pid &&
+                lock && lock.identity.pid === launched.pid && lock.identity.startIdentity === launched.startIdentity && lock.pendingOperationId === null &&
+                process.kind === "live" && process.startIdentity === launched.startIdentity && await hc.coreId(new AbortController().signal) === currentCore)
+              await removeRestoredShells({sessionId:intent.sessionId,replacement:terminal,coreId:currentCore,
+                core:()=>hc.coreId(new AbortController().signal),
+                invoke:argv=>invokeCoreCli(options.coreState.pin.binary,argv,env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}),
+                inspection:localShellInspection});
+          }
         } catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
         const ready = readReadiness(runtime.journal, operationId);
         return { code: ready ? 0 : 3, reason: ready ? "ready" : "readiness-pending", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: ready };

@@ -66,7 +66,7 @@ export interface LocalIO {
   cleanup?(sessionId: string, replacement: string, terminalPid: number): Promise<void>;
   tree(pid: number, stop?: StopTreeCheck): Promise<SessionProcessTree>;
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
-  writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean): Promise<readonly string[]>;
+  writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean, exactSession?: "reserved-id"): Promise<readonly string[]>;
   signal(pid: number, signal: "SIGTERM" | "SIGKILL"): Promise<void>;
   shutdown(operation: Operation, timeoutMs?: number): Promise<ShutdownResult>;
   bootId?(): Promise<string>;
@@ -138,16 +138,25 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
   return {
     inspect:id=>inspectIdLock(lockRoot,id),probe:probeLocalProcess,
     tree:localProcessTree,groupBlockers:localGroupBlockers,
-    async writerBlockers(id, placement, requireCheckout) {
+    async writerBlockers(id, placement, requireCheckout, exactSession) {
       const scope = { lockRoot, sessionId: id };
+      async function piWriters(checkout: string, file: string | null | undefined): Promise<readonly string[]> {
+        if (exactSession !== "reserved-id") return locklessPiInCheckout(checkout, scope);
+        // The caller already exclusively owns this session's ID lock. A
+        // shared or unreadable cwd does not connect any other Pi to this ID.
+        if (!file) return [];
+        const lease = await createSessionLeases(lockRoot).get(file);
+        if (!lease || lease.bootId && bootIdChanged(lease.bootId, await localBootId())) return [];
+        return processStartIdentity(lease.pid) === lease.startIdentity ? [`PID ${lease.pid} (pi)`] : [];
+      }
       const saved = placement ? undefined : readManagedPlacementValue(options.globalDb, id);
       const known = placement ?? (saved === undefined ? undefined : parsePlacement(saved));
-      if (known?.version === 1) return [...await locklessPiInCheckout(known.cwd, scope), ...await contextWriterBlockers(known, options)];
+      if (known?.version === 1) return [...await piWriters(known.cwd, known.file), ...await contextWriterBlockers(known, options)];
       const row = known ? undefined : options.globalDb.prepare("SELECT file,cwd,stores_json FROM roam_locations WHERE session_id=?").get(id) as {file:string|null;cwd:string|null;stores_json:string} | undefined;
       const cwd = known?.cwd ?? row?.cwd;
       if (!cwd && options.config.role === "hub") {
         const source = await discoverOrdinarySource(id,options);
-        if (source.ok) return [...await locklessPiInCheckout(source.value.root, scope), ...await localWriterBlockers(id,source.value.root,source.value.placement.stores,options)];
+        if (source.ok) return [...await piWriters(source.value.root, source.value.placement.file), ...await localWriterBlockers(id,source.value.root,source.value.placement.stores,options)];
         if (requireCheckout) throw new Error("The ordinary checkout could not be verified");
       }
       if (!cwd) {
@@ -161,7 +170,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       const checkout = await realpath(root);
       if (!insideDirectory(checkout,await realpath(cwd))) throw new Error("The working directory is outside the checkout");
       const stores = known?.stores ?? (row ? parseLocationStores(JSON.parse(row.stores_json)) : []);
-      return [...await locklessPiInCheckout(checkout, scope), ...await localWriterBlockers(id,checkout,stores,options)];
+      return [...await piWriters(checkout, known?.file ?? row?.file), ...await localWriterBlockers(id,checkout,stores,options)];
     },
     async claimFree(id) {
       const startIdentity = processStartIdentity(process.pid);
@@ -286,8 +295,8 @@ function unverifiedStop(retry: StopRetryCommand = "relocate"): V0Result<void> {
 /** The home store has already reserved this session's Mac ID. Only observe the checkout, never signal its writers. */
 export async function checkMacSourceWriters(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<void>> {
   try {
-    const blockers = await createLocalIO(options).writerBlockers(id, undefined, true);
-    return blockers.length ? busy(blockers, "set-home --force", "checkout") : {ok:true,value:undefined};
+    const blockers = await createLocalIO(options).writerBlockers(id, undefined, true, "reserved-id");
+    return blockers.length ? busy(blockers, "set-home --force") : {ok:true,value:undefined};
   } catch { return unverifiedStop("set-home --force"); }
 }
 export function relocationStopTimeout(): Extract<V0Result<void>, { ok: false }> {

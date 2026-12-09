@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { localRunPredicate } from "@spider/db-core/roam/run-origin";
 import { openRoamPathReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import type { StoreKey } from "@spider/db-core/roam/types";
-import { readManifestSafe, readReceiptSafe } from "../../../context/src/background-job";
+import { groupHasLiveMembers, readManifestSafe, readReceiptSafe } from "../../../context/src/background-job";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { ensurePrivateDirectory } from "@spider/herdr/jobs/store";
 import { openDbReadOnly, paths, type Db } from "@spider/db-core";
@@ -21,11 +21,36 @@ export function runDefinitelyGone(pid: number | null, birth: string | null): boo
   } catch { return false; }
 }
 
+const startupMs = 30_000;
+const clockSlackMs = 3_000;
+
 function runWriterBlockers(db: Db, id: SessionId): string[] {
-  const birth = (db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).some(column => column.name === "pid_start_time") ? "r.pid_start_time" : "NULL AS pid_start_time";
-  const rows = db.prepare(`SELECT r.id,r.pid,${birth},r.status FROM runs r WHERE r.session_id=? AND r.status IN ('queued','running','paused','waiting')
-    AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as { id: string; pid: number | null; pid_start_time: string | null; status: string }[];
-  return rows.filter(row => !runDefinitelyGone(row.pid, row.pid_start_time)).map(row => row.status === "waiting"
+  const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map(column => column.name));
+  const birth = columns.has("pid_start_time") ? "r.pid_start_time" : "NULL";
+  const started = columns.has("started_at") ? "r.started_at" : "NULL";
+  const hasEvents = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_events'").get();
+  const queued = hasEvents ? `(SELECT MAX(e.ts) FROM run_events e WHERE e.run_id=r.id AND e.session_id=r.session_id)` : "NULL";
+  const rows = db.prepare(`SELECT r.id,r.pid,${birth} AS birth,${started} AS started,r.status,
+    CASE WHEN r.pid IS NULL THEN COALESCE(${started},${queued}) END AS launching
+    FROM runs r WHERE r.session_id=? AND r.status IN ('queued','running','paused','waiting')
+    AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as {
+      id: string; pid: number | null; birth: string | null; started: number | null; launching: number | null; status: string;
+    }[];
+  const now = Date.now();
+  return rows.filter(row => {
+    const child = pid(row.pid);
+    if (!child) return row.launching !== null && now - row.launching < startupMs;
+    if (row.birth) return !runDefinitelyGone(child, row.birth);
+    // Legacy runs lack a birth fingerprint. A live PID by itself may just be
+    // a recycled number; only a birth near the recorded launch belongs here.
+    if (!row.started) return false;
+    try {
+      const current = processStartIdentity(child);
+      if (!current) return false;
+      const born = identityStartedAt(child, current);
+      return born !== null && born >= row.started - clockSlackMs && born <= row.started + startupMs;
+    } catch (error) { return (error as NodeJS.ErrnoException).code !== "EPERM"; }
+  }).map(row => row.status === "waiting"
     ? `subagent run ${safeName(row.id)} is waiting for a reply. Answer or stop it before moving.`
     : row.pid ? `PID ${row.pid} (pi)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
 }
@@ -56,83 +81,130 @@ export async function contextWriterBlockers(placement: PlacementV1, options: Rel
 }
 
 function safeName(value: string): string { return value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 96); }
-function pid(value: unknown): number | undefined { return typeof value === "number" && Number.isSafeInteger(value) && value > 1 ? value : undefined; }
-// Legacy manifests have no birth identity. A PID born after the last job
-// record, or before the current boot, cannot be the recorded process.
-function liveJobPid(value: number, recorded: unknown, writtenAt: number): boolean {
+function pid(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 1 && value <= 0x7fffffff ? value : undefined;
+}
+function differentPids(manifest: unknown, receipt: unknown): boolean {
+  return pid(manifest) !== undefined && pid(receipt) !== undefined && manifest !== receipt;
+}
+// Linux's precise birth fingerprint is boot-relative; convert it to a wall
+// time only for records that predate persisted identities.
+function identityStartedAt(value: number, identity: string): number | null {
+  if (identity.startsWith("posix:")) {
+    const text = identity.slice(6);
+    return Date.parse(/(?:GMT|UTC)$/.test(text) ? text : `${text} UTC`);
+  }
+  if (identity.startsWith("linux:")) {
+    const text = execFileSync("/bin/ps", ["-p", String(value), "-o", "lstart="],
+      { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
+    if (processStartIdentity(value) !== identity) return null;
+    return Date.parse(`${text} UTC`);
+  }
+  return NaN;
+}
+
+type JobPidState = "live" | "absent" | "unrelated" | "unknown";
+function jobPidState(value: number, recorded: unknown, writtenAt: number): JobPidState {
   try {
-    const slack = 3_000;
-    if (writtenAt < Date.now() - uptime() * 1000 - slack) return false;
     const identity = processStartIdentity(value);
-    if (!identity) return false;
-    if (typeof recorded === "string" && recorded) return identity === recorded;
-    let started: number;
-    if (identity.startsWith("posix:")) {
-      const text = identity.slice(6);
-      started = Date.parse(/(?:GMT|UTC)$/.test(text) ? text : `${text} UTC`);
-    } else if (identity.startsWith("linux:")) {
-      const text = execFileSync("/bin/ps", ["-p", String(value), "-o", "lstart="],
-        { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
-      started = Date.parse(`${text} UTC`);
-      if (processStartIdentity(value) !== identity) return false;
-    } else return false;
-    return Number.isFinite(started) && started <= writtenAt + slack;
-  } catch { return false; }
+    if (!identity) return "absent";
+    if (typeof recorded === "string" && recorded) return identity === recorded ? "live" : "unrelated";
+    const started = identityStartedAt(value, identity);
+    if (started === null) return "unrelated";
+    if (!Number.isFinite(started)) return "unknown";
+    return started <= writtenAt + clockSlackMs ? "live" : "unrelated";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM" ? "unrelated" : "unknown";
+  }
 }
-async function boundedRecord(file: string): Promise<boolean> {
-  try {
-    const stat = await lstat(file);
-    if (!stat.isFile() || stat.size > 128 * 1024) throw new Error("Invalid background job record");
-    return true;
-  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+
+async function readJobRecord<T>(file: string, read: (file: string) => T | undefined): Promise<
+  { value: T; writtenAt: number } | { value?: undefined; damaged: boolean }
+> {
+  let stat;
+  try { stat = await lstat(file); }
+  catch (error) { return { damaged: (error as NodeJS.ErrnoException).code !== "ENOENT" }; }
+  if (!stat.isFile() || stat.size > 128 * 1024) return { damaged: true };
+  const value = read(file);
+  return value ? { value, writtenAt: stat.mtimeMs } : { damaged: true };
 }
-interface BackgroundJobEvidence {
+interface BackgroundJobBlocker {
   id: string;
   description: string;
   excludedRoots: readonly number[];
+}
+interface BackgroundScratchScan {
+  blockers: readonly BackgroundJobBlocker[];
+  excludedRoots: ReadonlySet<number>;
   complete: boolean;
 }
 
-/** Only live or unverified jobs. Their PIDs can exclude trees, never identify a signal target. */
-export async function inspectLocalBackgroundJobs(id: SessionId, checkout: string, strict = false): Promise<readonly BackgroundJobEvidence[]> {
+export async function inspectLocalBackgroundJobs(id: SessionId, checkout: string, strict = false): Promise<readonly BackgroundJobBlocker[]> {
   return inspectBackgroundScratch(id, join(checkout, ".spider", "scratch"), strict);
 }
-export async function inspectBackgroundScratch(id: SessionId, scratch: string, strict: boolean): Promise<readonly BackgroundJobEvidence[]> {
+export async function inspectBackgroundScratch(id: SessionId, scratch: string, strict: boolean): Promise<readonly BackgroundJobBlocker[]> {
+  return (await scanBackgroundScratch(id, scratch, { strict })).blockers;
+}
+
+/** Exclusions only protect trees from signals. Liveness decides whether work is still present. */
+export async function scanBackgroundScratch(id: SessionId, scratch: string, options: { strict: boolean; inventoryOnly?: true }): Promise<BackgroundScratchScan> {
   const directory = join(scratch, "bg");
-  if (strict) {
-    try { await ensurePrivateDirectory(directory, true); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  }
+  const blockers: BackgroundJobBlocker[] = [], excludedRoots = new Set<number>();
+  let complete = true;
   let entries;
   try {
+    if (options.strict) await ensurePrivateDirectory(directory, true);
     const stat = await lstat(directory);
     if (!stat.isDirectory() || await realpath(directory) !== directory) throw new Error("Invalid background job directory");
-    entries = await readdir(directory, {withFileTypes: true});
-  } catch (error) { if (!strict && (error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
-  const blockers: BackgroundJobEvidence[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const name = safeName(entry.name);
-    try {
-      const manifestFile = join(directory, entry.name, "job.json"), receiptFile = join(directory, entry.name, "exit.json");
-      const manifest = await boundedRecord(manifestFile) ? readManifestSafe(manifestFile) : undefined;
-      if (!manifest || manifest.schema !== 1 || manifest.id !== entry.name || manifest.ownerSessionId !== id) continue;
-      const receipt = await boundedRecord(receiptFile) ? readReceiptSafe(receiptFile) : undefined;
-      const manifestTime = (await lstat(manifestFile)).mtimeMs;
-      const receiptTime = receipt ? (await lstat(receiptFile)).mtimeMs : manifestTime;
-      const supervisor = pid(manifest.supervisorPid) ?? pid(receipt?.supervisorPid);
-      const child = pid(manifest.childPid) ?? pid(receipt?.childPid);
-      const live = [
-        supervisor && liveJobPid(supervisor, manifest.supervisorStartIdentity ?? receipt?.supervisorStartIdentity, pid(manifest.supervisorPid) ? manifestTime : receiptTime) ? supervisor : undefined,
-        child && liveJobPid(child, manifest.childStartIdentity ?? receipt?.childStartIdentity, pid(manifest.childPid) ? manifestTime : receiptTime) ? child : undefined,
-      ].filter((value): value is number => value !== undefined);
-      if (!live.length) continue;
-      const executable = Array.isArray(manifest.argv) && typeof manifest.argv[0] === "string" ? safeName(basename(manifest.argv[0])) : "shell";
-      blockers.push({ id: name, description: `PID ${live.at(-1)} (${executable}; background job ${name})`,
-        excludedRoots: [...new Set(live)], complete: true });
-    } catch {
-      // A damaged record cannot establish an owner or a live writer.
-    }
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { blockers, excludedRoots, complete };
+    throw error;
   }
-  return blockers;
+  const now = Date.now(), bootCutoff = now - uptime() * 1000 - clockSlackMs;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      if (entry.isSymbolicLink()) complete = false;
+      continue;
+    }
+    const dir = join(directory, entry.name);
+    const manifestRecord = await readJobRecord(join(dir, "job.json"), readManifestSafe);
+    const receiptRecord = await readJobRecord(join(dir, "exit.json"), readReceiptSafe);
+    const manifest = manifestRecord.value, receipt = receiptRecord.value;
+    const supervisor = pid(manifest?.supervisorPid) ?? pid(receipt?.supervisorPid);
+    const child = pid(manifest?.childPid) ?? pid(receipt?.childPid);
+    const pids = [manifest?.supervisorPid, receipt?.supervisorPid, manifest?.childPid, receipt?.childPid];
+    const roots = [...new Set(pids.flatMap(value => pid(value) ?? []))];
+    for (const root of roots) excludedRoots.add(root);
+    const valid = manifest?.schema === 1 && manifest.id === entry.name;
+    if (!valid || (!receipt && (receiptRecord.damaged || roots.length === 0)) ||
+        pids.some(value => value !== undefined && pid(value) === undefined) ||
+        differentPids(manifest?.supervisorPid, receipt?.supervisorPid) || differentPids(manifest?.childPid, receipt?.childPid)) {
+      complete = false;
+    }
+
+    if (options.inventoryOnly || !valid || manifest.ownerSessionId !== id || !manifestRecord.value) continue;
+    const manifestTime = manifestRecord.writtenAt;
+    if (manifestTime < bootCutoff) continue;
+    const state = (value: number | undefined, fromManifest: boolean, birth: unknown, receiptBirth: unknown): JobPidState => {
+      const writtenAt = fromManifest ? manifestTime : receiptRecord.value ? receiptRecord.writtenAt : 0;
+      return value && writtenAt >= bootCutoff ? jobPidState(value, fromManifest ? birth : receiptBirth, writtenAt) : "unrelated";
+    };
+    const supervisorState = state(supervisor, pid(manifest.supervisorPid) !== undefined,
+      manifest.supervisorStartIdentity, receipt?.supervisorStartIdentity);
+    const childState = state(child, pid(manifest.childPid) !== undefined, manifest.childStartIdentity, receipt?.childStartIdentity);
+    // A receipt means the direct command settled, not that the group emptied.
+    // A different live leader birth rules out this job's group (PGID reuse).
+    const liveSupervisor = supervisor && (supervisorState === "live" || supervisorState === "unknown" ||
+      supervisorState === "absent" && groupHasLiveMembers(supervisor) === true) ? supervisor : undefined;
+    const liveChild = childState === "live" || childState === "unknown" ? child : undefined;
+    const writer = liveChild ?? liveSupervisor;
+    if (!writer && (roots.length || receipt || now - manifestTime >= startupMs)) continue;
+    const name = safeName(entry.name);
+    const executable = Array.isArray(manifest.argv) && typeof manifest.argv[0] === "string" ? safeName(basename(manifest.argv[0])) : "shell";
+    blockers.push({ id: name, excludedRoots: roots, description: writer
+      ? `PID ${writer} (${executable}; background job ${name})`
+      : `background job ${name} (${executable}; PID unavailable)` });
+  }
+  return { blockers, excludedRoots, complete };
 }

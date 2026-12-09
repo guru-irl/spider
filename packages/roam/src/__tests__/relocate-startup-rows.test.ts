@@ -3,7 +3,7 @@ import { contextRelocateFixture, destination, id, mac } from "./fixtures/stopped
 import { expect, it, onTestFinished, vi } from "vitest";
 import { resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
-import { seedSession } from "@spider/db-core/roam/seed";
+import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import { applyBatch } from "@spider/db-core/roam/apply";
 import { validateBatch } from "@spider/db-core/roam/codec";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
@@ -117,6 +117,28 @@ it("launches from the delivered startup rows without sending project events", as
     expect(currentCursor(project, f.project)).toBeUndefined();
     expect(currentCursor(repo, f.repo)).toBeUndefined();
   });
+});
+
+it("does not send startup memory repairs to a box that lacks replay support", async () => {
+  const f = await contextRelocateFixture({ startupRows: true });
+  const { repo } = ensureNativeStoreLinks(f.hub.db, resolveProjectReadOnlyIn(f.hub.db, f.cwd, id), mac);
+  enableMemoryCapture(f.repo, repo);
+  // Seed the outbound repo ledger with a repaired winner. This test checks
+  // delivery negotiation, not how the hub constructed the repair.
+  f.repo.exec(`UPDATE roam_changes SET change_id='memory-replay-v1:' || change_id WHERE row_key='hub-memory';
+    UPDATE roam_versions SET change_id='memory-replay-v1:' || change_id WHERE row_key='hub-memory';`);
+  expect(f.repo.prepare("SELECT change_id FROM roam_versions WHERE row_key='hub-memory'").pluck().get())
+    .toMatch(/^memory-replay-v1:/);
+  f.hooks(async (input, run) => {
+    const reply = await run();
+    if (input.kind !== "authorize" || !isSuccess(reply)) return reply;
+    const { memoryReplayV1: _capability, ...value } = reply.value as Record<string, unknown>;
+    return { ok: true, value };
+  });
+  const moved = await f.relocate();
+  expect(moved).toMatchObject({ ok: false, refusal: { code: "destination-upgrade-required" } });
+  expect(f.calls.some(({ input }) => String(input.kind).startsWith("startup-rows"))).toBe(false);
+  expect(f.launches).toEqual([]);
 });
 
 it("delivers omitted history later without duplicating scoped changes", async () => {

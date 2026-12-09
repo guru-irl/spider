@@ -6,7 +6,6 @@ import * as cli from '../setup/cli.js';
 import { runHerdrCli } from '../setup/cli.js';
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync, chmodSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
@@ -60,7 +59,6 @@ describe('machines CLI', () => {
         listeners: async (_ms: number) => (_host: string, _port: number) => false,
         localHerdrVersion: async (_ms: number) => null,
         readRoamConfig: async () => null,
-        newestReleaseArchive: async () => null,
         readRecordedReleases: async () => null,
         macBuild: async () => null,
         localName: () => 'local.invalid',
@@ -82,7 +80,6 @@ function fixture(rows: unknown[] = []): MachineStatusPorts {
     listeners: async (_ms: number) => (_host: string, _port: number) => false,
     localHerdrVersion: async (_ms: number) => null,
     readRoamConfig: async () => null,
-    newestReleaseArchive: async () => null,
     readRecordedReleases: async () => null,
     macBuild: async () => null,
     localName: () => 'local.invalid', now: () => 10_000,
@@ -160,10 +157,26 @@ describe('machine status', () => {
     const p = fixture([row('one.invalid'), row('two.invalid')]);
     p.macBuild = async () => ({ sha: commit });
     p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${digest}/cli` }, { alias: 'two.invalid', cli: `/fixture/spider-releases/${older}/cli` }] });
-    p.newestReleaseArchive = async () => ({ sha256: digest });
     const reply = await collectMachineStatus(p);
     expect(reply.machines[0]?.release).toEqual({ id: 'ccccccc', label: 'ccccccccc', newest: null });
-    expect(reply.releases).toEqual([{ id: 'aaaaaaa', label: 'aaaaaaa', newest: true, count: 1 }, { id: 'bbbbbbb', label: 'bbbbbbb', newest: false, count: 1 }]);
+    expect(reply.releases).toEqual([{ id: 'aaaaaaa', label: 'aaaaaaa', newest: null, count: 1 }, { id: 'bbbbbbb', label: 'bbbbbbb', newest: null, count: 1 }]);
+  });
+
+  it('does not mark releases older without recorded build times', async () => {
+    const p = fixture([row('one.invalid'), row('two.invalid')]);
+    p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${digest}/cli` }, { alias: 'two.invalid', cli: `/fixture/spider-releases/${older}/cli` }] });
+    expect((await collectMachineStatus(p)).releases.map(r => r.newest)).toEqual([null, null]);
+  });
+
+  it('selects the newest recorded build among releases machines run', async () => {
+    const p = fixture([row('one.invalid'), row('two.invalid')]);
+    p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${digest}/cli` }, { alias: 'two.invalid', cli: `/fixture/spider-releases/${older}/cli` }] });
+    p.readRecordedReleases = async () => ({
+      [digest]: { commit, builtAt: '2026-01-02T00:00:00Z' },
+      [older]: { commit: 'd'.repeat(40), builtAt: '2026-01-01T00:00:00Z' },
+      ['e'.repeat(64)]: { commit: 'f'.repeat(40), builtAt: '2026-01-03T00:00:00Z' },
+    });
+    expect((await collectMachineStatus(p)).releases.map(r => [r.label, r.newest])).toEqual([['ccccccccc', true], ['ddddddddd', false]]);
   });
 
   it('includes the local Herdr version if available', async () => {
@@ -178,8 +191,7 @@ describe('machine status', () => {
       { alias: 'two.invalid', cli: `/fixture/spider-releases/${digest}/cli` },
       { alias: 'three.invalid', cli: `/fixture/spider-releases/${older}/cli` },
     ] });
-    p.newestReleaseArchive = async () => ({ sha256: digest });
-    p.readRecordedReleases = async () => ({ [digest]: commit });
+    p.readRecordedReleases = async () => ({ [digest]: { commit, builtAt: '2026-01-02T00:00:00Z' } });
     p.macBuild = async () => ({ sha: commit });
     const reply = await collectMachineStatus(p);
     expect(reply.machines[0]).toMatchObject({ name: 'local.invalid', local: true, release: { label: 'ccccccccc' } });
@@ -299,8 +311,35 @@ describe('local machine status ports', () => {
       calls.push({ file, args, timeout }); return 'tcp4 0 0 127.0.0.1.1234 *.* LISTEN\ntcp6 0 0 ::1.2345 *.* LISTEN\ntcp 0 0 0.0.0.0:3456 0.0.0.0:* LISTEN\ntcp 0 0 127.0.0.1:4567 0.0.0.0:* LISTEN\ntcp6 0 0 *.5678 *.* LISTEN\ntcp 0 0 127.0.0.1.6789 *.* ESTABLISHED\n';
     } });
     const listening = await p.listeners(1000);
-    expect([listening('localhost', 1234), listening('::1', 2345), listening('127.0.0.1', 4567), listening('::1', 5678), listening('127.0.0.1', 6789), listening('192.0.2.1', 1234)]).toEqual([true, true, true, true, false, false]);
+    expect([listening('localhost', 1234, 'any'), listening('::1', 2345, 'any'), listening('127.0.0.1', 4567, 'any'), listening('::1', 5678, 'any'), listening('127.0.0.1', 6789, 'any'), listening('192.0.2.1', 1234, 'any')]).toEqual([true, true, true, true, false, false]);
     expect(calls).toEqual([{ file: 'netstat', args: ['-an', '-p', 'tcp'], timeout: 1000 }]);
+  });
+
+  it('respects ssh address families for localhost listeners', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const ssh = join(root, 'ssh'); writeFileSync(ssh, 'fixture'); chmodSync(ssh, 0o755);
+    const configs: Record<string, string> = {
+      'v6.invalid': 'hostname localhost\nport 1201\naddressfamily any\n',
+      'v6only.invalid': 'hostname localhost\nport 1201\naddressfamily inet6\n',
+      'v4only.invalid': 'hostname localhost\nport 1201\naddressfamily inet\n',
+      'wild6.invalid': 'hostname localhost\nport 1202\naddressfamily inet6\n',
+      'wild4.invalid': 'hostname localhost\nport 1202\naddressfamily inet\n',
+      'wildany.invalid': 'hostname localhost\nport 1202\naddressfamily any\n',
+      'v4.invalid': 'hostname localhost\nport 1203\naddressfamily inet\n',
+      'v4no6.invalid': 'hostname localhost\nport 1203\naddressfamily inet6\n',
+      'wildv4.invalid': 'hostname localhost\nport 1204\naddressfamily inet\n',
+      'wildv4no6.invalid': 'hostname localhost\nport 1204\naddressfamily inet6\n',
+      'default.invalid': 'hostname localhost\nport 1201\n',
+      'explicit.invalid': 'hostname ::1\nport 1201\naddressfamily inet\n',
+    };
+    const p = factory()(root, { env: { PATH: root }, coreAvailable: async () => true, runFile: async (file, args) => {
+      if (file === 'hc' && args[0] === 'machine') return JSON.stringify({ machines: Object.keys(configs).map(name => row(name)) });
+      if (file === ssh) return configs[args[2]!]!;
+      if (file === 'netstat') return 'tcp6 0 0 ::1.1201 *.* LISTEN\ntcp6 0 0 *.1202 *.* LISTEN\ntcp4 0 0 127.0.0.1.1203 *.* LISTEN\ntcp4 0 0 *.1204 *.* LISTEN\n';
+      return '{}';
+    } });
+    expect((await collectMachineStatus(p)).machines.slice(1).map(m => m.tunnel)).toEqual(['up', 'up', 'down', 'up', 'down', 'up', 'up', 'down', 'up', 'down', 'up', 'down']);
   });
 
   it('treats a failed listener snapshot as unknown', async () => {
@@ -336,24 +375,12 @@ describe('local machine status ports', () => {
     expect(await p.macBuild()).toEqual({ sha: '123abcd' });
   });
 
-  it('reads the newest archive and process and the recorded releases without changing them', async () => {
+  it('reads recorded release commit and build time without changing them', async () => {
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-    const archives = join(root, 'roam', 'provision-source');
-    mkdirSync(join(archives, 'old'), { recursive: true }); mkdirSync(join(archives, 'new'), { recursive: true });
-    writeFileSync(join(archives, 'old', 'release.tgz'), 'old');
-    writeFileSync(join(archives, 'new', 'release.tgz'), 'new');
-    utimesSync(join(archives, 'old', 'release.tgz'), 10, 10); utimesSync(join(archives, 'new', 'release.tgz'), 20, 20);
-    mkdirSync(join(root, 'herdr', 'processes'), { recursive: true });
-    writeFileSync(join(root, 'herdr', 'processes', 'old.json'), JSON.stringify({ build: { sha: 'd'.repeat(40) } }));
-    writeFileSync(join(root, 'herdr', 'processes', 'new.json'), JSON.stringify({ build: { sha: '123abcd' } }));
-    utimesSync(join(root, 'herdr', 'processes', 'old.json'), 10, 10); utimesSync(join(root, 'herdr', 'processes', 'new.json'), 20, 20);
+    mkdirSync(join(root, 'roam'), { recursive: true });
     writeFileSync(join(root, 'roam', 'releases.json'), JSON.stringify({ version: 1, releases: { [digest]: { commit, builtAt: '2026-01-01T00:00:00Z', recordedAt: '2026-01-01T00:00:00Z' } } }));
-    const p = factory()(root, { coreAvailable: async () => true, runFile: async (_file: string, _args: readonly string[], _timeout: number) => '' });
-    expect(await p.newestReleaseArchive()).toEqual({ sha256: createHash('sha256').update('new').digest('hex') });
-    expect(await p.macBuild()).toEqual({ sha: '123abcd' });
-    expect(await p.readRecordedReleases()).toEqual({ [digest]: commit });
-    writeFileSync(join(archives, 'new', 'release.tgz'), 'changed');
-    expect(await p.newestReleaseArchive()).toEqual({ sha256: createHash('sha256').update('changed').digest('hex') });
+    const p = factory()(root, { coreAvailable: async () => true, runFile: async () => '' });
+    expect(await p.readRecordedReleases()).toEqual({ [digest]: { commit, builtAt: '2026-01-01T00:00:00Z' } });
   });
 });

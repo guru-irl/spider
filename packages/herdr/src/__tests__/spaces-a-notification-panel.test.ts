@@ -920,6 +920,14 @@ describe('Machines view', () => {
     h.timers.find((timer: any) => timer.ms === 10000 && !timer.cancelled)?.fn(h.cx); await h.drain();
     expect(byId(h.view.render(h.cx), 'machines-footer')).toBeUndefined();
   });
+  it('keeps release pills and groups plain when newest is unknown', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    const neutral = { ...reply, machines: reply.machines.map(row => ({ ...row, release: row.release && { ...row.release, newest: null } })), releases: reply.releases.map(release => ({ ...release, newest: null })) };
+    h.state.machineReply = async () => response(neutral);
+    await h.ready; show(h); await h.drain(); const tree = h.view.render(h.cx);
+    expect(byId(tree, 'machine-release-1')?.styles.border_color?.[0]).toBe('#58585b');
+    expect(text(byId(tree, 'machines-footer'))).toEqual(['aaa111111', ' 1 machine', ' · ', 'bbb2222', ' 1 machine']);
+  });
   it('shows unavailable with the command error on failure', async ({ onTestFinished }) => {
     const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
     h.state.machineReply = async () => ({ code: 1, stdout: '', stderr: 'core stopped' });

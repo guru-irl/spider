@@ -1222,7 +1222,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     return { config, configPath: resolve(path), packageRoot, journalRoot: join(config.globalRoot, 'herdr/setup') };
   };
   return {
-    machines: createMachineStatusPorts(globalRoot, { env }),
+    machines: createMachineStatusPorts(globalRoot, { env, hcBinary: async () => (await readRequest()).config.core.binary }),
     spacePorts,
     async roamPresentations() {
       const selected = await readRequest();

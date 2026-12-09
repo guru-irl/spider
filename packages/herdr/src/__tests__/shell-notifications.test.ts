@@ -183,12 +183,12 @@ function views(ownerLabels: Record<string, string> = {}, withIpc = false) {
     setFailed(value: boolean) { fail = value; }, setFeeds(value: SessionFeed[]) { snapshot = value; } };
 }
 
-it('renders the six square rail buttons and derives badges before the panel mounts', async () => {
+it('renders the seven square rail buttons and derives badges before the panel mounts', async () => {
   const s = views(), rail = s.load('spider-rail'); await s.drain();
   expect(s.sources).toEqual([{ id: 'spider-rail', reads: 1, closes: 0 }]);
   expect(s.requests.get('spider-rail')).toEqual({ ownerTerminals: ['planner', 'worker'], ownerPids: { planner: 100, worker: 101 } });
   const buttons = elements(rail.render()).filter(node => node.styles.role?.[0] === 'button');
-  expect(buttons.map(button => button.styles.id[0])).toEqual(['rail-files', 'rail-changes', 'rail-sessions', 'rail-all', 'rail-decisions', 'rail-status']);
+  expect(buttons.map(button => button.styles.id[0])).toEqual(['rail-files', 'rail-changes', 'rail-sessions', 'rail-machines', 'rail-all', 'rail-decisions', 'rail-status']);
   for (const button of buttons) {
     expect(button.styles).toMatchObject({ w: [44], h: [40], tab_index: [0] });
     expect(button.styles.rounded).toBeUndefined();

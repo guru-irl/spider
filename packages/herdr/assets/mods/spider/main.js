@@ -222,7 +222,7 @@ export default class SpiderPanel extends View {
     if (snapshot && snapshot.releases.length > 1) root.child(h_flex().id('machines-footer').flex_none().w_full().px(14).py(10).gap(0).border_t(1).border_color('#2c2c30').text_size(11).text_color(MACHINE_MUTED)
       .children(snapshot.releases.flatMap((release, i) => [
         ...(i ? [div().child(' · ')] : []), div().text_color(MACHINE_LABEL).child(release.label || release.id),
-        div().child(` ${release.count} machine${release.count === 1 ? '' : 's'}${release.newest ? '' : ' (older)'}`),
+        div().child(` ${release.count} machine${release.count === 1 ? '' : 's'}${release.newest === false ? ' (older)' : ''}`),
       ])));
     return root;
   }

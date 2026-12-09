@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
+import childProcess, { execFileSync } from 'node:child_process';
+import { createServer } from 'node:net';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { runHerdrCli } from '@spider/herdr/setup/cli';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
@@ -56,6 +60,34 @@ test('session and command-line lookup ignore a repository-selected core binary',
   expect(effectiveHerdrConfigPath(cwd)).toBe(file);
   const ports = createProductionHerdrCliPorts(root);
   try { expect((await ports.request()).config.core.binary).toBe(join(root, 'hc')); } finally { await ports.dispose(); }
+});
+
+test('machine status uses the globally selected core binary after socket preflight', async ({ onTestFinished }) => {
+  const file = join(globalRoot, 'herdr.json'); await writeFile(file, JSON.stringify(configAt()));
+  await global({ 'herdr.config': file });
+  const socket = join(root, 'core.sock');
+  const server = createServer(connection => connection.destroy());
+  onTestFinished(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(socket, resolve); });
+  const selected = join(root, 'hc');
+  const calls: string[] = [];
+  const spy = vi.spyOn(childProcess, 'execFile').mockImplementation(((binary: string, args: string[], _options: unknown, callback: (error: Error | null, output: string) => void) => {
+    calls.push(`${binary} ${args.join(' ')}`);
+    const child = new EventEmitter();
+    const output = binary === selected && args[0] === 'machine' ? '{"machines":[]}' : binary === selected && args[0] === 'server' ? '{"version":"1.2.3"}' : '';
+    Promise.resolve().then(() => { callback(null, output); child.emit('close'); });
+    return child;
+  }) as typeof childProcess.execFile);
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  const ports = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: globalRoot, HC_SOCKET: socket });
+  let output = '';
+  try {
+    expect(await runHerdrCli(['machines', '--json'], { ...ports, stdout: text => { output += text; } })).toBe(0);
+    expect(JSON.parse(output)).toMatchObject({ machines: [{ herdrVersion: '1.2.3' }], errors: [] });
+    expect(calls).toContain(`${selected} machine ls --json`);
+    expect(calls).toContain(`${selected} server status --json`);
+  } finally { await ports.dispose(); }
 });
 
 test('a repository-only Herdr path cannot replace the absent global installation', async () => {

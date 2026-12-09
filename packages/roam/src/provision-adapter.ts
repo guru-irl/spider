@@ -295,7 +295,7 @@ export function createHcProvisionAdapter(options: AdapterOptions): HcProvisionAd
     },
     async switchover(target: Peer, requestedOperationId: string) {
       if (requestedOperationId !== operationId) throw new HerdrError("invalid-operation", "Provisioning operation changed");
-      const switched = await action(target, "switchover") as { status: "applied" | "already" | "migration-pending" };
+      const switched = await action(target, "switchover") as { status: "applied" | "already" | "migration-pending"; launcherWarning?: boolean };
       const enrollment = options.enrollment;
       if (enrollment) {
         // The switch activates the release even when old broker drain is still

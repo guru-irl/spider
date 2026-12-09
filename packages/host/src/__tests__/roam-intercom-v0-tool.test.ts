@@ -23,6 +23,7 @@ import { SessionManager, type ExtensionToolContext, type ToolDefinition } from "
 import { openDbAt, openGlobal, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { V0_ASK_MAX_MS, type V0Code, type V0Delivery, type V0Prepare, type V0Text } from "../../../intercom/src/roam-v0.js";
 import * as admissionModule from "../roam/admission.js";
+import * as activationModule from "../roam/move-activation.js";
 import * as route from "@spider/roam/relocate/intercom-relay-route";
 import * as legacy from "@spider/roam/relocate/intercom";
 import spiderExtension from "../extension.js";
@@ -576,33 +577,38 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   }
 });
 
-it("a real extension activation failure releases the lock and leaves a homeless session usable", async () => {
-  const admissionModule = await import("../roam/admission.js");
-  const activationModule = await import("../roam/move-activation.js");
-  const { default: spiderExtension } = await import("../extension.js");
+it("a real extension activation failure retains ownership until shutdown and leaves a homeless session usable", async ({ onTestFinished }) => {
   const root = mkdtempSync(join(testTmpDir(), "activation-failure-")), previous = paths.globalRoot;
-  try {
-    paths.globalRoot = root; mkdirSync(join(root, "roam"), { mode: 0o700 });
-    writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: hubMachineId }), { mode: 0o600 });
-    writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: hubMachineId,
-      hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture" }), { mode: 0o600 });
-    const warnings: string[] = [], releases: string[] = [], seen = new Set<string>();
-    const ports: import("../roam/admission.js").AdmissionPorts & { setContext(ctx: any): void } = { expectedEpoch: null, setContext() {}, lockUntracked: () => true,
-      async localMachine() { return hubMachineId; }, knownParticipant: () => false,
-      warnOnce(id, reason) { if (!seen.has(id)) { seen.add(id); warnings.push(reason); } },
-      async load() { return { home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }; },
-      async lock() { return async () => { releases.push("released"); }; } };
-    vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue(ports);
-    const activation = vi.spyOn(activationModule, "createMoveActivation").mockRejectedValue(new Error("activation-failed"));
-    const host = createHostSessionFixture({ cwd: root, sessionId: "homeless", sessionFile: join(root, "session.jsonl") });
-    spiderExtension(host.pi as never, hostUnitPorts);
-    const start = host.hooks.get("session_start")![0], input = host.hooks.get("input")![0];
-    await start({ reason: "startup" }, host.ctx);
-    expect(activation).toHaveBeenCalledOnce(); expect(releases).toEqual(["released"]);
-    expect(await input({ text: "continue" }, host.ctx)).toBeUndefined();
-    expect(warnings).toHaveLength(1); expect(warnings[0]).toMatch(/move setup failed/i);
-    await start({ reason: "reload" }, host.ctx); expect(warnings).toHaveLength(1);
-  } finally { paths.globalRoot = previous; vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); }
+  let stop: (() => Promise<void>) | undefined;
+  onTestFinished(async () => {
+    try { await stop?.(); }
+    finally { paths.globalRoot = previous; vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); }
+  });
+  paths.globalRoot = root; mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: hubMachineId }), { mode: 0o600 });
+  writeFileSync(join(root, "roam", "config.json"), JSON.stringify({ enabled: true, role: "hub", machineId: hubMachineId,
+    hubMachineId, peers: [], discoveryRoots: [], coreUnit: "fixture" }), { mode: 0o600 });
+  const warnings: string[] = [], releases: string[] = [], seen = new Set<string>();
+  const ports: import("../roam/admission.js").AdmissionPorts & { setContext(ctx: any): void } = { expectedEpoch: null, setContext() {}, lockUntracked: () => true,
+    async localMachine() { return hubMachineId; }, knownParticipant: () => false,
+    warnOnce(id, reason) { if (!seen.has(id)) { seen.add(id); warnings.push(reason); } },
+    async load() { return { home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }; },
+    async lock() { return async () => { releases.push("released"); }; } };
+  vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue(ports);
+  const activation = vi.spyOn(activationModule, "createMoveActivation").mockRejectedValue(new Error("activation-failed"));
+  const host = createHostSessionFixture({ cwd: root, sessionId: "homeless", sessionFile: join(root, "session.jsonl") });
+  spiderExtension(host.pi as never, hostUnitPorts);
+  const start = host.hooks.get("session_start")![0], input = host.hooks.get("input")![0];
+  stop = async () => {
+    stop = undefined;
+    for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
+  };
+  await start({ reason: "startup" }, host.ctx);
+  expect(activation).toHaveBeenCalledOnce(); expect(releases).toEqual([]);
+  expect(await input({ text: "continue" }, host.ctx)).toBeUndefined();
+  expect(warnings).toHaveLength(1); expect(warnings[0]).toMatch(/move setup failed/i);
+  await stop();
+  expect(releases).toEqual(["released"]);
 });
 
 it.each([

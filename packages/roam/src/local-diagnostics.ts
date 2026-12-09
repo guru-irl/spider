@@ -32,6 +32,7 @@ import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { loadConfig } from "./config";
 import { DEFAULT_LIMITS, disabledIntercom, type Diagnostic, type RoamConfig } from "./contracts";
 import { LEGACY_MOVE_UPGRADE_ADVICE, doctorLocal, inspectStore, localCaptureRequired, readStatus, type DiagnosticMachine, type DiagnosticPorts, type DiagnosticStore, type LoadedConsumer, type PeerObservation, type RoamStatus, type UsageWorker } from "./diagnostics";
+import { boxPiLauncherDiagnostics } from "./box-pi-launcher";
 import { listStoreKeys, readStoreDiscoveryFacts, StoreInventoryError, storeInventoryDiagnostic } from "./store-inventory";
 import { createDiagnosticSnapshotReader, openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { readPendingMoves } from "./pending-moves";
@@ -700,6 +701,7 @@ const cutoverAdvice: Record<CutoverCause, string> = {
 /** Inspect registered local stores without modifying them. */
 export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; currentCore?: () => Promise<string | null>; inspectIntercomDoctor?: boolean;
   inspectCutover?: boolean;
+  loginShell?: boolean;
   publicV0?: true;
   hubService?: () => Promise<HubServiceObservation>;
   hubLaunchd?: Pick<LaunchdPorts, "plistDir" | "serviceHome">;
@@ -739,6 +741,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
   }
   if (config.role === "hub") inventory.push(...localHubServiceDiagnostics(root, input.hubLaunchd), ...localPendingMoveDiagnostics(root));
   if (config.role === "box") {
+    inventory.push(...boxPiLauncherDiagnostics(undefined, undefined, input.loginShell));
     if (config.enabled && (input.supervisorAutostart || process.platform === "linux")) {
       let autostart: SupervisorAutostart = "unknown";
       try { autostart = await (input.supervisorAutostart ?? inspectSupervisorAutostart)(); } catch { /* An unavailable observation is not proof. */ }

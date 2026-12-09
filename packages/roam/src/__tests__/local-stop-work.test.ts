@@ -259,6 +259,41 @@ it("a foreign receipt does not clear an owned job", async () => {
   ]));
 });
 
+it.each(["missing", "offline", "owner offline", "live", "unknown machine", "local"] as const)("checks a %s job at Stop", async mode => {
+  const f = fixture();
+  const { job, save } = await herdrJob(f, id, `job-${mode.replace(/ /g, "-")}`);
+  job.machine = (mode === "unknown machine" ? "unconfigured" : mode === "local" ? "here" : "mac") as JournalJob["machine"];
+  if (mode === "local") f.options.config.peers = [{machineId: machine, alias: "here", node: "/node", pi: "/pi", cli: "/cli", core: "/core", globalRoot: "/state"}];
+  await save();
+  const address = job.phase.kind === "running" ? job.phase.address : (() => { throw new Error("expected running job"); })();
+  const terminal: TerminalSummary = { address, state: "live", status: null, parent: null, exitCode: null, reason: null, signal: null, finishedAt: null, labels: {
+    [HERDR_LABELS.kind]: "exec", [HERDR_LABELS.session]: id, [HERDR_LABELS.job]: job.id,
+    [HERDR_LABELS.machine]: job.machine, [HERDR_LABELS.ownerCore]: "core", [HERDR_LABELS.ownerTerminal]: "owner",
+  } };
+  const { client } = mockJobReads(job, () => evidence(job), mode === "live" ? terminal : undefined);
+  if (mode === "owner offline") vi.spyOn(client, "identity").mockRejectedValue(new HerdrError("core-unavailable", "owner core disconnected"));
+  else if (mode === "offline") vi.spyOn(client, "get").mockRejectedValue(new HerdrError("unreachable", "remote link disconnected"));
+  else if (mode !== "live") vi.spyOn(client, "fileRead").mockRejectedValue(new HerdrError("not_found", "remote receipt missing"));
+  const result = await (await stopWork(f.options)).inspect(id);
+  if (mode === "missing" || mode === "offline" || mode === "owner offline") expect(result.blockers).toEqual([]);
+  else expect(result.blockers).toContainEqual({ kind: "job", id: job.id, cancelFromOwner: true });
+});
+
+it("does not discard a conflicting collected receipt when a remote link is down", async () => {
+  const f = fixture();
+  const { job, save } = await herdrJob(f, id, "remote-conflict");
+  job.machine = "mac" as JournalJob["machine"];
+  if (job.phase.kind !== "running") throw new Error("Expected running job");
+  job.phase = { kind: "finished", address: job.phase.address, result: { exitCode: 7, reason: "exited", signal: null, finishedAt: 100 } };
+  job.output = { complete: true, summary: "" };
+  await save();
+  mkdirSync(job.localDirectory, { recursive: true });
+  writeFileSync(join(job.localDirectory, "receipt.json"), evidence(job).receipt);
+  const { client } = mockJobReads(job, () => evidence(job));
+  vi.spyOn(client, "get").mockRejectedValue(new HerdrError("unreachable", "remote link disconnected"));
+  expect((await (await stopWork(f.options)).inspect(id)).blockers).toEqual([{ kind: "job", id: job.id, cancelFromOwner: false }]);
+});
+
 it("keeps a job pending when its receipt digest disagrees", async () => {
   const f = fixture();
   const { job } = await herdrJob(f, id, "digest-conflict");

@@ -45,7 +45,7 @@ function stopFixture() {
  const owner={identity:{pid:42,startIdentity:"pi-42"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null};
  const signals:number[]=[];
  const events:string[]=[];
- const io:LocalIO={inspect:async()=>reclaimed?null:owner,probe:async()=>{probes++;return exits?{kind:"absent"}:{kind:"live",startIdentity:"pi-42",pi:true};},claimFree:async()=>{reclaimed=true;events.push("lock-free");},signal:async pid=>{signals.push(pid);events.push("signal");},shutdown:async()=>{events.push("shutdown");return { delivered: false };},pause:async()=>{events.push("wait");now+=10;if(now>=20)exits=true;},terminals:async()=>exits?[]:[{terminal:"t",state:"live",pid:42,owned:true}],tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async()=>({terminal:"t"})};
+ const io:LocalIO={inspect:async()=>reclaimed?null:owner,bootId:async()=>owner.bootId,probe:async()=>{probes++;return exits?{kind:"absent"}:{kind:"live",startIdentity:"pi-42",pi:true};},claimFree:async()=>{reclaimed=true;events.push("lock-free");},signal:async pid=>{signals.push(pid);events.push("signal");},shutdown:async()=>{events.push("shutdown");return { delivered: false };},pause:async()=>{events.push("wait");now+=10;if(now>=20)exits=true;},terminals:async()=>exits?[]:[{terminal:"t",state:"live",pid:42,owned:true}],tree:async()=>({descendants:[],groups:[]}),groupBlockers:async()=>[],writerBlockers:async()=>[],launch:async()=>({terminal:"t"})};
  return {io,signals,events,clock:{now:()=>now,later:()=>()=>{}},owner,get probes(){return probes;}};
 }
 const fixtures: {close():void}[]=[];
@@ -832,11 +832,33 @@ describe("v0 transfer stop boundary",()=>{
   expect(result).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 44 (bash)"), nextStep: "Close these, then rerun relocate."}});
   expect(f.signals).toEqual([42]);
  });
- it("refuses to signal an ordinary pi even when it owns the session ID lock", async () => {
+ it.each([false,true])("stops an admitted Pi with no matching terminal only if its birth matches (reused=%s)", async reused => {
   const f = stopFixture();
   f.io.terminals = async () => [];
-  expect(await stopLocalSession(id, null, f.io, f.clock, 30)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 42 (pi)")}});
-  expect(f.signals).toEqual([]);
+  if (reused) f.io.probe = async () => ({kind:"live",startIdentity:"different-birth",pi:true});
+  const result = await stopLocalSession(id,null,f.io,f.clock,30);
+  if (reused) expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+  else expect(result).toEqual({ok:true,value:undefined});
+  expect(f.signals).toEqual(reused ? [] : [42]);
+ });
+ it.each(["tool", "Pi", "unverified ancestry", "reused PID"] as const)("a move escalates only for a verified surviving tool: %s", async kind => {
+  const f = stopFixture();
+  const child = {pid:43,startIdentity:"tool-43",command:kind === "Pi" ? "pi" : "node",
+   ...(kind === "unverified ancestry" ? {ancestryVerified:false as const} : {})};
+  const probe = f.io.probe, signals: Array<[number,string]> = [];
+  let childLive = true;
+  f.io.tree = async () => ({descendants:[child],groups:[]});
+  f.io.probe = async pid => pid !== child.pid ? probe(pid) : childLive ? {kind:"live",pi:kind === "Pi",
+   startIdentity:kind === "reused PID" && f.clock.now() >= 20 ? "replacement" : child.startIdentity} : {kind:"absent"};
+  f.io.signal = async (pid, signal) => {
+   signals.push([pid,signal]);
+   if (pid === child.pid && signal === "SIGKILL") childLive = false;
+  };
+  const moving = {sessionId:id,machineId:hub,epoch:2,state:"moving" as const,destination:box,moveId:"v0-test" as RelocateId,updatedAt:1};
+  const result = await stopLocalSession(id,moving,f.io,f.clock,50);
+  if (kind === "tool" || kind === "reused PID") expect(result).toEqual({ok:true,value:undefined});
+  else expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+  expect(signals.filter(([, signal]) => signal === "SIGKILL")).toEqual(kind === "tool" ? [[43,"SIGKILL"]] : []);
  });
  it("stops a blocked Spider launch that never acquired the ID lock", async () => {
   const f = stopFixture();

@@ -12,7 +12,7 @@ export interface SessionProcess {
   ancestryVerified?: false;
 }
 export interface SessionProcessTree { descendants: readonly SessionProcess[]; groups: readonly number[] }
-export interface StopTreeCheck { verifyAncestry: true; targetPid?: number }
+export interface StopTreeCheck { verifyAncestry: true; targetPid?: number; allowSelf?: true }
 interface ProcessRow { pid: number; parent: number; group: number; uid: number; command: string }
 const execute = promisify(execFile);
 const runOptions = { encoding: "utf8" as const, timeout: 3000, maxBuffer: 4 * 1024 * 1024, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } };
@@ -50,7 +50,8 @@ export async function localProcessTree(pid: number, stop?: StopTreeCheck): Promi
   while (remaining.length) for (const child of byParent.get(remaining.pop()!) ?? []) {
     if (seen.has(child.pid)) continue;
     seen.add(child.pid);
-    if (child.uid !== process.getuid?.() || child.pid === process.pid) throw new Error("Local process tree is not owned by this user");
+    if (child.uid !== process.getuid?.() || child.pid === process.pid && !(stop?.allowSelf && stop.targetPid === process.pid))
+      throw new Error("Local process tree is not owned by this user");
     ancestry?.set(child.pid, child);
     if (stop?.targetPid === undefined || child.pid === stop.targetPid) {
       const startIdentity = processStartIdentity(child.pid);

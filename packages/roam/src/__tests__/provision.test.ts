@@ -242,6 +242,14 @@ it("legacy pair refusal rechecks state after consent before publishing an identi
   expect(f.events).not.toContain("release");
 });
 
+it("reports a launcher write failure without failing the switched upgrade", async () => {
+  const f = fixture(); f.state.verified = true;
+  const switchRelease = f.ports.transfer.switchover;
+  f.ports.transfer.switchover = async (peer, id) => ({ ...await switchRelease(peer, id), launcherWarning: true });
+  expect(await provision!(f.request("launcher-warning", false, [], []), f.ports)).toMatchObject({ code: 0, reason: "installed" });
+  expect(f.diagnostics.flat()).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/launcher.*doctor/i) }));
+});
+
 it("clean provisioning installs without attempting to re-arm a pair service", async () => {
   const f = fixture(); f.state.verified = true;
   const outcome = await provision!(f.request("clean-no-pair-repair", false, [], []), f.ports);
@@ -613,6 +621,26 @@ it.each([false, true])("installs with blocked verification without touching a su
   expect(f.journal.read(request.operation.id).at(-1)).toMatchObject({ action: "done", result: outcome });
   expect(readFileSync(unit, "utf8")).toBe("existing legacy unit");
   expect(f.state.supervisorEnabled).toBe(true);
+  expect(f.systemctl).toEqual([]);
+});
+
+it.each([
+  { scenario: "idle broker and enabled hub", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", hubEnabled: true, ready: true },
+  { scenario: "idle broker and disabled hub", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", hubEnabled: false, ready: true },
+  { scenario: "pending legacy asks", legacy: "legacy-pending-asks", federation: "intercom-broker-unavailable", hubEnabled: true, ready: false },
+  { scenario: "unsafe broker socket", legacy: "intercom-socket-unsafe", federation: "intercom-socket-unsafe", hubEnabled: true, ready: false },
+  { scenario: "incompatible broker", legacy: "intercom-broker-not-spider", federation: "intercom-broker-not-spider", hubEnabled: true, ready: false },
+])("provisions with $scenario without changing supervisor ownership", async ({ legacy, federation, hubEnabled, ready }) => {
+  const f = fixture(); f.write(f.source, "settings.json", "{}");
+  f.state.hubEnabled = hubEnabled; f.state.boxEnabled = true; f.state.verified = true;
+  const verify = f.ports.verifyPeer;
+  f.ports.verifyPeer = async () => {
+    const verified = await verify();
+    return { ...verified, legacyDrained: false, federation: false, intercomEvidence: { ...verified.intercomEvidence, legacy, federation } };
+  };
+  const outcome = await provision!(f.request("offline-broker-upgrade"), f.ports);
+  expect(outcome).toMatchObject({ code: 0, reason: ready ? "installed" : "installed-hosting-disabled", value: { hostingReady: ready } });
+  expect(f.state.boxEnabled).toBe(ready && hubEnabled);
   expect(f.systemctl).toEqual([]);
 });
 

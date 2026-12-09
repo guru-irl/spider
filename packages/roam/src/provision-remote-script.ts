@@ -12,6 +12,7 @@ import configSource from "./config.ts?raw";
 import machineIdSource from "./machine-id.ts?raw";
 import intercomReadinessSource from "./intercom-readiness.ts?raw";
 import lookSource from "./look-values.ts?raw";
+import boxPiLauncherSource from "./box-pi-launcher.ts?raw";
 import { lookRefusals } from "./look-values";
 import { DEFAULT_INTERCOM_LIMITS, DEFAULT_LIMITS } from "./contracts";
 import { MAX_PERMISSION_TIGHTENINGS } from "./provision-permissions";
@@ -101,7 +102,8 @@ export const isProvisionFailureDiagnostic = (reason: string): boolean =>
 
 const sqliteGuardMarkerPrefix = SQLITE_SHIM_GUARD_MARKER.replace(/[0-9]+$/, "");
 
-const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + "\n" + lookSource + String.raw`
+const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + "\n" + lookSource + "\n" +
+  boxPiLauncherSource.replace('import { atomicWrite } from "./selected-files";', "") + String.raw`
 import { readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -1149,6 +1151,7 @@ async function run(): Promise<unknown> {
     const result = await switchover.applyIntercomSwitchover({ operationId, release, settingsFiles: [join(agentDir, "settings.json")],
       journalFile: join(roam, "switchover-" + operationId + ".json"),
       legacyRoots: [join(agentDir, "npm", "node_modules", "pi-intercom"), join(agentDir, "node_modules", "pi-intercom")] }, ports);
+    installBoxPiLauncher(home, { agentDir, globalRoot, pi: join(npmPrefix, "bin", "pi") });
     return { status: result.status };
   }
   bad("unknown-provision-action");

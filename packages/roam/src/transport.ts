@@ -302,6 +302,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       if (Buffer.byteLength(JSON.stringify({ ...request, coreId: '' })) > 300_000) throw new HerdrError('invalid-bootstrap-request', 'Invalid bootstrap probe request');
       const result = await bracket({ kind: 'bootstrap', peer: target }, undefined, timeoutMs, async (signal, remainingMs, core) => {
         if (expectedCore && !sameCore(core, expectedCore)) throw coreChanged();
+        const expiresAt = performance.now() + remainingMs;
         const stdin = Buffer.from(JSON.stringify({ ...request, coreId: core.remote }));
         if (stdin.length > 300_000) throw new HerdrError('invalid-bootstrap-request', 'Invalid bootstrap probe request');
         const bytes = await client.exec(target.alias, [target.node, '-e', BOOTSTRAP_SCRIPT],
@@ -309,16 +310,25 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         const inventory = parseBootstrapInventory(bytes, target, checks.length, coreUnit);
         if (legacyHome === undefined) return inventory;
         const pairInput = Buffer.from(JSON.stringify({ home: legacyHome, globalRoot: target.globalRoot }));
-        let pairBytes: Buffer;
-        try { pairBytes = await client.exec(target.alias, [target.node, '--input-type=module-typescript', '-e', BOOTSTRAP_LEGACY_PAIR_SCRIPT],
-          { timeoutMs: remainingMs, maxBytes: Math.min(maxBytes, 8192), stdin: pairInput, signal }); }
-        catch (error) {
-          if (signal.aborted || error instanceof HerdrError && ['cli-aborted', 'cli-timeout', 'core-changed', 'core-unavailable',
-            'machine-not-found', 'machine-ambiguous', 'peer-invalidated'].includes(error.code)) throw error;
-          return { ...inventory, legacyPairs: 'legacy-upgrade-unverified' as const };
+        const probePairs = async (timeoutMs: number): Promise<LegacyPairStatus> => {
+          try {
+            const pairBytes = await client.exec(target.alias, [target.node, '--input-type=module-typescript', '-e', BOOTSTRAP_LEGACY_PAIR_SCRIPT],
+              { timeoutMs, maxBytes: Math.min(maxBytes, 8192), stdin: pairInput, signal });
+            return parseLegacyPairReply(pairBytes);
+          } catch (error) {
+            if (signal.aborted || error instanceof HerdrError && ['cli-aborted', 'cli-timeout', 'core-changed', 'core-unavailable',
+              'machine-not-found', 'machine-ambiguous', 'peer-invalidated'].includes(error.code)) throw error;
+            return 'legacy-upgrade-unverified';
+          }
+        };
+        let legacyPairs = await probePairs(remainingMs);
+        if (legacyPairs === 'legacy-upgrade-unverified-journal-changed-during-probe' && !signal.aborted && performance.now() < expiresAt) {
+          const beforeRetry = await observe(target.alias, signal);
+          if (!sameCore(core, beforeRetry.core)) throw coreChanged();
+          const retryMs = Math.floor(expiresAt - performance.now());
+          // Discard the stale proof. Only the fresh probe can clear the refusal.
+          if (retryMs > 0 && !signal.aborted) legacyPairs = await probePairs(retryMs);
         }
-        let legacyPairs: LegacyPairStatus;
-        try { legacyPairs = parseLegacyPairReply(pairBytes); } catch { legacyPairs = 'legacy-upgrade-unverified'; }
         return { ...inventory, legacyPairs };
       })
         .catch(error => { throw sanitizeBootstrapError(error); });

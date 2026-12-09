@@ -14,6 +14,7 @@ import { corePinDiagnostics, corePinDiagnosticText } from "./core-pin-diagnostic
 import { inspectSupervisorCorePin } from "./enrollment";
 import { HOSTING_WARNING_CODE } from "./hosting-warning";
 import { peerEnabledDiagnostics } from "./peer-enabled";
+import { boxPiLauncherDiagnostics } from "./box-pi-launcher";
 import { readMoveBindingDiagnostics } from "./move-diagnostics";
 import { isMoveSetupDiagnostic } from "./setup-diagnostics";
 import { controlRefusal, controlText, sourceCleanupStatusText, parseProvisionOptions, parsePublicControl, parseSessionAction, resolveControlMachine, safeControlOutcome, type ControlOutcomeScope } from "./commands";
@@ -825,6 +826,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
           rows.push(...localHostingWarningDiagnostics(root), ...localMoveSetupDiagnostics(root), ...await localPublicationDiagnostics(root));
           if (config?.role === "hub") rows.push(...localHubServiceDiagnostics(root, options?.v0?.lifecycle?.launchd), ...localPendingMoveDiagnostics(root));
           if (config?.role === "box") {
+            rows.push(...boxPiLauncherDiagnostics());
             rows.push(...corePinDiagnostics(inspectSupervisorCorePin(root, process.env), config.machineId));
             rows.push({ severity: "info", reason: `Recorded core unit ${config.coreUnit ?? "unavailable"} (diagnostic only).`, repairCommand: null });
           }
@@ -854,7 +856,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         report = await remoteDoctor(createTransport({ binary: herdr.core.binary, env: process.env, enrolled: config.peers }), peer, config);
         report = { ...report, consumers: report.enabled ? report.consumers : [], diagnostics: [
           ...report.diagnostics.filter(row => !row.reason.startsWith("legacy-upgrade-") && (report.enabled ||
-            row.reason.startsWith("core-pin-") || row.reason.startsWith("store-") || isPendingLaunchDiagnostic(row) ||
+            row.reason.startsWith("core-pin-") || row.reason.startsWith("pi-launcher-") || row.reason.startsWith("store-") || isPendingLaunchDiagnostic(row) ||
             isMoveSetupDiagnostic(row) || row.severity === "info" || row.severity === "warning" && row.code === HOSTING_WARNING_CODE)),
           ...(report.enabled !== config.enabled ? [{ reason: `peer-enabled-mismatch:${peer.machineId}`, severity: "warning" as const,
             repairCommand: config.enabled ? "spider roam enable" : "spider roam disable" }] : []),

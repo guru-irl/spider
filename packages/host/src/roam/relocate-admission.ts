@@ -1,7 +1,7 @@
 import type { Db } from "@spider/db-core";
 import type { HomeAdmission, HomeStore, RunningHome, SessionId, V0Refusal } from "@spider/roam/relocate/types";
 import { resolve, join } from "node:path";
-import { openDbReadOnlyAt, openGlobalReadOnly, paths } from "@spider/db-core";
+import { openDbReadOnly, openGlobalReadOnly, paths } from "@spider/db-core";
 import { clearAwayHomeFence, readAwayHomeFence, type AwayHomeFence } from "@spider/roam/relocate/away-home";
 import type { createLocalSessionMachinePorts } from "@spider/roam/relocate/local";
 import { createHomeStore } from "@spider/roam/relocate/home";
@@ -18,14 +18,28 @@ function isAuthoritativeHub(db: Db, config: RoamConfig): boolean {
   return config.role === "hub" && config.machineId === config.hubMachineId && hasLocalDbIdentity(db, config);
 }
 
-export type LocalHomeAdmission = HomeAdmission | { kind: "virgin-local" } | { kind: "legacy-record-unconverted" };
+export const HOME_LOOKUP_BUSY_TIMEOUT_MS = 100;
+type UnavailableHome = Extract<HomeAdmission, { kind: "unavailable" }> & { retryable?: true; fenceUnreadable?: true };
+export type LocalHomeAdmission = Exclude<HomeAdmission, { kind: "unavailable" }> | UnavailableHome
+  | { kind: "virgin-local" } | { kind: "legacy-record-unconverted" };
+
+function unavailableHome(error: unknown): UnavailableHome {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  return typeof code === "string" && /^SQLITE_(BUSY|LOCKED)(_|$)/.test(code)
+    ? { kind: "unavailable", retryable: true } : { kind: "unavailable" };
+}
 
 export async function loadRelocateAdmission(sessionId: SessionId, root: string): Promise<LocalHomeAdmission> {
-  let db: Db | undefined, fence: AwayHomeFence | null = null;
-  const unavailable = (): HomeAdmission => fence ? { kind: "unavailable", awayMachine: fence.machineId } : { kind: "unavailable" };
+  let fence: AwayHomeFence | null;
+  try { fence = await readAwayHomeFence(root, sessionId); }
+  catch { return { kind: "unavailable", fenceUnreadable: true }; }
+  let db: Db | undefined;
+  const unavailable = (error?: unknown): UnavailableHome => fence
+    ? { kind: "unavailable", awayMachine: fence.machineId } : unavailableHome(error);
   try {
-    fence = await readAwayHomeFence(root, sessionId);
-    db=root===paths.globalRoot ? openGlobalReadOnly() : openDbReadOnlyAt(join(root,"spider.db"));
+    // Let the host retry contention without blocking Pi's prompt deadline inside SQLite.
+    const options = { busyTimeoutMs: HOME_LOOKUP_BUSY_TIMEOUT_MS };
+    db = root === paths.globalRoot ? openGlobalReadOnly(options) : openDbReadOnly(join(root, "spider.db"), options);
     if (fence) {
       if (!db) return unavailable();
       const config = readLocalIdentity(root);
@@ -54,8 +68,8 @@ export async function loadRelocateAdmission(sessionId: SessionId, root: string):
         return { kind: "virgin-local" };
     }
     return result;
-  }catch{return unavailable();}
-  finally{db?.close();}
+  } catch (error) { return unavailable(error); }
+  finally { db?.close(); }
 }
 
 export class RelocateLaunchRefused extends Error {
@@ -77,7 +91,7 @@ export async function prepareRelocateAdmission(home: RunningHome, file: string, 
 
 /** A failed lookup is never evidence that a session is ordinary legacy work. */
 export async function readRelocateAdmission(sessionId: SessionId, db: Db, homes: HomeStore | (() => HomeStore),
-  knownManaged: (sessionId: SessionId) => boolean): Promise<HomeAdmission> {
+  knownManaged: (sessionId: SessionId) => boolean): Promise<Exclude<HomeAdmission, { kind: "unavailable" }> | UnavailableHome> {
   try {
     // A pre-v0 store has no state column. Its rows remain legacy.
     const row = db.prepare("SELECT * FROM session_homes WHERE session_id=?").get(sessionId) as { state?: unknown } | undefined;
@@ -85,5 +99,5 @@ export async function readRelocateAdmission(sessionId: SessionId, db: Db, homes:
     if (row.state == null) return knownManaged(sessionId) ? { kind: "managed", home: null } : { kind: "unmanaged" };
     const store = typeof homes === "function" ? homes() : homes;
     return { kind: "managed", home: await store.read(sessionId) };
-  } catch { return { kind: "unavailable" }; }
+  } catch (error) { return unavailableHome(error); }
 }

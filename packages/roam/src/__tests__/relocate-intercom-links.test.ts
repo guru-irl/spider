@@ -104,10 +104,54 @@ it("keeps healthy links up with one unreachable box and an unknown core", async 
   } finally { await f.service.stop(); }
 });
 
+it("reopens a link to a box that lists a previously safe neighbour that is now unreachable", async () => {
+  const f = fixture([a, b, c]);
+  const pin = f.linkPorts.pin;
+  let offline = false;
+  f.linkPorts.pin = async (peer, signal) => {
+    if (offline && peer.machineId === b.machineId) throw new Error("offline");
+    return pin(peer, signal);
+  };
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  try {
+    await f.service.refresh();
+    const first = f.service.currentLink(a.machineId);
+    expect(first).not.toBeNull();
+    offline = true;
+    f.polls.get(b.machineId)!("unreachable");
+    f.polls.get(a.machineId)!("unreachable");
+    await vi.advanceTimersByTimeAsync(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(b.machineId)).toBeNull();
+    const reopened = f.service.currentLink(a.machineId);
+    expect(reopened).not.toBeNull();
+    expect(reopened!.generation).not.toBe(first!.generation);
+    expect(f.observations.filter(row => (row as { id: string }).id === a.machineId).at(-1))
+      .toMatchObject({ state: "up", topologyRefusal: null, warnings: [{ code: "box-route-to-box", coreId: "core-beta" }] });
+  } finally { await f.service.stop(); }
+});
+
 it("refuses only boxes whose pins share a core ID", async () => {
   const f = fixture([a, b, c]);
   f.actualCores.set(c.machineId, "core-beta");
   try {
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    expect(f.service.currentLink(b.machineId)).toBeNull();
+    expect(f.service.currentLink(c.machineId)).toBeNull();
+  } finally { await f.service.stop(); }
+});
+
+it("refuses active links when their pins become duplicate cores", async () => {
+  const f = fixture([a, b, c]);
+  try {
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    expect(f.service.currentLink(b.machineId)).not.toBeNull();
+    expect(f.service.currentLink(c.machineId)).not.toBeNull();
+    f.actualCores.set(c.machineId, "core-beta");
+    f.polls.get(c.machineId)!("unreachable");
+    await vi.advanceTimersByTimeAsync(5000);
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).not.toBeNull();
     expect(f.service.currentLink(b.machineId)).toBeNull();

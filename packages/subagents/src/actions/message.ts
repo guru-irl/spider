@@ -4,6 +4,7 @@ import { sendIntercom } from "../intercom";
 import { getChild } from "../coordinators";
 import { isLocalRun } from "../roam-origin";
 import type { SteerAck } from "../rpc-child";
+import { isSlashCommand } from "../steer-text";
 
 interface TargetRun { id: string; name: string | null; agent: string; status: string; session_id: string; child_mode: string; intercom_session: string | null; }
 function childTarget(db: Db | undefined, target: string, sessionId: string): TargetRun[] {
@@ -64,7 +65,7 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
     if (blocked) return refuse(blocked);
     if (!text.trim()) return refuse("Steer text must not be blank.");
     if (Buffer.byteLength(text, "utf8") > MAX_STEER_BYTES) return refuse("Steer text exceeds 16 KiB.");
-    if (text.trimStart().startsWith("/")) {
+    if (isSlashCommand(text)) {
       recordSteer(db, run, text, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL });
       return refuse(SLASH_REFUSAL);
     }
@@ -133,7 +134,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
         const blocked = runSteerBlock(eventDb, run);
         if (blocked) return refuse(blocked);
         if (run.status === "waiting") return refuse(`Subagent ${run.id} is waiting for a reply from its owning session ${run.session_id}.`);
-        if (args.message.trimStart().startsWith("/")) {
+        if (isSlashCommand(args.message)) {
           recordSteer(eventDb, run, args.message, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL });
           return refuse(SLASH_REFUSAL);
         }

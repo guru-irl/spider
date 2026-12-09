@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import type { RpcWaitEdge } from "./run-store";
 import { messageText, parseEscalationLines } from "./escalation-lines";
 import { bindEventSink, newEventGateState, reportEvent, unbindEventSink, type EventSink } from "./rpc-event-gate";
+import { isSlashCommand, literalSteer } from "./steer-text";
 export { MAX_BUFFERED_BYTES, MAX_BUFFERED_EVENTS, MAX_BUFFERED_PERSISTED, MAX_BUFFERED_PERSISTED_BYTES } from "./rpc-event-gate";
 export { PERSISTED_EVENT_TYPES } from "./schemas";
 
@@ -424,7 +425,8 @@ export function ownRpcChild(child: ChildProcess, prompt: string, onEvent?: (even
     unbindEvents: (): void => gate.unbind(),
     bindEvents: (next: (event: Record<string, any>) => void): void => gate.bind(next),
     steer(message: string): Promise<SteerAck> {
-      if (message.trimStart().startsWith("/")) return Promise.resolve(refused(message, "Reply text starting with '/' can be expanded by the child as a skill or prompt template, or invoke an extension command; RPC has no literal-text option. Rephrase so it does not start with '/'."));
+      if (isSlashCommand(message)) return Promise.resolve(refused(message, "Reply text starting with '/' can be expanded by the child as a skill or prompt template, or invoke an extension command; RPC has no literal-text option. Rephrase so it does not start with '/'."));
+      message = literalSteer(message);
       if (steerBusy) return new Promise(finish => {
         const waiter = { message, finish, timer: setTimeout(() => {
           const index = waitingSteers.indexOf(waiter);

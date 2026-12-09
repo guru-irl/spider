@@ -130,11 +130,9 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
       let current: string | LinkRefusal;
       try { current = await routes.generation(toMachineId, signal); } catch { return refused("unreachable"); }
       if (typeof current !== "string") return refused(current.code);
-      if (current !== grant.generation) return refused("changed");
-      // Handoff consumes the grant. Use its generation and both original pins,
-      // even if a newer generation is already available for unrelated work.
+      // The live link carries the reply. The grant still pins both original endpoints.
       return deliver(routes.submit, { kind: "deliver", delivery: "reply", operationId: randomUUID(), toMachineId,
-        generation: grant.generation, from: grant.recipient, target: grant.asker, replyTo: askId, message }, signal);
+        generation: current, from: grant.recipient, target: grant.asker, replyTo: askId, message }, signal);
     },
   };
 }

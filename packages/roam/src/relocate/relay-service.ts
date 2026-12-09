@@ -13,7 +13,7 @@ import { readManagedLinkObservation, writeManagedLinkObservation, writeRelayObse
 import { RELAY_POLL_CALL_MS, type RelayPeer } from "@spider/intercom/relay-protocol";
 import { DEFAULT_LIMITS, type Clock, type Peer, type Transport } from "../contracts";
 import { readLocalIdentity } from "../runtime";
-import { createIntercomLinkTransport, createTransport, readIntercomHubCoreIds, type IntercomRoutePin } from "../transport";
+import { createIntercomLinkTransport, createTransport, readIntercomHubCoreIds, type IntercomPinStatus, type IntercomRoutePin } from "../transport";
 import { createV0RelayForwarder } from "./intercom";
 import { isV0Alias, readManagedIntercomRoutes, readV0Routes, sameIntercomRoute } from "./intercom-routes";
 import { localHerdrConnection } from "./local";
@@ -103,7 +103,7 @@ export interface ManagedIntercomPorts {
   readPeers(): readonly Peer[];
   readHubCoreIds(signal: AbortSignal): Promise<ReadonlySet<string>>;
   pin(peer: Peer, signal: AbortSignal): Promise<IntercomRoutePin>;
-  checkPin(pin: IntercomRoutePin, signal: AbortSignal): Promise<boolean>;
+  checkPin(pin: IntercomRoutePin, signal: AbortSignal): Promise<IntercomPinStatus>;
   readBoxMachines(pin: IntercomRoutePin, signal: AbortSignal): Promise<unknown>;
   localBroker(signal: AbortSignal): Promise<LocalBrokerStatus>;
   probe(pin: IntercomRoutePin, generation: LinkGeneration, signal: AbortSignal): Promise<ProbeOutcome>;
@@ -135,7 +135,8 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
   const { signal } = lifetime;
   let cohort: ManagedPeer[] = [];
   let auditedCohort: readonly ManagedPeer[] | null = null;
-  const hubRouteCores = new Set<string>();
+  let lastHubCoreIds: ReadonlySet<string> = new Set();
+  const hubRouteCores = new Map<string, number>();
   const warningsByCore = new Map<string, TopologyVerdict["warnings"]>();
   let refreshing: Promise<void> | null = null;
   const workers = new Set<Promise<void>>();
@@ -181,9 +182,10 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
       safely(() => ports.checkPin(link.pin, active)), localBroker(active),
     ]);
     if (!current(entry, link)) return false;
-    if (pin !== false && (broker.kind === "unreachable" || broker.kind === "ready" && broker.instanceId === link.hubBrokerInstanceId)) return true;
+    const brokerChanged = broker.kind === "unsupported" || broker.kind === "ready" && broker.instanceId !== link.hubBrokerInstanceId;
+    if (pin !== "changed" && !brokerChanged) return true;
     entry.retryAt = ports.now();
-    retire(entry, localBrokerFailure(broker));
+    retire(entry, pin === "changed" ? "changed" : localBrokerFailure(broker));
     return false;
   }
   function start(entry: ManagedPeer, link: NegotiatedLink): void {
@@ -212,14 +214,27 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
     });
     const validCoreIds = pins.flatMap(pin => pin ? [pin.coreId] : []);
     const duplicates = new Set(validCoreIds.filter((id, index) => validCoreIds.indexOf(id) !== index));
-    const candidates = new Set([...knownCores, ...hubRouteCores]);
+    const enrolledCores = new Set(knownCores);
+    const expiredCores = [...hubRouteCores].filter(([id, seenAt]) => !enrolledCores.has(id) && startedAt - seenAt >= TOPOLOGY_RECHECK_MS)
+      .map(([id]) => id);
+    const candidates = new Set([...knownCores, ...hubRouteCores.keys()].filter(id => !expiredCores.includes(id)));
     const inventories = await Promise.all(pins.map(pin => pin
       ? safely(async () => ({ raw: await ports.readBoxMachines(pin, signal) })) : null));
-    const verdicts = await Promise.all(pins.map((pin, index) => checkLinkTopology({ hubCoreIds: hubIds ?? new Set(),
-      otherEnrolledCoreIds: new Set([...candidates].filter(id => id !== pin?.coreId)),
-      readBoxMachines: async () => inventories[index]?.raw })));
+    const verdicts = await Promise.all(pins.map(async (pin, index): Promise<TopologyVerdict> => {
+      const verdict = await checkLinkTopology({ hubCoreIds: hubIds ?? lastHubCoreIds,
+        otherEnrolledCoreIds: new Set([...candidates].filter(id => id !== pin?.coreId)),
+        readBoxMachines: async () => inventories[index]?.raw });
+      // Cached IDs can identify a loop, but an incomplete hub inventory is not a fresh proof.
+      return !hubIds && verdict.ok ? { ok: false, code: "topology-unavailable", warnings: verdict.warnings } : verdict;
+    }));
     if (signal.aborted || snapshot !== cohort || !sameCohort(readPeers())) return;
     auditedCohort = snapshot;
+    if (hubIds) lastHubCoreIds = new Set(hubIds);
+    for (const id of expiredCores) {
+      hubRouteCores.delete(id);
+      warningsByCore.delete(id);
+    }
+    for (const id of enrolledCores) if (hubRouteCores.has(id)) hubRouteCores.set(id, startedAt);
     // Update direct evidence before evaluating any one-hop route. A different
     // pin or an incomplete inventory cannot erase evidence about this core.
     snapshot.forEach((entry, index) => {
@@ -227,7 +242,7 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
       if (!pin) return;
       const { coreId } = pin;
       entry.lastCoreId = coreId;
-      if (!verdict.ok && verdict.code === "box-route-to-hub") hubRouteCores.add(coreId);
+      if (!verdict.ok && verdict.code === "box-route-to-hub") hubRouteCores.set(coreId, startedAt);
       else if (verdict.ok && !duplicates.has(coreId)) hubRouteCores.delete(coreId);
       if (verdict.ok && !duplicates.has(coreId)) warningsByCore.set(coreId, verdict.warnings);
       else if (verdict.warnings.length) {

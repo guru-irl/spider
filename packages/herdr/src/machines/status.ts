@@ -136,5 +136,7 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
     const existing = releases.find(r => r.id === machine.release!.id && r.label === machine.release!.label);
     if (existing) existing.count++; else releases.push({ ...machine.release, count: 1 });
   }
+  // Counts remain peer counts, except a linked local-only release counts this machine.
+  if (linked && localRelease && !releases.some(release => release.id === localRelease.id)) releases.push({ ...localRelease, count: 1 });
   return { version: 1, machines, releases, errors };
 }

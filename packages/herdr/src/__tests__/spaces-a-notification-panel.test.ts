@@ -915,10 +915,24 @@ describe('Machines view', () => {
     const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
     let value = reply; h.state.machineReply = async () => response(value);
     await h.ready; show(h); await h.drain();
-    expect(text(byId(h.view.render(h.cx), 'machines-footer'))).toEqual(['aaa111111', ' 1 machine', ' · ', 'bbb2222', ' 1 machine (older)']);
+    expect(text(byId(h.view.render(h.cx), 'machines-footer'))).toEqual(['aaa111111', ' 1 machine (this machine)', ' · ', 'bbb2222', ' 1 machine (older)']);
     value = { ...reply, releases: [reply.releases[0]] };
     h.timers.find((timer: any) => timer.ms === 10000 && !timer.cancelled)?.fn(h.cx); await h.drain();
     expect(byId(h.view.render(h.cx), 'machines-footer')).toBeUndefined();
+  });
+  it('does not show the footer for groups with the same release ID', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    const value = { ...reply, releases: [{ ...reply.releases[0] }, { ...reply.releases[1], id: reply.releases[0].id }] };
+    h.state.machineReply = async () => response(value);
+    await h.ready; show(h); await h.drain();
+    expect(byId(h.view.render(h.cx), 'machines-footer')).toBeUndefined();
+  });
+  it('labels a local-only release in the footer', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    const value = { ...reply, releases: [{ ...reply.releases[1], count: 2 }, { ...reply.releases[0], count: 1 }] };
+    h.state.machineReply = async () => response(value);
+    await h.ready; show(h); await h.drain();
+    expect(text(byId(h.view.render(h.cx), 'machines-footer'))).toEqual(['bbb2222', ' 2 machines (older)', ' · ', 'aaa111111', ' 1 machine (this machine)']);
   });
   it('keeps release pills and groups plain when newest is unknown', async ({ onTestFinished }) => {
     const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
@@ -926,7 +940,7 @@ describe('Machines view', () => {
     h.state.machineReply = async () => response(neutral);
     await h.ready; show(h); await h.drain(); const tree = h.view.render(h.cx);
     expect(byId(tree, 'machine-release-1')?.styles.border_color?.[0]).toBe('#58585b');
-    expect(text(byId(tree, 'machines-footer'))).toEqual(['aaa111111', ' 1 machine', ' · ', 'bbb2222', ' 1 machine']);
+    expect(text(byId(tree, 'machines-footer'))).toEqual(['aaa111111', ' 1 machine (this machine)', ' · ', 'bbb2222', ' 1 machine']);
   });
   it('shows unavailable with the command error on failure', async ({ onTestFinished }) => {
     const h = panelHost(); onTestFinished(async () => { await h.view.close(); });

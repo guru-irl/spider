@@ -219,10 +219,10 @@ export default class SpiderPanel extends View {
         .when(Boolean(row.reason), el => el.child(div().id(`machine-reason-${i}`).ml(15).mt(2).min_w(0).truncate().text_size(11).text_color(row.state === 'unknown' ? MACHINE_MUTED : MACHINE_BAD).tooltip(row.reason).child(row.reason)));
     }));
     root.font_family(this.mono()).child(header).child(list);
-    if (snapshot && snapshot.releases.length > 1) root.child(h_flex().id('machines-footer').flex_none().w_full().px(14).py(10).gap(0).border_t(1).border_color('#2c2c30').text_size(11).text_color(MACHINE_MUTED)
+    if (snapshot && new Set(snapshot.releases.map(release => release.id)).size > 1) root.child(h_flex().id('machines-footer').flex_none().w_full().px(14).py(10).gap(0).border_t(1).border_color('#2c2c30').text_size(11).text_color(MACHINE_MUTED)
       .children(snapshot.releases.flatMap((release, i) => [
         ...(i ? [div().child(' · ')] : []), div().text_color(MACHINE_LABEL).child(release.label || release.id),
-        div().child(` ${release.count} machine${release.count === 1 ? '' : 's'}${release.newest === false ? ' (older)' : ''}`),
+        div().child(` ${release.count} machine${release.count === 1 ? '' : 's'}${machines.some(row => row.local && row.release?.id === release.id) && !machines.some(row => !row.local && row.release?.id === release.id) ? ' (this machine)' : ''}${release.newest === false ? ' (older)' : ''}`),
       ])));
     return root;
   }

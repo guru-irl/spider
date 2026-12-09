@@ -8,7 +8,10 @@ import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync, chmodSync, t
 import { join } from 'node:path';
 import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { syncBuiltinESMExports } from 'node:module';
+import { createServer, type Socket } from 'node:net';
+import { processStartTime } from '../../../subagents/src/process-identity.js';
 
 describe('machines CLI', () => {
   it('kills a timed-out child before the CLI exits', async () => {
@@ -17,15 +20,15 @@ describe('machines CLI', () => {
     const executable = join(root, 'ssh'); writeFileSync(executable, 'fixture'); chmodSync(executable, 0o755);
     let started!: () => void;
     const childStarted = new Promise<void>(resolve => { started = resolve; });
-    const child = new EventEmitter() as EventEmitter & { kill: ReturnType<typeof vi.fn> };
-    child.kill = vi.fn(() => true);
-    const exec = vi.spyOn(childProcess, 'execFile').mockImplementation(((file: string, args: string[], _options: unknown, callback: (error: Error | null, output: string) => void) => {
+    const fakeChild = () => Object.assign(new EventEmitter(), { kill: vi.fn(() => true), unref: () => {}, stdout: new PassThrough(), stderr: new PassThrough() });
+    const child = fakeChild();
+    const exec = vi.spyOn(childProcess, 'spawn').mockImplementation(((file: string, args: string[]) => {
       if (file === executable) { started(); return child; }
       const output = file === 'hc' && args[0] === 'machine' ? JSON.stringify({ machines: [row('slow.invalid')] }) : '';
-      const completed = new EventEmitter();
-      Promise.resolve().then(() => { callback(null, output); completed.emit('close'); });
+      const completed = fakeChild();
+      Promise.resolve().then(() => { completed.stdout.write(output); completed.emit('close', 0, null); });
       return completed;
-    }) as typeof childProcess.execFile);
+    }) as unknown as typeof childProcess.spawn);
     syncBuiltinESMExports();
     const argv = process.argv; process.argv = ['node', '/fixture/cli.mjs', 'machines', '--json'];
     let output = ''; const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
@@ -162,6 +165,18 @@ describe('machine status', () => {
     expect(reply.releases).toEqual([{ id: 'aaaaaaa', label: 'aaaaaaa', newest: null, count: 1 }, { id: 'bbbbbbb', label: 'bbbbbbb', newest: null, count: 1 }]);
   });
 
+  it('adds a linked local-only release without changing peer counts', async () => {
+    const p = fixture([row('one.invalid'), row('two.invalid')]);
+    p.macBuild = async () => ({ sha: commit });
+    p.readRecordedReleases = async () => ({ [digest]: { commit, builtAt: '2026-01-02T00:00:00Z' } });
+    p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${older}/cli` }, { alias: 'two.invalid', cli: `/fixture/spider-releases/${older}/cli` }] });
+    const reply = await collectMachineStatus(p);
+    expect(reply.releases).toEqual([
+      { id: 'bbbbbbb', label: 'bbbbbbb', newest: false, count: 2 },
+      { id: 'aaaaaaa', label: 'ccccccccc', newest: true, count: 1 },
+    ]);
+  });
+
   it('does not mark releases older without recorded build times', async () => {
     const p = fixture([row('one.invalid'), row('two.invalid')]);
     p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${digest}/cli` }, { alias: 'two.invalid', cli: `/fixture/spider-releases/${older}/cli` }] });
@@ -256,6 +271,45 @@ type Factory = (root: string, options: { runFile: RunFile; coreAvailable: () => 
 const factory = () => (cli as unknown as { createMachineStatusPorts: Factory }).createMachineStatusPorts;
 
 describe('local machine status ports', () => {
+  it.each(['timeout', 'dispose'])('kills a helper grandchild on %s', async mode => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    const socketPath = join(root, 'ready.sock');
+    const server = createServer();
+    let socket: Socket | undefined, grandchild = 0;
+    const p = cli.createMachineStatusPorts(root, { env: { PATH: root } });
+    onTestFinished(async () => {
+      p.dispose?.();
+      if (grandchild) { try { process.kill(grandchild, 'SIGKILL'); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; } }
+      socket?.destroy();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      vi.useRealTimers(); rmSync(root, { recursive: true, force: true });
+    });
+    await new Promise<void>(resolve => server.listen(socketPath, resolve));
+    let closed!: Promise<void>;
+    const ready = new Promise<number>(resolve => server.once('connection', connection => {
+      socket = connection;
+      closed = new Promise<void>(done => connection.once('close', done));
+      let text = '';
+      connection.on('data', data => { text += data.toString(); const end = text.indexOf('\n'); if (end !== -1) resolve(Number(text.slice(0, end))); });
+    }));
+    const script = join(root, 'helper.cjs');
+    const grandchildScript = `const s = require('node:net').connect(${JSON.stringify(socketPath)}, () => s.write(String(process.pid) + '\\n'));`;
+    writeFileSync(script, `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(grandchildScript)}], { stdio: 'ignore' }); setInterval(() => {}, 1000);`);
+    const executable = join(root, 'ssh');
+    writeFileSync(executable, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)}\n`); chmodSync(executable, 0o755);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pending = p.sshConfig('fixture.invalid', 500);
+    const rejected = expect(pending).rejects.toThrow();
+    grandchild = await ready;
+    if (mode === 'timeout') await vi.advanceTimersByTimeAsync(500); else p.dispose?.();
+    await rejected;
+    await closed;
+    vi.useRealTimers();
+    // Socket closure can precede PID reaping; wait for the OS state, not elapsed time.
+    await vi.waitFor(() => expect(() => process.kill(grandchild, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' })), { interval: 25, timeout: 10000 });
+    grandchild = 0;
+  });
+
   it('skips the guarded ssh directories and reports a missing executable once', async () => {
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
@@ -363,14 +417,41 @@ describe('local machine status ports', () => {
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
     const directory = join(root, 'herdr', 'processes'); mkdirSync(directory, { recursive: true });
     for (const [name, value, time] of [
-      ['old.json', { build: { sha: 'abcdef1' } }, 10],
-      ['valid.json', { build: { sha: '123abcd' } }, 20],
+      ['old.json', { pid: process.pid, build: { sha: 'abcdef1' } }, 10],
+      ['valid.json', { pid: process.pid, build: { sha: '123abcd' } }, 20],
       ['invalid.json', { build: { sha: 'not-hex' } }, 30],
       ['child.json', { kind: 'child' }, 40],
     ] as const) {
       const file = join(directory, name); writeFileSync(file, JSON.stringify(value)); utimesSync(file, time, time);
     }
     const oversized = join(directory, 'oversized.json'); writeFileSync(oversized, ''); truncateSync(oversized, 1024 * 1024 + 1); utimesSync(oversized, 50, 50);
+    const p = factory()(root, { coreAvailable: async () => true, runFile: async () => '' });
+    expect(await p.macBuild()).toEqual({ sha: '123abcd' });
+  });
+
+  it('ignores dead and reused process records and falls back to the newest live build', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const directory = join(root, 'herdr', 'processes'); mkdirSync(directory, { recursive: true });
+    const identity = processStartTime(process.pid);
+    expect(identity).toBeTruthy();
+    const write = (name: string, value: unknown, time: number) => { const file = join(directory, name); writeFileSync(file, JSON.stringify(value)); utimesSync(file, time, time); };
+    write('live.json', { pid: process.pid, startIdentity: identity, build: { sha: '123abcd' } }, 10);
+    write('reused.json', { pid: process.pid, startIdentity: 'posix:wrong', build: { sha: 'abcdef1' } }, 20);
+    write('dead.json', { pid: 2147483647, build: { sha: 'fedcba1' } }, 30);
+    const p = factory()(root, { coreAvailable: async () => true, runFile: async () => '' });
+    expect(await p.macBuild()).toEqual({ sha: '123abcd' });
+    rmSync(join(directory, 'live.json'));
+    expect(await p.macBuild()).toBeNull();
+  });
+
+  it('accepts a process when the liveness probe returns EPERM', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const directory = join(root, 'herdr', 'processes'); mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, 'live.json'), JSON.stringify({ pid: 2147483646, build: { sha: '123abcd' } }));
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => { throw Object.assign(new Error('permission denied'), { code: 'EPERM' }); });
+    onTestFinished(() => kill.mockRestore());
     const p = factory()(root, { coreAvailable: async () => true, runFile: async () => '' });
     expect(await p.macBuild()).toEqual({ sha: '123abcd' });
   });

@@ -1,0 +1,113 @@
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, expect, it, vi } from "vitest";
+import * as identities from "@spider/herdr/jobs/handoff";
+import { openDb } from "@spider/db-core";
+import { inspectBackgroundScratch, localWriterBlockers } from "../relocate/local-writers";
+import type { RelocateAdapterOptions, SessionId } from "../relocate/types";
+
+const session = "fixture-session" as SessionId;
+const roots: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+function fixture() {
+  const root = mkdtempSync(join(process.cwd(), ".spider/scratch/writer-guard-"));
+  roots.push(root);
+  mkdirSync(join(root, "bg"), { mode: 0o700 });
+  return root;
+}
+function job(root: string, name: string, changes: Record<string, unknown>, mtime = new Date()) {
+  const dir = join(root, "bg", name), file = join(dir, "job.json");
+  mkdirSync(dir, { mode: 0o700 });
+  writeFileSync(file, JSON.stringify({ schema: 1, id: name, cwd: root, ownerSessionId: session,
+    argv: ["node"], windowsHide: false, startedAt: new Date().toISOString(), ...changes }), { mode: 0o600 });
+  utimesSync(file, mtime, mtime);
+}
+
+it("ignores stray files, missing PIDs, and jobs without this owner", async () => {
+  const root = fixture();
+  writeFileSync(join(root, "bg", ".DS_Store"), "metadata");
+  job(root, "unstarted", {});
+  job(root, "ownerless", { ownerSessionId: undefined, childPid: 43210 });
+  job(root, "other", { ownerSessionId: "other-session", childPid: 43210 });
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue(`posix:${new Date(Date.now() - 10_000).toUTCString()}`);
+  expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
+});
+
+it("ignores dead and recycled subagent runs but blocks a matching live child", async () => {
+  const root = fixture(), state = join(root, ".spider");
+  mkdirSync(state);
+  const db = openDb(join(state, "project.db"));
+  try {
+    db.exec("CREATE TABLE runs (id TEXT, session_id TEXT, pid INTEGER, pid_start_time TEXT, status TEXT)");
+    const insert = db.prepare("INSERT INTO runs VALUES (?, ?, ?, ?, 'running')");
+    insert.run("dead", session, 43210, "old");
+    insert.run("reused", session, 43211, "old");
+    insert.run("live", session, 43212, "current");
+    vi.spyOn(identities, "processStartIdentity").mockImplementation(pid => pid === 43210 ? null : "current");
+    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43212 (pi)"]);
+  } finally { db.close(); }
+});
+
+it("checks a legacy run store without a process birth column", async () => {
+  const root = fixture(), state = join(root, ".spider");
+  mkdirSync(state);
+  const db = openDb(join(state, "project.db"));
+  try {
+    db.exec("CREATE TABLE runs (id TEXT, session_id TEXT, pid INTEGER, status TEXT)");
+    db.prepare("INSERT INTO runs VALUES (?, ?, ?, 'running')").run("gone", session, 43210);
+    vi.spyOn(identities, "processStartIdentity").mockReturnValue(null);
+    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual([]);
+  } finally { db.close(); }
+});
+
+it("blocks a live owned process using the operating system's birth identity", async () => {
+  const root = fixture();
+  job(root, "live", { childPid: process.pid });
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["live"]);
+});
+
+it("ignores a completed job whose PID was reused after its receipt", async () => {
+  const root = fixture(), old = new Date(Date.now() - 60_000);
+  job(root, "completed", { childPid: 43210 }, old);
+  const receipt = join(root, "bg", "completed", "exit.json");
+  writeFileSync(receipt, JSON.stringify({ schema: 1, state: "exited", exitCode: 0, signal: null, childPid: 43210 }));
+  utimesSync(receipt, old, old);
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue(`posix:${new Date(Date.now() - 10_000).toUTCString()}`);
+  expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
+});
+
+it("does not use a newer receipt to revive an older manifest PID", async () => {
+  const root = fixture();
+  job(root, "recycled", { childPid: 43210 }, new Date(Date.now() - 60_000));
+  writeFileSync(join(root, "bg", "recycled", "exit.json"), JSON.stringify({ schema: 1, state: "exited", exitCode: 0, signal: null, childPid: 43210 }));
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue(`posix:${new Date(Date.now() - 10_000).toUTCString()}`);
+  expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
+});
+
+it("ignores a job record from a previous boot even if its PID is now live", async () => {
+  const root = fixture();
+  job(root, "previous-boot", { childPid: 43210 }, new Date("2000-01-01T00:00:00Z"));
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue(`posix:${new Date(Date.now() - 10_000).toUTCString()}`);
+  expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
+});
+
+it("uses a saved birth identity instead of a reused PID", async () => {
+  const root = fixture();
+  job(root, "recycled", { childPid: 43210, childStartIdentity: "old" });
+  job(root, "live", { childPid: 43211, childStartIdentity: "current" });
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue("current");
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["live"]);
+});
+
+it("rejects a recycled PID while still blocking this session's live job", async () => {
+  const root = fixture(), old = new Date(Date.now() - 60_000);
+  job(root, "recycled", { childPid: 43210 }, old);
+  job(root, "live", { childPid: 43211 });
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue(`posix:${new Date(Date.now() - 10_000).toUTCString()}`);
+  const blockers = await inspectBackgroundScratch(session, root, true);
+  expect(blockers.map(item => item.id)).toEqual(["live"]);
+  expect(blockers[0].description).toContain("PID 43211");
+});

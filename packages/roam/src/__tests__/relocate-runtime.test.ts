@@ -13,6 +13,7 @@ import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { claimIdLock, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
 import { join } from "node:path";
 import { migrate, openDb, type Db } from "@spider/db-core";
+import * as dbApi from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
 import { applyBatch } from "@spider/db-core/roam/apply";
 import { validateBatch } from "@spider/db-core/roam/codec";
@@ -489,18 +490,24 @@ describe("v0 local runtime",()=>{
   expect(await local.activate(f.home,placement)).toMatchObject({ok:true});
   await importSession();
   project.pragma("journal_mode = DELETE");
+  const open = dbApi.openDbReadOnly, budgets: number[] = [];
+  const observed = vi.spyOn(dbApi,"openDbReadOnly").mockImplementation((file, options) => {
+   const db = open(file,options);
+   if (file === project.raw.name && db) budgets.push(db.pragma("busy_timeout") as number);
+   return db;
+  });
+  onTestFinished(()=>observed.mockRestore());
   project.exec("BEGIN EXCLUSIVE");
   try {
-   const start = performance.now();
    const result = await local.start(f.home,placement);
    expect(result).toMatchObject({ok:false,refusal:{code:"start-pending",message:expect.stringMatching(/checkout database is busy/i)}});
-   expect(performance.now()-start).toBeLessThan(3_000);
+   expect(budgets).toEqual([1_000]);
    expect(f.launches).toHaveLength(0);
   } finally { project.exec("ROLLBACK"); }
   const started = await local.start(f.home,placement);
   expect(started,JSON.stringify(started)).toMatchObject({ok:true});
   expect(f.launches).toHaveLength(1);
- }, 40_000); // The regression used to spend 30s in SQLite before refusing.
+ }, 40_000); // The regression used SQLite's 30-second busy handler.
  it("retries a forced reassignment with no install record without creating a new origin", async () => {
   const {f,local,placement,sessionRow,importSession} = await launchGateFixture("reassigned");
   expect(await local.activate(f.home,placement)).toMatchObject({ok:true});

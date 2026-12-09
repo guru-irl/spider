@@ -81,6 +81,21 @@ it("retries a transient home lookup before deciding whether work is allowed", as
   expect(calls).toBe(2);
 });
 
+it.each(["recovers", "stays busy"] as const)("rechecks a busy catalog within the readiness window when it %s", async outcome => {
+  vi.useFakeTimers();
+  const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
+  let calls = 0;
+  f.ports.v0Lookup = async () => ++calls > 2 && outcome === "recovers"
+    ? { kind: "unmanaged" } : { kind: "unavailable", retryable: true };
+  const starting = f.emit("session_start");
+  const input = f.emit("input", { text: "continue" });
+  await vi.advanceTimersByTimeAsync(outcome === "recovers" ? 1_000 : 30_000);
+  await starting;
+  expect(await input).toEqual(outcome === "recovers" ? undefined : { action: "handled" });
+  expect(f.gate.inspect().kind).toBe(outcome === "recovers" ? "ordinary" : "blocked");
+  expect(calls).toBeGreaterThan(2);
+});
+
 it("does not retry away-home evidence into ordinary admission", async () => {
   const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
   let calls = 0;

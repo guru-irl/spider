@@ -33,7 +33,7 @@ async function assertNoInstalled(suite: Suite) {
   for (const name of ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'chrome', 'machines']) await absent(join(suite.directories.HERDR_APP_HOME, 'mods', `spider-${name}`));
   await absent(join(suite.directories.HERDR_APP_HOME, 'layouts/Spider.json'));
   await absent(join(suite.directories.HERDR_APP_HOME, 'layouts/spider-glass.json'));
-  if (suite.options.tier !== 'remote') await absent(join(suite.root, 'r'));
+  if (suite.options.tier !== 'remote') await absent(join(suite.cores!.dest.env.HOME, 'r'));
 }
 export const scenarios: readonly ScenarioDefinition[] = [{
   id: storyId('S05'), title: 'Fresh plain-shell installation supports first parent and child remote work', tiers: ['headless', 'remote', 'app'], script: firstRemoteScripts,

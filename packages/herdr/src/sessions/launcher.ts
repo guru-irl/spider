@@ -8,7 +8,7 @@ import { HERDR_LABELS, type SessionId, type TerminalIdentity } from '../contract
 import { HerdrError } from '../client/parse.js';
 import { canonicalSessionFile, launchEnvironment, readRecordedLaunch, refuseExplicitExtensions, type LaunchEnvironment, type TerminalRegistry } from './registry.js';
 import { replayLaunchArgv, replayLaunchVariables, resolveLaunchSource, resumeRefusal } from './launch-environment.js';
-import { assessSessionLiveness, recordedSessionLiveness, type SessionLeasePolicy, type ProcessIdentity, type ProcessInventoryPorts, type SessionLeases } from './lease.js';
+import { assessSessionLiveness, inventorySnapshot, recordedSessionLiveness, type SessionLeasePolicy, type ProcessIdentity, type ProcessInventoryPorts, type SessionLeases } from './lease.js';
 import { bootIdChanged, claimIdLock, inspectIdLock } from './id-lock.js';
 import { exactLaunchArgv } from './launch-limits.js';
 import { launchHandoffPath, removeLaunchHandoff, writeLaunchHandoff } from './launch-handoff.js';
@@ -49,6 +49,8 @@ export async function launchSession(request: SessionLaunchRequest, ports: Sessio
   const policy = ports.leasePolicy ?? { mode: 'cutover' };
   const live = policy.mode === 'bookkeeping' ? { kind: 'free' as const } : policy.mode === 'switch' ? await recordedSessionLiveness(file, ports.processInventory, request.sessionId) : await assessSessionLiveness(file, ports.processInventory, undefined, request.sessionId);
   if (live.kind !== 'free') throw new HerdrError('session-may-be-live', `Session is held by PID ${live.pids.join(', ')}. Close that session before resuming it.`);
+  const unknown = await inventorySnapshot(ports.processInventory);
+  if (unknown.unknownPids.length) process.stderr.write(`Warning: unrecorded pi PIDs ${unknown.unknownPids.join(', ')} could be using this session. Verify before continuing.\n`);
   const lease = await ports.leases.claim(file, ports.processIdentity, ports.processInventory, policy.mode === 'cutover' ? { ...policy, sessionId: request.sessionId } : policy);
   let starting = false;
   try {
@@ -283,6 +285,8 @@ export async function launchExactSession(request: ExactSessionLaunchRequest, por
         await removeLaunchHandoff(root, previous.pendingOperationId);
         if (oldLease) await ports.leases.release(previous.pendingFile, oldLease.token, { mode: 'cutover' });
       }
+      const unknown = await inventorySnapshot(ports.processInventory);
+      if (unknown.unknownPids.length) process.stderr.write(`Warning: unrecorded pi PIDs ${unknown.unknownPids.join(', ')} could be using this session. Verify before continuing.\n`);
       const verified = await verifyExactFile(request, sessionBytes);
       lease = await ports.leases.claim(file, ports.processIdentity, ports.processInventory, { mode: 'cutover', bootId: boot, sessionId: request.sessionId });
       let limits: Awaited<ReturnType<ExactSessionLaunchPorts['limits']>>;

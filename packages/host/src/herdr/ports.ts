@@ -1,3 +1,4 @@
+import { assertRemoteRuntimeLocation, remoteRuntimeProbe } from '@spider/herdr/remote/runtime-location';
 import { localMachineLabel } from '../../../herdr/src/machine-label.js';
 import { planPaneEndpointInstallation, stagePaneEndpointInstallation, probeLocalPaneEndpoint } from './pane-installation.js';
 import { assertSetupNotUndoing } from '../../../herdr/src/setup/checkpoint.js';
@@ -161,55 +162,24 @@ async function legacyCancellation(job: JobRecord): Promise<'pending' | 'sent' | 
   } catch { return null; }
 }
 
-export async function installRemoteRuntime(hc: HcClient, target: RuntimeTarget, bytes: Buffer): Promise<void> {
+export async function installRemoteRuntime(hc: HcClient, target: RuntimeTarget, bytes: Buffer, warn: (message: string) => void = message => process.stderr.write(message + '\n')): Promise<void> {
   if (sha256(bytes) !== target.runtimeSha256 || runtimeInstallPath(target.directory, bytes) !== target.runtimePath)
     throw new HerdrError('runtime-install-invalid', 'Runtime artifact does not match the selected destination');
+  await assertRemoteRuntimeLocation(hc, target, false, true);
   let existing: Buffer | null;
   try { existing = await hc.fileRead(target.on, target.runtimePath); }
   catch (error) { if (!missingTransportFile(error)) throw error; existing = null; }
-  if (existing && sha256(existing) !== target.runtimeSha256)
-    throw new HerdrError('runtime-install-digest-mismatch', 'Existing versioned runtime has different bytes');
-  if (!existing) {
+  if (!existing || sha256(existing) !== target.runtimeSha256) {
+    if (existing) warn(`Replacing corrupt runtime on ${target.on}: ${target.runtimePath}`);
     await hc.fileWrite(target.on, target.runtimePath, bytes);
+    await assertRemoteRuntimeLocation(hc, target);
     if (sha256(await hc.fileRead(target.on, target.runtimePath)) !== target.runtimeSha256)
       throw new HerdrError('runtime-install-digest-mismatch', 'Installed runtime digest does not match');
   }
   for (const operation of ['--install', '--probe']) {
-    const stream = hc.events();
-    let address: TerminalAddress | null = null, confirmed = false, completed = false;
-    try {
-      await stream.ready;
-      const launch = { ...probeLaunch({ machine: target.on, nodePath: target.nodePath, coreStartedAt: '' }), argv: [target.nodePath, target.runtimePath, operation, target.directory] };
-      const terminal = await hc.run(launch);
-      if (!terminal.address.startsWith(`${target.on}/`) && !terminal.address.startsWith(`${terminal.coreId}/`))
-        throw new HerdrError('runtime-bootstrap-failed', 'Runtime probe returned a different destination');
-      address = terminal.address;
-      const deadline = Date.now() + 10000;
-      while (Date.now() < deadline) {
-        const row = await stream.lookup(address);
-        if (row && (row.address !== address || row.labels[HERDR_LABELS.kind] !== HERDR_KINDS.setupProbe))
-          throw new HerdrError('runtime-bootstrap-failed', 'Runtime probe identity changed');
-        if (row) confirmed = true;
-        if (row?.state === 'finished') {
-          if (row.exitCode !== 0) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime bootstrap failed');
-          const result: unknown = JSON.parse(await hc.read(address, { lines: 100 }));
-          if (!isRuntimeRootProbe(result, target.directory)) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime directory probe failed');
-          completed = true;
-          break;
-        }
-        await new Promise<void>(resolve => setTimeout(resolve, 25));
-      }
-      if (!completed) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime probe timed out');
-    } finally {
-      if (address && confirmed) try {
-        const row = await hc.get(address);
-        if (row.address === address && row.labels[HERDR_LABELS.kind] === HERDR_KINDS.setupProbe) {
-          if (row.state === 'live') await hc.kill(address);
-          await hc.rm(address);
-        }
-      } catch { /* Leave an uncertain terminal untouched. */ }
-      await stream.dispose();
-    }
+    const output = await remoteRuntimeProbe(hc, target, [target.nodePath, target.runtimePath, operation, target.directory]);
+    const result: unknown = JSON.parse(output);
+    if (!isRuntimeRootProbe(result, target.directory)) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime directory probe failed');
   }
 }
 
@@ -952,7 +922,12 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       return launches.length ? launches : null;
     } finally { stream.dispose(); await hc.dispose(); }
   }, probeMachineNode: (_target, launch) => probe(request, launch),
-    probeRuntimeRoot: (_target, launch) => probe(request, launch),
+    probeRuntimeRoot: async (target, launch) => {
+      const machine = request.config.machines.find(value => value.name === target.machine);
+      if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
+      await assertRemoteRuntimeLocation(client(request), { on: machine.name, nodePath: target.nodePath, runtimePath: launch.argv[1], directory: machine.runtime.directory });
+      return probe(request, launch);
+    },
     inspect: async (item, _request, runtimeAvailability) => {
       const failure = (code: string, message: string, repair = 'Run setup from a plain shell with the selected configuration.') => ({ failures: [{ item, code, message, repair }] });
       if (item === 'pane-core') {
@@ -1221,6 +1196,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           if (runtimeAvailability?.shouldSkip(machine.name)) continue;
           const path = runtimeInstallPath(machine.runtime.directory, bytes), recorded = journal.runtimes.find(runtime => runtime.machine === machine.name && runtime.path === path);
           try {
+            await assertRemoteRuntimeLocation(client(request), { on: machine.name, nodePath: machine.nodePath ?? 'node', runtimePath: path, directory: machine.runtime.directory });
             if (recorded?.after !== hash || !(await client(request).fileRead(machine.name, path)).equals(bytes)) failures.push(...failure('runtime-digest-mismatch', `Installed runtime on ${machine.name} does not match this package`).failures);
           } catch (error) {
             if (!runtimeAvailability?.deferOnConnectivityFailure(machine.name, error)) throw error;
@@ -1474,11 +1450,17 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           const bytes = await readFile(join(packageRoot, 'dist/herdr/remote-runtime.mjs')), hash = sha256(bytes);
           return request.config.machines.map(machine => ({ machine: machine.name, path: runtimeInstallPath(machine.runtime.directory, bytes), bytes, sha256: hash }));
         },
+        verifyRuntimeLocation: async (request, runtime) => {
+          const machine = request.config.machines.find(value => value.name === runtime.machine);
+          if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
+          await assertRemoteRuntimeLocation(client(request), { on: runtime.machine, nodePath: machine.nodePath ?? 'node', runtimePath: runtime.path, directory: machine.runtime.directory }, false, true);
+        },
         runtimeRootsHealthy: async (request, runtimes) => {
           for (const runtime of runtimes) {
             const machine = request.config.machines.find(machine => machine.name === runtime.machine);
             if (!machine) return false;
             const target = { machine: runtime.machine, nodePath: machine.nodePath ?? 'node', coreStartedAt: '' };
+            await assertRemoteRuntimeLocation(client(request), { on: runtime.machine, nodePath: target.nodePath, runtimePath: runtime.path, directory: machine.runtime.directory });
             const launch = { ...probeLaunch(target), argv: [target.nodePath, runtime.path, '--probe', machine.runtime.directory] };
             let output: string;
             try { output = await probeRoot(launch); }
@@ -1509,6 +1491,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
             const machine = request.config.machines.find(machine => machine.name === runtime.machine);
             if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
             for (const operation of ['--install', '--probe']) {
+              await assertRemoteRuntimeLocation(client(request), { on: runtime.machine, nodePath: machine.nodePath ?? 'node', runtimePath: runtime.path, directory: machine.runtime.directory });
               const launch = { ...probeLaunch({ machine: runtime.machine, nodePath: machine.nodePath ?? 'node', coreStartedAt: '' }), argv: [machine.nodePath ?? 'node', runtime.path, operation, machine.runtime.directory] };
               const result = JSON.parse(operation === '--probe' ? await probeRoot(launch) : await probe(request, launch)) as { directory?: string; mode?: number; uid?: number; nodeVersion?: string; nodePath?: string };
               if (result.directory !== machine.runtime.directory || result.mode !== 0o700 || !Number.isSafeInteger(result.uid) || typeof result.nodePath !== 'string' || !checkRemoteNodeVersion(result.nodeVersion ?? '')) throw new HerdrError('runtime-bootstrap-failed', 'Destination runtime directory probe failed');

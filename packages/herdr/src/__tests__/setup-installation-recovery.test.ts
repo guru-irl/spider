@@ -177,16 +177,14 @@ test('an isolated staging app cannot share the selected target core or nest insi
   }
 });
 
-test('an existing versioned runtime with different bytes fails before local writes instead of overwriting it', async () => {
+test('setup replaces and verifies a corrupt runtime and warns', async () => {
   const f = await fixture();
   const path = f.h.directories.remote + '/runtime-v1.mjs';
   await f.h.hc.fileWrite('remote.invalid' as MachineName, path, Buffer.from('unowned-runtime'));
-  await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'runtime-digest-mismatch' });
-  expect(await f.h.hc.fileRead('remote.invalid' as MachineName, path)).toEqual(Buffer.from('unowned-runtime'));
-  expect(JSON.parse(await readFile(f.settings, 'utf8')).theme).toBe('stock');
-  expect(f.cutovers()).toBe(0);
-  expect(await realFs.stat(join(f.request.journalRoot, 'backups')).then(() => true, () => false)).toBe(false);
-  expect((await readJournal(f.request.journalRoot)).entries).toEqual([]);
+  await setupHerdr(f.request, f.parts);
+  expect(await f.h.hc.fileRead('remote.invalid' as MachineName, path)).toEqual(Buffer.from('runtime-v1'));
+  expect(f.warnings.join(' ')).toMatch(/replacing corrupt runtime/i);
+  expect(f.cutovers()).toBe(1);
 });
 
 test('a partial prewrite backup crash is repaired from the unchanged pinned original before installing', async () => {

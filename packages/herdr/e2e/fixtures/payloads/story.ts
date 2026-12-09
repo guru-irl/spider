@@ -172,13 +172,13 @@ export async function remoteStory(original: Suite, options: { secondMachine?: bo
   runtime.cwd = destinationCwd;
   if (options.secondMachine) {
     const second = await secondDestination(suite);
-    config.machines.push({ ...primary, name: second, aliases: [], runtime: { ...runtime, directory: destinationPath(suite, join(destinationRoot(suite), 'runtime-second')) } });
+    config.machines.push({ ...primary, name: second, aliases: [], runtime: { ...runtime, directory: suite.options.tier === 'remote' ? destinationPath(suite, join(destinationRoot(suite), 'runtime-second')) : join(suite.cores!.dest.env.HOME, 'runtime-second') } });
   }
   const absent = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'machines'].map(name => join(config.app.home, 'mods', `spider-${name}`));
   absent.push(join(config.app.home, 'layouts/Spider.json'));
   if (suite.options.tier !== 'remote') absent.push(...config.machines.map(machine => machine.runtime.directory));
   else for (const machine of config.machines) {
-    const path = join(machine.runtime.directory, `spider-remote-runtime-${suite.packed.digests['dist/herdr/remote-runtime.mjs'].slice(0, 16)}.mjs`);
+    const path = join(machine.runtime.directory, '..', `spider-remote-runtime-${suite.packed.digests['dist/herdr/remote-runtime.mjs'].slice(0, 16)}.mjs`);
     assert.equal(await readDestination(suite, machine.name, path), null, 'fresh destination has no installed runtime');
   }
   for (const path of absent) assert.equal(await lstat(suite.ownPath(path)).catch(error => { if (error.code === 'ENOENT') return null; throw error; }), null, 'fresh setup output must be absent');

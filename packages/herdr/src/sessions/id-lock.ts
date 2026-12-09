@@ -26,7 +26,7 @@ interface IdLockRecord {
   version: 1;
   sessionId: string;
   identity: ProcessIdentity;
-  bootId: string;
+  bootId?: string;
   adoptionPending: boolean;
   token: string;
   handoff?: IdLockHandoff;
@@ -89,7 +89,7 @@ const coreIdValid = (value: unknown): value is string => typeof value === 'strin
 
 function parseRecord(value: unknown, sessionId: string): IdLockRecord {
   const record = value as IdLockRecord;
-  if (!record || record.version !== 1 || record.sessionId !== sessionId || !validIdentity(record.identity) || typeof record.bootId !== 'string' || record.bootId !== record.bootId.trim() || typeof record.adoptionPending !== 'boolean' || typeof record.token !== 'string' || !/^[a-f0-9]{64}$/.test(record.token)) {
+  if (!record || record.version !== 1 || record.sessionId !== sessionId || !validIdentity(record.identity) || record.bootId !== undefined && (typeof record.bootId !== 'string' || record.bootId !== record.bootId.trim()) || typeof record.adoptionPending !== 'boolean' || typeof record.token !== 'string' || !/^[a-f0-9]{64}$/.test(record.token)) {
     throw new HerdrError('invalid-session-id-lock', 'Session ID ownership record is invalid');
   }
   if (record.handoff !== undefined && (!record.handoff || !operationIdValid(record.handoff.operationId) || !nonceValid(record.handoff.nonce) ||
@@ -107,7 +107,7 @@ export async function inspectIdLock(root: string, sessionId: string): Promise<Id
   const value = await readIdLockJson(file);
   if (value === null) return null;
   const record = parseRecord(value, sessionId);
-  return { identity: { ...record.identity }, bootId: record.bootId, pendingOperationId: record.handoff?.operationId ?? null,
+  return { identity: { ...record.identity }, bootId: record.bootId ?? '', pendingOperationId: record.handoff?.operationId ?? null,
     pendingFile: record.handoff?.file ?? null, pendingCoreId: record.handoff?.coreId ?? null, operationId: record.operationId ?? null };
 }
 
@@ -151,7 +151,7 @@ async function* idLockRecords(root: string): AsyncGenerator<IdLockRecord> {
 export async function listIdLockOwners(root: string): Promise<Array<{ sessionId: string; identity: ProcessIdentity; bootId: string }>> {
   const owners = [];
   for await (const { sessionId, identity: { pid, startIdentity }, bootId } of idLockRecords(root)) {
-    owners.push({ sessionId, identity: { pid, startIdentity }, bootId });
+    owners.push({ sessionId, identity: { pid, startIdentity }, bootId: bootId ?? '' });
   }
   return owners;
 }
@@ -202,7 +202,6 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
   if (typeof sessionId !== 'string' || !sessionId || sessionId.includes('\0') || !validIdentity(identity)) throw new HerdrError('invalid-session-id-lock', 'Session ID and process identity are required');
   const readBootId = () => (options.bootId ?? localBootId)().then(value => value.trim()).catch(() => '');
   const bootId = await readBootId() || await readBootId();
-  if (!bootId) throw new HerdrError('session-id-owner', 'Cannot determine this machine\'s boot identity');
   const stateRoot = resolve(root);
   await privateDirectory(stateRoot);
   await checkPrivate(stateRoot, true);
@@ -230,6 +229,7 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
     if (value === null) return null;
     return parseRecord(value, sessionId);
   }
+  let claimBootId = bootId;
   const token = await locked(async () => {
     const previous = await read();
     if (options.handoff) {
@@ -242,6 +242,7 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
         throw new HerdrError('session-id-owner', 'Cannot adopt the session ID handoff');
       }
       const { handoff: _handoff, ...record } = previous;
+      claimBootId = previous.bootId ?? '';
       const nextToken = randomBytes(32).toString('hex');
       await writePrivateJson(file, { ...record, identity: { pid: identity.pid, startIdentity: identity.startIdentity },
         operationId: handoff.operationId, adoptionPending: false, token: nextToken });
@@ -253,15 +254,17 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
       }
       // Old macOS records contain formatted kern.boottime, not a UUID. A format
       // change alone is not evidence of a reboot; keep probing the prior owner.
-      const sameOrUnknownBoot = !bootIdChanged(previous.bootId, bootId);
+      const sameOrUnknownBoot = !bootIdChanged(previous.bootId ?? '', bootId);
       const sameIdentity = previous.identity.pid === identity.pid && previous.identity.startIdentity === identity.startIdentity;
       if (sameOrUnknownBoot && sameIdentity) {
         if (previous.handoff && options.exclusive && options.recoverPending === previous.handoff.operationId && previous.bootId === bootId) return previous.token;
         if (previous.handoff || options.exclusive) throw new HerdrError('session-id-owner', 'Session ID is already owned');
-        if (!previous.adoptionPending && previous.bootId === bootId) return previous.token;
+        claimBootId = bootId || previous.bootId || '';
+        if (!previous.adoptionPending && (previous.bootId === bootId || !bootId)) return previous.token;
         // After handoff, the launcher must not release the adopted owner's lock.
         const token = previous.adoptionPending ? randomBytes(32).toString('hex') : previous.token;
-        await writePrivateJson(file, { ...previous, bootId, adoptionPending: false, token });
+        const { bootId: _bootId, ...withoutBoot } = previous;
+        await writePrivateJson(file, { ...withoutBoot, ...(claimBootId ? { bootId: claimBootId } : {}), adoptionPending: false, token });
         return token;
       }
       if (sameOrUnknownBoot) {
@@ -271,7 +274,7 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
       }
     }
     const token = randomBytes(32).toString('hex');
-    await writePrivateJson(file, { version: 1, sessionId, identity: { pid: identity.pid, startIdentity: identity.startIdentity }, bootId, adoptionPending: false, token } satisfies IdLockRecord);
+    await writePrivateJson(file, { version: 1, sessionId, identity: { pid: identity.pid, startIdentity: identity.startIdentity }, ...(bootId ? { bootId } : {}), adoptionPending: false, token } satisfies IdLockRecord);
     return token;
   });
   return {
@@ -279,7 +282,7 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
       return locked(async () => {
         const current = await read();
         return !!current && current.token === token && current.identity.pid === identity.pid && current.identity.startIdentity === identity.startIdentity &&
-          current.bootId === bootId && !current.handoff && !current.adoptionPending;
+          (current.bootId ?? '') === claimBootId && !current.handoff && !current.adoptionPending;
       });
     },
     async release() {

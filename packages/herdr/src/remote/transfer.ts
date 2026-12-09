@@ -5,6 +5,7 @@ import { constants as fileFlags } from 'node:fs';
 import { join, posix } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { HcClient, MachineName } from '../contracts.js';
+import { assertRemoteRuntimeLocation } from './runtime-location.js';
 import { RAW_CHUNK_BYTES, sha256, RemoteRuntimeError, readBoundedFile, atomicRuntimeFile, type PayloadStream, type RuntimeReceipt, type RemoteChunkIndex, type RemoteChunk, type RemoteChunkPageRef } from './runtime.js';
 export interface RemoteLogLocation { on: MachineName; directory: string; jobId: string; nonce: string; requestSha256: string }
 export interface LogSink {
@@ -174,9 +175,12 @@ export async function createFileLogSink(directory: string, options: { maxCapture
   };
 }
 /** Setup reuses an already verified versioned install, never uploads the runtime per job. */
-export async function ensureRemoteRuntime(client: HcClient, on: MachineName, path: string, bytes: Buffer, expectedSha256: string): Promise<void> {
+export async function ensureRemoteRuntime(client: HcClient, target: { on: MachineName; runtimePath: string; directory: string; nodePath: string }, bytes: Buffer, expectedSha256: string): Promise<void> {
+  const { on, runtimePath: path } = target;
   if (!posix.isAbsolute(path) || sha256(bytes) !== expectedSha256) throw new RemoteRuntimeError('runtime-install-invalid', 'Expected an absolute path and matching runtime digest');
+  await assertRemoteRuntimeLocation(client, target, false, true);
   try { if (sha256(await client.fileRead(on, path)) === expectedSha256) return; } catch (error) { if (!missing(error)) throw error; }
   await client.fileWrite(on, path, bytes);
+  await assertRemoteRuntimeLocation(client, target);
   if (sha256(await client.fileRead(on, path)) !== expectedSha256) throw new RemoteRuntimeError('runtime-install-digest-mismatch', 'Installed runtime digest does not match');
 }

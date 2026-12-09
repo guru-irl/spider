@@ -90,7 +90,7 @@ it.each(['top-level', 'nested', 'rpc', 'gone', 'file', 'blocked', 'invalid-heade
   await setupHerdr({ config, configPath, packageRoot: h.root, journalRoot: join(h.root, 'setup') }, {
     globalRoot, preflight: async () => ({ fingerprint: 'fixture', coreIdentity: await h.hc.identity(), mods: [], targets: [], retiredTerminals: [], layoutExport: true }),
     stageLook: async () => [], installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
-    probeMachineNode: async () => { throw new Error('No remote machine'); }, ensureRuntime: async () => [], bootstrapRuntime: async () => {},
+    probeMachineNode: async () => { throw new Error('No remote machine'); }, verifyRuntimeLocation: async () => {}, ensureRuntime: async () => [], bootstrapRuntime: async () => {},
     hc: h.hc, cutover: async () => ({ terminals: [], identities: {} }), verify: async () => ({ failures: [], warnings: [], probes: [] }), rollback: async () => {}, warn() {},
   });
   const dbPath = join(h.root, 'runs.db'), globalPath = join(h.root, 'global.db');

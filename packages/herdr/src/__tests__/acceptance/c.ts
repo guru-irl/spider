@@ -1,3 +1,4 @@
+import { withRuntimeLocationProbe } from '../runtime-location-fixture.js';
 import { buildRuntimeArtifact } from '../runtime-artifact.js';
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
@@ -24,10 +25,9 @@ export async function createRemoteTestFixture(h: HerdrHarness): Promise<RemoteTe
   if (!h.owner) throw new Error('Start the isolated harness before remote tests');
   const on = 'remote.invalid' as RuntimeTarget['on']; const runtimePath = join(h.directories.remote, 'remote-runtime.mjs');
   if (h.mode === 'fake') await h.scenario({ steps: [{ argvPrefix: ['file', 'read'], argvIncludes: [runtimePath], once: true, stderr: { error: { kind: 'not_found', message: 'Runtime is not installed' } }, exitCode: 3 }] }, 'remote');
-  const runtimeBytes = await buildRuntimeArtifact();
-  await ensureRemoteRuntime(h.hc, on, runtimePath, runtimeBytes, sha256(runtimeBytes));
+  const runtimeBytes = await buildRuntimeArtifact(), programRoot = join(h.directories.remote, 'programs');
+  await ensureRemoteRuntime(h.mode === 'fake' ? withRuntimeLocationProbe(h.hc) : h.hc, { on, nodePath: h.nodeBinary, runtimePath, directory: programRoot }, runtimeBytes, sha256(runtimeBytes));
   const stream = h.hc.events(); await stream.ready;
-  const programRoot = join(h.directories.remote, 'programs');
   const install = await h.hc.run({ argv: [h.nodeBinary, runtimePath, '--install', programRoot], cwd: null, on, labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe }, noNotify: true, background: true, outliveParent: true });
   const installDeadline = Date.now() + 5000; let installed = await stream.lookup(install.address);
   while (installed?.state !== 'finished' && Date.now() < installDeadline) { await new Promise(r => setTimeout(r, 25)); installed = await stream.lookup(install.address); }
@@ -85,7 +85,7 @@ export async function createRemoteTestFixture(h: HerdrHarness): Promise<RemoteTe
   const fixture: RemoteTestFixture = {
     started, detached, consumed, cancellations, transportLost: false,
     ports: {
-      hc: h.hc, jobs, clock: Date.now, environmentPolicy: env => ({ ...env }), prepare: prepareRemoteProgram,
+      hc: h.mode === 'fake' ? withRuntimeLocationProbe(h.hc) : h.hc, jobs, clock: Date.now, environmentPolicy: env => ({ ...env }), prepare: prepareRemoteProgram,
       target: async machine => {
         if (machine !== on) throw Object.assign(new Error('Missing machine'), { code: 'machine-not-found' });
         return { on, cwd: h.directories.remote, directory: programRoot, commands: { javascript: [h.nodeBinary], python: ['/usr/bin/python3'], shell: ['/bin/sh'] }, environment: {}, nodePath: h.nodeBinary, runtimePath, runtimeSha256: sha256(runtimeBytes) };

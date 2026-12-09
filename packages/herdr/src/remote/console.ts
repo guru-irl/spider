@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { assertRemoteRuntimeLocation } from './runtime-location.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { mkdir, lstat, realpath } from 'node:fs/promises';
@@ -263,9 +264,9 @@ export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & {
     fileWrite: writeSourceFile,
     publishViewLease: writeSourceFile,
   };
-  return openAgentConsoleView(request, source, env);
+  return openAgentConsoleView(request, source, env, true);
 }
-export async function openAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: ConsoleViewClient, env: Readonly<NodeJS.ProcessEnv> = process.env): Promise<AgentConsoleHandle | null> {
+export async function openAgentConsoleView(request: AgentConsoleLaunch & { displayLeaseFile: string }, hc: ConsoleViewClient, env: Readonly<NodeJS.ProcessEnv> = process.env, allowLocal = false): Promise<AgentConsoleHandle | null> {
   const owner = consoleOwner(request, env); if (!owner) return null;
   if (!request.displayLeaseFile.startsWith('/') && !/^[A-Za-z]:[\\\\/]/.test(request.displayLeaseFile) || request.displayLeaseFile.includes('\0')) throw new HerdrError('console-lease-invalid', 'Console display lease must be absolute');
   const key = consoleKey(owner, request.on);
@@ -309,6 +310,7 @@ export async function openAgentConsoleView(request: AgentConsoleLaunch & { displ
       sessionId: owner.sessionId, generation: owner.generation, consoleId: store.consoleId }));
     if (existing) return remember({ address: cachedAddress ?? existing.address, coreId: machine.id });
     const name = 'console-' + createHash('sha256').update(key).digest('hex').slice(0, 20);
+    await assertRemoteRuntimeLocation(hc, request.target, allowLocal);
     let handle: TerminalHandle;
     try {
       handle = await hc.run({ name,

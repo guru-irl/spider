@@ -44,7 +44,7 @@ async function installedConfig() {
   const parts: SetupParts = {
     globalRoot, preflight: async () => ({ fingerprint: 'config-fixture', coreIdentity: { coreId: 'fixture', socket: join(root, 'core.sock'), sessionNamespace: 'fixture' } as never, mods: [], targets: [], retiredTerminals: [], layoutExport: true }),
     stageLook: async () => [], installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
-    ensureRuntime: async () => [], bootstrapRuntime: async () => {}, probeMachineNode: async () => { throw new Error('No machines'); },
+    verifyRuntimeLocation: async () => {}, ensureRuntime: async () => [], bootstrapRuntime: async () => {}, probeMachineNode: async () => { throw new Error('No machines'); },
     hc: { fileRead: async () => { throw new Error('No machines'); }, fileWrite: async () => { throw new Error('No machines'); } },
     cutover: async () => ({ terminals: [], identities: {} }), verify: async () => ({ failures: [], warnings: [], probes: [] }), rollback: async () => {}, warn: message => { throw new Error(message); },
   };

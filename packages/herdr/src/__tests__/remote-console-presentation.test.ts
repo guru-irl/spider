@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { expect, test, vi } from 'vitest';
 import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
@@ -34,7 +35,7 @@ async function fixture() {
   const env = { HC_TERMINAL_ID: 't7' };
   const facts = async (address: TerminalAddress): Promise<PaneTerminalFacts> => { const terminal = await hc.get(address); return { terminal: { ...terminal, address }, createdMs: 100, title: 'Writer', app: null, status: null, currentCwd: null, identityLabels: terminal.labels }; };
   const discovery = createPaneConsoleDiscovery({ hc, ownsRun: async () => true, validateOwner: async actual => actual.sessionId === owner.sessionId && actual.generation === owner.generation, readFacts: facts });
-  return { root, owner, request, env, hc, launches, killed, files, terminals, facts, discovery, close: () => rm(root, { recursive: true, force: true }) };
+  return { root, owner, request, env, hc: withRuntimeLocationProbe(hc), launches, killed, files, terminals, facts, discovery, close: () => rm(root, { recursive: true, force: true }) };
 }
 test('retention-only console support starts no hidden viewer', async () => {
   const f = await fixture();

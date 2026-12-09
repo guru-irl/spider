@@ -143,7 +143,7 @@ export interface DoctorParts {
 export function probeLaunch(target: ProbeTarget): HcRunRequest {
   return { argv: [target.nodePath, '--version'], cwd: null, on: target.machine,
     labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe },
-    background: true, outliveParent: true, noNotify: true };
+    parent: null, background: true, outliveParent: true, noNotify: true };
 }
 export function checkNodeVersion(version: string): boolean {
   const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(version.trim());

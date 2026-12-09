@@ -19,6 +19,7 @@ export function selectedProcessInventory(config: HerdrConfig, inventory: Process
     return selectors.some(selector => 'name' in selector && selector.name === record.sessionName && (!selector.sessionId || selector.sessionId === record.sessionId));
   };
   return { ...inventory,
+    probeIdLock: inventory.probeIdLock ?? inventory.probe,
     probe: async pid => {
       const process = await inventory.probe(pid);
       if (process.kind === 'live') {

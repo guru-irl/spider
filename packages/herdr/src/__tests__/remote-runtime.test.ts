@@ -4,10 +4,10 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, symlink, chmod, stat, access, appendFile, utimes } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { resolve, join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { collectRemoteChunks, createFileLogSink, ensureRemoteRuntime, type LogSink, type RemoteLogLocation } from '../remote/transfer.js';
 import { createHerdrHarness } from './testutil.js';
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { buildRuntimeArtifact } from './runtime-artifact.js';
 let runtimeArtifact: Buffer;
 beforeAll(async () => { runtimeArtifact = await buildRuntimeArtifact(); }, 5000);
@@ -50,12 +50,12 @@ async function runtime(code: string, options: { args?: string[]; deadline?: numb
   const request = { version: 1, jobId: 'job', nonce, programNonce, argv: options.argv ?? [process.execPath, source, ...(options.args ?? [])], cwd: options.cwd === undefined ? root : options.cwd, env: {}, files: [{ path: marker, sha256: hash(programNonce) }, { path: source, sha256: options.digest ?? hash(code) }], releaseWindowMs: options.deadline === undefined ? 10000 : Math.max(1, options.deadline - Date.now()), ...(options.console ? { consoleDirectory } : {}) };
   const requestPath = join(root, 'request.json'); const bytes = JSON.stringify(request);
   await writeFile(requestPath, bytes); await writeFile(requestPath + '.sha256', hash(bytes));
-  const wrapper = join(root, 'wrapper.mjs');
-  await writeFile(wrapper, `import { runRemoteRuntime } from ${JSON.stringify(fileURLToPath(new URL('../remote/runtime.ts', import.meta.url)))}; process.exitCode = await runRemoteRuntime(${JSON.stringify(requestPath)});`);
+  const wrapper = join(root, 'wrapper.mjs'), artifact = join(root, 'remote-runtime.mjs');
+  await writeFile(artifact, runtimeArtifact);
+  // The runtime imports bundled dependencies; Node cannot resolve source .js imports from .ts files.
+  await writeFile(wrapper, `import { runRemoteRuntime } from ${JSON.stringify(artifact)}; process.exitCode = await runRemoteRuntime(${JSON.stringify(requestPath)});`);
   let command = [wrapper];
   if (options.direct) {
-    const artifact = join(root, 'remote-runtime.mjs');
-    await writeFile(artifact, runtimeArtifact);
     command = [artifact, requestPath];
     if (options.slowChunkWrites) {
       await writeFile(wrapper, `import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
@@ -98,9 +98,9 @@ async function runtimeThroughHc(mode: 'fake' | 'hc'): Promise<void> {
     const programRoot = join(h.directories.remote, 'programs'), directory = join(programRoot, 'a'.repeat(32));
     if (mode === 'fake') await h.scenario({ steps: [{ argvPrefix: ['file', 'read'], argvIncludes: [runtimePath], once: true, stderr: { error: { kind: 'not_found', message: 'Runtime is not installed' } }, exitCode: 3 }] }, 'remote');
     const runtimeSource = runtimeArtifact;
-    await ensureRemoteRuntime(h.hc, on, runtimePath, runtimeSource, hash(runtimeSource));
+    await ensureRemoteRuntime(mode === 'fake' ? withRuntimeLocationProbe(h.hc) : h.hc, { on, nodePath: h.nodeBinary, runtimePath, directory: programRoot }, runtimeSource, hash(runtimeSource));
     const writesBefore = (await h.calls()).filter(c => c.argv[0] === 'file' && c.argv[1] === 'write').length;
-    await ensureRemoteRuntime(h.hc, on, runtimePath, runtimeSource, hash(runtimeSource));
+    await ensureRemoteRuntime(mode === 'fake' ? withRuntimeLocationProbe(h.hc) : h.hc, { on, nodePath: h.nodeBinary, runtimePath, directory: programRoot }, runtimeSource, hash(runtimeSource));
     expect((await h.calls()).filter(c => c.argv[0] === 'file' && c.argv[1] === 'write')).toHaveLength(writesBefore);
     const events = h.hc.events(); await events.ready;
     const installed = await h.hc.run({ argv: [h.nodeBinary, runtimePath, '--install', programRoot], cwd: null, on, labels: {}, noNotify: true, background: true, outliveParent: true });

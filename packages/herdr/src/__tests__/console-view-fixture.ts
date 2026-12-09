@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { mkdir } from 'node:fs/promises';
 import { atomicRuntimeFile } from '../remote/runtime.js';
 import { dirname, join } from 'node:path';
@@ -14,6 +15,6 @@ export async function openRetainedConsole(request: AgentConsoleLaunch, hc: HcCli
   await atomicRuntimeFile(displayLeaseFile, JSON.stringify({ version: 1, sessionId: request.owner.sessionId, generation: request.owner.generation, consoleId: store.consoleId,
     runId: env.PI_SUBAGENT_CHILD === '1' ? env.PI_SUBAGENT_RUN_ID : null, expiresAt: Date.now() + 20000 }));
   // Both isolated core fixtures share this test filesystem; emulate the private remote lease publication.
-  const client = { ...hc, publishViewLease };
+  const client = withRuntimeLocationProbe({ ...hc, publishViewLease });
   return openAgentConsoleView({ ...request, job: undefined, displayLeaseFile }, client, env);
 }

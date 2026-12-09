@@ -36,7 +36,7 @@ async function fixture(onTestFinished: (cleanup: () => Promise<void>) => void) {
   const parts: SetupParts = {
     preflight: async () => preflight,
     stageLook: stageEmpty, installFiles: stageEmpty, generateTemplates: stageEmpty, installResume: stageEmpty,
-    probeMachineNode: unexpected, ensureRuntime: stageEmpty, bootstrapRuntime: unexpected,
+    probeMachineNode: unexpected, verifyRuntimeLocation: async () => {}, ensureRuntime: stageEmpty, bootstrapRuntime: unexpected,
     hc: { fileRead: unexpected, fileWrite: unexpected }, cutover: unexpected,
     verify: async () => ({ failures: [], warnings: [], probes: [] }), rollback: unexpected, warn: () => {},
   };

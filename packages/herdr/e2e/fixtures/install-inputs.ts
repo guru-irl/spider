@@ -36,7 +36,7 @@ export function installationConfig(suite: Suite, appBinary: string): FullHerdrCo
     agentDirectory: suite.directories.PI_CODING_AGENT_DIR, globalRoot: suite.directories.SPIDER_GLOBAL_ROOT,
     shellRc: join(suite.root, 'rc'), spaces: [],
     machines: [{ name: suite.cores.machine, aliases: ['route.invalid'], inUse: true, nodePath: process.execPath,
-      runtime: { directory: join(suite.root, 'r'), cwd: join(suite.root, 'dwork'), commands: { shell: ['/bin/sh'], javascript: [process.execPath] } } }],
+      runtime: { directory: join(suite.cores!.dest.env.HOME, 'r'), cwd: join(suite.root, 'dwork'), commands: { shell: ['/bin/sh'], javascript: [process.execPath] } } }],
     limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 }, retention: { foregroundDays: 7 }, admin: { wrappers: [] },
   }) };
 }
@@ -77,7 +77,7 @@ export async function prepareInstallInputs(original: Suite, options: InstallOpti
 export async function installFresh(suite: Suite, options: InstallOptions = {}): Promise<FreshInstallation> {
   const inputs = await prepareInstallInputs(suite, { ...await remoteInstallOptions(suite), ...options });
   const absent = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'machines'].map(name => join(inputs.config.app.home, 'mods', `spider-${name}`));
-  absent.push(join(inputs.config.app.home, 'layouts/Spider.json'), join(suite.root, 'r'));
+  absent.push(join(inputs.config.app.home, 'layouts/Spider.json'), join(suite.cores!.dest.env.HOME, 'r'));
   for (const path of absent) {
     const info = await lstat(path).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
     if (info) throw new HarnessError('installation-not-fresh', path);

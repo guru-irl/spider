@@ -349,16 +349,16 @@ it("returns a negotiated reply through the real broker waiter without another tu
   }, false, undefined, "hub");
 });
 
-it("answers a negotiated broker ask using the original grant and reversed pins", async () => {
+it("answers a negotiated broker ask after reconnect using the original grant and reversed pins", async () => {
   const generation = vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue("active-link");
   const replies: LinkDispatchOperation[] = [];
   vi.spyOn(route, "submitHubLinkOperation").mockImplementation(async (_root, hub, operation): Promise<LinkResult> => {
     replies.push(operation);
     if (operation.kind !== "deliver") throw new Error("A reply must not resolve the asker again");
-    // The real handoff performs this authorization. Capture the outbound operation
-    // rather than requiring a configured remote core in a unit test.
+    // The real handoff authorizes with the original thread generation, not
+    // the replacement link's generation. The remote core is not used here.
     const check = await requestLinkBroker(getAgentDirPath(), { kind: "authorizeThread", delivery: "reply",
-      askId: "negotiated-question", asker: operation.target, recipient: operation.from, generation: operation.generation });
+      askId: "negotiated-question", asker: operation.target, recipient: operation.from, generation: "active-link" });
     expect(check.kind).toBe("threadAuthorized");
     return { kind: "result", machineId: hub, generation: operation.generation, operationId: operation.operationId,
       for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
@@ -387,12 +387,12 @@ it("answers a negotiated broker ask using the original grant and reversed pins",
     const messages = [{ role: "custom", ...inbound }];
     for (const handler of host.hooks.get("context") ?? []) await handler({ type: "context", messages }, host.ctx);
     generation.mockResolvedValueOnce("retired-and-replaced");
-    expect((await execute("reply", undefined, "not on a replacement link")).details).toMatchObject({ error: true, code: "changed" });
-    expect(replies).toEqual([]);
     const reply = await execute("reply", undefined, "answer");
     expect(reply.details).toMatchObject({ delivered: true, replyTo: message.id, replyPeer: { remote: true } });
-    expect(replies).toMatchObject([{ kind: "deliver", delivery: "reply", toMachineId: boxMachineId, generation: "active-link",
+    expect(replies).toMatchObject([{ kind: "deliver", delivery: "reply", toMachineId: boxMachineId, generation: "retired-and-replaced",
       from: target, target: from, replyTo: message.id, message: { text: "answer" } }]);
+    expect(await requestLinkBroker(getAgentDirPath(), { kind: "getReplyGrant", askId: message.id, recipient: target }))
+      .toEqual({ kind: "refused", code: "changed" });
   }, true, undefined, "hub");
 });
 

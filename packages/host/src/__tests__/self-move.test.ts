@@ -5,6 +5,8 @@ import { openDbAt, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import * as nativePaths from "../../../db-core/src/native-paths";
 import * as hc from "@spider/herdr/client/hc";
 import * as jobIdentity from "@spider/herdr/jobs/handoff";
+import * as idLock from "@spider/herdr/sessions/id-lock";
+import * as localProcess from "@spider/roam/relocate/local-process";
 import { jobJournalRoot } from "@spider/herdr/jobs/store";
 import * as hub from "@spider/roam/relocate/service";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
@@ -175,7 +177,6 @@ it.each([
   ["in RPC mode", { mode: "rpc" }, () => {}],
   ["without a UI", { headless: true, mode: "tui" }, () => {}],
   ["outside a Herdr pane", {}, () => vi.stubEnv("HC_TERMINAL_ID", undefined)],
-  ["under a shell in a Herdr pane", {}, f => { f.pane.pid = process.pid + 1; }],
   ["in a finished Herdr pane", {}, f => { f.pane.state = "finished"; }],
   ["when Herdr cannot answer", {}, f => f.herdr.mockRejectedValue(new Error("Herdr is unavailable"))],
 ] satisfies [string, Parameters<typeof fixture>[0], (f: ReturnType<typeof fixture>) => unknown][])("refuses an unhomed session %s without queueing a move", async (_scenario, options, arrange) => {
@@ -186,6 +187,22 @@ it.each([
   expect(result.details).not.toHaveProperty("queued");
   await f.finishTurn();
   expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it.each(["matched", "reused lock", "reparented", "missing descendant"] as const)("checks a shell-started self-move with %s", async mode => {
+  const f = fixture({ unhomed: true });
+  f.pane.pid = process.pid + 1;
+  vi.spyOn(jobIdentity, "processStartIdentity").mockReturnValue("current-birth");
+  vi.spyOn(idLock, "localBootId").mockResolvedValue("boot");
+  vi.spyOn(idLock, "inspectIdLock").mockResolvedValue({ identity: { pid: process.pid, startIdentity: mode === "reused lock" ? "old-birth" : "current-birth" },
+    bootId: "boot", pendingOperationId: null, pendingFile: null, pendingCoreId: null, operationId: null });
+  vi.spyOn(localProcess, "localProcessTree").mockResolvedValue({ descendants: mode === "missing descendant" ? [] :
+    [{ pid: process.pid, startIdentity: "current-birth", command: "pi", ...(mode === "reparented" ? { ancestryVerified: false as const } : {}) }], groups: [] });
+  const result = await f.request();
+  if (mode === "matched") expect(result).toMatchObject({ isError: false, details: { queued: true } });
+  else expect(result).toMatchObject({ isError: true, details: { code: "herdr-pane-required" } });
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledTimes(mode === "matched" ? 1 : 0);
 });
 
 it("refuses an unhomed admission with a legacy home row", async () => {

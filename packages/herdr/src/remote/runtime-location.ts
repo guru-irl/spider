@@ -54,7 +54,7 @@ export async function remoteRuntimeProbe(hc: HcClient, target: Pick<RuntimeTarge
     await stream.ready;
     const launch: HcRunRequest = { on: target.on, cwd: null, labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe }, background: true, outliveParent: true, noNotify: true, parent: null, argv };
     const terminal = await hc.run(launch);
-    if (terminal.coreId !== expectedCore || !(terminal.address.startsWith(`${target.on}/`) || terminal.address.startsWith(`${expectedCore}/`) || allowLocal && !terminal.address.includes('/')))
+    if (terminal.coreId !== expectedCore || !(terminal.address.startsWith(`${target.on}/`) || terminal.address.startsWith(`${expectedCore}/`) || terminal.address.startsWith(`${machines[0].name}/`) || allowLocal && !terminal.address.includes('/')))
       throw new HerdrError('runtime-bootstrap-failed', 'Runtime probe returned a different destination');
     address = terminal.address;
     const deadline = Date.now() + 10000;

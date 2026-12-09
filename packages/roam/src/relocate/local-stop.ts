@@ -3,6 +3,7 @@ import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import { bootIdChanged, localBootId, type IdLockObservation } from "@spider/herdr/sessions/id-lock";
+import { HERDR_KINDS } from "@spider/herdr/contracts";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -13,6 +14,7 @@ import { decodeStopMode, decodeStopProof, knownText, localRecordRows, readLocalR
   recordBlocker, recordReadBlockers, safePid, sameProcess, writeLocalRecord,
   type Capture, type Child, type HostedCapture, type Identity, type ModeRecord, type Proof } from "./local-records";
 import type { LocalDurableTerminal, LocalIO, LocalRuntime } from "./local";
+import { isPiTitle } from "./local-process";
 import { createStopWork, type HostedCancellation, type HostedRunBinding } from "./local-stop-work";
 import type { OwnerGeneration, StopBlocker, StopMode, StopObservation } from "./session-stop-types";
 import type { RelocateAdapterOptions, RelocateHome, SessionId, StoppedHome } from "./types";
@@ -21,6 +23,8 @@ const modeState = "relocate-stop-mode", proofState = "relocate-stop-proof";
 const graceMs = 5_000, probeMs = 100, terminalReadMs = 1_500;
 const processStartResolutionMs = 1_000; // ps lstart reports whole seconds.
 const unavailable = "The local session or its work could not be verified.";
+const auxiliaryKinds = new Set<string>([...Object.values(HERDR_KINDS).filter(kind => kind !== HERDR_KINDS.session), "roam-proxy"]);
+export const isAuxiliaryTerminalKind = (kind: unknown): boolean => typeof kind === "string" && auxiliaryKinds.has(kind);
 const expired = "The local stop check ran out of time.";
 type Evidence = StopObservation["evidence"];
 type Signal = Parameters<LocalIO["signal"]>[1];
@@ -31,6 +35,26 @@ type Location = { file: string | null; cwd: string | null; local: boolean };
 type Owner = { generation: OwnerGeneration; terminal: string | null; admitted: boolean };
 type OwnerScan = { owner: Owner | null; terminalsKnown: boolean };
 type StateLock = <T>(id: SessionId, run: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
+
+/** Labels survive a core restart. A Pi process or an exact launch, not a label alone, can own the session. */
+export async function terminalMayOwnSession(id: SessionId, t: Terminal, io: Pick<LocalIO, "probe" | "tree">,
+  admitted?: Identity | null): Promise<boolean> {
+  if (t.state !== "live") return false;
+  if (admitted && t.pid === admitted.pid) return true;
+  if (isAuxiliaryTerminalKind(t.kind)) return false;
+  const starting = t.launch?.sessionId === id;
+  if (t.pid === null) return starting;
+  const root = await io.probe(t.pid);
+  if (root.kind === "absent") return false;
+  if (root.kind === "live" && root.pi || starting) return true;
+  const tree = await io.tree(t.pid, { verifyAncestry: true });
+  for (const child of tree.descendants) {
+    if (!isPiTitle(child.command) || child.ancestryVerified === false || admitted && sameProcess(child, admitted)) continue;
+    const current = await io.probe(child.pid);
+    if (current.kind === "live" && current.pi && current.startIdentity === child.startIdentity) return true;
+  }
+  return false;
+}
 
 const pending = (reason: string, blockers: readonly StopBlocker[] = []): Evidence =>
   ({ kind: "pending", reason, blockers: [...new Map(blockers.map(blocker => [JSON.stringify(blocker), blocker])).values()] });
@@ -231,9 +255,14 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
     ];
     const probe = (pid: number, until?: number) => time.read(() => io.probe(pid), until);
     const inspect = () => time.read(() => io.inspect(id));
-    async function liveTerminals(detail: boolean, admittedPid?: number) {
+    async function ownerTerminals(admitted?: Identity | null) {
       const timeout = Math.min(terminalReadMs, options.limits.controlMs, time.remaining());
-      return (await time.read(() => io.terminals(id, admittedPid, detail, { timeoutMs: timeout }), clock.now() + timeout)).filter(t => t.state === "live");
+      const terminals = await time.read(() => io.terminals(id, admitted?.pid, true, { timeoutMs: timeout, signal: time.signal }), clock.now() + timeout);
+      const owners: Terminal[] = [];
+      for (const terminal of terminals) {
+        if (await time.read(() => terminalMayOwnSession(id, terminal, io, admitted))) owners.push(terminal);
+      }
+      return owners;
     }
     async function lockOwner(lock: IdLockObservation | null): Promise<Identity | null> {
       if (!lock || bootIdChanged(lock.bootId, bootId!)) return null;
@@ -245,7 +274,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
     }
     async function shortCheck(): Promise<boolean> {
       const lock = await inspect();
-      const free = !await lockOwner(lock) && (await liveTerminals(false)).length === 0 && isDeepStrictEqual(await inspect(), lock);
+      const free = !await lockOwner(lock) && (await ownerTerminals()).length === 0 && isDeepStrictEqual(await inspect(), lock);
       await guard();
       return free;
     }
@@ -253,7 +282,7 @@ export function createLocalStop(options: RelocateAdapterOptions, io: LocalIO, wi
       const lock = await inspect(), held = await lockOwner(lock);
       // The exact ID lock can still identify pi if Herdr is offline. In
       // that case neither a lockless owner nor absence can be established.
-      const terminals = await liveTerminals(true, held?.pid).catch(() => null);
+      const terminals = await ownerTerminals(held).catch(() => null);
       const terminal = terminals?.[0];
       function validateLabel(t: Terminal): void {
         const launch = t.launch;

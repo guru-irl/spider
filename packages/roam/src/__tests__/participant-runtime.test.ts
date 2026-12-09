@@ -930,6 +930,32 @@ async function productionLaunchFixture(exitCode: number | null, signal: number |
   return { f, input, intent, operationId, terminal, eventClient, localHc, service };
 }
 
+it("restarts an enrolled session in the last observed live placement after terminal removal", async () => {
+  const f = await productionLaunchFixture(null, null);
+  const bootId = async () => "boot-1", probe = async () => ({ kind: "live" as const, startIdentity: "fixture-start" });
+  const launcher = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 123, startIdentity: "launcher" }, probe, { bootId });
+  const handoff = await launcher.prepareHandoff(f.operationId);
+  const owner = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 987, startIdentity: "fixture-start" }, probe, { bootId, handoff });
+  const ready = { origin: "hub-operation" as const, opId: f.operationId, sessionId: "s-1", epoch: 2,
+    file: f.intent.file, cwd: f.intent.cwd, core: "core-1", terminal: "terminal-1" };
+  recordReadiness(f.f.ports.journal, ready); writeLocal(f.f.global.db, "participant-ready", "s-1", ready);
+  writeLocal(f.f.global.db, "herdr-placement", "s-1", { "herdr.space": "space-a", "herdr.tab": "tab-a" });
+  Object.assign(f.terminal.labels, { "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
+  f.terminal.state = "live";
+  try {
+    expect(await f.input.owner(f.intent)).toMatchObject({ kind: "live" });
+    f.terminal.state = "finished";
+    await owner.release();
+    let placement: Readonly<Record<string, string>> | undefined;
+    vi.mocked(launcherModule.createExactLaunchAdapter).mockImplementation(({ hc }) => ({ async launch() {
+      placement = await hc.placementLabels!("s-1", new AbortController().signal);
+      return { kind: "adopted-exited", operationId: f.operationId };
+    } }) as never);
+    await f.input.launch(f.intent, f.operationId, "reconcile");
+    expect(placement).toEqual({ "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
+  } finally { await f.service.stop(); await owner.release(); await launcher.release(); vi.unstubAllEnvs(); }
+}, 5000);
+
 it.each([
   [23, null, { exitCode: 23 }],
   [null, 9, { signal: 9 }],

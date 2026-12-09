@@ -63,7 +63,7 @@ export interface LocalIO {
   inspect(sessionId: string): Promise<IdLockObservation | null>;
   probe(pid: number, readStartedAt?: boolean): Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean;startedAt?:number}>;
   claimFree(sessionId: string): Promise<void>;
-  cleanup?(sessionId: string, replacement: string): Promise<void>;
+  cleanup?(sessionId: string, replacement: string, terminalPid: number): Promise<void>;
   tree(pid: number, stop?: StopTreeCheck): Promise<SessionProcessTree>;
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
   writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean): Promise<readonly string[]>;
@@ -258,8 +258,13 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       await beforeSpawn?.();
       return hc.run(request,{started(){},exited(){}});
     },
-    async cleanup(sessionId, replacement) {
+    async cleanup(sessionId, replacement, terminalPid) {
       const coreId = await hc.coreId(new AbortController().signal);
+      const row = object(await invokeCli(binary,["get",replacement,"--json"],env,options.limits.replyBytes,undefined,{timeoutMs:options.limits.controlMs}));
+      const labels = object(row.labels);
+      if (row.address !== replacement || row.state !== "live" || row.pid !== terminalPid ||
+          labels["spider.kind"] !== "session" || labels["spider.session"] !== sessionId ||
+          await hc.coreId(new AbortController().signal) !== coreId) return;
       await removeRestoredShells({sessionId,replacement,coreId,
         core:()=>hc.coreId(new AbortController().signal),
         invoke:argv=>invokeCli(binary,argv,env,options.limits.replyBytes,undefined,{timeoutMs:options.limits.controlMs}),inspection:shellInspection});
@@ -703,8 +708,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
             }
           }
           if (terminal?.labels) rememberHerdrPlacement(options.globalDb, id, terminal.labels);
-          if (terminal && io.cleanup) {
-            try { await io.cleanup(id, terminal.terminal); }
+          if (terminal?.pid && io.cleanup) {
+            try { await io.cleanup(id, terminal.terminal, terminal.pid); }
             catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
           }
           return {owner:{kind:"live",pid:lock.identity.pid,terminal:terminal?.terminal ?? null}};

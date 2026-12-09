@@ -112,7 +112,7 @@ function startLocalJob(f: ReturnType<typeof fixture>, owner: string | undefined 
   renameSync(join(dir, "job.part"), join(dir, "job.json"));
 }
 
-function startRemoteJob(f: ReturnType<typeof fixture>, phase: "running" | "disconnected" | "unknown" = "running") {
+function startRemoteJob(f: ReturnType<typeof fixture>, phase: "running" | "disconnected" | "unknown" = "running", evidenceConflict = false) {
   const dir = join(jobJournalRoot(f.root), "sessions", sessionId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, "jobs.part"), JSON.stringify({ version: 1, sessionId, revision: 1, updatedAt: 1, jobs: [{
@@ -122,7 +122,7 @@ function startRemoteJob(f: ReturnType<typeof fixture>, phase: "running" | "disco
       : phase === "unknown" ? { kind: "finished", address: "remote-term", result: { exitCode: null, signal: null, reason: "unknown", finishedAt: 1 } }
       : { kind: "running", address: "remote-term", releasedAt: 1 }, viewer: null, remoteDirectory: "/remote", localDirectory: dir,
     detached: true, noticeMode: "async", notice: "pending", nonce: "fixture", releaseDeadlineAt: 1, originalFinish: null,
-    output: null, callerOwned: true, uncertain: false, evidenceConflict: false, noticeDelivered: false,
+    output: null, callerOwned: true, uncertain: false, evidenceConflict, noticeDelivered: false,
     settledMarked: false, terminalExpired: false, updatedAt: 1,
   }] }), { mode: 0o600 });
   renameSync(join(dir, "jobs.part"), join(dir, "jobs.json"));
@@ -171,6 +171,14 @@ it.each(["disconnected", "unknown"] as const)("queues a move with a warning for 
   expect(f.notices).toEqual([expect.stringMatching(/remote.*job/i)]);
   await f.finishTurn();
   expect(f.relocate).toHaveBeenCalledOnce();
+});
+
+it("refuses a move when a disconnected remote job has conflicting exit evidence", async () => {
+  const f = fixture();
+  startRemoteJob(f, "disconnected", true);
+  expect(await f.request()).toMatchObject({ isError: true, details: { code: "background-jobs-running" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
 });
 
 it("queues a move when the routed child PID has been reused", async () => {

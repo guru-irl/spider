@@ -4,7 +4,7 @@ import { RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
 import type { HcClient, HcEventStream, TerminalAddress, TerminalSummary } from '../contracts.js';
 
 /** Other calls keep their original client semantics; the location probe has a fixed safe reply. */
-export function withRuntimeLocationProbe<T extends HcClient>(hc: T): T {
+export function withRuntimeLocationProbe<T extends HcClient>(hc: T, _options: { runtimeRoot?: boolean } = {}): T {
   const probes = new Map<TerminalAddress, TerminalSummary>();
   let sequence = 0;
   return { ...hc,

@@ -1,9 +1,11 @@
+import { execFileSync } from "node:child_process";
+import { uptime } from "node:os";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { localRunPredicate } from "@spider/db-core/roam/run-origin";
 import { openRoamPathReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import type { StoreKey } from "@spider/db-core/roam/types";
-import { groupHasLiveMembers, readManifestSafe, readReceiptSafe } from "../../../context/src/background-job";
+import { readManifestSafe, readReceiptSafe } from "../../../context/src/background-job";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { ensurePrivateDirectory } from "@spider/herdr/jobs/store";
 import { openDbReadOnly, paths, type Db } from "@spider/db-core";
@@ -11,10 +13,19 @@ import { openLinkedStore } from "@spider/db-core/roam/store-links";
 import { contextStoreLinks } from "./context-placement";
 import type { PlacementV1, RelocateAdapterOptions, SessionId } from "./types";
 
+export function runDefinitelyGone(pid: number | null, birth: string | null): boolean {
+  if (!pid) return false;
+  try {
+    const current = processStartIdentity(pid);
+    return current === null || Boolean(birth && current !== birth);
+  } catch { return false; }
+}
+
 function runWriterBlockers(db: Db, id: SessionId): string[] {
-  const rows = db.prepare(`SELECT r.id,r.pid,r.status FROM runs r WHERE r.session_id=? AND r.status IN ('queued','running','paused','waiting')
-    AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as { id: string; pid: number | null; status: string }[];
-  return rows.map(row => row.status === "waiting"
+  const birth = (db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).some(column => column.name === "pid_start_time") ? "r.pid_start_time" : "NULL AS pid_start_time";
+  const rows = db.prepare(`SELECT r.id,r.pid,${birth},r.status FROM runs r WHERE r.session_id=? AND r.status IN ('queued','running','paused','waiting')
+    AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as { id: string; pid: number | null; pid_start_time: string | null; status: string }[];
+  return rows.filter(row => !runDefinitelyGone(row.pid, row.pid_start_time)).map(row => row.status === "waiting"
     ? `subagent run ${safeName(row.id)} is waiting for a reply. Answer or stop it before moving.`
     : row.pid ? `PID ${row.pid} (pi)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
 }
@@ -46,8 +57,27 @@ export async function contextWriterBlockers(placement: PlacementV1, options: Rel
 
 function safeName(value: string): string { return value.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 96); }
 function pid(value: unknown): number | undefined { return typeof value === "number" && Number.isSafeInteger(value) && value > 1 ? value : undefined; }
-function alive(value: number): boolean {
-  try { return processStartIdentity(value) !== null; } catch { return true; }
+// Legacy manifests have no birth identity. A PID born after the last job
+// record, or before the current boot, cannot be the recorded process.
+function liveJobPid(value: number, recorded: unknown, writtenAt: number): boolean {
+  try {
+    const slack = 3_000;
+    if (writtenAt < Date.now() - uptime() * 1000 - slack) return false;
+    const identity = processStartIdentity(value);
+    if (!identity) return false;
+    if (typeof recorded === "string" && recorded) return identity === recorded;
+    let started: number;
+    if (identity.startsWith("posix:")) {
+      const text = identity.slice(6);
+      started = Date.parse(/(?:GMT|UTC)$/.test(text) ? text : `${text} UTC`);
+    } else if (identity.startsWith("linux:")) {
+      const text = execFileSync("/bin/ps", ["-p", String(value), "-o", "lstart="],
+        { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
+      started = Date.parse(`${text} UTC`);
+      if (processStartIdentity(value) !== identity) return false;
+    } else return false;
+    return Number.isFinite(started) && started <= writtenAt + slack;
+  } catch { return false; }
 }
 async function boundedRecord(file: string): Promise<boolean> {
   try {
@@ -81,37 +111,27 @@ export async function inspectBackgroundScratch(id: SessionId, scratch: string, s
   } catch (error) { if (!strict && (error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   const blockers: BackgroundJobEvidence[] = [];
   for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
     const name = safeName(entry.name);
-    const unreadable: BackgroundJobEvidence = { id: name, description: `background job ${name} (owner unavailable)`, excludedRoots: [], complete: false };
     try {
-      if (!entry.isDirectory()) throw new Error("Invalid background job entry");
       const manifestFile = join(directory, entry.name, "job.json"), receiptFile = join(directory, entry.name, "exit.json");
       const manifest = await boundedRecord(manifestFile) ? readManifestSafe(manifestFile) : undefined;
-      if (!manifest || manifest.schema !== 1 || manifest.id !== entry.name) {
-        // A job without readable ownership cannot be ruled out for this session.
-        blockers.push(unreadable);
-        continue;
-      }
-      if (typeof manifest.ownerSessionId === "string" && manifest.ownerSessionId && manifest.ownerSessionId !== id) continue;
-      const receiptExists = await boundedRecord(receiptFile);
-      const receipt = receiptExists ? readReceiptSafe(receiptFile) : undefined;
+      if (!manifest || manifest.schema !== 1 || manifest.id !== entry.name || manifest.ownerSessionId !== id) continue;
+      const receipt = await boundedRecord(receiptFile) ? readReceiptSafe(receiptFile) : undefined;
+      const manifestTime = (await lstat(manifestFile)).mtimeMs;
+      const receiptTime = receipt ? (await lstat(receiptFile)).mtimeMs : manifestTime;
       const supervisor = pid(manifest.supervisorPid) ?? pid(receipt?.supervisorPid);
       const child = pid(manifest.childPid) ?? pid(receipt?.childPid);
-      const pids = [manifest.supervisorPid, receipt?.supervisorPid, manifest.childPid, receipt?.childPid];
-      const conflict = pids.some(value => value !== undefined && pid(value) === undefined)
-        || (manifest.supervisorPid && receipt?.supervisorPid && manifest.supervisorPid !== receipt.supervisorPid)
-        || (manifest.childPid && receipt?.childPid && manifest.childPid !== receipt.childPid);
-      const unreadableReceipt = strict && receiptExists && !receipt;
-      if (!unreadableReceipt && !conflict && !(supervisor && groupHasLiveMembers(supervisor) !== false) && !(child && alive(child)) && (receipt || supervisor)) continue;
+      const live = [
+        supervisor && liveJobPid(supervisor, manifest.supervisorStartIdentity ?? receipt?.supervisorStartIdentity, pid(manifest.supervisorPid) ? manifestTime : receiptTime) ? supervisor : undefined,
+        child && liveJobPid(child, manifest.childStartIdentity ?? receipt?.childStartIdentity, pid(manifest.childPid) ? manifestTime : receiptTime) ? child : undefined,
+      ].filter((value): value is number => value !== undefined);
+      if (!live.length) continue;
       const executable = Array.isArray(manifest.argv) && typeof manifest.argv[0] === "string" ? safeName(basename(manifest.argv[0])) : "shell";
-      blockers.push({ id: name,
-        description: supervisor || child ? `PID ${child ?? supervisor} (${executable}; background job ${name})` : `background job ${name} (${executable}; PID unavailable)`,
-        excludedRoots: [...new Set(pids.flatMap(value => pid(value) ?? []))],
-        complete: Boolean(manifest.ownerSessionId === id && !unreadableReceipt && !conflict && (supervisor || child)),
-      });
-    } catch (error) {
-      if (!strict) throw error;
-      blockers.push(unreadable);
+      blockers.push({ id: name, description: `PID ${live.at(-1)} (${executable}; background job ${name})`,
+        excludedRoots: [...new Set(live)], complete: true });
+    } catch {
+      // A damaged record cannot establish an owner or a live writer.
     }
   }
   return blockers;

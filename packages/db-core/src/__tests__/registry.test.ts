@@ -957,7 +957,7 @@ it("does not derive a database filename from an unverified repo identity", () =>
 });
 
 
-it.each(["a box", "an unreadable role"] as const)("refuses stale native fallback on %s", condition => {
+it.each(["a box", "an unreadable second role read"] as const)("uses the catalog role for stale native fallback on %s", condition => {
   const { catalog, cwd, root, worktree } = linkedProjectFixture("native");
   const machineId = catalog.prepare("SELECT machine_id FROM roam_meta").pluck().get() as string;
   if (condition === "a box") {
@@ -969,13 +969,18 @@ it.each(["a box", "an unreadable role"] as const)("refuses stale native fallback
   // The role read is a second read-only open after the resolver's snapshot.
   const open = dbCore.openDbReadOnly;
   let calls = 0;
-  const fault = condition === "an unreadable role" ? vi.spyOn(dbCore, "openDbReadOnly").mockImplementation(file => {
+  const fault = condition === "an unreadable second role read" ? vi.spyOn(dbCore, "openDbReadOnly").mockImplementation(file => {
     if (file === catalog.raw.name && ++calls % 2 === 0) throw new Error("role read failed");
     return open(file);
   }) : undefined;
   try {
-    expect(() => resolveProject(cwd, { mode: "read-only" })).toThrow(/box.*native/i);
-    expect(() => resolveProject(cwd, { mode: "read-only", sessionId: "managed", explicitCwd: false })).toThrow(/box.*native/i);
+    if (condition === "a box") {
+      expect(() => resolveProject(cwd, { mode: "read-only" })).toThrow(/box.*native/i);
+      expect(() => resolveProject(cwd, { mode: "read-only", sessionId: "managed", explicitCwd: false })).toThrow(/box.*native/i);
+    } else {
+      expect(resolveProject(cwd, { mode: "read-only" }).storage).toBe("native");
+      expect(resolveProject(cwd, { mode: "read-only", sessionId: "managed", explicitCwd: false }).storage).toBe("native");
+    }
     expect(existsSync(worktree.file)).toBe(false);
   } finally { fault?.mockRestore(); }
 });

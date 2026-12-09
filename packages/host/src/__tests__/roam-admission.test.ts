@@ -24,7 +24,7 @@ const snapshot = (changes: Partial<Snapshot> = {}): Snapshot => ({
 });
 
 const gates: Array<{ close(): Promise<void> }> = [];
-afterEach(async () => { for (const gate of gates.splice(0)) await gate.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+afterEach(async () => { for (const gate of gates.splice(0)) await gate.close(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 function fixture(initial = snapshot(), id = sessionId) {
   const messages: string[] = [], warnings: string[] = [], warningKeys = new Set<string>();
@@ -71,6 +71,26 @@ it.each(["stopped-local", "stopped-foreign", "moving", "unavailable"] as const)(
   else expect(detail).not.toContain("spider roam start");
 });
 
+it("retries a transient home lookup before deciding whether work is allowed", async () => {
+  const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
+  let calls = 0;
+  f.ports.v0Lookup = async () => { if (++calls === 1) throw new Error("catalog busy"); return { kind: "unmanaged" }; };
+  await f.emit("session_start", { reason: "startup" });
+  expect(f.gate.inspect().kind).toBe("ordinary");
+  expect(await f.emit("input", { text: "continue" })).toBeUndefined();
+  expect(calls).toBe(2);
+});
+
+it("does not retry away-home evidence into ordinary admission", async () => {
+  const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
+  let calls = 0;
+  f.ports.v0Lookup = async () => { calls++; return { kind: "unavailable", awayMachine: "away.invalid" }; };
+  await f.emit("session_start", { reason: "startup" });
+  expect(f.gate.inspect().kind).toBe("blocked");
+  expect(f.gate.inspect().blockers[0].detail).toContain("away.invalid");
+  expect(calls).toBe(1);
+});
+
 it("a never-homed session starts normally with one warning when move setup fails", async () => {
   const f = fixture(snapshot({ home: null, states: [], origin: null, participating: false }));
   f.ports.lockUntracked = () => true;
@@ -96,10 +116,25 @@ it("a homeless session continues with one warning when participant preparation f
   expect(f.warnings).toHaveLength(1);
 }, 5000);
 
-it("a failed preparation remains blocked if subsequent discovery finds a participant", async () => {
-  const f = fixture(); f.ports.prepare = async () => { throw new Error("move-setup-failed"); };
+it.each(["prepare", "bindings"] as const)("keeps a verified home usable when %s fails, but refuses moves", async stage => {
+  const f = fixture();
+  if (stage === "prepare") f.ports.prepare = async () => { throw new Error("participant-pi-unavailable"); };
+  else f.ports.activate = async () => { throw new Error("participant-pi-unavailable"); };
   await f.emit("session_start", { reason: "startup" });
-  expect(f.calls.admission).toBe(1); expect(f.gate.inspect().kind).toBe("blocked"); expect(f.calls.lock).toBe(0);
+  expect(f.gate.inspect().kind).toBe("ordinary");
+  expect(f.calls.lock).toBe(1);
+  expect(await f.emit("input", { text: "continue" })).toBeUndefined();
+  expect(f.warnings).toHaveLength(1);
+  await expect(f.gate.freeze("move-a", 3)).rejects.toThrow();
+}, 5000);
+
+it("does not admit an away home when preparation fails", async () => {
+  const f = fixture(snapshot({ home: { ...home, machineId: "away.invalid" } }));
+  f.ports.prepare = async () => { throw new Error("participant-pi-unavailable"); };
+  await f.emit("session_start", { reason: "startup" });
+  expect(f.gate.inspect().kind).toBe("blocked");
+  expect(f.calls.lock).toBe(0);
+  expect(f.messages).toContain(f.gate.inspect().blockers[0].detail);
 }, 5000);
 
 it("a known participant still blocks when its move setup fails", async () => {
@@ -220,6 +255,55 @@ it.each(["resume", "reload"])("%s reports pending while ownership is loading wit
   expect(f.gate.inspect().kind).toBe("ordinary");
   expect(f.calls.lock).toBe(0);
 }, 5000);
+
+it.each(["before_agent_start", "turn_start"] as const)("%s waits for startup admission before deciding", async event => {
+  const f = fixture();
+  let finish!: (value: Snapshot) => void, entered!: () => void;
+  const loading = new Promise<void>(resolve => { entered = resolve; });
+  f.ports.load = () => new Promise(resolve => { finish = resolve; entered(); });
+  const starting = f.emit("session_start", { reason: "startup" });
+  await loading;
+  let settled = false;
+  const turn = f.emit(event).then(() => { settled = true; });
+  await Promise.resolve();
+  const settledEarly = settled, abortedEarly = vi.mocked(f.ctx.abort).mock.calls.length;
+  finish(snapshot());
+  await Promise.all([starting, turn]);
+  expect(settledEarly).toBe(false);
+  expect(abortedEarly).toBe(0);
+  expect(f.ctx.abort).not.toHaveBeenCalled();
+});
+
+it.each(["before_agent_start", "turn_start"] as const)("%s reports and aborts after an away home is confirmed", async event => {
+  const f = fixture();
+  let finish!: (value: Snapshot) => void, entered!: () => void;
+  const loading = new Promise<void>(resolve => { entered = resolve; });
+  f.ports.load = () => new Promise(resolve => { finish = resolve; entered(); });
+  const starting = f.emit("session_start", { reason: "startup" });
+  await loading;
+  const turn = f.emit(event);
+  finish(snapshot({ home: { ...home, machineId: "away.invalid" } }));
+  await Promise.all([starting, turn]);
+  expect(f.ctx.abort).toHaveBeenCalledOnce();
+  expect(f.messages).toContain(f.gate.inspect().blockers[0].detail);
+});
+
+it("reports a startup admission timeout without letting unverified work run", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  let finish!: (value: Snapshot) => void, entered!: () => void;
+  const loading = new Promise<void>(resolve => { entered = resolve; });
+  f.ports.load = () => new Promise(resolve => { finish = resolve; entered(); });
+  const starting = f.emit("session_start", { reason: "startup" });
+  await loading;
+  const turn = f.emit("before_agent_start");
+  await vi.advanceTimersByTimeAsync(30_000);
+  await turn;
+  finish(snapshot());
+  await starting;
+  expect(f.ctx.abort).toHaveBeenCalledOnce();
+  expect(f.messages.some(message => /admission.*still|still.*admission/i.test(message))).toBe(true);
+});
 
 it("discovery blocks ordinary work until the owning gate is verified", async () => {
   const f = fixture();
@@ -749,10 +833,9 @@ it("a refused admission freeze never closes the ordinary session intake", async 
 }, 5000);
 
 
-it.each(["prepare", "load", "ownership", "lock", "readiness"] as const)("names the initial admission %s failure without exposing arbitrary errors", async stage => {
+it.each(["load", "ownership", "lock", "readiness"] as const)("names the initial admission %s failure without exposing arbitrary errors", async stage => {
   const f = fixture(), privateDetail = ["private", "diagnostic", "value"].join("-");
-  if (stage === "prepare") f.ports.prepare = async () => { throw new Error(privateDetail); };
-  else if (stage === "load") f.failRead(new Error(privateDetail), true);
+  if (stage === "load") f.failRead(new Error(privateDetail), true);
   else if (stage === "ownership") f.failIdentity(new Error(privateDetail));
   else if (stage === "lock") f.failLock(new Error(privateDetail));
   else f.ports.ready = async () => { throw new Error("participant-stopped"); };

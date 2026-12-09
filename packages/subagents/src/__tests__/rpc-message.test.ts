@@ -128,6 +128,16 @@ describe("steerable child message routing", () => {
     expect(result.isError).toBe(false); expect(result.details).toMatchObject({ accepted: true, delivered: true, delivery: "delivered", transformed: true });
     expect(result.content).toMatch(/delivered.*transformed/i);
   });
+  it.each(["owner", "peer"])("delivers an absolute path without treating it as a slash command (%s)", async sessionId => {
+    const f = fixture("rpc", true); const writes: string[] = [];
+    registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }),
+      steer: async text => { writes.push(text); return { accepted: true, delivered: true, delivery: "delivered" }; } });
+    const message = "/Users/example/project/file.ts needs a fix";
+    const result = await makeMessageHandler()({ to: f.id, message }, { ...f, sessionId });
+    expect(result.isError).toBe(false);
+    if (sessionId === "owner") expect(writes).toEqual([message]);
+    else expect(f.routed).toMatchObject([{ message }]);
+  });
   it.each(["owner", "peer"])("refuses slash steers before local or foreign transport (%s)", async sessionId => {
     const f = fixture("rpc", true); const writes: string[] = [];
     registerChild("owner", f.id, { kill() {}, detach() {}, wait: async () => ({ exitCode: 0 }), steer: async text => { writes.push(text); return { accepted: true }; } });

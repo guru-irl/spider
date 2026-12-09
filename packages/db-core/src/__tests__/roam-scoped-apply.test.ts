@@ -333,6 +333,19 @@ it("uses a relayed return row only as existing evidence", async () => {
   expect(worktreeState(root.db)).toEqual(before);
 });
 
+it("keeps a peer deletion of unseen memory and accepts only a newer later version", async () => {
+  const root = replica("repo", A);
+  const original = memory("unseen", "Older note", clock(1000, 0, C, SA));
+  const tombstone = deleted(original, clock(1001, 0, B, SB), "delete-unseen");
+  applyBatch(root.db, await batch(root, [tombstone], { sender: B, stream: SB }), options);
+  applyBatch(root.db, await batch(root, [original], { sender: C, stream: SA }), options);
+  expect(root.db.prepare("SELECT content FROM memory WHERE uuid='unseen'").get()).toBeUndefined();
+  expect(root.db.prepare("SELECT deleted FROM roam_versions WHERE entity='memory' AND row_key='unseen'").get()).toEqual({ deleted: 1 });
+  const newer = memory("unseen", "Newer note", clock(1002, 0, C, SA), "put-newer");
+  applyBatch(root.db, await batch(root, [newer], { sender: C, stream: SA, after: 1, id: "later" }), options);
+  expect(root.db.prepare("SELECT content FROM memory WHERE uuid='unseen'").get()).toEqual({ content: "Newer note" });
+});
+
 const replayOriginal = memory("replayed", "Accepted memory", clock(1000, 0, B, SB));
 const stagedOriginal = { ...replayOriginal, body: { ...replayOriginal.body, status: "staged" } };
 const replayAlias = { ...replayOriginal, changeId: "memory-replay-v1:put-replayed" };

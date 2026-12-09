@@ -229,7 +229,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   async function remoteCursor(peer: Peer, key: StoreKey, stream: string, remaining?: Remaining, move?: MoveTransportScope) {
     const value = await remote(peer, "cursor", { storeKey: key, sourceMachine: config.machineId, stream }, undefined, remaining, move);
     if (typeof value.lastSeq !== "number" || !Number.isSafeInteger(value.lastSeq) || value.lastSeq < 0) throw new SyncFailure(1, "Invalid peer cursor");
-    return { lastSeq: value.lastSeq, bulkBytes: bulkBytes(value.bulkStoreV1) };
+    return { lastSeq: value.lastSeq, bulkBytes: bulkBytes(value.bulkStoreV1), memoryReplay: value.memoryReplayV1 === true };
   }
   async function manifest(peer: Peer, value: JsonObject, pending: PendingBatch, bulk: BulkEncoding | undefined, remaining?: Remaining, move?: MoveTransportScope) {
     const descriptor = value.artifact, kind = storeArtifactKind(bulk);
@@ -371,7 +371,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           ...(pending.memoryReplayBefore !== undefined && { memoryReplayV1: pending.memoryReplayBefore }),
           ...(pending.bulkBytes !== undefined && { bulkStoreV1: pending.bulkBytes }) }, pending.id, remaining, move);
       } catch (error) {
-        if (!(pending.memoryReplayBefore !== undefined && !memoryReplayAvailable && error instanceof SyncFailure && error.code === 1)) throw error;
+        if (!(pending.memoryReplayBefore !== undefined && !memoryReplayAvailable && error instanceof SyncFailure && error.code !== 3)) throw error;
         abandonBulk(peer, "pull", pending); continue;
       }
       const header: unknown = value.header;
@@ -479,7 +479,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     let checkBulk = true;
     for (;;) {
       remaining?.();
-      const { lastSeq: cursor, bulkBytes: offer } = await remoteCursor(peer, key, stream, remaining, move);
+      const { lastSeq: cursor, bulkBytes: offer, memoryReplay } = await remoteCursor(peer, key, stream, remaining, move);
       observe(key, stream, cursor);
       const pending = attempt(peer, "push", key, cursor, exchange?.cut.through, checkBulk && offer !== undefined ? { bulkBytes: offer } : undefined);
       if (!pending) break;
@@ -525,6 +525,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         complete(peer, "push", pending, batch.bulk ? undefined : prior as unknown as ApplyReceipt);
         continue;
       }
+      // Leave the cursor and snapshot intact; omitting the alias would leave a sequence gap.
+      if (config.role === "hub" && batch.memoryReplay && !memoryReplay)
+        throw new SyncFailure(1, `Update ${peer.alias} to receive memory repairs`);
       const root = syncRoot(), kind = storeArtifactKind(batch.bulk);
       let staged: ArtifactManifest | null = null;
       if (batch.bulk && existsSync(`${root}/outgoing/quota.db`)) {

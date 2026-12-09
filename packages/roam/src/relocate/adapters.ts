@@ -529,7 +529,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (prior && !isDeepStrictEqual(prior.result.links, links))
           return refusal("store-link-conflict", "The receiving store links changed since authorization.");
         if (!prior) options.journal.record(plan.moveId, "relocate-receiver-links", json({ links }));
-        const startup = plan.startupRows && prepareStartupRows(plan, captured, cuts, links, authorized.value.startupPins, options);
+        const startup = plan.startupRows && prepareStartupRows(plan, captured, cuts, links, authorized.value.startupPins, options,
+          authorized.value.memoryReplayV1 === true);
         const p = await peer(machine), move = fence(plan);
         const transport = { ...artifactTransport, exec: (peer: Peer, argv: readonly string[], call: CallOptions) =>
           artifactTransport.exec(peer, argv, { ...call, move }) };

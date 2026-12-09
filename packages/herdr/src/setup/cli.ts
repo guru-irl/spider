@@ -5,9 +5,8 @@ import type { PaneServiceRequest, PaneServiceReply, RemotePaneRequest, RemotePan
 import type { PaneProxyInput } from '../panes/proxy.js';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFile, type ChildProcess } from 'node:child_process';
-import { constants, createReadStream } from 'node:fs';
+import { constants } from 'node:fs';
 import { access, readdir, readFile, realpath, stat } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { isCoreAvailable } from '../client/liveness.js';
 import { LEGACY_SPIDER_LAYOUT, layoutSelectionPath, legacySpiderLayoutPath } from '../look/names.js';
@@ -24,7 +23,7 @@ import { collectMachineStatus, SshUnavailableError, type MachineStatusPorts } fr
 type ReadCommand = (file: string, args: readonly string[], timeout: number) => Promise<string>;
 
 /** Real adapters only read local data; ssh resolves configuration without connecting. */
-export function createMachineStatusPorts(root: string, options: { env?: Readonly<NodeJS.ProcessEnv>; runFile?: ReadCommand; coreAvailable?: () => Promise<boolean> } = {}): MachineStatusPorts {
+export function createMachineStatusPorts(root: string, options: { env?: Readonly<NodeJS.ProcessEnv>; runFile?: ReadCommand; coreAvailable?: () => Promise<boolean>; hcBinary?: string | (() => Promise<string>) } = {}): MachineStatusPorts {
   const env = options.env ?? process.env;
   const children = new Set<ChildProcess>();
   let disposed = false;
@@ -62,32 +61,25 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
       return JSON.parse(await readFile(path, 'utf8'));
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   };
-  const latest = async (directory: string, files: (name: string) => string | null): Promise<string | null> => {
-    let names: string[];
-    try { names = await readdir(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
-    let best: { file: string; mtime: number } | null = null;
-    for (const name of names) {
-      const file = files(name); if (!file) continue;
-      try { const info = await stat(file); if (info.isFile() && (!best || info.mtimeMs > best.mtime)) best = { file, mtime: info.mtimeMs }; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    }
-    return best?.file ?? null;
-  };
+  let binary: Promise<string> | undefined;
+  const hcBinary = () => binary ??= Promise.resolve(typeof options.hcBinary === 'function' ? options.hcBinary() : options.hcBinary ?? 'hc');
   return {
     async runHc(ms) {
       const started = Date.now();
       if (!await available()) throw new Error('Herdr core is not running');
+      const executable = await hcBinary();
       const left = ms - (Date.now() - started);
       if (left <= 0) throw new Error('deadline');
-      return runFile('hc', ['machine', 'ls', '--json'], left);
+      return runFile(executable, ['machine', 'ls', '--json'], left);
     },
     sshConfig: async (target, ms) => runFile(await findSsh(), ['-G', '--', target], ms),
     async localHerdrVersion(ms) {
       const started = Date.now();
       if (!await available()) throw new Error('Herdr core is not running');
+      const executable = await hcBinary();
       const left = ms - (Date.now() - started);
       if (left <= 0) throw new Error('deadline');
-      const value: unknown = JSON.parse(await runFile('hc', ['server', 'status', '--json'], left));
+      const value: unknown = JSON.parse(await runFile(executable, ['server', 'status', '--json'], left));
       return value && typeof value === 'object' && 'version' in value && typeof value.version === 'string' ? value.version : null;
     },
     async listeners(ms) {
@@ -97,33 +89,29 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
         const fields = line.trim().split(/\s+/);
         if (!/^tcp/i.test(fields[0] ?? '') || !fields.includes('LISTEN')) continue;
         const match = /^(127\.0\.0\.1|::1|\*|0\.0\.0\.0|::)[.:](\d+)$/.exec(fields[3] ?? '');
-        if (match) listeners.add(`${match[1]}:${Number(match[2])}`);
+        if (match) {
+          const address = match[1] === '*' ? (fields[0]?.toLowerCase() === 'tcp6' ? '::' : '0.0.0.0') : match[1];
+          listeners.add(`${address}:${Number(match[2])}`);
+        }
       }
-      return (host: string, port: number) => {
+      return (host: string, port: number, family: 'inet' | 'inet6' | 'any') => {
         if (!['localhost', '127.0.0.1', '::1'].includes(host) || !Number.isInteger(port) || port < 1 || port > 65535) return false;
-        const address = host === 'localhost' ? '127.0.0.1' : host;
-        return listeners.has(`${address}:${port}`) || listeners.has(`*:${port}`) || listeners.has(`${address === '::1' ? '::' : '0.0.0.0'}:${port}`);
+        const v4 = family !== 'inet6' && host !== '::1' && (listeners.has(`127.0.0.1:${port}`) || listeners.has(`0.0.0.0:${port}`));
+        const v6 = family !== 'inet' && host !== '127.0.0.1' && (listeners.has(`::1:${port}`) || listeners.has(`:::${port}`));
+        return v4 || v6;
       };
     },
     readRoamConfig: () => json(join(root, 'roam', 'config.json')),
-    async newestReleaseArchive() {
-      const directory = join(root, 'roam', 'provision-source');
-      const file = await latest(directory, name => join(directory, name, 'release.tgz'));
-      if (!file) return null;
-      const hash = createHash('sha256');
-      for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
-      return { sha256: hash.digest('hex') };
-    },
     async readRecordedReleases() {
       const value = await json(join(root, 'roam', 'releases.json'));
       if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
       const data = value as { version?: unknown; releases?: unknown };
       if (data.version !== 1 || !data.releases || typeof data.releases !== 'object' || Array.isArray(data.releases)) return null;
-      const map: Record<string, string> = {};
+      const map: Record<string, { commit: string; builtAt: string }> = {};
       for (const [digest, record] of Object.entries(data.releases)) {
         if (!/^[a-f0-9]{64}$/i.test(digest) || !record || typeof record !== 'object' || Array.isArray(record)) continue;
         const entry = record as { commit?: unknown; builtAt?: unknown; recordedAt?: unknown };
-        if (typeof entry.commit === 'string' && /^[a-f0-9]{40}$/i.test(entry.commit) && typeof entry.builtAt === 'string' && Number.isFinite(Date.parse(entry.builtAt)) && typeof entry.recordedAt === 'string' && Number.isFinite(Date.parse(entry.recordedAt))) map[digest.toLowerCase()] = entry.commit.toLowerCase();
+        if (typeof entry.commit === 'string' && /^[a-f0-9]{40}$/i.test(entry.commit) && typeof entry.builtAt === 'string' && Number.isFinite(Date.parse(entry.builtAt)) && typeof entry.recordedAt === 'string' && Number.isFinite(Date.parse(entry.recordedAt))) map[digest.toLowerCase()] = { commit: entry.commit.toLowerCase(), builtAt: entry.builtAt };
       }
       return map;
     },

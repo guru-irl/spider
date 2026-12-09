@@ -4,11 +4,10 @@
 export interface MachineStatusPorts {
   runHc(ms: number): Promise<string>;
   sshConfig(target: string, ms: number): Promise<string>;
-  listeners(ms: number): Promise<(host: string, port: number) => boolean>;
+  listeners(ms: number): Promise<(host: string, port: number, family: 'inet' | 'inet6' | 'any') => boolean>;
   localHerdrVersion(ms: number): Promise<string | null>;
   readRoamConfig(): Promise<unknown>;
-  newestReleaseArchive(): Promise<{ sha256: string } | null>;
-  readRecordedReleases(): Promise<Record<string, string> | null>;
+  readRecordedReleases(): Promise<Record<string, { commit: string; builtAt: string }> | null>;
   macBuild(): Promise<{ sha: string } | null>;
   localName(): string;
   now(): number;
@@ -49,7 +48,6 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
   } catch (cause) { return { version: 1, machines: [], releases: [], errors: [cause instanceof Error && cause.message === 'Herdr core is not running' ? cause.message : 'Herdr machine list unavailable'] }; }
   const data = raw as { machines: unknown[] };
   const configPromise = bounded(() => ports.readRoamConfig(), remaining(4000)).catch(() => { error('Roaming configuration unavailable'); return null; });
-  const archivePromise = bounded(() => ports.newestReleaseArchive(), remaining(4000)).catch(() => null);
   const recordedPromise = bounded(() => ports.readRecordedReleases(), remaining(4000)).catch(() => null);
   const listenersPromise = bounded(() => ports.listeners(remaining(1000)), remaining(1000)).catch(() => null);
   const localVersionPromise = bounded(() => ports.localHerdrVersion(remaining(1000)), remaining(1000)).catch(() => null);
@@ -75,14 +73,16 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
       if (!['localhost', '127.0.0.1', '::1'].includes(host)) return 'direct';
       const port = Number(portText);
       if (!portText || !Number.isInteger(port) || port < 1 || port > 65535) return 'unknown';
+      const family = /^addressfamily\s+(\S+)\s*$/im.exec(config)?.[1]?.toLowerCase() ?? 'any';
+      if (family !== 'any' && family !== 'inet' && family !== 'inet6') return 'unknown';
       const listening = await listenersPromise;
-      return listening === null ? 'unknown' : listening(host, port) ? 'up' : 'down';
+      return listening === null ? 'unknown' : listening(host, port, family) ? 'up' : 'down';
     } catch (cause) {
       if (cause instanceof SshUnavailableError && !errors.includes('SSH executable unavailable')) error('SSH executable unavailable');
       return 'unknown';
     }
   });
-  const [config, archive, recorded, build, tunnelValues, localVersion] = await Promise.all([configPromise, archivePromise, recordedPromise, buildPromise, Promise.all(tunnels), localVersionPromise]);
+  const [config, recorded, build, tunnelValues, localVersion] = await Promise.all([configPromise, recordedPromise, buildPromise, Promise.all(tunnels), localVersionPromise]);
   const peers: Peer[] = [];
   if (config !== null) {
     if (!obj(config) || !Array.isArray(config.peers)) error('Malformed roaming configuration');
@@ -94,28 +94,42 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
       if (config.peers.length > 64) error('Roaming peer list truncated');
     }
   }
-  const newest = archive && hex64.test(archive.sha256) ? archive.sha256.toLowerCase() : null;
-  const releaseFor = (path: string): Release | null => {
-    const digest = /(?:^|\/)spider-releases\/([a-f0-9]{64})\//i.exec(path)?.[1]?.toLowerCase();
+  const releaseDigest = (path: string) => /(?:^|\/)spider-releases\/([a-f0-9]{64})\//i.exec(path)?.[1]?.toLowerCase() ?? null;
+  const releaseFor = (digest: string | null): Release | null => {
     if (!digest) return null;
-    const commit = recorded?.[digest];
-    return { id: digest.slice(0, 7), label: typeof commit === 'string' && hex40.test(commit) ? commit.slice(0, 9) : digest.slice(0, 7), newest: digest === newest };
+    const commit = recorded?.[digest]?.commit;
+    return { id: digest.slice(0, 7), label: typeof commit === 'string' && hex40.test(commit) ? commit.slice(0, 9) : digest.slice(0, 7), newest: null };
   };
   const sha = build && typeof build.sha === 'string' && /^[a-f0-9]{7,40}$/i.test(build.sha) ? build.sha.toLowerCase() : null;
-  const matches = sha ? Object.entries(recorded ?? {}).filter(([digest, commit]) => hex64.test(digest) && typeof commit === 'string' && hex40.test(commit) && commit.toLowerCase().startsWith(sha)) : [];
+  const matches = sha ? Object.entries(recorded ?? {}).filter(([digest, record]) => hex64.test(digest) && typeof record.commit === 'string' && hex40.test(record.commit) && record.commit.toLowerCase().startsWith(sha)) : [];
   const linked = matches.length === 1 ? matches[0] : undefined;
-  const localRelease: Release | null = sha ? linked ? { id: linked[0].toLowerCase().slice(0, 7), label: linked[1].toLowerCase().slice(0, 9), newest: linked[0].toLowerCase() === newest } : { id: sha.slice(0, 7), label: sha.slice(0, 9), newest: null } : null;
+  const localRelease: Release | null = sha ? linked ? releaseFor(linked[0].toLowerCase()) : { id: sha.slice(0, 7), label: sha.slice(0, 9), newest: null } : null;
+  const running = new Map<Release, string>();
+  if (localRelease && linked) running.set(localRelease, linked[0].toLowerCase());
+  const peerRelease = (peer: Peer): Release | null => {
+    const digest = releaseDigest(peer.cli), release = releaseFor(digest);
+    if (release && digest) running.set(release, digest);
+    return release;
+  };
   const machines: Machine[] = [{ name: safe(ports.localName()), state: 'connected', tunnel: 'direct', release: localRelease, local: true, ...(typeof localVersion === 'string' && localVersion ? { herdrVersion: safe(localVersion) } : {}) }];
   for (const [index, entry] of entries.entries()) {
     if (machines.length >= 64) break;
     const peer = peers.find(p => p.alias === entry.name);
     machines.push({ name: entry.name, state: entry.state, ...(entry.why !== undefined ? { reason: entry.why } : {}),
       ...(entry.version !== undefined ? { herdrVersion: entry.version } : {}), ...(entry.since !== undefined ? { sinceMs: Math.max(0, ports.now() - entry.since) } : {}),
-      tunnel: tunnelValues[index]!, release: peer ? releaseFor(peer.cli) : null });
+      tunnel: tunnelValues[index]!, release: peer ? peerRelease(peer) : null });
   }
   for (const peer of peers) {
     if (machines.length >= 64) break;
-    if (!names.has(peer.alias)) machines.push({ name: peer.alias, state: 'unknown', reason: 'not added to Herdr', tunnel: 'unknown', release: releaseFor(peer.cli) });
+    if (!names.has(peer.alias)) machines.push({ name: peer.alias, state: 'unknown', reason: 'not added to Herdr', tunnel: 'unknown', release: peerRelease(peer) });
+  }
+  const times = [...running.values()].flatMap(digest => {
+    const time = Date.parse(recorded?.[digest]?.builtAt ?? '');
+    return Number.isFinite(time) ? [time] : [];
+  });
+  if (times.length) {
+    const newest = Math.max(...times);
+    for (const [release, digest] of running) release.newest = Date.parse(recorded?.[digest]?.builtAt ?? '') === newest;
   }
   const releases: (Release & { count: number })[] = [];
   for (const machine of machines.slice(1)) if (machine.release) {

@@ -56,8 +56,9 @@ Repair actions (reconnect, restart a tunnel), per-machine agent counts and load.
 A spider release has no human version, so the pill shows the first seven hex characters of the release archive's sha256, which is how roaming names an installed release.
 
 - This Mac shows its own build commit, read from the build record a running spider process writes.
-- The newest release is the one whose archive the Mac pushed most recently: the command hashes each locally kept release archive and takes the newest by modification time. Machines on it get a plain pill; machines on any other release get an amber pill marked older.
-- If roaming later records a release-to-commit map next to its configuration, the command prefers it and shows commits instead of archive ids. Until then nothing depends on it.
+- The command reads `<globalRoot>/roam/releases.json`, a version 1 map of archive digests to `commit`, `builtAt` and `recordedAt`. It shows the recorded commit where known.
+- Of the recorded digests that machines actually run, the release with the latest `builtAt` is newest. Machines on it get a plain pill; other releases get an amber pill and an older mark in the footer.
+- If no running release has a recorded build time, `newest` is null for every release. Pills are plain and the footer groups releases without an older mark. Staging archives are not evidence of release order.
 
 ## Testing
 

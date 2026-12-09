@@ -133,6 +133,7 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
   const lifetime = new AbortController();
   const { signal } = lifetime;
   let cohort: ManagedPeer[] = [];
+  const lastTopology = new Map<string, { coreId: string; verdict: TopologyVerdict }>();
   let refreshing: Promise<void> | null = null;
   const workers = new Set<Promise<void>>();
   const safely = async <T>(run: () => Promise<T>): Promise<T | null> => { try { return await run(); } catch { return null; } };
@@ -192,35 +193,43 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
       safely(() => ports.readHubCoreIds(signal)), localBroker(signal),
       ...snapshot.map(entry => safely(() => ports.pin(entry.peer, signal))),
     ]);
+    const knownCores = snapshot.map((entry, index) => pins[index]?.coreId ?? lastTopology.get(entry.peer.machineId)?.coreId);
     const validCoreIds = pins.flatMap(pin => pin ? [pin.coreId] : []);
-    const duplicateCore = new Set(validCoreIds).size !== validCoreIds.length;
-    const hasUnknownEnrolledCores = validCoreIds.length !== snapshot.length;
+    const duplicates = new Set(validCoreIds.filter((id, index) => validCoreIds.indexOf(id) !== index));
     const verdicts = await Promise.all(snapshot.map(async (_entry, index): Promise<TopologyVerdict> => {
       const pin = pins[index];
       return checkLinkTopology({ hubCoreIds: hubIds ?? new Set(),
-        otherEnrolledCoreIds: new Set(validCoreIds.filter(id => id !== pin?.coreId)),
-        ownCoreId: pin?.coreId, hasUnknownEnrolledCores,
+        otherEnrolledCoreIds: new Set(knownCores.filter((id): id is string => !!id && id !== pin?.coreId)),
         readBoxMachines: () => pin ? ports.readBoxMachines(pin, signal) : Promise.resolve(null) });
     }));
     if (signal.aborted || snapshot !== cohort || !sameCohort(readPeers())) return;
-    const byCore = new Map(pins.flatMap((pin, index) => pin ? [[pin.coreId, verdicts[index]] as const] : []));
+    const enrolled = new Set(snapshot.map(entry => entry.peer.machineId));
+    for (const id of lastTopology.keys()) if (!enrolled.has(id)) lastTopology.delete(id);
+    snapshot.forEach((entry, index) => {
+      const pin = pins[index], verdict = verdicts[index], previous = lastTopology.get(entry.peer.machineId);
+      if (!pin) return;
+      // An unreadable inventory cannot erase positive evidence for the same core.
+      if (!verdict.ok && verdict.code === "topology-unavailable" && previous?.coreId === pin.coreId &&
+        !previous.verdict.ok && previous.verdict.code === "box-route-to-hub") return;
+      lastTopology.set(entry.peer.machineId, { coreId: pin.coreId, verdict });
+    });
+    const hubRouteCores = new Set([...lastTopology.values()].flatMap(({ coreId, verdict }) =>
+      !verdict.ok && verdict.code === "box-route-to-hub" ? [coreId] : []));
     await Promise.all(snapshot.map(async (entry, index) => {
       const direct = verdicts[index], pin = pins[index];
-      const neighbours = direct.warnings.map(warning => byCore.get(warning.coreId));
-      const refusesHub = neighbours.some(verdict => verdict?.ok === false && verdict.code === "box-route-to-hub");
-      const uncertain = neighbours.some(verdict => !verdict || verdict.ok === false && verdict.code === "topology-unavailable");
+      const refusesHub = direct.warnings.some(warning => hubRouteCores.has(warning.coreId));
+      const duplicateCore = !!pin && duplicates.has(pin.coreId);
       const topologyRefusal = !direct.ok && direct.code === "box-route-to-hub" || refusesHub ? "box-route-to-hub"
-        : duplicateCore || !direct.ok || uncertain || !pin ? "topology-unavailable" : null;
+        : duplicateCore || !direct.ok || !pin ? "topology-unavailable" : null;
       const now = ports.now();
       entry.retryAt = now + RETRY_MS;
       if (entry.attempt && now >= entry.checkedUntil) retire(entry, null, "topology-unavailable");
       const old = entry.attempt?.link;
       const unchanged = old && pin && sameIntercomRoute(old.pin.handle, pin.handle) &&
         old.pin.coreId === pin.coreId && broker.kind === "ready" && old.hubBrokerInstanceId === broker.instanceId;
-      const unmatched = [direct, ...neighbours].some(verdict => verdict?.ok === false && verdict.unmatchedCore);
       // An inconclusive early audit does not replace a still-valid proof. A
       // conflicting route, duplicate core, or changed pin is not inconclusive.
-      if (topologyRefusal === "topology-unavailable" && unchanged && !duplicateCore && !unmatched) return;
+      if (topologyRefusal === "topology-unavailable" && unchanged && !duplicateCore) return;
       entry.status = { ...entry.status, warnings: direct.warnings, topologyRefusal };
       if (topologyRefusal || !pin) { retire(entry, null, topologyRefusal); return; }
       if (broker.kind !== "ready") { retire(entry, localBrokerFailure(broker)); return; }

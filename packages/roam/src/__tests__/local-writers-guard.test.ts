@@ -102,6 +102,40 @@ it("checks a conflicting receipt PID without treating a recycled PID as a writer
   expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
 });
 
+it("blocks moves while an exited subagent's group still has a writer", async () => {
+  const root = fixture(), state = join(root, ".spider");
+  mkdirSync(state);
+  const db = openDb(join(state, "project.db"));
+  onTestFinished(() => db.close());
+  db.exec("CREATE TABLE runs (id TEXT, session_id TEXT, pid INTEGER, pid_start_time TEXT, started_at INTEGER, status TEXT)");
+  const started = Date.now();
+  // Hold the detached leader until its birth is recorded. Then its child
+  // inherits the group and keeps stdout open until we close fd 3.
+  const leader = spawn("/bin/sh", ["-c", "IFS= read -r line <&3; (IFS= read -r line <&3) & exit 0"], {
+    cwd: root, detached: true, stdio: ["ignore", "pipe", "ignore", "pipe"],
+  });
+  const pipe = leader.stdio[3] as import("node:stream").Duplex;
+  const exited = once(leader, "exit"), closed = once(leader, "close");
+  onTestFinished(async () => { pipe.end(); await closed; });
+  if (leader.pid === undefined) throw new Error("Detached leader did not spawn");
+  const birth = identities.processStartIdentity(leader.pid);
+  expect(birth).not.toBeNull();
+  pipe.write("exit\n");
+  expect(await exited).toEqual([0, null]);
+  expect(() => process.kill(leader.pid!, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+  expect(() => process.kill(-leader.pid!, 0)).not.toThrow();
+
+  db.prepare("INSERT INTO runs VALUES ('orphan', ?, ?, ?, ?, 'running')").run(session, leader.pid, birth, started);
+  const blockers = () => localWriterBlockers(session, root, [], {} as RelocateAdapterOptions);
+  const current = await blockers();
+  db.prepare("UPDATE runs SET pid_start_time=NULL").run();
+  const legacy = await blockers();
+  db.prepare("UPDATE runs SET started_at=1").run();
+  expect(await blockers()).toEqual([]);
+  const writer = [`PID ${leader.pid} (pi)`];
+  expect({ current, legacy }).toEqual({ current: writer, legacy: writer });
+});
+
 it("ignores dead and recycled subagent runs but blocks a matching live child", async () => {
   const root = fixture(), state = join(root, ".spider");
   mkdirSync(state);
@@ -112,8 +146,16 @@ it("ignores dead and recycled subagent runs but blocks a matching live child", a
     insert.run("dead", session, 43210, "old");
     insert.run("reused", session, 43211, "old");
     insert.run("live", session, 43212, "current");
-    vi.spyOn(identities, "processStartIdentity").mockImplementation(pid => pid === 43210 ? null : "current");
-    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43212 (pi)"]);
+    insert.run("foreign", session, 43213, "old");
+    insert.run("unknown", session, 43214, "old");
+    vi.spyOn(identities, "processStartIdentity").mockImplementation(pid => {
+      if (pid === 43210) return null;
+      if (pid === 43213) throw Object.assign(new Error("permission denied"), { code: "EPERM" });
+      if (pid === 43214) throw new Error("process probe failed");
+      return "current";
+    });
+    vi.spyOn(backgroundJob, "groupHasLiveMembers").mockImplementation(pid => pid !== 43210);
+    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43212 (pi)", "PID 43214 (pi)"]);
   } finally { db.close(); }
 });
 
@@ -125,6 +167,9 @@ it("checks a legacy run store without a process birth column", async () => {
     db.exec("CREATE TABLE runs (id TEXT, session_id TEXT, pid INTEGER, status TEXT)");
     db.prepare("INSERT INTO runs VALUES (?, ?, ?, 'running')").run("gone", session, 43210);
     vi.spyOn(identities, "processStartIdentity").mockReturnValue(null);
+    const group = vi.spyOn(backgroundJob, "groupHasLiveMembers").mockReturnValue(null);
+    expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual(["PID 43210 (pi)"]);
+    group.mockReturnValue(false);
     expect(await localWriterBlockers(session, root, [], {} as RelocateAdapterOptions)).toEqual([]);
   } finally { db.close(); }
 });

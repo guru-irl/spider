@@ -133,9 +133,10 @@ export interface ExactSessionLaunchPorts extends SessionLaunchPorts {
   /** Durable admission after the handoff and final file check, before any spawn. */
   beforeSpawn?(operationId: string): Promise<ExactLaunchAdmission>;
   sessionBytes?: number; launchMs?: number; reconcileMs?: number; retainProvedHandoff?: boolean; now?(): number; wait?(ms: number): Promise<void>;
-  /** The Herdr placement (space, tab, close policy) of this session's previous terminal, so a relaunched agent returns to its place. Only those labels are used. A failure or a timeout launches without them. */
+  /** Placement of the previous terminal. Only space, tab, and close are used. */
   placementLabels?(sessionId: string, options: { signal: AbortSignal }): Promise<Readonly<Record<string, string>>>;
   placementMs?: number;
+  placementFallback?(sessionId: string): Readonly<Record<string, string>>;
 }
 
 async function launchEvidence(ports: ExactSessionLaunchPorts, operationId: string): Promise<LaunchEvidence> {
@@ -175,19 +176,23 @@ export function selectPlacementLabels(sessionId: string, sources: readonly Place
 
 export type PlacementLookup = (sessionId: string, options: { signal: AbortSignal }) => Promise<Readonly<Record<string, string>>>;
 /**
- * Placement is a convenience: a failed, unsafe or slow lookup never blocks a launch. The lookup races a timer,
- * is aborted when the timer wins, and only the space, tab and close policy of its answer are kept.
+ * A failed, unsafe or slow lookup uses the validated fallback. The lookup races a timer,
+ * is aborted when the timer wins, and only the space, tab and close policy are kept.
  */
-export async function carryPlacement(lookup: PlacementLookup | undefined, sessionId: string, timeoutMs = 5_000): Promise<Record<string, string>> {
-  if (!lookup || timeoutMs <= 0) return {};
+export async function carryPlacement(lookup: PlacementLookup | undefined, sessionId: string, timeoutMs = 5_000,
+  fallback: Readonly<Record<string, string>> = {}): Promise<Record<string, string>> {
+  const select = (labels: Readonly<Record<string, string>>) => selectPlacementLabels(sessionId, [{ labels: { ...labels, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: sessionId } }]);
+  const saved = select(fallback);
+  if (!lookup || timeoutMs <= 0) return saved;
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<null>(resolveTimeout => { timer = setTimeout(() => { abort.abort(); resolveTimeout(null); }, Math.min(5_000, timeoutMs)); });
     const found = await Promise.race([Promise.resolve().then(() => lookup(sessionId, { signal: abort.signal })), timeout]);
-    if (!found || typeof found !== 'object') return {};
-    return selectPlacementLabels(sessionId, [{ labels: { ...found, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: sessionId } }]);
-  } catch { if (!abort.signal.aborted) abort.abort(); return {}; }
+    if (!found || typeof found !== 'object') return saved;
+    const selected = select(found);
+    return Object.keys(selected).length ? selected : saved;
+  } catch { if (!abort.signal.aborted) abort.abort(); return saved; }
   finally { if (timer) clearTimeout(timer); }
 }
 
@@ -260,7 +265,7 @@ export async function launchExactSession(request: ExactSessionLaunchRequest, por
     let boot = '';
     try { const observed = await ports.bootId(); if (typeof observed === 'string') boot = observed.trim(); } catch { /* An unknown boot identity cannot fence a launch. */ }
     if (!boot) throw new HerdrError('process-identity-unavailable', 'Cannot verify the local boot identity');
-    const placement = await carryPlacement(ports.placementLabels?.bind(ports), request.sessionId, ports.placementMs);
+    const placement = await carryPlacement(ports.placementLabels?.bind(ports), request.sessionId, ports.placementMs, ports.placementFallback?.(request.sessionId));
     const id = await claimIdLock(root, request.sessionId, ports.processIdentity, ports.processInventory.probe,
       { bootId: async () => boot, exclusive: true, ...(recoverPending ? { recoverPending } : {}) });
     let lease: Awaited<ReturnType<SessionLeases['claim']>> | undefined, operationId: string | undefined, handoffFile: string | undefined, starting = false, retainPrepared = false;

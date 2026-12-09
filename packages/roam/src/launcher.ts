@@ -81,6 +81,7 @@ export interface LocalExactHc {
   terminals: LaunchReconcilePorts["terminals"];
   /** The Herdr placement of this session's previous terminal on this core. Never throws; no placement gives {}. */
   placementLabels?(sessionId: string, signal: AbortSignal): Promise<Readonly<Record<string, string>>>;
+  placementFallback?(sessionId: string): Readonly<Record<string, string>>;
   run(request: PiSpawnRequest, observer: { started(pid: number, startTime: string): void; exited(pid: number): void }): Promise<{ terminal: string }>;
 }
 
@@ -388,6 +389,7 @@ export function createExactLaunchAdapter(input: {
       try {
         return await launchExactSession({ ...request, operationId }, { ...base, reconcileLaunch, retainProvedHandoff: request.operationId !== undefined,
           ...(base.placementLabels || !hc.placementLabels ? {} : { placementLabels: (sessionId: string, options: { signal: AbortSignal }) => hc.placementLabels!(sessionId, options.signal) }),
+          ...(base.placementFallback || !hc.placementFallback ? {} : { placementFallback: hc.placementFallback }),
           ...(beforeSpawn ? { async beforeSpawn() {
             const lock = await inspectIdLock(root, request.sessionId);
             if (!lock || lock.pendingOperationId !== operationId || lock.pendingFile !== request.file || lock.pendingCoreId !== base.core.coreId ||

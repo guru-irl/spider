@@ -1856,8 +1856,13 @@ class IntercomBroker {
             resolved && !resolved.remote && this.intakeClosed(sessionAddress(resolved, fromSession.scopeId ?? null)))) {
           this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
         }
-        const localHome = resolved && !resolved.remote && (this.intakeState !== undefined || resolved.homeEpoch != null || this.intakeClosed(sessionAddress(resolved, fromSession.scopeId ?? null))) ? resolved : null;
-        if (localHome && !this.bridgeMachineId) { this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break; }
+        // A resident on this broker can use direct delivery during a bridge
+        // outage. A known home still requires the bridge's placement check.
+        const local = resolved && !resolved.remote ? resolved : null;
+        if (local?.homeEpoch != null && !this.bridgeMachineId) {
+          this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
+        }
+        const localHome = this.bridgeMachineId && local && (this.intakeState !== undefined || local.homeEpoch != null) ? local : null;
         if (localHome) resolved = { remote: true, id: sessionAddress(localHome, fromSession.scopeId ?? null).sessionId, address: sessionAddress(localHome, fromSession.scopeId ?? null),
           machineId: this.bridgeMachineId!, machineAlias: this.bridgeMachineAlias!, homeEpoch: localHome.homeEpoch ?? null,
           activationEpoch: localHome.activationEpoch ?? localHome.endpointEpoch!, endpointEpoch: localHome.activationEpoch ?? localHome.endpointEpoch!,

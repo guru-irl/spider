@@ -300,7 +300,7 @@ async function isBrokerRunning(context: ProbeContext): Promise<boolean> {
   let pid: number;
   try { pid = Number(readFileSync(context.pidPath, "utf-8").trim()); }
   catch { throw new Error("unsupported-broker"); }
-  if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("unsupported-broker");
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
   try { process.kill(pid, 0); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;

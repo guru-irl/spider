@@ -95,7 +95,7 @@ function openSegment(path: string, exclusive = false): { fd: number; bytes: numb
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() ||
-        (info.mode & 0o7777) !== 0o600 || info.size > SEGMENT_BYTES)
+        (info.mode & 0o7077) !== 0 || info.size > SEGMENT_BYTES)
       throw new Error("Unsafe intercom attempt record");
     return { fd, bytes: info.size };
   } catch (error) { closeSync(fd); throw error; }
@@ -105,7 +105,7 @@ function openSegment(path: string, exclusive = false): { fd: number; bytes: numb
 export function openRemoteAttemptLog(intercomDir: string): (event: RemoteAttempt) => void {
   return ({ time, originMachineId, senderId, recipientId, bytes, outcome }) => {
     const dir = lstatSync(intercomDir);
-    if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o7777) !== 0o700)
+    if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o7077) !== 0)
       throw new Error("Unsafe intercom attempt directory");
     const line = JSON.stringify({ time, originMachineId, senderId, recipientId, bytes, outcome }) + "\n";
     const size = Buffer.byteLength(line, "utf8");

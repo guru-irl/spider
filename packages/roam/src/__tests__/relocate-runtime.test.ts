@@ -9,7 +9,7 @@ import * as liveness from "../../../herdr/src/client/liveness";
 import * as hcApi from "@spider/herdr/client/hc";
 import * as launcherApi from "../launcher";
 import type { CoreIdentity } from "@spider/herdr/contracts";
-import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import * as handoff from "@spider/herdr/jobs/handoff";
 import { claimIdLock, localBootId, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
 import { join } from "node:path";
 import { migrate, openDb, type Db } from "@spider/db-core";
@@ -31,6 +31,7 @@ import { requestV0Services } from "../relocate/service";
 import { revokeMachine } from "../revocation";
 import { openJournal } from "../journal";
 import { createLocalRuntime, createLocalIO, localLaunchEnvironment, seedLocalPlacement, type LocalIO } from "../relocate/local";
+import * as localProcesses from "../relocate/local-process";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { createHomeSupervisor } from "../relocate/supervisor";
 import { createHomeStore } from "../relocate/home";
@@ -745,7 +746,7 @@ describe("v0 local runtime",()=>{
    expect(ready).toBe("ready");
    if (mode === "other session's lock") {
     const pid = child.pid!;
-    otherLock = await claimIdLock(join(f.options.root,"herdr"),"other-session",{pid,startIdentity:processStartIdentity(pid)!},async()=>({kind:"unknown"}));
+    otherLock = await claimIdLock(join(f.options.root,"herdr"),"other-session",{pid,startIdentity:handoff.processStartIdentity(pid)!},async()=>({kind:"unknown"}));
    }
    const native = createLocalIO(f.options);
    const local = createLocalRuntime(f.options, otherLock ? {...native, launch: f.io.launch} : native);
@@ -780,7 +781,9 @@ describe("v0 local runtime",()=>{
   f.options.globalDb.prepare("INSERT INTO roam_workspace_maps (repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)").run(f.options.root);
   writeLocal(f.options.globalDb, "mapping-redirect", runs.storeKey, runs.db.raw.name);
   recordLocation(f.options.globalDb, {sessionId: id, stores: ["global", runs.storeKey], home: moving, file, cwd: f.options.root});
-  runs.db.prepare("INSERT INTO runs (id,session_id,agent,status,pid) VALUES ('run-a',?,'worker','running',4242)").run(id);
+  vi.spyOn(localProcesses,"locklessPiInCheckout").mockResolvedValue([]);
+  vi.spyOn(handoff,"processStartIdentity").mockImplementation(pid => pid === 4242 ? "run-birth" : null);
+  runs.db.prepare("INSERT INTO runs (id,session_id,agent,status,pid,pid_start_time) VALUES ('run-a',?,'worker','running',4242,'run-birth')").run(id);
   const local = createLocalRuntime(f.options);
   expect(await local.stop(id, moving)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 4242 (pi)"), nextStep: "Close these, then rerun relocate."}});
   runs.db.prepare("UPDATE runs SET status='done' WHERE id='run-a'").run();
@@ -790,9 +793,14 @@ describe("v0 local runtime",()=>{
   const f = runtimeFixture(), {moving} = localCheckout(f);
   const dir = join(f.options.root, ".spider", "scratch", "bg", "job-a");
   mkdirSync(dir, {recursive: true});
-  writeFileSync(join(dir, "job.json"), JSON.stringify({schema: 1, id: "job-a", cwd: f.options.root, ownerSessionId: id, argv: ["node", "fixture.cjs"]}));
+  vi.spyOn(localProcesses,"locklessPiInCheckout").mockResolvedValue([]);
+  let running = true;
+  vi.spyOn(handoff,"processStartIdentity").mockImplementation(pid => running && pid === 4242 ? "job-birth" : null);
+  writeFileSync(join(dir, "job.json"), JSON.stringify({schema: 1, id: "job-a", cwd: f.options.root, ownerSessionId: id,
+   argv: ["node", "fixture.cjs"], childPid: 4242, childStartIdentity: "job-birth"}));
   const local = createLocalRuntime(f.options);
   expect(await local.stop(id, moving)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("job-a")}});
+  running = false;
   writeFileSync(join(dir, "exit.json"), JSON.stringify({schema: 1, state: "exited", exitCode: 0, signal: null}));
   expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
  });
@@ -1385,7 +1393,7 @@ describe("v0 local runtime",()=>{
   try {
    const [ready] = await Promise.race([once(child,"message"),exited]);
    expect(ready).toBe("ready");
-   const pid = child.pid!, startIdentity = processStartIdentity(pid);
+   const pid = child.pid!, startIdentity = handoff.processStartIdentity(pid);
    if (!startIdentity) throw new Error("fixture process identity unavailable");
    held = await claimIdLock(join(f.options.root,"herdr"),id,{pid,startIdentity},async()=>({kind:"unknown"}));
    vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv) => argv[0] === "ls"

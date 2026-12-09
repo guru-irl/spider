@@ -574,16 +574,11 @@ it.each(["Mac", "box"] as const)("a pending %s Start caches late admission witho
   expect(f.calls.slice(before).map(request => request.kind)).toEqual(machine === "Mac" ? [] : ["locate", "confirm"]);
 });
 
-it.each(["file", "lease", "home", "terminal"] as const)("checks the exact %s again before the native spawn", async changes => {
+it.each(["file", "lease", "home"] as const)("checks the exact %s again before the native spawn", async changes => {
   const f = await fixture();
   f.beforeSpawn(async () => {
     if (changes === "file") writeFileSync(f.placement.file, "replaced after placement verification\n");
     if (changes === "lease") await f.leaseFromAnotherOwner();
-    if (changes === "terminal") {
-      const invoke = vi.mocked(hc.invokeCli).getMockImplementation()!;
-      vi.mocked(hc.invokeCli).mockImplementation((binary, argv, ...rest) => argv[0] === "ls"
-        ? Promise.resolve({ terminals: [f.terminalRecord] }) : invoke(binary, argv, ...rest));
-    }
     if (changes === "home") {
       const home = await f.runtime.homes.read(id);
       if (home?.state !== "running") throw new Error("Expected published running home");
@@ -595,6 +590,18 @@ it.each(["file", "lease", "home", "terminal"] as const)("checks the exact %s aga
   const result = await f.runtime.startSession(f.request);
   expect(result.outcome).not.toBe("complete");
   expect(f.launches).toEqual([]);
+});
+
+it("starts when a labelled terminal's PID does not exist", async () => {
+  const f = await fixture();
+  f.admit();
+  f.beforeSpawn(() => {
+    const invoke = vi.mocked(hc.invokeCli).getMockImplementation()!;
+    vi.mocked(hc.invokeCli).mockImplementation((binary, argv, ...rest) => argv[0] === "ls"
+      ? Promise.resolve({ terminals: [f.terminalRecord] }) : invoke(binary, argv, ...rest));
+  });
+  expect(await f.runtime.startSession(f.request)).toMatchObject({ outcome: "complete" });
+  expect(f.launches).toHaveLength(1);
 });
 
 it("the box rejects activation under the stopped predecessor", async () => {

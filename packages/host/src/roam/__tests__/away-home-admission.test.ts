@@ -603,7 +603,15 @@ it("a malformed fence cannot make a fresh admission ordinary", async () => {
   await store.compareAndSwap(moving, away);
   f.removeDb();
   writeFileSync(f.fence, "null");
-  expect(await loadRelocateAdmission(sid, f.root)).toEqual({ kind: "unavailable" });
+  expect(await loadRelocateAdmission(sid, f.root)).toEqual({ kind: "unavailable", fenceUnreadable: true });
+  const session = productionSession(f);
+  try {
+    await session.emit("session_start");
+    await expectOrdinaryWorkRefused(session);
+    expect(session.gate.inspect().blockers[0]?.detail).toContain("Cannot read the away-home fence");
+    expect(readFileSync(f.fence, "utf8")).toBe("null");
+    expect(existsSync(f.file)).toBe(false);
+  } finally { await session.gate.close(); }
 });
 
 it("forced reassignment leaves a fence until a restored home proves a newer local epoch", async () => {

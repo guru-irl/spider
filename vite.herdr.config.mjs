@@ -38,6 +38,9 @@ export default defineConfig(({ mode }) => {
       minify: false, sourcemap, ssr: entry,
       rollupOptions: {
         external: id => builtins.has(id) || peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
+        // These doctor-only modules have no required import side effects. Without this,
+        // their unused exports pull heavy dependencies into every short CLI command.
+        treeshake: { moduleSideEffects: id => mode !== 'cli' || !['/packages/host/src/compaction/legacy.ts', '/packages/subagents/src/durable-adoption.ts', '/packages/subagents/src/schemas.ts'].some(file => id.endsWith(file)) },
         output: {
           format: 'es', entryFileNames: `${mode}.mjs`, codeSplitting: false,
           banner: `/*! SPDX-License-Identifier: MIT — Herdr runtime. See NOTICE.md. SPIDER_HERDR_RUNTIME_ENTRY=${mode === 'remote-runtime'} SPIDER_PANE_ENDPOINT_ENTRY=${mode === 'pane-endpoint'}${buildMarker ? ` ${buildMarker}` : ''} */`,

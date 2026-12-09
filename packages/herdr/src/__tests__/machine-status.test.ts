@@ -4,11 +4,48 @@ import { describe, expect, it, vi, onTestFinished } from 'vitest';
 import { collectMachineStatus, type MachineStatusPorts } from '../machines/status.js';
 import * as cli from '../setup/cli.js';
 import { runHerdrCli } from '../setup/cli.js';
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync, chmodSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
 
 describe('machines CLI', () => {
+  it('kills a timed-out child before the CLI exits', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const executable = join(root, 'ssh'); writeFileSync(executable, 'fixture'); chmodSync(executable, 0o755);
+    let started!: () => void;
+    const childStarted = new Promise<void>(resolve => { started = resolve; });
+    const child = new EventEmitter() as EventEmitter & { kill: ReturnType<typeof vi.fn> };
+    child.kill = vi.fn(() => true);
+    const exec = vi.spyOn(childProcess, 'execFile').mockImplementation(((file: string, args: string[], _options: unknown, callback: (error: Error | null, output: string) => void) => {
+      if (file === executable) { started(); return child; }
+      const output = file === 'hc' && args[0] === 'machine' ? JSON.stringify({ machines: [row('slow.invalid')] }) : '';
+      const completed = new EventEmitter();
+      Promise.resolve().then(() => { callback(null, output); completed.emit('close'); });
+      return completed;
+    }) as typeof childProcess.execFile);
+    syncBuiltinESMExports();
+    const argv = process.argv; process.argv = ['node', '/fixture/cli.mjs', 'machines', '--json'];
+    let output = ''; const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const uptime = vi.spyOn(process, 'uptime').mockReturnValue(3.5);
+    const machines = cli.createMachineStatusPorts(root, { env: { PATH: root }, coreAvailable: async () => true });
+    vi.doMock('../../../host/src/herdr/ports.js', () => ({ createProductionHerdrCliPorts: () => ({ machines, stdout: (text: string) => { output += text; }, stderr: () => {}, dispose: async () => {} }) }));
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); process.argv = argv; uptime.mockRestore(); exit.mockRestore(); exec.mockRestore(); syncBuiltinESMExports(); vi.doUnmock('../../../host/src/herdr/ports.js'); });
+    // The entry module performs work at import time; importing it is the CLI exit path under test.
+    const command = import('../bin/cli.js');
+    await childStarted;
+    await vi.advanceTimersByTimeAsync(500);
+    await command;
+    expect(JSON.parse(output).machines[1].tunnel).toBe('unknown');
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(exit).toHaveBeenCalledWith(0);
+    expect(child.kill.mock.invocationCallOrder[0]!).toBeLessThan(exit.mock.invocationCallOrder[0]!);
+  });
+
   it('lists machines in help', async () => { let output = ''; await runHerdrCli(['--help'], { stdout: (text: string) => { output += text; } } as never); expect(output).toContain('machines --json'); });
   it('prints a version 1 status reply', async () => {
     let output = '';
@@ -78,6 +115,18 @@ describe('machine status', () => {
     const listeners = vi.fn(async (_ms: number) => (host: string, port: number) => host === '127.0.0.1' && port === 1234); p.listeners = listeners;
     expect((await collectMachineStatus(p)).machines.slice(1).map(m => m.tunnel)).toEqual(['up', 'down', 'direct', 'via', 'unknown']);
     expect(listeners).toHaveBeenCalledTimes(1);
+  });
+
+  it('spends only the budget left after startup', async () => {
+    vi.useFakeTimers(); onTestFinished(() => { vi.useRealTimers(); });
+    const p = fixture([row('slow.invalid')]) as MachineStatusPorts & { deadline: number };
+    p.now = () => Date.now(); p.deadline = Date.now() + 500;
+    const ssh = vi.fn((_target: string, _ms: number) => new Promise<string>(() => {})); p.sshConfig = ssh;
+    const pending = collectMachineStatus(p);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ssh).toHaveBeenCalledWith('slow.invalid', 500);
+    await vi.advanceTimersByTimeAsync(500);
+    expect((await pending).machines[1]?.tunnel).toBe('unknown');
   });
 
   it('uses the remaining four second budget for a hanging ssh lookup', async () => {
@@ -191,10 +240,34 @@ describe('machine status', () => {
 });
 
 type RunFile = (file: string, args: readonly string[], timeout: number) => Promise<string>;
-type Factory = (root: string, options: { runFile: RunFile; coreAvailable: () => Promise<boolean> }) => MachineStatusPorts;
+type Factory = (root: string, options: { runFile: RunFile; coreAvailable: () => Promise<boolean>; env?: NodeJS.ProcessEnv }) => MachineStatusPorts;
 const factory = () => (cli as unknown as { createMachineStatusPorts: Factory }).createMachineStatusPorts;
 
 describe('local machine status ports', () => {
+  it('skips the guarded ssh directories and reports a missing executable once', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const guard = join(root, 'herdr', 'ssh', 'bin', 'fixture');
+    const external = join(root, 'bin'); mkdirSync(guard, { recursive: true }); mkdirSync(external);
+    for (const dir of [guard, external]) { const file = join(dir, 'ssh'); writeFileSync(file, 'fixture'); chmodSync(file, 0o755); }
+    const calls: string[] = [];
+    const runFile: RunFile = async (file, args) => {
+      calls.push(file);
+      if (file === 'hc' && args[0] === 'machine') return JSON.stringify({ machines: [row('one.invalid'), row('two.invalid')] });
+      if (file === join(external, 'ssh')) return 'hostname example.invalid\nport 22\n';
+      return '';
+    };
+    const options = { coreAvailable: async () => true, runFile, env: { PATH: `${guard}:${external}` } };
+    const result = await collectMachineStatus(factory()(root, options));
+    expect(result.machines.slice(1).map(m => m.tunnel)).toEqual(['direct', 'direct']);
+    expect(calls.filter(file => file === join(guard, 'ssh') || file === join(external, 'ssh'))).toEqual([join(external, 'ssh'), join(external, 'ssh')]);
+    calls.length = 0;
+    const missing = await collectMachineStatus(factory()(root, { ...options, env: { PATH: guard } }));
+    expect(missing.machines.slice(1).map(m => m.tunnel)).toEqual(['unknown', 'unknown']);
+    expect(missing.errors).toEqual(['SSH executable unavailable']);
+    expect(calls.filter(file => file === join(guard, 'ssh') || file === join(external, 'ssh'))).toEqual([]);
+  });
+
   it('does not invoke hc when the core is stopped', async () => {
     const calls: string[] = [];
     const p = factory()('/fixture', { coreAvailable: async () => false, runFile: async (file: string, _args: readonly string[], _timeout: number) => { calls.push(file); return ''; } });
@@ -205,15 +278,18 @@ describe('local machine status ports', () => {
 
   it('invokes only the expected read commands when the core is running', async () => {
     vi.useFakeTimers(); onTestFinished(() => { vi.useRealTimers(); });
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const executable = join(root, 'ssh'); writeFileSync(executable, 'fixture'); chmodSync(executable, 0o755);
     const calls: { file: string; args: readonly string[]; timeout: number }[] = [];
-    const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async (file: string, args: readonly string[], timeout: number) => {
+    const p = factory()(root, { env: { PATH: root }, coreAvailable: async () => true, runFile: async (file: string, args: readonly string[], timeout: number) => {
       calls.push({ file, args, timeout });
       return file === 'hc' ? '{"machines":[]}' : 'hostname example.invalid\n';
     } });
     await p.runHc(2500); await p.sshConfig('box.invalid', 1200);
     expect(calls).toEqual([
       { file: 'hc', args: ['machine', 'ls', '--json'], timeout: 2500 },
-      { file: 'ssh', args: ['-G', '--', 'box.invalid'], timeout: 1200 },
+      { file: executable, args: ['-G', '--', 'box.invalid'], timeout: 1200 },
     ]);
   });
 
@@ -241,6 +317,23 @@ describe('local machine status ports', () => {
     expect(calls).toEqual(['hc server status --json']);
     const stopped = factory()('/fixture', { coreAvailable: async () => false, runFile: async (_file: string, _args: readonly string[], _timeout: number) => { throw new Error('must not run'); } });
     await expect(stopped.localHerdrVersion(900)).rejects.toThrow();
+  });
+
+  it('finds the newest valid build behind newer child and invalid records', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const directory = join(root, 'herdr', 'processes'); mkdirSync(directory, { recursive: true });
+    for (const [name, value, time] of [
+      ['old.json', { build: { sha: 'abcdef1' } }, 10],
+      ['valid.json', { build: { sha: '123abcd' } }, 20],
+      ['invalid.json', { build: { sha: 'not-hex' } }, 30],
+      ['child.json', { kind: 'child' }, 40],
+    ] as const) {
+      const file = join(directory, name); writeFileSync(file, JSON.stringify(value)); utimesSync(file, time, time);
+    }
+    const oversized = join(directory, 'oversized.json'); writeFileSync(oversized, ''); truncateSync(oversized, 1024 * 1024 + 1); utimesSync(oversized, 50, 50);
+    const p = factory()(root, { coreAvailable: async () => true, runFile: async () => '' });
+    expect(await p.macBuild()).toEqual({ sha: '123abcd' });
   });
 
   it('reads the newest archive and process and the recorded releases without changing them', async () => {

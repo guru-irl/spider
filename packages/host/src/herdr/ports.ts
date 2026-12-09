@@ -13,7 +13,7 @@ import { constants as fileFlags, readlinkSync } from 'node:fs';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { realpath, appendFile, open } from 'node:fs/promises';
 import { scrubSecrets } from '@spider/memory';
-import { ModelRuntime, ModelRegistry, getAgentDir, type CreateModelRuntimeOptions } from '@earendil-works/pi-coding-agent';
+import type { CreateModelRuntimeOptions } from '@earendil-works/pi-coding-agent';
 import { createHcClient, invokeCli } from '@spider/herdr/client/hc';
 import { invokeCli as invokeAppCli } from '@spider/herdr/client/cli-transport';
 import { createAppClient } from '@spider/herdr/client/app';
@@ -842,6 +842,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const cache = JSON.parse((await snapshot(options.modelsStorePath!)).bytes?.toString('utf8') ?? '{}') as Record<string, Parameters<NonNullable<CreateModelRuntimeOptions['modelsStore']>['write']>[1]>;
       for (const [provider, entry] of Object.entries(cache)) await options.modelsStore.write(provider, entry);
     }
+    const { ModelRuntime, ModelRegistry } = await import('@earendil-works/pi-coding-agent');
     const runtime = await ModelRuntime.create(options);
     const registry = new ModelRegistry(runtime);
     const layer = readLayer(join(request.config.globalRoot, 'config.json'));
@@ -1235,7 +1236,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const sameEnvironment = ['PI_CODING_AGENT_DIR', 'PI_PACKAGE_DIR', 'HOME', 'USERPROFILE'].every(key => env[key] === process.env[key]);
       // A caller can supply a distinct shell environment. Ask pi in that environment
       // rather than mutating process.env or duplicating pi's path normalization.
-      const agentDir = sameEnvironment ? getAgentDir() : execFileSync(process.execPath, ['--input-type=module', '-e', `import { getAgentDir } from ${JSON.stringify(import.meta.resolve('@earendil-works/pi-coding-agent'))}; process.stdout.write(getAgentDir());`], { env: { ...env }, encoding: 'utf8', timeout: 10_000 });
+      const agentDir = sameEnvironment ? (await import('@earendil-works/pi-coding-agent')).getAgentDir() : execFileSync(process.execPath, ['--input-type=module', '-e', `import { getAgentDir } from ${JSON.stringify(import.meta.resolve('@earendil-works/pi-coding-agent'))}; process.stdout.write(getAgentDir());`], { env: { ...env }, encoding: 'utf8', timeout: 10_000 });
       const configured = resolve(request.config.agentDirectory), effective = resolve(agentDir);
       const canonical = (path: string) => realpath(path).catch(() => path);
       if (await canonical(configured) !== await canonical(effective))

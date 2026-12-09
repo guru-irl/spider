@@ -7,8 +7,8 @@ import { openGlobalReadOnly, openProjectReadOnly, openRepoReadOnly, resolveProje
 import { getVectorState, getVectorErrors, getEmbedDrainState, getEmbedderState, getEmbedLeaseState, safeReviewError } from "@spider/memory";
 import { resolveSessionRunProject } from "./session-run-db";
 import { getEmbeddingRuntimeErrors } from "./embedding-runtime";
-import { bundledSkillCollections } from "@spider/superpowers";
-import { diagnoseDurableChildren } from '@spider/subagents';
+import { bundledSkillCollections } from '../../superpowers/src/skills-dir.js';
+import { diagnoseDurableChildren } from '../../subagents/src/durable-adoption.js';
 
 import { DEFAULT_INTRO_STYLE, DEFAULT_UPDATE_NOTICE, isAbsolutePathList, isIconStyle, isIntroStyle, isToolSelectorList, isUpdateNoticeMode } from "@spider/ui";
 import { isUsageConfigKey, readUsageConfig, USAGE_DEFAULTS, usageConfigError } from "./usage/config.js";

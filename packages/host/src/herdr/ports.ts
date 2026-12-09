@@ -1506,7 +1506,14 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           if (!result) throw new HerdrError('cutover-reconciliation-required', 'No confirmed session owners remain');
           return { terminals: result.tabs.map(tab => tab.terminal), identities: Object.fromEntries(result.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: result.placements, ...(result.stopped ? { stopped: result.stopped } : {}) };
         },
-        verify: async (request, deferredRuntimes) => doctorHerdr(request, { ...await doctorParts(request, fallbackLook), probeRuntimeRoot: async (_target, launch) => rootProbes.get(rootKey(launch)) ?? probe(request, launch), cachedNodeObservations: async () => (await readJournal(request.journalRoot)).probes }, deferredRuntimes),
+        verify: async (request, deferredRuntimes) => doctorHerdr(request, { ...await doctorParts(request, fallbackLook), probeRuntimeRoot: async (target, launch) => {
+          const cached = rootProbes.get(rootKey(launch));
+          if (cached !== undefined) return cached;
+          const machine = request.config.machines.find(value => value.name === target.machine);
+          if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
+          await assertRemoteRuntimeLocation(client(request), { on: machine.name, nodePath: target.nodePath, runtimePath: launch.argv[1], directory: machine.runtime.directory });
+          return probe(request, launch);
+        }, cachedNodeObservations: async () => (await readJournal(request.journalRoot)).probes }, deferredRuntimes),
         rollback: async (result, options) => {
           const spaces = getSpaces();
           const snapshot = await spaces.layoutSnapshot();

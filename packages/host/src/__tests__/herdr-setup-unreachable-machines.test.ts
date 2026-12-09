@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
-import { readFile, writeFile } from 'node:fs/promises';
+import { chmod, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setupHerdr, undoHerdrUpgrade } from '../../../herdr/src/setup/installer.js';
 import { doctorHerdr } from '../../../herdr/src/setup/doctor.js';
@@ -183,6 +183,17 @@ test('setup rejects a failed runtime install', async () => {
   await f.h.scenario({ steps: [{ argvPrefix: ['run'], argvIncludes: ['--on', remote, '--install'],
     stderr: { error: { kind: 'probe-failed', message: 'Destination probe failed' } }, exitCode: 1 }] });
   await expect(apply(f)).rejects.toMatchObject({ code: 'runtime-bootstrap-failed' });
+});
+
+test('setup verification does not execute a runtime in an unsafe root', async () => {
+  const f = await fixture();
+  await apply(f);
+  const parts = await f.ports.setupParts(f.request);
+  await chmod(f.request.config.machines[0].runtime.directory, 0o770);
+  const start = (await f.h.calls()).length;
+  const doctor = await parts.verify(f.request, new Set());
+  expect(doctor.failures.length).toBeGreaterThan(0);
+  expect((await remoteCalls(f, start)).filter(argv => argv.includes('--probe'))).toEqual([]);
 });
 
 test('setup rejects an unsupported remote Node version', async () => {

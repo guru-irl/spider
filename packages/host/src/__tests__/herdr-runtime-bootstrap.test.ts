@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { expect, test } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 import { installRemoteRuntime } from '../herdr/ports.js';
 import { runtimeInstallPath } from '../../../herdr/src/setup/installer.js';
 import { sha256 } from '../../../herdr/src/remote/runtime.js';
+import { withRuntimeLocationProbe } from '../../../herdr/src/__tests__/runtime-location-fixture.js';
 import type { HcClient, HcRunRequest, MachineName, RuntimeTarget, TerminalAddress } from '../../../herdr/src/contracts.js';
 
 function fixture(badProbe = false) {
@@ -23,6 +24,22 @@ function fixture(badProbe = false) {
   } as unknown as HcClient;
   return { bytes, target, files, requests, removed, hc };
 }
+
+test('bootstrap completes when the fake core keeps ordinary jobs live', async () => {
+  vi.useFakeTimers();
+  onTestFinished(() => vi.useRealTimers());
+  const f = fixture();
+  f.files.set(f.target.runtimePath, f.bytes);
+  const address = 'remote.invalid/live-job' as TerminalAddress;
+  const live = { address, state: 'live', exitCode: null, labels: { 'spider.kind': 'setup-probe' } };
+  f.hc.run = async () => ({ address, coreId: 'core' as never });
+  f.hc.events = () => ({ ready: Promise.resolve(), lookup: async () => live as never, subscribe: () => () => {}, dispose: () => {} });
+  f.hc.get = async () => live as never;
+  const client = withRuntimeLocationProbe(f.hc, { runtimeRoot: true });
+  const outcome = installRemoteRuntime(client, f.target, f.bytes).then(() => 'completed', error => error.message);
+  await vi.advanceTimersByTimeAsync(10_025);
+  expect(await outcome).toBe('completed');
+});
 
 test('installs and verifies the runtime on the selected destination', async () => {
   const f = fixture();

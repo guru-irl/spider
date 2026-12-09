@@ -10,7 +10,7 @@ import { dockPressedButton, ownerReadOptions, panelConfigProblem, pressDockButto
 const RAIL_WIDTH = 44, CELL_HEIGHT = 40, ICON_SIZE = 15, COUNT_SIZE = 9;
 const EDGE = '#58585b', MUTED = '#b4b4b5', SELECTED = '#ececed', PRESSED = '#ffffff1a';
 const NAVIGATION = [
-  ['files', 'Files', 'folder_open'], ['changes', 'Changes', 'compare_arrows'], ['sessions', 'Sessions', 'terminal'],
+  ['files', 'Files', 'folder_open'], ['changes', 'Changes', 'compare_arrows'], ['sessions', 'Sessions', 'terminal'], ['machines', 'Machines', 'dns'],
 ];
 const FILTERS = [
   ['all', 'Notifications', 'notifications', 'item'], ['decisions', 'Decisions', 'balance', 'open decision'], ['status', 'Status updates', 'route', 'status update'],

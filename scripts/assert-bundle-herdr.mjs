@@ -53,7 +53,7 @@ export const assets = [
   'agents/children.js', 'agents/move.js', 'agents/move-menu.js', 'agents/bot.svg', 'agents/list.svg', 'agents/bell.svg', 'agents/chevron-up.svg', 'agents/corner-up-left.svg', 'agents/space-pentagon.svg', 'agents/space-heptagon.svg', 'agents/space-octagon.svg', 'agents/space-triangle.svg', 'agents/space-diamond.svg', 'agents/space-hexagon.svg', 'agents/space-star.svg', 'tabs/spider.svg', 'tabs/autohide.js', 'shared/feed.js', 'shared/look.js', 'shared/italic.js', 'look/layout-edits.json', 'look/patches.json', 'look/cross-machine-patches.json', 'look/NOTICE',
   'mods/spider/data.js', 'mods/spider/main.js', 'mods/spider/mod.json',
   'mods/spider-rail/main.js', 'mods/spider-rail/mod.json', 'mods/spider-rail/LICENSE-APACHE-2.0.txt',
-  ...['folder_open', 'compare_arrows', 'terminal', 'notifications', 'balance', 'route'].map(icon => `mods/spider-rail/icons/${icon}.svg`),
+  ...['folder_open', 'compare_arrows', 'terminal', 'dns', 'notifications', 'balance', 'route'].map(icon => `mods/spider-rail/icons/${icon}.svg`),
   'space-icons/main.js', 'space-icons/mod.json', 'space-icons/model.js', 'space-icons/catalog.js', 'space-icons/LICENSE-LUCIDE.txt',
   ...spaceIconIds.map(id => `space-icons/icons/${id}.svg`),
   'themes/dracula-plus-glass.json', 'themes/spider-glass.json', 'keys.json',

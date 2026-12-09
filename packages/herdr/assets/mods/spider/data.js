@@ -308,12 +308,13 @@ function activeSpaceOwners(feeds, space, scope) {
   });
 }
 
-const DOCK_SESSIONS = { view: 'sessions' };
+const DOCK_SESSIONS = { view: 'sessions' }, DOCK_MACHINES = { view: 'machines' };
 const dockViewKey = spaceId => `spider.dock-view/${spaceId}`;
 const notificationFilter = value => value === 'all' || value === 'decisions' || value === 'status';
 
 export function readDockSelection(spaceId, read) {
   const stored = spaceId ? read(dockViewKey(spaceId)) : null;
+  if (stored?.view === 'machines') return DOCK_MACHINES;
   return stored?.view === 'notifications' && notificationFilter(stored.filter)
     ? { view: 'notifications', filter: stored.filter } : DOCK_SESSIONS;
 }
@@ -336,7 +337,7 @@ function pressedDockButton(dock, selection) {
   if (!dock || dock.hidden) return null;
   if (dock.child === 'files' || dock.child === 'changes' || (typeof dock.child === 'string' && dock.child.startsWith('ext-'))) return dock.child;
   if (dock.child !== 'spider') return null;
-  return selection.view === 'sessions' ? 'sessions' : selection.filter;
+  return selection.view === 'notifications' ? selection.filter : selection.view;
 }
 
 export function dockPressedButton(layout, selection) {
@@ -353,9 +354,9 @@ export function pressDockButton(layout, spaceId, button, { shared, setShared, ru
     return;
   }
   let child = button;
-  if (button === 'sessions' || notificationFilter(button)) {
+  if (button === 'sessions' || button === 'machines' || notificationFilter(button)) {
     child = 'spider';
-    const next = button === 'sessions' ? DOCK_SESSIONS : { view: 'notifications', filter: button };
+    const next = button === 'sessions' ? DOCK_SESSIONS : button === 'machines' ? DOCK_MACHINES : { view: 'notifications', filter: button };
     if (next.view !== previous.view || next.filter !== previous.filter) setShared(dockViewKey(spaceId), next);
   }
   if (dock.hidden || dock.child !== child) run('layout.select', { stack: 'panel-body', child });

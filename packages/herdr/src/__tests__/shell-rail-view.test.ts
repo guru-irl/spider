@@ -15,12 +15,13 @@ const source = readFileSync(new URL('../../assets/mods/spider-rail/main.js', imp
 
 function mount(overrides?: typeof entries, readTextFile: (path: string) => string | null | Promise<string | null> = () => null) {
   const { 'gpui-kit': kit, 'gpui-base': base } = createUiModules();
-  const body = { id: 'panel-body', active: 'files', children: entries.map(({ id }) => ({ id })) };
+  const body = { id: 'panel-body', active: 'files', children: ['files', 'changes', 'spider', ...entries.map(({ id }: { id: string }) => id)].map((id: string) => ({ id })) };
   const panel = { id: 'panel', hidden: true, children: [body] };
   const config = { modId: 'spider-rail', feedRoot: '/fixture/feed', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', configPath: '/fixture/config.json', labelContract: HerdrLabelContract, entries: overrides };
+  const store = new Map<string, unknown>();
   const herdr = { props: () => config, home: () => '/fixture/home', readTextFile,
     layout: () => ({ id: 'root', children: [panel] }), spaces: () => [{ id: 'work', active: true, tabs: [] }], panes: () => [], terminals: () => [],
-    shared: () => null, setShared: () => {}, exec: () => { throw new Error('Unexpected exec'); },
+    shared: (key: string) => store.get(key), setShared: (key: string, value: unknown) => { store.set(key, value); }, exec: () => { throw new Error('Unexpected exec'); },
     theme: () => ({ hover: '#ffffff12', accent: '#ffffff' }),
     run: (command: string, args: { child: string }) => {
       if (command === 'layout.select') body.active = args.child;
@@ -46,14 +47,43 @@ function mount(overrides?: typeof entries, readTextFile: (path: string) => strin
 it('keeps the existing rail when there are no registrations', () => {
   const { view } = mount();
   expect(view.render().items.map((item: any) => item.styles.id[0])).toEqual([
-    'rail-files', 'rail-changes', 'rail-sessions', 'rail-divider', 'rail-all', 'rail-decisions', 'rail-status',
+    'rail-files', 'rail-changes', 'rail-sessions', 'rail-machines', 'rail-divider', 'rail-all', 'rail-decisions', 'rail-status',
   ]);
 });
 
-it('renders registered icons between Sessions and the divider and follows the stack', () => {
+it('renders Machines after Sessions with a server icon and tooltip', () => {
+  const { view, byId } = mount();
+  const ids = view.render().items.map((item: any) => item.styles.id[0]);
+  expect(ids.indexOf('rail-machines')).toBe(ids.indexOf('rail-sessions') + 1);
+  const machines = byId('rail-machines');
+  expect(machines.styles.tooltip).toEqual(['Machines']);
+  expect(machines.styles.accessibility_label).toEqual(['Machines']);
+  expect(machines.items[0].svgPath).toBe('mods/spider-rail/icons/dns.svg');
+});
+
+it('shows Machines pressed only while its stored view is visible', () => {
+  const { byId, panel, body } = mount();
+  const pressed = (id: string) => byId(`rail-${id}`).items.some((item: any) => item.styles.id?.[0] === `rail-${id}-pressed`);
+  expect(byId('rail-machines')).toBeDefined();
+  byId('rail-machines').events.on_click();
+  expect(panel.hidden).toBe(false);
+  expect(body.active).toBe('spider');
+  expect(pressed('machines')).toBe(true);
+  expect(pressed('sessions')).toBe(false);
+  byId('rail-sessions').events.on_click();
+  expect(pressed('machines')).toBe(false);
+  expect(pressed('sessions')).toBe(true);
+  byId('rail-machines').events.on_click();
+  expect(pressed('machines')).toBe(true);
+  byId('rail-machines').events.on_click();
+  expect(panel.hidden).toBe(true);
+  expect(pressed('machines')).toBe(false);
+});
+
+it('renders registered icons between Machines and the divider and follows the stack', () => {
   const { view, byId, panel, body } = mount(entries);
-  expect(view.render().items.map((item: any) => item.styles.id[0]).slice(2, 6)).toEqual([
-    'rail-sessions', 'rail-ext-notes-panel', 'rail-ext-reading-panel', 'rail-divider',
+  expect(view.render().items.map((item: any) => item.styles.id[0]).slice(2, 7)).toEqual([
+    'rail-sessions', 'rail-machines', 'rail-ext-notes-panel', 'rail-ext-reading-panel', 'rail-divider',
   ]);
   const id = 'rail-ext-notes-panel';
   const notes = byId(id);

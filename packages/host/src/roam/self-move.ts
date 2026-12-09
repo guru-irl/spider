@@ -53,12 +53,14 @@ async function checkWork(catalog: Db, root: string, sessionId: SessionId, config
     if (!db) continue;
     try {
       const blockers = listSessionBlockers(db, sessionId);
-      const birth = (db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).some(column => column.name === "pid_start_time") ? "pid_start_time" : "NULL AS pid_start_time";
-      const readRun = db.prepare(`SELECT status,pid,${birth} FROM runs WHERE id=? AND session_id=?`);
+      const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map(column => column.name));
+      const birth = columns.has("pid_start_time") ? "pid_start_time" : "NULL AS pid_start_time";
+      const started = columns.has("started_at") ? "started_at" : "NULL AS started_at";
+      const readRun = db.prepare(`SELECT status,pid,${birth},${started} FROM runs WHERE id=? AND session_id=?`);
       if (blockers.some(blocker => {
         if (blocker.kind !== "run") return true;
-        const row = readRun.get(blocker.id, sessionId) as { status: string; pid: number | null; pid_start_time: string | null } | undefined;
-        return !row || !["queued", "running", "paused", "waiting"].includes(row.status) || !runDefinitelyGone(row.pid, row.pid_start_time);
+        const row = readRun.get(blocker.id, sessionId) as { status: string; pid: number | null; pid_start_time: string | null; started_at: number | null } | undefined;
+        return !row || !["queued", "running", "paused", "waiting"].includes(row.status) || !runDefinitelyGone(row.pid, row.pid_start_time, row.started_at);
       })) return runningSubagents;
     } finally { db.close(); }
   }

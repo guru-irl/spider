@@ -9,30 +9,41 @@ const fs = require('node:fs');
 const path = require('node:path');
 try {
   const file = path.resolve(process.argv[1]), directory = path.resolve(process.argv[2]);
-  const home = process.env.HOME && path.resolve(process.env.HOME), create = process.argv[3] === 'create';
-  if (!home || !path.isAbsolute(process.argv[1]) || !path.isAbsolute(process.argv[2]) ||
-      !process.getuid || file !== process.argv[1] || directory !== process.argv[2] || !(file.startsWith(home + path.sep) && directory.startsWith(home + path.sep)))
-    throw new Error('Runtime paths must be inside the destination user home: ' + file);
-  const checkDir = (dir, create) => {
+  if (!path.isAbsolute(process.argv[1]) || !path.isAbsolute(process.argv[2]) ||
+      file !== process.argv[1] || directory !== process.argv[2])
+    throw new Error('Runtime paths must be absolute and normalized.');
+  if (!process.getuid) throw new Error('Cannot verify runtime path ownership on this platform.');
+  const uid = process.getuid(), fileDirectory = path.dirname(file), create = process.argv[3] === 'create';
+  const checkDir = (dir, mayCreate) => {
+    let created = false;
     let st;
     try { st = fs.lstatSync(dir); }
     catch (error) {
-      if (error.code !== 'ENOENT' || !create) throw error;
-      try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+      if (error.code !== 'ENOENT' || !mayCreate) throw error;
+      try {
+        fs.mkdirSync(dir, { mode: 0o700 });
+        created = true;
+      } catch (e) { if (e.code !== 'EEXIST') throw e; }
       st = fs.lstatSync(dir);
     }
-    const mode = (st.mode & 0o777).toString(8).padStart(3, '0');
-    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid() || (st.mode & 0o022))
-      throw new Error('Unsafe runtime directory ' + dir + ' (mode ' + mode + '); use an owned directory without group or world write access.');
+    const ancestor = !created && dir !== directory && dir !== fileDirectory;
+    const trustedOwner = st.uid === uid || (ancestor && st.uid === 0);
+    // A sticky ancestor protects the next path entry once its owner is verified.
+    const safeMode = !(st.mode & 0o022) || (ancestor && (st.mode & 0o1000));
+    if (!st.isDirectory() || st.isSymbolicLink() || !trustedOwner || !safeMode) {
+      const mode = (st.mode & 0o7777).toString(8).padStart(3, '0');
+      throw new Error('Unsafe runtime directory ' + dir + ' (uid ' + st.uid + ', mode ' + mode + '); check directory ownership and write permissions.');
+    }
   };
   const checkPath = target => {
-    checkDir(home, false);
-    let current = home;
-    for (const part of path.relative(home, target).split(path.sep).filter(Boolean)) {
+    const root = path.parse(target).root;
+    checkDir(root, false);
+    let current = root;
+    for (const part of target.slice(root.length).split(path.sep).filter(Boolean)) {
       current = path.join(current, part); checkDir(current, create);
     }
   };
-  checkPath(path.dirname(file));
+  checkPath(fileDirectory);
   checkPath(directory);
   try {
     const st = fs.lstatSync(file), mode = (st.mode & 0o777).toString(8).padStart(3, '0');

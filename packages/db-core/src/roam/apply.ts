@@ -14,7 +14,8 @@ import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, InvalidBulkPaylo
 import { DESCRIPTORS } from "./descriptors";
 import { assertClockWithinSkew, compareHlc, FutureRoamingClockError, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
-import { hubMayPublishHome, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip, stagePeerMemoryBody } from "./row-authority";
+import { MEMORY_REPLAY_PREFIX, sameMemoryVersion } from "./memory-replay";
+import { hubMayPublishHome, isMemoryEntity, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip } from "./row-authority";
 import type { ApplyReceipt, BatchArtifact, BatchHeader, BatchRecord, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
 
 // Match the memory package's default without making replication enforce write limits.
@@ -121,18 +122,27 @@ function asClock(row: ClockRow): Hlc {
   return { ms: row.hlc_ms, count: row.hlc_count, machine: row.origin_machine, stream: row.origin_stream };
 }
 
-function sameEnvelope(row: StoredChange, change: Change, hubMachine: MachineId): boolean {
+type EnvelopeMatch = "exact" | "stored-staged" | "incoming-staged" | "different";
+
+function matchEnvelope(row: StoredChange, change: Change, hubMachine: MachineId): EnvelopeMatch {
   const original: Change = {
     changeId: row.change_id, entity: row.entity, rowKey: row.row_key, op: row.op,
     clock: asClock(row), writerSession: row.writer_session, writerEpoch: row.writer_epoch,
     schema: row.schema_version, body: row.portable_json === null ? null : JSON.parse(row.portable_json) as JsonObject,
   };
   if (original.entity === "session_homes" && original.body !== null) original.body = normalizeHomeProjection(original.body);
-  // The hub publishes the pending projection with the original identity. Its
-  // author may already have the active version of this same envelope.
-  if (original.clock.machine !== hubMachine && change.body?.status === "staged")
-    original.body = stagePeerMemoryBody(original.entity, original.body);
-  return isDeepStrictEqual(JSON.parse(JSON.stringify(original)), JSON.parse(JSON.stringify(change)));
+  const equal = () => isDeepStrictEqual(JSON.parse(JSON.stringify(original)), JSON.parse(JSON.stringify(change)));
+  if (equal()) return "exact";
+  // Older hubs rewrote active peer puts to staged under the original ID.
+  // Tolerate only that exact projection; staged writes at a new clock are real.
+  if (isMemoryEntity(original.entity) && original.clock.machine !== hubMachine && original.body && change.body) {
+    const before = original.body.status, incoming = change.body.status;
+    if ((before === "staged" && incoming === "active") || (before === "active" && incoming === "staged")) {
+      original.body.status = incoming;
+      if (equal()) return before === "staged" ? "stored-staged" : "incoming-staged";
+    }
+  }
+  return "different";
 }
 
 function baseRow(db: Db, descriptor: Descriptor, key: string): BaseRow | null {
@@ -358,11 +368,21 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
   for (const record of records) {
     const { seq: _sequence, ...change } = record;
     if (mode.kind === "scoped") assertAuthorAndClock(change, sender, options);
-    if (peer !== null) change.body = stagePeerMemoryBody(change.entity, change.body);
     const seen = findChange.get(change.changeId) as StoredChange | undefined;
     if (seen) {
-      if (!sameEnvelope(seen, change, options.hubMachine)) throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
-      continue;
+      const match = matchEnvelope(seen, change, options.hubMachine);
+      if (match === "exact" || (match === "incoming-staged" && sender === options.hubMachine)) continue;
+      if (match !== "stored-staged" || change.changeId.startsWith(MEMORY_REPLAY_PREFIX))
+        throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
+      // A scoped or ordinary export can supply the original before the replay
+      // reaches us. Keep the historical envelope and append its correction.
+      change.changeId = MEMORY_REPLAY_PREFIX + change.changeId;
+      const replay = findChange.get(change.changeId) as StoredChange | undefined;
+      if (replay) {
+        if (matchEnvelope(replay, change, options.hubMachine) !== "exact")
+          throw new Error(`Roaming change ID ${change.changeId} has a different envelope`);
+        continue;
+      }
     }
     const old = findVersion.get(change.entity, change.rowKey) as Version | undefined;
     if (mode.kind === "scoped") {
@@ -383,7 +403,14 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     }
     checkIdentity(db, change, old);
     const comparison = old ? compareHlc(change.clock, asClock(old)) : 1;
-    if (comparison === 0) throw new Error(`Equal roaming clocks conflict for ${change.entity}/${change.rowKey}`);
+    let repair = false;
+    if (old && comparison === 0) {
+      const winner = sameMemoryVersion(change.entity, old.change_id, change.changeId)
+        ? findChange.get(old.change_id) as StoredChange | undefined : undefined;
+      const match = winner ? matchEnvelope({ ...winner, change_id: change.changeId }, change, options.hubMachine) : "different";
+      if (match === "different") throw new Error(`Equal roaming clocks conflict for ${change.entity}/${change.rowKey}`);
+      repair = match === "stored-staged";
+    }
     if (change.entity === "session_homes" && old && comparison < 0) {
       const existing = baseRow(db, DESCRIPTORS.session_homes, change.rowKey);
       if (existing && (change.body!.epoch as number) > (existing.body.epoch as number)) {
@@ -394,12 +421,12 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     append.run(change.changeId, change.entity, change.rowKey, change.op, change.clock.ms, change.clock.count,
       change.clock.machine, change.clock.stream, change.writerSession, change.writerEpoch, change.schema,
       change.body === null ? null : JSON.stringify(change.body));
-    if (comparison > 0) {
+    if (comparison > 0 || repair) {
       writeWinner(db, change, meta, writer, options.sessionHome, peer);
       version.run(change.entity, change.rowKey, change.changeId, change.clock.ms, change.clock.count,
         change.clock.machine, change.clock.stream, change.op === "delete" ? 1 : 0);
       changed = true;
-      if (change.entity === "memory" || change.entity === "global_memory") changedMemory = true;
+      if (isMemoryEntity(change.entity)) changedMemory = true;
     }
   }
   db.prepare("UPDATE roam_meta SET importing = 0, hlc_ms = ?, hlc_count = ? WHERE id = 1").run(local.ms, local.count);
@@ -433,7 +460,13 @@ export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, 
     for (const record of exchange.records) {
       const { seq: _sequence, ...change } = record;
       const seen = findChange.get(change.changeId) as StoredChange | undefined;
-      if (!seen || !sameEnvelope(seen, change, options.hubMachine)) throw new Error("Scoped ledger envelope is not durable");
+      const match = seen && matchEnvelope(seen, change, options.hubMachine);
+      if (match !== "exact" && match !== "incoming-staged") {
+        const id = MEMORY_REPLAY_PREFIX + change.changeId;
+        const replay = match === "stored-staged" ? findChange.get(id) as StoredChange | undefined : undefined;
+        if (!replay || matchEnvelope(replay, { ...change, changeId: id }, options.hubMachine) !== "exact")
+          throw new Error("Scoped ledger envelope is not durable");
+      }
       const key = `${record.entity}:${record.rowKey}`;
       const previous = affected.get(key);
       if (!previous || compareHlc(record.clock, previous.clock) > 0) affected.set(key, record);
@@ -445,9 +478,17 @@ export function assertScopedReadBack(db: Db, exchange: ValidatedScopedExchange, 
       const row = findChange.get(version.change_id) as StoredChange | undefined;
       const winner = row && portableEnvelope(row);
       const comparison = compareHlc(asClock(version), record.clock);
-      if (!winner || winner.entity !== record.entity || winner.rowKey !== record.rowKey ||
-        version.deleted !== (winner.op === "delete" ? 1 : 0) || compareHlc(winner.clock, asClock(version)) !== 0 ||
-        comparison < 0 || (comparison === 0 && winner.changeId !== record.changeId)) throw new Error("Unproved winning scoped version");
+      if (!row || !winner || winner.entity !== record.entity || winner.rowKey !== record.rowKey ||
+        version.deleted !== (winner.op === "delete" ? 1 : 0) || compareHlc(winner.clock, asClock(version)) !== 0 || comparison < 0) {
+        throw new Error("Unproved winning scoped version");
+      }
+      if (comparison === 0 && winner.changeId !== record.changeId) {
+        const { seq: _sequence, ...change } = record;
+        if (!sameMemoryVersion(record.entity, winner.changeId, record.changeId) ||
+            matchEnvelope({ ...row, change_id: record.changeId }, change, options.hubMachine) === "different") {
+          throw new Error("Unproved winning scoped version");
+        }
+      }
       assertRecordChange(winner, options.receiver.store.storeKey);
       const current = baseRow(db, DESCRIPTORS[record.entity], record.rowKey)?.body ?? null;
       if (isDeepStrictEqual(current, winner.body)) continue;

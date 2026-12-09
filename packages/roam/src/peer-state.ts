@@ -8,6 +8,7 @@ export interface PendingBatch {
   batch: StoreBatchArtifact | null; exported: JsonObject | null;
   relayRefs?: "requested" | "missing-proof";
   bulkBytes?: number;
+  memoryReplayBefore?: number;
   abandonBulk?: true;
 }
 export interface PeerState {

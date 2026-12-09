@@ -9,7 +9,7 @@ import * as liveness from "../../../herdr/src/client/liveness";
 import * as hcApi from "@spider/herdr/client/hc";
 import * as launcherApi from "../launcher";
 import type { CoreIdentity } from "@spider/herdr/contracts";
-import { processStartIdentity } from "@spider/herdr/jobs/handoff";
+import * as handoff from "@spider/herdr/jobs/handoff";
 import { claimIdLock, localBootId, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
 import { join } from "node:path";
 import { migrate, openDb, type Db } from "@spider/db-core";
@@ -30,7 +30,8 @@ import { startV0Hub } from "../relocate/runtime";
 import { requestV0Services } from "../relocate/service";
 import { revokeMachine } from "../revocation";
 import { openJournal } from "../journal";
-import { createLocalRuntime, createLocalIO, localLaunchEnvironment, seedLocalPlacement, type LocalIO } from "../relocate/local";
+import { createLocalRuntime, createLocalIO, localLaunchEnvironment, seedLocalPlacement, stopLocalSession, type LocalIO } from "../relocate/local";
+import * as localProcesses from "../relocate/local-process";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { createHomeSupervisor } from "../relocate/supervisor";
 import { createHomeStore } from "../relocate/home";
@@ -306,11 +307,37 @@ describe("v0 local runtime",()=>{
   expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"unknown"});
   expect((await native.inspect(id))?.pendingOperationId).toBe("pending-operation");
  });
- it.each([null,42])("does not treat a restored shell with unverified PID %s as a Pi owner",async pid=>{
+ it.each([
+  ["plain shell", 42, ["/bin/bash"], {pid:42,name:"bash"}, "free"],
+  ["non-shell command", 42, ["/usr/bin/node"], {pid:42,name:"node"}, "unknown"],
+  ["shell with a Pi foreground", 42, ["/bin/bash"], {pid:43,name:"pi"}, "unknown"],
+  ["missing foreground", 42, ["/bin/bash"], null, "unknown"],
+  ["missing PID", null, ["/bin/bash"], null, "unknown"],
+ ] as const)("handles an unknown process probe with %s", async (_name, pid, command, foreground, expected) => {
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
-  f.setTerminals([{terminal:"t7",state:"live",pid,kind:"session"}]);
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary, argv) => argv[0] === "ls"
+   ? {terminals:[{address:"t7",state:"live",pid}]}
+   : {address:"t7",state:"live",pid,argv:command,foreground,labels:{"spider.kind":"session","spider.session":id}});
+  f.io.terminals=createLocalIO(f.options).terminals;
   f.io.probe=async()=>({kind:"unknown"});
-  expect(await local.owner(id)).toEqual({kind:"free"});
+  expect(await local.owner(id)).toEqual({kind:expected});
+  if (expected === "unknown") {
+   expect((await local.start(f.home,f.placement)).ok).toBe(false);
+   expect(f.launches).toHaveLength(0);
+  }
+ });
+ it.each([true, false])("retries a changed child ancestry before stopping (settles=%s)", async settles => {
+  const f=runtimeFixture();
+  const moving={...f.home,state:"moving" as const,destination:hub,moveId:f.home.moveId!};
+  claimFixtureLock(f);
+  let owner=true, child=true, reads=0;
+  f.io.probe=async pid => pid === 42 && owner ? {kind:"live",startIdentity:"pi-42",pi:true}
+   : pid === 43 && child ? {kind:"live",startIdentity:"tool",pi:false} : {kind:"absent"};
+  f.io.tree=async () => ({descendants:[{pid:43,startIdentity:"tool",command:"tool",...(++reads === 1 || !settles ? {ancestryVerified:false as const} : {})}],groups:[]});
+  f.io.signal=async pid => { f.signalled.push(pid); if(pid === 42) {owner=false;f.setLock(null);} if(pid === 43) child=false; };
+  const result=await stopLocalSession(id,moving,f.io,f.options.clock,30);
+  if(settles) { expect(result).toEqual({ok:true,value:undefined}); expect(f.signalled).toEqual([43,42]); }
+  else { expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}}); expect(f.signalled).toEqual([]); }
  });
  it.each([null, 42])("blocks a starting Pi whose PID %s is unverified", async pid=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
@@ -697,8 +724,10 @@ describe("v0 local runtime",()=>{
    f.setProbe({kind:"live",pi:true,startIdentity:"pi-42"});
    let stopped = false;
    vi.mocked(hcApi.invokeCli).mockImplementation(async (_binary, argv) => {
-    if (argv[0] !== "ls") throw new Error("unexpected native request");
-    return {terminals: argv.includes("--label") || stopped ? [] : [{address:"t12",state:"live",agent:"pi",pid:42,labels:{}}]};
+    const terminal = {address:"t12",state:"live",agent:"pi",pid:42,labels:{}};
+    if (argv[0] === "ls") return {terminals: argv.includes("--label") || stopped ? [] : [terminal]};
+    if (argv[0] === "get" && argv[1] === "t12" && !stopped) return terminal;
+    throw new Error("unexpected native request");
    });
    const signal = f.io.signal;
    f.io.signal = async (pid, kind) => { await signal(pid, kind); stopped = true; f.setProbe({kind:"absent"}); f.setLock(null); };
@@ -743,7 +772,7 @@ describe("v0 local runtime",()=>{
    expect(ready).toBe("ready");
    if (mode === "other session's lock") {
     const pid = child.pid!;
-    otherLock = await claimIdLock(join(f.options.root,"herdr"),"other-session",{pid,startIdentity:processStartIdentity(pid)!},async()=>({kind:"unknown"}));
+    otherLock = await claimIdLock(join(f.options.root,"herdr"),"other-session",{pid,startIdentity:handoff.processStartIdentity(pid)!},async()=>({kind:"unknown"}));
    }
    const native = createLocalIO(f.options);
    const local = createLocalRuntime(f.options, otherLock ? {...native, launch: f.io.launch} : native);
@@ -778,7 +807,9 @@ describe("v0 local runtime",()=>{
   f.options.globalDb.prepare("INSERT INTO roam_workspace_maps (repo_key,workspace_id,path) VALUES ('fixture-repo','fixture-workspace',?)").run(f.options.root);
   writeLocal(f.options.globalDb, "mapping-redirect", runs.storeKey, runs.db.raw.name);
   recordLocation(f.options.globalDb, {sessionId: id, stores: ["global", runs.storeKey], home: moving, file, cwd: f.options.root});
-  runs.db.prepare("INSERT INTO runs (id,session_id,agent,status,pid) VALUES ('run-a',?,'worker','running',4242)").run(id);
+  vi.spyOn(localProcesses,"locklessPiInCheckout").mockResolvedValue([]);
+  vi.spyOn(handoff,"processStartIdentity").mockImplementation(pid => pid === 4242 ? "run-birth" : null);
+  runs.db.prepare("INSERT INTO runs (id,session_id,agent,status,pid,pid_start_time) VALUES ('run-a',?,'worker','running',4242,'run-birth')").run(id);
   const local = createLocalRuntime(f.options);
   expect(await local.stop(id, moving)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("PID 4242 (pi)"), nextStep: "Close these, then rerun relocate."}});
   runs.db.prepare("UPDATE runs SET status='done' WHERE id='run-a'").run();
@@ -788,9 +819,14 @@ describe("v0 local runtime",()=>{
   const f = runtimeFixture(), {moving} = localCheckout(f);
   const dir = join(f.options.root, ".spider", "scratch", "bg", "job-a");
   mkdirSync(dir, {recursive: true});
-  writeFileSync(join(dir, "job.json"), JSON.stringify({schema: 1, id: "job-a", cwd: f.options.root, ownerSessionId: id, argv: ["node", "fixture.cjs"]}));
+  vi.spyOn(localProcesses,"locklessPiInCheckout").mockResolvedValue([]);
+  let running = true;
+  vi.spyOn(handoff,"processStartIdentity").mockImplementation(pid => running && pid === 4242 ? "job-birth" : null);
+  writeFileSync(join(dir, "job.json"), JSON.stringify({schema: 1, id: "job-a", cwd: f.options.root, ownerSessionId: id,
+   argv: ["node", "fixture.cjs"], childPid: 4242, childStartIdentity: "job-birth"}));
   const local = createLocalRuntime(f.options);
   expect(await local.stop(id, moving)).toMatchObject({ok: false, refusal: {code: "session-busy", message: expect.stringContaining("job-a")}});
+  running = false;
   writeFileSync(join(dir, "exit.json"), JSON.stringify({schema: 1, state: "exited", exitCode: 0, signal: null}));
   expect(await local.stop(id, moving)).toEqual({ok: true, value: undefined});
  });
@@ -877,11 +913,39 @@ describe("v0 local runtime",()=>{
   vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[{address:"t7",state:"finished",reason:"exited",signal:15},{address:"peer/t1",state:"live"}]});
   expect(await createLocalIO(f.options).terminals(id)).toEqual([{terminal:"t7",state:"finished",pid:null}]);
  });
+ it.each(["shell", "starting Pi", "shell with Pi child", "shell with admitted Pi"] as const)("checks a restored label during move: %s", async mode => {
+  const f = runtimeFixture(), {moving} = localCheckout(f);
+  const labels = {"spider.kind":"session","spider.session":id,"spider.machine":box,"spider.roam.epoch":"3"};
+  vi.mocked(hcApi.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "ls"
+   ? {terminals:[{address:"restored",state:"live",pid:42,labels}]}
+   : {address:"restored",identity:"same-terminal",state:"live",pid:42,keep:true,foreground:{name:"bash"},labels,cwd:f.options.root,
+     argv:mode === "starting Pi" ? ["pi","--session",join(f.options.root,"ordinary.jsonl")] : ["/bin/bash"]});
+  f.io.terminals = createLocalIO(f.options).terminals;
+  let childLive = mode === "shell with Pi child" || mode === "shell with admitted Pi";
+  f.io.probe = async pid => pid === 42 ? {kind:"live",startIdentity:"shell",pi:false} : childLive && pid === 43
+   ? {kind:"live",startIdentity:"child-pi",pi:true} : {kind:"absent"};
+  f.io.tree = async pid => ({descendants:pid === 42 && childLive ? [{pid:43,startIdentity:"child-pi",command:"pi"}] : [],groups:[]});
+  if (mode === "shell with admitted Pi") {
+   f.setLock({identity:{pid:43,startIdentity:"child-pi"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});
+   f.io.signal = async pid => { f.signalled.push(pid); if (pid === 43) { childLive = false; f.setLock(null); } };
+  }
+  const result = await createLocalRuntime(f.options,f.io).stop(id,moving);
+  if (mode === "shell" || mode === "shell with admitted Pi") expect(result).toEqual({ok:true,value:undefined});
+  else expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}});
+  expect(f.signalled).toEqual(mode === "shell with admitted Pi" ? [43] : []);
+ });
+ it.each([false,true])("unknown terminal state only fences its own session (related=%s)", async related => {
+  const f = runtimeFixture();
+  vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[{address:"t7",state:"future-state",pid:42,
+   labels:{"spider.session":related ? id : "another-session"}}]});
+  f.io.terminals = createLocalIO(f.options).terminals;
+  expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:related ? "unknown" : "free"});
+ });
  it("does not let a finished core-restart terminal block ownership checks", async () => {
   const f = runtimeFixture();
   const {moving} = localCheckout(f);
   vi.mocked(hcApi.invokeCli).mockResolvedValue({terminals:[{address:"t7",state:"finished",reason:"stopped_by_restart",exit_code:null,signal:null}]});
-  const local = createLocalRuntime(f.options);
+  const local = createLocalRuntime(f.options,{...f.io,terminals:createLocalIO(f.options).terminals});
   expect(await local.owner(id)).toEqual({kind:"free"});
   expect(await local.stop(id,moving)).toEqual({ok:true,value:undefined});
  });
@@ -1099,7 +1163,7 @@ describe("v0 local runtime",()=>{
   expect(f.signalled).toEqual([]);
   expect(await local.owner(id)).toEqual({kind:"live",pid:42,terminal:"core:t"});
  });
- it.each(["moved to the Mac", "missing"] as const)("stops the returning box pi with a malformed placement when its home is %s", async state => {
+ it.each(["moved to the Mac", "missing", "unreadable"] as const)("checks the returning box pi with a malformed placement when its home is %s", async state => {
   const f = runtimeFixture(), local = createLocalRuntime(f.options,f.io);
   writeLocal(f.options.globalDb,"relocate-managed",id,{sessionId:id,file:"/old/s.jsonl"});
   f.setLock({identity:{pid:42,startIdentity:"pi-42"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});
@@ -1111,8 +1175,9 @@ describe("v0 local runtime",()=>{
   await loop.tick();
   expect(f.signalled).toEqual([]);
   f.setHome(state === "missing" ? null : {...f.home,machineId:hub,epoch:4});
+  if (state === "unreadable") f.options.homes.read = async () => { throw new Error("database unreadable"); };
   await loop.tick();
-  expect(f.signalled).toEqual([42]);
+  expect(f.signalled).toEqual(state === "moved to the Mac" ? [42] : []);
   expect(f.launches).toEqual([]);
  });
  it("stops the returning box pi with a malformed placement when its home is stopped", async () => {
@@ -1173,6 +1238,12 @@ describe("v0 local runtime",()=>{
   expect(stop).not.toHaveBeenCalled();
   expect(report).toHaveBeenCalledExactlyOnceWith(broken,expect.objectContaining({code:"destination-copy-missing",nextStep:expect.stringContaining("Restore")}));
  });
+ it("an unattributable placement does not mark another session's placement invalid", async () => {
+  const f = runtimeFixture();
+  f.options.globalDb.prepare("INSERT INTO roam_cursors (peer_machine,peer_stream,last_seq) VALUES ('',?,0)")
+   .run('spider-local:relocate-managed:[null,');
+  expect(await createLocalRuntime(f.options,f.io).entries()).toEqual([{sessionId:id,home:f.home,placement:null}]);
+ });
  it("activation waits for an in-flight supervisor stop before updating membership",async()=>{
   const f=runtimeFixture(),worktree=createReplica("worktree",box);fixtures.push(worktree);
   const placement={...f.placement,repoKey:"fixture-repo",workspaceId:"fixture-workspace",stores:["global",worktree.storeKey]} as SessionPlacement;
@@ -1199,7 +1270,7 @@ describe("v0 local runtime",()=>{
   expect(worktree.db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id)).toEqual({epoch:3,state:"active"});
   expect(f.launches).toHaveLength(0);
  });
- it.each(["release", "deadline"] as const)("keeps source Stop queued behind an in-flight launch until %s", async event => {
+ it.each(["source release", "source deadline", "supervisor release", "supervisor deadline"] as const)("keeps Stop queued behind an in-flight launch until %s", async event => {
   const f = runtimeFixture(), starter = createLocalRuntime(f.options,f.io), stopper = createLocalRuntime(f.options,f.io);
   const moving = {...f.home,epoch:4,state:"moving" as const,destination:hub,moveId:f.home.moveId!};
   const inLaunch = deferred(), finish = deferred();
@@ -1208,21 +1279,23 @@ describe("v0 local runtime",()=>{
   let stopped: ReturnType<typeof stopper.stop> | undefined;
   try {
    expect(await Promise.race([inLaunch.promise, started])).toBeUndefined();
-   f.options.homes.read = async () => moving;
+   const generic = event.startsWith("supervisor");
+   f.options.homes.read = async () => generic ? {...f.home,machineId:hub} : moving;
    const readyMs = DEFAULT_LIMITS.readyMs;
    f.options.limits = { ...f.options.limits, readyMs };
    f.options.clock = { ...readyClock, now: () => Date.now() };
    vi.useFakeTimers({toFake:["Date","setTimeout","clearTimeout"]});
-   stopped = stopper.stop(id,moving);
+   let settled = false;
+   stopped = stopper.stop(id,generic ? null : moving).finally(() => { settled = true; });
    // Drive past the process lock's default budget while the launch still owns it.
    await vi.advanceTimersByTimeAsync(5_000);
-   expect(await Promise.race([stopped, Promise.resolve(undefined)])).toBeUndefined();
-   if (event === "release") {
+   expect(settled).toBe(false);
+   if (event.endsWith("release")) {
     finish.resolve();
     expect(await stopped).toEqual({ok:true,value:undefined});
    } else {
     await vi.advanceTimersByTimeAsync(readyMs - 5_000);
-    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout"}});
+    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout",nextStep:expect.stringMatching(/Retry Stop/)}});
    }
   } finally {
    finish.resolve(); await Promise.all([started, stopped]); vi.useRealTimers();
@@ -1346,7 +1419,7 @@ describe("v0 local runtime",()=>{
   try {
    const [ready] = await Promise.race([once(child,"message"),exited]);
    expect(ready).toBe("ready");
-   const pid = child.pid!, startIdentity = processStartIdentity(pid);
+   const pid = child.pid!, startIdentity = handoff.processStartIdentity(pid);
    if (!startIdentity) throw new Error("fixture process identity unavailable");
    held = await claimIdLock(join(f.options.root,"herdr"),id,{pid,startIdentity},async()=>({kind:"unknown"}));
    vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary,argv) => argv[0] === "ls"

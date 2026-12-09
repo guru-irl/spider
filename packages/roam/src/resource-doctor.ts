@@ -49,7 +49,7 @@ export function intercomDiagnostics(value: IntercomDoctorState): Diagnostic[] {
 }
 
 /** Report suggested repairs without invoking a service manager or modifying limits. */
-export async function doctorPeer(peer: BootstrapPeer, ports: DoctorPorts): Promise<readonly Diagnostic[]> {
+export async function doctorPeer(peer: BootstrapPeer, ports: DoctorPorts, options?: { allowDrainedOffline?: true }): Promise<readonly Diagnostic[]> {
   let value: Inventory;
   let configuredClis: ConfiguredCli[] = [];
   try {
@@ -109,7 +109,7 @@ export async function doctorPeer(peer: BootstrapPeer, ports: DoctorPorts): Promi
     if (!verified.exactSession) block("Exact-session launch was not verified.");
     if (!verified.privateModes) block("Installed file ownership or modes are unsafe.");
     if (!verified.bundledIntercom) block("intercom-bundle-missing: The bundled intercom is unavailable.");
-    diagnostics.push(...intercomReadinessDiagnostics(verified));
+    diagnostics.push(...intercomReadinessDiagnostics(verified, options));
   }
   if (ports.inspectIntercom) {
     try { diagnostics.push(...intercomDiagnostics(await ports.inspectIntercom())); }

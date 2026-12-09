@@ -290,7 +290,7 @@ test.each(['live writer', 'different writer generation', 'unavailable terminal']
   expect((await runtime.store.read()).presentations).toEqual([p]);
 });
 
-test.each(['replaced', 'other session', 'other generation', 'other terminal', 'other core incarnation', 'handoff', 'live', 'missing', 'moving home', 'pane handoff'] as const)(
+test.each(['replaced', 'unknown writer replaced', 'other session', 'other generation', 'other terminal', 'other core incarnation', 'handoff', 'live', 'missing', 'moving home', 'pane handoff'] as const)(
   'reconciles an old agent on a live terminal with %s evidence', async evidence => {
     const { root, runtime, hc } = await fixture();
     const app = installPlacementApp(), native = nativeAgent();
@@ -333,7 +333,8 @@ test.each(['replaced', 'other session', 'other generation', 'other terminal', 'o
     if (evidence === 'pane handoff') await capturePaneHandoff(panesRoot, p, null, false);
     const slots = [p, other].map(item => ({ session: item.target.sessionId!, space: item.slot!.space, tab: item.slot!.tab }));
     await runtime.store.update(state => ({ ...state, presentations: [p, other], slots }));
-    expect(await observeFeedWriter(feedRoot, owner.sessionId)).toMatchObject({ kind: 'alive', generation: owner.generation });
+    if (evidence === 'unknown writer replaced') await rm(join(feedRoot, 'feed-writers', `${owner.sessionId}.json`));
+    expect(await observeFeedWriter(feedRoot, owner.sessionId)).toMatchObject(evidence === 'unknown writer replaced' ? { kind: 'unknown' } : { kind: 'alive', generation: owner.generation });
 
     await runtime.createService().reconcile();
 
@@ -346,7 +347,7 @@ test.each(['replaced', 'other session', 'other generation', 'other terminal', 'o
     expect(app.observedDisplay(p.target.terminalId)).toEqual(app.originalFocus);
     expect(boundary.terminals.get(p.target.terminalId)).toEqual(beforeTerminal);
     expect(await readPaneBinding(panesRoot, other.id)).toEqual(other);
-    const ended = evidence === 'replaced';
+    const ended = evidence === 'replaced' || evidence === 'unknown writer replaced';
     expect(await runtime.store.read()).toMatchObject({ presentations: ended ? [other] : [p, other], slots: ended ? [slots[1]] : slots });
     expect(await readPaneBinding(panesRoot, p.id)).toEqual(ended ? null : p);
   });
@@ -502,6 +503,28 @@ async function movedSession(options: { native?: boolean; missingTab?: boolean; s
     setProgressUnavailable: (value: boolean) => { progressUnavailable = value; },
     holds: () => readPrivateJson(join(f.root, 'herdr', 'panes', 'move-slot-holds.json')) };
 }
+
+test('a confirmed arrival retires older presentation rows without closing their targets', async () => {
+  const f = await movedSession();
+  const old = nativeAgent();
+  const newer = { ...old, id: 'later-binding', target: { ...old.target, generation: 'later-gen' as never, homeEpoch: 1 } };
+  await f.runtime.store.update(state => ({ ...state, presentations: [old, newer] }));
+  await f.runtime.createService().reconcile();
+  const state = await f.runtime.store.read();
+  expect(state.presentations.filter(p => p.visibility !== 'ended')).toMatchObject([{ target: { homeEpoch: 3 } }]);
+  expect(f.hc.kill).not.toHaveBeenCalled();
+  expect(await receiptState(f.root, f.move)).toBe('presented');
+});
+
+test('an arrival refuses two competing presentations at the same epoch', async () => {
+  const f = await movedSession();
+  const old = nativeAgent();
+  await f.runtime.store.update(state => ({ ...state, presentations: [old, { ...old, id: 'other-binding', target: { ...old.target, generation: 'other-gen' as never } }] }));
+  await f.runtime.createService().reconcile();
+  expect(f.hc.run).not.toHaveBeenCalled();
+  expect((await f.runtime.store.read()).presentations.filter(p => p.visibility !== 'ended')).toHaveLength(2);
+  expect(await readReceiptFile(f.root, f.move)).toBeNull();
+});
 
 test('a confirmed move adopts a local proxy in the remembered tab without a local pi owner', async () => {
   const f = await movedSession();

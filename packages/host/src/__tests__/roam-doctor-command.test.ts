@@ -187,7 +187,7 @@ it("the doctor exception cannot run other blocked commands", async () => {
   expect(errors).toEqual([]);
   expect(f.dispatches).toEqual([]);
   expect(f.sent).toEqual([]);
-  expect(f.notices).toHaveLength(3);
+  expect(f.notices).toEqual(Array(4).fill(f.gate.inspect().blockers[0].detail));
   expect(f.notices.join(" ")).not.toMatch(/roam.*disabled/i);
 }, 5000);
 

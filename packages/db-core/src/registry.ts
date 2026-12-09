@@ -158,7 +158,7 @@ export function readLocalRoamMachineRole(root: string = paths.globalRoot): Retur
 }
 
 function assertNativeFallbackAllowed(catalog: Db): void {
-  if (readRoamMachineRole(catalog, dirname(catalog.raw.name)) === "box" || readLocalRoamMachineRole() === "box")
+  if (readRoamMachineRole(catalog, dirname(catalog.raw.name)) === "box")
     throw new StoreProofError("A box cannot fall back to a stale native store link");
 }
 

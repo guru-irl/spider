@@ -66,11 +66,12 @@ describe("v0 home supervisor", () => {
     const f = fixture(); const loop = createHomeSupervisor(f.ports);
     f.setOwner({ kind: "live", pid: 42, terminal: null }); await loop.tick();
     const stopped = { ...running(2), state: "stopped" as const };
-    for (const home of [null, { ...running(), machineId: foreign }, stopped, { ...running(), state: "moving" as const, moveId: "v0-move" as never, destination: foreign }]) {
+    const moving = { ...running(), state: "moving" as const, moveId: "v0-move" as never, destination: foreign };
+    for (const home of [null, { ...running(), machineId: foreign }, stopped, moving, { ...moving, machineId: foreign, destination: local }]) {
       f.setEntries([{ sessionId: id, home, placement }]); await loop.tick();
     }
     f.setEntries([]); await loop.tick();
-    expect(vi.mocked(f.ports.stop).mock.calls).toEqual([[id], [id], [id], [id]]);
+    expect(vi.mocked(f.ports.stop).mock.calls).toEqual([[id], [id]]);
     expect(f.ports.stopStopped).toHaveBeenCalledExactlyOnceWith(stopped);
     expect(f.ports.start).not.toHaveBeenCalled();
     expect(f.effects.every(effect => !effect.includes("ordinary-session"))).toBe(true);
@@ -89,7 +90,8 @@ describe("v0 home supervisor", () => {
     const f = fixture(); f.setOwner({ kind: "unknown" }); const loop = createHomeSupervisor(f.ports);
     await loop.tick(); expect(f.ports.start).not.toHaveBeenCalled(); expect(f.ports.report).toHaveBeenCalledTimes(1);
     vi.mocked(f.ports.entries).mockRejectedValueOnce(new Error("db offline")); await loop.tick();
-    expect(f.ports.stop).toHaveBeenCalledWith(id); expect(f.ports.owner).toHaveBeenCalledTimes(1);
+    expect(f.ports.stop).not.toHaveBeenCalled(); expect(f.ports.owner).toHaveBeenCalledTimes(1);
+    expect(f.ports.report).toHaveBeenLastCalledWith(null, expect.objectContaining({ code: "home-unavailable" }));
   });
   it("logs an actionable refusal once for repeated supervisor failures", async () => {
     const f = fixture(); f.setOwner({kind:"unknown"});

@@ -707,6 +707,53 @@ describe("automatic reload", () => {
     expect(harness.reload).toHaveBeenCalledOnce();
   });
 
+  it("warns and performs a manual reload while a bash result is missing", async () => {
+    await harness.emit("user_bash", { type: "user_bash", command: "sleep 100", excludeFromContext: false, cwd: directory });
+    await harness.commands.get("spider-reload")!.handler("", harness.context);
+    expect(harness.reload).toHaveBeenCalledOnce();
+    expect(harness.notify).toHaveBeenCalledWith(expect.stringMatching(/bash.*running/i), "warning");
+  });
+
+  it("releases a missing bash result after 30 minutes and warns once", async () => {
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("user_bash", { command: "sleep 100", excludeFromContext: false });
+    installReadyBuild(harness.file, updated);
+    await vi.advanceTimersByTimeAsync(29 * 60_000);
+    expect(harness.reload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(harness.reload).toHaveBeenCalledOnce();
+    expect(harness.notify).toHaveBeenCalledWith(expect.stringMatching(/bash.*30 minutes/i), "warning");
+    expect(harness.registration.activity.bashRunning(harness.context)).toBe(true);
+    await harness.commands.get("spider-reload")!.handler("", harness.context);
+    expect(harness.reload).toHaveBeenCalledTimes(2);
+    expect(harness.notify).toHaveBeenCalledWith(expect.stringMatching(/bash.*running/i), "warning");
+  });
+
+  it("keeps moves fenced through a same-session reload until the shell result arrives", async () => {
+    const old = harness;
+    await old.emit("session_start", { reason: "startup" });
+    await old.emit("user_bash", { command: "sleep 100", excludeFromContext: false });
+    await old.emit("session_shutdown", { reason: "reload" });
+    harness = fixtureHarness(directory);
+    Object.assign(harness.context, { sessionManager: old.context.sessionManager });
+    await harness.emit("session_start", { reason: "reload" });
+    expect(harness.registration.activity.bashRunning(harness.context)).toBe(true);
+    old.finishBash("sleep 100");
+    expect(harness.registration.activity.bashRunning(harness.context)).toBe(false);
+  });
+
+  it.each(["input", "agent_start"] as const)("still waits for a bash result after %s", async event => {
+    await harness.emit("session_start", { type: "session_start", reason: "startup" });
+    await harness.emit("user_bash", { command: "sleep 100", excludeFromContext: false });
+    installReadyBuild(harness.file, updated);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(harness.reload).not.toHaveBeenCalled();
+    await harness.emit(event, event === "input" ? { type: "input", source: "interactive", text: "continue" } : { type: "agent_start" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(harness.reload).not.toHaveBeenCalled();
+    expect(harness.notify).not.toHaveBeenCalledWith(expect.stringMatching(/bash.*new turn/i), "warning");
+  });
+
   it.each([false, true])("waits for a matching new user bash result, excluded=%s", async excluded => {
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
     harness.finishBash("npm test", excluded);
@@ -716,8 +763,7 @@ describe("automatic reload", () => {
     installReadyBuild(harness.file, updated);
     await vi.advanceTimersByTimeAsync(300_000);
     expect(harness.reload).not.toHaveBeenCalled();
-    await harness.commands.get("spider-reload")!.handler("", harness.context);
-    expect(harness.reload).not.toHaveBeenCalled();
+    expect(harness.registration.activity.bashRunning(harness.context)).toBe(true);
     harness.finishBash("npm test", excluded);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(harness.reload).toHaveBeenCalledOnce();
@@ -745,19 +791,16 @@ describe("automatic reload", () => {
     if (mode === "windowed") Object.assign(h.context.sessionManager,
       windowedHistory(() => h.entries, () => "selected", { readBody: row => bodies.push(row.id) }));
     await h.emit("session_start", { type: "session_start", reason: "startup" });
-    const reload = () => h.commands.get("spider-reload")!.handler("", h.context);
+    const bashRunning = () => h.registration.activity.bashRunning(h.context);
     await h.emit("user_bash", { command: "echo first", excludeFromContext: true });
-    await reload();
-    expect(h.reload).not.toHaveBeenCalled();
+    expect(bashRunning()).toBe(true);
     const staleSecond = h.finishBash("echo second", true, old);
     await h.emit("user_bash", { command: "echo second", excludeFromContext: true });
     const first = h.finishBash("echo first", true, staleSecond);
     const mismatch = h.finishBash("echo second", false, first);
-    await reload();
-    expect(h.reload).not.toHaveBeenCalled();
+    expect(bashRunning()).toBe(true);
     const second = h.finishBash("echo second", true, mismatch);
-    await reload();
-    expect(h.reload).toHaveBeenCalledOnce();
+    expect(bashRunning()).toBe(false);
     expect(h.getEntries).toHaveBeenCalledTimes(mode === "stock" ? 5 : 0);
     if (mode === "windowed") {
       expect(bodies).toContain(first);
@@ -778,8 +821,7 @@ describe("automatic reload", () => {
     await h.emit("user_bash", { command: "echo fixture", excludeFromContext: false });
     baselineFailed = false;
     h.finishBash("echo fixture");
-    await h.commands.get("spider-reload")!.handler("", h.context);
-    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.registration.activity.bashRunning(h.context)).toBe(true);
     expect(h.getEntries).not.toHaveBeenCalled();
   });
 
@@ -789,8 +831,7 @@ describe("automatic reload", () => {
     await h.emit("user_bash", { command: "echo fixture", excludeFromContext: false });
     h.context.sessionManager = { ...h.context.sessionManager, ...windowedHistory(() => h.entries, () => null) };
     h.finishBash("echo fixture");
-    await h.commands.get("spider-reload")!.handler("", h.context);
-    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.registration.activity.bashRunning(h.context)).toBe(true);
     expect(h.getEntries).not.toHaveBeenCalled();
   });
 
@@ -801,8 +842,7 @@ describe("automatic reload", () => {
     await h.emit("user_bash", { command: "echo fixture", excludeFromContext: false });
     h.entries[0] = { ...h.entries[0], id: "different-prefix" };
     h.finishBash("echo fixture");
-    await h.commands.get("spider-reload")!.handler("", h.context);
-    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.registration.activity.bashRunning(h.context)).toBe(true);
     expect(h.getEntries).not.toHaveBeenCalled();
   });
 
@@ -815,11 +855,9 @@ describe("automatic reload", () => {
     await h.emit("user_bash", { command: "echo match", excludeFromContext: false });
     h.finishBash("echo match");
     h.finishBash("echo other");
-    await h.commands.get("spider-reload")!.handler("", h.context);
-    expect(h.reload).not.toHaveBeenCalled();
+    expect(h.registration.activity.bashRunning(h.context)).toBe(true);
     fail = false;
-    await h.commands.get("spider-reload")!.handler("", h.context);
-    expect(h.reload).toHaveBeenCalledOnce();
+    expect(h.registration.activity.bashRunning(h.context)).toBe(false);
     expect(h.getEntries).not.toHaveBeenCalled();
   });
 

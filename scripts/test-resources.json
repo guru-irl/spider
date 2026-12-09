@@ -476,6 +476,7 @@
       "packages/roam/src/__tests__/provision-prefix-modes.test.ts",
       "packages/roam/src/__tests__/provision-private-modes.test.ts",
       "packages/roam/src/__tests__/provision.test.ts",
+      "packages/roam/src/__tests__/release-record.test.ts",
       "packages/roam/src/__tests__/relay-doctor.test.ts",
       "packages/roam/src/__tests__/relay-soak.test.ts",
       "packages/roam/src/__tests__/relocate-intercom-relay-forward.test.ts",

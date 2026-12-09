@@ -292,11 +292,19 @@ describe("v0 local runtime",()=>{
  it("reclaims a reused PID through the native ownership claim", async()=>{
   const f=runtimeFixture(), native=createLocalIO(f.options);
   const boot=await localBootId(); expect(boot).not.toBe("");
-  const old=await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
-  onTestFinished(async()=>{await old.release();});
+  await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
   f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.claimFree=native.claimFree; f.io.bootId=async()=>boot;
   expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"free"});
   expect(await native.inspect(id)).toBeNull();
+ });
+ it("does not reclaim a reused PID while its handoff is pending", async()=>{
+  const f=runtimeFixture(), native=createLocalIO(f.options);
+  const boot=await localBootId(); expect(boot).not.toBe("");
+  const old=await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
+  await old.prepareHandoff("pending-operation");
+  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.claimFree=native.claimFree; f.io.bootId=async()=>boot;
+  expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"unknown"});
+  expect((await native.inspect(id))?.pendingOperationId).toBe("pending-operation");
  });
  it.each([null,42])("does not treat a restored shell with unverified PID %s as a Pi owner",async pid=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);

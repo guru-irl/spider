@@ -1,6 +1,6 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { once } from "node:events";
-import { FEDERATION_FEATURE } from "../protocol.js";
+import { FEDERATION_FEATURE, type FederationBridge } from "../protocol.js";
 import { authorizeTestBridge } from "../test-support.js";
 import { IntercomClient, IntercomFederationClient } from "./client.js";
 import { useLinkBroker } from "./roam-link-fixture.js";
@@ -45,4 +45,50 @@ it("delivers between connected residents after the bridge goes away but keeps it
   expect(await received).toEqual(expect.arrayContaining([expect.objectContaining({ id: "outage-local" })]));
   expect(await sender.send("fenced-recipient", { messageId: "outage-frozen", text: "local message" }))
     .toMatchObject({ delivered: false, code: "E_INTERCOM_FROZEN" });
+});
+
+it("keeps acknowledged intake closed across a broker restart and bridge disconnect", async () => {
+  vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
+  const bridge = new IntercomFederationClient();
+  const sender = new IntercomClient(), recipient = new IntercomClient();
+  onTestFinished(async () => {
+    await Promise.all([bridge.close(), sender.disconnect(), recipient.disconnect()]);
+    vi.unstubAllEnvs();
+  });
+  const fence = { address: { sessionId: "recipient", scopeId: null }, moveId: "fixture-move", expectedEpoch: 1,
+    generation: "fence-generation" };
+  const registration = { feature: FEDERATION_FEATURE, agentDir: fx.agentDir,
+    credential: authorizeTestBridge(fx.agentDir, "machine-fixture"), machineId: "machine-fixture", machineAlias: "local.invalid", moveFences: true } as const;
+  let bridgeClosedIntake = false;
+  const survivingBridge: FederationBridge = {
+    async dispatch() { throw new Error("Expected direct local delivery after disconnect"); }, receipt() {}, control() {},
+    async intake(action, requested) {
+      if (requested.generation !== fence.generation || (action !== "close" && !bridgeClosedIntake)) return null;
+      if (action !== "check") bridgeClosedIntake = action === "close";
+      return requested.generation;
+    },
+  };
+  await bridge.connect(registration, survivingBridge);
+  expect(await bridge.intake("close", fence)).toBe(fence.generation);
+  const disconnected = once(bridge, "disconnected");
+  await fx.stop();
+  await disconnected;
+  await fx.start();
+  await bridge.connect(registration, survivingBridge);
+  await bridge.close();
+  for (const [client, sessionId] of [[sender, "sender"], [recipient, "recipient"]] as const) {
+    await client.connect({ address: { sessionId, scopeId: null }, cwd: "/fixture", model: "fixture", pid: process.pid,
+      startedAt: 1, lastActivity: 1, activationEpoch: `${sessionId}-activation` }, sessionId);
+  }
+
+  expect(await sender.send("recipient", { messageId: "while-closed", text: "local message" }))
+    .toMatchObject({ delivered: false, code: "E_INTERCOM_FROZEN" });
+
+  await bridge.connect(registration, survivingBridge);
+  expect(await bridge.intake("check", fence)).toBe(fence.generation);
+  expect(await bridge.intake("open", fence)).toBe(fence.generation);
+  await bridge.close();
+  const received = once(recipient, "message");
+  expect(await sender.send("recipient", { messageId: "after-open", text: "local message" })).toMatchObject({ delivered: true });
+  expect(await received).toEqual(expect.arrayContaining([expect.objectContaining({ id: "after-open" })]));
 });

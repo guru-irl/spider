@@ -11,14 +11,11 @@ import { inspectBackgroundScratch, localWriterBlockers } from "../relocate/local
 import type { RelocateAdapterOptions, SessionId } from "../relocate/types";
 
 const session = "fixture-session" as SessionId;
-const roots: string[] = [];
-afterEach(() => {
-  vi.restoreAllMocks();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
+afterEach(() => { vi.restoreAllMocks(); });
 function fixture() {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "writer-guard-"));
-  roots.push(root);
+  // Later cleanup hooks close the handles before this directory is removed.
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "bg"), { mode: 0o700 });
   return root;
 }

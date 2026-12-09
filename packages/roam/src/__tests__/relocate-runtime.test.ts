@@ -401,6 +401,28 @@ describe("v0 local runtime",()=>{
   await native.launch({home:f.home,placement:f.placement});
   expect(runs[0]).toEqual(expect.arrayContaining(["herdr.space=sp-moved","herdr.tab=tb-moved","herdr.close=kill"]));
  });
+ it("restarts in the last live placement after terminal removal despite older history",async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io), pi=join(f.options.root,"pi");
+  writeFileSync(pi,"#!/bin/sh\n",{mode:0o700}); vi.stubEnv("SPIDER_ROAM_PI",pi);
+  vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
+  writeLocal(f.options.globalDb,"herdr-placement",id,{"herdr.space":"space-a","herdr.tab":"tab-a"});
+  let present=true; const runs:string[][]=[];
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if(argv[0]==="ls")return {terminals:[{address:"old",state:"finished"},...(present?[{address:"moved",state:"live",pid:42}]:[])]};
+   if(argv[0]==="get" && argv[1]==="old")return {address:"old",state:"finished",created_ms:1,labels:{"spider.kind":"session","spider.session":id,"herdr.space":"space-a","herdr.tab":"tab-a"}};
+   if(argv[0]==="get" && argv[1]==="moved")return {address:"moved",state:"live",pid:42,created_ms:2,labels:{"spider.kind":"session","spider.session":id,"herdr.space":"space-b","herdr.tab":"tab-b","herdr.close":"park"}};
+   if(argv[0]==="run"){runs.push([...argv]);return {address:"selected:t"};}
+   throw new Error("unexpected hc call");
+  });
+  const native=createLocalIO(f.options); f.io.terminals=native.terminals;
+  claimFixtureLock(f);
+  expect(await local.owner(id)).toEqual({kind:"live",pid:42,terminal:"moved"});
+  present=false; f.setLock(null);
+  await native.launch({home:f.home,placement:f.placement});
+  await native.launch({home:f.home,placement:f.placement});
+  expect(runs).toHaveLength(2);
+  for(const run of runs) expect(run).toEqual(expect.arrayContaining(["herdr.space=space-b","herdr.tab=tab-b","herdr.close=park"]));
+ });
  it("uses saved placement when the terminal lookup times out",async()=>{
   const f=runtimeFixture(),pi=join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi); f.options.limits={...f.options.limits,controlMs:4_000};

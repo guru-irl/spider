@@ -304,7 +304,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       if (warnings.length) await ports.report(warnings.map(reason => ({ severity: "warning", repairCommand: null, reason })));
     }
     await ports.persistPeer(peer);
-    const diagnostics = await doctorPeer(peer, ports);
+    const diagnostics = await doctorPeer(peer, ports, { allowDrainedOffline: true });
     await ports.report(diagnostics);
     const hostingReady = diagnostics.every(item => item.severity !== "block");
     await ports.setParticipation(peer, hostingReady);

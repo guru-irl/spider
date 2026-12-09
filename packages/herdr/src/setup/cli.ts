@@ -8,7 +8,6 @@ import { execFile } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { connect } from 'node:net';
 import { hostname } from 'node:os';
 import { isCoreAvailable } from '../client/liveness.js';
 import { LEGACY_SPIDER_LAYOUT, layoutSelectionPath, legacySpiderLayoutPath } from '../look/names.js';
@@ -50,18 +49,37 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
     return best?.file ?? null;
   };
   return {
-    async runHc() {
+    async runHc(ms) {
+      const started = Date.now();
       if (!await available()) throw new Error('Herdr core is not running');
-      return runFile('hc', ['machine', 'ls', '--json'], 3000);
+      const left = ms - (Date.now() - started);
+      if (left <= 0) throw new Error('deadline');
+      return runFile('hc', ['machine', 'ls', '--json'], left);
     },
-    sshConfig: target => runFile('ssh', ['-G', '--', target], 2000),
-    probe: (host, port, ms) => new Promise(resolve => {
-      if (!['localhost', '127.0.0.1', '::1'].includes(host) || !Number.isInteger(port) || port < 1 || port > 65535) { resolve(false); return; }
-      const socket = connect({ host: host === 'localhost' ? '127.0.0.1' : host, port });
-      let done = false;
-      const finish = (up: boolean) => { if (done) return; done = true; socket.destroy(); resolve(up); };
-      socket.setTimeout(ms, () => finish(false)); socket.once('connect', () => finish(true)); socket.once('error', () => finish(false));
-    }),
+    sshConfig: (target, ms) => runFile('ssh', ['-G', '--', target], ms),
+    async localHerdrVersion(ms) {
+      const started = Date.now();
+      if (!await available()) throw new Error('Herdr core is not running');
+      const left = ms - (Date.now() - started);
+      if (left <= 0) throw new Error('deadline');
+      const value: unknown = JSON.parse(await runFile('hc', ['server', 'status', '--json'], left));
+      return value && typeof value === 'object' && 'version' in value && typeof value.version === 'string' ? value.version : null;
+    },
+    async listeners(ms) {
+      const output = await runFile('netstat', ['-an', '-p', 'tcp'], Math.min(ms, 1000));
+      const listeners = new Set<string>();
+      for (const line of output.split('\n')) {
+        const fields = line.trim().split(/\s+/);
+        if (!/^tcp/i.test(fields[0] ?? '') || !fields.includes('LISTEN')) continue;
+        const match = /^(127\.0\.0\.1|::1|\*|0\.0\.0\.0|::)[.:](\d+)$/.exec(fields[3] ?? '');
+        if (match) listeners.add(`${match[1]}:${Number(match[2])}`);
+      }
+      return (host: string, port: number) => {
+        if (!['localhost', '127.0.0.1', '::1'].includes(host) || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+        const address = host === 'localhost' ? '127.0.0.1' : host;
+        return listeners.has(`${address}:${port}`) || listeners.has(`*:${port}`) || listeners.has(`${address === '::1' ? '::' : '0.0.0.0'}:${port}`);
+      };
+    },
     readRoamConfig: () => json(join(root, 'roam', 'config.json')),
     async newestReleaseArchive() {
       const directory = join(root, 'roam', 'provision-source');
@@ -124,7 +142,7 @@ async function readCoreRequest(ports: HerdrCliPorts, path?: string): Promise<Set
   try { return await ports.request(path); }
   catch (error) { if (error instanceof CoreOnlySetupError) return error.request; throw error; }
 }
-const USAGE = 'usage: node <installed-package>/dist/herdr/cli.mjs <command>\nCommands:\n  panes request|remote --json <request>\n  panes serve\n  panes proxy --id <id> --binding-root <absolute-path> --hc <absolute-path>\n  setup [--dry-run] [--replace-changed] [--config <absolute-user-file>] [--overwrite-unowned-keys] [--merge-native-keys | --decline-native-keys] [--allow-staging-app] [--adopt-existing-space <name>]\n  doctor [--config <absolute-user-file>]\n  rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]\n  resume-offer --config <absolute-user-file>\n  resume --config <absolute-user-file> --file <absolute-session-file> --session-id <id> --cwd <absolute-directory>\n  ipc --descriptor <json> --request <json>\n  memory pending [--repo <absolute-repo-key>]...\n  memory approve|reject --scope global|repo [--repo <absolute-repo-key>] --uuid <uuid>\n  --ssh-shim <ssh-arguments>\n  --remote-observer --observe <address> --hc <absolute-binary> --nonce <nonce> --exit-file <absolute-file>\n  --help, -h' + `\n  ${ADMIN_USAGE}\n    Approve {path, sha256} in admin.wrappers. Reason: nonblank, at most 2048 characters, no controls.\n    Wrapper argv: destination first, then argv after --. Stdio and exit code pass through.\n    Audit: <globalRoot>/herdr/admin/audit.jsonl before launch. Children may use PI_SPIDER_SESSION_ID.\nSetup/doctor/rollback exit codes: 0 success; 1 failure; 2 usage error; 3 incomplete rollback.`;
+const USAGE = 'usage: node <installed-package>/dist/herdr/cli.mjs <command>\nCommands:\n  machines --json\n  panes request|remote --json <request>\n  panes serve\n  panes proxy --id <id> --binding-root <absolute-path> --hc <absolute-path>\n  setup [--dry-run] [--replace-changed] [--config <absolute-user-file>] [--overwrite-unowned-keys] [--merge-native-keys | --decline-native-keys] [--allow-staging-app] [--adopt-existing-space <name>]\n  doctor [--config <absolute-user-file>]\n  rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]\n  resume-offer --config <absolute-user-file>\n  resume --config <absolute-user-file> --file <absolute-session-file> --session-id <id> --cwd <absolute-directory>\n  ipc --descriptor <json> --request <json>\n  memory pending [--repo <absolute-repo-key>]...\n  memory approve|reject --scope global|repo [--repo <absolute-repo-key>] --uuid <uuid>\n  --ssh-shim <ssh-arguments>\n  --remote-observer --observe <address> --hc <absolute-binary> --nonce <nonce> --exit-file <absolute-file>\n  --help, -h' + `\n  ${ADMIN_USAGE}\n    Approve {path, sha256} in admin.wrappers. Reason: nonblank, at most 2048 characters, no controls.\n    Wrapper argv: destination first, then argv after --. Stdio and exit code pass through.\n    Audit: <globalRoot>/herdr/admin/audit.jsonl before launch. Children may use PI_SPIDER_SESSION_ID.\nSetup/doctor/rollback exit codes: 0 success; 1 failure; 2 usage error; 3 incomplete rollback.`;
 function verificationFailures(details: unknown): readonly DoctorFailure[] {
   if (!details || typeof details !== 'object' || !('failures' in details) || !Array.isArray(details.failures)) return [];
   return details.failures.filter((issue): issue is DoctorFailure => issue !== null && typeof issue === 'object'

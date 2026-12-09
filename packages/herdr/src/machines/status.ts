@@ -2,9 +2,10 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 
 export interface MachineStatusPorts {
-  runHc(): Promise<string>;
-  sshConfig(target: string): Promise<string>;
-  probe(host: string, port: number, ms: number): Promise<boolean>;
+  runHc(ms: number): Promise<string>;
+  sshConfig(target: string, ms: number): Promise<string>;
+  listeners(ms: number): Promise<(host: string, port: number) => boolean>;
+  localHerdrVersion(ms: number): Promise<string | null>;
   readRoamConfig(): Promise<unknown>;
   newestReleaseArchive(): Promise<{ sha256: string } | null>;
   readRecordedReleases(): Promise<Record<string, string> | null>;
@@ -13,7 +14,7 @@ export interface MachineStatusPorts {
   now(): number;
 }
 
-type Release = { id: string; label: string; newest: boolean };
+type Release = { id: string; label: string; newest: boolean | null };
 type Machine = { name: string; state: 'connected' | 'unreachable' | 'unknown'; reason?: string; herdrVersion?: string; sinceMs?: number; tunnel: 'up' | 'down' | 'direct' | 'via' | 'unknown'; release: Release | null; local?: true };
 type Peer = { alias: string; cli: string };
 const hex64 = /^[a-f0-9]{64}$/i;
@@ -32,13 +33,13 @@ async function bounded<T>(fn: () => Promise<T>, ms: number): Promise<T> {
 }
 
 export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{ version: 1; machines: Machine[]; releases: (Release & { count: number })[]; errors: string[] }> {
-  const deadline = ports.now() + 4500;
+  const deadline = ports.now() + 4000;
   const remaining = (max: number) => Math.max(0, Math.min(max, deadline - ports.now()));
   const errors: string[] = [];
   const error = (text: string) => { if (errors.length < 64) errors.push(safe(text)); };
   let raw: unknown;
   try {
-    const text = await bounded(() => ports.runHc(), remaining(3000));
+    const text = await bounded(() => ports.runHc(remaining(3000)), remaining(3000));
     raw = JSON.parse(text);
     if (!obj(raw) || !Array.isArray(raw.machines)) throw new Error('invalid reply');
   } catch (cause) { return { version: 1, machines: [], releases: [], errors: [cause instanceof Error && cause.message === 'Herdr core is not running' ? cause.message : 'Herdr machine list unavailable'] }; }
@@ -46,32 +47,35 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
   const configPromise = bounded(() => ports.readRoamConfig(), remaining(4000)).catch(() => { error('Roaming configuration unavailable'); return null; });
   const archivePromise = bounded(() => ports.newestReleaseArchive(), remaining(4000)).catch(() => null);
   const recordedPromise = bounded(() => ports.readRecordedReleases(), remaining(4000)).catch(() => null);
+  const listenersPromise = bounded(() => ports.listeners(remaining(1000)), remaining(1000)).catch(() => null);
+  const localVersionPromise = bounded(() => ports.localHerdrVersion(remaining(1000)), remaining(1000)).catch(() => null);
   const buildPromise = bounded(() => ports.macBuild(), remaining(4000)).catch(() => null);
   const entries: { name: string; target: string; state: Machine['state']; why?: string; version?: string; since?: number; via: boolean }[] = [];
   const names = new Set<string>();
   for (const item of data.machines.slice(0, 64)) {
+    if (obj(item) && item.temporary === true) continue;
     if (!obj(item) || !nameOk(item.name) || !(item.via === true ? typeof item.target === 'string' && item.target.length > 0 && item.target.length <= 200 : nameOk(item.target)) || typeof item.state !== 'string' || (item.via !== undefined && typeof item.via !== 'boolean') || names.has(item.name)) { error('Malformed Herdr machine entry'); continue; }
     names.add(item.name);
-    entries.push({ name: item.name, target: item.target as string, state: item.state === 'connected' || item.state === 'unreachable' ? item.state : 'unknown',
-      ...(typeof item.why === 'string' ? { why: safe(item.why) } : {}), ...(typeof item.version === 'string' ? { version: safe(item.version) } : {}),
+    entries.push({ name: item.name, target: item.target as string, state: item.state === 'connected' ? 'connected' : 'unreachable',
+      ...(typeof item.why === 'string' && item.why ? { why: safe(item.why) } : item.state !== 'connected' ? { why: safe(item.state) } : {}), ...(typeof item.version === 'string' ? { version: safe(item.version) } : {}),
       ...(typeof item.since_ms === 'number' && Number.isFinite(item.since_ms) && item.since_ms >= 0 ? { since: item.since_ms } : {}), via: item.via === true });
   }
   if (data.machines.length > 63) error('Herdr machine list truncated');
   const tunnels = entries.map(async (entry): Promise<Machine['tunnel']> => {
     if (entry.via) return 'via';
     try {
-      const config = await bounded(() => ports.sshConfig(entry.target), remaining(2000));
+      const config = await bounded(() => ports.sshConfig(entry.target, remaining(2000)), remaining(2000));
       const host = /^hostname\s+(\S+)\s*$/im.exec(config)?.[1]?.toLowerCase();
       const portText = /^port\s+(\d+)\s*$/im.exec(config)?.[1];
       if (!host) return 'unknown';
       if (!['localhost', '127.0.0.1', '::1'].includes(host)) return 'direct';
       const port = Number(portText);
       if (!portText || !Number.isInteger(port) || port < 1 || port > 65535) return 'unknown';
-      try { return await bounded(() => ports.probe(host, port, 500), remaining(500)) ? 'up' : 'down'; }
-      catch { return 'unknown'; }
+      const listening = await listenersPromise;
+      return listening === null ? 'unknown' : listening(host, port) ? 'up' : 'down';
     } catch { return 'unknown'; }
   });
-  const [config, archive, recorded, build, tunnelValues] = await Promise.all([configPromise, archivePromise, recordedPromise, buildPromise, Promise.all(tunnels)]);
+  const [config, archive, recorded, build, tunnelValues, localVersion] = await Promise.all([configPromise, archivePromise, recordedPromise, buildPromise, Promise.all(tunnels), localVersionPromise]);
   const peers: Peer[] = [];
   if (config !== null) {
     if (!obj(config) || !Array.isArray(config.peers)) error('Malformed roaming configuration');
@@ -91,8 +95,10 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
     return { id: digest.slice(0, 7), label: typeof commit === 'string' && hex40.test(commit) ? commit.slice(0, 9) : digest.slice(0, 7), newest: digest === newest };
   };
   const sha = build && typeof build.sha === 'string' && /^[a-f0-9]{7,40}$/i.test(build.sha) ? build.sha.toLowerCase() : null;
-  const localRelease = sha ? { id: sha.slice(0, 7), label: sha.slice(0, 9), newest: !!newest && recorded?.[newest]?.toLowerCase().startsWith(sha) === true } : null;
-  const machines: Machine[] = [{ name: safe(ports.localName()), state: 'connected', tunnel: 'direct', release: localRelease, local: true }];
+  const matches = sha ? Object.entries(recorded ?? {}).filter(([digest, commit]) => hex64.test(digest) && typeof commit === 'string' && hex40.test(commit) && commit.toLowerCase().startsWith(sha)) : [];
+  const linked = matches.length === 1 ? matches[0] : undefined;
+  const localRelease: Release | null = sha ? linked ? { id: linked[0].toLowerCase().slice(0, 7), label: linked[1].toLowerCase().slice(0, 9), newest: linked[0].toLowerCase() === newest } : { id: sha.slice(0, 7), label: sha.slice(0, 9), newest: null } : null;
+  const machines: Machine[] = [{ name: safe(ports.localName()), state: 'connected', tunnel: 'direct', release: localRelease, local: true, ...(typeof localVersion === 'string' && localVersion ? { herdrVersion: safe(localVersion) } : {}) }];
   for (const [index, entry] of entries.entries()) {
     if (machines.length >= 64) break;
     const peer = peers.find(p => p.alias === entry.name);
@@ -105,7 +111,7 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
     if (!names.has(peer.alias)) machines.push({ name: peer.alias, state: 'unknown', reason: 'not added to Herdr', tunnel: 'unknown', release: releaseFor(peer.cli) });
   }
   const releases: (Release & { count: number })[] = [];
-  for (const machine of machines) if (machine.release) {
+  for (const machine of machines.slice(1)) if (machine.release) {
     const existing = releases.find(r => r.id === machine.release!.id && r.label === machine.release!.label);
     if (existing) existing.count++; else releases.push({ ...machine.release, count: 1 });
   }

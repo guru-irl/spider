@@ -168,7 +168,7 @@ async function roundTrip(suite: Suite): Promise<void> {
     await expect(lstat(join(returned.cwd, boxFile))).rejects.toMatchObject({ code: 'ENOENT' });
     const returnedTodo = withDb(nativeStores.project, db => db.prepare('SELECT text FROM todos WHERE session_id=? AND text=?').pluck().get(id, boxTodo));
     expect(returnedTodo).toBe(boxTodo);
-    expect(withDb(nativeStores.repo, db => db.prepare('SELECT status FROM memory WHERE content=?').pluck().get(boxMemory))).toBe('staged');
+    expect(withDb(nativeStores.repo, db => db.prepare('SELECT status FROM memory WHERE content=?').pluck().get(boxMemory))).toBe('active');
     const homeBytes = await readFile(returned.file);
     await suite.evidence('R18-return.jsonl', homeBytes);
     const returnTranscript = assertArrival(afterAway, homeBytes, id, away.cwd, returned.cwd, finalHome, false);

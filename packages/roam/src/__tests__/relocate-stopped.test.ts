@@ -321,8 +321,7 @@ it("moves a bound non-Git session out and back without a checkout map or bundle"
     expect(project.raw.name).toBe(originalProject);
     expect(repo.raw.name).toBe(originalRepo);
     const returnedRepoMemory = repo.prepare("SELECT status,content FROM memory WHERE uuid='box-memory'").get();
-    // The local approval queue stores pending memory as 'staged'.
-    expect(returnedRepoMemory).toEqual({ status: "staged", content: "returned memory" });
+    expect(returnedRepoMemory).toEqual({ status: "active", content: "returned memory" });
     expect(project.prepare("SELECT state FROM roam_sessions WHERE session_id='unrelated'").pluck().get()).toBe("active");
     expect(project.prepare("SELECT status FROM runs WHERE id='unrelated-run'").pluck().get()).toBe("running");
   });

@@ -5,11 +5,11 @@ export function assertNoLiveBroker(pidPath: string): void {
 
   let pid: number;
   try {
-    pid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
+    pid = Number(readFileSync(pidPath, "utf8").trim());
   } catch {
     return;
   }
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  if (!Number.isSafeInteger(pid) || pid <= 1) return;
 
   try {
     process.kill(pid, 0);

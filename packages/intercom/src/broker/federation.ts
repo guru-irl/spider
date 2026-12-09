@@ -5,6 +5,7 @@ import {
   type SessionAddress, type SessionInfo,
 } from "../protocol.js";
 import { isRemoteSessionInfo, isConsumptionReceipt } from "./protocol.js";
+import { getAskTimeoutMs } from "../config.js";
 
 interface DispatchMetadata {
   createdAt: number;
@@ -29,12 +30,13 @@ export function createFederation(ports: { agentDir: string; locals(): readonly S
   let localMachine: string | null = null;
   let remote = new Map<string, RemoteSessionInfo>();
   const dispatches = new Map<string, DispatchMetadata>();
-  const asks = new Map<string, { id: string; from: SessionAddress; to: SessionAddress; createdAt: number }>();
+  const asks = new Map<string, { id: string; from: SessionAddress; to: SessionAddress; expiresAt: number }>();
+  const defaultAskTimeoutMs = getAskTimeoutMs();
   const shadowsLocal = (entry: RemoteSessionInfo): boolean => ports.locals().some(local => sameAddress(local, entry.address)) && !ports.canSupersedeLocal?.(entry);
   const prune = () => {
     const now = ports.now();
     for (const [id, value] of dispatches) if (now - value.createdAt > 60 * 60 * 1000) dispatches.delete(id);
-    for (const [id, value] of asks) if (now - value.createdAt > 60 * 60 * 1000) asks.delete(id);
+    for (const [id, value] of asks) if (now >= value.expiresAt) asks.delete(id);
     for (const map of [dispatches, asks]) while (map.size > 4096) map.delete(map.keys().next().value!);
   };
   const requireBridge = () => { if (!bridge) throw new Error("federation-unavailable"); return bridge; };
@@ -43,11 +45,13 @@ export function createFederation(ports: { agentDir: string; locals(): readonly S
     const edge = asks.get(control.messageId);
     if (edge && sameAddress(edge.from, from) && sameAddress(edge.to, to)) asks.delete(control.messageId);
   };
-  const admitAsk = (from: SessionAddress, to: SessionAddress, message: Message): void => {
+  const admitAsk = (from: SessionAddress, to: SessionAddress, message: Message) => {
     if (!message.expectsReply) return;
     if ([...asks.values()].some(edge => sameAddress(edge.from, from) && edge.id !== message.id)) throw new Error("one-outbound-ask");
     if ([...asks.values()].some(edge => edge.id !== message.replyTo && sameAddress(edge.from, to) && sameAddress(edge.to, from))) throw new Error("mutual-ask-refused");
-    asks.set(message.id, { id: message.id, from, to, createdAt: ports.now() });
+    const edge = { id: message.id, from, to, expiresAt: ports.now() + Math.min(message.remainingMs ?? defaultAskTimeoutMs, 60 * 60 * 1000) };
+    asks.set(message.id, edge);
+    return edge;
   };
   const applyReceipt = (from: SessionAddress, receipt: MessageReceipt): void => {
     const edge = asks.get(receipt.messageId);
@@ -64,7 +68,8 @@ export function createFederation(ports: { agentDir: string; locals(): readonly S
   };
   async function dispatchTracked(from: SessionAddress, to: RemoteSessionInfo, message: Message): Promise<FederationDispatchResult> {
       prune();
-      admitAsk(from, to.address, message);
+      const edge = admitAsk(from, to.address, message);
+      const releaseAsk = () => { if (edge && asks.get(message.id) === edge) asks.delete(message.id); };
       const metadata: DispatchMetadata = { createdAt: ports.now(), from, to: to.address, endpoint: to.activationEpoch, pending: true, unknown: false, unobserved: true };
       dispatches.set(message.id, metadata); prune();
       try {
@@ -72,7 +77,8 @@ export function createFederation(ports: { agentDir: string; locals(): readonly S
         metadata.pending = false;
         metadata.unknown = result.delivery === "unknown";
         if (result.consumption && result.consumption.messageId !== message.id) throw new Error("receipt-message-mismatch");
-        if (result.delivery === "failed") { metadata.unobserved = false; asks.delete(message.id); dispatches.delete(message.id); }
+        if (result.delivery !== "queued" && result.delivery !== "socket_delivered") releaseAsk();
+        if (result.delivery === "failed") { metadata.unobserved = false; dispatches.delete(message.id); }
         if (result.consumption) applyReceipt(to.address, result.consumption);
         if (message.replyTo && result.acceptance.accepted) {
           const edge = asks.get(message.replyTo);
@@ -81,6 +87,7 @@ export function createFederation(ports: { agentDir: string; locals(): readonly S
         return result;
       } catch {
         metadata.pending = false; metadata.unknown = true;
+        releaseAsk();
         return { delivery: "unknown", retryable: false, outcomeKnown: false, acceptance: { accepted: false, durable: false }, reason: "bridge-dispatch-unknown" };
       }
   }
@@ -115,15 +122,19 @@ export function createFederation(ports: { agentDir: string; locals(): readonly S
     publishPresence(entries): void {
       requireBridge();
       const next = new Map<string, RemoteSessionInfo>();
+      const seen = new Set<string>();
       for (const entry of entries) {
         if (["pid", "peerUid", "trustedLocal", "tmuxPane", "runtimeFallbackAlias"].some(key => key in entry)) throw new Error("remote-local-handle-refused");
         if (!isRemoteSessionInfo(entry)) throw new Error("invalid-remote-presence");
-        if (shadowsLocal(entry)) throw new Error("remote-cannot-shadow-local-session");
+        if (shadowsLocal(entry)) continue;
         const key = addressKey(entry.address);
-        if (next.has(key)) throw new Error("duplicate-remote-address");
         const previous = remote.get(key);
-        if (previous && ((entry.homeEpoch ?? 0) < (previous.homeEpoch ?? 0))) throw new Error("stale-home-epoch");
-        next.set(key, structuredClone(entry));
+        if (seen.has(key) || previous && (entry.homeEpoch ?? 0) < (previous.homeEpoch ?? 0)) {
+          // An ambiguous or regressed update cannot replace the last route.
+          if (previous && !shadowsLocal(previous)) next.set(key, previous);
+          else next.delete(key);
+        } else next.set(key, structuredClone(entry));
+        seen.add(key);
       }
       remote = next;
     },
@@ -161,7 +172,7 @@ export function createFederation(ports: { agentDir: string; locals(): readonly S
       const bounded = <T>(items: T[]) => options?.includeExpired ? items : items.slice(-4096);
       const entries = bounded([...dispatches.entries()].filter(([, value]) => visible(value.createdAt))).filter(([, value]) => related(address, value));
       return {
-        asks: structuredClone(bounded([...asks.values()].filter(edge => visible(edge.createdAt))).filter(edge => sameAddress(edge.from, address) || sameAddress(edge.to, address)).map(({ id, from, to }) => ({ id, from, to }))),
+        asks: structuredClone(bounded([...asks.values()].filter(edge => options?.includeExpired || now < edge.expiresAt)).filter(edge => sameAddress(edge.from, address) || sameAddress(edge.to, address)).map(({ id, from, to }) => ({ id, from, to }))),
         pendingDispatch: entries.filter(([, value]) => value.pending).map(([id]) => id),
         unknownOutcomes: entries.filter(([, value]) => value.unknown).map(([id]) => id),
         unobservedReceipts: entries.filter(([, value]) => value.unobserved).map(([id]) => id),

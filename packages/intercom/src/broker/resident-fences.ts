@@ -22,7 +22,7 @@ function safeDirectory(path: string): number {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     const info = fstatSync(fd);
-    if (!info.isDirectory() || (info.mode & 0o7777) !== 0o700 || info.uid !== process.getuid?.())
+    if (!info.isDirectory() || (info.mode & 0o7077) !== 0 || info.uid !== process.getuid?.())
       throw new Error("Unsafe resident fence directory");
     return fd;
   } catch (error) { closeSync(fd); throw error; }
@@ -35,7 +35,7 @@ function readToken(path: string, sessionId: string): string | null {
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.() ||
-        (info.mode & 0o7777) !== 0o600 || info.size < 1 || info.size > MAX_RECORD_BYTES)
+        (info.mode & 0o7077) !== 0 || info.size < 1 || info.size > MAX_RECORD_BYTES)
       throw new Error("Unsafe resident fence record");
     const bytes = Buffer.alloc(info.size + 1);
     const count = readSync(fd, bytes);

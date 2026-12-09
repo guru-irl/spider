@@ -123,6 +123,7 @@ interface ManagedPeer {
   status: ManagedLinkStatus;
   checkedUntil: number;
   retryAt: number;
+  lastCoreId?: string;
   attempt?: { link: NegotiatedLink; stop: AbortController };
 }
 const RETRY_MS = 5000;
@@ -133,13 +134,23 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
   const lifetime = new AbortController();
   const { signal } = lifetime;
   let cohort: ManagedPeer[] = [];
-  const lastTopology = new Map<string, { coreId: string; verdict: TopologyVerdict }>();
+  let auditedCohort: readonly ManagedPeer[] | null = null;
+  const hubRouteCores = new Set<string>();
+  const warningsByCore = new Map<string, TopologyVerdict["warnings"]>();
   let refreshing: Promise<void> | null = null;
   const workers = new Set<Promise<void>>();
   const safely = async <T>(run: () => Promise<T>): Promise<T | null> => { try { return await run(); } catch { return null; } };
-  function readPeers(): readonly Peer[] { try { return ports.readPeers(); } catch { return []; } }
-  function sameCohort(peers: readonly Peer[]): boolean {
-    return peers.length === cohort.length && cohort.every(({ peer }) => peers.some(candidate => sameIntercomRoute(peer, candidate)));
+  function readPeers(): readonly Peer[] | null {
+    try { return ports.readPeers(); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      // Only retain established state on a transient I/O error. Do not trust
+      // invalid config, unsafe paths, or an observed change in enrollment.
+      return code && ["EINTR", "EAGAIN", "EBUSY", "EIO", "EMFILE", "ENFILE", "SQLITE_BUSY", "SQLITE_LOCKED"].includes(code) ? null : [];
+    }
+  }
+  function sameCohort(peers: readonly Peer[] | null): boolean {
+    return !!peers && peers.length === cohort.length && cohort.every(({ peer }) => peers.some(candidate => sameIntercomRoute(peer, candidate)));
   }
   function report(entry: ManagedPeer, patch: Partial<ManagedLinkStatus>) {
     entry.status = { ...entry.status, ...patch };
@@ -152,7 +163,9 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
     report(entry, { state: "down", failure, topologyRefusal });
   }
   function current(entry: ManagedPeer, link: NegotiatedLink): boolean {
-    return !signal.aborted && entry.attempt?.link === link && ports.now() < entry.checkedUntil && sameCohort(readPeers());
+    if (signal.aborted || entry.attempt?.link !== link || ports.now() >= entry.checkedUntil) return false;
+    const peers = readPeers();
+    return peers === null || peers.some(peer => sameIntercomRoute(entry.peer, peer));
   }
   async function localBroker(active: AbortSignal): Promise<LocalBrokerStatus> {
     try { return await ports.localBroker(active); }
@@ -168,7 +181,7 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
       safely(() => ports.checkPin(link.pin, active)), localBroker(active),
     ]);
     if (!current(entry, link)) return false;
-    if (pin && broker.kind === "ready" && broker.instanceId === link.hubBrokerInstanceId) return true;
+    if (pin !== false && (broker.kind === "unreachable" || broker.kind === "ready" && broker.instanceId === link.hubBrokerInstanceId)) return true;
     entry.retryAt = ports.now();
     retire(entry, localBrokerFailure(broker));
     return false;
@@ -193,45 +206,53 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
       safely(() => ports.readHubCoreIds(signal)), localBroker(signal),
       ...snapshot.map(entry => safely(() => ports.pin(entry.peer, signal))),
     ]);
-    const knownCores = snapshot.map((entry, index) => pins[index]?.coreId ?? lastTopology.get(entry.peer.machineId)?.coreId);
+    const knownCores = snapshot.flatMap((entry, index) => {
+      const coreId = pins[index]?.coreId ?? entry.lastCoreId;
+      return coreId ? [coreId] : [];
+    });
     const validCoreIds = pins.flatMap(pin => pin ? [pin.coreId] : []);
     const duplicates = new Set(validCoreIds.filter((id, index) => validCoreIds.indexOf(id) !== index));
-    const verdicts = await Promise.all(snapshot.map(async (_entry, index): Promise<TopologyVerdict> => {
-      const pin = pins[index];
-      return checkLinkTopology({ hubCoreIds: hubIds ?? new Set(),
-        otherEnrolledCoreIds: new Set(knownCores.filter((id): id is string => !!id && id !== pin?.coreId)),
-        readBoxMachines: () => pin ? ports.readBoxMachines(pin, signal) : Promise.resolve(null) });
-    }));
+    const candidates = new Set([...knownCores, ...hubRouteCores]);
+    const inventories = await Promise.all(pins.map(pin => pin
+      ? safely(async () => ({ raw: await ports.readBoxMachines(pin, signal) })) : null));
+    const verdicts = await Promise.all(pins.map((pin, index) => checkLinkTopology({ hubCoreIds: hubIds ?? new Set(),
+      otherEnrolledCoreIds: new Set([...candidates].filter(id => id !== pin?.coreId)),
+      readBoxMachines: async () => inventories[index]?.raw })));
     if (signal.aborted || snapshot !== cohort || !sameCohort(readPeers())) return;
-    const enrolled = new Set(snapshot.map(entry => entry.peer.machineId));
-    for (const id of lastTopology.keys()) if (!enrolled.has(id)) lastTopology.delete(id);
+    auditedCohort = snapshot;
+    // Update direct evidence before evaluating any one-hop route. A different
+    // pin or an incomplete inventory cannot erase evidence about this core.
     snapshot.forEach((entry, index) => {
-      const pin = pins[index], verdict = verdicts[index], previous = lastTopology.get(entry.peer.machineId);
+      const pin = pins[index], verdict = verdicts[index];
       if (!pin) return;
-      // An unreadable inventory cannot erase positive evidence for the same core.
-      if (!verdict.ok && verdict.code === "topology-unavailable" && previous?.coreId === pin.coreId &&
-        !previous.verdict.ok && previous.verdict.code === "box-route-to-hub") return;
-      lastTopology.set(entry.peer.machineId, { coreId: pin.coreId, verdict });
+      const { coreId } = pin;
+      entry.lastCoreId = coreId;
+      if (!verdict.ok && verdict.code === "box-route-to-hub") hubRouteCores.add(coreId);
+      else if (verdict.ok && !duplicates.has(coreId)) hubRouteCores.delete(coreId);
+      if (verdict.ok && !duplicates.has(coreId)) warningsByCore.set(coreId, verdict.warnings);
+      else if (verdict.warnings.length) {
+        const warnings = new Map([...(warningsByCore.get(coreId) ?? []), ...verdict.warnings].map(w => [w.coreId, w]));
+        warningsByCore.set(coreId, [...warnings.values()]);
+      }
     });
-    const hubRouteCores = new Set([...lastTopology.values()].flatMap(({ coreId, verdict }) =>
-      !verdict.ok && verdict.code === "box-route-to-hub" ? [coreId] : []));
     await Promise.all(snapshot.map(async (entry, index) => {
       const direct = verdicts[index], pin = pins[index];
-      const refusesHub = direct.warnings.some(warning => hubRouteCores.has(warning.coreId));
+      const coreId = pin?.coreId ?? entry.lastCoreId;
+      const warnings = coreId ? warningsByCore.get(coreId) ?? direct.warnings : direct.warnings;
+      const refusesHub = !!coreId && hubRouteCores.has(coreId) || warnings.some(warning => hubRouteCores.has(warning.coreId));
       const duplicateCore = !!pin && duplicates.has(pin.coreId);
-      const topologyRefusal = !direct.ok && direct.code === "box-route-to-hub" || refusesHub ? "box-route-to-hub"
-        : duplicateCore || !direct.ok || !pin ? "topology-unavailable" : null;
+      const reachable = !!inventories[index];
+      const topologyRefusal = refusesHub ? "box-route-to-hub"
+        : duplicateCore || reachable && !direct.ok ? "topology-unavailable" : null;
       const now = ports.now();
       entry.retryAt = now + RETRY_MS;
-      if (entry.attempt && now >= entry.checkedUntil) retire(entry, null, "topology-unavailable");
       const old = entry.attempt?.link;
-      const unchanged = old && pin && sameIntercomRoute(old.pin.handle, pin.handle) &&
-        old.pin.coreId === pin.coreId && broker.kind === "ready" && old.hubBrokerInstanceId === broker.instanceId;
-      // An inconclusive early audit does not replace a still-valid proof. A
-      // conflicting route, duplicate core, or changed pin is not inconclusive.
-      if (topologyRefusal === "topology-unavailable" && unchanged && !duplicateCore) return;
-      entry.status = { ...entry.status, warnings: direct.warnings, topologyRefusal };
-      if (topologyRefusal || !pin) { retire(entry, null, topologyRefusal); return; }
+      const unchanged = old && pin && old.pin.coreId === pin.coreId &&
+        (broker.kind === "unreachable" || broker.kind === "ready" && old.hubBrokerInstanceId === broker.instanceId);
+      // An inconclusive early audit does not replace a still-valid proof.
+      if (unchanged && now < entry.checkedUntil && !refusesHub && !duplicateCore && (!direct.ok || broker.kind === "unreachable")) return;
+      entry.status = { ...entry.status, warnings, topologyRefusal };
+      if (topologyRefusal || !pin || !reachable) { retire(entry, topologyRefusal ? null : "unreachable", topologyRefusal); return; }
       if (broker.kind !== "ready") { retire(entry, localBrokerFailure(broker)); return; }
       entry.checkedUntil = startedAt + TOPOLOGY_RECHECK_MS;
       if (unchanged) {
@@ -248,19 +269,22 @@ export function createManagedIntercomLinks(ports: ManagedIntercomPorts): Managed
   }
   function refresh(): Promise<void> {
     if (signal.aborted) return Promise.resolve();
-    const next = readPeers(), changed = !sameCohort(next);
-    if (changed) {
-      for (const entry of cohort) retire(entry, "changed");
-      cohort = next.map(peer => ({ peer: { ...peer }, checkedUntil: 0, retryAt: 0,
-        status: { state: "connecting", failure: null, topologyRefusal: null, warnings: [] } }));
+    const next = readPeers();
+    if (!next) return refreshing ?? Promise.resolve();
+    if (!sameCohort(next)) {
+      const previous = cohort;
+      cohort = next.map(peer => previous.find(entry => sameIntercomRoute(entry.peer, peer)) ??
+        { peer: { ...peer }, checkedUntil: 0, retryAt: 0,
+          status: { state: "connecting", failure: null, topologyRefusal: null, warnings: [] } });
+      for (const entry of previous) if (!cohort.includes(entry)) retire(entry, "changed");
     }
     const now = ports.now();
     for (const entry of cohort) if (entry.attempt && now >= entry.checkedUntil) {
       retire(entry, null, "topology-unavailable");
       entry.retryAt = now;
     }
-    if (!refreshing && cohort.some(entry => now >= entry.retryAt &&
-      (!entry.attempt || now >= entry.checkedUntil - RECHECK_LEAD_MS))) {
+    if (!refreshing && cohort.length && (cohort !== auditedCohort || cohort.some(entry => now >= entry.retryAt &&
+      (!entry.attempt || now >= entry.checkedUntil - RECHECK_LEAD_MS)))) {
       refreshing = audit(cohort, now).finally(() => { refreshing = null; });
     }
     return refreshing ?? Promise.resolve();
@@ -296,7 +320,7 @@ export function startManagedIntercomLinks(root: string, hubId: string, localCloc
     return config;
   };
   readConfig();
-  const readPeers = () => { try { return readManagedIntercomRoutes(root, readConfig()); } catch { return []; } };
+  const readPeers = () => readManagedIntercomRoutes(root, readConfig());
   const connection = localHerdrConnection(root);
   const ports = createIntercomLinkTransport({ ...connection, get enrolled() { return readPeers(); } });
   const service = createManagedIntercomLinks({ hubId, now: () => performance.now(), readPeers,

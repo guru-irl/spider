@@ -4,6 +4,7 @@
 // build, not its browser build) and there are no browser polyfills.
 import { defineConfig } from "vite";
 import { builtinModules } from "node:module";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,6 +21,7 @@ const maps = process.env.SPIDER_BUILD_SOURCEMAP === "1" || process.env.SPIDER_SE
 
 function buildIdPlugin() {
   let identity;
+  let fullCommit;
   let lastBuildTime = 0;
   return {
     name: "spider-build-id",
@@ -28,9 +30,17 @@ function buildIdPlugin() {
       const time = Math.max(Date.now(), lastBuildTime + 1);
       lastBuildTime = time;
       identity = captureBuildId({ version, cwd: checkout, now: () => new Date(time) });
+      fullCommit = undefined;
+      if (identity.sha !== "unknown") {
+        try {
+          const commit = execFileSync("git", ["--no-optional-locks", "rev-parse", "--verify", `${identity.sha}^{commit}`],
+            { cwd: checkout, encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+          if (/^[0-9a-f]{40}$/.test(commit) && commit.startsWith(identity.sha)) fullCommit = commit;
+        } catch { /* Git may not be available in source archives. */ }
+      }
     },
     renderChunk(code) {
-      const header = `// ${formatBuildId(identity)}\n`;
+      const header = `// ${formatBuildId(identity)}\n${fullCommit ? `// SPIDER_BUILD_COMMIT=${fullCommit}\n` : ""}`;
       if (!maps) return { code: header + code.replaceAll("__SPIDER_BUILD_ID_PLACEHOLDER__", JSON.stringify(identity)), map: null };
       const chunk = new MagicString(code);
       chunk.replaceAll("__SPIDER_BUILD_ID_PLACEHOLDER__", JSON.stringify(identity));

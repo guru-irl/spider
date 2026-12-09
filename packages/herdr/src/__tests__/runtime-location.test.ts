@@ -4,9 +4,9 @@ import { expect, onTestFinished, test } from 'vitest';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { assertRemoteRuntimeLocation, RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
+import { assertRemoteRuntimeLocation, remoteRuntimeProbe, RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
 import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
-import type { CoreId, HcClient, MachineName, MachineSummary } from '../contracts.js';
+import { HERDR_KINDS, HERDR_LABELS, type CoreId, type HcClient, type MachineName, type MachineSummary, type TerminalAddress, type TerminalSummary } from '../contracts.js';
 
 function fixture() {
   const base = resolve('.spider/scratch/runtime-location'); mkdirSync(base, { recursive: true });
@@ -30,6 +30,34 @@ function probeLocation(on: string, extra: MachineSummary[] = []) {
     fileRead: unexpected, fileWrite: unexpected, events: () => { throw new Error('Unexpected core subscription'); } } satisfies HcClient);
   return assertRemoteRuntimeLocation(hc, { on: on as MachineName, nodePath: process.execPath, runtimePath: '/fixture/runtime.mjs', directory: '/fixture/programs' });
 }
+
+function probeReply(on: string, address: string, coreId: string) {
+  const machine: MachineSummary = { id: 'Core-A' as CoreId, name: 'box.invalid' as MachineName, aliases: ['alias.invalid'], state: 'connected', sessionNamespace: 'fixture', runtime: null };
+  const terminal: TerminalSummary = { address: address as TerminalAddress, parent: null, labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe }, state: 'finished', status: null, exitCode: 0, reason: 'exited', signal: null, finishedAt: 0 };
+  const unexpected = async (): Promise<never> => { throw new Error('Unexpected core operation'); };
+  const hc: HcClient = { identity: unexpected, caller: unexpected, machines: async () => [machine],
+    run: async () => ({ address: terminal.address, coreId: coreId as CoreId }),
+    get: async () => terminal, read: async () => 'probe output', kill: unexpected, rm: async () => {},
+    setLabels: unexpected, fileRead: unexpected, fileWrite: unexpected,
+    events: () => ({ ready: Promise.resolve(), lookup: async () => terminal, subscribe: () => () => {}, dispose: () => {} }) };
+  return remoteRuntimeProbe(hc, { on: on as MachineName, nodePath: 'node' }, ['node']);
+}
+
+test('accepts a canonical machine address for a core ID destination', async () => {
+  await expect(probeReply('Core-A', 'box.invalid/t1', 'Core-A')).resolves.toBe('probe output');
+});
+
+test('accepts a canonical machine address for an alias destination', async () => {
+  await expect(probeReply('alias.invalid', 'box.invalid/t1', 'Core-A')).resolves.toBe('probe output');
+});
+
+test('rejects a canonical machine address with the wrong core ID', async () => {
+  await expect(probeReply('Core-A', 'box.invalid/t1', 'other-core')).rejects.toMatchObject({ code: 'runtime-bootstrap-failed', message: expect.stringContaining('different destination') });
+});
+
+test('rejects an unrelated address even with the selected core ID', async () => {
+  await expect(probeReply('Core-A', 'other.invalid/t1', 'Core-A')).rejects.toMatchObject({ code: 'runtime-bootstrap-failed', message: expect.stringContaining('different destination') });
+});
 
 test('probes a destination configured by its exact core ID', async () => {
   await expect(probeLocation('Core-A')).resolves.toBeUndefined();

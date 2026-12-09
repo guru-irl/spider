@@ -19,6 +19,8 @@ import { createProcessPresence } from "@spider/herdr/sessions/presence";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { createIntentStore } from "./intent";
 import { createExactLaunchAdapter, createProductionLocalExactHc, type LocalExactHc } from "./launcher";
+import { withDurablePlacement } from "./relocate/herdr-placement";
+import { localShellInspection, removeRestoredShells } from "./relocate/restored-shell";
 import { safeLaunchExit, type LaunchExit } from "./hosting-warning";
 import { safeCauseCode } from "./cause-codes";
 import type { LaunchInvocation } from "./supervisor";
@@ -390,7 +392,13 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
         const currentCore = await hc.coreId(new AbortController().signal);
         const bytes = await readFile(intent.file), absolutePi = env.SPIDER_ROAM_PI;
         if (!absolutePi || !isAbsolute(absolutePi)) throw new HerdrError("provisioned-pi-unavailable", "The provisioned pi is unavailable");
-        const adapter = createExactLaunchAdapter({ journal: runtime.journal, hc,
+        const launchHc = withDurablePlacement(hc, runtime.db, async (request, result) => {
+          await removeRestoredShells({sessionId:request.sessionId,replacement:result.terminal,coreId:currentCore,
+            core:()=>hc.coreId(new AbortController().signal),
+            invoke:argv=>invokeCoreCli(options.coreState.pin.binary,argv,env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}),
+            inspection:localShellInspection});
+        });
+        const adapter = createExactLaunchAdapter({ journal: runtime.journal, hc: launchHc,
           clock: { now: clock.now, async wait(ms, signal) { await new Promise<void>((done, reject) => { const timer = setTimeout(done, ms); signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true }); }); } },
           base: { leases: system.inventory.leases, processInventory: system.inventory, processIdentity: { pid: process.pid, startIdentity: identity.startIdentity },
             env, machineId: runtime.config.machineId, core: { coreId: currentCore, session: env.HC_SESSION ?? "", socket: env.HC_SOCKET ?? "" },

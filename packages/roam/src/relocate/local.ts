@@ -9,6 +9,8 @@ import { openLinkedStore } from "@spider/db-core/roam/store-links";
 import { assertPinnedMoveLinks, contextStoreLinks, localContextPlacement } from "./context-placement";
 import { discoverOrdinarySource } from "./ordinary-source";
 import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalog";
+import { rememberHerdrPlacement, withDurablePlacement } from "./herdr-placement";
+import { localShellInspection, removeRestoredShells, type ShellInspection } from "./restored-shell";
 import { convertedLegacyArrival } from "./context-cutover";
 import { localRecordRows, readManagedPlacementValue, writeLocalRecord } from "./local-records";
 import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
@@ -43,7 +45,7 @@ import { contextWriterBlockers, localWriterBlockers } from "./local-writers";
 import { piLaunchArgv, toolPath } from "./launch-environment";
 
 type LocalLaunch = { sessionId: string; machineId: string; epoch: number; cwd: string; file: string };
-type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; labelled?: true; launch?: LocalLaunch };
+type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; labelled?: true; kind?: string; labels?: unknown; launch?: LocalLaunch };
 export type LocalDurableTerminal = { pid: number; core: CoreIdentity; identity: string; createdAt: number };
 const auxiliaryKinds = new Set<string>([...Object.values(HERDR_KINDS).filter(kind => kind !== HERDR_KINDS.session), "roam-proxy"]);
 function finishedTerminal(terminal: string, row: Record<string,unknown>): LocalTerminal {
@@ -123,15 +125,15 @@ export function localHerdrConnection(root: string, base: Readonly<NodeJS.Process
   const env = {...localLaunchEnvironment({...base,PI_CODING_AGENT_DIR:base.PI_CODING_AGENT_DIR || config?.agentDirectory}),SPIDER_GLOBAL_ROOT:root};
   return {binary,env};
 }
-export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
+export function createLocalIO(options: RelocateAdapterOptions, shellInspection: ShellInspection = localShellInspection): LocalIO {
   const lockRoot = join(options.root,"herdr");
   const {binary,env} = localHerdrConnection(options.root);
   const pi = resolveParticipantPi(process.env);
-  const hc = createLocalExactHc({
+  const hc = withDurablePlacement(createLocalExactHc({
     coreId: async signal => (await observeCoreIdentity(binary,env,{signal})).coreId,
     invoke:(argv,signal)=>invokeCli(binary,argv,env,options.limits.replyBytes,undefined,{signal}),
     invokeTracked:(argv,launchEnv)=>invokeCli(binary,argv,launchEnv,options.limits.replyBytes,undefined,{timeoutMs:options.limits.launchMs}),
-  });
+  }), options.globalDb);
   return {
     inspect:id=>inspectIdLock(lockRoot,id),probe:probeLocalProcess,
     tree:localProcessTree,groupBlockers:localGroupBlockers,
@@ -205,6 +207,7 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
           if (labels && typeof labels === "object") {
             const tags = labels as Record<string,unknown>;
             const kind = tags["spider.kind"];
+            if (includeLaunch && typeof kind === "string") { terminal.kind = kind; terminal.labels = tags; }
             // Views and job terminals may share the session label. They are
             // never pi authority; a claim on the ID-lock PID is a conflict.
             if (stop && pid !== admittedPid && typeof kind === "string" && auxiliaryKinds.has(kind) && !("spider.roam.epoch" in tags)) return null;
@@ -249,10 +252,16 @@ export function createLocalIO(options: RelocateAdapterOptions): LocalIO {
       // Keep time for the lease, transcript and home checks at the spawn boundary.
       const remaining = Math.max(0, Math.floor(Math.min(options.limits.controlMs - (performance.now() - controlStarted),
         readinessRemaining ? readinessRemaining() - 500 : Infinity)));
-      const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, remaining);
+      const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, remaining, hc.placementFallback?.(home.sessionId));
       const request: PiSpawnRequest = {sessionId:home.sessionId as unknown as HerdrSessionId,sessionFile:placement.file,cwd:placement.cwd,environment:{agentDirectory:launchEnv.PI_CODING_AGENT_DIR!,extensionArguments:[]},argv:piLaunchArgv(pi,placement.file,launchEnv,launch),env:launchEnv,terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{...carried,"spider.kind":"session","spider.session":home.sessionId,"spider.machine":home.machineId,"spider.roam.epoch":String(home.epoch)}}};
       await beforeSpawn?.();
-      return hc.run(request,{started(){},exited(){}});
+      const result = await hc.run(request,{started(){},exited(){}});
+      try {
+        await removeRestoredShells({sessionId:home.sessionId,replacement:result.terminal,coreId:core.coreId,
+          core:()=>hc.coreId(new AbortController().signal),
+          invoke:argv=>invokeCli(binary,argv,env,options.limits.replyBytes,undefined,{timeoutMs:options.limits.controlMs}),inspection:shellInspection});
+      } catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
+      return result;
     },
   };
 }
@@ -678,17 +687,39 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
   const stopped = createLocalStop(options, io, withSessionState);
   async function inspectOwner(id: SessionId, placement?: SessionPlacement): Promise<{owner:SessionOwner;blockers?:readonly string[]}> {
     try {
-      const lock = await io.inspect(id), terminals = await io.terminals(id), live = terminals.filter(t=>t.state === "live");
+      const lock = await io.inspect(id), terminals = await io.terminals(id,undefined,true), live = terminals.filter(t=>t.state === "live");
       if (lock) {
         const p = await io.probe(lock.identity.pid);
-        if (p.kind !== "absent") {
-          if (p.kind !== "live" || !p.pi || p.startIdentity !== lock.identity.startIdentity || !sameOwner(await io.inspect(id),lock)) return {owner:{kind:"unknown"}};
-          const terminal = live.find(t=>t.pid === lock.identity.pid);
+        const rebooted = bootIdChanged(lock.bootId, await (io.bootId ? io.bootId() : localBootId()));
+        if (!rebooted && p.kind !== "absent" && !(p.kind === "live" && p.startIdentity !== lock.identity.startIdentity)) {
+          if (p.kind !== "live" || !p.pi || !sameOwner(await io.inspect(id),lock)) return {owner:{kind:"unknown"}};
+          let terminal = live.find(t=>t.pid === lock.identity.pid);
+          if (!terminal) for (const candidate of live) {
+            if (candidate.pid === null || candidate.kind && candidate.kind !== HERDR_KINDS.session) continue;
+            const tree = await io.tree(candidate.pid,{verifyAncestry:true,targetPid:lock.identity.pid});
+            if (tree.descendants.some(child => child.pid === lock.identity.pid && child.startIdentity === lock.identity.startIdentity && child.ancestryVerified !== false)) {
+              terminal = candidate; break;
+            }
+          }
+          if (terminal?.labels) rememberHerdrPlacement(options.globalDb, id, terminal.labels);
           return {owner:{kind:"live",pid:lock.identity.pid,terminal:terminal?.terminal ?? null}};
         }
         await io.claimFree(id);
       }
-      if (live.length) return {owner:{kind:"unknown"}};
+      for (const terminal of live) {
+        if (terminal.kind && terminal.kind !== HERDR_KINDS.session) continue;
+        if (terminal.pid === null) continue;
+        const process = await io.probe(terminal.pid);
+        if (process.kind === "live" && process.pi) return {owner:{kind:"unknown"}};
+        if (process.kind !== "absent") {
+          const tree = await io.tree(terminal.pid,{verifyAncestry:true});
+          for (const child of tree.descendants) {
+            if (!isPiTitle(child.command) || child.ancestryVerified === false) continue;
+            const current = await io.probe(child.pid);
+            if (current.kind === "live" && current.pi && current.startIdentity === child.startIdentity) return {owner:{kind:"unknown"}};
+          }
+        }
+      }
       const blockers = await io.writerBlockers(id,placement);
       if (blockers.length) return {owner:{kind:"unknown"},blockers};
       return {owner:await io.inspect(id) ? {kind:"unknown"} : {kind:"free"}};
@@ -900,7 +931,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
               throw new Error("The exact session file is still leased.");
           }
           await verifyLocalTranscript(placement, options);
-          if ((await io.terminals(home.sessionId)).some(terminal => terminal.state === "live") || await io.inspect(home.sessionId))
+          if ((await inspectOwner(home.sessionId,placement)).owner.kind !== "free")
             throw new Error("The session owner changed before the native spawn.");
           if (!sameManagedHome(await options.homes.read(home.sessionId), home))
             throw new MoveRefusal("home-conflict", "The local home changed before the native spawn.");

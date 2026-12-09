@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Gurupungav Narayanan
+import { expect, test } from 'vitest';
+import { assessSessionLiveness, type ProcessInventoryPorts } from '../sessions/lease.js';
+
+const file = '/fixture/session.jsonl';
+function inventory(holders: number[]): ProcessInventoryPorts {
+  return {
+    presence: { list: async () => [], remove: async () => {}, record: async () => {} },
+    leases: { get: async () => null },
+    processes: async () => [{ pid: 123, startIdentity: 'start', classification: 'pi' }],
+    probe: async () => ({ kind: 'live', startIdentity: 'start' }),
+    sessionHolders: async (target: string, pids: readonly number[]) => target === file ? pids.filter(pid => holders.includes(pid)) : [],
+  } as unknown as ProcessInventoryPorts;
+}
+
+test('an unrelated unrecorded process does not block a session', async () => {
+  expect(await assessSessionLiveness(file, inventory([]))).toEqual({ kind: 'free' });
+});
+
+test('an unrecorded process proved to hold the session is refused', async () => {
+  expect(await assessSessionLiveness(file, inventory([123]))).toEqual({ kind: 'uncertain', pids: [123] });
+});

@@ -59,12 +59,15 @@ it("keeps acknowledged intake closed across a broker restart and bridge disconne
     generation: "fence-generation" };
   const registration = { feature: FEDERATION_FEATURE, agentDir: fx.agentDir,
     credential: authorizeTestBridge(fx.agentDir, "machine-fixture"), machineId: "machine-fixture", machineAlias: "local.invalid", moveFences: true } as const;
-  let bridgeClosedIntake = false;
+  let bridgeIntake: "unset" | "closed" | "open" = "unset";
   const survivingBridge: FederationBridge = {
     async dispatch() { throw new Error("Expected direct local delivery after disconnect"); }, receipt() {}, control() {},
     async intake(action, requested) {
-      if (requested.generation !== fence.generation || (action !== "close" && !bridgeClosedIntake)) return null;
-      if (action !== "check") bridgeClosedIntake = action === "close";
+      if (requested.address.sessionId !== fence.address.sessionId || requested.address.scopeId !== fence.address.scopeId ||
+          requested.moveId !== fence.moveId || requested.expectedEpoch !== fence.expectedEpoch || requested.generation !== fence.generation) return null;
+      if (action === "check") return bridgeIntake === "closed" ? requested.generation : null;
+      if (action === "open" && bridgeIntake === "unset") return null;
+      bridgeIntake = action === "close" ? "closed" : "open";
       return requested.generation;
     },
   };

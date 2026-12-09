@@ -8,7 +8,7 @@ import { INTERCOM_LINK_FEATURE, type EndpointPin, type HubLinkDelivery, type Lin
 import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
 import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
 import { linkThreadOf, parsePrivateLinkRequest, samePinnedEndpoint, type LinkThread, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
-import { openResidentFences } from "./resident-fences.js";
+import { openResidentFences, supportsResidentFenceSession } from "./resident-fences.js";
 import { createRemoteInbound, hasOriginCapacity, openRemoteAttemptLog, type RemoteAttempt } from "./remote-inbound.js";
 import { createRelayLinks, recordLinkTiming, type NegotiatedPollReply } from "./relay-links.js";
 import { INTERCOM_LINK_POLL_FEATURE, parseNegotiatedBrokerPoll } from "./roam-relay-client.js";
@@ -2652,8 +2652,9 @@ class IntercomBroker {
   }
 
   private requiresBridgeDuringOutage(recipient: LocalSessionInfo): boolean {
+    const sessionId = sessionAddress(recipient).sessionId;
     return !this.bridgeMachineId && (recipient.homeEpoch != null ||
-      (typeof process.getuid === "function" && this.residentFences.has(sessionAddress(recipient).sessionId)));
+      (typeof process.getuid === "function" && supportsResidentFenceSession(sessionId) && this.residentFences.has(sessionId)));
   }
 
   private findUniqueLiveSessionForDisconnectedSession(disconnected: DisconnectedSession, senderKey?: string): ConnectedSession | null {

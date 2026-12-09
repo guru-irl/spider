@@ -115,7 +115,7 @@ Before enabling a link, the hub compares every Herdr core ID of the hub account 
 | A box lists a hub core ID | The box has a route to the hub and can run commands as the hub account. Refuse the link for that box and report why. |
 | A box lists the core ID of another enrolled box | Warn that the box has a route to another enrolled box. The hub does not use this route for intercom. |
 
-The check covers one hop. The activation step refuses a box whose route leads to a refused box. These checks find Herdr machine entries on an honest box. They do not detect SSH access from a box to the hub account, a route added between checks, or a compromised box that hides a route.
+The check covers one hop. The activation step refuses a box whose route leads to a box with a confirmed hub route (current or last seen). An unreachable, unreadable or unknown neighbour does not refuse it. These checks find Herdr machine entries on an honest box. They do not detect SSH access from a box to the hub account, a route added between checks, or a compromised box that hides a route.
 
 ## Safety
 

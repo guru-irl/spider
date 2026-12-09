@@ -392,12 +392,7 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
         const currentCore = await hc.coreId(new AbortController().signal);
         const bytes = await readFile(intent.file), absolutePi = env.SPIDER_ROAM_PI;
         if (!absolutePi || !isAbsolute(absolutePi)) throw new HerdrError("provisioned-pi-unavailable", "The provisioned pi is unavailable");
-        const launchHc = withDurablePlacement(hc, runtime.db, async (request, result) => {
-          await removeRestoredShells({sessionId:request.sessionId,replacement:result.terminal,coreId:currentCore,
-            core:()=>hc.coreId(new AbortController().signal),
-            invoke:argv=>invokeCoreCli(options.coreState.pin.binary,argv,env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}),
-            inspection:localShellInspection});
-        });
+        const launchHc = withDurablePlacement(hc, runtime.db);
         const adapter = createExactLaunchAdapter({ journal: runtime.journal, hc: launchHc,
           clock: { now: clock.now, async wait(ms, signal) { await new Promise<void>((done, reject) => { const timer = setTimeout(done, ms); signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true }); }); } },
           base: { leases: system.inventory.leases, processInventory: system.inventory, processIdentity: { pid: process.pid, startIdentity: identity.startIdentity },
@@ -424,6 +419,14 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
           return { code: 1, reason: "adopted-exited", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: null,
             ...(beforeReadiness ? { launchExit: launchExit ?? { exitStatus: "exit-status-unavailable" } } : {}) };
         }
+        try {
+          const reply = runtime.journal.read(operationId).filter(row => row.action === "exact-terminal").at(-1);
+          const terminal = reply?.result.terminalId;
+          if (typeof terminal === "string") await removeRestoredShells({sessionId:intent.sessionId,replacement:terminal,coreId:currentCore,
+            core:()=>hc.coreId(new AbortController().signal),
+            invoke:argv=>invokeCoreCli(options.coreState.pin.binary,argv,env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}),
+            inspection:localShellInspection});
+        } catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
         const ready = readReadiness(runtime.journal, operationId);
         return { code: ready ? 0 : 3, reason: ready ? "ready" : "readiness-pending", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: ready };
       },

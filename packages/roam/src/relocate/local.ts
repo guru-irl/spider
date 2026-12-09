@@ -63,6 +63,7 @@ export interface LocalIO {
   inspect(sessionId: string): Promise<IdLockObservation | null>;
   probe(pid: number, readStartedAt?: boolean): Promise<{kind:"absent"}|{kind:"unknown"}|{kind:"live";startIdentity:string;pi:boolean;startedAt?:number}>;
   claimFree(sessionId: string): Promise<void>;
+  cleanup?(sessionId: string, replacement: string): Promise<void>;
   tree(pid: number, stop?: StopTreeCheck): Promise<SessionProcessTree>;
   groupBlockers(groups: readonly number[]): Promise<readonly string[]>;
   writerBlockers(sessionId: SessionId, placement?: SessionPlacement, requireCheckout?: boolean): Promise<readonly string[]>;
@@ -255,13 +256,13 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, remaining, hc.placementFallback?.(home.sessionId));
       const request: PiSpawnRequest = {sessionId:home.sessionId as unknown as HerdrSessionId,sessionFile:placement.file,cwd:placement.cwd,environment:{agentDirectory:launchEnv.PI_CODING_AGENT_DIR!,extensionArguments:[]},argv:piLaunchArgv(pi,placement.file,launchEnv,launch),env:launchEnv,terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{...carried,"spider.kind":"session","spider.session":home.sessionId,"spider.machine":home.machineId,"spider.roam.epoch":String(home.epoch)}}};
       await beforeSpawn?.();
-      const result = await hc.run(request,{started(){},exited(){}});
-      try {
-        await removeRestoredShells({sessionId:home.sessionId,replacement:result.terminal,coreId:core.coreId,
-          core:()=>hc.coreId(new AbortController().signal),
-          invoke:argv=>invokeCli(binary,argv,env,options.limits.replyBytes,undefined,{timeoutMs:options.limits.controlMs}),inspection:shellInspection});
-      } catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
-      return result;
+      return hc.run(request,{started(){},exited(){}});
+    },
+    async cleanup(sessionId, replacement) {
+      const coreId = await hc.coreId(new AbortController().signal);
+      await removeRestoredShells({sessionId,replacement,coreId,
+        core:()=>hc.coreId(new AbortController().signal),
+        invoke:argv=>invokeCli(binary,argv,env,options.limits.replyBytes,undefined,{timeoutMs:options.limits.controlMs}),inspection:shellInspection});
     },
   };
 }
@@ -702,15 +703,20 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
             }
           }
           if (terminal?.labels) rememberHerdrPlacement(options.globalDb, id, terminal.labels);
+          if (terminal && io.cleanup) {
+            try { await io.cleanup(id, terminal.terminal); }
+            catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
+          }
           return {owner:{kind:"live",pid:lock.identity.pid,terminal:terminal?.terminal ?? null}};
         }
         await io.claimFree(id);
       }
       for (const terminal of live) {
         if (terminal.kind && terminal.kind !== HERDR_KINDS.session) continue;
-        if (terminal.pid === null) continue;
+        const starting = terminal.launch?.sessionId === id;
+        if (terminal.pid === null) { if (starting) return {owner:{kind:"unknown"}}; continue; }
         const process = await io.probe(terminal.pid);
-        if (process.kind === "live" && process.pi) return {owner:{kind:"unknown"}};
+        if (process.kind === "live" && process.pi || starting && process.kind !== "absent") return {owner:{kind:"unknown"}};
         if (process.kind !== "absent") {
           const tree = await io.tree(terminal.pid,{verifyAncestry:true});
           for (const child of tree.descendants) {

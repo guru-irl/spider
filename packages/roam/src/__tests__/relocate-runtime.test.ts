@@ -193,29 +193,33 @@ async function launchGateFixture(mode: "relocated" | "returned" | "reassigned" |
 }
 
 describe("v0 local runtime",()=>{
- it.each(["session", "job", "subagent-viewer"])("starts past a non-Pi %s terminal", async kind => {
+ it.each([["session", "/bin/bash"], ["session", "/bin/sh"], ["session", "/usr/bin/bash"], ["session", "-bash"], ["job", "/bin/bash"], ["subagent-viewer", "/bin/bash"]])("starts past a non-Pi %s terminal with %s", async (kind, shell) => {
   const {f,local,placement} = await launchGateFixture("new");
   const pi = join(f.options.root,"pi"); writeFileSync(pi,"#!/bin/sh\n",{mode:0o700});
   vi.stubEnv("SPIDER_ROAM_PI",pi);
   vi.spyOn(hcApi,"observeCoreIdentity").mockResolvedValue({coreId:"selected",sessionNamespace:"selected",socket:"/selected.sock"} as CoreIdentity);
   const labels = {"spider.kind":kind,"spider.session":id,"spider.machine":box,"spider.roam.epoch":"3","herdr.space":"sp-1","herdr.tab":"tb-1","herdr.close":"park"};
-  const calls: string[][] = []; let finished=false;
+  const calls: string[][] = []; let finished=false, launched=false;
   vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
    calls.push([...argv]);
-   if (argv[0] === "ls") return {terminals:[{address:"t7",state:finished?"finished":"live",pid:42}]};
-   if (argv[0] === "get") return {address:"t7",identity:"terminal-identity",state:finished?"finished":"live",pid:42,argv:["/bin/bash"],keep:true,created_ms:5,labels};
-   if (argv[0] === "run") return {address:"selected:t"};
+   if (argv[0] === "ls") return {terminals:[{address:"t7",state:finished?"finished":"live",pid:42}, ...(launched ? [{address:"selected:t",state:"live",pid:43}] : [])]};
+   if (argv[0] === "get" && argv[1] === "selected:t") return {address:"selected:t",state:"live",pid:43,argv:["pi","--session",placement.file],cwd:placement.cwd,labels:{...labels,"spider.kind":"session"}};
+   if (argv[0] === "get") return {address:"t7",identity:"terminal-identity",state:finished?"finished":"live",pid:42,argv:[shell],foreground:{name:"bash"},keep:true,created_ms:5,labels};
+   if (argv[0] === "run") {launched=true; return {address:"selected:t"};}
    if (argv[0] === "keep" || argv[0] === "rm") return {};
    if (argv[0] === "kill") {finished=true;return {};}
    throw new Error("unexpected hc call");
   });
-  const native = createLocalIO(f.options,{shell:async()=>"shell-42",tree:async()=>({descendants:[],groups:[]})}); f.io.terminals = native.terminals; f.io.launch = native.launch;
+  const native = createLocalIO(f.options,{shell:async()=>"shell-42",tree:async()=>({descendants:[],groups:[]})}); f.io.terminals = native.terminals; f.io.launch = native.launch; f.io.cleanup = native.cleanup;
   f.io.fileLease = async()=>null;
-  f.io.probe = async()=>({kind:"live",startIdentity:"shell-42",pi:false});
+  f.io.probe = async pid=>pid === 43 ? {kind:"live",startIdentity:"pi-43",pi:true} : {kind:"live",startIdentity:"shell-42",pi:false};
   f.io.tree = async()=>({descendants:[],groups:[]});
   expect(await local.start(f.home,placement)).toEqual({ok:true,value:{terminal:"selected:t"}});
   const run = calls.find(args=>args[0] === "run")!;
   if (kind === "session") expect(run).toEqual(expect.arrayContaining(["herdr.space=sp-1","herdr.tab=tb-1","herdr.close=park"]));
+  expect(calls.some(args=>args[0] === "kill" || args[0] === "keep")).toBe(false);
+  f.setLock({identity:{pid:43,startIdentity:"pi-43"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null});
+  expect(await local.owner(id)).toMatchObject({kind:"live",terminal:"selected:t"});
   const operations=calls.map(args=>args[0]);
   if (kind === "session") {
    expect(operations.indexOf("run")).toBeLessThan(operations.indexOf("keep"));
@@ -240,10 +244,11 @@ describe("v0 local runtime",()=>{
    throw new Error("unexpected hc call");
   });
   const native=createLocalIO(f.options,{shell:async()=>"shell",tree:async()=>({descendants:mode === "child" ? [{pid:43,startIdentity:"child",command:"node"}] : [],groups:[]})});
-  f.io.terminals=native.terminals; f.io.launch=native.launch; f.io.fileLease=async()=>null;
+  f.io.terminals=native.terminals; f.io.launch=native.launch; f.io.cleanup=native.cleanup; f.io.fileLease=async()=>null;
   f.io.probe=async()=>({kind:"live",startIdentity:"shell",pi:false});
   f.io.tree=async()=>({descendants:[{pid:43,startIdentity:"child",command:"node"}],groups:[]});
   expect(await local.start(f.home,placement)).toEqual({ok:true,value:{terminal:"selected:t"}});
+  await f.io.cleanup!(id,"selected:t");
   expect(calls.some(args=>args[0]==="kill" || args[0]==="rm")).toBe(false);
   if (mode === "child") expect(calls.filter(args=>args[0]==="keep")).toEqual([["keep","t7","--off","--json"],["keep","t7","--json"]]);
   else if (mode === "changed") expect(calls.filter(args=>args[0]==="keep")).toEqual([["keep","t7","--off","--json"]]);
@@ -264,11 +269,38 @@ describe("v0 local runtime",()=>{
   f.io.claimFree=async()=>{f.setLock(null);};
   expect(await local.owner(id)).toEqual({kind:"free"});
  });
- it.each([null,42])("does not treat an unverified terminal PID %s as a Pi owner",async pid=>{
+ it.each([null,42])("does not treat a restored shell with unverified PID %s as a Pi owner",async pid=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
   f.setTerminals([{terminal:"t7",state:"live",pid,kind:"session"}]);
   f.io.probe=async()=>({kind:"unknown"});
   expect(await local.owner(id)).toEqual({kind:"free"});
+ });
+ it.each([null, 42])("blocks a starting Pi whose PID %s is unverified", async pid=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  f.setTerminals([{terminal:"t7",state:"live",pid,kind:"session",launch:{sessionId:id,machineId:box,epoch:3,cwd:f.placement.cwd,file:f.placement.file}}]);
+  f.io.probe=async()=>({kind:"unknown"});
+  expect(await local.owner(id)).toEqual({kind:"unknown"});
+  expect((await local.start(f.home,f.placement)).ok).toBe(false);
+  expect(f.launches).toHaveLength(0);
+ });
+ it("recognizes an unprobed Pi launch from Herdr argv", async()=>{
+  const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async(_binary,argv)=>{
+   if (argv[0] === "ls") return {terminals:[{address:"t7",state:"live",pid:null}]};
+   if (argv[0] === "get") return {address:"t7",state:"live",pid:null,cwd:f.placement.cwd,
+    argv:["/usr/bin/env","SPIDER_ROAM=1","/usr/bin/pi","--session",f.placement.file],
+    labels:{"spider.kind":"session","spider.session":id,"spider.machine":box,"spider.roam.epoch":"3"}};
+   throw new Error("unexpected hc call");
+  });
+  f.io.terminals=createLocalIO(f.options).terminals;
+  expect(await local.owner(id)).toEqual({kind:"unknown"});
+  expect((await local.start(f.home,f.placement)).ok).toBe(false);
+  expect(f.launches).toHaveLength(0);
+ });
+ it("starts past a labelled terminal with a confirmed dead PID",async()=>{
+  const f=runtimeFixture(),local=createLocalRuntime(f.options,f.io);
+  f.setTerminals([{terminal:"t7",state:"live",pid:42,kind:"session",launch:{sessionId:id,machineId:box,epoch:3,cwd:f.placement.cwd,file:f.placement.file}}]);
+  expect(await local.start(f.home,f.placement)).toEqual({ok:true,value:{terminal:"core:t"}});
  });
  it("does not start while a labelled session terminal has a Pi descendant", async()=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
@@ -1157,7 +1189,7 @@ describe("v0 local runtime",()=>{
  });
  it("lost launch reply does not spawn a second pi",async()=>{
   const f=runtimeFixture(),local=createLocalRuntime(f.options,f.io);
-  f.io.launch=async request=>{f.launches.push(request);f.setTerminals([{terminal:"core:t",state:"live",pid:42,kind:"session"}]);f.setProbe({kind:"live",startIdentity:"pi-42",pi:true});throw new Error("lost reply");};
+  f.io.launch=async request=>{f.launches.push(request);f.setTerminals([{terminal:"core:t",state:"live",pid:null,kind:"session",launch:{sessionId:id,machineId:box,epoch:3,cwd:f.placement.cwd,file:f.placement.file}}]);throw new Error("lost reply");};
   expect(await local.start(f.home,f.placement)).toMatchObject({ok:false,refusal:{code:"start-pending"}});
   expect(await local.start(f.home,f.placement)).toMatchObject({ok:false,refusal:{code:"start-pending"}});
   expect(await local.owner(id)).toEqual({kind:"unknown"});expect(f.launches).toHaveLength(1);

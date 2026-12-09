@@ -241,15 +241,13 @@ it('stale ID lock from a killed process is reclaimed', async () => {
   await current.release();
 }, 5000);
 
-it('PID reuse or unknown ownership refuses', async () => {
+it('unknown ownership refuses', async () => {
   const first = await claimIdLock(root, 'session-1', firstIdentity, probe);
   const saved = await record();
   const before = await readFile(saved.file, 'utf8');
   const beforeInode = (await stat(saved.file)).ino;
   for (const observed of [
     { kind: 'unknown' } as const,
-    { kind: 'live', startIdentity: 'boot-a:start-reused' } as const,
-    { kind: 'live', startIdentity: 'boot-b:start-1' } as const,
   ]) {
     processes.set(firstIdentity.pid, observed);
     await expect(claimIdLock(root, 'session-1', nextIdentity, probe)).rejects.toThrow(/owner/i);
@@ -257,6 +255,16 @@ it('PID reuse or unknown ownership refuses', async () => {
     expect(unknownOwnerWrites).toBe(0);
   }
   await first.release();
+}, 5000);
+
+it('reclaims a lock when its PID belongs to a different process', async () => {
+  const old = await claimIdLock(root, 'session-1', firstIdentity, probe);
+  processes.set(firstIdentity.pid, { kind: 'live', startIdentity: 'boot-a:reused' });
+  const current = await claimIdLock(root, 'session-1', nextIdentity, probe);
+  expect((await record()).identity).toEqual(nextIdentity);
+  await old.release();
+  expect((await record()).identity).toEqual(nextIdentity);
+  await current.release();
 }, 5000);
 
 it('serializes concurrent claims while checking a stale owner', async () => {
@@ -294,7 +302,7 @@ it('serializes competing claims from separate processes', async () => {
     process.on('message', async message => {
       if (message === 'claim') {
         try {
-          await claimIdLock(${JSON.stringify(root)}, 'session-1', { pid: process.pid, startIdentity: 'child:' + process.pid }, async () => ({ kind: 'live', startIdentity: 'occupied' }), { bootId: async () => 'boot-a' });
+          await claimIdLock(${JSON.stringify(root)}, 'session-1', { pid: process.pid, startIdentity: 'child:' + process.pid }, async pid => { try { process.kill(pid, 0); return { kind: 'live', startIdentity: 'child:' + pid }; } catch { return { kind: 'absent' }; } }, { bootId: async () => 'boot-a' });
           process.send?.('claimed');
         } catch (error) { process.send?.(error && typeof error === 'object' && 'code' in error ? error.code : 'unexpected'); }
       } else if (message === 'stop') process.exit(0);

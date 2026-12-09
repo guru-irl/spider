@@ -14,7 +14,8 @@ function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Pe
   const cores = new Map(peers.map((peer, index) => [peer.alias, `remote-core-${index + 1}`]));
   const calls: { argv: readonly string[]; maxBytes: number; stdin?: Buffer }[] = [], events: string[] = [];
   const state = { reply: Buffer.from(JSON.stringify(inventoryEnvelope())), pairReply: Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-ready" })), pairFailure: null as HerdrError | null, changeIdentity: false, hang: false, failure: null as HerdrError | null, observationFailure: null as HerdrError | null,
-    observationAfterFailure: null as HerdrError | null, identityMissing: false, identityOverride: null as string | null };
+    observationAfterFailure: null as HerdrError | null, identityMissing: false, identityOverride: null as string | null,
+    pairReplies: [] as Buffer[], changeIdentityDuringPair: false };
   vi.spyOn(liveness, "requireCoreAvailable").mockResolvedValue(undefined);
   vi.spyOn(coreClient, "invokeCli").mockImplementation(async (_binary, argv) => {
     events.push(argv[0]);
@@ -36,10 +37,10 @@ function fixture(peers: readonly Peer[] = [bootstrapPeer], enrolled: readonly Pe
     }
     if (state.hang) return new Promise((_resolve, reject) => options.signal?.addEventListener("abort", () => reject(new HerdrError("cli-aborted", "aborted")), { once: true }));
     if (state.failure) throw state.failure;
-    if (state.changeIdentity && on) cores.set(on, "replacement-core");
     const pair = command.includes("--input-type=module-typescript");
+    if (on && (state.changeIdentity || pair && state.changeIdentityDuringPair)) cores.set(on, "replacement-core");
     if (pair && state.pairFailure) throw state.pairFailure;
-    const response = pair ? state.pairReply : state.reply;
+    const response = pair ? state.pairReplies.shift() ?? state.pairReply : state.reply;
     if (response.length > options.maxBytes) throw new HerdrError("reply-too-large", "reply exceeds cap");
     return Buffer.from(response);
   });
@@ -185,6 +186,29 @@ it("includes the destination pair inventory in a core-fenced bootstrap", async (
   const pairCall = test.calls[1];
   expect(pairCall.argv).toContain("--input-type=module-typescript");
   expect(JSON.parse(pairCall.stdin!.toString())).toEqual({ home: "/home/fixture", globalRoot: bootstrapPeer.globalRoot });
+});
+
+it.each([
+  ["the journal stabilizes", "legacy-upgrade-ready", "legacy-upgrade-ready"],
+  ["the fresh proof finds a legacy pair", "legacy-upgrade-blocked", "legacy-upgrade-blocked"],
+  ["the journal changes again", "legacy-upgrade-unverified-journal-changed-during-probe", "legacy-upgrade-unverified-journal-changed-during-probe"],
+  ["the fresh proof is malformed", null, "legacy-upgrade-unverified"],
+])("retries the read-only pair inventory once when %s", async (_scenario, second, expected) => {
+  const test = fixture();
+  test.state.pairReplies = ["legacy-upgrade-unverified-journal-changed-during-probe", second]
+    .map(value => Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value })));
+  const value = await test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" });
+  expect(value.legacyPairs).toBe(expected);
+  expect(test.calls.filter(call => call.argv.includes("--input-type=module-typescript"))).toHaveLength(2);
+});
+
+it("does not send the pair inventory retry to a replacement core", async () => {
+  const test = fixture();
+  test.state.changeIdentityDuringPair = true;
+  test.state.pairReplies = [Buffer.from(JSON.stringify({ version: 1, kind: "legacy-pair", value: "legacy-upgrade-unverified-journal-changed-during-probe" }))];
+  await expect(test.transport.bootstrapProbe(bootstrapPeer, "inventory", { legacyHome: "/home/fixture" }))
+    .rejects.toMatchObject({ code: "core-changed" });
+  expect(test.calls.filter(call => call.argv.includes("--input-type=module-typescript"))).toHaveLength(1);
 });
 
 it.each([

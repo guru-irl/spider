@@ -1,0 +1,110 @@
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { main } from "../cli";
+import { DEFAULT_LIMITS } from "../contracts";
+import { getProvisionRemoteScript } from "../provision-remote-script";
+
+const machineId = "00000000-0000-4000-8000-000000000002", hubMachineId = "00000000-0000-4000-8000-000000000001";
+const marker = "# Installed by spider roam: `pi` on this box starts the roaming Pi with";
+afterEach(() => vi.unstubAllEnvs());
+
+function fixture() {
+  const scratch = process.env.SPIDER_GLOBAL_ROOT;
+  if (!scratch) throw new Error("Vitest fixture root unavailable");
+  const home = realpathSync(mkdtempSync(join(scratch, "box home's-")));
+  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
+  const agentDir = join(home, "enrolled paths", "agent"), globalRoot = join(home, "enrolled paths", "global"), npmPrefix = join(home, "enrolled paths", "runtime");
+  const bin = join(home, "bin"), launcher = join(bin, "pi"), pi = join(npmPrefix, "bin", "pi");
+  const release = join(npmPrefix, "spider", "node_modules", "@guru-irl", "spider"), cli = join(release, "dist", "roam", "cli.mjs");
+  for (const dir of [agentDir, join(globalRoot, "roam"), dirname(pi), join(release, "scripts"), join(release, "dist", "intercom")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const file of ["intercom-switchover.mjs", "extension-shim.mjs"]) copyFileSync(join(process.cwd(), "scripts", file), join(release, "scripts", file));
+  writeFileSync(join(release, "dist", "extension.js"), "export default () => {};", { mode: 0o600 });
+  writeFileSync(join(release, "dist", "intercom", "broker.mjs"), "", { mode: 0o600 });
+  writeFileSync(join(agentDir, "settings.json"), "{}", { mode: 0o600 });
+  writeFileSync(join(globalRoot, "roam", "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
+  writeFileSync(join(globalRoot, "roam", "config.json"), JSON.stringify({ role: "box", machineId, hubMachineId, coreUnit: "fixture.service" }), { mode: 0o600 });
+  writeFileSync(pi, '#!/bin/sh\nprintf "%s\\n" "$PI_CODING_AGENT_DIR" "$SPIDER_GLOBAL_ROOT" "$SPIDER_ROAM_PI" "$@"\n', { mode: 0o700 });
+  function install(operationId = "fixture-op") {
+    const input = JSON.stringify({ action: "switchover", operationId, machineId, home, agentDir, globalRoot, npmPrefix, pi, cli,
+      maximum: DEFAULT_LIMITS.agentBytes, chunkBytes: DEFAULT_LIMITS.chunkBytes });
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", getProvisionRemoteScript()], {
+      input, encoding: "utf8", timeout: 4_000, env: { ...process.env, HOME: home },
+    });
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toMatchObject({ value: { status: "migration-pending" } });
+  }
+  async function doctor(path: string) {
+    vi.stubEnv("HOME", home); vi.stubEnv("PATH", path);
+    vi.stubEnv("SPIDER_ROAM_PI", pi); // Explicit runtime selection must not hide a bad PATH.
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot);
+    let stdout = "", stderr = "";
+    await main(["roam", "doctor", "--json"], { out: text => { stdout += text; }, err: text => { stderr += text; } });
+    expect(stdout, stderr).not.toBe("");
+    const { value } = JSON.parse(stdout);
+    expect(value.enabled, stdout).toBe(false);
+    return (value.diagnostics as { reason: string; severity: string }[]).filter(row => row.reason.startsWith("pi-launcher-"));
+  }
+  return { home, bin, launcher, pi, agentDir, globalRoot, install, doctor };
+}
+
+it("installs a PATH launcher that supplies configured defaults and keeps explicit values and arguments", async () => {
+  const f = fixture();
+  expect(existsSync(f.bin)).toBe(false);
+  f.install();
+  expect(lstatSync(f.launcher).mode & 0o700).toBe(0o700);
+  const launch = (env: NodeJS.ProcessEnv) => {
+    const call = spawnSync("pi", ["with spaces", "--flag", "single'quote"], { encoding: "utf8", timeout: 2_000, env: { PATH: f.bin, ...env } });
+    expect(call.status, call.stderr).toBe(0);
+    return call.stdout.trimEnd().split("\n");
+  };
+  const args = ["with spaces", "--flag", "single'quote"];
+  expect(launch({})).toEqual([f.agentDir, f.globalRoot, f.pi, ...args]);
+  expect(launch({ PI_CODING_AGENT_DIR: "", SPIDER_GLOBAL_ROOT: "/explicit/global", SPIDER_ROAM_PI: "/explicit/pi" }))
+    .toEqual(["", "/explicit/global", "/explicit/pi", ...args]);
+  expect(await f.doctor(f.bin)).toEqual([]);
+});
+
+it("refreshes the existing managed launcher on upgrade", () => {
+  const f = fixture(); mkdirSync(f.bin, { mode: 0o700 });
+  writeFileSync(f.launcher, `#!/bin/sh\n${marker}\nroot=/old/place\n`, { mode: 0o600 });
+  f.install("upgrade");
+  expect(readFileSync(f.launcher, "utf8")).not.toContain("/old/place");
+  const installed = lstatSync(f.launcher);
+  expect(installed.mode & 0o700).toBe(0o700);
+  f.install("upgrade");
+  expect(lstatSync(f.launcher).ino).toBe(installed.ino);
+});
+
+it.each(["regular file", "symbolic link"])("leaves a user's own launcher in place (%s) and warns", async kind => {
+  const f = fixture(); mkdirSync(f.bin, { mode: 0o700 });
+  const original = "#!/bin/sh\n# My own Pi launcher\nexit 0\n", userPi = join(f.home, "user-pi");
+  if (kind === "symbolic link") {
+    writeFileSync(userPi, original, { mode: 0o700 });
+    symlinkSync(userPi, f.launcher);
+  } else writeFileSync(f.launcher, original, { mode: 0o700 });
+  const before = lstatSync(f.launcher);
+  f.install("keep-custom");
+  expect(lstatSync(f.launcher)).toMatchObject({ ino: before.ino, mode: before.mode });
+  expect(readFileSync(f.launcher, "utf8")).toBe(original);
+  expect(await f.doctor(f.bin)).toEqual([expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^pi-launcher-unmanaged:/) })]);
+});
+
+it("does not publish into a symbolic link used as the bin directory", async () => {
+  const f = fixture(), customBin = join(f.home, "custom-bin");
+  mkdirSync(customBin, { mode: 0o700 }); symlinkSync(customBin, f.bin);
+  f.install();
+  expect(existsSync(join(customBin, "pi"))).toBe(false);
+  expect(await f.doctor(f.bin)).toEqual([
+    expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^pi-launcher-unmanaged:/) }),
+  ]);
+});
+
+it("warns when another executable shadows the managed launcher on PATH", async () => {
+  const f = fixture(); mkdirSync(f.bin, { mode: 0o700 });
+  writeFileSync(f.launcher, `#!/bin/sh\n${marker}\nexit 0\n`, { mode: 0o700 });
+  expect(await f.doctor(`${dirname(f.pi)}:${f.bin}`)).toEqual([
+    expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^pi-launcher-path:/) }),
+  ]);
+});

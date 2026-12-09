@@ -1,11 +1,49 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { FEDERATION_FEATURE, type FederationBridge } from "../protocol.js";
 import { authorizeTestBridge } from "../test-support.js";
 import { IntercomClient, IntercomFederationClient } from "./client.js";
 import { useLinkBroker } from "./roam-link-fixture.js";
 
 const fx = useLinkBroker();
+
+it("delivers to local session IDs unsupported by resident fences without a bridge", async () => {
+  vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
+  const sender = new IntercomClient(), recipient = new IntercomClient();
+  onTestFinished(async () => {
+    try { await Promise.all([sender.disconnect(), recipient.disconnect()]); }
+    finally { vi.unstubAllEnvs(); }
+  });
+  const longId = "a".repeat(300);
+  const registration = { cwd: "/fixture", model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 };
+  await sender.connect(registration, "sender");
+  await recipient.connect(registration, longId);
+  const received = once(recipient, "message");
+  expect(await sender.send(longId, { messageId: "long-local", text: "local message" })).toMatchObject({ delivered: true });
+  expect(await received).toEqual(expect.arrayContaining([expect.objectContaining({ id: "long-local" })]));
+});
+
+it("refuses local delivery when a supported resident fence marker is damaged", async () => {
+  vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
+  const sender = new IntercomClient(), recipient = new IntercomClient();
+  onTestFinished(async () => {
+    try { await Promise.all([sender.disconnect(), recipient.disconnect()]); }
+    finally { vi.unstubAllEnvs(); }
+  });
+  const sessionId = "b".repeat(256);
+  const registration = { cwd: "/fixture", model: "fixture", pid: process.pid, startedAt: 1, lastActivity: 1 };
+  await sender.connect(registration, "sender");
+  await recipient.connect(registration, sessionId);
+  const directory = join(fx.intercomDir, "resident-fences");
+  mkdirSync(directory, { mode: 0o700 });
+  const name = createHash("sha256").update(sessionId).digest("hex") + ".json";
+  writeFileSync(join(directory, name), "damaged", { mode: 0o600 });
+  expect(await sender.send(sessionId, { messageId: "damaged-fence", text: "local message" }))
+    .toMatchObject({ delivered: false, code: "E_FEDERATION_REFUSED", reason: "bridge-unavailable" });
+});
 
 it("delivers between connected residents after the bridge goes away but keeps its move fence", async () => {
   vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);

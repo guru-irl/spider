@@ -14,7 +14,7 @@ import type { RoamConfig } from "@spider/roam/contracts";
 import { parseV0Control } from "@spider/roam/relocate/cli";
 import { readExactHome, sameManagedHome } from "@spider/roam/relocate/home";
 import { localHerdrConnection } from "@spider/roam/relocate/local";
-import { inspectBackgroundScratch, runDefinitelyGone } from "@spider/roam/relocate/local-writers";
+import { inspectBackgroundScratch, runBlocksMove, runWriterFields, type RunWriterRow } from "@spider/roam/relocate/local-writers";
 import { requestV0Services, V0SessionCallError } from "@spider/roam/relocate/service";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
 import { readLocalIdentity } from "@spider/roam/runtime";
@@ -53,14 +53,11 @@ async function checkWork(catalog: Db, root: string, sessionId: SessionId, config
     if (!db) continue;
     try {
       const blockers = listSessionBlockers(db, sessionId);
-      const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map(column => column.name));
-      const birth = columns.has("pid_start_time") ? "pid_start_time" : "NULL AS pid_start_time";
-      const started = columns.has("started_at") ? "started_at" : "NULL AS started_at";
-      const readRun = db.prepare(`SELECT status,pid,${birth},${started} FROM runs WHERE id=? AND session_id=?`);
+      const readRun = db.prepare(`SELECT ${runWriterFields(db)} FROM runs r WHERE r.id=? AND r.session_id=?`);
       if (blockers.some(blocker => {
         if (blocker.kind !== "run") return true;
-        const row = readRun.get(blocker.id, sessionId) as { status: string; pid: number | null; pid_start_time: string | null; started_at: number | null } | undefined;
-        return !row || !["queued", "running", "paused", "waiting"].includes(row.status) || !runDefinitelyGone(row.pid, row.pid_start_time, row.started_at);
+        const row = readRun.get(blocker.id, sessionId) as RunWriterRow | undefined;
+        return !row || !["queued", "running", "paused", "waiting"].includes(row.status) || runBlocksMove(row);
       })) return runningSubagents;
     } finally { db.close(); }
   }

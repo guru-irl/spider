@@ -247,11 +247,12 @@ it.each(["resume", "reload"])("%s reports pending while ownership is loading wit
   const starting = f.emit("session_start", { reason });
   await loading;
   const during = f.gate.inspect().kind;
-  const input = await f.emit("input", { text: "continue" });
+  const input = f.emit("input", { text: "continue" });
   finish(ordinary);
   await starting;
   expect(during).toBe("pending");
-  expect(input).toEqual({ action: "handled" });
+  expect(await input).toBeUndefined();
+  expect(f.messages).toEqual([]);
   expect(f.gate.inspect().kind).toBe("ordinary");
   expect(f.calls.lock).toBe(0);
 }, 5000);
@@ -288,7 +289,7 @@ it.each(["before_agent_start", "turn_start"] as const)("%s reports and aborts af
   expect(f.messages).toContain(f.gate.inspect().blockers[0].detail);
 });
 
-it("reports a startup admission timeout without letting unverified work run", async () => {
+it.each(["input", "before_agent_start"] as const)("%s reports a startup admission timeout", async event => {
   vi.useFakeTimers();
   const f = fixture();
   let finish!: (value: Snapshot) => void, entered!: () => void;
@@ -296,12 +297,13 @@ it("reports a startup admission timeout without letting unverified work run", as
   f.ports.load = () => new Promise(resolve => { finish = resolve; entered(); });
   const starting = f.emit("session_start", { reason: "startup" });
   await loading;
-  const turn = f.emit("before_agent_start");
+  const processing = f.emit(event);
   await vi.advanceTimersByTimeAsync(30_000);
-  await turn;
+  const result = await processing;
   finish(snapshot());
   await starting;
-  expect(f.ctx.abort).toHaveBeenCalledOnce();
+  if (event === "input") expect(result).toEqual({ action: "handled" });
+  else expect(f.ctx.abort).toHaveBeenCalledOnce();
   expect(f.messages.some(message => /admission.*still|still.*admission/i.test(message))).toBe(true);
 });
 
@@ -311,7 +313,7 @@ it("discovery blocks ordinary work until the owning gate is verified", async () 
   f.ports.load = () => new Promise(resolve => { finish = resolve; });
   const starting = f.emit("session_start", { reason: "resume" });
   expect(f.gate.inspect().kind).toBe("pending");
-  expect(await f.emit("input", { text: "continue" })).toEqual({ action: "handled" });
+  expect(await f.emit("tool_call")).toMatchObject({ block: true });
   finish(snapshot());
   await starting;
   expect(f.gate.inspect().kind).toBe("ordinary");
@@ -674,6 +676,21 @@ it('keeps a running session outside participation after a failed late lookup', a
   expect(await f.emit('tool_call')).toBeUndefined();
   expect(f.calls.lock).toBe(0);
 }, 5000);
+
+it.each(["prepare", "activate"] as const)("warns when %s fails during late admission", async stage => {
+  const f = fixture(snapshot({ home: null, states: [], participating: false }));
+  let version = "uncaptured";
+  f.ports.captureVersion = () => version;
+  await f.emit("session_start");
+  f.ports[stage] = async () => { throw new Error("participant-pi-unavailable"); };
+  f.setSnapshot(snapshot({ home: null, states: [{ ...active, epoch: 1 }] }));
+  version = "captured";
+  await f.gate.refreshInitialHome();
+  expect(await f.emit("input", { text: "continue" })).toBeUndefined();
+  expect(f.warnings).toEqual([expect.stringContaining("participant-pi-unavailable")]);
+  expect(f.gate.inspect()).toMatchObject({ kind: "ordinary", setupFailure: { causeCode: "participant-pi-unavailable" }, blockers: [{ detail: f.warnings[0] }] });
+  await expect(f.gate.freeze("move-1", 1)).rejects.toThrow();
+});
 
 it('late-capture refresh never admits an ordinary subagent child', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '1');

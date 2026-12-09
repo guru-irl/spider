@@ -723,18 +723,26 @@ describe("automatic reload", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(harness.reload).toHaveBeenCalledOnce();
     expect(harness.notify).toHaveBeenCalledWith(expect.stringMatching(/bash.*30 minutes/i), "warning");
+    expect(harness.registration.activity.bashRunning(harness.context)).toBe(true);
+    await harness.commands.get("spider-reload")!.handler("", harness.context);
+    expect(harness.reload).toHaveBeenCalledTimes(2);
+    expect(harness.notify).toHaveBeenCalledWith(expect.stringMatching(/bash.*running/i), "warning");
   });
 
-  it("keeps moves fenced after reload releases an unresolved bash", async () => {
-    await harness.emit("session_start", { type: "session_start", reason: "startup" });
-    await harness.emit("user_bash", { command: "sleep 100", excludeFromContext: false });
-    await harness.emit("input", { type: "input", source: "interactive", text: "continue" });
+  it("keeps moves fenced through a same-session reload until the shell result arrives", async () => {
+    const old = harness;
+    await old.emit("session_start", { reason: "startup" });
+    await old.emit("user_bash", { command: "sleep 100", excludeFromContext: false });
+    await old.emit("session_shutdown", { reason: "reload" });
+    harness = fixtureHarness(directory);
+    Object.assign(harness.context, { sessionManager: old.context.sessionManager });
+    await harness.emit("session_start", { reason: "reload" });
     expect(harness.registration.activity.bashRunning(harness.context)).toBe(true);
-    harness.finishBash("sleep 100");
+    old.finishBash("sleep 100");
     expect(harness.registration.activity.bashRunning(harness.context)).toBe(false);
   });
 
-  it.each(["input", "agent_start"] as const)("releases a missing bash result on the next %s", async event => {
+  it.each(["input", "agent_start"] as const)("still waits for a bash result after %s", async event => {
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
     await harness.emit("user_bash", { command: "sleep 100", excludeFromContext: false });
     installReadyBuild(harness.file, updated);
@@ -742,8 +750,8 @@ describe("automatic reload", () => {
     expect(harness.reload).not.toHaveBeenCalled();
     await harness.emit(event, event === "input" ? { type: "input", source: "interactive", text: "continue" } : { type: "agent_start" });
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(harness.reload).toHaveBeenCalledOnce();
-    expect(harness.notify).toHaveBeenCalledWith(expect.stringMatching(/bash.*new turn/i), "warning");
+    expect(harness.reload).not.toHaveBeenCalled();
+    expect(harness.notify).not.toHaveBeenCalledWith(expect.stringMatching(/bash.*new turn/i), "warning");
   });
 
   it.each([false, true])("waits for a matching new user bash result, excluded=%s", async excluded => {

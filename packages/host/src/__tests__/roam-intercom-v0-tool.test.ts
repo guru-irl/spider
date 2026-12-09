@@ -573,7 +573,7 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   }
 });
 
-it("a real extension activation failure releases the lock and leaves a homeless session usable", async () => {
+it("a real extension activation failure retains ownership until shutdown and leaves a homeless session usable", async ({ onTestFinished }) => {
   const admissionModule = await import("../roam/admission.js");
   const activationModule = await import("../roam/move-activation.js");
   const { default: spiderExtension } = await import("../extension.js");
@@ -594,11 +594,14 @@ it("a real extension activation failure releases the lock and leaves a homeless 
     const host = createHostSessionFixture({ cwd: root, sessionId: "homeless", sessionFile: join(root, "session.jsonl") });
     spiderExtension(host.pi as never, hostUnitPorts);
     const start = host.hooks.get("session_start")![0], input = host.hooks.get("input")![0];
+    const shutdown = async () => { for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx); };
+    onTestFinished(shutdown);
     await start({ reason: "startup" }, host.ctx);
-    expect(activation).toHaveBeenCalledOnce(); expect(releases).toEqual(["released"]);
+    expect(activation).toHaveBeenCalledOnce(); expect(releases).toEqual([]);
     expect(await input({ text: "continue" }, host.ctx)).toBeUndefined();
     expect(warnings).toHaveLength(1); expect(warnings[0]).toMatch(/move setup failed/i);
-    await start({ reason: "reload" }, host.ctx); expect(warnings).toHaveLength(1);
+    await shutdown();
+    expect(releases).toEqual(["released"]);
   } finally { paths.globalRoot = previous; vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); }
 });
 

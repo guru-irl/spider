@@ -77,8 +77,6 @@ it("keeps acknowledged intake closed across a broker restart and bridge disconne
   await fx.stop();
   await disconnected;
   await fx.start();
-  await bridge.connect(registration, survivingBridge);
-  await bridge.close();
   for (const [client, sessionId] of [[sender, "sender"], [recipient, "recipient"]] as const) {
     await client.connect({ address: { sessionId, scopeId: null }, cwd: "/fixture", model: "fixture", pid: process.pid,
       startedAt: 1, lastActivity: 1, activationEpoch: `${sessionId}-activation` }, sessionId);
@@ -88,10 +86,49 @@ it("keeps acknowledged intake closed across a broker restart and bridge disconne
     .toMatchObject({ delivered: false, code: "E_INTERCOM_FROZEN" });
 
   await bridge.connect(registration, survivingBridge);
+  expect(await bridge.intake("check", fence)).toBeNull();
+  expect(await bridge.intake("open", fence)).toBeNull();
+  expect(await bridge.intake("close", { ...fence, generation: "stale" })).toBeNull();
+  expect(await bridge.intake("close", fence)).toBe(fence.generation);
   expect(await bridge.intake("check", fence)).toBe(fence.generation);
   expect(await bridge.intake("open", fence)).toBe(fence.generation);
   await bridge.close();
   const received = once(recipient, "message");
   expect(await sender.send("recipient", { messageId: "after-open", text: "local message" })).toMatchObject({ delivered: true });
   expect(await received).toEqual(expect.arrayContaining([expect.objectContaining({ id: "after-open" })]));
+});
+
+it("delivers local mail without a POSIX uid and still enforces live move fences", async () => {
+  vi.stubEnv("PI_CODING_AGENT_DIR", fx.agentDir);
+  // Keep the real local socket, but start the broker without the uid API that Windows lacks.
+  vi.stubEnv("NODE_OPTIONS", `${process.env.NODE_OPTIONS ?? ""} --import=data:text/javascript,delete%20process.getuid`.trim());
+  const bridge = new IntercomFederationClient();
+  const sender = new IntercomClient(), recipient = new IntercomClient(), homed = new IntercomClient();
+  onTestFinished(async () => {
+    try { await Promise.all([bridge.close(), sender.disconnect(), recipient.disconnect(), homed.disconnect()]); }
+    finally { vi.unstubAllEnvs(); }
+  });
+  await fx.stop();
+  await fx.start();
+  for (const [client, sessionId, homeEpoch] of [[sender, "sender", undefined], [recipient, "recipient", undefined], [homed, "homed", 1]] as const) {
+    await client.connect({ address: { sessionId, scopeId: null }, cwd: "/fixture", model: "fixture", pid: process.pid,
+      startedAt: 1, lastActivity: 1, activationEpoch: `${sessionId}-activation`, homeEpoch }, sessionId);
+  }
+
+  const received = once(recipient, "message");
+  expect(await sender.send("recipient", { messageId: "no-uid-local", text: "local message" })).toMatchObject({ delivered: true });
+  expect(await received).toEqual(expect.arrayContaining([expect.objectContaining({ id: "no-uid-local" })]));
+  expect(await sender.send("homed", { messageId: "no-uid-homed", text: "local message" }))
+    .toMatchObject({ delivered: false, code: "E_FEDERATION_REFUSED", reason: "bridge-unavailable" });
+
+  await bridge.connect({ feature: FEDERATION_FEATURE, agentDir: fx.agentDir,
+    credential: authorizeTestBridge(fx.agentDir, "machine-fixture"), machineId: "machine-fixture", machineAlias: "local.invalid", moveFences: true }, {
+    async dispatch() { throw new Error("Expected direct local delivery after disconnect"); }, receipt() {}, control() {},
+    async intake(_action, fence) { return fence.generation; },
+  });
+  expect(await bridge.intake("close", { address: { sessionId: "recipient", scopeId: null }, moveId: "fixture-move", expectedEpoch: 1,
+    generation: "no-uid-generation" })).toBe("no-uid-generation");
+  await bridge.close();
+  expect(await sender.send("recipient", { messageId: "no-uid-frozen", text: "local message" }))
+    .toMatchObject({ delivered: false, code: "E_INTERCOM_FROZEN" });
 });

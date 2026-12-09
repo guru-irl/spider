@@ -85,18 +85,20 @@ it("one new box and one old box negotiate independently", async () => {
 });
 
 it("keeps healthy links up with one unreachable box and an unknown core", async () => {
-  const f = fixture([a, b, c]);
+  const d = peer("delta"), f = fixture([a, b, c, d]);
   const pin = f.linkPorts.pin;
   f.linkPorts.pin = async (peer, signal) => {
+    if (peer.machineId === b.machineId) throw new Error("unknown core");
     if (peer.machineId === c.machineId) throw new Error("offline");
     return pin(peer, signal);
   };
   f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }, { id: "core-gamma" }, { id: "unaccounted-core" }] });
-  f.inventory.set(b.machineId, { machines: [{ id: "core-gamma" }, { id: "unaccounted-core" }] });
+  f.inventory.set(d.machineId, { machines: [{ id: "core-gamma" }, { id: "unaccounted-core" }] });
   try {
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).not.toBeNull();
-    expect(f.service.currentLink(b.machineId)).not.toBeNull();
+    expect(f.service.currentLink(d.machineId)).not.toBeNull();
+    expect(f.service.currentLink(b.machineId)).toBeNull();
     expect(f.service.currentLink(c.machineId)).toBeNull();
     expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, state: "up", topologyRefusal: null }));
   } finally { await f.service.stop(); }
@@ -128,11 +130,17 @@ it("remembers a neighbour's hub route while the neighbour is unreachable, then c
     expect(f.service.currentLink(a.machineId)).toBeNull();
     expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, topologyRefusal: "box-route-to-hub" }));
     expect(f.service.currentLink(c.machineId)).not.toBeNull();
+    f.inventory.set(b.machineId, { machines: [{ name: "unknown" }] });
+    await vi.advanceTimersByTimeAsync(5000);
+    await f.service.refresh();
+    expect(f.observations.filter(row => (row as { id: string }).id === a.machineId).at(-1))
+      .toMatchObject({ topologyRefusal: "box-route-to-hub" });
     offline = true;
     await vi.advanceTimersByTimeAsync(5000);
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).toBeNull();
-    expect(f.observations.filter((row: any) => row.id === a.machineId).at(-1)).toMatchObject({ topologyRefusal: "box-route-to-hub" });
+    expect(f.observations.filter(row => (row as { id: string }).id === a.machineId).at(-1))
+      .toMatchObject({ topologyRefusal: "box-route-to-hub" });
     await vi.advanceTimersByTimeAsync(5000);
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).toBeNull();

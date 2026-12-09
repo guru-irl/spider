@@ -100,7 +100,7 @@ export async function exportStoreBatch(db: Db, request: ExportRequest, policy: E
     }
     syncStagingDirectory(dirname(file));
     keep = true;
-    return { header: raw.header, file, ...encoded.wire, bulk: encoded.bulk };
+    return { header: raw.header, file, ...encoded.wire, bulk: encoded.bulk, ...(raw.memoryReplay && { memoryReplay: true }) };
   } finally {
     try { unlinkSync(raw.file); }
     finally { if (owned && !keep) unlinkSync(file); }

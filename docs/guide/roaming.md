@@ -112,7 +112,11 @@ The hash file contains one lowercase SHA-256 digest and a newline. After every p
 
 ## Move a session off a box
 
-Run `spider roam relocate <session> mac` from the hub to return to the original folder. Changes made to files on the box stay there. Repo memory accepted on the box syncs back as active. Memory still pending review stays pending.
+Run `spider roam relocate <session> mac` from the hub to return to the original folder. Changes made to files on the box stay there.
+
+The hub trusts enrolled boxes to accept global and repo memory. Accepted memory syncs as active without a second review on the hub. Memory still pending review stays pending.
+
+Upgrade boxes before the hub where possible. If a box upgrades later, it can still send memory to the hub. The hub holds outbound batches that contain repairs until the receiving box upgrades. After the hub repairs a row, another upgraded box may receive the repair on the next sync round.
 
 A departure does not need an approved arrival policy and does not wait for the install lock. Roam still verifies the saved folder and transcript and requires at least 2 GiB free on the filesystem that holds the box's roaming root. Moves onto the box still use its arrival policy, including blocked times, the free-space floor, and the install lock.
 

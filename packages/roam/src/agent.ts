@@ -711,7 +711,8 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
         .get(request.sourceMachine, request.stream) as { last_seq: number } | undefined;
       if (row && (!Number.isSafeInteger(row.last_seq) || row.last_seq < 0)) throw new Error("Invalid stored cursor");
       const cap = bulkStagingCap(ports.config.limits);
-      value = { lastSeq: row?.last_seq ?? 0, ...(cap > 0 && { bulkStoreV1: cap }) };
+      value = { lastSeq: row?.last_seq ?? 0, ...(cap > 0 && { bulkStoreV1: cap }),
+        ...(ports.config.role === "box" && storeScope(request.key) !== "worktree" && { memoryReplayV1: true }) };
     } else {
       const row = receiptRow(openStore(ports, request.key).db, request.sourceMachine, request.batchId);
       if (!row) return outcome(3, "Receipt is pending", id);

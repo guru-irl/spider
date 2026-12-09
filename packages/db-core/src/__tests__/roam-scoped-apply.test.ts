@@ -374,6 +374,7 @@ it("repairs a stored staged envelope when the box resends the original in normal
   expect(ledgerIds(root.db)).toEqual(["put-replayed", "memory-replay-v1:put-replayed"]);
   expect(applyBatch(root.db, incoming, options)).toMatchObject({ through: receipt.through, sha256: receipt.sha256 });
   expect(ledgerIds(root.db)).toEqual(["put-replayed", "memory-replay-v1:put-replayed"]);
+  expect((await memoryExport(root, 1)).memoryReplay).toBe(true);
 });
 
 it("proves a repaired staged envelope in a session move without advancing normal sync", async () => {

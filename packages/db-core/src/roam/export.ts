@@ -9,7 +9,7 @@ import { assertBatchHeader, assertRecordChange, HARD_BATCH_BYTES, isRoamUuid, pr
 import { HARD_BULK_BYTES, HARD_BULK_ROWS, HARD_BULK_APPLY_ROWS } from "./bulk-codec";
 import { sessionRowsActive } from "./layout";
 import { readLocal, writeLocal } from "./local-state";
-import { MEMORY_REPLAY_PREFIX } from "./memory-replay";
+import { isMemoryReplay, MEMORY_REPLAY_PREFIX } from "./memory-replay";
 import { peerRowSkip } from "./row-authority";
 import { encodeScopedFrame, ScopedBoundsError, scopedByteLimit, scopedRowLimit } from "./scoped-codec";
 import {
@@ -65,12 +65,18 @@ function headAtCursor(db: Db, after: number): number {
 /** Re-publish the box's current winners already past the hub's cursor. The
  * alias adds a delivery position, not a new clock or a new logical edit. */
 export function enqueueMemoryReplay(db: Db, after: number): void {
-  db.raw.transaction(() => {
-    const meta = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1").get() as Meta;
+  const metadata = db.prepare("SELECT machine_id, stream_id, store_key, roamable, problem FROM roam_meta WHERE id = 1");
+  const readMeta = () => {
+    const meta = metadata.get() as Meta;
     if (!meta.store_key || meta.roamable !== 1 || meta.problem !== null) throw new Error("Roaming store is not ready for export");
     const scope = storeScope(meta.store_key);
     if (scope === "worktree") throw new Error("Memory replay requires a memory store");
-    const marker = "memory-replay-v1";
+    return { meta, scope };
+  };
+  const marker = "memory-replay-v1";
+  if (readLocal(db, marker, readMeta().meta.stream_id) === true) return;
+  db.raw.transaction(() => {
+    const { meta, scope } = readMeta();
     if (readLocal(db, marker, meta.stream_id) === true) return;
     headAtCursor(db, after);
     if (after > 0) db.prepare(`INSERT INTO roam_changes
@@ -80,8 +86,9 @@ export function enqueueMemoryReplay(db: Db, after: number): void {
         c.writer_session, c.writer_epoch, c.schema_version, c.body_json, c.wire_json
       FROM roam_versions v JOIN roam_changes c ON c.change_id = v.change_id
       WHERE v.entity = ? AND c.origin_machine = ? AND c.seq <= ? AND substr(c.change_id, 1, ?) <> ?
+        AND NOT EXISTS (SELECT 1 FROM roam_changes r WHERE r.change_id = ? || c.change_id)
       ORDER BY c.seq`).run(MEMORY_REPLAY_PREFIX, scope === "global" ? "global_memory" : "memory",
-        meta.machine_id, after, MEMORY_REPLAY_PREFIX.length, MEMORY_REPLAY_PREFIX);
+        meta.machine_id, after, MEMORY_REPLAY_PREFIX.length, MEMORY_REPLAY_PREFIX, MEMORY_REPLAY_PREFIX);
     writeLocal(db, marker, meta.stream_id, true);
   }).immediate();
 }
@@ -134,6 +141,7 @@ export async function exportBatch(
     const records: Buffer[] = [];
     const caches = new Map<number, string>();
     let recordBytes = 0;
+    let memoryReplay = false;
     let last = request.after;
     const rows = changeRows(db, sender.storeKey, "seq > ?").iterate(request.after) as IterableIterator<ChangeRow>;
     for (const row of rows) {
@@ -144,18 +152,20 @@ export async function exportBatch(
       if (cache !== null) caches.set(row.seq, cache);
       if (records.length > 0 && (size > target || size > HARD_BATCH_BYTES)) break;
       records.push(line);
+      memoryReplay ||= isMemoryReplay(row.entity, row.change_id);
       recordBytes += line.length;
       header = next;
       last = row.seq;
       if (size >= target) break;
     }
     flushWireCache(db, caches);
-    return { header, bytes: Buffer.concat([encodedHeader(header), ...records]) };
+    return { header, memoryReplay, bytes: Buffer.concat([encodedHeader(header), ...records]) };
   }).immediate();
   const directory = join(dirname(resolve(db.raw.name)), ".roam-batches");
   privateBatchDirectory(directory);
   const file = writePrivateBatch(directory, snapshot.bytes);
-  return { file, byteLength: snapshot.bytes.length, sha256: createHash("sha256").update(snapshot.bytes).digest("hex"), header: snapshot.header };
+  return { file, byteLength: snapshot.bytes.length, sha256: createHash("sha256").update(snapshot.bytes).digest("hex"),
+    header: snapshot.header, ...(snapshot.memoryReplay && { memoryReplay: true }) };
 }
 
 /** Spool one coherent prefix without building the whole raw backlog in memory. */
@@ -173,10 +183,10 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
     return { sender, header, end, headerBytes: encodedHeader({ ...header, through: end, count: end - header.after }).length };
   }).deferred();
   const statement = changeRows(db, sender.storeKey, "seq > ? AND seq <= ?");
-  let through = header.after, recordBytes = 0;
+  let through = header.after, recordBytes = 0, memoryReplay = false;
   const step = db.raw.transaction(() => {
     const lines: Buffer[] = [], caches = new Map<number, string>();
-    let last = through, bytes = 0, capped = false;
+    let last = through, bytes = 0, capped = false, includesReplay = false;
     for (const row of statement.iterate(through, end) as IterableIterator<ChangeRow>) {
       if (!Number.isSafeInteger(row.seq) || row.seq !== last + 1) throw new Error("Roaming change sequence has a gap");
       const { line, cache } = encodedChange(row, header, sender, policy, request.relayRefs);
@@ -184,18 +194,20 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
       if (lines.length && bytes + line.length > HARD_BATCH_BYTES) break;
       if (cache !== null) caches.set(row.seq, cache);
       lines.push(line); bytes += line.length; last = row.seq;
+      includesReplay ||= isMemoryReplay(row.entity, row.change_id);
       if (lines.length >= HARD_BULK_APPLY_ROWS) break;
     }
     if (!lines.length && !capped) throw new Error("Roaming change sequence has a gap");
     flushWireCache(db, caches);
-    return { lines, bytes, last, capped };
+    return { lines, bytes, last, capped, includesReplay };
   });
   const buffered: Buffer[] = [];
   const bufferLimit = Math.min(cutoffBytes, HARD_BATCH_BYTES);
   let file: string | undefined, fd: number | undefined, keep = false;
   try {
     while (through < end) {
-      const { lines, bytes, last, capped } = step.immediate();
+      const { lines, bytes, last, capped, includesReplay } = step.immediate();
+      memoryReplay ||= includesReplay;
       through = last;
       recordBytes += bytes;
       if ((through === end || capped) && recordBytes <= cutoffBytes) return null;
@@ -224,7 +236,7 @@ export async function exportBulkRows(db: Db, request: ExportPosition & { cutoffB
     first[headerBytes - 1] = 10;
     if (writeSync(fd, first, 0, first.length, 0) !== first.length) throw new Error("Incomplete roaming bulk header write");
     keep = true;
-    return { header: final, file, byteLength: headerBytes + recordBytes };
+    return { header: final, file, byteLength: headerBytes + recordBytes, ...(memoryReplay && { memoryReplay: true }) };
   } finally {
     try { if (fd !== undefined) closeSync(fd); }
     finally { if (!keep && file) unlinkSync(file); }

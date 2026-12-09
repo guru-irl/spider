@@ -14,7 +14,7 @@ import { HARD_BULK_APPLY_ROWS, HARD_BULK_BYTES, HARD_BULK_ROWS, InvalidBulkPaylo
 import { DESCRIPTORS } from "./descriptors";
 import { assertClockWithinSkew, compareHlc, FutureRoamingClockError, observeHlc } from "./hlc";
 import { localEntries, readLocal, writeLocal } from "./local-state";
-import { MEMORY_REPLAY_PREFIX, sameMemoryVersion } from "./memory-replay";
+import { isMemoryReplay, MEMORY_REPLAY_PREFIX, sameMemoryVersion } from "./memory-replay";
 import { hubMayPublishHome, isMemoryEntity, peerMayRecordOriginConflict, peerMayWrite, peerRowSkip } from "./row-authority";
 import type { ApplyReceipt, BatchArtifact, BatchHeader, BatchRecord, Change, Descriptor, Entity, Hlc, JsonObject, MachineId, RecordChange, ReplicaEffects, ReplicaWriter, ReplicationHome, StoreKey, ValidatedBatch } from "./types";
 
@@ -411,6 +411,10 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
       if (match === "different") throw new Error(`Equal roaming clocks conflict for ${change.entity}/${change.rowKey}`);
       repair = match === "stored-staged";
     }
+    // Normal pulls can receipt a redundant alias without republishing it.
+    // Scoped receipts instead prove each received envelope on read-back.
+    if (mode.kind === "normal" && meta.machine_id === options.hubMachine &&
+        isMemoryReplay(change.entity, change.changeId) && comparison <= 0 && !repair) continue;
     if (change.entity === "session_homes" && old && comparison < 0) {
       const existing = baseRow(db, DESCRIPTORS.session_homes, change.rowKey);
       if (existing && (change.body!.epoch as number) > (existing.body.epoch as number)) {

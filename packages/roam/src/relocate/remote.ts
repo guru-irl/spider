@@ -308,7 +308,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
         switch (r.kind) {
           case "authorize": {
             const links = await authorizeContextDestination(r.plan, options);
-            return wrap({ ok: true, value: { links, ...(r.cuts && { startupPins: readStartupPins(r.plan, r.cuts, options) }) } });
+            return wrap({ ok: true, value: { links, ...(r.cuts && { startupPins: readStartupPins(r.plan, r.cuts, options), memoryReplayV1: true }) } });
           }
           case "stop":return wrap(await stopContextSource(r.plan, options, undefined, stopTime));
           case "capture": {

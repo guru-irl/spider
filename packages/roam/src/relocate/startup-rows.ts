@@ -5,6 +5,7 @@ import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { applyScopedExchange } from "@spider/db-core/roam/apply";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { ensureScopedStartupIndex, exportScopedExchange } from "@spider/db-core/roam/export";
+import { isMemoryReplay } from "@spider/db-core/roam/memory-replay";
 import { SCOPED_PAGE_BYTES, SCOPED_PAGED_MAX_BYTES, ScopedBoundsError, scopedByteLimit, scopedRowLimit, validateScopedFrame } from "@spider/db-core/roam/scoped-codec";
 import { canonicalScopedJson, readScopedCursor, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
 import type { ScopedFrame, ScopedIntent, ScopedPresentReceiver } from "@spider/db-core/roam/scoped-types";
@@ -15,6 +16,7 @@ import { hash, openStaging, readPrivate, validateManifest } from "../staging";
 import { createStorePort, replicationHome } from "../stores";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, contextStoreLinks, wireContextPlan, withLocalMovePlacement } from "./context-placement";
 import { fields, isStartupDigest, json, parseStoreCuts, startupCaptureDigest, transcriptReadyAction } from "./journal";
+import { MoveRefusal } from "./logical-path";
 import { verifyScopedStoreReceipt } from "./scoped-transfer";
 import type { ContextCapturedSession, ContextRelocatePlan, PlacementV1, RelocateAdapterOptions, StartupRowsProof } from "./types";
 
@@ -129,7 +131,8 @@ function outgoing(plan: ContextRelocatePlan, options: RelocateAdapterOptions) {
 }
 
 export function prepareStartupRows(plan: ContextRelocatePlan, captured: ContextCapturedSession, cuts: readonly StoreCut[],
-  links: Links, observedPins: unknown, options: RelocateAdapterOptions): { frames: FramePair<WireFrame>; proof: StartupRowsProof } | null {
+  links: Links, observedPins: unknown, options: RelocateAdapterOptions,
+  memoryReplay: boolean): { frames: FramePair<WireFrame>; proof: StartupRowsProof } | null {
   if (!plan.startupRows || plan.source.machineId !== options.config.hubMachineId || !isDeepStrictEqual(cuts, captured.sourceCuts))
     throw new Error("Startup rows do not match the frozen source cuts");
   assertContextMoving(plan, options);
@@ -157,6 +160,8 @@ export function prepareStartupRows(plan: ContextRelocatePlan, captured: ContextC
     });
     if (saved && saved.capture !== capture) throw new Error("Saved startup capture changed");
     const { exchanges, proof, frames } = verifyFrames(plan, cuts, capture, offered, links);
+    if (!memoryReplay && exchanges.some(exchange => exchange.records.some(row => isMemoryReplay(row.entity, row.changeId))))
+      throw new MoveRefusal("destination-upgrade-required", "Update the destination box to receive memory repairs.");
     for (const [i, exchange] of exchanges.entries()) {
       const { cursor, startup } = exchange.header.intent;
       const { instance } = readScopedStoreIdentity(stores.openStore(source[i].key).db);

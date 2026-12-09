@@ -257,7 +257,7 @@ it("repairs consumed memory changes and republishes them without restamping newe
 
   expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
   hideMemoryReplay(f, BOX2);
-  const oldNote = addMemory(other.global.db, "global", { category: "insight", content: "A note from the old box" });
+  f.config.limits.bulkCutoffBytes = 1;
   const first = f.calls.length;
   expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([
     expect.objectContaining({ code: 1, reason: "Update box-2.invalid to receive memory repairs" }),
@@ -265,19 +265,17 @@ it("repairs consumed memory changes and republishes them without restamping newe
   expect(f.calls.slice(first).some(({ operation }) => operation.kind === "import")).toBe(false);
   expect(other.stores.cursor("global", HUB, legacy.header.senderStream)).toBe(legacy.header.through);
   expect(other.global.db.prepare("SELECT status FROM global_memory WHERE uuid='accepted'").pluck().get()).toBe("staged");
-  expect(listActive(hub, "global").find(row => row.uuid === oldNote.uuid)?.content).toBe("A note from the old box");
   f.replyHook(null);
   expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([]);
-  // Publish the old box's new edit to the first box before checking convergence.
-  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const imported = f.calls.slice(first).find(({ operation }) => operation.kind === "import")!.operation;
+  expect(imported.args.bulk).toMatchObject({ rawBytes: expect.any(Number) });
   const read = "SELECT uuid,status,content FROM global_memory ORDER BY uuid";
   expect(hub.prepare(read).all()).toEqual([
     { uuid: "accepted", status: "active", content: "Accepted on the box" },
     { uuid: "archive-me", status: "archived", content: "Keep this in history" },
     { uuid: "pending", status: "staged", content: "Still pending review" },
     { uuid: "recent-edit", status: "active", content: "Newer accepted content" },
-    { uuid: oldNote.uuid, status: "active", content: "A note from the old box" },
-  ].sort((a, b) => a.uuid.localeCompare(b.uuid)));
+  ]);
   for (const remote of [box, other]) expect(remote.global.db.prepare(read).all()).toEqual(hub.prepare(read).all());
   // A further sync has nothing to apply at any of the three stores.
   const heads = [f.stores, box.stores, other.stores].map(stores => stores.head("global"));

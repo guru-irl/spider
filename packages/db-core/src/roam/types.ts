@@ -29,7 +29,11 @@ export interface BatchHeader {
   protocol: 1; schema: 14; batchId: string; senderMachine: MachineId; senderStream: string;
   storeKey: StoreKey; after: number; through: number; count: number;
 }
-export interface BatchArtifact { file: string; byteLength: number; sha256: string; header: BatchHeader }
+export interface BatchArtifact {
+  file: string; byteLength: number; sha256: string; header: BatchHeader;
+  /** Local export metadata, not part of the wire header. */
+  memoryReplay?: true;
+}
 declare const validatedBatchBrand: unique symbol;
 export type ValidatedBatch = BatchArtifact & { readonly [validatedBatchBrand]: true };
 /** `applyMs` is unavailable when replaying a persisted digest receipt. */

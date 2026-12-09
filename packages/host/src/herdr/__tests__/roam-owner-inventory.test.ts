@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
-import { assessSessionLiveness, createSessionLeases } from '@spider/herdr/sessions/lease';
+import { assessSessionLiveness, createSessionLeases, inventorySnapshot } from '@spider/herdr/sessions/lease';
 import { createBothLocks } from '@spider/roam/session-control';
 import { withProcessLock } from '@spider/herdr/sessions/registry';
 import { processStartTime } from '../../../../subagents/src/process-identity';
@@ -43,11 +43,13 @@ it('a different runtime registration for the target file still blocks dormant co
   expect(await assessSessionLiveness(f.file, createProcessInventory(f.local, false, [f.other]))).toMatchObject({ kind: 'live', pids: [process.pid] });
 });
 
-it('a reused PID in a different runtime remains an unidentified live process', async () => {
+it('a reused PID in a different runtime is reported but does not claim a session', async () => {
   const f = await fixture();
   await f.presence.remove(f.identity);
   await f.presence.record({ ...f.identity, startIdentity: 'old-start', sessionId: 'other-session' as SessionId, sessionFile: f.unrelated, sessionName: null, kind: 'top-level', hcAddress: null });
-  expect(await assessSessionLiveness(f.file, createProcessInventory(f.local, false, [f.other]))).toMatchObject({ kind: 'uncertain', pids: [process.pid] });
+  const inventory = createProcessInventory(f.local, false, [f.other]);
+  expect(await assessSessionLiveness(f.file, inventory)).toEqual({ kind: 'free' });
+  expect((await inventorySnapshot(inventory)).unknownPids).toContain(process.pid);
   expect(await f.presence.list()).toHaveLength(1);
 });
 

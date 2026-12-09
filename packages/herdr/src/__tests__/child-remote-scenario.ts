@@ -144,7 +144,7 @@ export async function scenario(mode: 'fake' | 'hc', legacyChildPolicy = false, l
     if (mode === 'fake') {
       const allCalls = (await h.calls()).slice(setupCallCount).filter(call => call.argv[0] === 'run' && call.argv.includes('--on'));
       const viewCalls = allCalls.filter(call => call.argv.includes('--console')); expect(viewCalls).toHaveLength(1);
-      const calls = allCalls.filter(call => call !== viewCalls[0]);
+      const calls = allCalls.filter(call => call !== viewCalls[0] && !call.argv.includes('spider.kind=setup-probe'));
       const labels = calls.map(call => Object.fromEntries(call.argv.flatMap((arg, index) => arg === '--label' ? [call.argv[index + 1]!.split('=', 2)] : [])));
       expect(labels.map(label => [label['spider.kind'], label['spider.job'] ?? null])).toEqual([
         ['exec', foreground.result.details.remote.jobId], ['exec', background.result.details.remote.jobId],

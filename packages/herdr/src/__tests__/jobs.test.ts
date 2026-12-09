@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { REMOTE_RELEASE_WINDOW_MS } from '../contracts.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { access, mkdir, readFile, symlink, unlink, writeFile, stat } from 'node:fs/promises';
 import { createJobStore } from '../jobs/store.js';
@@ -46,7 +47,7 @@ async function fixture() {
   const options: JobMonitorOptions & { panes: NonNullable<JobMonitorOptions['panes']> } = {
     hc, app: { tabTerminals: async () => [], ownerPlacement: async () => ({ space: 's1', tab: 'tb1', pane: 'p1' } as never), awaitPane: async () => 'p2' as never, command: async () => ({}) },
     panes: { reserve: async () => ({ id: 'slot' }), observe: async () => ({ viewer: 'observer' as TerminalAddress, release: async () => { releases.push('observer'); } }), abandon: async () => {} },
-    outputCollector: { prepare: async (p, job) => { currentJob = job.id; return { program: p, nonce: 'private-nonce', releaseDeadlineAt: now + 10000 }; }, collect: async () => { if (collectFailure) throw new Error('chunk unavailable'); return outcome; } },
+    outputCollector: { prepare: async (p, job) => { currentJob = job.id; return { program: p, nonce: 'private-nonce', releaseDeadlineAt: now + REMOTE_RELEASE_WINDOW_MS }; }, collect: async () => { if (collectFailure) throw new Error('chunk unavailable'); return outcome; } },
     journalRoot: f.root, observedJobMessages: async () => [...observed], notifier: async notice => { notices.push(notice); if (submitFailure) throw new Error('submission uncertain'); }, clock: () => now,
   };
   const monitor = () => { const m = createJobMonitor(options); cleanups.push(async () => { await m.dispose(); }); return m; };
@@ -159,8 +160,8 @@ describe('in-process jobs', () => {
     const writes: string[] = []; h.options.hc.fileWrite = async (_on, path) => { writes.push(path); };
     const jobs = h.monitor(), launching = jobs.start(program, h.owner, 'remote.invalid' as never, {});
     void launching.catch(() => {});
-    // Cross the runtime's ten-second deadline only after the confirmation loop begins.
-    await began; h.setNow(11000);
+    // Cross the release deadline only after the confirmation loop begins.
+    await began; h.setNow(1000 + REMOTE_RELEASE_WINDOW_MS);
     const error = await launching.catch(error => error);
     expect(error).toMatchObject({ code: 'release-timeout' });
     expect(String(error)).toMatch(/payload did not start.*not retried automatically.*terminal identity did not match/i);

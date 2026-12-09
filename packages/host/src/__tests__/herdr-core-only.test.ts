@@ -24,6 +24,7 @@ import { createProductionHerdrCliPorts } from '../herdr/ports.js';
 import { configFixtureCwd } from './herdr-config-fixture.js';
 import { runHerdrCli } from '@spider/herdr/setup/cli';
 import { HerdrError } from '@spider/herdr/client/parse';
+import { withRuntimeLocationProbe } from '../../../herdr/src/__tests__/runtime-location-fixture.js';
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -82,7 +83,7 @@ async function fixture(child = false) {
     fileWrite: async (on, path, bytes) => { if (on !== machine.name) throw new Error('Fixture refuses unconfigured writes'); remoteFiles.set(path, Buffer.from(bytes)); },
     onMachineAvailable: () => () => {}, dispose() {},
   };
-  vi.spyOn(hcModule, 'createHcClient').mockImplementation(() => client);
+  vi.spyOn(hcModule, 'createHcClient').mockReturnValue(withRuntimeLocationProbe(client));
   vi.spyOn(hostPorts, 'coreStartedAt').mockResolvedValue(1234);
   for (const [name, value] of Object.entries(hc.localEnv)) if (value !== undefined && /^(HC_|XDG_|HERDR_)/.test(name)) vi.stubEnv(name, value);
   vi.stubEnv('SPIDER_GLOBAL_ROOT', globalRoot); vi.stubEnv('PI_CODING_AGENT_DIR', agentDirectory);

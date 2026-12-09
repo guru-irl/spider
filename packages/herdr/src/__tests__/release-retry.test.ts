@@ -4,13 +4,13 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createJobStore, parseJobJournal } from '../jobs/store.js';
 import { jobPruneCandidates } from '../jobs/prune.js';
-import type { TerminalAddress, TerminalSummary } from '../contracts.js';
+import { REMOTE_RELEASE_WINDOW_MS, type TerminalAddress, type TerminalSummary } from '../contracts.js';
 import { cleanup, deferred, monitorFixture, on, program } from './herdr-monitor-fixture.js';
 
 async function retryFixture() {
   const h = await monitorFixture();
   const timeout = globalThis.setTimeout;
-  const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => timeout(callback, ms === 10000 ? 20 : ms, ...args)) as typeof setTimeout);
+  const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => timeout(callback, ms === REMOTE_RELEASE_WINDOW_MS ? 20 : ms, ...args)) as typeof setTimeout);
   cleanup(() => timer.mockRestore());
   const launches: string[] = [], published: string[] = [];
   const run = h.hc.run;
@@ -107,7 +107,7 @@ test.each(['address', 'labels'] as const)('does not kill or retry when the obser
   let now = 1000;
   h.options.clock = () => now;
   h.hc.get = async address => {
-    const terminal = await get(address); now += 10000;
+    const terminal = await get(address); now += REMOTE_RELEASE_WINDOW_MS;
     return mismatch === 'address' ? { ...terminal, address: 'remote.invalid/reused' as typeof address } : { ...terminal, labels: { ...terminal.labels, 'spider.job': 'foreign-job' } };
   };
   const pending = h.monitor().start(program, h.owner, on, {});
@@ -124,7 +124,7 @@ test('an identity-mismatch error does not send a release-timeout notice after re
   let now = 1000;
   h.options.clock = () => now;
   h.hc.get = async address => {
-    const terminal = await get(address); now += 10000;
+    const terminal = await get(address); now += REMOTE_RELEASE_WINDOW_MS;
     return { ...terminal, labels: { ...terminal.labels, 'spider.job': 'foreign-job' } };
   };
   const first = h.monitor(), store = createJobStore(h.f.root, h.owner.sessionId);
@@ -178,7 +178,7 @@ test('does not signal a terminal that changes identity after the release label c
   h.hc.get = async address => {
     const terminal = await get(address);
     if (++reads === 1) return terminal;
-    now += 10000;
+    now += REMOTE_RELEASE_WINDOW_MS;
     return { ...terminal, labels: { ...terminal.labels, 'spider.job': 'foreign-job' } };
   };
   h.hc.fileRead = async () => { throw Object.assign(new Error('Checksum unavailable'), { code: 'hc-error' }); };
@@ -234,7 +234,7 @@ test.each(['connected', 'disconnected'] as const)('does not retry an unqualified
   let now = 1000;
   h.options.clock = () => now;
   h.hc.run = async request => { const terminal = await run(request); return { ...terminal, address: 'unqualified' as typeof terminal.address }; };
-  h.hc.get = async () => { now += 10000; throw Object.assign(new Error('Not found'), { code: 'not_found' }); };
+  h.hc.get = async () => { now += REMOTE_RELEASE_WINDOW_MS; throw Object.assign(new Error('Not found'), { code: 'not_found' }); };
   h.hc.machines = async () => (await machines()).map(machine => ({ ...machine, state }));
   const error = await h.monitor().start(program, h.owner, on, {}).catch(error => error);
   expect(h.kills).toEqual([]); expect(h.launches).toHaveLength(1); expect(h.published).toEqual([]);
@@ -335,7 +335,7 @@ test('a release write that finishes after the host deadline keeps the job runnin
     writing.resolve(); await finish.promise; h.published.push(JSON.parse(bytes.toString()).jobId);
   };
   const pending = h.monitor().start(program, h.owner, on, {}).then(handle => ({ handle }), error => ({ error }));
-  await writing.promise; now = 11000;
+  await writing.promise; now = 1000 + REMOTE_RELEASE_WINDOW_MS;
   await new Promise(resolve => setTimeout(resolve, 60)); finish.resolve();
   const outcome = await pending;
   expect(h.kills).toEqual([]);
@@ -445,12 +445,12 @@ test('a slow launch reply keeps the hard cap and retries without releasing the e
   let now = 1000;
   h.options.clock = () => now;
   const run = h.hc.run;
-  h.hc.run = async request => { const result = await run(request); if (h.launches.length === 1) now = 11000; return result; };
+  h.hc.run = async request => { const result = await run(request); if (h.launches.length === 1) now = 1000 + REMOTE_RELEASE_WINDOW_MS; return result; };
   const handle = await h.monitor().start(program, h.owner, on, {});
   expect(h.published).toEqual([handle.id]);
   expect(h.launches).toHaveLength(2);
   const saved = await createJobStore(h.f.root, h.owner.sessionId).read();
-  expect(saved.jobs[0].phase).toMatchObject({ kind: 'launch-failed', releaseFailure: { step: 'overall check', beforeReleaseMs: 10000, queueWaitMs: 0 } });
+  expect(saved.jobs[0].phase).toMatchObject({ kind: 'launch-failed', releaseFailure: { step: 'overall check', beforeReleaseMs: REMOTE_RELEASE_WINDOW_MS, queueWaitMs: 0 } });
 });
 
 

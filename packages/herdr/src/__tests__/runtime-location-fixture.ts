@@ -10,7 +10,8 @@ export function withRuntimeLocationProbe<T extends HcClient>(hc: T): T {
   return { ...hc,
     run: async request => {
       if (request.argv[1] !== '-e' || request.argv[2] !== RUNTIME_LOCATION_CHECK) return hc.run(request);
-      const machine = request.on ? (await hc.machines()).find(row => row.name === request.on || row.aliases.includes(request.on!)) : { id: (await hc.identity()).coreId };
+      const on = request.on;
+      const machine = on ? (await hc.machines()).find(row => String(row.id) === on || [row.name, ...row.aliases].some(name => name.toLowerCase() === on.toLowerCase())) : { id: (await hc.identity()).coreId };
       if (!machine) throw new Error('Fake location probe has no destination');
       const address = `${request.on ? request.on + '/' : ''}fixture-location-${++sequence}` as TerminalAddress;
       probes.set(address, { address, parent: null, labels: request.labels, state: 'finished', status: null, exitCode: 0, reason: 'exited', signal: null, finishedAt: 0 });

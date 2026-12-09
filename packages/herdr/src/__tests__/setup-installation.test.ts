@@ -148,7 +148,10 @@ test('a second setup writes nothing and preserves unrelated settings', async () 
   const calls = await f.h.calls();
   const second = await setupHerdr(f.request, f.parts);
   expect(second.writes).toEqual([]);
-  expect(await f.h.calls()).toEqual(calls);
+  const added = (await f.h.calls()).slice(calls.length);
+  expect(added.map(call => call.argv)).toEqual([[
+    'file', 'read', '--json', '--on', 'remote.invalid', join(f.h.directories.remote, 'runtime-v1.mjs'),
+  ]]);
   expect(f.cutovers()).toBe(1);
   expect(await Promise.all(first.writes.map(async (p) => [p, hash(await readFile(p))]))).toEqual(baseline);
   expect((await doctorHerdr(f.request, f.doctorParts)).failures).toEqual([]);
@@ -195,7 +198,7 @@ test('standalone doctor repeats visible probes and detects independent native no
   const launch = f.launches.at(-1)!;
   expect(launch.noNotify).toBe(true);
   expect(launch.argv).toEqual(['/usr/bin/node', '--version']);
-  expect(launch.parent).toBeUndefined();
+  expect(launch.parent).toBeNull();
   expect(await readFile(f.notes, 'utf8')).toBe('notes = true\n');
 });
 

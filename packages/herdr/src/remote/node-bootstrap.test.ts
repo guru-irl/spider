@@ -83,6 +83,9 @@ test.each(['permissive', 'symlink', 'foreign-owner'])('unchanged production runt
       const preload = join(request.packageRoot, 'node-version.mjs');
       await writeFile(preload, "const uid=process.getuid();process.getuid=()=>uid+1;\n");
     }
-    await expect(setupHerdr(request, parts)).rejects.toMatchObject({ code: 'runtime-bootstrap-failed', message: expect.stringMatching(/rerun setup/i) });
+    const expected = state === 'permissive'
+      ? { code: 'runtime-bootstrap-failed', message: expect.stringMatching(/rerun setup/i) }
+      : { code: 'unsafe-runtime-path', message: expect.stringContaining('Unsafe runtime directory') };
+    await expect(setupHerdr(request, parts)).rejects.toMatchObject(expected);
   });
 }, 30000);

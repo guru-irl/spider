@@ -6,6 +6,7 @@ import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
 import { readJournal, digest } from '../../../herdr/src/setup/backup.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
+import { expectRootProbeReplay } from './herdr-setup-probe-checks.js';
 import { editUnrelated } from './herdr-setup-production-helpers.js';
 
 vi.mock('node:child_process', async importOriginal => {
@@ -50,8 +51,7 @@ test('production reuses Node observations on an unchanged second setup', async (
   expect(second.writes).toEqual([]);
   // Root-loss repair needs one live root probe per machine; doctor reuses it and the cached Node version.
   const added = (await f.h.calls()).filter(call => call.argv[0] === 'run').slice(before);
-  expect(added).toHaveLength(f.request.config.machines.length);
-  for (const call of added) { expect(call.argv).toContain('--probe'); expect(call.argv).not.toContain('--version'); }
+  expectRootProbeReplay(added, f.request.config.machines.length);
   expect(await readFile(join(f.request.journalRoot, 'journal.json'))).toEqual(journal);
   expect(f.bootstraps).toHaveLength(1);
 });

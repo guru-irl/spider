@@ -9,7 +9,7 @@ export function captureBuildId({ version, cwd, now = () => new Date(), git = (ar
     const top = git(["--no-optional-locks", "rev-parse", "--show-toplevel"]).trim();
     // An archive nested inside someone else's repository is not that checkout.
     if (cwd && realpathSync(top) === realpathSync(cwd)) {
-      const commit = git(["--no-optional-locks", "rev-parse", "HEAD"]).trim();
+      const commit = git(["--no-optional-locks", "rev-parse", "--short", "HEAD"]).trim();
       const status = git(["--no-optional-locks", "status", "--porcelain", "--untracked-files=no"]).trim();
       if (/^[0-9a-f]{7,40}$/.test(commit)) {
         sha = commit;

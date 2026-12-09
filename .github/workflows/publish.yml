@@ -101,7 +101,7 @@ jobs:
           npm pack --json --ignore-scripts | REQUIRE_RELEASE_SHRINKWRAP=true node -e "require('./scripts/check-package-files.cjs')"
           TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")
           mv "$PACK/$TARBALL" "$PACK/package.tgz"
-          node scripts/assert-bundle.mjs --package "$PACK/package.tgz" --commit "$(git rev-parse HEAD)"
+          node scripts/assert-bundle.mjs --package "$PACK/package.tgz" --commit "$(git rev-parse --short HEAD)"
           tar -xOzf "$PACK/package.tgz" package/package.json | jq -e --arg version "$SPIDER_RELEASE_VERSION" \
             '.name == "@guru-irl/spider" and .version == $version and .tag == null and .publishConfig.tag == null and .publishConfig.registry == null' > /dev/null
           (cd "$PACK" && sha256sum package.tgz > SHA256SUMS)

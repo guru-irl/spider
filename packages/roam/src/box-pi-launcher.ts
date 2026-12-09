@@ -11,12 +11,12 @@ const launcherMaxBytes = 32 * 1024;
 const launcherChanged = Symbol("box Pi launcher changed");
 const launcherQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
-function renderPiLauncher(paths: { agentDir: string; globalRoot: string; pi: string }): Buffer {
+function renderPiLauncher(paths: { agentDir: string; globalRoot: string; pi: string; node: string }): Buffer {
   const values = { PI_CODING_AGENT_DIR: paths.agentDir, SPIDER_GLOBAL_ROOT: paths.globalRoot, SPIDER_ROAM_PI: paths.pi };
   return Buffer.from([
     "#!/bin/sh", launcherMarker, "# everything spider and roaming need. Explicit settings still win.",
     ...Object.entries(values).map(([name, path]) => '[ "${' + name + '+x}" ] || ' + name + '=' + launcherQuote(path)),
-    "export " + Object.keys(values).join(" "), 'exec ' + launcherQuote(paths.pi) + ' "$@"', "",
+    "export " + Object.keys(values).join(" "), 'exec ' + launcherQuote(paths.node) + ' ' + launcherQuote(paths.pi) + ' "$@"', "",
   ].join("\n"));
 }
 
@@ -51,7 +51,7 @@ function readPiLauncher(file: string) {
   } catch { return { kind: "unmanaged" } as const; }
 }
 
-export function installBoxPiLauncher(home: string, paths: { agentDir: string; globalRoot: string; pi: string }): void {
+export function installBoxPiLauncher(home: string, paths: { agentDir: string; globalRoot: string; pi: string; node: string }): void {
   if (launcherDirectory(home) !== "safe") return;
   const bin = launcherPath.join(home, "bin"), file = launcherPath.join(bin, "pi");
   if (launcherDirectory(bin) === "missing") {

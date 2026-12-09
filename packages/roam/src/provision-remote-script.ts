@@ -1152,7 +1152,7 @@ async function run(): Promise<unknown> {
       journalFile: join(roam, "switchover-" + operationId + ".json"),
       legacyRoots: [join(agentDir, "npm", "node_modules", "pi-intercom"), join(agentDir, "node_modules", "pi-intercom")] }, ports);
     let launcherWarning = false;
-    try { installBoxPiLauncher(home, { agentDir, globalRoot, pi: join(npmPrefix, "bin", "pi") }); }
+    try { installBoxPiLauncher(home, { agentDir, globalRoot, pi: join(npmPrefix, "bin", "pi"), node: text("node") }); }
     catch { launcherWarning = true; }
     return { status: result.status, ...(launcherWarning ? { launcherWarning: true } : {}) };
   }

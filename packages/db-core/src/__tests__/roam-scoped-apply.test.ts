@@ -6,6 +6,8 @@ import { expect, it } from "vitest";
 import { openDb, type Db } from "../db";
 import { applyBatch, applyScopedExchange, assertScopedReadBack } from "../roam/apply";
 import { createReplicaEffects } from "../roam/effects";
+import { enqueueMemoryReplay, exportBatch } from "../roam/export";
+import { readLocal } from "../roam/local-state";
 import { encodeScopedFrame, validateScopedFrame } from "../roam/scoped-codec";
 import { readScopedCursor, readScopedStoreIdentity, scopedChangeDigest, scopedHomeDigest } from "../roam/scoped-prefix";
 import { readScopedReceipt } from "../roam/scoped-receipts";
@@ -329,6 +331,84 @@ it("uses a relayed return row only as existing evidence", async () => {
   expect(applyScopedExchange(root.db, good, admission).cut).toBe(1);
   expect(saved(root.db, intent.operationId)).not.toBeNull();
   expect(worktreeState(root.db)).toEqual(before);
+});
+
+const replayOriginal = memory("replayed", "Accepted memory", clock(1000, 0, B, SB));
+const stagedOriginal = { ...replayOriginal, body: { ...replayOriginal.body, status: "staged" } };
+const replayAlias = { ...replayOriginal, changeId: "memory-replay-v1:put-replayed" };
+const memoryStatus = (db: Db) => db.prepare("SELECT status FROM memory WHERE uuid='replayed'").pluck().get();
+const memoryExport = (root: ReplicaFixture, after: number) => exportBatch(root.db,
+  { after, targetBytes: 16_384, batchId: `memory-${after}` }, { encode: (_entity, body) => body });
+
+it.each(["exact", "older"])("receipts the %s replay without republishing it from the hub", async kind => {
+  const root = replica("repo", A);
+  await legacy(root, [replayOriginal]);
+  const newer = memory("replayed", "A newer edit", clock(1001), "newer-edit");
+  if (kind === "older") await legacy(root, [newer], 1);
+  const before = (await memoryExport(root, 0)).header.through;
+  const incoming = await batch(root, [replayAlias], { sender: B, stream: SB });
+  expect(applyBatch(root.db, incoming, options).through).toBe(1);
+  expect(ledgerIds(root.db)).toEqual(kind === "exact" ? ["put-replayed"] : ["put-replayed", "newer-edit"]);
+  expect((await memoryExport(root, before)).header.count).toBe(0);
+});
+
+it("finishes enqueue when one replay already arrived from the hub", async () => {
+  const root = replica("repo", B);
+  const other = memory("other", "Also accepted", clock(1001, 0, B, SB));
+  await legacy(root, [replayOriginal, other, replayAlias]);
+  const { stream } = readScopedStoreIdentity(root.db).store;
+  expect(readLocal(root.db, "memory-replay-v1", stream)).toBeUndefined();
+  enqueueMemoryReplay(root.db, 2);
+  expect(readLocal(root.db, "memory-replay-v1", stream)).toBe(true);
+  enqueueMemoryReplay(root.db, 2);
+  expect(ledgerIds(root.db)).toEqual(["put-replayed", "put-other", "memory-replay-v1:put-replayed", "memory-replay-v1:put-other"]);
+  expect((await memoryExport(root, 2)).header).toMatchObject({ count: 2, through: 4 });
+});
+
+it("repairs a stored staged envelope when the box resends the original in normal sync", async () => {
+  const root = replica("repo", A);
+  applyBatch(root.db, await batch(root, [stagedOriginal], { sender: B, stream: SB }), options);
+  const incoming = await batch(root, [replayOriginal], { sender: B, stream: SB, after: 1, id: "resend" });
+  const receipt = applyBatch(root.db, incoming, options);
+  expect(memoryStatus(root.db)).toBe("active");
+  expect(ledgerIds(root.db)).toEqual(["put-replayed", "memory-replay-v1:put-replayed"]);
+  expect(applyBatch(root.db, incoming, options)).toMatchObject({ through: receipt.through, sha256: receipt.sha256 });
+  expect(ledgerIds(root.db)).toEqual(["put-replayed", "memory-replay-v1:put-replayed"]);
+});
+
+it("proves a repaired staged envelope in a session move without advancing normal sync", async () => {
+  const root = replica("repo", B);
+  const author = clock(1000, 0, C, SB);
+  await legacy(root, [{ ...stagedOriginal, clock: author }]);
+  const before = normalState(root.db);
+  const value = exchange(intentFor(root, "outward-repo"), [record(2, { ...replayOriginal, clock: author })]);
+  const admission = admit(root.db);
+  const receipt = applyScopedExchange(root.db, value, admission);
+  expect(receipt.cut).toBe(2);
+  expect(memoryStatus(root.db)).toBe("active");
+  expect(ledgerIds(root.db)).toEqual(["put-replayed", "memory-replay-v1:put-replayed"]);
+  expect(normalState(root.db)).toEqual(before);
+  expect(applyScopedExchange(root.db, value, admission)).toEqual(receipt);
+});
+
+it("records the original arriving after a replay without replacing the active winner", async () => {
+  const root = replica("repo", C);
+  await legacy(root, [replayAlias]);
+  await legacy(root, [replayOriginal], 1);
+  expect(memoryStatus(root.db)).toBe("active");
+  expect(ledgerIds(root.db)).toEqual(["memory-replay-v1:put-replayed", "put-replayed"]);
+  expect(root.db.prepare("SELECT change_id FROM roam_versions WHERE row_key='replayed'").pluck().get())
+    .toBe("memory-replay-v1:put-replayed");
+});
+
+it("rejects a staged resend from the box without advancing its cursor", async () => {
+  const root = replica("repo", A);
+  applyBatch(root.db, await batch(root, [replayOriginal], { sender: B, stream: SB }), options);
+  const before = normalState(root.db);
+  const incoming = await batch(root, [stagedOriginal], { sender: B, stream: SB, after: 1, id: "staged-resend" });
+  expect(() => applyBatch(root.db, incoming, options)).toThrow(/different envelope/);
+  expect(normalState(root.db)).toEqual(before);
+  expect(memoryStatus(root.db)).toBe("active");
 });
 
 const archive = process.env.ROAM_V14_SOURCE;

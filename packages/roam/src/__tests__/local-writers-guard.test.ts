@@ -1,6 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import * as identities from "@spider/herdr/jobs/handoff";
 import { openDb } from "@spider/db-core";
 import { inspectBackgroundScratch, localWriterBlockers } from "../relocate/local-writers";
@@ -13,7 +16,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 function fixture() {
-  const root = mkdtempSync(join(process.cwd(), ".spider/scratch/writer-guard-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "writer-guard-"));
   roots.push(root);
   mkdirSync(join(root, "bg"), { mode: 0o700 });
   return root;
@@ -26,14 +29,54 @@ function job(root: string, name: string, changes: Record<string, unknown>, mtime
   utimesSync(file, mtime, mtime);
 }
 
-it("ignores stray files, missing PIDs, and jobs without this owner", async () => {
+it("ignores stray files, old PID-less records, and jobs without this owner", async () => {
   const root = fixture();
   writeFileSync(join(root, "bg", ".DS_Store"), "metadata");
-  job(root, "unstarted", {});
+  job(root, "unstarted", {}, new Date(Date.now() - 60_000));
   job(root, "ownerless", { ownerSessionId: undefined, childPid: 43210 });
   job(root, "other", { ownerSessionId: "other-session", childPid: 43210 });
   vi.spyOn(identities, "processStartIdentity").mockReturnValue(`posix:${new Date(Date.now() - 10_000).toUTCString()}`);
   expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
+});
+
+it("blocks a job still starting, but not a completed PID-less job", async () => {
+  const root = fixture();
+  job(root, "starting", {});
+  job(root, "failed", {});
+  writeFileSync(join(root, "bg", "failed", "exit.json"), JSON.stringify({ schema: 1, state: "exited", exitCode: 1, signal: null }));
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["starting"]);
+});
+
+it("blocks when a recorded job's process probe times out", async () => {
+  const root = fixture();
+  job(root, "slow-probe", { childPid: 43210, childStartIdentity: "birth" });
+  vi.spyOn(identities, "processStartIdentity").mockImplementation(() => { throw new Error("ps timed out"); });
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["slow-probe"]);
+});
+
+it("still checks a valid manifest when the exit record cannot be read", async () => {
+  const root = fixture();
+  job(root, "live", { childPid: 43210, childStartIdentity: "birth" });
+  mkdirSync(join(root, "bg", "live", "exit.json"));
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue("birth");
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["live"]);
+});
+
+it("blocks a move while an exited supervisor's process group still has a writer", async () => {
+  const root = fixture();
+  // The orphan holds stdout open and waits on fd 3. Closing fd 3 drains it
+  // even after the detached shell leader has exited. No signals or sleeps.
+  const leader = spawn("/bin/sh", ["-c", "(IFS= read -r line <&3) & exit 0"], {
+    cwd: root, detached: true, stdio: ["ignore", "pipe", "ignore", "pipe"],
+  });
+  const pipe = leader.stdio[3] as import("node:stream").Duplex;
+  const closed = once(leader, "close");
+  onTestFinished(async () => { pipe.end(); await closed; });
+  expect(await once(leader, "exit")).toEqual([0, null]);
+  job(root, "orphan", { supervisorPid: leader.pid });
+  // A receipt means the leader and direct child are done, not the whole group.
+  writeFileSync(join(root, "bg", "orphan", "exit.json"), JSON.stringify({ schema: 1, state: "exited", exitCode: 0, signal: null }));
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["orphan"]);
 });
 
 it("ignores dead and recycled subagent runs but blocks a matching live child", async () => {

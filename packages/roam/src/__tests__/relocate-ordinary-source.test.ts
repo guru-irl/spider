@@ -17,7 +17,9 @@ import { inspectLocalSource } from "../relocate/local";
 import { createV0Runtime } from "../relocate/runtime";
 import { relocate } from "../relocate/relocate";
 import { readAwayHomeFence } from "../relocate/away-home";
-import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
+import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
+import { createSessionLeases } from "@spider/herdr/sessions/lease";
+import * as identities from "@spider/herdr/jobs/handoff";
 import * as hcApi from "@spider/herdr/client/hc";
 import type { MovingHome, RelocateAdapterOptions, RelocateId, ContextRelocatePlan, RelocatePorts, RunningHome, SessionId } from "../relocate/types";
 
@@ -106,7 +108,7 @@ describe("ordinary Mac source", () => {
     } });
     pristine(f);
   });
-  it.each(["lockless pi", "subagent run", "background job"] as const)("refuses forced reassignment away from a Mac source with a %s", async writer => {
+  it.each(["unrelated checkout Pi and stale runs", "subagent run", "background job", "exact file lease", "live ID lock"] as const)("checks a Mac source with %s before forced reassignment", async writer => {
     const f = fixture(), { plan: p, moving } = await plan(f);
     await f.homes.compareAndSwap(p.source, moving);
     const old = await inspectLocalSource(sid, f.options);
@@ -119,8 +121,15 @@ describe("ordinary Mac source", () => {
       openCore: () => ({ root: f.global.root, config: { ...f.options.config, peers: [peer] }, db: f.global.db, close() {} }),
       transport: { ...f.options.transport, exec: async (_peer, _argv, options) => {
         const request = JSON.parse(options.stdin!.toString()); requests.push(request.kind);
-        if (request.kind !== "locate") throw new Error("No publication expected");
-        return Buffer.from(JSON.stringify({ ok: true, value: { version: 1, placement: { ...old.value.placement, machineId: box } } }));
+        if (request.kind === "locate") return Buffer.from(JSON.stringify({ ok: true, value: {
+          version: 1, placement: { ...old.value.placement, machineId: box },
+        } }));
+        if (request.kind === "data") throw new Error("The peer is not ready to sync the stopped home");
+        if (request.kind === "home") return Buffer.from(JSON.stringify({ ok: true, value: { home: null } }));
+        if (request.kind === "session-observation") return Buffer.from(JSON.stringify({ ok: false, refusal: {
+          code: "source-unreachable", message: "No Stop observation is available.", nextStep: "Retry Stop.",
+        } }));
+        throw new Error("Unexpected remote request");
       } },
       gitRun: async (root, argv, options) => {
         if (argv[2] === "--show-toplevel") scanLocks.push((await inspectIdLock(lockRoot, sid))?.identity.pid);
@@ -128,43 +137,65 @@ describe("ordinary Mac source", () => {
       },
     });
     cleanups.push(() => runtime.close());
-    const child = writer === "lockless pi" ? spawn(process.execPath, ["-e", `
+    const child = writer === "unrelated checkout Pi and stale runs" ? spawn(process.execPath, ["-e", `
       process.title = "pi";
       process.once("message", () => process.exit(0));
       process.send("ready");
-    `, "--", "--print", "--session", f.file], { cwd: f.cwd, stdio: ["ignore", "ignore", "ignore", "ipc"] }) : null;
+    `], { cwd: f.cwd, stdio: ["ignore", "ignore", "ignore", "ipc"] }) : null;
     const exited = child ? once(child, "exit") : null;
     cleanups.push(async () => {
       if (child?.connected) child.send("exit");
       await exited;
     });
-    let blocker: string;
+    let blocker: string | undefined;
+    let releaseId: (() => Promise<void>) | undefined;
     if (child) {
       expect((await Promise.race([once(child, "message"), exited!]))[0]).toBe("ready");
-      blocker = `PID ${child.pid} (pi)`;
+      expect(await runtime.adapters.ports.stopSource(p, moving)).toMatchObject({ ok: false, refusal: {
+        code: "session-busy", message: expect.stringContaining(`PID ${child.pid} (pi)`),
+      } });
+      const insert = f.project.prepare("INSERT INTO runs (id,session_id,agent,status,pid,started_at) VALUES (?,?,'worker',?,?,?)");
+      const old = Date.now() - 120_000;
+      insert.run("stale-queued", sid, "queued", null, old);
+      // The Pi's current birth is newer than the legacy run row.
+      insert.run("stale-recycled", sid, "running", child.pid, old);
     } else if (writer === "subagent run") {
-      f.project.prepare("INSERT INTO runs (id,session_id,agent,status) VALUES ('run-z',?,'worker','running')").run(sid);
+      f.project.prepare("INSERT INTO runs (id,session_id,agent,status) VALUES ('run-z',?,'worker','queued')").run(sid);
+      f.project.prepare("INSERT INTO run_events (run_id,session_id,ts,type) VALUES ('run-z',?,?,'child_supervisor')").run(sid, Date.now());
       blocker = "subagent run run-z (pi; no PID yet)";
-    } else {
+    } else if (writer === "background job") {
       const job = join(f.cwd,".spider","scratch","bg","job-z"); mkdirSync(job,{recursive:true});
       writeFileSync(join(job,"job.json"),JSON.stringify({schema:1,id:"job-z",cwd:f.cwd,ownerSessionId:sid,argv:["node","fixture.cjs"]}));
       blocker = "background job job-z (node; PID unavailable)";
+    } else {
+      const identity = { pid: process.pid, startIdentity: "fixture-birth" };
+      vi.spyOn(identities, "processStartIdentity").mockImplementation(pid => pid === process.pid ? identity.startIdentity : null);
+      if (writer === "exact file lease") {
+        const leases = createSessionLeases(lockRoot);
+        await leases.claim(f.file, identity, { leases } as Parameters<typeof leases.claim>[2], { mode: "bookkeeping" });
+        blocker = `PID ${process.pid} (pi)`;
+      } else {
+        const claim = await claimIdLock(lockRoot, sid, identity, async () => ({ kind: "live", startIdentity: identity.startIdentity }), { bootId: localBootId });
+        releaseId = () => claim.release();
+        cleanups.push(releaseId);
+        blocker = "The Mac session ID is not known to be free";
+      }
     }
-    const stopped = await runtime.adapters.ports.stopSource(p, moving);
-    const message = `Local processes or jobs are still present: ${blocker}.`;
-    expect(stopped).toMatchObject({ ok: false, refusal: { code: "session-busy", message } });
     scanLocks.length = 0;
     const result = await runtime.services.setHome({sessionId:sid,destinationMachine:box,force:true,confirmation:`reassign ${sid} to ${box}; source will not run`});
-    // Context Stop checks this session's writers. Forced set-home still checks the entire checkout.
-    expect(result).toMatchObject({ ok: false, refusal: { code: "session-busy",
-      message: `${message} Close or /reload each listed pi.`,
-      nextStep: "Close these, then rerun set-home --force.",
-    } });
-    expect(scanLocks).toEqual([process.pid]);
+    if (blocker) {
+      expect(result).toMatchObject({ ok: false, refusal: { code: "session-busy", message: expect.stringContaining(blocker) } });
+      expect(await runtime.homes.read(sid)).toEqual(moving);
+    } else {
+      expect(result).toMatchObject({ ok: true, value: { state: "stopped", machineId: box } });
+      expect(await runtime.homes.read(sid)).toMatchObject({ state: "stopped", machineId: box });
+    }
+    expect(scanLocks).toEqual(writer === "live ID lock" ? [] : [process.pid]);
     expect(child?.exitCode ?? null).toBeNull();
-    expect(requests).toEqual(["locate"]);
-    expect(await runtime.homes.read(sid)).toEqual(moving);
+    if (blocker) expect(requests).toEqual(["locate"]);
+    else expect(requests.filter(kind => !["data", "home", "session-observation"].includes(kind))).toEqual(["locate"]);
     expect(await readAwayHomeFence(f.global.root, sid)).toBeNull();
+    await releaseId?.();
     expect(await inspectIdLock(lockRoot, sid)).toBeNull();
   });
   it("recovers an ordinary Mac source by relocating to the Mac after local publication fails", async () => {

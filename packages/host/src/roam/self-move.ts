@@ -65,13 +65,14 @@ async function checkWork(catalog: Db, root: string, sessionId: SessionId, config
   const { top, children } = await readHostJobJournals([jobJournalRoot(root)], sessionId);
   let remoteUnknown = false;
   for (const job of [...top, ...children]) {
+    if (job.evidenceConflict) return runningJobs;
     const machine = resolveControlMachine(job.machine, config);
     if (machine && machine !== config.machineId && (job.phase.kind === "disconnected" ||
         job.phase.kind === "finished" && job.phase.result.reason === "unknown")) {
       remoteUnknown = true;
       continue;
     }
-    if (job.uncertain || job.evidenceConflict || needsFailedCleanup(job) ||
+    if (job.uncertain || needsFailedCleanup(job) ||
         (job.phase.kind === "finished" ? job.phase.result.reason === "unknown" : job.phase.kind !== "launch-failed")) return runningJobs;
   }
 

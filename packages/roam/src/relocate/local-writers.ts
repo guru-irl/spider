@@ -39,7 +39,9 @@ function runWriterBlockers(db: Db, id: SessionId): string[] {
   const now = Date.now();
   return rows.filter(row => {
     const child = pid(row.pid);
-    if (!child) return row.launching !== null && now - row.launching < startupMs;
+    // Waiting is an explicit request for a reply, not a launch in progress.
+    // Age alone cannot settle it; Stop can reap the row after proving absence.
+    if (!child) return row.status === "waiting" || row.launching !== null && now - row.launching < startupMs;
     if (row.birth) return !runDefinitelyGone(child, row.birth);
     // Legacy runs lack a birth fingerprint. A live PID by itself may just be
     // a recycled number; only a birth near the recorded launch belongs here.
@@ -151,14 +153,20 @@ export async function scanBackgroundScratch(id: SessionId, scratch: string, opti
   const directory = join(scratch, "bg");
   const blockers: BackgroundJobBlocker[] = [], excludedRoots = new Set<number>();
   let complete = true;
+  if (options.strict) {
+    try { await ensurePrivateDirectory(directory, true); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { blockers, excludedRoots, complete };
+      throw error;
+    }
+  }
   let entries;
   try {
-    if (options.strict) await ensurePrivateDirectory(directory, true);
     const stat = await lstat(directory);
     if (!stat.isDirectory() || await realpath(directory) !== directory) throw new Error("Invalid background job directory");
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { blockers, excludedRoots, complete };
+    if (!options.strict && (error as NodeJS.ErrnoException).code === "ENOENT") return { blockers, excludedRoots, complete };
     throw error;
   }
   const now = Date.now(), bootCutoff = now - uptime() * 1000 - clockSlackMs;
@@ -171,8 +179,6 @@ export async function scanBackgroundScratch(id: SessionId, scratch: string, opti
     const manifestRecord = await readJobRecord(join(dir, "job.json"), readManifestSafe);
     const receiptRecord = await readJobRecord(join(dir, "exit.json"), readReceiptSafe);
     const manifest = manifestRecord.value, receipt = receiptRecord.value;
-    const supervisor = pid(manifest?.supervisorPid) ?? pid(receipt?.supervisorPid);
-    const child = pid(manifest?.childPid) ?? pid(receipt?.childPid);
     const pids = [manifest?.supervisorPid, receipt?.supervisorPid, manifest?.childPid, receipt?.childPid];
     const roots = [...new Set(pids.flatMap(value => pid(value) ?? []))];
     for (const root of roots) excludedRoots.add(root);
@@ -186,19 +192,25 @@ export async function scanBackgroundScratch(id: SessionId, scratch: string, opti
     if (options.inventoryOnly || !valid || manifest.ownerSessionId !== id || !manifestRecord.value) continue;
     const manifestTime = manifestRecord.writtenAt;
     if (manifestTime < bootCutoff) continue;
-    const state = (value: number | undefined, fromManifest: boolean, birth: unknown, receiptBirth: unknown): JobPidState => {
-      const writtenAt = fromManifest ? manifestTime : receiptRecord.value ? receiptRecord.writtenAt : 0;
-      return value && writtenAt >= bootCutoff ? jobPidState(value, fromManifest ? birth : receiptBirth, writtenAt) : "unrelated";
+    const writerFor = (role: "supervisor" | "child"): number | undefined => {
+      const pidKey = `${role}Pid` as const, birthKey = `${role}StartIdentity` as const;
+      const stillWriting = (candidate: number, birth: unknown, writtenAt: number): boolean => {
+        if (writtenAt < bootCutoff) return false;
+        const state = jobPidState(candidate, birth, writtenAt);
+        // An exit receipt does not prove the group emptied. A different
+        // live leader birth, on the other hand, rules out this job's group.
+        return state === "live" || state === "unknown" ||
+          role === "supervisor" && state === "absent" && groupHasLiveMembers(candidate) !== false;
+      };
+      const manifestPid = pid(manifest[pidKey]);
+      if (manifestPid && stillWriting(manifestPid, manifest[birthKey], manifestTime)) return manifestPid;
+      const receiptPid = pid(receipt?.[pidKey]);
+      // Only a distinct PID supplies new evidence. A later receipt must not
+      // make a reused manifest PID look live by giving it a newer timestamp.
+      if (receiptPid && receiptPid !== manifestPid && receiptRecord.value &&
+          stillWriting(receiptPid, receiptRecord.value[birthKey], receiptRecord.writtenAt)) return receiptPid;
     };
-    const supervisorState = state(supervisor, pid(manifest.supervisorPid) !== undefined,
-      manifest.supervisorStartIdentity, receipt?.supervisorStartIdentity);
-    const childState = state(child, pid(manifest.childPid) !== undefined, manifest.childStartIdentity, receipt?.childStartIdentity);
-    // A receipt means the direct command settled, not that the group emptied.
-    // A different live leader birth rules out this job's group (PGID reuse).
-    const liveSupervisor = supervisor && (supervisorState === "live" || supervisorState === "unknown" ||
-      supervisorState === "absent" && groupHasLiveMembers(supervisor) === true) ? supervisor : undefined;
-    const liveChild = childState === "live" || childState === "unknown" ? child : undefined;
-    const writer = liveChild ?? liveSupervisor;
+    const writer = writerFor("child") ?? writerFor("supervisor");
     if (!writer && (roots.length || receipt || now - manifestTime >= startupMs)) continue;
     const name = safeName(entry.name);
     const executable = Array.isArray(manifest.argv) && typeof manifest.argv[0] === "string" ? safeName(basename(manifest.argv[0])) : "shell";

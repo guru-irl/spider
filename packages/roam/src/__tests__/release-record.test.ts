@@ -16,10 +16,10 @@ function fixture() {
   if (!scratch) throw new Error("Missing fixture root");
   const root = mkdtempSync(join(scratch, "release-record-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-  const archive = (name: string, commit: string, builtAt: string) => {
+  const archive = (name: string, commit: string, builtAt: string, fullCommit?: string) => {
     const source = join(root, name), dist = join(source, "package", "dist"), file = join(root, `${name}.tgz`);
     mkdirSync(dist, { recursive: true });
-    writeFileSync(join(dist, "extension.js"), `// SPIDER_BUILD_ID=${commit}@${builtAt} v1.2.3\n`);
+    writeFileSync(join(dist, "extension.js"), `// SPIDER_BUILD_ID=${commit}@${builtAt} v1.2.3\n${fullCommit ? `// SPIDER_BUILD_COMMIT=${fullCommit}\n` : ""}`);
     const tar = spawnSync("tar", ["-czf", file, "-C", source, "package"], { encoding: "utf8" });
     expect(tar.status, tar.stderr).toBe(0);
     return { file, sha256: createHash("sha256").update(readFileSync(file)).digest("hex") };
@@ -43,6 +43,19 @@ it("merges concurrent archive records, preserves existing entries, and never rew
   expect(statSync(f.record).mode & 0o777).toBe(0o600);
   await recordRelease(f.root, a.sha256, readFileSync(a.file));
   expect(JSON.parse(readFileSync(f.record, "utf8"))).toEqual(result);
+});
+
+it("records the full commit embedded beside a short build marker", async () => {
+  const f = fixture(), full = "abcdef0123456789abcdef0123456789abcdef01", builtAt = "2026-02-01T00:00:00.000Z";
+  const archive = f.archive("short", "abcdef0", builtAt, full);
+  await recordRelease(f.root, archive.sha256, readFileSync(archive.file));
+  expect(JSON.parse(readFileSync(f.record, "utf8")).releases[archive.sha256]).toMatchObject({ commit: full, builtAt });
+});
+
+it("rejects a full commit that does not match the short marker", async () => {
+  const f = fixture(), archive = f.archive("mismatch", "abcdef0", "2026-02-01T00:00:00.000Z", "b".repeat(40));
+  await expect(recordRelease(f.root, archive.sha256, readFileSync(archive.file))).rejects.toThrow("release-build-identity-unavailable");
+  expect(() => readFileSync(f.record)).toThrow();
 });
 
 it("leaves malformed existing release records untouched", async () => {

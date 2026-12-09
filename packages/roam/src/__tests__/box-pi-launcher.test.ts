@@ -26,9 +26,9 @@ function fixture() {
   writeFileSync(join(agentDir, "settings.json"), "{}", { mode: 0o600 });
   writeFileSync(join(globalRoot, "roam", "machine.json"), JSON.stringify({ machineId }), { mode: 0o600 });
   writeFileSync(join(globalRoot, "roam", "config.json"), JSON.stringify({ role: "box", machineId, hubMachineId, coreUnit: "fixture.service" }), { mode: 0o600 });
-  writeFileSync(pi, '#!/bin/sh\nprintf "%s\\n" "$PI_CODING_AGENT_DIR" "$SPIDER_GLOBAL_ROOT" "$SPIDER_ROAM_PI" "$@"\n', { mode: 0o700 });
+  writeFileSync(pi, '#!/usr/bin/env node\nconsole.log([process.env.PI_CODING_AGENT_DIR, process.env.SPIDER_GLOBAL_ROOT, process.env.SPIDER_ROAM_PI, ...process.argv.slice(2)].join("\\n"));\n', { mode: 0o700 });
   function install(operationId = "fixture-op") {
-    const input = JSON.stringify({ action: "switchover", operationId, machineId, home, agentDir, globalRoot, npmPrefix, pi, cli,
+    const input = JSON.stringify({ action: "switchover", operationId, machineId, home, agentDir, globalRoot, npmPrefix, pi, cli, node: process.execPath,
       maximum: DEFAULT_LIMITS.agentBytes, chunkBytes: DEFAULT_LIMITS.chunkBytes });
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", getProvisionRemoteScript()], {
       input, encoding: "utf8", env: { ...process.env, HOME: home },
@@ -67,6 +67,15 @@ it("installs a PATH launcher that supplies configured defaults and keeps explici
   expect(launch({ PI_CODING_AGENT_DIR: "", SPIDER_GLOBAL_ROOT: "/explicit/global", SPIDER_ROAM_PI: "/explicit/pi" }))
     .toEqual(["", "/explicit/global", "/explicit/pi", ...args]);
   expect(await f.doctor(f.bin)).toEqual([]);
+});
+
+it("launches Pi with the enrolled Node when the terminal PATH has no Node", () => {
+  const f = fixture();
+  writeFileSync(f.pi, '#!/usr/bin/env node\nconsole.log(JSON.stringify({ node: process.execPath, args: process.argv.slice(2) }));\n', { mode: 0o700 });
+  f.install();
+  const call = spawnSync(f.launcher, ["one argument"], { encoding: "utf8", env: { ...process.env, PATH: f.bin } });
+  expect(call.status, call.stderr).toBe(0);
+  expect(JSON.parse(call.stdout)).toEqual({ node: process.execPath, args: ["one argument"] });
 });
 
 it("refreshes the existing managed launcher on upgrade", () => {

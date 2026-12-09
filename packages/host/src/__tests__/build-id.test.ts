@@ -59,11 +59,14 @@ describe("build identity", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ sha: "unknown", dirty: false, version: "0.1.0" });
   });
-  it("records the full checkout commit in build metadata", () => {
-    const commit = "0123456789abcdef0123456789abcdef01234567";
-    const identity = build.captureBuildId({ version: "0.1.0", cwd: root, now: () => new Date(builtAt), git: (args: string[]) =>
-      args.includes("--show-toplevel") ? root : args.includes("rev-parse") ? args.includes("--short") ? commit.slice(0, 7) : commit : "" });
-    expect(identity.sha).toBe(commit);
+  it("keeps the short build marker and emits the full checkout commit separately", () => {
+    const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    const short = execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+    const url = new URL("../../../../vite.config.mjs", import.meta.url).href;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `const { default: config } = await import(${JSON.stringify(url)}); const plugin = config.plugins.find(p => p.name === "spider-build-id"); plugin.buildStart(); console.log(plugin.renderChunk("__SPIDER_BUILD_ID_PLACEHOLDER__").code);`], { cwd: root, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(build.parseBuildId(result.stdout)?.sha).toBe(short);
+    expect(result.stdout.split("\n")).toContain(`// SPIDER_BUILD_COMMIT=${commit}`);
   });
   it("captures dirty status and version", () => {
     expect(build.captureBuildId).toBeTypeOf("function");

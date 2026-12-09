@@ -23,7 +23,7 @@ function fixture() {
 }
 
 function probeLocation(on: string, extra: MachineSummary[] = []) {
-  const machine: MachineSummary = { id: 'Core-A' as CoreId, name: 'box.invalid' as MachineName, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null };
+  const machine: MachineSummary = { id: 'Core-A.invalid' as CoreId, name: 'box.invalid' as MachineName, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null };
   const unexpected = async (): Promise<never> => { throw new Error('Unexpected core operation'); };
   const hc = withRuntimeLocationProbe({ identity: unexpected, caller: unexpected, machines: async () => [machine, ...extra],
     run: unexpected, get: unexpected, read: unexpected, kill: unexpected, rm: unexpected, setLabels: unexpected,
@@ -60,16 +60,16 @@ test('rejects an unrelated address even with the selected core ID', async () => 
 });
 
 test('probes a destination configured by its exact core ID', async () => {
-  await expect(probeLocation('Core-A')).resolves.toBeUndefined();
+  await expect(probeLocation('Core-A.invalid')).resolves.toBeUndefined();
 });
 
 test('does not case-fold core IDs', async () => {
-  await expect(probeLocation('core-a')).rejects.toMatchObject({ code: 'runtime-bootstrap-failed' });
+  await expect(probeLocation('core-a.invalid')).rejects.toMatchObject({ code: 'runtime-bootstrap-failed' });
 });
 
 test('refuses a core ID that also names a different destination', async () => {
-  const other: MachineSummary = { id: 'other-core' as CoreId, name: 'other.invalid' as MachineName, aliases: ['core-a'], state: 'connected', sessionNamespace: 'fixture', runtime: null };
-  await expect(probeLocation('Core-A', [other])).rejects.toMatchObject({ code: 'runtime-bootstrap-failed', message: expect.stringContaining('ambiguous') });
+  const other: MachineSummary = { id: 'other-core' as CoreId, name: 'other.invalid' as MachineName, aliases: ['core-a.invalid'], state: 'connected', sessionNamespace: 'fixture', runtime: null };
+  await expect(probeLocation('Core-A.invalid', [other])).rejects.toMatchObject({ code: 'runtime-bootstrap-failed', message: expect.stringContaining('ambiguous') });
 });
 
 test('creates a private runtime root under a safe home', () => {

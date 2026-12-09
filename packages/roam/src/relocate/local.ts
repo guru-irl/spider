@@ -707,7 +707,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
               terminal = candidate; break;
             }
           }
-          if (terminal?.labels) rememberHerdrPlacement(options.globalDb, id, terminal.labels);
+          if (terminal?.labels) rememberHerdrPlacement(options.globalDb, id, terminal.labels, true);
           if (terminal?.pid && io.cleanup) {
             try { await io.cleanup(id, terminal.terminal, terminal.pid); }
             catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }

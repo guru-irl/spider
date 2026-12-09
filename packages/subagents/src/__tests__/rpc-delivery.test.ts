@@ -289,6 +289,15 @@ describe("truthful RPC steering", () => {
     expect(results.map(ack => ack.delivery)).toEqual(["no reply yet, delivery unknown", "refused", "refused"]);
     expect(f.commands.filter(c => c.type === "steer")).toHaveLength(1);
   });
+  it("sends an absolute path as literal input through the RPC pipe", async () => {
+    const f = fixture();
+    const ack = f.rpc.steer("/Users/example/project.ts needs a fix");
+    const command = f.commands.at(-1);
+    expect(command).toMatchObject({ type: "steer", message: " /Users/example/project.ts needs a fix" });
+    f.out(queue([command.message])); f.reply(command);
+    f.out(queue([])); f.out(user(command.message));
+    expect(await ack).toMatchObject({ accepted: true, delivered: true, delivery: "delivered" });
+  });
   it.each(["/command", "/skill:test", "  /template"])('refuses command-like text "%s" without writing it to pi', async text => {
     const f = fixture();
     expect(await f.rpc.steer(text)).toMatchObject({ accepted: false, delivery: "refused", error: expect.stringMatching(/expanded by the child as a skill or prompt template/i) });

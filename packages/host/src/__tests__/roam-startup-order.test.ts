@@ -105,6 +105,9 @@ it("blocked startup calls no reaper usage trigger feed or organism", async () =>
   });
   spiderExtension(withPiEvents(pi as never), hostUnitPorts);
   for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "resume" }, ctx);
+  expect(notices).toHaveLength(1);
+  expect(levels).toEqual(["warning"]);
+  notices.length = levels.length = 0;
   const files = [global.raw.name, worktree.raw.name].flatMap(file => [file, `${file}-wal`, `${file}-shm`]);
   const fingerprint = () => files.map(file => existsSync(file) ? createHash("sha256").update(readFileSync(file)).digest("hex") : null);
   const beforeDoctor = fingerprint();

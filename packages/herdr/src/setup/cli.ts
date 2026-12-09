@@ -136,7 +136,7 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
       for (const [digest, record] of Object.entries(data.releases)) {
         if (!/^[a-f0-9]{64}$/i.test(digest) || !record || typeof record !== 'object' || Array.isArray(record)) continue;
         const entry = record as { commit?: unknown; builtAt?: unknown; recordedAt?: unknown };
-        if (typeof entry.commit === 'string' && /^[a-f0-9]{40}$/i.test(entry.commit) && typeof entry.builtAt === 'string' && Number.isFinite(Date.parse(entry.builtAt)) && typeof entry.recordedAt === 'string' && Number.isFinite(Date.parse(entry.recordedAt))) map[digest.toLowerCase()] = { commit: entry.commit.toLowerCase(), builtAt: entry.builtAt };
+        if (typeof entry.commit === 'string' && /^[a-f0-9]{7,40}$/i.test(entry.commit) && typeof entry.builtAt === 'string' && Number.isFinite(Date.parse(entry.builtAt)) && typeof entry.recordedAt === 'string' && Number.isFinite(Date.parse(entry.recordedAt))) map[digest.toLowerCase()] = { commit: entry.commit.toLowerCase(), builtAt: entry.builtAt };
       }
       return map;
     },

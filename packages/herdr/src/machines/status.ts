@@ -21,7 +21,7 @@ type Release = { id: string; label: string; newest: boolean | null };
 type Machine = { name: string; state: 'connected' | 'unreachable' | 'unknown'; reason?: string; herdrVersion?: string; sinceMs?: number; tunnel: 'up' | 'down' | 'direct' | 'via' | 'unknown'; release: Release | null; local?: true };
 type Peer = { alias: string; cli: string };
 const hex64 = /^[a-f0-9]{64}$/i;
-const hex40 = /^[a-f0-9]{40}$/i;
+const commitHex = /^[a-f0-9]{7,40}$/i;
 const obj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
 const nameOk = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 200 && !/[\x00-\x20\x7f]/.test(x) && !x.startsWith('-');
 const safe = (x: string) => x.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 200);
@@ -98,10 +98,10 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
   const releaseFor = (digest: string | null): Release | null => {
     if (!digest) return null;
     const commit = recorded?.[digest]?.commit;
-    return { id: digest.slice(0, 7), label: typeof commit === 'string' && hex40.test(commit) ? commit.slice(0, 9) : digest.slice(0, 7), newest: null };
+    return { id: digest.slice(0, 7), label: typeof commit === 'string' && commitHex.test(commit) ? commit.slice(0, 9) : digest.slice(0, 7), newest: null };
   };
   const sha = build && typeof build.sha === 'string' && /^[a-f0-9]{7,40}$/i.test(build.sha) ? build.sha.toLowerCase() : null;
-  const matches = sha ? Object.entries(recorded ?? {}).filter(([digest, record]) => hex64.test(digest) && typeof record.commit === 'string' && hex40.test(record.commit) && record.commit.toLowerCase().startsWith(sha)) : [];
+  const matches = sha ? Object.entries(recorded ?? {}).filter(([digest, record]) => hex64.test(digest) && typeof record.commit === 'string' && commitHex.test(record.commit) && (record.commit.toLowerCase().startsWith(sha) || sha.startsWith(record.commit.toLowerCase()))) : [];
   const linked = matches.length === 1 ? matches[0] : undefined;
   const localRelease: Release | null = sha ? linked ? releaseFor(linked[0].toLowerCase()) : { id: sha.slice(0, 7), label: sha.slice(0, 9), newest: null } : null;
   const running = new Map<Release, string>();

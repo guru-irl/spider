@@ -38,7 +38,7 @@ function parseMachines(text) {
   if (!object(value) || value.version !== 1 || !Array.isArray(value.machines) || !Array.isArray(value.releases) || !Array.isArray(value.errors)) throw new Error('Invalid machine status reply');
   const clean = x => x.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 200);
   const errors = value.errors.slice(0, 64).filter(x => typeof x === 'string').map(clean);
-  const release = x => object(x) && typeof x.id === 'string' && x.id.length > 0 && typeof x.label === 'string' && x.label.length > 0 && typeof x.newest === 'boolean'
+  const release = x => object(x) && typeof x.id === 'string' && x.id.length > 0 && typeof x.label === 'string' && x.label.length > 0 && (typeof x.newest === 'boolean' || x.newest === null)
     ? { id: clean(x.id), label: clean(x.label), newest: x.newest } : null;
   const machines = [];
   for (const x of value.machines.slice(0, 64)) {
@@ -154,7 +154,7 @@ export default class SpiderPanel extends View {
     await this.reader?.close();
   }
   machinesShown() {
-    if (this.closed || !this.config?.rail || this.configProblem || herdr.checking?.()) return false;
+    if (this.closed || !this.config?.rail || this.configProblem || herdr.checking?.() || herdr.window?.()?.visible === false) return false;
     try { return panelIsShown(herdr.layout(), this.config.modId) && readDockSelection(activeSpace()?.id ?? null, shared).view === 'machines'; }
     catch { return false; }
   }
@@ -197,14 +197,14 @@ export default class SpiderPanel extends View {
     const snapshot = this.machineSnapshot, machines = snapshot?.machines ?? [], count = machines.filter(row => row.state === 'connected').length;
     const header = h_flex().id('machines-header').flex_none().px(14).pt(12).pb(8).gap(8).items_center().border_b(1).border_color('#2c2c30')
       .font_family(this.mono()).text_size(11).text_color(MACHINE_LABEL)
-      .child(div().flex_1().font_bold().child('MACHINES'))
+      .child(h_flex().id('machines-title').flex_1().font_bold().gap(0.88).children([... 'MACHINES'].map(letter => div().child(letter))))
       .when(Boolean(snapshot), el => el.child(div().child(`${count} of ${machines.length} connected`))).child(close);
     const list = v_flex().id('machines-list').flex_1().min_h(0).overflow_y_scrollbar();
     if (this.machineError) list.child(div().id('machines-error').px(14).py(10).font_family(this.mono()).text_size(11).text_color(MACHINE_LABEL)
       .tooltip(this.machineError).child('Machine status is unavailable'));
     else if (snapshot) list.children(machines.map((row, i) => {
       const color = row.state === 'connected' ? MACHINE_OK : row.state === 'unreachable' ? MACHINE_BAD : MACHINE_UNKNOWN;
-      const old = !row.release || !row.release.newest;
+      const old = row.release?.newest === false;
       const tunnel = row.local ? 'local' : ({ up: 'tunnel up', down: 'tunnel down', direct: 'direct', via: 'via command', unknown: 'unknown' })[row.tunnel];
       return v_flex().id(`machine-${i}`).w_full().px(14).py(8).border_b(1).border_color('#222226').hover(el => el.bg('#ffffff12'))
         .child(h_flex().w_full().gap(8).items_center().text_size(13)
@@ -216,7 +216,7 @@ export default class SpiderPanel extends View {
           .child(div().text_color(row.tunnel === 'down' && !row.local ? MACHINE_BAD : MACHINE_MUTED).child(tunnel))
           .when(Boolean(row.herdrVersion), el => el.child(div().child(` · Herdr ${row.herdrVersion}`)))
           .when(row.sinceMs !== undefined, el => el.child(div().child(` · for ${machineAge(row.sinceMs + Math.max(0, now - snapshot.receivedAt))}`))))
-        .when(Boolean(row.reason), el => el.child(div().id(`machine-reason-${i}`).ml(15).mt(2).min_w(0).truncate().text_size(11).text_color(MACHINE_BAD).tooltip(row.reason).child(row.reason)));
+        .when(Boolean(row.reason), el => el.child(div().id(`machine-reason-${i}`).ml(15).mt(2).min_w(0).truncate().text_size(11).text_color(row.state === 'unknown' ? MACHINE_MUTED : MACHINE_BAD).tooltip(row.reason).child(row.reason)));
     }));
     root.font_family(this.mono()).child(header).child(list);
     if (snapshot && snapshot.releases.length > 1) root.child(h_flex().id('machines-footer').flex_none().w_full().px(14).py(10).gap(0).border_t(1).border_color('#2c2c30').text_size(11).text_color(MACHINE_MUTED)

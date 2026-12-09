@@ -871,7 +871,7 @@ describe('Machines view', () => {
   const reply = {
     version: 1,
     machines: [
-      { name: 'local.invalid', state: 'connected', tunnel: 'direct', local: true, release: { id: 'aaa1111', label: 'aaa111111', newest: true } },
+      { name: 'local.invalid', state: 'connected', tunnel: 'direct', local: true, herdrVersion: '1.2.3', release: { id: 'aaa1111', label: 'aaa111111', newest: null } },
       { name: 'down.invalid', state: 'unreachable', tunnel: 'down', herdrVersion: '0.1.17', sinceMs: 7200000, reason: 'Connection refused with a long reason', release: { id: 'bbb2222', label: 'bbb2222', newest: false } },
       { name: 'unknown.invalid', state: 'unknown', tunnel: 'unknown', reason: 'not added to Herdr', release: null },
     ],
@@ -888,16 +888,28 @@ describe('Machines view', () => {
     const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
     h.state.machineReply = async () => response(reply);
     await h.ready; show(h); await h.drain(); const tree = h.view.render(h.cx);
-    expect(text(byId(tree, 'machines-header'))).toEqual(['MACHINES', '1 of 3 connected']);
-    expect(text(byId(tree, 'machine-0'))).toEqual(['local.invalid', 'aaa111111', 'local']);
+    expect(text(byId(tree, 'machines-header'))).toEqual(['M', 'A', 'C', 'H', 'I', 'N', 'E', 'S', '1 of 3 connected']);
+    expect(byId(tree, 'machines-title')?.styles.gap?.[0]).toBe(0.88);
+    expect(text(byId(tree, 'machine-0'))).toEqual(['local.invalid', 'aaa111111', 'local', ' · Herdr 1.2.3']);
     expect(text(byId(tree, 'machine-1'))).toEqual(['down.invalid', 'bbb2222', 'tunnel down', ' · Herdr 0.1.17', ' · for 2h', 'Connection refused with a long reason']);
     expect(text(byId(tree, 'machine-2'))).toEqual(['unknown.invalid', 'none', 'unknown', 'not added to Herdr']);
     expect([0, 1, 2].map((i: number) => byId(tree, `machine-dot-${i}`)?.styles.bg?.[0])).toEqual(['#4fc27a', '#e0a33a', '#6e6e72']);
     expect(byId(tree, 'machine-release-0')?.styles.border_color?.[0]).toBe('#58585b');
     expect(byId(tree, 'machine-release-1')?.styles.border_color?.[0]).toBe('#e0a33a');
-    expect(byId(tree, 'machine-release-2')?.styles.border_color?.[0]).toBe('#e0a33a');
+    expect(byId(tree, 'machine-release-2')?.styles.border_color?.[0]).toBe('#58585b');
+    expect(byId(tree, 'machine-reason-2')?.styles.text_color?.[0]).toBe('#8e8e92');
     expect(byId(tree, 'machine-reason-1')?.styles.tooltip?.[0]).toBe('Connection refused with a long reason');
     expect(byId(tree, 'machine-reason-1')?.styles.truncate).toBeDefined();
+  });
+  it('pauses polling while the window is not visible and resumes when visible', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    let visible = false; h.herdr.window = () => ({ visible }); h.state.machineReply = async () => response(reply);
+    await h.ready; show(h); await h.drain();
+    const calls = () => h.calls.filter((call: any[]) => call[0] === 'machineExec');
+    expect(calls()).toHaveLength(0);
+    visible = true; h.timers.find((timer: any) => timer.ms === 2000)!.fn(h.cx); await h.drain(); expect(calls()).toHaveLength(1);
+    visible = false; h.timers.find((timer: any) => timer.ms === 2000)!.fn(h.cx);
+    expect(h.timers.find((timer: any) => timer.ms === 10000)?.cancelled).toBe(true);
   });
   it('shows release counts only when multiple releases are in use', async ({ onTestFinished }) => {
     const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
@@ -971,7 +983,7 @@ describe('Machines view', () => {
     expect(calls).toBe(1);
     finish(response({ ...reply, machines: [], releases: [] })); await h.drain();
     expect(calls).toBe(2);
-    expect(text(byId(h.view.render(h.cx), 'machines-header'))).toEqual(['MACHINES', '1 of 3 connected']);
+    expect(text(byId(h.view.render(h.cx), 'machines-header'))).toEqual(['M', 'A', 'C', 'H', 'I', 'N', 'E', 'S', '1 of 3 connected']);
   });
   it('bounds untrusted replies and drops malformed rows', async ({ onTestFinished }) => {
     const h = panelHost(); onTestFinished(async () => { await h.view.close(); });

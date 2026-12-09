@@ -28,17 +28,17 @@ The pane runs one command every 10 s, and only while the view is shown: `spider 
 
 1. runs `hc machine ls --json` for each machine's name, target, state, reason, Herdr version and the time of the last state change;
 2. reads the local roaming configuration, read only, and takes each machine's release id from its installed release path, joined by machine name;
-3. resolves each target's address with `ssh -G <target>`, which prints the configuration and opens no connection. When the address is a loopback host and port, it tries a TCP connection to that port for at most 500 ms: success is `tunnel up` and refusal or timeout is `tunnel down`. A non-loopback address is `direct`, and a machine added with a command is `via command`;
+3. resolves each target's address with `ssh -G <target>`, which prints the configuration and opens no connection. For loopback hosts and ports, it reads one local listening-socket snapshot using `netstat`; a matching listener is `tunnel up` and an absent listener is `tunnel down`. It opens no connection. A non-loopback address is `direct`, and a machine added with a command is `via command`;
 4. prints one JSON reply with a version field, a bounded list of machines and an error list.
 
-The whole command has a 5 s budget. A machine whose probe fails keeps its other fields and shows `unknown` for the tunnel.
+The whole command has a 5 s budget. A machine whose listener check fails keeps its other fields and shows `unknown` for the tunnel.
 
 ## Safety
 
 - The command itself writes nothing; `ssh -G` evaluates the user's own ssh configuration, as every ssh call does.
 - Before invoking `hc`, the command checks that the local core is running. If the core stops between that check and the call, `hc` may start it again. The pane runs only while Herdr is open, so the core is normally already running.
 - Every input is local: Herdr's own output and local configuration files. Output strings are capped and rendered as text only.
-- `ssh -G` never connects. The TCP probe touches only loopback ports named in the ssh configuration.
+- `ssh -G` never connects. The tunnel check reads local listening sockets and opens no connection.
 - No machine names, hosts or paths are written into the product. The pane shows what the user's own configuration contains.
 
 ## Failure and edge cases
@@ -61,5 +61,5 @@ A spider release has no human version, so the pill shows the first seven hex cha
 
 ## Testing
 
-- The command: a fake `hc`, fake ssh configuration and a local listening socket cover connected, unreachable, tunnel up and down, direct, via command, missing configuration and the 5 s budget.
+- The command: a fake `hc`, fake ssh configuration and a fake local listening-socket snapshot cover connected, unreachable, tunnel up and down, direct, via command, missing configuration and the command budget.
 - The view: the existing panel test harness renders the rows, the footer, the unavailable state and the rail button's pressed state.

@@ -7,10 +7,9 @@ import { runHerdrCli } from '../setup/cli.js';
 import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import net from 'node:net';
-import { syncBuiltinESMExports } from 'node:module';
 
 describe('machines CLI', () => {
+  it('lists machines in help', async () => { let output = ''; await runHerdrCli(['--help'], { stdout: (text: string) => { output += text; } } as never); expect(output).toContain('machines --json'); });
   it('prints a version 1 status reply', async () => {
     let output = '';
     const ports = {
@@ -21,7 +20,8 @@ describe('machines CLI', () => {
       machines: {
         runHc: async () => JSON.stringify({ machines: [] }),
         sshConfig: async (_target: string) => '',
-        probe: async (_host: string, _port: number, _ms: number) => false,
+        listeners: async (_ms: number) => (_host: string, _port: number) => false,
+        localHerdrVersion: async (_ms: number) => null,
         readRoamConfig: async () => null,
         newestReleaseArchive: async () => null,
         readRecordedReleases: async () => null,
@@ -42,7 +42,8 @@ function fixture(rows: unknown[] = []): MachineStatusPorts {
   return {
     runHc: async () => JSON.stringify({ machines: rows }),
     sshConfig: async (_target: string) => 'hostname example.invalid\nport 2222\n',
-    probe: async (_host: string, _port: number, _ms: number) => false,
+    listeners: async (_ms: number) => (_host: string, _port: number) => false,
+    localHerdrVersion: async (_ms: number) => null,
     readRoamConfig: async () => null,
     newestReleaseArchive: async () => null,
     readRecordedReleases: async () => null,
@@ -74,24 +75,51 @@ describe('machine status', () => {
       if (target === 'down.invalid') return 'hostname ::1\nport 2345\n';
       return 'hostname example.invalid\nport 22\n';
     };
-    p.probe = async (host: string, port: number, ms: number) => host === '127.0.0.1' && port === 1234 && ms === 500;
+    const listeners = vi.fn(async (_ms: number) => (host: string, port: number) => host === '127.0.0.1' && port === 1234); p.listeners = listeners;
     expect((await collectMachineStatus(p)).machines.slice(1).map(m => m.tunnel)).toEqual(['up', 'down', 'direct', 'via', 'unknown']);
+    expect(listeners).toHaveBeenCalledTimes(1);
   });
 
-  it('starts probes in parallel and bounds a hung probe', async () => {
+  it('uses the remaining four second budget for a hanging ssh lookup', async () => {
     vi.useFakeTimers(); onTestFinished(() => { vi.useRealTimers(); });
-    const started: string[] = [];
-    const p = fixture([row('slow.invalid'), row('fast.invalid')]);
-    p.sshConfig = async (_target: string) => 'hostname localhost\nport 1234\n';
-    p.probe = (host: string, _port: number, _ms: number) => {
-      started.push(host);
-      return started.length === 1 ? new Promise<boolean>(() => {}) : Promise.resolve(true);
-    };
+    const p = fixture([row('slow.invalid')]); p.now = () => Date.now();
+    p.runHc = async (ms: number) => { expect(ms).toBe(3000); await new Promise<void>((resolve: () => void) => setTimeout(resolve, 2900)); return JSON.stringify({ machines: [row('slow.invalid')] }); };
+    const ssh = vi.fn((_target: string, _ms: number) => new Promise<string>(() => {})); p.sshConfig = ssh;
     const pending = collectMachineStatus(p);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(started).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(500);
-    expect((await pending).machines.slice(1).map(m => m.tunnel)).toEqual(['unknown', 'up']);
+    await vi.advanceTimersByTimeAsync(2900);
+    expect(ssh).toHaveBeenCalledWith('slow.invalid', 1100);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect((await pending).machines[1]?.tunnel).toBe('unknown');
+  });
+
+  it('skips temporary machines and gives non-connected states a reason', async () => {
+    const p = fixture([row('tmp.invalid', { temporary: true }), row('login.invalid', { state: 'needs_login' }), row('update.invalid', { state: 'needs_update', why: 'upgrade' })]);
+    expect((await collectMachineStatus(p)).machines.slice(1)).toMatchObject([
+      { name: 'login.invalid', state: 'unreachable', reason: 'needs_login' },
+      { name: 'update.invalid', state: 'unreachable', reason: 'upgrade' },
+    ]);
+  });
+
+  it('drops leading-dash targets without invoking ssh', async () => {
+    const p = fixture([row('bad.invalid', { target: '-oProxyCommand=x' })]);
+    const ssh = vi.fn(async (_target: string, _ms: number) => ''); p.sshConfig = ssh;
+    expect((await collectMachineStatus(p)).machines).toHaveLength(1);
+    expect(ssh).not.toHaveBeenCalled();
+  });
+
+  it('leaves the local build neutral and groups peers when releases are unrecorded', async () => {
+    const p = fixture([row('one.invalid'), row('two.invalid')]);
+    p.macBuild = async () => ({ sha: commit });
+    p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${digest}/cli` }, { alias: 'two.invalid', cli: `/fixture/spider-releases/${older}/cli` }] });
+    p.newestReleaseArchive = async () => ({ sha256: digest });
+    const reply = await collectMachineStatus(p);
+    expect(reply.machines[0]?.release).toEqual({ id: 'ccccccc', label: 'ccccccccc', newest: null });
+    expect(reply.releases).toEqual([{ id: 'aaaaaaa', label: 'aaaaaaa', newest: true, count: 1 }, { id: 'bbbbbbb', label: 'bbbbbbb', newest: false, count: 1 }]);
+  });
+
+  it('includes the local Herdr version if available', async () => {
+    const p = fixture(); p.localHerdrVersion = async (_ms: number) => '1.2.3';
+    expect((await collectMachineStatus(p)).machines[0]?.herdrVersion).toBe('1.2.3');
   });
 
   it('groups releases, marks the newest and uses recorded commit labels', async () => {
@@ -111,10 +139,11 @@ describe('machine status', () => {
       { id: 'aaaaaaa', label: 'ccccccccc', newest: true },
       { id: 'bbbbbbb', label: 'bbbbbbb', newest: false },
     ]);
-    expect(reply.releases).toEqual(expect.arrayContaining([
-      expect.objectContaining({ id: 'aaaaaaa', count: 2, newest: true }),
-      expect.objectContaining({ id: 'bbbbbbb', count: 1, newest: false }),
-    ]));
+    expect(reply.machines[0]?.release).toEqual({ id: 'aaaaaaa', label: 'ccccccccc', newest: true });
+    expect(reply.releases).toEqual([
+      { id: 'aaaaaaa', label: 'ccccccccc', count: 2, newest: true },
+      { id: 'bbbbbbb', label: 'bbbbbbb', count: 1, newest: false },
+    ]);
   });
 
   it('includes peers missing from Herdr and tolerates missing roaming config', async () => {
@@ -175,38 +204,43 @@ describe('local machine status ports', () => {
   });
 
   it('invokes only the expected read commands when the core is running', async () => {
+    vi.useFakeTimers(); onTestFinished(() => { vi.useRealTimers(); });
     const calls: { file: string; args: readonly string[]; timeout: number }[] = [];
     const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async (file: string, args: readonly string[], timeout: number) => {
       calls.push({ file, args, timeout });
       return file === 'hc' ? '{"machines":[]}' : 'hostname example.invalid\n';
     } });
-    await p.runHc(); await p.sshConfig('box.invalid');
+    await p.runHc(2500); await p.sshConfig('box.invalid', 1200);
     expect(calls).toEqual([
-      { file: 'hc', args: ['machine', 'ls', '--json'], timeout: 3000 },
-      { file: 'ssh', args: ['-G', '--', 'box.invalid'], timeout: 2000 },
+      { file: 'hc', args: ['machine', 'ls', '--json'], timeout: 2500 },
+      { file: 'ssh', args: ['-G', '--', 'box.invalid'], timeout: 1200 },
     ]);
   });
 
-  it('probes localhost using a loopback address against a listening socket', async () => {
-    const server = net.createServer();
-    const original = net.connect;
-    const hosts: string[] = [];
-    const spy = vi.spyOn(net, 'connect');
-    onTestFinished(async () => {
-      spy.mockRestore(); syncBuiltinESMExports();
-      if (server.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-    });
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-    const address = server.address();
-    if (!address || typeof address === 'string') throw new Error('No local listener');
-    spy.mockImplementation(((options: { host: string; port: number }) => {
-      hosts.push(options.host);
-      return original({ host: '127.0.0.1', port: options.port });
-    }) as typeof net.connect);
-    syncBuiltinESMExports();
-    const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async (_file: string, _args: readonly string[], _timeout: number) => '' });
-    expect(await p.probe('localhost', address.port, 500)).toBe(true);
-    expect(hosts).toEqual(['127.0.0.1']);
+  it('reads one netstat snapshot and guards non-loopback hosts', async () => {
+    const calls: { file: string; args: readonly string[]; timeout: number }[] = [];
+    const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async (file: string, args: readonly string[], timeout: number) => {
+      calls.push({ file, args, timeout }); return 'tcp4 0 0 127.0.0.1.1234 *.* LISTEN\ntcp6 0 0 ::1.2345 *.* LISTEN\ntcp 0 0 0.0.0.0:3456 0.0.0.0:* LISTEN\ntcp 0 0 127.0.0.1:4567 0.0.0.0:* LISTEN\ntcp6 0 0 *.5678 *.* LISTEN\ntcp 0 0 127.0.0.1.6789 *.* ESTABLISHED\n';
+    } });
+    const listening = await p.listeners(1000);
+    expect([listening('localhost', 1234), listening('::1', 2345), listening('127.0.0.1', 4567), listening('::1', 5678), listening('127.0.0.1', 6789), listening('192.0.2.1', 1234)]).toEqual([true, true, true, true, false, false]);
+    expect(calls).toEqual([{ file: 'netstat', args: ['-an', '-p', 'tcp'], timeout: 1000 }]);
+  });
+
+  it('treats a failed listener snapshot as unknown', async () => {
+    const p = fixture([row('one.invalid')]);
+    p.sshConfig = async (_target: string, _ms: number) => 'hostname localhost\nport 1234\n';
+    p.listeners = async (_ms: number) => { throw new Error('unavailable'); };
+    expect((await collectMachineStatus(p)).machines[1]?.tunnel).toBe('unknown');
+  });
+
+  it('uses the same core preflight for the local version command', async () => {
+    const calls: string[] = [];
+    const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async (file: string, args: readonly string[], _timeout: number) => { calls.push(`${file} ${args.join(' ')}`); return '{"version":"1.2.3"}'; } });
+    expect(await p.localHerdrVersion(900)).toBe('1.2.3');
+    expect(calls).toEqual(['hc server status --json']);
+    const stopped = factory()('/fixture', { coreAvailable: async () => false, runFile: async (_file: string, _args: readonly string[], _timeout: number) => { throw new Error('must not run'); } });
+    await expect(stopped.localHerdrVersion(900)).rejects.toThrow();
   });
 
   it('reads the newest archive and process and the recorded releases without changing them', async () => {

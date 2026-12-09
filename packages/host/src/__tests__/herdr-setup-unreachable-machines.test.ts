@@ -45,10 +45,25 @@ async function omitRemote(f: SetupFixture) {
   await f.h.scenario({ steps: [{ argvPrefix: ['machine', 'ls'], reply: { machines: machines.filter(row => row.name !== remote) } }] });
 }
 
-test('setup rejects a configured machine missing from the core inventory', async () => {
+test('setup installs the local look when a configured machine is missing', async () => {
   const f = await fixture();
   await omitRemote(f);
+  const start = (await f.h.calls()).length;
+  const { result, warnings } = await apply(f);
+  expect(warnings).toEqual([expect.stringContaining(remote)]);
+  expect(await remoteCalls(f, start)).toEqual([]);
+  expect(result.writes).toContain(join(f.request.config.app.home, 'keys.json'));
+  expect(await readJournal(f.request.journalRoot)).toMatchObject({ verified: true, pendingRuntimes: [remote] });
+});
+
+test('setup refuses duplicate core inventory entries before installing', async () => {
+  const f = await fixture();
+  const { machines } = await f.h.cli(['machine', 'ls', '--json']) as { machines: { name: string; id: string }[] };
+  const match = machines.find(row => row.name === remote)!;
+  cleanup.push(() => f.h.scenario({}));
+  await f.h.scenario({ steps: [{ argvPrefix: ['machine', 'ls'], reply: { machines: [...machines, { ...match, id: 'duplicate-core' }] } }] });
   await expect(apply(f)).rejects.toMatchObject({ code: 'machine-not-found' });
+  expect((await readJournal(f.request.journalRoot)).verified).not.toBe(true);
 });
 
 test('doctor reports a failure for a configured machine missing from the core inventory', async () => {

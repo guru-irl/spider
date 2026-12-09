@@ -765,6 +765,28 @@ it.each(["bare shell", "Pi launch"] as const)("checks a restored terminal when r
   expect(f.effects).toEqual([]);
 });
 
+it.each([
+  ["unknown child probe", false, false],
+  ["unknown child probe after confirmation", false, true],
+  ["unverified child ancestry", true, false],
+  ["unverified child ancestry after confirmation", true, true],
+] as const)("keeps Stop pending for a restored shell with %s", async (_name, unverified, confirmed) => {
+  const f = fixture(); f.replicate(stopped);
+  if (confirmed) expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  let gone = false;
+  f.io.terminals = async () => [{ terminal: "restored", state: "live", pid, kind: "session", plainShell: true }];
+  f.io.tree = async () => ({ groups: [], descendants: [{ pid: child, startIdentity: "child-birth", command: "pi",
+    ...(unverified ? { ancestryVerified: false as const } : {}) }] });
+  f.io.probe = async target => target === pid ? { kind: "live", startIdentity: "shell", pi: false }
+    : gone ? { kind: "absent" } : unverified ? { kind: "live", startIdentity: "child-birth", pi: true } : { kind: "unknown" };
+  if (confirmed) expect((await f.runtime.observeStopped(stopped)).evidence.kind).toBe("pending");
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([]);
+  gone = true;
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  expect(f.effects).toEqual([]);
+});
+
 it("late terminals invalidate the cheap confirmation after a lost launch reply", async () => {
   const f = fixture();
   expect(await f.runtime.start(running, { ...f.placement, stores: [...f.placement.stores] })).toMatchObject({ ok: false, refusal: { code: "start-pending" } });

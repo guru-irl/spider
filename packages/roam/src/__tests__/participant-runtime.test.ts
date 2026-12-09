@@ -46,13 +46,13 @@ import { enrollFixtureCore } from "./supervisor-core-fixture";
 const BOX = "00000000-0000-4000-8000-000000000002", HUB = "00000000-0000-4000-8000-000000000001";
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); vi.restoreAllMocks(); });
-function fixture(enabled = true, homed = true) {
+function fixture(enabled = true, homed = true, coreId = "fixture-core") {
   const global = createReplica("global", BOX), worktree = createReplica("worktree", BOX); fixtures.push(global, worktree);
   const config = { enabled, role: "box" as const, machineId: BOX, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture.service", syncMs: 120000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
   mkdirSync(join(global.root, "roam"), { mode: 0o700 });
   writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
   writeFileSync(join(global.root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
-  enrollFixtureCore(global.root);
+  enrollFixtureCore(global.root, coreId);
   const file = join(worktree.root, "s.jsonl"); writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "s-1", cwd: worktree.root }) + "\n", { mode: 0o600 });
   global.db.prepare("UPDATE roam_meta SET capture_enabled=1 WHERE id=1").run();
   if (homed) global.db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at) VALUES (?,?,2,?,1)").run("s-1", BOX, "move-1");
@@ -899,7 +899,7 @@ it("retire-only durably stops every local session through the bounded stop port"
 }, 5000);
 
 async function productionLaunchFixture(exitCode: number | null, signal: number | null, pi = "/home/fixture/pi") {
-  const f = fixture(), agentDir = join(f.global.root, "agent"), operationId = "launch-fixture";
+  const f = fixture(true, true, "core-1"), agentDir = join(f.global.root, "agent"), operationId = "launch-fixture";
   mkdirSync(agentDir, { mode: 0o700 });
   await f.global.db.raw.backup(join(f.global.root, "spider.db"));
   vi.stubEnv("SPIDER_ROAM_PI", pi);
@@ -933,27 +933,48 @@ async function productionLaunchFixture(exitCode: number | null, signal: number |
 it("restarts an enrolled session in the last observed live placement after terminal removal", async () => {
   const f = await productionLaunchFixture(null, null);
   const bootId = async () => "boot-1", probe = async () => ({ kind: "live" as const, startIdentity: "fixture-start" });
-  const launcher = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 123, startIdentity: "launcher" }, probe, { bootId });
+  let launcher: Awaited<ReturnType<typeof claimIdLock>> | undefined, owner: Awaited<ReturnType<typeof claimIdLock>> | undefined;
+  try {
+  launcher = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 123, startIdentity: "launcher" }, probe, { bootId });
   const handoff = await launcher.prepareHandoff(f.operationId);
-  const owner = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 987, startIdentity: "fixture-start" }, probe, { bootId, handoff });
+  owner = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 987, startIdentity: "fixture-start" }, probe, { bootId, handoff });
   const ready = { origin: "hub-operation" as const, opId: f.operationId, sessionId: "s-1", epoch: 2,
     file: f.intent.file, cwd: f.intent.cwd, core: "core-1", terminal: "terminal-1" };
   recordReadiness(f.f.ports.journal, ready); writeLocal(f.f.global.db, "participant-ready", "s-1", ready);
   writeLocal(f.f.global.db, "herdr-placement", "s-1", { "herdr.space": "space-a", "herdr.tab": "tab-a" });
   Object.assign(f.terminal.labels, { "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
   f.terminal.state = "live";
-  try {
+    for (const key of ["spider.kind", "spider.session", "spider.machine", "spider.roam.epoch", "spider.roam.operation"] as const) {
+      const previous = f.terminal.labels[key]; f.terminal.labels[key] = "other";
+      expect(await f.input.owner(f.intent)).toMatchObject({ kind: "live" });
+      expect(readLocal(f.f.global.db, "herdr-placement", "s-1")).toEqual({ "herdr.space": "space-a", "herdr.tab": "tab-a" });
+      f.terminal.labels[key] = previous;
+    }
     expect(await f.input.owner(f.intent)).toMatchObject({ kind: "live" });
+    const changes = (f.f.global.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+    expect(await f.input.owner(f.intent)).toMatchObject({ kind: "live" });
+    expect((f.f.global.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n).toBe(changes);
     f.terminal.state = "finished";
     await owner.release();
-    let placement: Readonly<Record<string, string>> | undefined;
+    const lookup = launcherModule.createLocalExactHc({ coreId: async () => "core-1", async invoke(argv) {
+      if (argv[0] === "ls") return { terminals: [{ address: "older-terminal" }] };
+      if (argv[0] === "get") return { address: "older-terminal", created_ms: 1, labels: {
+        "spider.kind": "session", "spider.session": "s-1", "herdr.space": "space-a", "herdr.tab": "tab-a" } };
+      throw new Error("unexpected lookup");
+    }, async invokeTracked() { throw new Error("unexpected launch"); } });
+    Object.assign(f.localHc, { placementLabels: lookup.placementLabels, async run() { return { terminal: "new-terminal" }; } });
+    let placement: Readonly<Record<string, string>> | undefined, afterLaunch: Readonly<Record<string, string>> | undefined;
     vi.mocked(launcherModule.createExactLaunchAdapter).mockImplementation(({ hc }) => ({ async launch() {
       placement = await hc.placementLabels!("s-1", new AbortController().signal);
+      await hc.run({ sessionId: "s-1", terminal: { labels: { "spider.kind": "session", "spider.session": "s-1", ...placement } } } as never,
+        { started() {}, exited() {} });
+      afterLaunch = await hc.placementLabels!("s-1", new AbortController().signal);
       return { kind: "adopted-exited", operationId: f.operationId };
     } }) as never);
     await f.input.launch(f.intent, f.operationId, "reconcile");
     expect(placement).toEqual({ "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
-  } finally { await f.service.stop(); await owner.release(); await launcher.release(); vi.unstubAllEnvs(); }
+    expect(afterLaunch).toEqual({ "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
+  } finally { await f.service.stop(); await owner?.release(); await launcher?.release(); vi.unstubAllEnvs(); }
 }, 5000);
 
 it.each([

@@ -12,6 +12,7 @@ import type { HostIntent, Clock, Diagnostic, IntercomLifecycle, Journal } from "
 import { readLocal } from "@spider/db-core/roam/local-state";
 import type { BoxLocalOrigin } from "./session-control";
 import type { Probe, Readiness } from "@spider/db-core/roam/types";
+import { parseReadiness } from "@spider/db-core/roam/readiness";
 import { createHcClient } from "@spider/herdr/client/hc";
 import { bootIdChanged, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases, type ProcessIdentity, type ProcessInventoryPorts, type ProcessProbe } from "@spider/herdr/sessions/lease";
@@ -19,7 +20,7 @@ import { createProcessPresence } from "@spider/herdr/sessions/presence";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { createIntentStore } from "./intent";
 import { createExactLaunchAdapter, createProductionLocalExactHc, type LocalExactHc } from "./launcher";
-import { withDurablePlacement } from "./relocate/herdr-placement";
+import { rememberHerdrPlacement, withDurablePlacement } from "./relocate/herdr-placement";
 import { localShellInspection, removeRestoredShells } from "./relocate/restored-shell";
 import { safeLaunchExit, type LaunchExit } from "./hosting-warning";
 import { safeCauseCode } from "./cause-codes";
@@ -383,11 +384,42 @@ async function startEnrolledSupervisor(root: string, options: { coreState: Super
     const stopSessions = () => retireParticipantSessions(runtime.agent, stop.stop);
     const recoveryTransport = createTransport({ binary: options.coreState.pin.binary, env, enrolled: runtime.config.peers });
     const connection = createProductionSupervisorConnection({ root, config: runtime.config, globalDb: runtime.db, transport: recoveryTransport, stopSessions });
+    async function observeOwner(intent: HostIntent): Promise<Probe> {
+      const observed = await owner(root, intent, system);
+      if (observed.kind !== "live") return observed;
+      try {
+        const stored = readLocal<unknown>(runtime.db, "participant-ready", intent.sessionId);
+        if (!stored) return observed;
+        const ready = parseReadiness(stored), lock = await inspectIdLock(join(root, "herdr"), intent.sessionId);
+        if (ready.sessionId !== intent.sessionId || ready.epoch !== intent.epoch || ready.file !== intent.file || ready.cwd !== intent.cwd ||
+            ready.core !== core.coreId || !lock || lock.pendingOperationId !== null || lock.identity.pid !== observed.identity.pid ||
+            lock.identity.startIdentity !== observed.identity.startTime) return observed;
+        if (ready.origin === "hub-operation") {
+          if (lock.operationId !== ready.opId || JSON.stringify(readReadiness(runtime.journal, ready.opId)) !== JSON.stringify(ready)) return observed;
+        } else {
+          const origin = readLocal<BoxLocalOrigin>(runtime.db, "participant-origin", intent.sessionId);
+          if (ready.machineId !== runtime.config.machineId || !origin || origin.stopped || origin.pid !== lock.identity.pid ||
+              origin.startIdentity !== lock.identity.startIdentity) return observed;
+        }
+        const before = await eventClient.identity();
+        const terminal = await eventClient.get(ready.terminal as TerminalAddress, { timeoutMs: runtime.config.limits.controlMs });
+        const after = await eventClient.identity();
+        if (before.coreId !== ready.core || after.coreId !== ready.core || terminal.address !== ready.terminal || terminal.state !== "live" ||
+            terminal.labels["spider.kind"] !== "session" || terminal.labels["spider.session"] !== intent.sessionId ||
+            terminal.labels["spider.machine"] !== runtime.config.machineId || terminal.labels["spider.roam.epoch"] !== String(intent.epoch) ||
+            ready.origin === "hub-operation" && terminal.labels["spider.roam.operation"] !== ready.opId) return observed;
+        const confirmed = await owner(root, intent, system);
+        if (confirmed.kind === "live" && confirmed.identity.bootId === observed.identity.bootId && confirmed.identity.pid === observed.identity.pid &&
+            confirmed.identity.startTime === observed.identity.startTime && JSON.stringify(readLocal(runtime.db, "participant-ready", intent.sessionId)) === JSON.stringify(stored))
+          rememberHerdrPlacement(runtime.db, intent.sessionId, terminal.labels, true);
+      } catch { /* Placement is best effort; a failed lookup must not change owner liveness. */ }
+      return observed;
+    }
     const supervisor = createParticipantSupervisor({ root, agent: runtime.agent, clock, diagnostics, connection,
       async identityCurrent() { const current = readLocalIdentity(root); return current.role === "box" && current.machineId === runtime.config.machineId && current.hubMachineId === runtime.config.hubMachineId && participantCaptureReady(root, current.machineId); },
       events: createSupervisorEvents(runtime.db.raw.name, eventClient),
       async beforeInspect(sessionId) { await observeHosting({ ...hosting, sessionId }); },
-      owner: intent => owner(root, intent, system),
+      owner: observeOwner,
       async launch(intent, operationId, mode, beforeSpawn: LaunchInvocation["beforeSpawn"] = async () => "pending") {
         const currentCore = await hc.coreId(new AbortController().signal);
         const bytes = await readFile(intent.file), absolutePi = env.SPIDER_ROAM_PI;

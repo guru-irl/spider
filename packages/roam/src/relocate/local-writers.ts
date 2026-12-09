@@ -13,16 +13,20 @@ import { openLinkedStore } from "@spider/db-core/roam/store-links";
 import { contextStoreLinks } from "./context-placement";
 import type { PlacementV1, RelocateAdapterOptions, SessionId } from "./types";
 
-export function runDefinitelyGone(pid: number | null, birth: string | null): boolean {
-  if (!pid) return false;
-  try {
-    const current = processStartIdentity(pid);
-    return current === null || Boolean(birth && current !== birth);
-  } catch { return false; }
-}
-
 const startupMs = 30_000;
 const clockSlackMs = 3_000;
+
+function currentBootCutoff(now = Date.now()): number { return now - uptime() * 1000 - clockSlackMs; }
+
+export function runDefinitelyGone(value: number | null, birth: string | null, startedAt: number | null, bootCutoff: number = currentBootCutoff()): boolean {
+  const child = pid(value);
+  if (!child) return false;
+  if (startedAt !== null && startedAt < bootCutoff) return true;
+  // Legacy runs lack a birth fingerprint. Only a birth near the recorded
+  // launch belongs to the run, but an absent leader may still have children.
+  return !writerStillPresent(child, birth, true,
+    startedAt === null ? undefined : [startedAt - clockSlackMs, startedAt + startupMs]);
+}
 
 function runWriterBlockers(db: Db, id: SessionId): string[] {
   const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map(column => column.name));
@@ -36,22 +40,13 @@ function runWriterBlockers(db: Db, id: SessionId): string[] {
     AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as {
       id: string; pid: number | null; birth: string | null; started: number | null; launching: number | null; status: string;
     }[];
-  const now = Date.now();
+  const now = Date.now(), bootCutoff = currentBootCutoff(now);
   return rows.filter(row => {
     const child = pid(row.pid);
     // Waiting is an explicit request for a reply, not a launch in progress.
     // Age alone cannot settle it; Stop can reap the row after proving absence.
     if (!child) return row.status === "waiting" || row.launching !== null && now - row.launching < startupMs;
-    if (row.birth) return !runDefinitelyGone(child, row.birth);
-    // Legacy runs lack a birth fingerprint. A live PID by itself may just be
-    // a recycled number; only a birth near the recorded launch belongs here.
-    if (!row.started) return false;
-    try {
-      const current = processStartIdentity(child);
-      if (!current) return false;
-      const born = identityStartedAt(child, current);
-      return born !== null && born >= row.started - clockSlackMs && born <= row.started + startupMs;
-    } catch (error) { return (error as NodeJS.ErrnoException).code !== "EPERM"; }
+    return !runDefinitelyGone(child, row.birth, row.started, bootCutoff);
   }).map(row => row.status === "waiting"
     ? `subagent run ${safeName(row.id)} is waiting for a reply. Answer or stop it before moving.`
     : row.pid ? `PID ${row.pid} (pi)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
@@ -91,7 +86,7 @@ function differentPids(manifest: unknown, receipt: unknown): boolean {
 }
 // Linux's precise birth fingerprint is boot-relative; convert it to a wall
 // time only for records that predate persisted identities.
-function identityStartedAt(value: number, identity: string): number | null {
+function identityStartedAt(value: number, identity: string): number {
   if (identity.startsWith("posix:")) {
     const text = identity.slice(6);
     return Date.parse(/(?:GMT|UTC)$/.test(text) ? text : `${text} UTC`);
@@ -99,24 +94,24 @@ function identityStartedAt(value: number, identity: string): number | null {
   if (identity.startsWith("linux:")) {
     const text = execFileSync("/bin/ps", ["-p", String(value), "-o", "lstart="],
       { encoding: "utf8", timeout: 1000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
-    if (processStartIdentity(value) !== identity) return null;
+    if (processStartIdentity(value) !== identity) return NaN;
     return Date.parse(`${text} UTC`);
   }
   return NaN;
 }
 
-type JobPidState = "live" | "absent" | "unrelated" | "unknown";
-function jobPidState(value: number, recorded: unknown, writtenAt: number): JobPidState {
+function writerStillPresent(value: number, recorded: unknown, groupLeader: boolean, startWindow?: readonly [number, number]): boolean {
   try {
     const identity = processStartIdentity(value);
-    if (!identity) return "absent";
-    if (typeof recorded === "string" && recorded) return identity === recorded ? "live" : "unrelated";
+    // A detached group can outlive its leader. An inconclusive group probe
+    // is not proof of absence, but a reused leader PID rules out the old group.
+    if (!identity) return groupLeader && groupHasLiveMembers(value) !== false;
+    if (typeof recorded === "string" && recorded) return identity === recorded;
+    if (!startWindow) return true;
     const started = identityStartedAt(value, identity);
-    if (started === null) return "unrelated";
-    if (!Number.isFinite(started)) return "unknown";
-    return started <= writtenAt + clockSlackMs ? "live" : "unrelated";
+    return !Number.isFinite(started) || (started >= startWindow[0] && started <= startWindow[1]);
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM" ? "unrelated" : "unknown";
+    return (error as NodeJS.ErrnoException).code !== "EPERM";
   }
 }
 
@@ -169,7 +164,7 @@ export async function scanBackgroundScratch(id: SessionId, scratch: string, opti
     if (!options.strict && (error as NodeJS.ErrnoException).code === "ENOENT") return { blockers, excludedRoots, complete };
     throw error;
   }
-  const now = Date.now(), bootCutoff = now - uptime() * 1000 - clockSlackMs;
+  const now = Date.now(), bootCutoff = currentBootCutoff(now);
   for (const entry of entries) {
     if (!entry.isDirectory()) {
       if (entry.isSymbolicLink()) complete = false;
@@ -194,14 +189,8 @@ export async function scanBackgroundScratch(id: SessionId, scratch: string, opti
     if (manifestTime < bootCutoff) continue;
     const writerFor = (role: "supervisor" | "child"): number | undefined => {
       const pidKey = `${role}Pid` as const, birthKey = `${role}StartIdentity` as const;
-      const stillWriting = (candidate: number, birth: unknown, writtenAt: number): boolean => {
-        if (writtenAt < bootCutoff) return false;
-        const state = jobPidState(candidate, birth, writtenAt);
-        // An exit receipt does not prove the group emptied. A different
-        // live leader birth, on the other hand, rules out this job's group.
-        return state === "live" || state === "unknown" ||
-          role === "supervisor" && state === "absent" && groupHasLiveMembers(candidate) !== false;
-      };
+      const stillWriting = (candidate: number, birth: unknown, writtenAt: number): boolean =>
+        writtenAt >= bootCutoff && writerStillPresent(candidate, birth, role === "supervisor", [-Infinity, writtenAt + clockSlackMs]);
       const manifestPid = pid(manifest[pidKey]);
       if (manifestPid && stillWriting(manifestPid, manifest[birthKey], manifestTime)) return manifestPid;
       const receiptPid = pid(receipt?.[pidKey]);

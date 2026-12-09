@@ -91,4 +91,3 @@ export async function assertRemoteRuntimeLocation(hc: HcClient, target: Pick<Run
     throw new HerdrError('unsafe-runtime-path', message);
   }
 }
-

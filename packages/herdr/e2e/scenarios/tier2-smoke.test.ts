@@ -7,7 +7,6 @@ import { defaultCoreSocket } from '../harness/environment.js';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { marker } from '../fixtures/scripted-provider.js';
 import { writeScript, type InteractiveDriver } from '../harness/pi.js';
@@ -52,7 +51,7 @@ export const scenarios: readonly ScenarioDefinition[] = [{
     await writeFile(globalConfig, JSON.stringify({ ...JSON.parse(await readFile(globalConfig, 'utf8')), 'herdr.enabled': true }));
     const payload = "printf 'remote-effect\\n' > remote-effect.txt; printf 'remote-out\\n'; printf 'remote-err\\n' >&2; exit 23";
     await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: {
-      missing: [{ steps: [{ tool: { id: 'missing-runtime', name: 'spider', arguments: { action: 'exec', language: 'shell', on: suite.cores!.machine, code: payload } } }] }, { steps: [{ text: 'refusal observed' }] }],
+      unsafe: [{ steps: [{ tool: { id: 'unsafe-runtime', name: 'spider', arguments: { action: 'exec', language: 'shell', on: suite.cores!.machine, code: "printf 'unsafe-effect\\n' > unsafe-effect.txt" } } }] }, { steps: [{ text: 'refusal observed' }] }],
       remote: [{ steps: [{ tool: { id: 'remote-exec', name: 'spider', arguments: { action: 'exec', language: 'shell', on: suite.cores!.machine, code: payload } } }] }, { steps: [{ text: 'remote complete' }] }],
       local: [{ steps: [{ tool: { id: 'local-exec', name: 'spider', arguments: { action: 'exec', language: 'shell', code: "printf 'local-effect\\n' > local-effect.txt; printf 'local-out\\n'" } } }] }, { steps: [{ text: 'local complete' }] }],
     } });
@@ -67,22 +66,13 @@ export const scenarios: readonly ScenarioDefinition[] = [{
       await pi.key('\u0015');
       await waitFor('owned editor cleared', () => pi.draft(), text => text === '', deadline(20_000));
       const before = await app.ls();
-      await pi.prompt(`${marker('missing')} run the selected remote command`);
-      const refused = await pi.toolResult('missing-runtime', deadline(60_000));
-      await suite.evidence('missing-runtime-control.json', refused);
-      expect(refused.isError).toBe(true);
-      expect(JSON.stringify(refused.result)).toMatch(/runtime-not-installed|runtime.*missing|runtime.*not installed/i);
+      expect((await suite.remote.exec(`test ! -e ${quote(runtimePath)}`)).exitCode).toBe(0);
       expect((await suite.remote.exec(`test ! -e ${quote(remote.root + '/remote-effect.txt')}`)).exitCode).toBe(0);
-      // This smoke stages the shipped artifact only. Full setup and first-install acceptance remain S05.
-      const upload = await suite.cores!.hc(['file', 'write', '--on', suite.cores!.machine, '--json', runtimePath], 'local', { input: runtimeBytes.toString() });
-      expect(upload.exitCode).toBe(0);
-      const install = await suite.remote.exec(`${quote(nodeWrapper)} ${quote(runtimePath)} --install ${quote(remote.root + '/runtime')}`);
-      const probe = await suite.remote.exec(`${quote(nodeWrapper)} ${quote(runtimePath)} --probe ${quote(remote.root + '/runtime')}`);
-      await suite.evidence('runtime-staging.json', { upload, install, probe });
-      expect(install.exitCode).toBe(0); expect(probe.exitCode).toBe(0);
       await pi.prompt(`${marker('remote')} run the selected remote command`);
       const completed = await pi.toolResult('remote-exec', deadline(90_000));
       await suite.evidence('remote-tool-result.json', completed);
+      expect(completed.isError).toBe(true);
+      expect((await suite.remote.exec(`test -f ${quote(runtimePath)}`)).exitCode).toBe(0);
       const result = (completed.result as { details: { stdout: string; stderr: string; exitCode: number; remote: { machine: string; jobId: string; address: string }; backgroundLogs: { stdout: string; stderr: string } } }).details;
       expect(result).toMatchObject({ stdout: 'remote-out\n', stderr: 'remote-err\n', exitCode: 23, remote: { machine: suite.cores!.machine } });
       expect(result.remote.jobId).toBeTruthy(); expect(result.remote.address).toMatch(/^dest\.invalid\//);
@@ -91,6 +81,14 @@ export const scenarios: readonly ScenarioDefinition[] = [{
       expect(await readFile(result.backgroundLogs.stdout, 'utf8')).toBe('remote-out\n');
       expect(await readFile(result.backgroundLogs.stderr, 'utf8')).toBe('remote-err\n');
       await suite.keepEvidence(result.backgroundLogs.stdout, 'payload.stdout'); await suite.keepEvidence(result.backgroundLogs.stderr, 'payload.stderr');
+      const unsafeEffect = remote.root + '/unsafe-effect.txt';
+      expect((await suite.remote.exec(`test ! -e ${quote(unsafeEffect)} && chmod 0770 ${quote(remote.root + '/runtime')}`)).exitCode).toBe(0);
+      await pi.prompt(`${marker('unsafe')} run the selected remote command`);
+      const refused = await pi.toolResult('unsafe-runtime', deadline(60_000));
+      await suite.evidence('unsafe-runtime-control.json', refused);
+      expect(refused.isError).toBe(true);
+      expect(JSON.stringify(refused.result)).toMatch(/unsafe.runtime|runtime.*(permission|writ)/i);
+      expect((await suite.remote.exec(`test ! -e ${quote(unsafeEffect)}`)).exitCode).toBe(0);
       await pi.prompt(`${marker('local')} run locally without on`);
       const local = await pi.toolResult('local-exec', deadline(60_000));
       await suite.evidence('local-tool-control.json', local);

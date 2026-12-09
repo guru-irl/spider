@@ -8,6 +8,7 @@ import { createHcClient } from '../client/hc.js';
 import { monitorFixture } from './herdr-monitor-fixture.js';
 import { terminal as fixtureTerminal } from './testutil.js';
 import { releaseRemoteJob } from '../jobs/observer.js';
+import { parseRuntimeRequest } from '../remote/runtime.js';
 import { herdrErrorNotice } from '../notices.js';
 import type { JobId, JobRecord, Owner, RunId, TerminalAddress, TerminalSummary } from '../contracts.js';
 const owner = { sessionId: 'session', generation: 'generation', terminal: { address: 'agent', coreId: 'core', terminalId: 'agent', socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', name: null, sessionFile: null } as Owner;
@@ -16,6 +17,22 @@ const job: JobRecord = { version: 1, id: 'job' as JobId, kind: 'exec', owner, ma
 const requestSha256 = 'a'.repeat(64);
 const labels = { 'spider.machine': 'remote.invalid', 'spider.kind': 'exec', 'spider.job': 'job', 'spider.session': 'session', 'spider.owner-core': 'core', 'spider.owner-terminal': 'agent' };
 const terminal = (extra = {}) => ({ address: 'remote.invalid/job' as TerminalAddress, state: 'live', parent: null, labels: { ...labels, ...extra }, status: null, exitCode: null, reason: null, signal: null, finishedAt: null }) as TerminalSummary;
+
+test('a delayed label lookup still releases within the requested window', async () => {
+  let now = 1000, reads = 0;
+  const writes: unknown[] = [];
+  await releaseRemoteJob(job, { hc: {
+    get: async () => { if (++reads === 1) { now += 12000; throw Object.assign(new Error('not found'), { code: 'not_found' }); } return terminal(); },
+    fileRead: async () => Buffer.from(requestSha256),
+  }, nonce: 'nonce', releaseDeadlineAt: 61000, clock: () => now,
+  releaseFileWriter: async (_job, bytes) => { writes.push(JSON.parse(bytes.toString())); } });
+  expect(writes).toEqual([{ version: 1, jobId: 'job', nonce: 'nonce', requestSha256, releasedAt: 13000 }]);
+});
+
+test('destination accepts a release window longer than a slow label lookup', () => {
+  const request = parseRuntimeRequest({ version: 1, jobId: 'job', nonce: '0123456789abcdef', programNonce: 'f'.repeat(32), argv: ['node'], cwd: null, env: {}, files: [], releaseWindowMs: 60000 }, '/fixture/job');
+  expect(request.releaseWindowMs).toBe(60000);
+});
 
 test('a child job cannot release until hc confirms its run label too', async () => {
   let confirmed = false;

@@ -10,6 +10,17 @@ vi.mock("node:child_process", async (original) => {
   return { ...childProcess, execFile };
 });
 
+it("can verify the calling process when explicitly targeted under a pane", async () => {
+  const owner = 83001, uid = process.getuid!();
+  const rows = { stdout: `${owner} 1 ${owner} ${uid} S shell\n${process.pid} ${owner} ${owner} ${uid} S pi` };
+  list.mockResolvedValueOnce(rows).mockResolvedValueOnce(rows);
+  const probe = vi.spyOn(identities, "processStartIdentity").mockReturnValue("current-birth");
+  try {
+    expect((await localProcessTree(owner, { verifyAncestry: true, targetPid: process.pid, allowSelf: true })).descendants)
+      .toEqual([{ pid: process.pid, startIdentity: "current-birth", command: "pi" }]);
+  } finally { probe.mockRestore(); }
+});
+
 it("retains sightings but cannot verify descendants under a PID reused outside the stop tree", async () => {
   const owner = 83001, replaced = 83002, grandchild = 83003, verified = 83004, uid = process.getuid!();
   const row = (pid: number, parent: number) => `${pid} ${parent} ${pid} ${uid} S fixture`;

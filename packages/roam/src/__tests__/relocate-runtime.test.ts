@@ -30,7 +30,7 @@ import { startV0Hub } from "../relocate/runtime";
 import { requestV0Services } from "../relocate/service";
 import { revokeMachine } from "../revocation";
 import { openJournal } from "../journal";
-import { createLocalRuntime, createLocalIO, localLaunchEnvironment, seedLocalPlacement, type LocalIO } from "../relocate/local";
+import { createLocalRuntime, createLocalIO, localLaunchEnvironment, seedLocalPlacement, stopLocalSession, type LocalIO } from "../relocate/local";
 import * as localProcesses from "../relocate/local-process";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { createHomeSupervisor } from "../relocate/supervisor";
@@ -307,11 +307,37 @@ describe("v0 local runtime",()=>{
   expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"unknown"});
   expect((await native.inspect(id))?.pendingOperationId).toBe("pending-operation");
  });
- it.each([null,42])("does not treat a restored shell with unverified PID %s as a Pi owner",async pid=>{
+ it.each([
+  ["plain shell", 42, ["/bin/bash"], {pid:42,name:"bash"}, "free"],
+  ["non-shell command", 42, ["/usr/bin/node"], {pid:42,name:"node"}, "unknown"],
+  ["shell with a Pi foreground", 42, ["/bin/bash"], {pid:43,name:"pi"}, "unknown"],
+  ["missing foreground", 42, ["/bin/bash"], null, "unknown"],
+  ["missing PID", null, ["/bin/bash"], null, "unknown"],
+ ] as const)("handles an unknown process probe with %s", async (_name, pid, command, foreground, expected) => {
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
-  f.setTerminals([{terminal:"t7",state:"live",pid,kind:"session"}]);
+  vi.spyOn(hcApi,"invokeCli").mockImplementation(async (_binary, argv) => argv[0] === "ls"
+   ? {terminals:[{address:"t7",state:"live",pid}]}
+   : {address:"t7",state:"live",pid,argv:command,foreground,labels:{"spider.kind":"session","spider.session":id}});
+  f.io.terminals=createLocalIO(f.options).terminals;
   f.io.probe=async()=>({kind:"unknown"});
-  expect(await local.owner(id)).toEqual({kind:"free"});
+  expect(await local.owner(id)).toEqual({kind:expected});
+  if (expected === "unknown") {
+   expect((await local.start(f.home,f.placement)).ok).toBe(false);
+   expect(f.launches).toHaveLength(0);
+  }
+ });
+ it.each([true, false])("retries a changed child ancestry before stopping (settles=%s)", async settles => {
+  const f=runtimeFixture();
+  const moving={...f.home,state:"moving" as const,destination:hub,moveId:f.home.moveId!};
+  claimFixtureLock(f);
+  let owner=true, child=true, reads=0;
+  f.io.probe=async pid => pid === 42 && owner ? {kind:"live",startIdentity:"pi-42",pi:true}
+   : pid === 43 && child ? {kind:"live",startIdentity:"tool",pi:false} : {kind:"absent"};
+  f.io.tree=async () => ({descendants:[{pid:43,startIdentity:"tool",command:"tool",...(++reads === 1 || !settles ? {ancestryVerified:false as const} : {})}],groups:[]});
+  f.io.signal=async pid => { f.signalled.push(pid); if(pid === 42) {owner=false;f.setLock(null);} if(pid === 43) child=false; };
+  const result=await stopLocalSession(id,moving,f.io,f.options.clock,30);
+  if(settles) { expect(result).toEqual({ok:true,value:undefined}); expect(f.signalled).toEqual([43,42]); }
+  else { expect(result).toMatchObject({ok:false,refusal:{code:"session-busy"}}); expect(f.signalled).toEqual([]); }
  });
  it.each([null, 42])("blocks a starting Pi whose PID %s is unverified", async pid=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);
@@ -1269,7 +1295,7 @@ describe("v0 local runtime",()=>{
     expect(await stopped).toEqual({ok:true,value:undefined});
    } else {
     await vi.advanceTimersByTimeAsync(readyMs - 5_000);
-    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout"}});
+    expect(await stopped).toMatchObject({ok:false,refusal:{code:"stop-timeout",nextStep:expect.stringMatching(/Retry Stop/)}});
    }
   } finally {
    finish.resolve(); await Promise.all([started, stopped]); vi.useRealTimers();

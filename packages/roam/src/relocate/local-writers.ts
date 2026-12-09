@@ -18,7 +18,7 @@ const clockSlackMs = 3_000;
 
 function currentBootCutoff(now = Date.now()): number { return now - uptime() * 1000 - clockSlackMs; }
 
-export function runDefinitelyGone(value: number | null, birth: string | null, startedAt: number | null, bootCutoff: number = currentBootCutoff()): boolean {
+function runDefinitelyGone(value: number, birth: string | null, startedAt: number | null, bootCutoff: number): boolean {
   const child = pid(value);
   if (!child) return false;
   if (startedAt !== null && startedAt < bootCutoff) return true;
@@ -28,26 +28,33 @@ export function runDefinitelyGone(value: number | null, birth: string | null, st
     startedAt === null ? undefined : [startedAt - clockSlackMs, startedAt + startupMs]);
 }
 
-function runWriterBlockers(db: Db, id: SessionId): string[] {
+export type RunWriterRow = { pid: number | null; birth: string | null; started: number | null; launching: number | null; status: string };
+
+// The caller aliases runs as r. Older stores may lack the birth or start column.
+export function runWriterFields(db: Db): string {
   const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as { name: string }[]).map(column => column.name));
   const birth = columns.has("pid_start_time") ? "r.pid_start_time" : "NULL";
   const started = columns.has("started_at") ? "r.started_at" : "NULL";
   const hasEvents = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_events'").get();
   const queued = hasEvents ? `(SELECT MAX(e.ts) FROM run_events e WHERE e.run_id=r.id AND e.session_id=r.session_id)` : "NULL";
-  const rows = db.prepare(`SELECT r.id,r.pid,${birth} AS birth,${started} AS started,r.status,
-    CASE WHEN r.pid IS NULL THEN COALESCE(${started},${queued}) END AS launching
+  return `r.pid,${birth} AS birth,${started} AS started,r.status,
+    CASE WHEN r.pid IS NULL THEN COALESCE(${started},${queued}) END AS launching`;
+}
+
+export function runBlocksMove(row: RunWriterRow, now: number = Date.now(), bootCutoff: number = currentBootCutoff(now)): boolean {
+  const child = pid(row.pid);
+  // Waiting is an explicit request for a reply, not a launch in progress.
+  // Age alone cannot settle it; Stop can reap the row after proving absence.
+  if (!child) return row.status === "waiting" || row.launching !== null && now - row.launching < startupMs;
+  return !runDefinitelyGone(child, row.birth, row.started, bootCutoff);
+}
+
+function runWriterBlockers(db: Db, id: SessionId): string[] {
+  const rows = db.prepare(`SELECT r.id,${runWriterFields(db)}
     FROM runs r WHERE r.session_id=? AND r.status IN ('queued','running','paused','waiting')
-    AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as {
-      id: string; pid: number | null; birth: string | null; started: number | null; launching: number | null; status: string;
-    }[];
+    AND ${localRunPredicate(db)} ORDER BY r.id`).all(id) as (RunWriterRow & { id: string })[];
   const now = Date.now(), bootCutoff = currentBootCutoff(now);
-  return rows.filter(row => {
-    const child = pid(row.pid);
-    // Waiting is an explicit request for a reply, not a launch in progress.
-    // Age alone cannot settle it; Stop can reap the row after proving absence.
-    if (!child) return row.status === "waiting" || row.launching !== null && now - row.launching < startupMs;
-    return !runDefinitelyGone(child, row.birth, row.started, bootCutoff);
-  }).map(row => row.status === "waiting"
+  return rows.filter(row => runBlocksMove(row, now, bootCutoff)).map(row => row.status === "waiting"
     ? `subagent run ${safeName(row.id)} is waiting for a reply. Answer or stop it before moving.`
     : row.pid ? `PID ${row.pid} (pi)` : `subagent run ${safeName(row.id)} (pi; no PID yet)`);
 }

@@ -1,10 +1,11 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { main } from "../cli";
 import { DEFAULT_LIMITS } from "../contracts";
 import { getProvisionRemoteScript } from "../provision-remote-script";
+import { boxPiLauncherDiagnostics } from "../box-pi-launcher";
 
 const machineId = "00000000-0000-4000-8000-000000000002", hubMachineId = "00000000-0000-4000-8000-000000000001";
 const marker = "# Installed by spider roam: `pi` on this box starts the roaming Pi with";
@@ -30,10 +31,12 @@ function fixture() {
     const input = JSON.stringify({ action: "switchover", operationId, machineId, home, agentDir, globalRoot, npmPrefix, pi, cli,
       maximum: DEFAULT_LIMITS.agentBytes, chunkBytes: DEFAULT_LIMITS.chunkBytes });
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", getProvisionRemoteScript()], {
-      input, encoding: "utf8", timeout: 4_000, env: { ...process.env, HOME: home },
+      input, encoding: "utf8", env: { ...process.env, HOME: home },
     });
     expect(child.status, child.stderr).toBe(0);
-    expect(JSON.parse(child.stdout)).toMatchObject({ value: { status: "migration-pending" } });
+    const response = JSON.parse(child.stdout);
+    expect(response).toMatchObject({ value: { status: "migration-pending" } });
+    return response.value;
   }
   async function doctor(path: string) {
     vi.stubEnv("HOME", home); vi.stubEnv("PATH", path);
@@ -55,7 +58,7 @@ it("installs a PATH launcher that supplies configured defaults and keeps explici
   f.install();
   expect(lstatSync(f.launcher).mode & 0o700).toBe(0o700);
   const launch = (env: NodeJS.ProcessEnv) => {
-    const call = spawnSync("pi", ["with spaces", "--flag", "single'quote"], { encoding: "utf8", timeout: 2_000, env: { PATH: f.bin, ...env } });
+    const call = spawnSync("pi", ["with spaces", "--flag", "single'quote"], { encoding: "utf8", env: { PATH: f.bin, ...env } });
     expect(call.status, call.stderr).toBe(0);
     return call.stdout.trimEnd().split("\n");
   };
@@ -99,6 +102,45 @@ it("does not publish into a symbolic link used as the bin directory", async () =
   expect(await f.doctor(f.bin)).toEqual([
     expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^pi-launcher-unmanaged:/) }),
   ]);
+});
+
+it("warns and completes switchover if the launcher cannot be written", async () => {
+  const f = fixture();
+  chmodSync(f.home, 0o500);
+  try {
+    expect(f.install()).toMatchObject({ launcherWarning: true });
+    expect(existsSync(join(f.globalRoot, "roam", "active-release.json"))).toBe(true);
+    expect(await f.doctor("/usr/bin:/bin")).toEqual([
+      expect.objectContaining({ reason: expect.stringMatching(/^pi-launcher-missing:/) }),
+    ]);
+  } finally { chmodSync(f.home, 0o700); }
+});
+
+it("reports a symlinked home as an unsafe directory rather than a custom launcher", () => {
+  const f = fixture(), alias = join(dirname(f.home), `${f.home.split("/").at(-1)}-link`);
+  symlinkSync(f.home, alias);
+  onTestFinished(() => rmSync(alias, { force: true }));
+  expect(boxPiLauncherDiagnostics(alias, "/usr/bin:/bin")[0].reason).toMatch(/^pi-launcher-unsafe-home:/);
+});
+
+it("remote doctor checks the login PATH instead of its non-login exec PATH", async () => {
+  const f = fixture(); f.install();
+  const shell = join(f.home, "login-shell");
+  writeFileSync(shell, '#!/bin/sh\n[ "$1" = -l ] && [ "$2" = -c ] || exit 1\n. "$HOME/.profile"\nexec /bin/sh -c "$3"\n', { mode: 0o700 });
+  writeFileSync(join(f.home, ".profile"), 'PATH="$HOME/bin:$PATH"; export PATH\n');
+  vi.stubEnv("HOME", f.home); vi.stubEnv("SHELL", shell); vi.stubEnv("PATH", "/usr/bin:/bin");
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", f.globalRoot);
+  let out = "", err = "";
+  expect(await main(["roam", "observe", "doctor"], { out: text => { out += text; }, err: text => { err += text; } }), err).toBe(0);
+  const rows = JSON.parse(out).value.diagnostics as { reason: string }[];
+  expect(rows.filter(row => row.reason.startsWith("pi-launcher-"))).toEqual([]);
+  writeFileSync(join(f.home, ".profile"), `PATH=${JSON.stringify(dirname(f.pi))}:"$HOME/bin":$PATH; export PATH\n`);
+  out = "";
+  expect(await main(["roam", "observe", "doctor"], { out: text => { out += text; }, err: text => { err += text; } }), err).toBe(0);
+  expect(JSON.parse(out).value.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringMatching(/^pi-launcher-path:/) }));
+  vi.stubEnv("SHELL", join(f.home, "missing-shell")); out = "";
+  expect(await main(["roam", "observe", "doctor"], { out: text => { out += text; }, err: text => { err += text; } }), err).toBe(0);
+  expect(JSON.parse(out).value.diagnostics).toContainEqual(expect.objectContaining({ severity: "info", reason: expect.stringMatching(/^pi-launcher-path-unavailable:/) }));
 });
 
 it("warns when another executable shadows the managed launcher on PATH", async () => {

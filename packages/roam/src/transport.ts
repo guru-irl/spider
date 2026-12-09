@@ -557,7 +557,9 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
             !('changed' in value) || !isPermissionTighteningCount(value.changed)) throw new HerdrError('invalid-provision-reply', 'Invalid permission summary');
       } else if (request.action === 'switchover') {
         const value = object(reply.value);
-        if (Object.keys(value).length !== 1 || !['applied', 'already', 'migration-pending'].includes(String(value.status))) {
+        const hasLauncherWarning = Object.hasOwn(value, 'launcherWarning');
+        if (Object.keys(value).length !== (hasLauncherWarning ? 2 : 1) || hasLauncherWarning && value.launcherWarning !== true ||
+            !['applied', 'already', 'migration-pending'].includes(String(value.status))) {
           throw new HerdrError('invalid-provision-reply', 'Invalid provisioning reply');
         }
       } else if (request.action === 'verify') {

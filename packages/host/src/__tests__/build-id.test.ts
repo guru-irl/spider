@@ -59,6 +59,12 @@ describe("build identity", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ sha: "unknown", dirty: false, version: "0.1.0" });
   });
+  it("records the full checkout commit in build metadata", () => {
+    const commit = "0123456789abcdef0123456789abcdef01234567";
+    const identity = build.captureBuildId({ version: "0.1.0", cwd: root, now: () => new Date(builtAt), git: (args: string[]) =>
+      args.includes("--show-toplevel") ? root : args.includes("rev-parse") ? args.includes("--short") ? commit.slice(0, 7) : commit : "" });
+    expect(identity.sha).toBe(commit);
+  });
   it("captures dirty status and version", () => {
     expect(build.captureBuildId).toBeTypeOf("function");
     const identity = build.captureBuildId({ version: "0.1.0", cwd: root, now: () => new Date(builtAt), git: (args: string[]) => args.includes("--show-toplevel") ? root : args.includes("rev-parse") ? "bbe9f61\n" : " M README.md\n" });

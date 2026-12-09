@@ -136,6 +136,7 @@ function irHealth(socketPath: string): Promise<"spider" | "federation-feature-mi
     const finish = (result: "spider" | "federation-feature-missing" | "intercom-broker-not-spider" | "intercom-broker-unavailable") => {
       if (done) return; done = true; clearTimeout(timer); socket.destroy(); resolve(result);
     };
+    // A live but unresponsive broker is indistinguishable from an offline one here.
     const timer = setTimeout(() => finish("intercom-broker-unavailable"), 2000); timer.unref();
     socket.on("error", () => finish("intercom-broker-unavailable"));
     socket.on("close", () => finish("intercom-broker-unavailable"));

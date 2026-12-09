@@ -701,6 +701,7 @@ const cutoverAdvice: Record<CutoverCause, string> = {
 /** Inspect registered local stores without modifying them. */
 export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; currentCore?: () => Promise<string | null>; inspectIntercomDoctor?: boolean;
   inspectCutover?: boolean;
+  loginShell?: boolean;
   publicV0?: true;
   hubService?: () => Promise<HubServiceObservation>;
   hubLaunchd?: Pick<LaunchdPorts, "plistDir" | "serviceHome">;
@@ -740,7 +741,7 @@ export async function runLocalDoctor(input: { root: string; bundleUrl?: URL; cur
   }
   if (config.role === "hub") inventory.push(...localHubServiceDiagnostics(root, input.hubLaunchd), ...localPendingMoveDiagnostics(root));
   if (config.role === "box") {
-    inventory.push(...boxPiLauncherDiagnostics());
+    inventory.push(...boxPiLauncherDiagnostics(undefined, undefined, input.loginShell));
     if (config.enabled && (input.supervisorAutostart || process.platform === "linux")) {
       let autostart: SupervisorAutostart = "unknown";
       try { autostart = await (input.supervisorAutostart ?? inspectSupervisorAutostart)(); } catch { /* An unavailable observation is not proof. */ }

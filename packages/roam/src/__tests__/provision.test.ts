@@ -242,6 +242,14 @@ it("legacy pair refusal rechecks state after consent before publishing an identi
   expect(f.events).not.toContain("release");
 });
 
+it("reports a launcher write failure without failing the switched upgrade", async () => {
+  const f = fixture(); f.state.verified = true;
+  const switchRelease = f.ports.transfer.switchover;
+  f.ports.transfer.switchover = async (peer, id) => ({ ...await switchRelease(peer, id), launcherWarning: true });
+  expect(await provision!(f.request("launcher-warning", false, [], []), f.ports)).toMatchObject({ code: 0, reason: "installed" });
+  expect(f.diagnostics.flat()).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/launcher.*doctor/i) }));
+});
+
 it("clean provisioning installs without attempting to re-arm a pair service", async () => {
   const f = fixture(); f.state.verified = true;
   const outcome = await provision!(f.request("clean-no-pair-repair", false, [], []), f.ports);

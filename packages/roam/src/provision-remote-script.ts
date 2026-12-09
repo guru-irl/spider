@@ -1151,8 +1151,10 @@ async function run(): Promise<unknown> {
     const result = await switchover.applyIntercomSwitchover({ operationId, release, settingsFiles: [join(agentDir, "settings.json")],
       journalFile: join(roam, "switchover-" + operationId + ".json"),
       legacyRoots: [join(agentDir, "npm", "node_modules", "pi-intercom"), join(agentDir, "node_modules", "pi-intercom")] }, ports);
-    installBoxPiLauncher(home, { agentDir, globalRoot, pi: join(npmPrefix, "bin", "pi") });
-    return { status: result.status };
+    let launcherWarning = false;
+    try { installBoxPiLauncher(home, { agentDir, globalRoot, pi: join(npmPrefix, "bin", "pi") }); }
+    catch { launcherWarning = true; }
+    return { status: result.status, ...(launcherWarning ? { launcherWarning: true } : {}) };
   }
   bad("unknown-provision-action");
   } finally {

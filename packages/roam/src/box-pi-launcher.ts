@@ -1,4 +1,5 @@
 import * as launcherFs from "node:fs";
+import { spawnSync as launcherSpawn } from "node:child_process";
 import * as launcherPath from "node:path";
 import { homedir as launcherHome } from "node:os";
 import { atomicWrite } from "./selected-files";
@@ -75,13 +76,25 @@ export function installBoxPiLauncher(home: string, paths: { agentDir: string; gl
 }
 
 /** Inspect the real PATH lookup without running any candidate or honoring SPIDER_ROAM_PI. */
-export function boxPiLauncherDiagnostics(home: string = launcherHome(), path: string | undefined = process.env.PATH): Diagnostic[] {
+export function boxPiLauncherDiagnostics(home: string = launcherHome(), path: string | undefined = process.env.PATH, loginShell = false): Diagnostic[] {
   const bin = launcherPath.join(home, "bin"), file = launcherPath.join(bin, "pi");
   const warning = (reason: string) => [{ severity: "warning" as const, reason, repairCommand: null }];
+  if (launcherDirectory(home) !== "safe") return warning("pi-launcher-unsafe-home: Spider cannot manage the Pi launcher through an unsafe or symlinked home directory.");
   const directory = launcherDirectory(bin);
   const state = directory === "safe" ? readPiLauncher(file).kind : directory === "missing" ? "missing" : "unmanaged";
   if (state === "missing") return warning("pi-launcher-missing: Upgrade this box to install the roaming Pi launcher at ~/bin/pi.");
   if (state === "unmanaged") return warning("pi-launcher-unmanaged: Spider does not manage ~/bin/pi or its directory. The installer leaves it alone.");
+  if (loginShell) {
+    const shell = process.env.SHELL || "/bin/sh";
+    const result = launcherSpawn(shell, ["-l", "-c", "printf '\\nSPIDER_LOGIN_PATH\\0%s\\0%s\\0' \"$HOME\" \"$PATH\""],
+      { cwd: home, env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 5000, maxBuffer: 64 * 1024 });
+    const marker = "\nSPIDER_LOGIN_PATH\0", index = result.stdout?.lastIndexOf(marker) ?? -1;
+    const values = index >= 0 ? result.stdout.slice(index + marker.length).split("\0") : [];
+    if (result.status !== 0 || values[0] !== home || values.length !== 3 || values[2] !== "") {
+      return [{ severity: "info", reason: "pi-launcher-path-unavailable: Cannot check the login PATH remotely. Run spider roam doctor in a box terminal.", repairCommand: null }];
+    }
+    path = values[1];
+  }
   for (const entry of path?.split(launcherPath.delimiter) ?? []) {
     const candidate = launcherPath.resolve(entry, "pi");
     try {

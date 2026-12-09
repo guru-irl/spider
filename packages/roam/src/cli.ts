@@ -601,7 +601,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { b
         const earlyWarnings = warnings?.filter(row => row.count < 3) ?? [];
         value = { ...observation, ...(warnings ? { warnings: warnings.filter(row => row.count === 3) } : {}),
           ...(earlyWarnings.length ? { earlyWarnings } : {}) };
-      } else value = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectCutover: true, inspectIntercomDoctor: true,
+      } else value = await runLocalDoctor({ root, bundleUrl: options?.bundleUrl, inspectCutover: true, inspectIntercomDoctor: true, loginShell: true,
         intercomDoctor: options?.intercomDoctor, hubLaunchd: options?.v0?.lifecycle?.launchd });
       io.out(`${JSON.stringify({ version: 1, machineId: config.machineId, kind: argv[2], value })}\n`);
       return 0;

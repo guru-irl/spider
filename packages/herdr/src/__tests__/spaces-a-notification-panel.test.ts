@@ -144,7 +144,7 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
     hc: options.hc ?? (async (args: string[]) => { calls.push(['hc', args]); return { code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: [] }) }; }),
     watchFolder: () => { let finish!: (paths: string[]) => void; const promise: any = new Promise(resolve => { finish = resolve; }); promise.cancel = () => { calls.push(['cancelWatch']); finish([]); }; state.watch = promise; calls.push(['watch']); return promise; },
     nextCommand: () => new Promise(resolve => { state.command = resolve; }),
-    exec: async (command: string, args: string[]) => { calls.push(['exec', command, args]); if (args[1] === 'memory') return state.memoryReply(args.slice(2)); if (args.includes('panes')) return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'complete', reason: 'presented', presentation: null } }) }; const request = JSON.parse(args[args.indexOf('--request') + 1]);
+    exec: async (command: string, args: string[], options?: { timeout?: number }) => { if (args[1] === 'machines') { calls.push(['machineExec', command, args, options]); return state.machineReply(); } calls.push(['exec', command, args]); if (args[1] === 'memory') return state.memoryReply(args.slice(2)); if (args.includes('panes')) return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'complete', reason: 'presented', presentation: null } }) }; const request = JSON.parse(args[args.indexOf('--request') + 1]);
       return state.reply ? state.reply(request) : { code: 0, stdout: JSON.stringify({ ok: true, op: request.op, ...(request.op === 'openSession' ? { terminal: 'owner' } : { viewer: 'viewer' }) }) }; },
   };
   const createFeedReader = () => ({ read: async () => { calls.push(['read']); if (state.readGate) await state.readGate; if (state.failRead) throw new Error('offline');
@@ -864,4 +864,122 @@ it.skip('staged panel helpers focus an intentional owner occurrence', async () =
   const source = feed('owner'); source.updatedAt = Date.now(); source.notifications = [notice(source, 'notice-1', 'attention', Date.now())];
   const result = await runPanelScene<{ card: boolean }>(`initView(panel,cx);await tasks[0];await drain();console.log(JSON.stringify({card:Boolean(byId(panel.render(cx),'card-intentional:owner:notice-1'))}));`, source);
   expect(result.card).toBe(true);
+});
+
+
+describe('Machines view', () => {
+  const reply = {
+    version: 1,
+    machines: [
+      { name: 'local.invalid', state: 'connected', tunnel: 'direct', local: true, release: { id: 'aaa1111', label: 'aaa111111', newest: true } },
+      { name: 'down.invalid', state: 'unreachable', tunnel: 'down', herdrVersion: '0.1.17', sinceMs: 7200000, reason: 'Connection refused with a long reason', release: { id: 'bbb2222', label: 'bbb2222', newest: false } },
+      { name: 'unknown.invalid', state: 'unknown', tunnel: 'unknown', reason: 'not added to Herdr', release: null },
+    ],
+    releases: [{ id: 'aaa1111', label: 'aaa111111', newest: true, count: 1 }, { id: 'bbb2222', label: 'bbb2222', newest: false, count: 1 }], errors: [],
+  };
+  const text = (node: any): string[] => typeof node === 'string' ? [node] : (node?.items ?? []).flatMap(text);
+  function show(h: ReturnType<typeof panelHost>) {
+    h.config.rail = true;
+    h.storage.set('spider.dock-view/space-a', { view: 'machines' });
+    return h.view.render(h.cx);
+  }
+  function response(value: unknown) { return { code: 0, stdout: JSON.stringify(value), stderr: '' }; }
+  it('renders names, status colours, releases, details and reasons', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    h.state.machineReply = async () => response(reply);
+    await h.ready; show(h); await h.drain(); const tree = h.view.render(h.cx);
+    expect(text(byId(tree, 'machines-header'))).toEqual(['MACHINES', '1 of 3 connected']);
+    expect(text(byId(tree, 'machine-0'))).toEqual(['local.invalid', 'aaa111111', 'local']);
+    expect(text(byId(tree, 'machine-1'))).toEqual(['down.invalid', 'bbb2222', 'tunnel down', ' · Herdr 0.1.17', ' · for 2h', 'Connection refused with a long reason']);
+    expect(text(byId(tree, 'machine-2'))).toEqual(['unknown.invalid', 'none', 'unknown', 'not added to Herdr']);
+    expect([0, 1, 2].map((i: number) => byId(tree, `machine-dot-${i}`)?.styles.bg?.[0])).toEqual(['#4fc27a', '#e0a33a', '#6e6e72']);
+    expect(byId(tree, 'machine-release-0')?.styles.border_color?.[0]).toBe('#58585b');
+    expect(byId(tree, 'machine-release-1')?.styles.border_color?.[0]).toBe('#e0a33a');
+    expect(byId(tree, 'machine-release-2')?.styles.border_color?.[0]).toBe('#e0a33a');
+    expect(byId(tree, 'machine-reason-1')?.styles.tooltip?.[0]).toBe('Connection refused with a long reason');
+    expect(byId(tree, 'machine-reason-1')?.styles.truncate).toBeDefined();
+  });
+  it('shows release counts only when multiple releases are in use', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    let value = reply; h.state.machineReply = async () => response(value);
+    await h.ready; show(h); await h.drain();
+    expect(text(byId(h.view.render(h.cx), 'machines-footer'))).toEqual(['aaa111111', ' 1 machine', ' · ', 'bbb2222', ' 1 machine (older)']);
+    value = { ...reply, releases: [reply.releases[0]] };
+    h.timers.find((timer: any) => timer.ms === 10000 && !timer.cancelled)?.fn(h.cx); await h.drain();
+    expect(byId(h.view.render(h.cx), 'machines-footer')).toBeUndefined();
+  });
+  it('shows unavailable with the command error on failure', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    h.state.machineReply = async () => ({ code: 1, stdout: '', stderr: 'core stopped' });
+    await h.ready; show(h); await h.drain(); const tree = h.view.render(h.cx), error = byId(tree, 'machines-error');
+    expect(text(error)).toEqual(['Machine status is unavailable']);
+    expect(error?.styles.tooltip?.[0]).toBe('core stopped');
+  });
+  it('starts on show, polls at ten seconds, and stops on hide and close', async ({ onTestFinished }) => {
+    vi.useFakeTimers(); onTestFinished(() => { vi.useRealTimers(); });
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    h.state.machineReply = async () => response(reply);
+    h.cx.timer.every = (ms: number, fn: (cx: any) => void) => { const id = setInterval(() => fn(h.cx), ms); return { cancel: () => clearInterval(id) }; };
+    await h.ready; h.view.render(h.cx); await h.drain();
+    const calls = () => h.calls.filter((call: any[]) => call[0] === 'machineExec');
+    expect(calls()).toHaveLength(0);
+    show(h); await h.drain(); expect(calls()).toEqual([['machineExec', '/fixture/node', ['/fixture/cli.mjs', 'machines', '--json'], { timeout: 5000 }]]);
+    await vi.advanceTimersByTimeAsync(9999); expect(calls()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1); await h.drain(); expect(calls()).toHaveLength(2);
+    h.state.layout.hidden = true; h.timers.find((timer: any) => timer.ms === 2000)!.fn(h.cx);
+    await vi.advanceTimersByTimeAsync(20000); expect(calls()).toHaveLength(2);
+    h.state.layout.hidden = false; show(h); await h.drain(); expect(calls()).toHaveLength(3);
+    await h.view.close(); await vi.advanceTimersByTimeAsync(20000); expect(calls()).toHaveLength(3);
+  });
+  it('cancels the poll when the panel close control hides it', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    h.state.machineReply = async () => response(reply);
+    await h.ready; show(h); await h.drain();
+    const timer = h.timers.find((entry: any) => entry.ms === 10000 && !entry.cancelled);
+    expect(timer).toBeDefined();
+    byId(h.view.render(h.cx), 'panel-close').events.on_click({}, h.cx);
+    expect(timer.cancelled).toBe(true);
+    expect(h.calls).toContainEqual(['run', 'layout.hide', { id: 'panel' }]);
+  });
+  it('does not overlap a slow call, including after hide and show', async ({ onTestFinished }) => {
+    const h = panelHost(); let finish!: (value: ReturnType<typeof response>) => void;
+    onTestFinished(async () => { finish?.(response(reply)); await h.view.close(); });
+    let requests = 0;
+    h.state.machineReply = () => ++requests === 1
+      ? new Promise<ReturnType<typeof response>>((resolve: (value: ReturnType<typeof response>) => void) => { finish = resolve; })
+      : Promise.resolve(response(reply));
+    await h.ready; show(h); await Promise.resolve();
+    const calls = () => h.calls.filter((call: any[]) => call[0] === 'machineExec');
+    expect(calls()).toHaveLength(1);
+    h.timers.find((timer: any) => timer.ms === 10000 && !timer.cancelled)?.fn(h.cx);
+    h.state.layout.hidden = true; h.timers.find((timer: any) => timer.ms === 2000)!.fn(h.cx);
+    h.state.layout.hidden = false; show(h); await Promise.resolve();
+    expect(calls()).toHaveLength(1);
+    finish(response(reply)); await h.drain(); expect(calls()).toHaveLength(2);
+    h.timers.find((timer: any) => timer.ms === 10000 && !timer.cancelled)?.fn(h.cx);
+    await h.drain(); expect(calls()).toHaveLength(3);
+  });
+  it('refreshes after a hidden request settles while the view is shown again', async ({ onTestFinished }) => {
+    const h = panelHost(); let finish!: (value: ReturnType<typeof response>) => void, calls = 0;
+    onTestFinished(async () => { finish?.(response(reply)); await h.view.close(); });
+    h.state.machineReply = () => ++calls === 1
+      ? new Promise<ReturnType<typeof response>>((resolve: (value: ReturnType<typeof response>) => void) => { finish = resolve; })
+      : Promise.resolve(response(reply));
+    await h.ready; show(h); await Promise.resolve();
+    h.state.layout.hidden = true; h.timers.find((timer: any) => timer.ms === 2000)!.fn(h.cx);
+    h.state.layout.hidden = false; show(h); await Promise.resolve();
+    expect(calls).toBe(1);
+    finish(response({ ...reply, machines: [], releases: [] })); await h.drain();
+    expect(calls).toBe(2);
+    expect(text(byId(h.view.render(h.cx), 'machines-header'))).toEqual(['MACHINES', '1 of 3 connected']);
+  });
+  it('bounds untrusted replies and drops malformed rows', async ({ onTestFinished }) => {
+    const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+    const long = 'x'.repeat(240);
+    h.state.machineReply = async () => response({ version: 1, machines: [{ name: 'bad.invalid', state: 'broken', tunnel: 'up', release: null }, ...Array.from({ length: 70 }, (_: unknown, i: number) => ({ name: `box${i}.invalid`, state: 'connected', tunnel: 'direct', reason: long, release: null }))], releases: [], errors: [] });
+    await h.ready; show(h); await h.drain(); const tree = h.view.render(h.cx);
+    expect(flatten(tree).filter((node: any) => /^machine-\d+$/.test(node.styles?.id?.[0] ?? ''))).toHaveLength(63);
+    expect(text(byId(tree, 'machine-0'))[0]).toBe('box0.invalid');
+    expect(byId(tree, 'machine-reason-0')?.styles.tooltip?.[0]).toHaveLength(200);
+  });
 });

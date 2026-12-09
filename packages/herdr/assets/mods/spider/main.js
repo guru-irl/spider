@@ -18,6 +18,8 @@ const PILL = '#ffffff0d', CODE = '#ffffff12', POPOVER = '#1c1c1e', CARD_BORDER =
 // Herdr has no robot or bell icon; spider ships them with its agents mod.
 const OWN_ICONS = 'mods/spider-agents';
 const PANEL_TICK_MS = 2000;
+const MACHINES_POLL_MS = 10000;
+const MACHINE_OK = '#4fc27a', MACHINE_BAD = '#e0a33a', MACHINE_UNKNOWN = '#6e6e72', MACHINE_MUTED = '#8e8e92', MACHINE_LABEL = '#b4b4b5';
 const NOTIFICATION_ICONS = 'mods/spider-rail/icons';
 const NOTIFICATION_TITLE = { all: 'Notifications', decisions: 'Notifications · Decisions', status: 'Notifications · Status updates' };
 const NOTIFICATION_EMPTY = { all: 'No notifications in this space.', decisions: 'No open decisions in this space.', status: 'No status updates in this space.' };
@@ -29,6 +31,41 @@ const activationKey = event => {
   const key = event?.keystroke?.key ?? event?.key;
   return key === 'enter' || key === 'space';
 };
+
+// The CLI reply is external data. Keep the same count and text limits as the collector.
+function parseMachines(text) {
+  const value = JSON.parse(text), object = x => x && typeof x === 'object' && !Array.isArray(x);
+  if (!object(value) || value.version !== 1 || !Array.isArray(value.machines) || !Array.isArray(value.releases) || !Array.isArray(value.errors)) throw new Error('Invalid machine status reply');
+  const clean = x => x.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 200);
+  const errors = value.errors.slice(0, 64).filter(x => typeof x === 'string').map(clean);
+  const release = x => object(x) && typeof x.id === 'string' && x.id.length > 0 && typeof x.label === 'string' && x.label.length > 0 && typeof x.newest === 'boolean'
+    ? { id: clean(x.id), label: clean(x.label), newest: x.newest } : null;
+  const machines = [];
+  for (const x of value.machines.slice(0, 64)) {
+    if (!object(x) || typeof x.name !== 'string' || !x.name || x.name.length > 200 || /[\x00-\x20\x7f]/.test(x.name) || x.name.startsWith('-') || !['connected', 'unreachable', 'unknown'].includes(x.state) || !['up', 'down', 'direct', 'via', 'unknown'].includes(x.tunnel) || (x.release !== null && !release(x.release))) {
+      if (errors.length < 64) errors.push('Malformed machine status entry');
+      continue;
+    }
+    machines.push({ name: clean(x.name), state: x.state, tunnel: x.tunnel, release: x.release === null ? null : release(x.release), local: x.local === true,
+      ...(typeof x.reason === 'string' ? { reason: clean(x.reason) } : {}), ...(typeof x.herdrVersion === 'string' ? { herdrVersion: clean(x.herdrVersion) } : {}),
+      ...(typeof x.sinceMs === 'number' && Number.isFinite(x.sinceMs) && x.sinceMs >= 0 ? { sinceMs: x.sinceMs } : {}) });
+  }
+  const releases = [];
+  for (const x of value.releases.slice(0, 64)) {
+    const item = release(x);
+    if (item && Number.isSafeInteger(x.count) && x.count > 0 && x.count <= 64) releases.push({ ...item, count: x.count });
+    else if (errors.length < 64) errors.push('Malformed release entry');
+  }
+  if (value.machines.length > 64 && errors.length < 64) errors.push('Machine list truncated');
+  if (!machines.length && errors.length) throw new Error(errors[0]);
+  return { machines, releases, errors, receivedAt: Date.now() };
+}
+function machineAge(ms) {
+  const minutes = Math.floor(ms / 60000);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
 
 export default class SpiderPanel extends View {
   // Herdr passes {} to init; the layout's props come only from props().
@@ -64,6 +101,7 @@ export default class SpiderPanel extends View {
       let space = null; try { space = selectedSpace(spaces())?.id ?? null; } catch { space = null; }
       const state = [...this.feeds.map(feed => panelSessionState(feed, Date.now())), space, Math.floor(Date.now() / 60000)].join(',');
       if (state !== this.clockState) { this.clockState = state; cx.notify(); }
+      this.syncMachines(cx);
       this.syncDismissed(); this.syncSoundProblem(cx); this.updateBadge(); this.observeSounds(cx);
       if (config.rail) this.markVisibleStatuses();
     });
@@ -109,11 +147,84 @@ export default class SpiderPanel extends View {
   }
   async close() {
     if (this.closed) return;
-    this.closed = true; this.timer?.cancel(); this.watch?.cancel?.(); this.watchTask?.cancel(); this.refreshTask?.cancel?.();
+    this.closed = true; this.timer?.cancel(); this.stopMachines(); this.watch?.cancel?.(); this.watchTask?.cancel(); this.refreshTask?.cancel?.();
     if (this.lastBadge && typeof herdr.setBadge === 'function') {
       try { herdr.setBadge(null); setShared('spider.notifications.badgeGeneration', Math.random()); } catch { /* Unsupported platforms ignore badges. */ }
     }
     await this.reader?.close();
+  }
+  machinesShown() {
+    if (this.closed || !this.config?.rail || this.configProblem || herdr.checking?.()) return false;
+    try { return panelIsShown(herdr.layout(), this.config.modId) && readDockSelection(activeSpace()?.id ?? null, shared).view === 'machines'; }
+    catch { return false; }
+  }
+  stopMachines() {
+    if (!this.machinesTimer) return;
+    this.machinesTimer.cancel(); this.machinesTimer = null; this.machinesGeneration = (this.machinesGeneration ?? 0) + 1;
+  }
+  syncMachines(cx) {
+    if (!this.machinesShown()) { this.stopMachines(); return; }
+    if (this.machinesTimer) return;
+    this.machinesGeneration = (this.machinesGeneration ?? 0) + 1;
+    this.machinesTimer = cx.timer.every(MACHINES_POLL_MS, current => {
+      if (!this.machinesShown()) { this.stopMachines(); return; }
+      this.pollMachines(current);
+    });
+    this.pollMachines(cx);
+  }
+  pollMachines(cx) {
+    if (this.machinesBusy || !this.machinesShown()) return;
+    this.machinesBusy = true;
+    const generation = this.machinesGeneration;
+    cx.spawn(async current => {
+      try {
+        const result = await exec(this.config.nodePath, [this.config.cliPath, 'machines', '--json'], { timeout: 5000 });
+        if (result.code !== 0) throw new Error(String(result.stderr || 'Machine status command failed').trim().slice(0, 200));
+        const snapshot = parseMachines(result.stdout);
+        if (this.machinesShown() && generation === this.machinesGeneration) { this.machineSnapshot = snapshot; this.machineError = null; }
+      } catch (error) {
+        if (this.machinesShown() && generation === this.machinesGeneration) { this.machineSnapshot = null; this.machineError = String(error?.message ?? error).slice(0, 200); }
+      } finally {
+        this.machinesBusy = false;
+        if (!this.closed && this.machinesShown()) {
+          if (generation !== this.machinesGeneration) this.pollMachines(current);
+          else current.notify();
+        }
+      }
+    });
+  }
+  machinesView(root, close, now) {
+    const snapshot = this.machineSnapshot, machines = snapshot?.machines ?? [], count = machines.filter(row => row.state === 'connected').length;
+    const header = h_flex().id('machines-header').flex_none().px(14).pt(12).pb(8).gap(8).items_center().border_b(1).border_color('#2c2c30')
+      .font_family(this.mono()).text_size(11).text_color(MACHINE_LABEL)
+      .child(div().flex_1().font_bold().child('MACHINES'))
+      .when(Boolean(snapshot), el => el.child(div().child(`${count} of ${machines.length} connected`))).child(close);
+    const list = v_flex().id('machines-list').flex_1().min_h(0).overflow_y_scrollbar();
+    if (this.machineError) list.child(div().id('machines-error').px(14).py(10).font_family(this.mono()).text_size(11).text_color(MACHINE_LABEL)
+      .tooltip(this.machineError).child('Machine status is unavailable'));
+    else if (snapshot) list.children(machines.map((row, i) => {
+      const color = row.state === 'connected' ? MACHINE_OK : row.state === 'unreachable' ? MACHINE_BAD : MACHINE_UNKNOWN;
+      const old = !row.release || !row.release.newest;
+      const tunnel = row.local ? 'local' : ({ up: 'tunnel up', down: 'tunnel down', direct: 'direct', via: 'via command', unknown: 'unknown' })[row.tunnel];
+      return v_flex().id(`machine-${i}`).w_full().px(14).py(8).border_b(1).border_color('#222226').hover(el => el.bg('#ffffff12'))
+        .child(h_flex().w_full().gap(8).items_center().text_size(13)
+          .child(div().id(`machine-dot-${i}`).size(7).flex_none().bg(color))
+          .child(div().flex_1().min_w(0).truncate().tooltip(row.name).child(row.name))
+          .child(div().id(`machine-release-${i}`).flex_none().px(6).py(1).border(1).border_color(old ? MACHINE_BAD : CARD_BORDER)
+            .text_size(10).text_color(old ? MACHINE_BAD : MACHINE_LABEL).child(row.release?.label ?? 'none')))
+        .child(h_flex().ml(15).mt(3).min_w(0).text_size(11).text_color(MACHINE_MUTED)
+          .child(div().text_color(row.tunnel === 'down' && !row.local ? MACHINE_BAD : MACHINE_MUTED).child(tunnel))
+          .when(Boolean(row.herdrVersion), el => el.child(div().child(` · Herdr ${row.herdrVersion}`)))
+          .when(row.sinceMs !== undefined, el => el.child(div().child(` · for ${machineAge(row.sinceMs + Math.max(0, now - snapshot.receivedAt))}`))))
+        .when(Boolean(row.reason), el => el.child(div().id(`machine-reason-${i}`).ml(15).mt(2).min_w(0).truncate().text_size(11).text_color(MACHINE_BAD).tooltip(row.reason).child(row.reason)));
+    }));
+    root.font_family(this.mono()).child(header).child(list);
+    if (snapshot && snapshot.releases.length > 1) root.child(h_flex().id('machines-footer').flex_none().w_full().px(14).py(10).gap(0).border_t(1).border_color('#2c2c30').text_size(11).text_color(MACHINE_MUTED)
+      .children(snapshot.releases.flatMap((release, i) => [
+        ...(i ? [div().child(' · ')] : []), div().text_color(MACHINE_LABEL).child(release.label || release.id),
+        div().child(` ${release.count} machine${release.count === 1 ? '' : 's'}${release.newest ? '' : ' (older)'}`),
+      ])));
+    return root;
   }
   /** Hide one notification occurrence; saved in Herdr's shared state so a reload keeps it hidden. */
   dismiss(item, cx) {
@@ -713,7 +824,7 @@ export default class SpiderPanel extends View {
   }
   render(cx) {
     const t = theme(), now = Date.now(), mono = this.mono();
-    const hide = () => run('layout.hide', { id: 'panel' });
+    const hide = () => { this.stopMachines(); run('layout.hide', { id: 'panel' }); };
     const close = div().id('panel-close').p(4).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip('Close panel')
       .role('button').tab_index(0).accessibility_label('Close panel').focus(s => s.bg(t.hover)).on_click(hide)
       .on_key_down((event, cx) => {
@@ -727,6 +838,8 @@ export default class SpiderPanel extends View {
       .child(v_flex().id('spider-scroll').flex_1().min_h(0).overflow_y_scrollbar().px(16).pb(12).child(this.configState(this.configProblem)));
     let space = null; try { space = activeSpace(); } catch { space = null; }
     const selection = this.config?.rail ? readDockSelection(space?.id ?? null, shared) : null;
+    this.syncMachines(cx);
+    if (selection?.view === 'machines') return this.machinesView(root, close, now);
     if (selection?.view === 'notifications') return this.notificationsView(root, close, space, selection.filter, now);
     const model = this.panelModel(now);
     const count = model.notifications.length, problems = describePanelProblems(this.errors);

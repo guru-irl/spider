@@ -177,6 +177,16 @@ describe('machine status', () => {
     ]);
   });
 
+  it('links and labels a release recorded with a short build commit', async () => {
+    const p = fixture([row('one.invalid')]);
+    p.macBuild = async () => ({ sha: 'cccccccc' });
+    p.readRecordedReleases = async () => ({ [digest]: { commit: 'ccccccccc', builtAt: '2026-01-02T00:00:00Z' } });
+    p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${digest}/cli` }] });
+    const reply = await collectMachineStatus(p);
+    expect(reply.machines[0]?.release).toEqual({ id: 'aaaaaaa', label: 'ccccccccc', newest: true });
+    expect(reply.releases).toEqual([{ id: 'aaaaaaa', label: 'ccccccccc', newest: true, count: 1 }]);
+  });
+
   it('does not mark releases older without recorded build times', async () => {
     const p = fixture([row('one.invalid'), row('two.invalid')]);
     p.readRoamConfig = async () => ({ peers: [{ alias: 'one.invalid', cli: `/fixture/spider-releases/${digest}/cli` }, { alias: 'two.invalid', cli: `/fixture/spider-releases/${older}/cli` }] });
@@ -463,5 +473,15 @@ describe('local machine status ports', () => {
     writeFileSync(join(root, 'roam', 'releases.json'), JSON.stringify({ version: 1, releases: { [digest]: { commit, builtAt: '2026-01-01T00:00:00Z', recordedAt: '2026-01-01T00:00:00Z' } } }));
     const p = factory()(root, { coreAvailable: async () => true, runFile: async () => '' });
     expect(await p.readRecordedReleases()).toEqual({ [digest]: { commit, builtAt: '2026-01-01T00:00:00Z' } });
+  });
+
+  it('accepts a recorded short build commit and rejects one under seven characters', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, 'roam'), { recursive: true });
+    const other = 'b'.repeat(64), at = '2026-01-01T00:00:00Z';
+    writeFileSync(join(root, 'roam', 'releases.json'), JSON.stringify({ version: 1, releases: { [digest]: { commit: '123abcdef', builtAt: at, recordedAt: at }, [other]: { commit: '123abc', builtAt: at, recordedAt: at } } }));
+    const p = factory()(root, { coreAvailable: async () => true, runFile: async () => '' });
+    expect(await p.readRecordedReleases()).toEqual({ [digest]: { commit: '123abcdef', builtAt: at } });
   });
 });

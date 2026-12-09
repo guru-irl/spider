@@ -84,35 +84,75 @@ it("one new box and one old box negotiate independently", async () => {
   } finally { await f.service.stop(); }
 });
 
-it("keeps accounted-for boxes linked when one enrolled pin is unavailable", async () => {
+it("keeps healthy links up with one unreachable box and an unknown core", async () => {
   const f = fixture([a, b, c]);
   const pin = f.linkPorts.pin;
   f.linkPorts.pin = async (peer, signal) => {
     if (peer.machineId === c.machineId) throw new Error("offline");
     return pin(peer, signal);
   };
-  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }, { id: "core-gamma" }, { id: "unaccounted-core" }] });
+  f.inventory.set(b.machineId, { machines: [{ id: "core-gamma" }, { id: "unaccounted-core" }] });
   try {
     await f.service.refresh();
     expect(f.service.currentLink(a.machineId)).not.toBeNull();
     expect(f.service.currentLink(b.machineId)).not.toBeNull();
     expect(f.service.currentLink(c.machineId)).toBeNull();
-    f.inventory.set(a.machineId, { machines: [{ id: "unaccounted-core" }] });
-    await vi.advanceTimersByTimeAsync(5000);
-    await f.service.refresh();
-    expect(f.service.currentLink(a.machineId)).toBeNull();
-    expect(f.service.currentLink(b.machineId)).not.toBeNull();
-    expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, topologyRefusal: "topology-unavailable" }));
+    expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, state: "up", topologyRefusal: null }));
   } finally { await f.service.stop(); }
 });
 
-it("refuses every link when two enrolled pins report the same core ID", async () => {
+it("refuses only boxes whose pins share a core ID", async () => {
   const f = fixture([a, b, c]);
-  f.actualCores.set(a.machineId, "core-beta");
+  f.actualCores.set(c.machineId, "core-beta");
   try {
     await f.service.refresh();
-    expect(f.calls).toEqual([]);
-    for (const peer of [a, b, c]) expect(f.service.currentLink(peer.machineId)).toBeNull();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    expect(f.service.currentLink(b.machineId)).toBeNull();
+    expect(f.service.currentLink(c.machineId)).toBeNull();
+  } finally { await f.service.stop(); }
+});
+
+it("remembers a neighbour's hub route while the neighbour is unreachable, then clears it on a safe verdict", async () => {
+  const f = fixture([a, b, c]);
+  const pin = f.linkPorts.pin;
+  let offline = false;
+  f.linkPorts.pin = async (peer, signal) => {
+    if (offline && peer.machineId === b.machineId) throw new Error("offline");
+    return pin(peer, signal);
+  };
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  f.inventory.set(b.machineId, { machines: [{ id: "hub-default" }] });
+  try {
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    expect(f.observations).toContainEqual(expect.objectContaining({ id: a.machineId, topologyRefusal: "box-route-to-hub" }));
+    expect(f.service.currentLink(c.machineId)).not.toBeNull();
+    offline = true;
+    await vi.advanceTimersByTimeAsync(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    expect(f.observations.filter((row: any) => row.id === a.machineId).at(-1)).toMatchObject({ topologyRefusal: "box-route-to-hub" });
+    await vi.advanceTimersByTimeAsync(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).toBeNull();
+    offline = false;
+    f.inventory.set(b.machineId, { machines: [] });
+    await vi.advanceTimersByTimeAsync(5000);
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    expect(f.service.currentLink(b.machineId)).not.toBeNull();
+  } finally { await f.service.stop(); }
+});
+
+it("does not refuse a healthy box because its pinned neighbour has an incomplete inventory", async () => {
+  const f = fixture([a, b]);
+  f.inventory.set(a.machineId, { machines: [{ id: "core-beta" }] });
+  f.inventory.set(b.machineId, { machines: [{ name: "unknown" }] });
+  try {
+    await f.service.refresh();
+    expect(f.service.currentLink(a.machineId)).not.toBeNull();
+    expect(f.service.currentLink(b.machineId)).toBeNull();
   } finally { await f.service.stop(); }
 });
 

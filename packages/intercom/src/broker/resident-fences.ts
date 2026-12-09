@@ -15,8 +15,12 @@ export interface ResidentFences {
 const MAX_RECORD_BYTES = 4096;
 const noEntry = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
+export function supportsResidentFenceSession(sessionId: string): boolean {
+  return identifier(sessionId, 256);
+}
+
 function fileName(sessionId: string): string {
-  if (!identifier(sessionId, 256)) throw new Error("Invalid resident fence session");
+  if (!supportsResidentFenceSession(sessionId)) throw new Error("Invalid resident fence session");
   return createHash("sha256").update(sessionId).digest("hex") + ".json";
 }
 

@@ -1090,21 +1090,16 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
   const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request);
   admissionPorts.lock = async (sessionId, file) => {
-    let release: () => Promise<void>;
-    try { release = await lockAdmission(sessionId, file); }
+    try { return await lockAdmission(sessionId, file); }
     catch (error) { throw new MoveSetupError("ownership", error); }
-    try {
-      moveActivation = await createMoveActivation({ root: paths.globalRoot, sessionId, file, context: () => activationContext, gate: admission, requestStop: stopIntent.request,
-        ...(ports.bootId ? { bootId: ports.bootId } : {}), usage: usageService, embeddings, organism,
-        activity: { busy: () => activity.ordinaryCommandActive!() || activity.overlayActive(), bashRunning: () => { const ctx = activationContext; if (!ctx) throw new Error("context-unavailable"); return autoReload.activity.bashRunning(ctx); }, promptOpen: () => autoReload.activity.promptOpen() },
-        others: [{ async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }, ...(conversations ? [conversations] : [])] });
-      const mounted = moveActivation;
-      return async () => { try { await mounted?.close(); } finally { if (moveActivation === mounted) moveActivation = null; await release(); } };
-    } catch (error) {
-      const failure = new MoveSetupError("move-bindings", error);
-      try { await release(); } catch { /* The original setup cause remains authoritative. */ }
-      throw failure;
-    }
+  };
+  admissionPorts.activate = async (sessionId, file) => {
+    moveActivation = await createMoveActivation({ root: paths.globalRoot, sessionId, file, context: () => activationContext, gate: admission, requestStop: stopIntent.request,
+      ...(ports.bootId ? { bootId: ports.bootId } : {}), usage: usageService, embeddings, organism,
+      activity: { busy: () => activity.ordinaryCommandActive!() || activity.overlayActive(), bashRunning: () => { const ctx = activationContext; if (!ctx) throw new Error("context-unavailable"); return autoReload.activity.bashRunning(ctx); }, promptOpen: () => autoReload.activity.promptOpen() },
+      others: [{ async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }, ...(conversations ? [conversations] : [])] });
+    const mounted = moveActivation;
+    return async () => { try { await mounted?.close(); } finally { if (moveActivation === mounted) moveActivation = null; } };
   };
   admissionPorts.ready = async (id, file, epoch, home) => { await readyAdmission?.(id, file, epoch, home); await moveActivation?.ready(file, epoch, home); };
   // Pi reads context files after extension factories but before session_start.

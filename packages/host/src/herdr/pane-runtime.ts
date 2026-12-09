@@ -425,8 +425,9 @@ export function createPaneRuntime(input: {
       const state = await store.read();
       const forSession = (item: PanePresentation) => item.role === 'agent' && item.target.sessionId === sessionId && item.visibility !== 'ended';
       const matches = state.presentations.filter(forSession);
-      if (matches.length > 1) return refused('presentation-ambiguous');
-      const previous = matches[0] ?? null;
+      const ordered = [...matches].sort((a, b) => (b.target.homeEpoch ?? -1) - (a.target.homeEpoch ?? -1));
+      if (ordered.length > 1 && (ordered.some(p => p.target.homeEpoch === null) || ordered[0].target.homeEpoch === ordered[1].target.homeEpoch)) return refused('presentation-ambiguous');
+      const previous = ordered[0] ?? null;
       const same = previous && samePaneTarget(previous.target, target);
       if (previous?.visibility === 'closing') return refused('presentation-closing');
       if (same && previous.visibility === 'parked' ||
@@ -439,15 +440,24 @@ export function createPaneRuntime(input: {
       if (!await from.claim()) return refused('stale-move');
       if (!slot) return refused('destination-missing');
       let binding = same ? previous : null;
+      if (binding && matches.length > 1) {
+        await store.update(current => {
+          const live = current.presentations.filter(forSession);
+          if (live.length !== matches.length || matches.some(p => !live.some(item => item.id === p.id && item.revision === p.revision)))
+            throw new HerdrError('stale-presentation', 'Presentation changed');
+          return { ...current, presentations: current.presentations.map(item => forSession(item) && item.id !== previous?.id
+            ? { ...item, visibility: 'ended' as const, revision: item.revision + 1, conversion: null } : item) };
+        });
+      }
       if (!binding) {
         const next: PanePresentation = { id: operationId, revision: 1, mode: native ? 'native' : 'proxy', role: 'agent', target, proxy: null, slot: null,
           visibility: 'visible', launch: native ? 'acknowledged' : 'none', closeOperationId: null, conversion: null };
         await store.update(current => {
           const live = current.presentations.filter(forSession);
-          if (live.length !== matches.length || previous && (live[0]?.id !== previous.id || live[0].revision !== previous.revision))
+          if (live.length !== matches.length || matches.some(p => !live.some(item => item.id === p.id && item.revision === p.revision)))
             throw new HerdrError('stale-presentation', 'Presentation changed');
-          // Retire only the old Mac binding. This does not close or stop the execution target.
-          return { ...current, presentations: [...current.presentations.map(item => item.id === previous?.id
+          // Retire only old Mac bindings. This does not close or stop execution targets.
+          return { ...current, presentations: [...current.presentations.map(item => forSession(item)
             ? { ...item, visibility: 'ended' as const, revision: item.revision + 1, conversion: null } : item), next] };
         });
         binding = next;
@@ -521,9 +531,9 @@ export function createPaneRuntime(input: {
         if (target.coreId !== core.coreId) return false;
         const feedRoot = join(config.globalRoot, 'herdr');
         const writer = await observeFeedWriter(feedRoot, target.sessionId);
-        if (writer.kind === 'unknown' || writer.generation !== target.generation) return false;
+        if (writer.kind !== 'unknown' && writer.generation !== target.generation) return false;
         // Pi stays alive on replacement. Only its exact closed feed proves the old session ended.
-        if (writer.kind === 'alive') {
+        if (writer.kind !== 'dead') {
           const feed = await readPrivateText(join(feedRoot, 'sessions', target.sessionId, 'session.json'), MAX_FEED_BYTES).then(parseFeed, () => null);
           if (!feed || feed.lifecycle !== 'closed' || feed.closeReason !== 'replaced' || feed.sessionId !== target.sessionId || feed.generation !== target.generation) return false;
           const terminal = feed.owner.terminal;

@@ -22,7 +22,7 @@ export const localShellInspection: ShellInspection = { shell: shellIdentity, tre
 
 function shellProgram(argv: unknown): string | null {
   if (!Array.isArray(argv) || typeof argv[0] !== "string") return null;
-  const program = basename(argv[0]);
+  const program = basename(argv[0]).replace(/^-/, "");
   if (!["bash", "zsh", "sh", "fish"].includes(program) || !argv.slice(1).every(arg => ["-i", "-l", "--login", "--noprofile", "--norc"].includes(arg))) return null;
   return program;
 }

@@ -19,7 +19,7 @@ function savedPlacement(db: Db, sessionId: string): Record<string, string> {
   } catch { return {}; }
 }
 
-export function withDurablePlacement(hc: LocalExactHc, db: Db, afterLaunch?: (request: Parameters<LocalExactHc["run"]>[0], result: {terminal: string}) => Promise<void>): LocalExactHc {
+export function withDurablePlacement(hc: LocalExactHc, db: Db): LocalExactHc {
   return {
     ...hc,
     placementFallback(sessionId) { return savedPlacement(db, sessionId); },
@@ -31,8 +31,6 @@ export function withDurablePlacement(hc: LocalExactHc, db: Db, afterLaunch?: (re
     async run(request, observer) {
       const result = await hc.run(request, observer);
       rememberHerdrPlacement(db, request.sessionId, request.terminal?.labels);
-      try { await afterLaunch?.(request, result); }
-      catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
       return result;
     },
   };

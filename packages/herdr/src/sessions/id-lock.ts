@@ -263,8 +263,10 @@ export async function claimIdLock(root: string, sessionId: string, identity: Pro
         await writePrivateJson(file, { ...previous, bootId, adoptionPending: false, token });
         return token;
       }
-      if (sameOrUnknownBoot && (await probe(previous.identity.pid)).kind !== 'absent') {
-        throw new HerdrError('session-id-owner', 'Cannot prove the session ID owner absent');
+      if (sameOrUnknownBoot) {
+        const observed = await probe(previous.identity.pid);
+        if (observed.kind !== 'absent' && !(observed.kind === 'live' && observed.startIdentity !== previous.identity.startIdentity))
+          throw new HerdrError('session-id-owner', 'Cannot prove the session ID owner absent');
       }
     }
     const token = randomBytes(32).toString('hex');

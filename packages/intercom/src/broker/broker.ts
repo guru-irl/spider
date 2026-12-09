@@ -365,7 +365,7 @@ class IntercomBroker {
   private readonly linkAskWaiters = new Map<string, LinkAskWaiter>();
   private readonly linkReplyGrants = new Map<string, PinnedReplyGrant>();
   private readonly residentFences = openResidentFences(INTERCOM_DIR);
-  private readonly intakeFences = openResidentFences(INTERCOM_DIR, "intake-fences");
+  private readonly intakeFences = typeof process.getuid === "function" ? openResidentFences(INTERCOM_DIR, "intake-fences") : undefined;
   private readonly remoteInbound = createRemoteInbound({
     now: () => performance.now(),
     policy: () => loadRemoteInboundPolicy(INTERCOM_DIR),
@@ -743,7 +743,7 @@ class IntercomBroker {
   }
   private intakeClosed(address: SessionAddress): boolean {
     return this.intakeState?.fences.get(addressKey(address))?.closed === true ||
-      (typeof LISTEN_TARGET === "string" && this.intakeFences.has(this.intakeFenceKey(address)));
+      (typeof LISTEN_TARGET === "string" && this.intakeFences?.has(this.intakeFenceKey(address)) === true);
   }
   private sameIntake(a: IntercomIntakeFence, b: IntercomIntakeFence): boolean {
     return addressKey(a.address) === addressKey(b.address) && a.moveId === b.moveId && a.expectedEpoch === b.expectedEpoch && a.generation === b.generation;
@@ -763,7 +763,7 @@ class IntercomBroker {
         // A newer close supersedes this open, even if the move token is unchanged.
         if (current !== pending.opening) matched = false;
         else if (current.closed) {
-          matched = this.intakeFences.clear(this.intakeFenceKey(pending.fence.address), this.intakeFenceToken(pending.fence));
+          matched = !this.intakeFences || this.intakeFences.clear(this.intakeFenceKey(pending.fence.address), this.intakeFenceToken(pending.fence));
           if (matched) current.closed = false;
         }
       }
@@ -773,17 +773,13 @@ class IntercomBroker {
     if (!isIntercomIntakeAction(message.action) || !isIntercomIntakeFence(message.fence)) throw new Error("invalid-intake-request");
     const fence = message.fence, key = addressKey(fence.address);
     const markerKey = this.intakeFenceKey(fence.address), token = this.intakeFenceToken(fence);
-    const stored = this.intakeFences.read(markerKey);
+    const stored = this.intakeFences?.read(markerKey) ?? null;
     if (stored !== null && stored !== token) {
       writeMessage(socket, { type: "intake_result", requestId: message.requestId, generation: null }); return true;
     }
-    // A reconnect does not replay closures. Recover a closed fence only when
-    // the bridge supplies the exact identity recorded before the restart.
-    let current = state.fences.get(key);
-    if (stored !== null && !current?.closed) {
-      current = { fence, closed: true };
-      state.fences.set(key, current);
-    }
+    // The marker blocks delivery but is not a live closure. After restart,
+    // only a new close handshake can establish the recorded generation again.
+    const current = state.fences.get(key);
     const replacing = message.action === "close" && current && !current.closed && fence.expectedEpoch >= current.fence.expectedEpoch && fence.moveId !== current.fence.moveId;
     if (current && !this.sameIntake(current.fence, fence) && !replacing || message.action !== "close" && !current ||
         message.action === "check" && current?.closed !== true) {
@@ -791,7 +787,7 @@ class IntercomBroker {
     }
     // Persist the close before asking the bridge to acknowledge it.
     if (message.action === "close") {
-      this.intakeFences.set(markerKey, token);
+      this.intakeFences?.set(markerKey, token);
       state.fences.set(key, { fence, closed: true });
     }
     const requestId = randomUUID();
@@ -2656,7 +2652,8 @@ class IntercomBroker {
   }
 
   private requiresBridgeDuringOutage(recipient: LocalSessionInfo): boolean {
-    return !this.bridgeMachineId && (recipient.homeEpoch != null || this.residentFences.has(sessionAddress(recipient).sessionId));
+    return !this.bridgeMachineId && (recipient.homeEpoch != null ||
+      (typeof process.getuid === "function" && this.residentFences.has(sessionAddress(recipient).sessionId)));
   }
 
   private findUniqueLiveSessionForDisconnectedSession(disconnected: DisconnectedSession, senderKey?: string): ConnectedSession | null {

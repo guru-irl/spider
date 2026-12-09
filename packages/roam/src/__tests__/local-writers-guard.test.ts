@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import * as identities from "@spider/herdr/jobs/handoff";
 import { openDb } from "@spider/db-core";
+import * as backgroundJob from "../../../context/src/background-job";
 import { inspectBackgroundScratch, localWriterBlockers } from "../relocate/local-writers";
 import type { RelocateAdapterOptions, SessionId } from "../relocate/types";
 
@@ -77,6 +78,28 @@ it("blocks a move while an exited supervisor's process group still has a writer"
   // A receipt means the leader and direct child are done, not the whole group.
   writeFileSync(join(root, "bg", "orphan", "exit.json"), JSON.stringify({ schema: 1, state: "exited", exitCode: 0, signal: null }));
   expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["orphan"]);
+});
+
+it("blocks when the recorded supervisor is gone but its group cannot be checked", async () => {
+  const root = fixture();
+  job(root, "group", { supervisorPid: 43210, supervisorStartIdentity: "old-birth" });
+  vi.spyOn(identities, "processStartIdentity").mockReturnValue(null);
+  const group = vi.spyOn(backgroundJob, "groupHasLiveMembers").mockReturnValue(null);
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["group"]);
+  group.mockReturnValue(false);
+  expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
+});
+
+it("checks a conflicting receipt PID without treating a recycled PID as a writer", async () => {
+  const root = fixture();
+  job(root, "conflict", { childPid: 43210, childStartIdentity: "manifest-birth" });
+  writeFileSync(join(root, "bg", "conflict", "exit.json"), JSON.stringify({ schema: 1, state: "exited",
+    exitCode: 0, signal: null, childPid: 43211, childStartIdentity: "receipt-birth" }));
+  let birth = "receipt-birth";
+  vi.spyOn(identities, "processStartIdentity").mockImplementation(pid => pid === 43211 ? birth : null);
+  expect((await inspectBackgroundScratch(session, root, true)).map(item => item.id)).toEqual(["conflict"]);
+  birth = "reused-birth";
+  expect(await inspectBackgroundScratch(session, root, true)).toEqual([]);
 });
 
 it("ignores dead and recycled subagent runs but blocks a matching live child", async () => {

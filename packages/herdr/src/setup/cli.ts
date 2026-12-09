@@ -4,7 +4,7 @@ import { encodePaneServiceReply, encodeRemotePaneReply, paneId, parsePaneService
 import type { PaneServiceRequest, PaneServiceReply, RemotePaneRequest, RemotePaneReply } from '../panes/types.js';
 import type { PaneProxyInput } from '../panes/proxy.js';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { execFile, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { hostname } from 'node:os';
@@ -20,18 +20,43 @@ import { changedSetupFilesNotice, VIEW_ON_MAC_MESSAGE } from '../notices.js';
 import { ipcFailureReply } from '../feed/ipc-client.js';
 import { runAdminCli, ADMIN_USAGE } from '../ssh/admin-cli.js';
 import { collectMachineStatus, SshUnavailableError, type MachineStatusPorts } from '../machines/status.js';
+import { checkProcessIdentity } from '../../../subagents/src/process-identity.js';
 type ReadCommand = (file: string, args: readonly string[], timeout: number) => Promise<string>;
 
 /** Real adapters only read local data; ssh resolves configuration without connecting. */
 export function createMachineStatusPorts(root: string, options: { env?: Readonly<NodeJS.ProcessEnv>; runFile?: ReadCommand; coreAvailable?: () => Promise<boolean>; hcBinary?: string | (() => Promise<string>) } = {}): MachineStatusPorts {
   const env = options.env ?? process.env;
-  const children = new Set<ChildProcess>();
+  const children = new Map<ChildProcess, () => void>();
   let disposed = false;
+  const stop = (child: ChildProcess) => {
+    try {
+      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+      else child.kill?.('SIGKILL');
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+  };
   const execute: ReadCommand = options.runFile ?? ((file, args, timeout) => new Promise((resolve, reject) => {
-    const child = execFile(file, [...args], { env: { ...env }, timeout, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, encoding: 'utf8' }, (error, stdout) => error ? reject(error) : resolve(stdout));
-    children.add(child);
-    child.once('exit', () => children.delete(child));
-    child.once('close', () => children.delete(child));
+    const child = spawn(file, [...args], { env: { ...env }, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    child.unref();
+    const output: Buffer[] = [];
+    let stdoutBytes = 0, stderrBytes = 0, finished = false;
+    const finish = (error?: Error) => {
+      if (finished) return;
+      finished = true; clearTimeout(timer); children.delete(child); stop(child);
+      child.stdout?.destroy(); child.stderr?.destroy();
+      if (error) reject(error); else resolve(Buffer.concat(output).toString('utf8'));
+    };
+    const timer = setTimeout(() => finish(new Error('deadline')), timeout);
+    children.set(child, () => finish(new Error('Machine status disposed')));
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > 1024 * 1024) finish(new Error('Command output too large')); else output.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > 1024 * 1024) finish(new Error('Command output too large'));
+    });
+    child.once('error', error => finish(error));
+    child.once('close', (code, signal) => finish(code === 0 && signal === null ? undefined : new Error('Command failed')));
   }));
   const runFile: ReadCommand = (file, args, timeout) => disposed ? Promise.reject(new Error('Machine status disposed')) : execute(file, args, timeout);
   const available = options.coreAvailable ?? (() => isCoreAvailable(env));
@@ -127,13 +152,20 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
           const info = await stat(file);
           if (!info.isFile() || info.size > 1024 * 1024 || (best && info.mtimeMs <= best.mtime)) continue;
           const value = await json(file);
-          if (value && typeof value === 'object' && 'build' in value && value.build && typeof value.build === 'object' && 'sha' in value.build && typeof value.build.sha === 'string' && /^[a-f0-9]{7,40}$/i.test(value.build.sha)) best = { sha: value.build.sha, mtime: info.mtimeMs };
+          if (!value || typeof value !== 'object' || !('pid' in value) || !Number.isSafeInteger(value.pid) || (value.pid as number) <= 0 || !('build' in value) || !value.build || typeof value.build !== 'object' || !('sha' in value.build) || typeof value.build.sha !== 'string' || !/^[a-f0-9]{7,40}$/i.test(value.build.sha)) continue;
+          const pid = value.pid as number;
+          try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') continue; }
+          if ('startIdentity' in value && (typeof value.startIdentity !== 'string' || !value.startIdentity || !checkProcessIdentity(pid, value.startIdentity).matches)) continue;
+          best = { sha: value.build.sha, mtime: info.mtimeMs };
         } catch (error) { if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       }
       return best ? { sha: best.sha } : null;
     },
     localName: () => hostname().replace(/\.local$/i, ''), now: () => Date.now(),
-    dispose() { disposed = true; for (const child of children) child.kill('SIGKILL'); children.clear(); },
+    dispose() {
+      disposed = true;
+      for (const cancel of children.values()) cancel();
+    },
   };
 }
 export interface MemoryReviewTarget { scope: 'global' | 'repo'; repoKey: string | null; uuid: string }

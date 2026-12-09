@@ -199,6 +199,34 @@ it("accepts a box's archive and delete of hub-authored memories", async () => {
   expect(f.global.db.prepare("SELECT uuid,status FROM global_memory").all()).toEqual([{ uuid: "archive-me", status: "archived" }]);
 });
 
+function hideMemoryReplay(f: ReturnType<typeof memoryFixture>, machine: string) {
+  f.replyHook((peer, op, bytes) => {
+    if (peer.machineId !== machine || (op.kind !== "inventory" && op.kind !== "cursor")) return bytes;
+    const reply = JSON.parse(bytes.toString());
+    delete reply.value.memoryReplayV1;
+    return Buffer.from(JSON.stringify(reply));
+  });
+}
+
+it("continues exchanging ordinary memory with an old box when replay adds nothing", async () => {
+  const f = memoryFixture([BOX, BOX2]);
+  const source = f.remotes.get(BOX)!;
+  const old = f.remotes.get(BOX2)!;
+  hideMemoryReplay(f, BOX2);
+  const supplied = addMemory(source.global.db, "global", { category: "insight", content: "Already in sync" });
+  // Both receivers have consumed the original, but replay has never run on the source.
+  await f.stores.accept("global", await source.stores.export("global", 0, 16_384, randomUUID()));
+  await old.stores.accept("global", await f.stores.export("global", 0, 16_384, randomUUID()));
+  const hubNote = addMemory(f.global.db, "global", { category: "insight", content: "New hub note" });
+  const oldNote = addMemory(old.global.db, "global", { category: "insight", content: "New old-box note" });
+  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([]);
+  expect(f.global.db.prepare("SELECT change_id FROM roam_changes WHERE change_id LIKE 'memory-replay-v1:%'").all()).toEqual([]);
+  for (const db of [f.global.db, old.global.db]) {
+    expect(listActive(db, "global").map(row => row.uuid).sort()).toEqual([supplied.uuid, hubNote.uuid, oldNote.uuid].sort());
+  }
+});
+
 it("repairs consumed memory changes and republishes them without restamping newer edits", async () => {
   const f = memoryFixture([BOX, BOX2]);
   const box = f.remotes.get(BOX)!, other = f.remotes.get(BOX2)!;
@@ -228,14 +256,28 @@ it("repairs consumed memory changes and republishes them without restamping newe
   expect(hub.prepare("SELECT status FROM global_memory WHERE uuid='accepted'").pluck().get()).toBe("staged");
 
   expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  hideMemoryReplay(f, BOX2);
+  const oldNote = addMemory(other.global.db, "global", { category: "insight", content: "A note from the old box" });
+  const first = f.calls.length;
+  expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([
+    expect.objectContaining({ code: 1, reason: "Update box-2.invalid to receive memory repairs" }),
+  ]);
+  expect(f.calls.slice(first).some(({ operation }) => operation.kind === "import")).toBe(false);
+  expect(other.stores.cursor("global", HUB, legacy.header.senderStream)).toBe(legacy.header.through);
+  expect(other.global.db.prepare("SELECT status FROM global_memory WHERE uuid='accepted'").pluck().get()).toBe("staged");
+  expect(listActive(hub, "global").find(row => row.uuid === oldNote.uuid)?.content).toBe("A note from the old box");
+  f.replyHook(null);
   expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([]);
+  // Publish the old box's new edit to the first box before checking convergence.
+  expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
   const read = "SELECT uuid,status,content FROM global_memory ORDER BY uuid";
   expect(hub.prepare(read).all()).toEqual([
     { uuid: "accepted", status: "active", content: "Accepted on the box" },
     { uuid: "archive-me", status: "archived", content: "Keep this in history" },
     { uuid: "pending", status: "staged", content: "Still pending review" },
     { uuid: "recent-edit", status: "active", content: "Newer accepted content" },
-  ]);
+    { uuid: oldNote.uuid, status: "active", content: "A note from the old box" },
+  ].sort((a, b) => a.uuid.localeCompare(b.uuid)));
   for (const remote of [box, other]) expect(remote.global.db.prepare(read).all()).toEqual(hub.prepare(read).all());
   // A further sync has nothing to apply at any of the three stores.
   const heads = [f.stores, box.stores, other.stores].map(stores => stores.head("global"));

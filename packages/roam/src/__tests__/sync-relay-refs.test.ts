@@ -112,7 +112,45 @@ it("uses a fresh legacy export when both offers disappear before export delivery
   const fresh = f.calls.slice(next).find(({ operation }) => operation.kind === "export" && operation.args.storeKey === "global")!.operation;
   expect(fresh.id).not.toBe(first.id);
   expect(fresh.args).toMatchObject({ after: 0, batchId: fresh.id });
+  expect(fresh.args.memoryReplayV1).toBeUndefined();
   expect(f.stores.cursor("global", BOX, remote.stores.head("global").stream)).toBe(1);
+  expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([note.uuid]);
+});
+
+it("renews a pending export when only the replay capability disappears", async () => {
+  const { f, remote, sync } = fixture();
+  const note = addMemory(remote.global.db, "global", { category: "insight", content: "Box note" });
+  f.hook((_peer, op) => {
+    if (op.kind === "export") throw new Error("fixture interrupted export");
+  });
+  expect(await sync.sync()).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const first = f.calls.find(({ operation }) => operation.kind === "export")!.operation;
+  expect(first.args).toMatchObject({ after: 0, relayRefsV1: true, memoryReplayV1: 0, bulkStoreV1: expect.any(Number) });
+  f.hook(null);
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind !== "inventory") return bytes;
+    const reply = JSON.parse(bytes.toString());
+    delete reply.value.memoryReplayV1;
+    return Buffer.from(JSON.stringify(reply));
+  });
+  const exec = f.transport.exec.bind(f.transport);
+  const refused: string[] = [];
+  const legacy = vi.spyOn(f.transport, "exec").mockImplementation((peer, argv, options) => {
+    const op = argv[1] === "agent" ? JSON.parse(argv[2]) as { id: string; kind: string; args: Record<string, unknown> } : null;
+    if (op?.kind !== "export" || !("memoryReplayV1" in op.args)) return exec(peer, argv, options);
+    // An old agent rejects the unknown field before it opens a store.
+    refused.push(op.id);
+    return Promise.resolve(Buffer.from(JSON.stringify({ code: 2, operationId: op.id, reason: "Invalid agent operation",
+      home: null, epoch: null, repairCommand: null, value: null })));
+  });
+  onTestFinished(() => legacy.mockRestore());
+  const next = f.calls.length;
+  expect((await sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect(refused).toEqual([first.id]);
+  const fresh = f.calls.slice(next).find(({ operation }) => operation.kind === "export")!.operation;
+  expect(fresh.id).not.toBe(first.id);
+  expect(fresh.args).toMatchObject({ after: 0, relayRefsV1: true });
+  expect(fresh.args.memoryReplayV1).toBeUndefined();
   expect(listActive(f.global.db, "global").map(row => row.uuid)).toEqual([note.uuid]);
 });
 

@@ -43,11 +43,12 @@ export async function terminalMayOwnSession(id: SessionId, t: Terminal, io: Pick
   if (admitted && t.pid === admitted.pid) return true;
   if (isAuxiliaryTerminalKind(t.kind)) return false;
   const starting = t.launch?.sessionId === id;
-  if (t.pid === null) return starting;
+  if (t.pid === null) return true;
   const root = await io.probe(t.pid);
   if (root.kind === "absent") return false;
   if (root.kind === "live" && root.pi || starting) return true;
   const tree = await io.tree(t.pid, { verifyAncestry: true });
+  if (root.kind === "unknown" && !(t.plainShell && tree.descendants.length === 0)) return true;
   for (const child of tree.descendants) {
     if (!isPiTitle(child.command) || child.ancestryVerified === false || admitted && sameProcess(child, admitted)) continue;
     const current = await io.probe(child.pid);

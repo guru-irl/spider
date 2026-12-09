@@ -181,6 +181,36 @@ it("refuses a move when a disconnected remote job has conflicting exit evidence"
   expect(f.relocate).not.toHaveBeenCalled();
 });
 
+it.each([
+  ...(["queued", "running", "paused"] as const).flatMap(status => [
+    { status, startedAge: 60_000, eventAges: [1_000], blocked: false },
+    { status, startedAge: null, eventAges: [60_000], blocked: false },
+    { status, startedAge: null, eventAges: [60_000, 1_000], blocked: true },
+    { status, startedAge: 29_999, eventAges: [], blocked: true },
+    { status, startedAge: 30_000, eventAges: [], blocked: false },
+    { status, startedAge: null, eventAges: [], blocked: false },
+  ]),
+  { status: "waiting", startedAge: 60_000, eventAges: [60_000], blocked: true },
+  { status: "waiting", startedAge: null, eventAges: [], blocked: true },
+])("checks a PID-less $status run with start age $startedAge and events $eventAges", async ({ status, startedAge, eventAges, blocked }) => {
+  const f = fixture();
+  startSubagent(f);
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const db = openDbAt(join(f.root, "routed.db"), "worktree");
+  try {
+    const { id } = db.prepare("SELECT id FROM runs WHERE session_id=?").get(sessionId) as { id: string };
+    db.prepare("UPDATE runs SET status=?, pid=NULL, started_at=? WHERE id=?").run(status, startedAge === null ? null : now - startedAge, id);
+    db.prepare("DELETE FROM run_events WHERE run_id=?").run(id);
+    for (const age of eventAges) db.prepare("INSERT INTO run_events (run_id,session_id,ts,type) VALUES (?,?,?,'status')").run(id, sessionId, now - age);
+  } finally { db.close(); }
+  const result = await f.request();
+  expect(result).toMatchObject(blocked ? { isError: true, details: { code: "subagents-running" } }
+    : { isError: false, details: { queued: true } });
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledTimes(blocked ? 0 : 1);
+});
+
 it("queues a move when the routed child PID has been reused", async () => {
   const f = fixture();
   startSubagent(f);

@@ -49,7 +49,7 @@ import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
 import { planToastFiles } from '@spider/herdr/setup/toast';
-import type { HerdrCliPorts } from '@spider/herdr/setup/cli';
+import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
 import type { PaneService } from '../../../herdr/src/panes/service.js';
 import type { AuxiliaryPaneActor } from '../../../herdr/src/jobs/placement.js';
@@ -1221,6 +1221,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     return { config, configPath: resolve(path), packageRoot, journalRoot: join(config.globalRoot, 'herdr/setup') };
   };
   return {
+    machines: createMachineStatusPorts(globalRoot, { env }),
     spacePorts,
     async roamPresentations() {
       const selected = await readRequest();

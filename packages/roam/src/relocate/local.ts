@@ -12,7 +12,7 @@ import { parseLocationStores, recordLocation } from "@spider/db-core/roam/catalo
 import { rememberHerdrPlacement, withDurablePlacement } from "./herdr-placement";
 import { localShellInspection, removeRestoredShells, type ShellInspection } from "./restored-shell";
 import { convertedLegacyArrival } from "./context-cutover";
-import { localRecordRows, readManagedPlacementValue, writeLocalRecord } from "./local-records";
+import { localRecordRows, readManagedPlacementValue, safePid, writeLocalRecord } from "./local-records";
 import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { inspectSession, SessionNoteError } from "../session-file";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -32,7 +32,7 @@ import { loadHerdrConfig } from "../host-config";
 import type { Operation, Clock } from "../contracts";
 import { createLocalExactHc, resolveParticipantPi } from "../launcher";
 import { decodeManagedHome, readManagedHome, sameManagedHome } from "./home";
-import { createLocalStop, queueStopMode, readinessDeadline, type ReadinessDeadline } from "./local-stop";
+import { createLocalStop, isAuxiliaryTerminalKind, queueStopMode, readinessDeadline, terminalMayOwnSession, type ReadinessDeadline } from "./local-stop";
 import { MoveRefusal } from "./logical-path";
 import { finalizeContextArrival, isBusyArrivalRead, verifyInstalledArrivalStores } from "./transfer";
 import type { StopMode, StopObservation } from "./session-stop-types";
@@ -47,7 +47,6 @@ import { piLaunchArgv, toolPath } from "./launch-environment";
 type LocalLaunch = { sessionId: string; machineId: string; epoch: number; cwd: string; file: string };
 type LocalTerminal = { terminal: string; state: "live" | "finished"; pid: number | null; owned?: true; labelled?: true; kind?: string; labels?: unknown; launch?: LocalLaunch };
 export type LocalDurableTerminal = { pid: number; core: CoreIdentity; identity: string; createdAt: number };
-const auxiliaryKinds = new Set<string>([...Object.values(HERDR_KINDS).filter(kind => kind !== HERDR_KINDS.session), "roam-proxy"]);
 function finishedTerminal(terminal: string, row: Record<string,unknown>): LocalTerminal {
   const signaled = Number.isSafeInteger(row.signal) && (row.signal as number) > 0;
   if (row.reason === "exited" && !Number.isSafeInteger(row.exit_code) && !signaled) throw new Error("Invalid terminal exit");
@@ -187,7 +186,14 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
           const row = value as Record<string,unknown>;
           // Native peer addresses are qualified; their processes are not local.
           if (typeof row.address === "string" && row.address.includes("/")) return null;
-          if (typeof row.address !== "string" || !row.address || row.state !== "live" && row.state !== "finished") throw new Error("Unknown terminal state");
+          if (typeof row.address !== "string" || !row.address) throw new Error("Invalid terminal address");
+          if (row.state !== "live" && row.state !== "finished") {
+            const session = row.labels && typeof row.labels === "object" ? (row.labels as Record<string,unknown>)["spider.session"] : undefined;
+            const pid = row.pid ?? row.process_id;
+            // A newer Herdr state is relevant only to this session's label or lock PID.
+            if (!(pidFilter !== undefined && pid === pidFilter) && session !== id && (!labelled || typeof session === "string")) return null;
+            throw new Error("Unknown terminal state");
+          }
           if (row.state === "finished") return pidFilter === undefined ? finishedTerminal(row.address,row) : null;
           let pid: unknown = row.pid ?? row.process_id ?? null;
           if (pidFilter !== undefined && pid !== null && pid !== pidFilter) return null;
@@ -211,7 +217,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
             if (includeLaunch && typeof kind === "string") { terminal.kind = kind; terminal.labels = tags; }
             // Views and job terminals may share the session label. They are
             // never pi authority; a claim on the ID-lock PID is a conflict.
-            if (stop && pid !== admittedPid && typeof kind === "string" && auxiliaryKinds.has(kind) && !("spider.roam.epoch" in tags)) return null;
+            if (stop && pid !== admittedPid && isAuxiliaryTerminalKind(kind) && !("spider.roam.epoch" in tags)) return null;
             if (includeLaunch && ("spider.session" in tags || "spider.roam.epoch" in tags || kind === "session")) terminal.labelled = true;
             if (tags["spider.kind"] === "session" && tags["spider.session"] === id && tags["spider.machine"] === options.config.machineId &&
                 typeof tags["spider.roam.epoch"] === "string" && /^[1-9]\d*$/.test(tags["spider.roam.epoch"]) &&
@@ -309,7 +315,8 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     let observed = await io.inspect(sessionId);
     target = observed?.identity ?? null;
     substep = "probe-owner";
-    if (observed && (await io.probe(observed.identity.pid)).kind === "absent") {
+    if (observed && (bootIdChanged(observed.bootId, await (io.bootId ? io.bootId() : localBootId())) ||
+        (await io.probe(observed.identity.pid)).kind === "absent")) {
       substep = "claim-stale";
       await io.claimFree(sessionId);
       substep = "inspect-lock";
@@ -320,23 +327,31 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
     // Ordinary pi holds the admission lock without managed launch labels.
     // Labels are still required before admission, when a lock cannot prove ownership.
     const admitted = observed?.pendingOperationId === null;
-    const admittedPid = admitted ? lockPid : undefined;
-    const liveTerminals = async () => (await (time
-      ? io.terminals(sessionId, admittedPid, undefined, { timeoutMs: Math.max(1, time.remaining()), signal: time.signal })
-      : io.terminals(sessionId, admittedPid))).filter(t=>t.state === "live");
+    const admittedOwner = admitted ? observed?.identity : undefined;
+    let exiting: LocalTerminal | undefined;
+    async function liveTerminals(owner?: typeof admittedOwner) {
+      const terminals = await io.terminals(sessionId, admittedOwner?.pid, true, time && { timeoutMs: Math.max(1, time.remaining()), signal: time.signal });
+      const live: LocalTerminal[] = [];
+      for (const t of terminals) {
+        if (t.state !== "live") continue;
+        if (exiting && t.terminal === exiting.terminal && t.pid === exiting.pid ||
+            await terminalMayOwnSession(sessionId, t, io, owner)) live.push(t);
+      }
+      return live;
+    }
     substep = "list-terminals";
-    const live = await liveTerminals();
+    const live = await liveTerminals(admittedOwner);
     const terminal = lockPid !== undefined
       ? live.find(t=>t.pid === lockPid && (admitted || t.owned))
       : live.length === 1 && live[0].owned ? live[0] : undefined;
-    if (observed && !terminal) return busy([`PID ${observed.identity.pid} (pi)`]);
-    const pid = terminal?.pid ?? null;
+    if (observed && !terminal && (!admitted || live.length)) return busy([`PID ${observed.identity.pid} (pi)`]);
+    const pid = lockPid ?? terminal?.pid ?? null;
     substep = "probe-owner";
     if (pid !== null && target?.pid !== pid) target = { pid, startIdentity: null };
     const p = pid === null ? null : await io.probe(pid);
-    if (terminal && pid !== null && p && p.kind !== "absent") {
-      const address = terminal.terminal;
-      if (p.kind !== "live" || !p.pi || observed && p.startIdentity !== observed.identity.startIdentity) return busy([terminalName(terminal)]);
+    if (pid !== null && p && p.kind !== "absent") {
+      const address = terminal?.terminal;
+      if (!safePid(pid) || p.kind !== "live" || !p.pi || observed && p.startIdentity !== observed.identity.startIdentity) return busy([`PID ${pid} (pi)`]);
       const root = {pid,startIdentity:p.startIdentity,command:"pi"};
       const expectedLock = (held: IdLockObservation | null): boolean => observed ? sameOwner(held,observed)
         : !held || held.identity.pid === pid && held.identity.startIdentity === root.startIdentity && held.pendingOperationId === null;
@@ -353,7 +368,7 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       }
       target = root;
       substep = "read-tree";
-      const {descendants:children,groups} = await io.tree(pid);
+      const {descendants:children,groups} = await io.tree(pid, moving ? { verifyAncestry: true } : undefined);
       substep = "recheck-owner";
       if (!await stillOwned()) return busy([processName(root)]);
       // Preflight every descendant before signalling any. Recheck each target
@@ -364,8 +379,12 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         target = child;
         const member = await io.probe(child.pid);
         if (member.kind === "unknown") return busy([processName(child)]);
-        if (member.kind === "live" && member.startIdentity === child.startIdentity) liveChildren.push(child);
+        if (member.kind === "live" && member.startIdentity === child.startIdentity) {
+          if (child.ancestryVerified === false) return busy([processName(child)]);
+          liveChildren.push(child);
+        }
       }
+      const canEscalate: typeof liveChildren = [];
       substep = "signal-children";
       for (const child of liveChildren) {
         target = child;
@@ -375,8 +394,10 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         if (time && !await stillOwned()) return busy([processName(root)]);
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
         if (expired()) return relocationStopTimeout();
-        try { await io.signal(child.pid,"SIGTERM"); }
-        catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
+        try {
+          await io.signal(child.pid,"SIGTERM");
+          if (moving && safePid(child.pid) && !member.pi && !isPiTitle(child.command)) canEscalate.push(child);
+        } catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
       }
       target = root;
       if (observed && moving) {
@@ -389,8 +410,8 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       }
       substep = "fallback-signal";
       if (!trace.shutdown?.delivered && (await io.probe(pid)).kind !== "absent") {
-        if (!await stillOwned()) return busy([processName(root)]);
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
+        if (!await stillOwned()) return busy([processName(root)]);
         if (expired()) return relocationStopTimeout();
         try {
           await io.signal(pid,"SIGTERM");
@@ -404,23 +425,43 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         }
       }
       substep = "wait-exit";
+      // Leave time to recheck a surviving tool's birth and verify its exit.
+      const softDeadline = deadline - Math.min(1_000, Math.floor(timeoutMs / 4));
       for (;;) {
         if (expired()) return relocationStopTimeout();
         target = root;
         const held = await io.inspect(sessionId);
         if (held && !expectedLock(held)) return busy([`PID ${held.identity.pid} (pi)`]);
         const alive: string[] = [];
+        let rootGone = false;
         for (const member of [root,...children]) {
           target = member;
           const state = await io.probe(member.pid);
           if (state.kind === "unknown" || state.kind === "live" && state.startIdentity === member.startIdentity) alive.push(processName(member));
+          else if (member === root) rootGone = true;
         }
         target = root;
         if (!alive.length || clock.now() >= deadline) alive.push(...await io.groupBlockers(groups));
         if (!alive.length) break;
         if (clock.now() >= deadline) return busy(alive);
-        await io.pause(Math.min(100,Math.max(1,deadline-clock.now())));
+        if (rootGone && canEscalate.length && clock.now() >= softDeadline) {
+          for (const child of canEscalate.splice(0)) {
+            target = child;
+            if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
+            const current = await io.inspect(sessionId);
+            if (current && !expectedLock(current)) return busy([`PID ${current.identity.pid} (pi)`]);
+            const state = await io.probe(child.pid);
+            if (state.kind !== "live" || state.pi || state.startIdentity !== child.startIdentity) continue;
+            if (expired() || clock.now() >= deadline) return relocationStopTimeout();
+            try { await io.signal(child.pid,"SIGKILL"); }
+            catch (error) { if ((error as NodeJS.ErrnoException | null)?.code !== "ESRCH") throw error; }
+          }
+          continue;
+        }
+        const next = rootGone && canEscalate.length ? softDeadline : deadline;
+        await io.pause(Math.min(100,Math.max(1,next-clock.now())));
       }
+      exiting = terminal;
     }
     // An empty stop check must not publish ownership of the session ID:
     // an incoming install may need to claim it while the home is moving.
@@ -717,19 +758,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         await io.claimFree(id);
       }
       for (const terminal of live) {
-        if (terminal.kind && terminal.kind !== HERDR_KINDS.session) continue;
-        const starting = terminal.launch?.sessionId === id;
-        if (terminal.pid === null) { if (starting) return {owner:{kind:"unknown"}}; continue; }
-        const process = await io.probe(terminal.pid);
-        if (process.kind === "live" && process.pi || starting && process.kind !== "absent") return {owner:{kind:"unknown"}};
-        if (process.kind !== "absent") {
-          const tree = await io.tree(terminal.pid,{verifyAncestry:true});
-          for (const child of tree.descendants) {
-            if (!isPiTitle(child.command) || child.ancestryVerified === false) continue;
-            const current = await io.probe(child.pid);
-            if (current.kind === "live" && current.pi && current.startIdentity === child.startIdentity) return {owner:{kind:"unknown"}};
-          }
-        }
+        if (await terminalMayOwnSession(id, terminal, io)) return {owner:{kind:"unknown"}};
       }
       const blockers = await io.writerBlockers(id,placement);
       if (blockers.length) return {owner:{kind:"unknown"},blockers};
@@ -1081,20 +1110,24 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     }); } catch { return refusal("install-failed", "Local stopped membership could not be frozen."); }
   }
   async function stop(id: SessionId,moving: MovingHome|null=null,beforeOrdinaryCapture=false,placement?: PlacementV1,contextStop?: ContextStop): Promise<V0Result<void>> {
-    // Context Stop supplies its existing deadline. Other moving-source callers
-    // must not fall back to the process lock's shorter generic timeout.
-    const time = contextStop?.time ?? (moving ? readinessDeadline(options.clock, options.limits.readyMs) : undefined);
+    // Share the readiness budget between waiting for an in-flight launch
+    // and stopping the source. Context Stop may already have started it.
+    const time = contextStop?.time ?? readinessDeadline(options.clock, options.limits.readyMs);
     async function checkGenericStop(): Promise<V0Result<void> | undefined> {
-      // An unreadable home does not authorize a managed pi to run.
       const current = await options.homes.read(id).catch(() => null);
-      if (current?.state === "stopped") {
+      if (!current) return refusal("home-unavailable", "There is no verified away home; the supervisor did not stop Pi.");
+      if (current.state === "stopped") {
         return refusal("home-conflict", "This session now has a stopped home; generic shutdown did not signal pi.",
           "Wait for the local stopped-home check, or retry Stop on the Mac.");
       }
-      if (current?.state === "running" && current.machineId === options.config.machineId) {
-        return refusal("home-conflict","This machine is now the running home; the supervisor did not stop pi.","Leave the session open. To move it, run spider roam relocate.");
+      if (current.machineId === options.config.machineId) {
+        return refusal("home-conflict","This is still the session's home; the supervisor did not stop Pi.","Leave the session open. To move it, run spider roam relocate.");
       }
     }
+    const currentMoving = async (expected: MovingHome) => {
+      const observed = await options.homes.read(id);
+      return contextStop ? sameManagedHome(observed, expected) : exactHome(observed, expected);
+    };
     const onFailure = moving ? (diagnostic: StopCheckDiagnostic) => {
       try { options.journal.record(moving.moveId, relocateStopCheckFailed, { step: "stop-source", ...diagnostic }); }
       catch { /* Diagnostics cannot replace the original refusal. */ }
@@ -1103,21 +1136,20 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       if (timeExpired(time)) return relocationStopTimeout();
       return await withSessionState(id,async()=>{
       if (moving) {
-        const observed = await options.homes.read(id);
-        if (!(contextStop ? sameManagedHome(observed, moving) : exactHome(observed, moving)))
+        if (!await currentMoving(moving))
           return refusal("home-conflict","The source moving home changed before shutdown.");
       } else {
         const blocked = await checkGenericStop(); if (blocked) return blocked;
       }
       const checkMoving = async () => {
-        if (moving && !sameManagedHome(await options.homes.read(id), moving)) return refusal("home-conflict", "The source moving home changed during Stop.");
+        if (moving && !await currentMoving(moving)) return refusal("home-conflict", "The source moving home changed during Stop.");
         if (timeExpired(time)) return relocationStopTimeout();
       };
       if (timeExpired(time)) return relocationStopTimeout();
       await contextStop?.verifySource();
       if (timeExpired(time)) return relocationStopTimeout();
-      const stopped=await stopLocalSession(id,moving,io,options.clock,time?.remaining() ?? options.limits.readyMs,
-        moving ? placement && checkMoving : checkGenericStop,onFailure,placement,time);if(!stopped.ok)return stopped;
+      const stopped=await stopLocalSession(id,moving,io,options.clock,time.remaining(),
+        moving ? checkMoving : checkGenericStop,onFailure,placement,time);if(!stopped.ok)return stopped;
       if (placement) {
         const changed = await checkMoving(); if (changed) return changed;
         const { links } = contextStoreLinks(placement, options);
@@ -1143,19 +1175,16 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
       try {for(const key of keys)if(key.startsWith("worktree:"))stores.openStore(key).db.prepare("UPDATE roam_sessions SET state='frozen' WHERE session_id=? AND state='active'").run(id);}
       finally {stores.close();}
       return stopped;
-    }, time?.signal, time?.remaining()); } catch (error) {
+    }, time.signal, time.remaining()); } catch (error) {
       if (timeExpired(time)) return relocationStopTimeout();
       if (error instanceof MoveRefusal) return refusal(error.code as V0RefusalCode, error.message);
       if (error instanceof SessionSeedBusy) return seedBusyRefusal(error);
-      if ((error as {code?:string}|null)?.code === "lock-occupied") {
-        if (time) return relocationStopTimeout();
-        return refusal("session-busy","Another local launch or state change is in progress for this session.","Wait for it to finish, then rerun relocate.");
-      }
+      if ((error as {code?:string}|null)?.code === "lock-occupied") return relocationStopTimeout();
       try {
         onFailure?.({ substep: "freeze-membership", at: options.clock.now(), pid: null, startIdentity: null, ...errorDiagnostic(error) });
       } catch { /* Diagnostics cannot replace the original refusal. */ }
       return refusal("stop-check-failed","The stopped source membership could not be frozen.");
-    } finally { if (!contextStop) time?.close(); }
+    } finally { if (!contextStop) time.close(); }
   }
   function retainedLocalCopy(id: SessionId): boolean {
     const db = options.globalDb;
@@ -1184,7 +1213,6 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     const homes=await options.homes.list(), byId=new Map(homes.map(home=>[home.sessionId,home]));
     const placements = new Map<SessionId, SessionPlacement | null>();
     const rows = localRecordRows(options.globalDb, "relocate-managed");
-    const unknownPlacement = rows.some(row => !row.valid && row.key === null);
     for (const {key,value,valid} of rows) {
       if (key === null) continue;
       const id = key as SessionId;
@@ -1217,7 +1245,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         continue;
       }
       const saved = placements.get(sessionId);
-      if (saved === null || saved === undefined && unknownPlacement) {
+      if (saved === null) {
         result.push({sessionId,home,placement:null,placementRefusal:{code:"destination-copy-missing",
           message:"The saved placement for this session is invalid.",nextStep:"Restore this session's local placement before trying again."}});
         continue;

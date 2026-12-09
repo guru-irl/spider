@@ -10,7 +10,6 @@ export type StopSupervisorPorts = LocalHomeSupervisorPorts & {
 const TICK_MS = 10_000;
 
 export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: string) => void = line => { process.stderr.write(`${line}\n`); }): HomeSupervisor {
-  const managed = new Set<SessionId>();
   const reported = new Map<SessionId | null, string>();
   let inFlight: Promise<void> | null = null;
   let cancel: (() => void) | null = null;
@@ -49,20 +48,16 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     try { entries = await ports.entries(); }
     catch {
       report(null, unavailable());
-      for (const sessionId of managed) await stopSession(sessionId);
       return;
     }
     reported.delete(null);
-    const seen = new Set<SessionId>();
-    for (const entry of entries) {
-      managed.add(entry.sessionId);
-      seen.add(entry.sessionId);
-      const { home, placement, sessionId, placementRefusal } = entry;
+    for (const { home, placement, sessionId, placementRefusal } of entries) {
       if (placementRefusal?.code === "legacy-record-unconverted") {
         report(sessionId, placementRefusal);
         continue;
       }
-      if (home?.state === "stopped") {
+      if (!home) continue;
+      if (home.state === "stopped") {
         try {
           const { evidence } = await ports.stopStopped(home);
           if (evidence.kind === "pending") {
@@ -78,10 +73,11 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         } catch { report(sessionId, unavailable()); }
         continue;
       }
-      if (!home || home.machineId !== ports.machineId || home.state !== "running") {
+      if (home.machineId !== ports.machineId) {
         await stopSession(sessionId);
         continue;
       }
+      if (home.state !== "running") continue;
       if (placementRefusal) { report(sessionId,placementRefusal); continue; }
       try {
         if (!placement) { report(sessionId, { code: "destination-copy-missing", message: "The local session copy is missing.", nextStep: "Restore a local copy before starting this session." }); continue; }
@@ -104,7 +100,6 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         else clearRefusal(sessionId);
       } catch { report(sessionId, unavailable()); }
     }
-    for (const sessionId of managed) if (!seen.has(sessionId)) await stopSession(sessionId);
   }
 
   function tick(): Promise<void> {

@@ -1,25 +1,41 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, onTestFinished, test } from 'vitest';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { runInNewContext } from 'node:vm';
 import { assertRemoteRuntimeLocation, remoteRuntimeProbe, RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
 import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { HERDR_KINDS, HERDR_LABELS, type CoreId, type HcClient, type MachineName, type MachineSummary, type TerminalAddress, type TerminalSummary } from '../contracts.js';
 
-function fixture() {
+const require = createRequire(import.meta.url);
+
+function fixture(outsideHome = false) {
   const base = resolve('.spider/scratch/runtime-location'); mkdirSync(base, { recursive: true });
-  const home = mkdtempSync(join(base, 'case-'));
-  onTestFinished(() => rmSync(home, { recursive: true, force: true }));
-  const parent = join(home, 'runtime'), directory = join(parent, 'programs'), file = join(parent, 'runtime.mjs');
+  const root = mkdtempSync(join(realpathSync(base), 'case-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, 'home'); mkdirSync(home, { mode: 0o700 });
+  const parent = join(outsideHome ? root : home, 'runtime'), directory = join(parent, 'programs'), file = join(parent, 'runtime.mjs');
   mkdirSync(parent, { mode: 0o700 });
-  const check = (create = true) => {
-    const child = spawnSync(process.execPath, ['-e', RUNTIME_LOCATION_CHECK, file, directory, create ? 'create' : 'check'], { env: { ...process.env, HOME: home }, encoding: 'utf8' });
-    expect(child.status).toBe(0);
-    return JSON.parse(child.stdout) as { ok: boolean; message?: string };
+  const check = (create = true, foreignOwner?: string) => {
+    let output = '';
+    runInNewContext(RUNTIME_LOCATION_CHECK, {
+      require: (name: string) => name === 'node:fs' && foreignOwner ? {
+        ...require('node:fs'),
+        // An unprivileged test cannot chown a directory to a different user.
+        lstatSync: (path: string) => {
+          const stat = lstatSync(path);
+          return path === foreignOwner ? Object.assign(stat, { uid: process.getuid!() + 1 }) : stat;
+        },
+      } : require(name),
+      process: { env: { HOME: home }, getuid: process.getuid,
+        argv: [process.execPath, file, directory, create ? 'create' : 'check'],
+        stdout: { write: (text: string) => { output += text; } } },
+    });
+    return JSON.parse(output) as { ok: boolean; message?: string };
   };
-  return { home, parent, directory, file, check };
+  return { root, home, parent, directory, file, check };
 }
 
 function probeLocation(on: string, extra: MachineSummary[] = []) {
@@ -77,10 +93,32 @@ test('creates a private runtime root under a safe home', () => {
   expect(f.check()).toEqual({ ok: true });
 });
 
-test('refuses a group-writable ancestor and names its mode', () => {
-  const f = fixture(); chmodSync(f.parent, 0o770);
-  expect(f.check()).toMatchObject({ ok: false, message: expect.stringContaining(f.parent) });
-  expect(f.check().message).toContain('770');
+test('creates a private runtime root outside HOME', () => {
+  const f = fixture(true);
+  expect(f.check()).toEqual({ ok: true });
+  expect(lstatSync(f.directory).mode & 0o777).toBe(0o700);
+});
+
+test('refuses a group-writable ancestor above HOME and names its mode', () => {
+  const f = fixture(); chmodSync(f.root, 0o770);
+  const result = f.check();
+  expect(result).toMatchObject({ ok: false, message: expect.stringContaining(f.root + ' (') });
+  expect(result.message).toContain('770');
+});
+
+test('accepts a sticky world-writable ancestor above an owned runtime root', () => {
+  const f = fixture(); chmodSync(f.root, 0o1777);
+  expect(f.check()).toEqual({ ok: true });
+});
+
+test('refuses a sticky world-writable runtime directory', () => {
+  const f = fixture(); mkdirSync(f.directory); chmodSync(f.directory, 0o1777);
+  expect(f.check()).toMatchObject({ ok: false, message: expect.stringContaining(f.directory + ' (') });
+});
+
+test('refuses an ancestor owned by another non-root user', () => {
+  const f = fixture();
+  expect(f.check(true, f.root)).toMatchObject({ ok: false, message: expect.stringContaining(f.root + ' (') });
 });
 
 test('refuses a symlink runtime and a writable runtime file', () => {

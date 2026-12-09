@@ -161,6 +161,8 @@ type V0AskRoute = {
   | { state: "closed"; closedAt: number }
 );
 
+interface IntakeFenceState { fence: IntercomIntakeFence; closed: boolean }
+
 interface LinkAskWaiter extends Omit<LinkThread, "askId"> {
   hubId: string | null;
   /** The remote peer the waiting broker has reserved this slot for. */
@@ -344,8 +346,8 @@ class IntercomBroker {
   private bridgeMachineId: string | null = null;
   private bridgeMachineAlias: string | null = null;
   private intakeState?: {
-    fences: Map<string, { fence: IntercomIntakeFence; closed: boolean }>;
-    pending: Map<string, { socket: net.Socket; requestId: string; action: IntercomIntakeAction; fence: IntercomIntakeFence; timer: ReturnType<typeof setTimeout> }>;
+    fences: Map<string, IntakeFenceState>;
+    pending: Map<string, { socket: net.Socket; requestId: string; action: IntercomIntakeAction; fence: IntercomIntakeFence; opening?: IntakeFenceState; timer: ReturnType<typeof setTimeout> }>;
   };
   private detachBridge: (() => void) | null = null;
   private bridgePending = new Map<string, { resolve(value: FederationDispatchResult): void; timer: NodeJS.Timeout }>();
@@ -363,6 +365,7 @@ class IntercomBroker {
   private readonly linkAskWaiters = new Map<string, LinkAskWaiter>();
   private readonly linkReplyGrants = new Map<string, PinnedReplyGrant>();
   private readonly residentFences = openResidentFences(INTERCOM_DIR);
+  private readonly intakeFences = openResidentFences(INTERCOM_DIR, "intake-fences");
   private readonly remoteInbound = createRemoteInbound({
     now: () => performance.now(),
     policy: () => loadRemoteInboundPolicy(INTERCOM_DIR),
@@ -732,8 +735,15 @@ class IntercomBroker {
     const [scopeId, sessionId] = JSON.parse(key) as [string | null, string];
     return { sessionId, scopeId };
   }
+  private intakeFenceKey(address: SessionAddress): string {
+    return createHash("sha256").update(addressKey(address)).digest("hex");
+  }
+  private intakeFenceToken(fence: IntercomIntakeFence): string {
+    return createHash("sha256").update(JSON.stringify([fence.moveId, fence.expectedEpoch, fence.generation])).digest("hex");
+  }
   private intakeClosed(address: SessionAddress): boolean {
-    return this.intakeState?.fences.get(addressKey(address))?.closed === true;
+    return this.intakeState?.fences.get(addressKey(address))?.closed === true ||
+      (typeof LISTEN_TARGET === "string" && this.intakeFences.has(this.intakeFenceKey(address)));
   }
   private sameIntake(a: IntercomIntakeFence, b: IntercomIntakeFence): boolean {
     return addressKey(a.address) === addressKey(b.address) && a.moveId === b.moveId && a.expectedEpoch === b.expectedEpoch && a.generation === b.generation;
@@ -748,26 +758,49 @@ class IntercomBroker {
       if (!pending) return true;
       clearTimeout(pending.timer); state.pending.delete(message.requestId);
       const current = state.fences.get(addressKey(pending.fence.address));
-      const matched = message.generation === pending.fence.generation && current && this.sameIntake(current.fence, pending.fence);
-      if (matched && pending.action === "open") current.closed = false;
+      let matched = message.generation === pending.fence.generation && current !== undefined && this.sameIntake(current.fence, pending.fence);
+      if (matched && current && pending.action === "open") {
+        // A newer close supersedes this open, even if the move token is unchanged.
+        if (current !== pending.opening) matched = false;
+        else if (current.closed) {
+          matched = this.intakeFences.clear(this.intakeFenceKey(pending.fence.address), this.intakeFenceToken(pending.fence));
+          if (matched) current.closed = false;
+        }
+      }
       if (!pending.socket.destroyed) writeMessage(pending.socket, { type: "intake_result", requestId: pending.requestId, generation: matched ? pending.fence.generation : null });
       return true;
     }
     if (!isIntercomIntakeAction(message.action) || !isIntercomIntakeFence(message.fence)) throw new Error("invalid-intake-request");
-    const fence = message.fence, key = addressKey(fence.address), current = state.fences.get(key);
+    const fence = message.fence, key = addressKey(fence.address);
+    const markerKey = this.intakeFenceKey(fence.address), token = this.intakeFenceToken(fence);
+    const stored = this.intakeFences.read(markerKey);
+    if (stored !== null && stored !== token) {
+      writeMessage(socket, { type: "intake_result", requestId: message.requestId, generation: null }); return true;
+    }
+    // A reconnect does not replay closures. Recover a closed fence only when
+    // the bridge supplies the exact identity recorded before the restart.
+    let current = state.fences.get(key);
+    if (stored !== null && !current?.closed) {
+      current = { fence, closed: true };
+      state.fences.set(key, current);
+    }
     const replacing = message.action === "close" && current && !current.closed && fence.expectedEpoch >= current.fence.expectedEpoch && fence.moveId !== current.fence.moveId;
     if (current && !this.sameIntake(current.fence, fence) && !replacing || message.action !== "close" && !current ||
         message.action === "check" && current?.closed !== true) {
       writeMessage(socket, { type: "intake_result", requestId: message.requestId, generation: null }); return true;
     }
-    // This synchronous transition is the socket-dispatch linearization point.
-    if (message.action === "close") state.fences.set(key, { fence, closed: true });
+    // Persist the close before asking the bridge to acknowledge it.
+    if (message.action === "close") {
+      this.intakeFences.set(markerKey, token);
+      state.fences.set(key, { fence, closed: true });
+    }
     const requestId = randomUUID();
     const timer = setTimeout(() => {
       state.pending.delete(requestId);
       if (!socket.destroyed) writeMessage(socket, { type: "intake_result", requestId: message.requestId, generation: null });
     }, 4000);
-    timer.unref(); state.pending.set(requestId, { socket, requestId: message.requestId, action: message.action, fence, timer });
+    timer.unref(); state.pending.set(requestId, { socket, requestId: message.requestId, action: message.action, fence, timer,
+      ...(message.action === "open" ? { opening: current } : {}) });
     this.writeBridge({ type: "federation_intake_apply", requestId, action: message.action, fence });
     return true;
   }
@@ -1996,6 +2029,10 @@ class IntercomBroker {
           }
           const disconnectedTarget = disconnectedTargets[0]!;
           const target = disconnectedTarget.info;
+          if (this.intakeClosed(sessionAddress(target, fromSession.scopeId ?? null)) ||
+              this.intakeClosed(sessionAddress(fromSession.info, fromSession.scopeId ?? null))) {
+            this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
+          }
           if (this.requiresBridgeDuringOutage(target)) {
             this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
           }
@@ -2017,6 +2054,9 @@ class IntercomBroker {
           }
           const liveMailboxTarget = this.findUniqueLiveSessionForDisconnectedSession(disconnectedTarget, currentKey);
           if (liveMailboxTarget) {
+            if (this.intakeClosed(sessionAddress(liveMailboxTarget.info, liveMailboxTarget.scopeId ?? null))) {
+              this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
+            }
             if (this.requiresBridgeDuringOutage(liveMailboxTarget.info)) {
               this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
             }

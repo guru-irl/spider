@@ -6,6 +6,8 @@ import { identifier } from "../roam-link-identifiers.js";
 export interface ResidentFences {
   /** Any unreadable or unsafe marker is a fence, not evidence of absence. */
   has(sessionId: string): boolean;
+  /** Returns null only for an absent marker; unsafe state throws. */
+  read(sessionId: string): string | null;
   set(sessionId: string, fenceId: string): void;
   clear(sessionId: string, fenceId: string): boolean;
 }
@@ -49,21 +51,24 @@ function readToken(path: string, sessionId: string): string | null {
 }
 
 /** Called in the broker's synchronous acceptance turn, with no background writer. */
-export function openResidentFences(intercomDir: string): ResidentFences {
-  const directory = join(intercomDir, "resident-fences");
+export function openResidentFences(intercomDir: string, namespace: "resident-fences" | "intake-fences" = "resident-fences"): ResidentFences {
+  const directory = join(intercomDir, namespace);
+  function read(sessionId: string): string | null {
+    const path = join(directory, fileName(sessionId));
+    const parent = safeDirectory(intercomDir);
+    try {
+      let dir: number;
+      try { dir = safeDirectory(directory); }
+      catch (error) { if (noEntry(error)) return null; throw error; }
+      try { return readToken(path, sessionId); }
+      finally { closeSync(dir); }
+    } finally { closeSync(parent); }
+  }
   return {
+    read,
     has(sessionId) {
-      try {
-        const path = join(directory, fileName(sessionId));
-        const parent = safeDirectory(intercomDir);
-        try {
-          let dir: number;
-          try { dir = safeDirectory(directory); }
-          catch (error) { if (noEntry(error)) return false; throw error; }
-          try { return readToken(path, sessionId) !== null; }
-          finally { closeSync(dir); }
-        } finally { closeSync(parent); }
-      } catch { return true; }
+      try { return read(sessionId) !== null; }
+      catch { return true; }
     },
     set(sessionId, fenceId) {
       const path = join(directory, fileName(sessionId));

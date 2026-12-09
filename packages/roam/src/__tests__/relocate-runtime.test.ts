@@ -10,7 +10,7 @@ import * as hcApi from "@spider/herdr/client/hc";
 import * as launcherApi from "../launcher";
 import type { CoreIdentity } from "@spider/herdr/contracts";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
-import { claimIdLock, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
+import { claimIdLock, localBootId, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
 import { join } from "node:path";
 import { migrate, openDb, type Db } from "@spider/db-core";
 import * as dbApi from "@spider/db-core";
@@ -288,6 +288,15 @@ describe("v0 local runtime",()=>{
   f.setProbe({kind:"live",startIdentity:"reused",pi:false});
   f.io.claimFree=async()=>{f.setLock(null);};
   expect(await local.owner(id)).toEqual({kind:"free"});
+ });
+ it("reclaims a reused PID through the native ownership claim", async()=>{
+  const f=runtimeFixture(), native=createLocalIO(f.options);
+  const boot=await localBootId(); expect(boot).not.toBe("");
+  const old=await claimIdLock(join(f.options.root,"herdr"),id,{pid:process.pid,startIdentity:"previous-process"},async()=>({kind:"absent"}),{bootId:async()=>boot});
+  onTestFinished(async()=>{await old.release();});
+  f.io.inspect=native.inspect; f.io.probe=native.probe; f.io.claimFree=native.claimFree; f.io.bootId=async()=>boot;
+  expect(await createLocalRuntime(f.options,f.io).owner(id)).toEqual({kind:"free"});
+  expect(await native.inspect(id)).toBeNull();
  });
  it.each([null,42])("does not treat a restored shell with unverified PID %s as a Pi owner",async pid=>{
   const f=runtimeFixture(), local=createLocalRuntime(f.options,f.io);

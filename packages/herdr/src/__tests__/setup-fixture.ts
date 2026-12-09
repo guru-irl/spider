@@ -155,7 +155,7 @@ export async function fixture(mode: 'fake' | 'hc' = 'fake', makeHarness: typeof 
     generateTemplates: async (_, c) => [await fresh(paths.template, '---\ncommand: pi\n---\n', c)],
     installResume: async (_, c) => [await fresh(request.config.shellRc, '# BEGIN spider resume\n# END spider resume\n', c)],
     probeMachineNode: doctorParts.probeMachineNode,
-    ensureRuntime: async () => [{ machine: target.machine, path: h.directories.remote + '/runtime-v1.mjs', bytes: Buffer.from('runtime-v1'), sha256: hash(Buffer.from('runtime-v1')) }],
+    verifyRuntimeLocation: async () => {}, ensureRuntime: async () => [{ machine: target.machine, path: h.directories.remote + '/runtime-v1.mjs', bytes: Buffer.from('runtime-v1'), sha256: hash(Buffer.from('runtime-v1')) }],
     bootstrapRuntime: async () => { bootstraps.push('bootstrap'); },
     hc: h.hc,
     cutover: async (_, c): Promise<CutoverResult> => {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { createHash } from 'node:crypto';
 import { openRetainedConsole } from './console-view-fixture.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -46,7 +47,7 @@ async function processFixture() {
 let fixtureNumber = 0;
 const ensureAgentConsole = async (request: AgentConsoleLaunch, hc: HcClient, env: Readonly<NodeJS.ProcessEnv>) => {
   const store = await retainAgentConsole(request, hc, env); if (!store) return null;
-  return openAgentConsoleView({ ...request, job: undefined, displayLeaseFile: '/fixture/display-lease.json' }, { ...hc, publishViewLease: hc.fileWrite }, env);
+  return openAgentConsoleView({ ...request, job: undefined, displayLeaseFile: '/fixture/display-lease.json' }, withRuntimeLocationProbe({ ...hc, publishViewLease: hc.fileWrite }), env);
 };
 
 async function fixture(real = false) {

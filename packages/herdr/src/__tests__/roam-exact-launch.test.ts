@@ -293,7 +293,7 @@ it.each([
   await f.releaseChild();
 }, 5000);
 
-it.each(['unknown', 'reused'] as const)('an unreadable owner or proved replacement keeps a file lease blocking: %s', async mode => {
+it.each(['unknown', 'reused'] as const)('an unreadable owner or recorded live replacement blocks: %s', async mode => {
   const f = await exactFixture();
   const prior = { pid: 500, startIdentity: 'old-start' };
   await f.leases.claim(f.file, prior, f.inventory, { mode: 'cutover', bootId: 'boot-fixture' });
@@ -301,7 +301,7 @@ it.each(['unknown', 'reused'] as const)('an unreadable owner or proved replaceme
   // A live replacement must appear in the inventory, not just the PID probe.
   if (mode === 'reused') {
     f.inventory.processes = async () => [{ pid: prior.pid, startIdentity: 'new-start', classification: 'pi' }];
-    f.inventory.sessionHolders = async () => [prior.pid];
+    await f.inventory.presence.record({ pid: prior.pid, startIdentity: 'new-start', sessionId: f.request.sessionId as SessionId, sessionFile: f.file, sessionName: null, kind: 'top-level', hcAddress: null });
   }
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'session-may-be-live' });
   expect(f.spawned).toEqual([]);
@@ -311,7 +311,6 @@ it.each(['unknown', 'reused'] as const)('an unreadable owner or proved replaceme
 it('launches an exact session when an unrecorded pi does not hold its file', async () => {
   const f = await exactFixture();
   f.inventory.processes = async () => [{ pid: 500, startIdentity: 'unrelated', classification: 'pi' }];
-  f.inventory.sessionHolders = async () => [];
   try {
     await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
     expect(f.spawned).toHaveLength(1);

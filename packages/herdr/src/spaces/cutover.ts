@@ -46,7 +46,7 @@ export async function startCutover(initial: SessionManifest, ports: CutoverPorts
     manifest = include(manifest);
     const unknownMessages = new Set<string>();
     if (manifest.sessions.some(target => !target.file || !reused.has(target.file))) {
-      for (const pid of inventory.unknownPids) if (blockingPids.has(pid)) unknownMessages.add(`Unrecorded pi PID ${pid}: /reload in that session, or closing it, clears this block.`);
+      for (const pid of inventory.unknownPids) unknownMessages.add(blockingPids.has(pid) ? `Unrecorded pi PID ${pid} owns a selected session; close it before continuing.` : `Unrecorded pi PID ${pid} could be using a selected session; verify it before continuing.`);
       for (const pid of inventory.uncertainPids) if (blockingPids.has(pid)) unknownMessages.add(`Selected owner PID ${pid} has an uncertain process identity; close it or restore its presence record.`);
     }
     const blockingRecords = inventory.records.filter(record => manifest.sessions.some(target => (target.sessionId && target.sessionId === record.sessionId || target.file && target.file === record.sessionFile) && (!target.file || !reused.has(target.file))));

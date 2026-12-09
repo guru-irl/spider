@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { expect, it, vi } from 'vitest';
 import { createRemoteExecutor } from '../remote/execute.js';
 import { runExec } from '../../../context/src/actions/exec.js';
@@ -13,7 +14,7 @@ it('returns an uncertain release with job paths and preserves a later completion
   f.hc.fileRead = async () => bytes;
   f.hc.fileWrite = async (_on, path) => { if (path.endsWith('/release.json')) throw Object.assign(new Error('Acknowledgement lost'), { code: 'cli-timeout' }); };
   const jobs = f.monitor();
-  const remote = createRemoteExecutor({ hc: f.hc, jobs, prepare: program,
+  const remote = createRemoteExecutor({ hc: withRuntimeLocationProbe(f.hc), jobs, prepare: program,
     target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
     environmentPolicy: env => env, clock: Date.now,
     logSink: async () => ({ collect: async () => ({ stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }), dispose() {} }),
@@ -50,7 +51,7 @@ it(`a stalled collector respects liveness and cancellation with native finish ${
   const stop = new AbortController();
   try {
     const remote = createRemoteExecutor({
-      hc: f.hc, jobs, prepare: program, target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
+      hc: withRuntimeLocationProbe(f.hc), jobs, prepare: program, target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
       environmentPolicy: env => env, clock: Date.now,
       logSink: async () => ({ collect: () => { (++reads === 1 ? reading : settling).resolve(); return stalled.promise; }, dispose() {} }),
     });
@@ -94,7 +95,7 @@ it('a timeout bounds repeated incomplete reads with one settlement deadline', as
   const jobs = f.monitor({ outputCollector: { ...f.options.outputCollector, collect: () => new Promise(() => {}) } });
   const stop = new AbortController();
   const remote = createRemoteExecutor({
-    hc: f.hc, jobs, prepare: program, target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
+    hc: withRuntimeLocationProbe(f.hc), jobs, prepare: program, target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
     environmentPolicy: env => env, clock: () => now,
     logSink: async () => ({ collect: async () => { now += 1000; return { stdout: '', stderr: '', stdoutBytes: 0, stderrBytes: 0, complete: false, capped: false, receipt: null }; }, dispose() {} }),
   });
@@ -118,7 +119,7 @@ it.each([{ background: false, nativeFinishes: false }, { background: false, nati
   f.hc.fileRead = async () => bytes;
   const jobs = f.monitor({ outputCollector: { ...f.options.outputCollector, collect: () => new Promise(() => {}) } });
   const remote = createRemoteExecutor({
-    hc: f.hc, jobs, prepare: program, target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
+    hc: withRuntimeLocationProbe(f.hc), jobs, prepare: program, target: async () => ({ on, cwd: null, directory: f.f.root, commands: {}, environment: {}, nodePath: process.execPath, runtimePath: 'runtime', runtimeSha256: sha256(bytes) }),
     environmentPolicy: env => env, clock: nativeFinishes ? () => Date.now() + clockReads++ : Date.now,
     logSink: async () => ({ collect: () => { (++reads === 1 ? reading : settling).resolve(); return stalled.promise; }, dispose() {} }),
   });

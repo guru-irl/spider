@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -378,7 +379,7 @@ it.each(['new', 'resume', 'fork', 'quit'] as const)('closes a top-level console 
   const store = reason === 'quit' ? null : await consoleModule.ensureAgentConsole(request, h.hc, h.localEnv);
   const client = { ...h.hc, publishViewLease: h.hc.fileWrite };
   const console = reason === 'quit' ? await openRetainedConsole(request, h.hc, h.localEnv)
-    : await consoleModule.openAgentConsoleView({ ...request, displayLeaseFile: '/fixture/display-lease.json' }, client, h.localEnv);
+    : await consoleModule.openAgentConsoleView({ ...request, displayLeaseFile: '/fixture/display-lease.json' }, withRuntimeLocationProbe(client), h.localEnv);
   if (reason !== 'quit') expect(store).not.toBeNull();
   const module = api(); const event = events();
   const registration = module.registerAgentConsoleLifecycle(event.pi, { hc: h.hc, currentOwner: () => h.owner, env: h.localEnv });

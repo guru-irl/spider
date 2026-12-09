@@ -9,6 +9,7 @@ import { HerdrError } from '../client/parse.js';
 import { createTerminalRegistry } from '../sessions/registry.js';
 import { createProcessPresence } from '../sessions/presence.js';
 import { createSessionLeases, type ProcessProbe } from '../sessions/lease.js';
+import { claimIdLock } from '../sessions/id-lock.js';
 import { discoverSessions, readSessionMetadata, selectedProcessInventory } from '../spaces/discovery.js';
 import { startCutover, type LaunchedSession } from '../spaces/cutover.js';
 import { launchSession } from '../sessions/launcher.js';
@@ -22,7 +23,7 @@ beforeEach(async () => {
   await mkdir(resolve('.spider/scratch/h'), { recursive: true }); root = await mkdtemp(resolve('.spider/scratch/h/g3-')); files = []; probes = new Map(); messages = []; listed = []; writers = []; ticks = 0; waits = 0; unknown = false; fail = false; notes = true; nextPid = 500;
   config = { enabled: true, app: { binary: 'fixture', home: root }, core: { binary: 'fixture', config: join(root, 'core.toml') }, agentDirectory: root, globalRoot: root, shellRc: join(root, 'rc'), layout: 'tabs', spaces: [{ name: 'Space A', sessions: [] }], machines: [], limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 }, retention: { foregroundDays: 7 }, admin: { wrappers: [] } };
   layout = { spaces: [] }; splits = [];
-  const processInventory = { presence: createProcessPresence(root), leases: createSessionLeases(root), processes: async () => unknown ? [{ pid: 999, startIdentity: 'unknown', classification: 'pi' as const }] : [], probe: async (pid: number) => probes.get(pid) ?? { kind: 'absent' as const }, sessionHolders: async (_file: string, pids: readonly number[]) => unknown ? pids : [] };
+  const processInventory = { presence: createProcessPresence(root), leases: createSessionLeases(root), processes: async () => unknown ? [{ pid: 999, startIdentity: 'unknown', classification: 'pi' as const }] : [], probe: async (pid: number) => probes.get(pid) ?? { kind: 'absent' as const } };
   const results = new Map<string, LaunchedSession>(); const errors = new Map<string, Error>();
   const parked = new Map<string, { terminal: TerminalAddress; ownerSessionId: string | null }>(); let focused: string | undefined; let nextTab = 0; const placeholders = new Set<string>();
   async function allocate(name: string, spaceName: string, spaceId: SpaceId | null, argv: readonly string[], existingTab?: LayoutSnapshot['spaces'][number]['tabs'][number]) {
@@ -115,15 +116,15 @@ async function confirmOwners(result: Awaited<ReturnType<typeof setupSpaces>>) {
   for (const [index, owner] of result.launched.entries()) await ports.processInventory.presence.record({ ...owner, sessionName: owner.sessionId, kind: 'top-level', hcAddress: result.tabs[index].terminal });
   ports.liveSessionFeed = async target => ownerFeed(result, target.sessionId);
 }
-it('cutover lists names and blocks an unrecorded process before opening files', async () => {
+it('cutover waits for recorded owners and warns about unrecorded processes', async () => {
   const file = await addSession('s0', 'named session'); for (let i = 1; i < 10; i++) await addSession(`s${i}`, `session ${i}`);
   await ports.processInventory.presence.record({ pid: 100, startIdentity: 'start:100', sessionFile: file, sessionName: 'named session', kind: 'top-level', hcAddress: null }); probes.set(100, { kind: 'live', startIdentity: 'start:100' }); unknown = true;
   // A live file is deliberately invalid: discovery must not read it. Restore only after both blockers leave.
   await writeFile(file, 'not readable metadata'); const originalWait = ports.waitForChange;
-  ports.waitForChange = async (deadline, signal) => { if (!waits) expect(listed).toContainEqual({ name: 'named session', pid: 100 }); expect(writers).toEqual([]); await originalWait(deadline, signal); if (!unknown) await writeFile(file, JSON.stringify({ type: 'session', id: 's0', cwd: root }) + '\n'); };
+  ports.waitForChange = async (deadline, signal) => { if (!waits) expect(listed).toContainEqual({ name: 'named session', pid: 100 }); expect(writers).toEqual([]); await originalWait(deadline, signal); if (waits === 1) await writeFile(file, JSON.stringify({ type: 'session', id: 's0', cwd: root }) + '\n'); };
   const manifest = await discoverSessions(config, ports); expect(manifest.sessions[0]).toMatchObject({ file, name: 'named session', sessionId: null });
   const result = await setupSpaces(config, ports); expect(result.launched.map(r => r.sessionId)).toEqual(['s0', 's1', 's2', 's3', 's4', 's5', 's6', 's7', 's8', 's9']);
-  expect(messages.join('\n')).toContain('/reload in that session'); expect(waits).toBe(2); expect(layout.spaces.flatMap(s => s.tabs)).toHaveLength(10);
+  expect(messages.join('\n')).toContain('Unrecorded pi PID 999'); expect(waits).toBe(1); expect(layout.spaces.flatMap(s => s.tabs)).toHaveLength(10);
   await setupSpaces(config, ports); expect(layout.spaces.flatMap(s => s.tabs)).toHaveLength(10); expect(JSON.parse(await readFile(join(root, 'writers.json'), 'utf8'))).toHaveLength(10);
 });
 it('discovery reads latest names, resolves exact IDs and preserves shared cwd', async () => {
@@ -136,15 +137,18 @@ it('an unrelated recorded live session remains open while selected closed files 
   await ports.processInventory.presence.record({ pid: 100, startIdentity: 'start:100', sessionFile: other, sessionName: 'unrelated', kind: 'top-level', hcAddress: null }); probes.set(100, { kind: 'live', startIdentity: 'start:100' });
   await writeFile(other, 'invalid live file'); await setupSpaces(config, ports); expect(writers).toEqual(['selected']); expect(waits).toBe(0); expect(probes.get(100)?.kind).toBe('live');
 });
-it('an unrecorded pi proved to hold the selected file reaches the deadline', async () => {
-  await addSession('s1', 'named'); unknown = true; ports.waitForChange = async () => { ticks += 30 * 60 * 1000; };
+it('an unrecorded ID-lock owner reaches the deadline', async () => {
+  await addSession('s1', 'named'); unknown = true;
+  probes.set(999, { kind: 'live', startIdentity: 'unknown' });
+  await claimIdLock(root, 's1', { pid: 999, startIdentity: 'unknown' }, ports.processInventory.probe, { bootId: async () => 'boot' });
+  ports.waitForChange = async () => { ticks += 30 * 60 * 1000; };
   await expect(setupSpaces(config, ports)).rejects.toMatchObject({ code: 'cutover-deadline' }); expect(writers).toEqual([]); expect(layout.spaces).toEqual([]);
 });
 it('cutover proceeds when an unrecorded pi does not hold a selected file', async () => {
   await addSession('s1', 'named'); unknown = true;
-  ports.processInventory.sessionHolders = async () => [];
   await setupSpaces(config, ports);
   expect(writers).toEqual(['s1']);
+  expect(messages.join('\n')).toContain('Unrecorded pi PID 999');
   expect(waits).toBe(0);
 });
 it('notes must be disabled before any fresh terminal allocation', async () => {
@@ -191,7 +195,10 @@ it('a changed grouping cannot silently reuse the old journalled placement', asyn
   expect(writers).toEqual(['s1']); expect(await readFile(join(root, 'setup/spaces.json'), 'utf8')).toBe(journal);
 });
 it('the 30-minute deadline expires even when a process watcher never acknowledges it', async () => {
-  await addSession('s1', 'named'); unknown = true; vi.useFakeTimers(); ports.clock = () => Date.now();
+  const file = await addSession('s1', 'named');
+  probes.set(100, { kind: 'live', startIdentity: 'start:100' });
+  await ports.processInventory.presence.record({ pid: 100, startIdentity: 'start:100', sessionFile: file, sessionName: 'named', kind: 'top-level', hcAddress: null });
+  vi.useFakeTimers(); ports.clock = () => Date.now();
   let entered!: () => void; let release!: () => void; const started = new Promise<void>(resolve => entered = resolve); const blocked = new Promise<void>(resolve => release = resolve);
   let signal: AbortSignal | undefined; ports.waitForChange = async (_deadline, abort) => { signal = abort; entered(); await blocked; };
   let outcome = 'pending'; const completed = setupSpaces(config, ports).then(() => { outcome = 'opened'; }, error => { outcome = error.code; });
@@ -373,11 +380,11 @@ it('empty cutover selection never waits for recorded or unrecorded processes', a
   ports.waitForChange = async () => { throw new Error('Empty selection cannot wait'); };
   expect((await setupSpaces(config, ports)).tabs).toEqual([]); expect(writers).toEqual([]); expect(listed).toEqual([]);
 });
-it('an unrecorded pi blocks a nonempty selection with per-session repair advice', async () => {
+it('an unrecorded pi warns without blocking a nonempty selection', async () => {
   await addSession('s1', 'named'); unknown = true;
-  ports.waitForChange = async () => { ticks += 30 * 60 * 1000; };
-  await expect(setupSpaces(config, ports)).rejects.toMatchObject({ code: 'cutover-deadline' });
-  expect(messages.join('\n')).toContain('999'); expect(messages.join('\n')).toContain('/reload in that session'); expect(messages.join('\n')).toContain('closing it'); expect(writers).toEqual([]);
+  await setupSpaces(config, ports);
+  expect(messages.join('\n')).toContain('Unrecorded pi PID 999');
+  expect(writers).toEqual(['s1']);
 });
 
 it('an aborted wait opens no tab and is retryable after the selected owner exits', async () => {
@@ -437,7 +444,7 @@ it('cutover prints unchanged live and blocked advice once and prints it again wh
     if (waits === 3) { unknown = false; probes.set(100, { kind: 'absent' }); }
   };
   await setupSpaces(config, ports);
-  expect(messages).toEqual(['Close selected session selected; PIDs: 100', expect.stringContaining('Unrecorded pi PID 999'), 'Close selected session selected; PIDs: 999']);
+  expect(messages).toEqual(['Close selected session selected; PIDs: 100', expect.stringContaining('Unrecorded pi PID 999')]);
   expect(messages[0]).toContain('selected'); expect(messages[1]).toContain('999');
   expect(reports).toEqual([[100], [100], []]);
 });

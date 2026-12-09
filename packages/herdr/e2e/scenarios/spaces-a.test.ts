@@ -41,8 +41,8 @@ async function configureNativeFixture(suite: Suite, owned: NativeAppOwnership, b
   const config = installationConfig(suite, owned.binary);
   config.app.home = owned.appHome; config.notifications = { sound: true };
   const runtime = await readFile(suite.packed.remoteRuntime);
-  await mkdir(join(suite.root, 'r'), { recursive: true, mode: 0o700 });
-  await writeFile(suite.ownPath(runtimeInstallPath(join(suite.root, 'r'), runtime)), runtime, { mode: 0o700 });
+  await mkdir(join(suite.cores!.dest.env.HOME, 'r'), { recursive: true, mode: 0o700 });
+  await writeFile(suite.ownPath(runtimeInstallPath(join(suite.cores!.dest.env.HOME, 'r'), runtime)), runtime, { mode: 0o700 });
   config.machines = parseHerdrConfig({ ...config, machines: [...config.machines, { ...config.machines[0], name: 'box-2.invalid' }] }).machines;
   const configPath = suite.ownPath(join(config.globalRoot, 'herdr/config.json'));
   await mkdir(join(config.globalRoot, 'herdr/sessions'), { recursive: true, mode: 0o700 });

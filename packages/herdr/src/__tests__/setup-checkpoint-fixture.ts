@@ -74,7 +74,7 @@ export async function fixture(): Promise<CheckpointFixture> {
     installFiles: async (_, context) => [await installed(paths.svg, '<svg/>', context), await installed(paths.main, 'new-main', context), await installed(paths.manifest, '{"place":"none"}', context),
       { path: paths.keys, bytes: Buffer.alloc(0), expected: (await snapshot(paths.keys)).hash, keys: { terminal: oldKeys, global: { 'cmd-x': 'new.action' } }, collision: 'key' }],
     generateTemplates: async (_, context) => [await installed(paths.added, 'new instructions', context), await installed(paths.roleTemplate, 'new role template', context)], installResume: async () => [],
-    probeMachineNode: async () => 'v22.19.0', ensureRuntime: async () => [], bootstrapRuntime: async () => {},
+    probeMachineNode: async () => 'v22.19.0', verifyRuntimeLocation: async () => {}, ensureRuntime: async () => [], bootstrapRuntime: async () => {},
     hc: { fileRead: async () => Buffer.alloc(0), fileWrite: async () => {} },
     paneEndpointPlan: async () => ({ paths: [paths.registry], changed: (await snapshot(paths.registry)).bytes?.toString('utf8') !== '{"version":1,"packageRoot":"/home/fixture","endpoint":{"protocol":1}}\n' }),
     stagePaneEndpoint: async () => { const next = '{"version":1,"packageRoot":"/home/fixture","endpoint":{"protocol":1}}\n'; if ((await snapshot(paths.registry)).bytes?.toString('utf8') === next) return []; await put(paths.registry, next); return [paths.registry]; },

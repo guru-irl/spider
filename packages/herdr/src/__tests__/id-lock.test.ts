@@ -344,8 +344,10 @@ it('rejects malformed or unsafe records without replacing them', async () => {
   const { bootId: _bootId, ...withoutBoot } = previous;
   const missingBoot = JSON.stringify(withoutBoot);
   await writeFile(file, missingBoot);
-  await expect(claimIdLock(root, 'session-1', nextIdentity, probe)).rejects.toThrow();
+  processes.set(firstIdentity.pid, { kind: 'live', startIdentity: firstIdentity.startIdentity });
+  await expect(claimIdLock(root, 'session-1', nextIdentity, probe)).rejects.toMatchObject({ code: 'session-id-owner' });
   expect(await readFile(file, 'utf8')).toBe(missingBoot);
+  processes.set(firstIdentity.pid, { kind: 'absent' });
   for (const bootId of [1, '   ']) {
     const invalidBoot = JSON.stringify({ ...previous, bootId });
     await writeFile(file, invalidBoot);
@@ -536,9 +538,36 @@ it('reclaims a legacy empty boot record only when its owner is absent', async ()
   await current.release();
 }, 5000);
 
-it('retries an unavailable boot ID without writing an empty one', async () => {
-  await expect(claimIdLock(root, 'unknown', firstIdentity, probe, unknownBoot)).rejects.toMatchObject({ code: 'session-id-owner' });
-  expect(await inspectIdLock(root, 'unknown')).toBeNull();
+it('claims without a boot ID, without writing an empty field', async () => {
+  const current = await claimIdLock(root, 'unknown', firstIdentity, probe, unknownBoot);
+  const { file } = await record();
+  expect(JSON.parse(await readFile(file, 'utf8'))).not.toHaveProperty('bootId');
+  expect(await current.isHeldByClaim!()).toBe(true);
+  await current.release();
+}, 5000);
+
+it('uses process identity when the boot ID is unavailable', async () => {
+  const original = await claimIdLock(root, 'session-1', firstIdentity, probe);
+  await expect(claimIdLock(root, 'session-1', nextIdentity, probe, unknownBoot)).rejects.toMatchObject({ code: 'session-id-owner' });
+  const same = await claimIdLock(root, 'session-1', firstIdentity, probe, unknownBoot);
+  expect(await inspectIdLock(root, 'session-1')).toMatchObject({ bootId: 'boot-a' });
+  expect(await same.isHeldByClaim!()).toBe(true);
+  processes.set(firstIdentity.pid, { kind: 'live', startIdentity: 'reused' });
+  const replacement = await claimIdLock(root, 'session-1', nextIdentity, probe, unknownBoot);
+  await original.release();
+  expect(await replacement.isHeldByClaim!()).toBe(true);
+  await replacement.release();
+}, 5000);
+
+it('reclaims an absent owner when the boot ID is unavailable', async () => {
+  await claimIdLock(root, 'session-1', firstIdentity, probe);
+  processes.set(firstIdentity.pid, { kind: 'absent' });
+  const replacement = await claimIdLock(root, 'session-1', nextIdentity, probe, unknownBoot);
+  expect(await replacement.isHeldByClaim!()).toBe(true);
+  await replacement.release();
+}, 5000);
+
+it('retries an unavailable boot ID', async () => {
   let calls = 0;
   const current = await claimIdLock(root, 'unknown', firstIdentity, probe, { bootId: async () => ++calls === 1 ? '' : 'boot-a' });
   expect(await inspectIdLock(root, 'unknown')).toMatchObject({ bootId: 'boot-a', identity: firstIdentity });

@@ -99,12 +99,12 @@ export const scenarios: readonly ScenarioDefinition[] = [
       const secondCalls = (await suite.cores!.records()).slice(calls); await suite.evidence('second-hc-calls.json', secondCalls);
       assert.equal(secondCalls.filter(c => c.argv[0] === 'file' && c.argv[1] === 'write').length, 0);
       const launches = secondCalls.filter(c => c.argv[0] === 'run');
-      assert.equal(launches.length, config.machines.length, 'unchanged setup must launch exactly one live root probe per machine');
       for (const machine of config.machines) {
         const probes = launches.filter(call => call.argv[call.argv.indexOf('--on') + 1] === machine.name);
-        assert.equal(probes.length, 1, `one root probe required for ${machine.name}`);
-        assert.ok(probes[0].argv.includes('--probe'), 'the only launch must be the runtime root probe');
-        assert.equal(probes[0].argv.at(-1), machine.runtime.directory);
+        const roots = probes.filter(call => call.argv.includes('--probe'));
+        assert.equal(roots.length, 1, `one root probe required for ${machine.name}`);
+        assert.equal(roots[0].argv.at(-1), machine.runtime.directory);
+        assert.ok(probes.some(call => call.argv.includes('-e')), `runtime location check required for ${machine.name}`);
       }
       assert.ok(launches.every(call => !call.argv.includes('--version') && !call.argv.includes('--install')), 'unchanged setup must skip Node checks and runtime bootstrap');
       const rc = await readFile(config.shellRc, 'utf8'); assert.equal(rc.split('# spider:resume:start').length - 1, 1);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { assertRemoteRuntimeLocation } from './runtime-location.js';
 import { join } from 'node:path';
 import { constants } from 'node:os';
 import type { HcClient, JobPort, JobHandle, RemoteSource, RuntimeTarget, PreparedProgram, Owner, MachineName, ExecutionEnvironmentPolicy, RemoteExecuteRequest, RemoteResult, RemoteExecutionPort, TerminalFinish, JobFinish } from '../contracts.js';
@@ -56,11 +57,9 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         try { return await ports.hc.fileRead(request.on, target.runtimePath); }
         catch (error) { if (isMissingFile(error)) return null; throw error; }
       };
-      let bytes = await read();
-      if (!bytes && ports.installRuntime) {
-        await ports.installRuntime(target);
-        bytes = await read();
-      }
+      if (ports.installRuntime) await ports.installRuntime(target);
+      else await assertRemoteRuntimeLocation(ports.hc, target);
+      const bytes = await read();
       if (!bytes || sha256(bytes) !== target.runtimeSha256) throw new RemoteRuntimeError('runtime-not-installed', `Remote runtime on ${request.on} is missing or outdated; rerun spider herdr setup`);
     })();
     checks.set(checkKey, check);
@@ -75,6 +74,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
     if (first) { const result = first; first = undefined; return result; }
     return { ...await ports.prepare(request.source, target), env };
   };
+  await assertRemoteRuntimeLocation(ports.hc, target);
   const job = await startWithAgentConsole({ ...request, target, program: prepare, jobs: ports.jobs, hc: ports.hc, options: { background: request.background, signal: request.signal, kind: request.kind ?? (request.source.kind === 'file' ? 'exec-file' : 'exec') }, startedAt });
   const remote = { jobId: job.id, machine: request.on, address: job.address };
   const logs = { stdout: join(job.localDirectory, 'stdout.log'), stderr: join(job.localDirectory, 'stderr.log') };

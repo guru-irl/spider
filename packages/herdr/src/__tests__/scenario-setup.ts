@@ -197,7 +197,7 @@ setInterval(()=>{},1000);
         return version;
       } finally { await h.hc.kill(terminal.address).catch(() => {}); await h.hc.rm(terminal.address); }
     },
-    ensureRuntime: async (request, context) => { if (runtimeSetup) installedRuntimes = await runtimeSetup.parts.ensureRuntime(request, context); return installedRuntimes; },
+    verifyRuntimeLocation: async () => {}, ensureRuntime: async (request, context) => { if (runtimeSetup) installedRuntimes = await runtimeSetup.parts.ensureRuntime(request, context); return installedRuntimes; },
     bootstrapRuntime: async (request, context, runtimes) => {
       if (runtimeSetup) {
         await runtimeSetup.parts.bootstrapRuntime(request, context, runtimes);

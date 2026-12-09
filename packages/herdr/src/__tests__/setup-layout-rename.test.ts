@@ -42,7 +42,7 @@ async function fixture() {
       mods: [], targets: [], retiredTerminals: [], layoutExport: true, recoveredCutover: owners, cutoverActions: [] }),
     stageLook: async (_, context) => [{ path: spider, bytes: newLook, expected: context.installed[spider] ?? null, collision: 'clone' }],
     installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
-    probeMachineNode: doctor.probeMachineNode, ensureRuntime: async () => [], bootstrapRuntime: async () => {},
+    probeMachineNode: doctor.probeMachineNode, verifyRuntimeLocation: async () => {}, ensureRuntime: async () => [], bootstrapRuntime: async () => {},
     hc: { fileRead: async () => { throw new Error('No remote read expected'); }, fileWrite: async () => { throw new Error('No remote write expected'); } },
     cutover: async (_, context) => {
       await context.selectApp?.();

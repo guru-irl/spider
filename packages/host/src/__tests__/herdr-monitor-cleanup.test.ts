@@ -40,7 +40,7 @@ it.each(['new', 'resume', 'fork'].flatMap(reason => [{ reason, gated: false }, {
   await setupHerdr({ config, configPath: input, packageRoot: f.root, journalRoot: join(f.root, 'setup') }, {
     globalRoot, preflight: async () => ({ fingerprint: 'fixture', coreIdentity: await probe.identity(), mods: [], targets: [], retiredTerminals: [], layoutExport: true }),
     stageLook: async () => [], installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
-    probeMachineNode: async () => { throw new Error('No remote machine'); }, ensureRuntime: async () => [], bootstrapRuntime: async () => {}, hc: probe,
+    probeMachineNode: async () => { throw new Error('No remote machine'); }, verifyRuntimeLocation: async () => {}, ensureRuntime: async () => [], bootstrapRuntime: async () => {}, hc: probe,
     cutover: async () => ({ terminals: [], identities: {} }), verify: async () => ({ failures: [], warnings: [], probes: [] }), rollback: async () => {}, warn() {},
   });
   await probe.dispose();

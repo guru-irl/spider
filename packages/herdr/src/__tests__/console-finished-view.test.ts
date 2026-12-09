@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { expect, test } from 'vitest';
 import { join } from 'node:path';
 import { ensureAgentConsole, openAgentConsoleView, type AgentConsoleLaunch, type ConsoleViewClient } from '../remote/console.js';
@@ -53,7 +54,7 @@ function fixture() {
       }, dispose: () => {} }),
   };
   const open = (changes: Partial<AgentConsoleLaunch> = {}, displayLeaseFile = '/fixture/display-lease.json') =>
-    openAgentConsoleView({ ...request, ...changes, reportError: error => { errors.push(error); }, displayLeaseFile }, hc, env);
+    openAgentConsoleView({ ...request, ...changes, reportError: error => { errors.push(error); }, displayLeaseFile }, withRuntimeLocationProbe(hc), env);
   const finish = (address: TerminalAddress) => {
     const terminal = terminals.get(address)!;
     terminals.set(address, { ...terminal, state: 'finished', exitCode: 0, reason: 'exited', finishedAt: 1 });

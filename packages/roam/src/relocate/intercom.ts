@@ -801,8 +801,18 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
   const broker = ports.broker ?? requestLinkBroker;
   const budget = createIntercomForwardBudget();
   const admitted = new WeakMap<NegotiatedLink, Set<string>>();
-  // A broker failure after handoff must not make its still-live grant reusable.
-  const spentReplies = new WeakMap<NegotiatedLink, Set<string>>();
+  type AskRoute = {
+    asker: PinnedEndpoint;
+    recipient: PinnedEndpoint;
+    askingBoxBroker: string | undefined;
+    answeringBoxBroker: string | undefined;
+    generation: string;
+    until: number;
+    handedOff: boolean;
+  };
+  const threads = new Map<string, AskRoute>();
+  // A lost consume acknowledgement must not make a grant reusable on a new link.
+  const spentReplies = new Map<string, number>();
   const repliesInFlight = new Set<string>();
   const suggesting = new Set<string>();
   async function dispatch(origin: PolledOrigin | null, op: LinkDispatchOperation, signal: AbortSignal): Promise<LinkResult> {
@@ -844,6 +854,9 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
     let release: (() => void) | null = null, attempted = false;
     let replyThread: ReturnType<typeof linkThreadOf> = null, replyAgentDir: string | null = null;
     let consumeReply: Promise<unknown> | undefined;
+    let askId: string | undefined, askRoute: AskRoute | undefined;
+    let askUntil = op.kind === "deliver" && op.delivery === "ask" ? pickedAt + op.timeoutMs : Infinity;
+    let replyGrantUntil = 0;
     try {
       if (!active()) return refuse("changed");
       if (op.kind === "deliver") {
@@ -872,23 +885,41 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
       }
       const stale = checkLinkHomes(root, config, endpoints);
       if (stale) return refuse(stale);
-      let askUntil = op.kind === "deliver" && op.delivery === "ask" ? pickedAt + op.timeoutMs : Infinity;
-      if (!origin && op.kind === "deliver") {
-        const thread = linkThreadOf(op);
-        if (thread?.delivery === "reply") {
-          if (repliesInFlight.has(thread.askId) || spentReplies.get(link)?.has(thread.askId)) return refuse("changed");
+      const thread = op.kind === "deliver" ? linkThreadOf(op) : null;
+      if (thread) {
+        const now = performance.now();
+        for (const [id, route] of threads) if (now >= route.until) threads.delete(id);
+        for (const [id, until] of spentReplies) if (now >= until) spentReplies.delete(id);
+        if (thread.delivery === "reply") {
+          if (repliesInFlight.has(thread.askId) || spentReplies.has(thread.askId)) return refuse("changed");
+          const route = threads.get(thread.askId);
+          if (!route?.handedOff || route.askingBoxBroker !== destination?.brokerInstanceId ||
+              route.answeringBoxBroker !== source?.brokerInstanceId || !samePinnedEndpoint(route.asker, thread.asker) ||
+              !samePinnedEndpoint(route.recipient, thread.recipient)) return refuse("changed");
           repliesInFlight.add(thread.askId);
-          replyThread = thread;
-          replyAgentDir = agentDir;
-          const checked = await broker(agentDir, { kind: "getReplyGrant", askId: thread.askId, recipient: thread.recipient,
-            expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
-          if (checked.kind !== "replyGrant") return refuse(checked.kind === "refused" ? checked.code : "changed");
-          if (checked.generation !== thread.generation || !samePinnedEndpoint(checked.asker, thread.asker)) return refuse("changed");
-          askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
-        } else if (thread) {
-          const checked = await broker(agentDir, { kind: "authorizeThread", ...thread, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
-          if (checked.kind !== "threadAuthorized") return refuse(checked.kind === "refused" ? checked.code : "changed");
-          askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
+          replyThread = { ...thread, generation: route.generation };
+          askUntil = route.until;
+          if (!origin) {
+            replyAgentDir = agentDir;
+            const checked = await broker(agentDir, { kind: "getReplyGrant", askId: thread.askId, recipient: thread.recipient,
+              expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+            if (checked.kind !== "replyGrant") return refuse(checked.kind === "refused" ? checked.code : "changed");
+            if (checked.generation !== route.generation || !samePinnedEndpoint(checked.asker, thread.asker)) return refuse("changed");
+            replyGrantUntil = performance.now() + checked.remainingMs;
+            askUntil = Math.min(askUntil, replyGrantUntil);
+          }
+        } else {
+          if (!origin) {
+            const checked = await broker(agentDir, { kind: "authorizeThread", ...thread, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
+            if (checked.kind !== "threadAuthorized") return refuse(checked.kind === "refused" ? checked.code : "changed");
+            askUntil = Math.min(askUntil, performance.now() + checked.remainingMs);
+          }
+          if (threads.has(thread.askId) || spentReplies.has(thread.askId) || repliesInFlight.has(thread.askId)) return refuse("changed");
+          if (threads.size + spentReplies.size >= 4096) return refuse("rate-limited");
+          askId = thread.askId;
+          askRoute = { asker: thread.asker, recipient: thread.recipient, askingBoxBroker: source?.brokerInstanceId,
+            answeringBoxBroker: destination?.brokerInstanceId, generation: thread.generation, until: askUntil, handedOff: false };
+          threads.set(askId, askRoute);
         }
       }
       if (!destination) {
@@ -903,7 +934,13 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
           if (timeoutMs <= 0) return refuse("asker-no-longer-waiting");
           delivery = { ...delivery, timeoutMs };
         }
+        if (delivery?.delivery === "reply" && replyThread) {
+          if (performance.now() >= askUntil) return refuse("changed");
+          // The hub broker keeps the generation of its original waiter.
+          delivery = { ...delivery, generation: replyThread.generation };
+        }
         attempted = delivery !== null;
+        markThreadHandoff();
         const result = await broker(agentDir, delivery
           ? { kind: "deliver", delivery, expectedBrokerInstanceId: link.hubBrokerInstanceId }
           : { kind: "lookup", scopeId: op.from.scopeId, selector: (op as LinkLookup).selector, expectedBrokerInstanceId: link.hubBrokerInstanceId }, signal);
@@ -949,11 +986,9 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
           onStdinHandoff() {
             if (attempted) return;
             attempted = op.kind === "deliver";
+            markThreadHandoff();
             if (replyThread && replyAgentDir) {
               const thread = replyThread, dir = replyAgentDir;
-              const spent = spentReplies.get(link) ?? new Set<string>();
-              spent.add(thread.askId);
-              spentReplies.set(link, spent);
               // The carrier has taken the frame; a lost acknowledgement is now uncertain.
               consumeReply = Promise.resolve().then(() => broker(dir, { kind: "authorizeThread", ...thread,
                 expectedBrokerInstanceId: link.hubBrokerInstanceId })).catch(() => undefined);
@@ -967,10 +1002,18 @@ export function createLinkDispatcher(root: string, ports: LinkDispatcherPorts): 
       return { ...result, ...linkHeader(hubId, op) };
     } catch { return attempted ? unknown() : refuse("unreachable"); }
     finally {
+      if (askId !== undefined && !attempted && threads.get(askId) === askRoute) threads.delete(askId);
       if (release) { signal.removeEventListener("abort", release); release(); }
       if (replyThread) {
         try { await consumeReply; }
         finally { repliesInFlight.delete(replyThread.askId); }
+      }
+    }
+    function markThreadHandoff(): void {
+      if (askRoute) askRoute.handedOff = true;
+      if (replyThread) {
+        threads.delete(replyThread.askId);
+        spentReplies.set(replyThread.askId, Math.max(askUntil, replyGrantUntil));
       }
     }
     function checkedLookup(request: LinkLookup, outcome: LinkLookupOutcome): LinkResult {

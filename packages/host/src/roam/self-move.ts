@@ -14,7 +14,7 @@ import type { RoamConfig } from "@spider/roam/contracts";
 import { parseV0Control } from "@spider/roam/relocate/cli";
 import { readExactHome, sameManagedHome } from "@spider/roam/relocate/home";
 import { localHerdrConnection } from "@spider/roam/relocate/local";
-import { inspectBackgroundScratch } from "@spider/roam/relocate/local-writers";
+import { inspectBackgroundScratch, runBlocksMove, runWriterFields, type RunWriterRow } from "@spider/roam/relocate/local-writers";
 import { requestV0Services, V0SessionCallError } from "@spider/roam/relocate/service";
 import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
 import { readLocalIdentity } from "@spider/roam/runtime";
@@ -44,19 +44,36 @@ const warnMove = (ctx: ExtensionContext, message: string) => {
   else process.stderr.write(message + "\n");
 };
 
-async function checkWork(catalog: Db, root: string, sessionId: SessionId) {
+async function checkWork(catalog: Db, root: string, sessionId: SessionId, config: RoamConfig, warnRemote?: () => void) {
   if (listPendingPipelines(sessionId).length) return runningSubagents;
   // Runs carry a local route even if the session changed its worktree binding.
   const routes = catalog.prepare("SELECT DISTINCT db_path FROM run_routes WHERE session_id=?").all(sessionId) as { db_path: string }[];
   for (const { db_path } of routes) {
     const db = readDb(db_path);
-    if (!db) return unavailable;
-    try { if (listSessionBlockers(db, sessionId).length) return runningSubagents; }
-    finally { db.close(); }
+    if (!db) continue;
+    try {
+      const blockers = listSessionBlockers(db, sessionId);
+      const readRun = db.prepare(`SELECT ${runWriterFields(db)} FROM runs r WHERE r.id=? AND r.session_id=?`);
+      if (blockers.some(blocker => {
+        if (blocker.kind !== "run") return true;
+        const row = readRun.get(blocker.id, sessionId) as RunWriterRow | undefined;
+        return !row || !["queued", "running", "paused", "waiting"].includes(row.status) || runBlocksMove(row);
+      })) return runningSubagents;
+    } finally { db.close(); }
   }
   const { top, children } = await readHostJobJournals([jobJournalRoot(root)], sessionId);
-  if ([...top, ...children].some(job => job.uncertain || job.evidenceConflict || needsFailedCleanup(job) ||
-    (job.phase.kind === "finished" ? job.phase.result.reason === "unknown" : job.phase.kind !== "launch-failed"))) return runningJobs;
+  let remoteUnknown = false;
+  for (const job of [...top, ...children]) {
+    if (job.evidenceConflict) return runningJobs;
+    const machine = resolveControlMachine(job.machine, config);
+    if (machine && machine !== config.machineId && (job.phase.kind === "disconnected" ||
+        job.phase.kind === "finished" && job.phase.result.reason === "unknown")) {
+      remoteUnknown = true;
+      continue;
+    }
+    if (job.uncertain || needsFailedCleanup(job) ||
+        (job.phase.kind === "finished" ? job.phase.result.reason === "unknown" : job.phase.kind !== "launch-failed")) return runningJobs;
+  }
 
   // Local exec with an explicit cwd can detach in any registered project.
   const roots = new Set([join(root, "scratch")]);
@@ -73,6 +90,7 @@ async function checkWork(catalog: Db, root: string, sessionId: SessionId) {
   for (const scratch of roots) {
     if ((await inspectBackgroundScratch(sessionId, scratch, true)).length) return runningJobs;
   }
+  if (remoteUnknown) warnRemote?.();
 }
 
 type CheckedHome = { kind: "homed"; home: RunningHome } | { kind: "unhomed" };
@@ -121,7 +139,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     } catch { return false; }
   }
 
-  async function check(config: RoamConfig, sessionId: SessionId, expected?: CheckedHome) {
+  async function check(config: RoamConfig, sessionId: SessionId, expected?: CheckedHome, warnRemote?: () => void) {
     let catalog: Db | undefined;
     try {
       catalog = readDb(join(root, "spider.db"));
@@ -140,7 +158,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
       };
       const checkedHome = localHome();
       if (!checkedHome || expected && !sameCheckedHome(checkedHome, expected)) return expected ? homeChanged : notLocal;
-      const blocked = await checkWork(catalog, root, sessionId);
+      const blocked = await checkWork(catalog, root, sessionId, config, warnRemote);
       if (blocked) return blocked;
       return sameCheckedHome(localHome(), checkedHome) ? { checkedHome } : homeChanged;
     } catch { return unavailable; }
@@ -212,7 +230,7 @@ export function registerSelfMove(pi: ExtensionAPI, inspectAdmission: () => Admis
     const ticket = generation;
     const ended = () => ticket !== generation || signal?.aborted;
     const changed = () => refusal("session-changed", "The session changed before the move could be queued.");
-    const checked = await check(config, sessionId);
+    const checked = await check(config, sessionId, undefined, () => warnMove(ctx, "A remote job is disconnected or its result is unknown. Its completion notice may be delayed."));
     if (ended()) return changed();
     if ("error" in checked) return checked;
     if (checked.checkedHome.kind === "unhomed") {

@@ -99,28 +99,30 @@ function startSubagent(f: ReturnType<typeof fixture>) {
   } finally { db.close(); }
 }
 
-function startLocalJob(f: ReturnType<typeof fixture>) {
+function startLocalJob(f: ReturnType<typeof fixture>, owner: string | undefined = sessionId) {
   // An explicit cwd can put a local job outside the session's own checkout.
   const project = join(f.root, "elsewhere"), state = join(project, ".spider");
   const dir = join(state, "scratch", "bg", "fixture-job");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   f.global.prepare("INSERT INTO projects (project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)")
     .run(project, project, join(state, "project.db"));
-  vi.spyOn(jobIdentity, "processStartIdentity").mockReturnValue("fixture-live");
-  writeFileSync(join(dir, "job.part"), JSON.stringify({ schema: 1, id: "fixture-job", ownerSessionId: sessionId,
+  vi.spyOn(jobIdentity, "processStartIdentity").mockReturnValue(`posix:${new Date(Date.now() - 10_000).toUTCString()}`);
+  writeFileSync(join(dir, "job.part"), JSON.stringify({ schema: 1, id: "fixture-job", ownerSessionId: owner,
     cwd: project, argv: ["node", "script.js"], childPid: process.pid }), { mode: 0o600 });
   renameSync(join(dir, "job.part"), join(dir, "job.json"));
 }
 
-function startRemoteJob(f: ReturnType<typeof fixture>) {
+function startRemoteJob(f: ReturnType<typeof fixture>, phase: "running" | "disconnected" | "unknown" = "running", evidenceConflict = false) {
   const dir = join(jobJournalRoot(f.root), "sessions", sessionId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, "jobs.part"), JSON.stringify({ version: 1, sessionId, revision: 1, updatedAt: 1, jobs: [{
     version: 1, id: "remote-job", kind: "exec", machine: alias, owner: { sessionId, generation: "fixture", cwd: f.cwd,
       sessionFile: null, name: null, terminal: { coreId: "core", terminalId: "term", address: "term", socket: "/fixture.sock", sessionNamespace: "fixture" } },
-    phase: { kind: "running", address: "remote-term", releasedAt: 1 }, viewer: null, remoteDirectory: "/remote", localDirectory: dir,
+    phase: phase === "disconnected" ? { kind: "disconnected", address: "remote-term", lastSeq: 0 }
+      : phase === "unknown" ? { kind: "finished", address: "remote-term", result: { exitCode: null, signal: null, reason: "unknown", finishedAt: 1 } }
+      : { kind: "running", address: "remote-term", releasedAt: 1 }, viewer: null, remoteDirectory: "/remote", localDirectory: dir,
     detached: true, noticeMode: "async", notice: "pending", nonce: "fixture", releaseDeadlineAt: 1, originalFinish: null,
-    output: null, callerOwned: true, uncertain: false, evidenceConflict: false, noticeDelivered: false,
+    output: null, callerOwned: true, uncertain: false, evidenceConflict, noticeDelivered: false,
     settledMarked: false, terminalExpired: false, updatedAt: 1,
   }] }), { mode: 0o600 });
   renameSync(join(dir, "jobs.part"), join(dir, "jobs.json"));
@@ -152,6 +154,82 @@ it("writes a queued move refusal to stderr in a headless session", async () => {
   await f.finishTurn();
   expect(stderr).toHaveBeenCalledWith("Destination unavailable. Check the destination.\n");
   expect(f.notices).toEqual([]);
+});
+
+it("ignores an ownerless job in another registered project", async () => {
+  const f = fixture();
+  startLocalJob(f, "");
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true } });
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledOnce();
+});
+
+it.each(["disconnected", "unknown"] as const)("queues a move with a warning for a remote job that is %s", async phase => {
+  const f = fixture();
+  startRemoteJob(f, phase);
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true } });
+  expect(f.notices).toEqual([expect.stringMatching(/remote.*job/i)]);
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledOnce();
+});
+
+it("refuses a move when a disconnected remote job has conflicting exit evidence", async () => {
+  const f = fixture();
+  startRemoteJob(f, "disconnected", true);
+  expect(await f.request()).toMatchObject({ isError: true, details: { code: "background-jobs-running" } });
+  await f.finishTurn();
+  expect(f.relocate).not.toHaveBeenCalled();
+});
+
+it.each([
+  ...(["queued", "running", "paused"] as const).flatMap(status => [
+    { status, startedAge: 60_000, eventAges: [1_000], blocked: false },
+    { status, startedAge: null, eventAges: [60_000], blocked: false },
+    { status, startedAge: null, eventAges: [60_000, 1_000], blocked: true },
+    { status, startedAge: 29_999, eventAges: [], blocked: true },
+    { status, startedAge: 30_000, eventAges: [], blocked: false },
+    { status, startedAge: null, eventAges: [], blocked: false },
+  ]),
+  { status: "waiting", startedAge: 60_000, eventAges: [60_000], blocked: true },
+  { status: "waiting", startedAge: null, eventAges: [], blocked: true },
+])("checks a PID-less $status run with start age $startedAge and events $eventAges", async ({ status, startedAge, eventAges, blocked }) => {
+  const f = fixture();
+  startSubagent(f);
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const db = openDbAt(join(f.root, "routed.db"), "worktree");
+  try {
+    const { id } = db.prepare("SELECT id FROM runs WHERE session_id=?").get(sessionId) as { id: string };
+    db.prepare("UPDATE runs SET status=?, pid=NULL, started_at=? WHERE id=?").run(status, startedAge === null ? null : now - startedAge, id);
+    db.prepare("DELETE FROM run_events WHERE run_id=?").run(id);
+    for (const age of eventAges) db.prepare("INSERT INTO run_events (run_id,session_id,ts,type) VALUES (?,?,?,'status')").run(id, sessionId, now - age);
+  } finally { db.close(); }
+  const result = await f.request();
+  expect(result).toMatchObject(blocked ? { isError: true, details: { code: "subagents-running" } }
+    : { isError: false, details: { queued: true } });
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledTimes(blocked ? 0 : 1);
+});
+
+it("queues a move when the routed child PID has been reused", async () => {
+  const f = fixture();
+  startSubagent(f);
+  const db = openDbAt(join(f.root, "routed.db"), "worktree");
+  try { db.prepare("UPDATE runs SET pid=?, pid_start_time='old-birth'").run(process.pid); }
+  finally { db.close(); }
+  vi.spyOn(jobIdentity, "processStartIdentity").mockReturnValue("new-birth");
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true } });
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledOnce();
+});
+
+it("queues a move when a recorded run database no longer exists", async () => {
+  const f = fixture();
+  startSubagent(f);
+  rmSync(join(f.root, "routed.db"));
+  expect(await f.request()).toMatchObject({ isError: false, details: { queued: true } });
+  await f.finishTurn();
+  expect(f.relocate).toHaveBeenCalledOnce();
 });
 
 it.each([

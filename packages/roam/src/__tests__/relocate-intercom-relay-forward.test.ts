@@ -475,7 +475,7 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     requestLinkBroker(box.agentDir, { kind: "ready" }),
   ]);
   if (hubReady.kind !== "ready" || boxReady.kind !== "ready") throw new Error("Missing negotiated broker");
-  const link: NegotiatedLink = { peer: peer(box), pin: { handle: peer(box), coreId: "fixture-core" }, generation: "generation-one",
+  let link: NegotiatedLink = { peer: peer(box), pin: { handle: peer(box), coreId: "fixture-core" }, generation: "generation-one",
     hubBrokerInstanceId: hubReady.brokerInstanceId, brokerInstanceId: boxReady.brokerInstanceId };
   const destination = other && await (async () => {
     const session = await resident(other, "other-session", SCOPE, "observer");
@@ -537,8 +537,9 @@ async function negotiatedFixture(onHubDelivery?: (delivery: HubLinkDelivery) => 
     kind: "deliver", delivery: "send", from, target, toMachineId: target.machineId, generation: link.generation,
     operationId: `operation-${id}`, message: { id, text: "Negotiated text", timestamp: 1 },
   } satisfies LinkDelivery);
-  return { hub, box, destination, hubPin, boxPin, hubSession, boxSession, hubClock, link, context, active, state, delivery, resident, waitForMessage, waitForHubCalls,
-    forward: (op: LinkDelivery | LinkLookup, ctx = context) => dispatch?.forward(ctx, op, active.signal),
+  return { hub, box, destination, hubPin, boxPin, hubSession, boxSession, hubClock, get link() { return link; }, context, active, state, delivery, resident, waitForMessage, waitForHubCalls,
+    replaceLink: (generation: string, brokerInstanceId = link.brokerInstanceId) => { link = { ...link, generation, brokerInstanceId }; },
+    forward: (op: LinkDelivery | LinkLookup, ctx = { ...context, generation: link.generation }) => dispatch?.forward(ctx, op, active.signal),
     localDispatch: (op: LinkDelivery | LinkLookup) => dispatch?.local(op, active.signal),
     local: (op: LinkDelivery | LinkLookup) => dispatch ? submitHubLinkOperation(hub.root, hub.id, op, active.signal) : undefined,
     async received() { await Promise.all([hubSession.listSessions(), boxSession.listSessions(), destination?.session.listSessions()]); return received; },
@@ -584,10 +585,10 @@ async function twoBoxFixture() {
   }
   const lookup = (machine: string, value: string, by: "id" | "name"): LinkLookup => ({ kind: "lookup", from: f.boxPin,
     operationId: `lookup-${by}-${machine}-${value}`, toMachineId: machine, generation: origin.generation, selector: { by, value } });
-  return { ...f, d, lookup, submit };
+  return { ...f, get link() { return f.link; }, d, lookup, submit };
 }
 
-it("forwards send, ask and reply across two distinct hub link generations", async () => {
+it("forwards a two-box reply after the asker's link reconnects", async () => {
   const f = await twoBoxFixture();
   let waiting: Promise<unknown> | undefined;
   try {
@@ -610,6 +611,8 @@ it("forwards send, ask and reply across two distinct hub link generations", asyn
       }, f.active.signal);
     });
     expect(await Promise.race([delivered, waiting])).toMatchObject({ outcome: { kind: "socket_delivered", id: "routed-ask" } });
+    f.replaceLink("asker-reconnected");
+    await openNegotiatedHold(f);
     const grant = await requestLinkBroker(f.d.machine.agentDir, { kind: "getReplyGrant", askId: ask.message.id, recipient: f.d.pin });
     expect(grant).toMatchObject({ kind: "replyGrant", asker: f.boxPin, recipient: f.d.pin, generation: targetGeneration });
     const reply = { ...f.delivery(f.d.pin, f.boxPin, "routed-reply"), generation: targetGeneration, delivery: "reply" as const, replyTo: ask.message.id };
@@ -951,26 +954,32 @@ async function throughBox(f: Awaited<ReturnType<typeof negotiatedFixture>>, op: 
   return settled;
 }
 
-it.each(["hub", "box"] as const)("negotiated %s ask matches an exact reply after a lost delivery acknowledgement", async origin => {
+it.each(["hub", "box"] as const)("a negotiated %s ask survives a lost acknowledgement and a link reconnect", async origin => {
   const f = await negotiatedFixture();
   try {
     const hold = await openNegotiatedHold(f);
     const fromHub = origin === "hub";
     const [asker, target] = fromHub ? [f.hubPin, f.boxPin] : [f.boxPin, f.hubPin];
     const ask: Extract<LinkDelivery, { delivery: "ask" }> = { ...f.delivery(asker, target, "ask-with-lost-ack"), delivery: "ask", timeoutMs: 60_000 };
+    let handedOff!: () => void;
+    const handoff = new Promise<void>(resolve => { handedOff = resolve; });
     const pending = intercom.submitLinkAsk(fromHub ? f.hub.agentDir : f.box.agentDir, ask, async (op, signal) => {
       const delivery = fromHub ? await f.local(op) : await throughBox(f, op, hold, signal);
       expect(delivery).toMatchObject({ for: "deliver", outcome: { kind: "socket_delivered", id: ask.message.id } });
       if (!delivery || delivery.for !== "deliver") throw new Error("Missing accepted delivery");
+      handedOff();
       return { ...delivery, outcome: { kind: "unknown", id: ask.message.id } };
     }, f.active.signal);
-    await f.waitForMessage(ask.message.id);
+    expect(await Promise.race([handoff, pending])).toBeUndefined();
     expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "desk.invalid" : "origin.invalid" }]);
+    f.replaceLink("reconnected");
+    const nextHold = await openNegotiatedHold(f);
     const grant = await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
       { kind: "getReplyGrant", askId: ask.message.id, recipient: target });
-    expect(grant).toMatchObject({ kind: "replyGrant", asker, recipient: target });
+    expect(grant).toMatchObject({ kind: "replyGrant", asker, recipient: target,
+      generation: fromHub ? "reconnected" : hold.poll.generation });
     const reply: Extract<LinkDelivery, { delivery: "reply" }> = { ...f.delivery(target, asker, "exact-reply"), delivery: "reply", replyTo: ask.message.id };
-    const replyOutcome = fromHub ? await throughBox(f, reply, hold, f.active.signal) : await f.local(reply);
+    const replyOutcome = fromHub ? await throughBox(f, reply, nextHold, f.active.signal) : await f.local(reply);
     expect(replyOutcome).toMatchObject({ outcome: { kind: "socket_delivered", id: reply.message.id } });
     expect(await requestLinkBroker(fromHub ? f.box.agentDir : f.hub.agentDir,
       { kind: "getReplyGrant", askId: ask.message.id, recipient: target })).toEqual({ kind: "refused", code: "changed" });
@@ -978,6 +987,24 @@ it.each(["hub", "box"] as const)("negotiated %s ask matches an exact reply after
       text: reply.message.text, originLabel: fromHub ? "origin.invalid" : "desk.invalid" });
     expect(await f.received()).toEqual([{ id: ask.message.id, origin: fromHub ? "desk.invalid" : "origin.invalid" }]);
   } finally { f.active.abort(); }
+});
+
+it.each(["broker instance", "endpoint epoch"] as const)("refuses a reply after the box's %s changes", async changed => {
+  const f = await negotiatedFixture();
+  let pending: Promise<unknown> | undefined;
+  try {
+    const hold = await openNegotiatedHold(f);
+    const ask: Extract<LinkDelivery, { delivery: "ask" }> = {
+      ...f.delivery(f.hubPin, f.boxPin, "pinned-ask"), delivery: "ask", timeoutMs: 60_000,
+    };
+    pending = intercom.submitLinkAsk(f.hub.agentDir, ask, op => f.localDispatch(op)!, f.active.signal);
+    await f.waitForMessage(ask.message.id);
+    f.replaceLink("reconnected", changed === "broker instance" ? "different-instance" : hold.poll.brokerInstanceId);
+    const from = changed === "endpoint epoch" ? { ...f.boxPin, endpointEpoch: "different-registration" } : f.boxPin;
+    const reply = { ...f.delivery(from, f.hubPin, "different-reply"), delivery: "reply" as const, replyTo: ask.message.id };
+    expect(await f.forward(reply)).toMatchObject({ outcome: { kind: "refused", code: "changed" } });
+    expect(f.state.hubCalls).toBe(0);
+  } finally { f.active.abort(); await pending; }
 });
 
 it("keeps the hub reply grant when the transport fails before stdin", async () => {
@@ -1059,6 +1086,8 @@ it("never reuses a handed-off reply if broker grant consumption is unavailable",
     // The failed broker request left its in-memory grant intact; the dispatcher must still refuse reuse.
     expect(await requestLinkBroker(f.hub.agentDir, { kind: "getReplyGrant", askId: ask.message.id, recipient: f.hubPin }))
       .toMatchObject({ kind: "replyGrant" });
+    f.replaceLink("reconnected");
+    await openNegotiatedHold(f);
     const second = { ...f.delivery(f.hubPin, f.boxPin, "consume-failure-second"), delivery: "reply" as const, replyTo: ask.message.id };
     expect(await f.local(second)).toMatchObject({ outcome: { kind: "refused", code: "changed" } });
     expect(f.state.boxCalls).toBe(1);

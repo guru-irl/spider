@@ -98,10 +98,11 @@ function deadline(value: number): void {
 interface TransportOptions { binary: string; env: Readonly<NodeJS.ProcessEnv>; readonly enrolled: readonly Peer[] }
 const INTERCOM_ROUTE_CHECK_MS = 10_000;
 export interface IntercomRoutePin { handle: Peer; coreId: string }
+export type IntercomPinStatus = 'same' | 'changed' | 'unknown';
 interface IntercomRouteTransport {
   transport: Transport;
   pin(peer: Peer, signal: AbortSignal): Promise<IntercomRoutePin>;
-  checkPin(pin: IntercomRoutePin, signal: AbortSignal): Promise<boolean>;
+  checkPin(pin: IntercomRoutePin, signal: AbortSignal): Promise<IntercomPinStatus>;
   readBoxMachines(pin: IntercomRoutePin, signal: AbortSignal): Promise<Buffer>;
 }
 export interface ProvisionTransport {
@@ -380,13 +381,19 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
       return { handle, coreId: state.core.remote };
     },
     async checkPin(pin, signal) {
-      try {
-        const state = resolved(pin.handle);
-        if (state.core.remote !== pin.coreId) return false;
-        const now = await observe(state.peer.alias, AbortSignal.any([signal, AbortSignal.timeout(INTERCOM_ROUTE_CHECK_MS)]));
-        if (signal.aborted || !sameCore(now.core, state.core) || !now.connected) return false;
-        return resolved(pin.handle) === state;
-      } catch { return false; }
+      let state: Resolved;
+      try { state = resolved(pin.handle); }
+      catch (error) {
+        return error instanceof HerdrError && ['core-changed', 'machine-not-enrolled'].includes(error.code) ? 'changed' : 'unknown';
+      }
+      if (state.core.remote !== pin.coreId) return 'changed';
+      let now: Awaited<ReturnType<typeof observe>>;
+      try { now = await observe(state.peer.alias, AbortSignal.any([signal, AbortSignal.timeout(INTERCOM_ROUTE_CHECK_MS)])); }
+      catch (error) { return error instanceof HerdrError && error.code === 'core-changed' ? 'changed' : 'unknown'; }
+      if (!sameCore(now.core, state.core)) return 'changed';
+      if (signal.aborted || !now.connected) return 'unknown';
+      if (current.get(state.peer.alias) === state) return 'same';
+      return state.invalidated === 'core-changed' ? 'changed' : 'unknown';
     },
     async readBoxMachines(pin, signal) {
       const state = resolved(pin.handle);

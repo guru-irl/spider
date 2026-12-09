@@ -75,6 +75,8 @@ export interface BackgroundManifest {
    *  handoff — advisory, never guaranteed. */
   childPid?: number;
   supervisorPid?: number;
+  childStartIdentity?: string;
+  supervisorStartIdentity?: string;
 }
 
 export interface BackgroundReceipt {
@@ -90,6 +92,8 @@ export interface BackgroundReceipt {
   signal: string | null;
   childPid?: number;
   supervisorPid?: number;
+  childStartIdentity?: string;
+  supervisorStartIdentity?: string;
   startedAt?: string;
   endedAt?: string;
   /** Present only when `state === "spawn-error"`. */
@@ -308,7 +312,7 @@ export const BACKGROUND_SUPERVISOR_SOURCE: string = `"use strict";
 const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
 
 const jobDir = process.argv[2];
 const worktree = process.argv[3] || jobDir;
@@ -368,11 +372,29 @@ function readManifest() {
   } finally { fs.closeSync(fd); }
 }
 
+function startIdentity(pid) {
+  try {
+    if (process.platform === "linux") {
+      const stat = fs.readFileSync("/proc/" + pid + "/stat", "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return fields[0] !== "Z" && fields[19] ? "linux:" + fields[19] : undefined;
+    }
+    if (process.platform === "win32") return undefined;
+    const start = execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="],
+      { encoding: "utf8", timeout: 1000, env: Object.assign({}, process.env, { LC_ALL: "C", TZ: "UTC" }) }).trim();
+    return start ? "posix:" + start : undefined;
+  } catch { return undefined; }
+}
+let childStartIdentity, supervisorStartIdentity;
 function recordChildPid(pid) {
+  childStartIdentity = startIdentity(pid);
+  supervisorStartIdentity = startIdentity(process.pid);
   try {
     const m = readManifest();
     m.childPid = pid;
     m.supervisorPid = process.pid;
+    m.childStartIdentity = childStartIdentity;
+    m.supervisorStartIdentity = supervisorStartIdentity;
     atomicWriteJSON(manifestPath, m);
   } catch (error) {
     console.warn("Spider skipped background manifest update: " + String(error));
@@ -384,7 +406,8 @@ function settle(partial, childForExit) {
   if (settled) return;
   settled = true;
   const receipt = Object.assign(
-    { schema: 1, startedAt, endedAt: new Date().toISOString(), childPid: childForExit ? childForExit.pid : undefined, supervisorPid: process.pid },
+    { schema: 1, startedAt, endedAt: new Date().toISOString(), childPid: childForExit ? childForExit.pid : undefined, supervisorPid: process.pid,
+      childStartIdentity, supervisorStartIdentity },
     partial,
   );
   try {

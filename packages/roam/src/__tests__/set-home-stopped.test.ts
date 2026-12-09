@@ -7,7 +7,8 @@ import { writeLocal } from "@spider/db-core/roam/local-state";
 import { associateFolder, linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { createReplica } from "@spider/db-core/testutil";
 import * as hc from "@spider/herdr/client/hc";
-import { inspectIdLock } from "@spider/herdr/sessions/id-lock";
+import * as identities from "@spider/herdr/jobs/handoff";
+import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { main } from "../cli";
 import { DEFAULT_LIMITS, disabledIntercom, type Clock, type Peer, type RoamConfig, type Transport } from "../contracts";
 import { readAwayHomeFence, withAwayHomeFenceLock, publishAwayHomeFence } from "../relocate/away-home";
@@ -354,19 +355,20 @@ it("refuses a stopped placement when there is no atomic stopped commit port", as
   expect(f.activationOrLaunch).toEqual([]);
 });
 
-it("checks Mac source writers before an away stopped assignment without publishing a fence", async () => {
+it("refuses an away stopped assignment with a live Mac file lease without publishing a fence", async () => {
   const f = fixture(macSourceHome);
-  let localWriters = ["PID 912 (pi)"];
-  vi.spyOn(processes, "locklessPiInCheckout").mockImplementation(async () => {
-    expect((await inspectIdLock(join(f.hub.root, "herdr"), id))?.identity.pid).toBe(process.pid);
-    return localWriters;
-  });
+  const file = join(f.hub.root, "session.jsonl"), leases = createSessionLeases(join(f.hub.root, "herdr"));
+  const identity = { pid: process.pid, startIdentity: "fixture-birth" };
+  vi.spyOn(identities, "processStartIdentity").mockImplementation(pid => pid === identity.pid ? identity.startIdentity : null);
+  const lease = await leases.claim(file, identity, { leases } as Parameters<typeof leases.claim>[2], { mode: "bookkeeping" });
+  cleanup.push(() => leases.release(file, lease.token, { mode: "bookkeeping" }));
   const refused = await f.force(bId);
   const homeWithWriters = await f.runtime.homes.read(id);
-  expect(refused).toMatchObject({ ok: false, refusal: { code: "session-busy", nextStep: expect.stringContaining("set-home --force") } });
+  expect(refused).toMatchObject({ ok: false, refusal: { code: "session-busy",
+    message: expect.stringContaining(`PID ${identity.pid} (pi)`), nextStep: expect.stringContaining("set-home --force") } });
   expect(homeWithWriters).toEqual(macSourceHome);
   expect(await readAwayHomeFence(f.hub.root, id)).toBeNull();
-  localWriters = [];
+  await leases.release(file, lease.token, { mode: "bookkeeping" });
   f.confirming.add(bId);
   expect(await f.force(bId)).toMatchObject({ ok: true, value: { state: "stopped", epoch: 9 } });
   expect(await readAwayHomeFence(f.hub.root, id)).toBeNull();

@@ -27,7 +27,7 @@ import { readStopPlacement } from "./local-records";
 import { toolPath } from "./launch-environment";
 import { insideDirectory } from "./local-process";
 import { contextStoreLinks } from "./context-placement";
-import { inspectBackgroundScratch } from "./local-writers";
+import { scanBackgroundScratch } from "./local-writers";
 import type { StopBlocker } from "./session-stop-types";
 import type { RelocateAdapterOptions, SessionId } from "./types";
 
@@ -365,10 +365,9 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       // job journals are checked separately for exit, not signal authority.
       for (const scratch of scratchRoots) {
         try {
-          for (const job of await inspectBackgroundScratch(id, scratch, true)) {
-            complete &&= job.complete;
-            for (const pid of job.excludedRoots) excludedRoots.add(pid);
-          }
+          const evidence = await scanBackgroundScratch(id, scratch, { strict: true, inventoryOnly: true });
+          complete &&= evidence.complete;
+          for (const pid of evidence.excludedRoots) excludedRoots.add(pid);
         } catch { complete = false; }
       }
       return { excludedRoots: [...excludedRoots], complete };
@@ -388,11 +387,9 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       }
       for (const scratch of scratchRoots) {
         try {
-          for (const job of await inspectBackgroundScratch(id, scratch, true)) {
-            complete &&= job.complete;
-            for (const pid of job.excludedRoots) excludedRoots.add(pid);
-            jobs.set(job.id, { kind: "job", id: job.id, cancelFromOwner: false });
-          }
+          const evidence = await scanBackgroundScratch(id, scratch, { strict: true });
+          for (const pid of evidence.excludedRoots) excludedRoots.add(pid);
+          for (const job of evidence.blockers) jobs.set(job.id, { kind: "job", id: job.id, cancelFromOwner: false });
         } catch { incomplete("Session background job records could not be read."); }
       }
 

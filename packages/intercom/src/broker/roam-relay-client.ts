@@ -213,20 +213,21 @@ export async function submitV0Relay(agentDir: string, relayId: string, submit: R
 const pollRefusals: ReadonlySet<unknown> = new Set<PollRefusal>(["upgrade-required", "unauthorized", "changed", "unreachable", "relay-busy"]);
 const identityFields = ["machineId", "hubId", "generation", "brokerInstanceId", "pollId"] as const;
 function record(value: unknown): value is Frame { return !!value && typeof value === "object" && !Array.isArray(value); }
-function exact(value: Frame, keys: readonly string[]): boolean {
-  return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-}
 function validPoll(value: unknown): value is NegotiatedPoll {
-  if (!record(value) || !identityFields.every(key => identifier(value[key])) ||
-      !exact(value, [...identityFields, "holdMs", ...(Object.hasOwn(value, "result") ? ["result"] : [])])) return false;
+  if (!record(value) || !identityFields.every(key => Object.hasOwn(value, key) && identifier(value[key])) ||
+      !Object.hasOwn(value, "holdMs")) return false;
   if (!Object.hasOwn(value, "result")) return value.holdMs === RELAY_HOLD_MS;
   const result = decodeHubToBoxLinkOperation(value.result);
   return value.holdMs === 0 && result?.kind === "result" && result.generation === value.generation && result.machineId === value.hubId;
 }
+// Discard added envelope metadata. The operation decoder stays directional.
+function pollFields({ machineId, hubId, generation, brokerInstanceId, pollId, holdMs, result }: NegotiatedPoll): NegotiatedPoll {
+  return { machineId, hubId, generation, brokerInstanceId, pollId, holdMs, ...(result && { result }) };
+}
 /** The broker dispatcher must also compare poll.brokerInstanceId with its own instance. */
 export function parseNegotiatedBrokerPoll(value: unknown): Extract<Request, { type: "roam_link_poll" }> | null {
-  return record(value) && exact(value, ["type", "requestId", "poll"]) && value.type === "roam_link_poll" && identifier(value.requestId) &&
-    validPoll(value.poll) ? { type: "roam_link_poll", requestId: value.requestId, poll: value.poll } : null;
+  return record(value) && value.type === "roam_link_poll" && identifier(value.requestId) &&
+    validPoll(value.poll) ? { type: "roam_link_poll", requestId: value.requestId, poll: pollFields(value.poll) } : null;
 }
 function lines(input: Buffer): unknown[] {
   const values: unknown[] = [];
@@ -254,12 +255,11 @@ export function decodeNegotiatedPoll(input: Buffer): NegotiatedPoll {
   if (!record(header) || Object.hasOwn(header, "result") || extra.length) throw invalid();
   const poll = result === undefined ? header : { ...header, result };
   if (!validPoll(poll)) throw invalid();
-  return poll;
+  return pollFields(poll);
 }
-function readStatus(value: Frame, poll: NegotiatedPoll, extra: readonly string[]): { ok: true } | { ok: false; code: PollRefusal } {
-  if (!identityFields.every(key => value[key] === poll[key]) ||
-      !exact(value, [...identityFields, "ok", ...(value.ok === false ? ["code"] : []), ...extra])) throw invalid();
-  if (value.ok === true) return { ok: true };
+function readStatus(value: Frame, poll: NegotiatedPoll): { ok: true } | { ok: false; code: PollRefusal } {
+  if (!identityFields.every(key => Object.hasOwn(value, key) && value[key] === poll[key])) throw invalid();
+  if (value.ok === true && !Object.hasOwn(value, "code")) return { ok: true };
   if (value.ok === false && pollRefusals.has(value.code)) return { ok: false, code: value.code as PollRefusal };
   throw invalid();
 }
@@ -280,17 +280,17 @@ export function encodeNegotiatedReply(poll: NegotiatedPoll, reply: NegotiatedPol
 export function decodeNegotiatedReply(input: Buffer, poll: NegotiatedPoll): NegotiatedPollReply {
   const [header, ...submissions] = lines(input);
   if (!record(header)) throw invalid();
-  return readReply(poll, readStatus(header, poll, []), submissions.map(item => readSubmission(item, poll)));
+  return readReply(poll, readStatus(header, poll), submissions.map(item => readSubmission(item, poll)));
 }
 export async function pollNegotiatedBroker(agentDir: string, poll: NegotiatedPoll, signal?: AbortSignal): Promise<NegotiatedPollReply> {
   let status: ReturnType<typeof readStatus>;
   const read = readBatch(RELAY_MAX_SLOTS, frame => {
     const { requestId: _requestId, type, count, ...header } = frame;
     if (type !== "roam_link_poll_ready") throw invalid();
-    status = readStatus(header, poll, []);
+    status = readStatus(header, poll);
     return count;
   }, frame => {
-    if (frame.type !== "roam_link_poll_submission" || !exact(frame, ["type", "requestId", "operation"])) throw invalid();
+    if (frame.type !== "roam_link_poll_submission") throw invalid();
     return readSubmission(frame.operation, poll);
   });
   const response = await exchange(agentDir, poll.holdMs === 0 ? 5000 : RELAY_POLL_REMOTE_MS, signal,

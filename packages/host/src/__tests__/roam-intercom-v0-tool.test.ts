@@ -12,6 +12,7 @@ import { IntercomClient } from "../../../intercom/src/broker/client.js";
 import { getAgentDirPath, getBrokerSocketPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing.js";
 import { requestLinkBroker } from "../../../intercom/src/broker/roam-link-client.js";
+import { writeManagedLinkObservation } from "../../../intercom/src/broker/relay-observations.js";
 import { requestV0Broker } from "../../../intercom/src/broker/roam-v0-client.js";
 import type { LocalSessionInfo, RemoteSessionInfo } from "../../../intercom/src/types.js";
 import { INTERCOM_HOST_EVENT } from "../../../intercom/src/host-api.js";
@@ -280,6 +281,8 @@ it.each(["send", "ask"] as const)("does not submit %s traffic from an upgraded h
   });
   const createV0 = vi.spyOn(legacy, "createV0Intercom");
   await withConfiguredBoxHost(async execute => {
+    writeManagedLinkObservation(paths.globalRoot, { machineId: boxMachineId, alias: "old-box.invalid" },
+      { state: "down", failure: "upgrade-required", topologyRefusal: null, warnings: [] }, Date.now());
     const result = await execute(action, "old-box.invalid/already-homed", "do not transmit");
     expect(result.details).toMatchObject({ error: true, code: "upgrade-required" });
     expect(generation).toHaveBeenCalledWith(paths.globalRoot, boxMachineId, expect.any(AbortSignal));
@@ -347,16 +350,16 @@ it("returns a negotiated reply through the real broker waiter without another tu
   }, false, undefined, "hub");
 });
 
-it("answers a negotiated broker ask using the original grant and reversed pins", async () => {
+it("answers a negotiated broker ask after reconnect using the original grant and reversed pins", async () => {
   const generation = vi.spyOn(route, "currentHubLinkGeneration").mockResolvedValue("active-link");
   const replies: LinkDispatchOperation[] = [];
   vi.spyOn(route, "submitHubLinkOperation").mockImplementation(async (_root, hub, operation): Promise<LinkResult> => {
     replies.push(operation);
     if (operation.kind !== "deliver") throw new Error("A reply must not resolve the asker again");
-    // The real handoff performs this authorization. Capture the outbound operation
-    // rather than requiring a configured remote core in a unit test.
+    // The real handoff authorizes with the original thread generation, not
+    // the replacement link's generation. The remote core is not used here.
     const check = await requestLinkBroker(getAgentDirPath(), { kind: "authorizeThread", delivery: "reply",
-      askId: "negotiated-question", asker: operation.target, recipient: operation.from, generation: operation.generation });
+      askId: "negotiated-question", asker: operation.target, recipient: operation.from, generation: "active-link" });
     expect(check.kind).toBe("threadAuthorized");
     return { kind: "result", machineId: hub, generation: operation.generation, operationId: operation.operationId,
       for: "deliver", outcome: { kind: "socket_delivered", id: operation.message.id } };
@@ -385,12 +388,12 @@ it("answers a negotiated broker ask using the original grant and reversed pins",
     const messages = [{ role: "custom", ...inbound }];
     for (const handler of host.hooks.get("context") ?? []) await handler({ type: "context", messages }, host.ctx);
     generation.mockResolvedValueOnce("retired-and-replaced");
-    expect((await execute("reply", undefined, "not on a replacement link")).details).toMatchObject({ error: true, code: "changed" });
-    expect(replies).toEqual([]);
     const reply = await execute("reply", undefined, "answer");
     expect(reply.details).toMatchObject({ delivered: true, replyTo: message.id, replyPeer: { remote: true } });
-    expect(replies).toMatchObject([{ kind: "deliver", delivery: "reply", toMachineId: boxMachineId, generation: "active-link",
+    expect(replies).toMatchObject([{ kind: "deliver", delivery: "reply", toMachineId: boxMachineId, generation: "retired-and-replaced",
       from: target, target: from, replyTo: message.id, message: { text: "answer" } }]);
+    expect(await requestLinkBroker(getAgentDirPath(), { kind: "getReplyGrant", askId: message.id, recipient: target }))
+      .toEqual({ kind: "refused", code: "changed" });
   }, true, undefined, "hub");
 });
 
@@ -428,8 +431,8 @@ it("keeps unhomed sends local without falling back to a legacy mailbox for a rem
 it.each([
   { fault: "route-config", admitted: true, code: "invalid-config", reason: "roam/intercom-v0.json" },
   { fault: "route-config", admitted: false, code: "invalid-config", reason: "roam/intercom-v0.json" },
-  { fault: "link-down", admitted: true, code: "upgrade-required", reason: "No negotiated intercom link" },
-  { fault: "link-down", admitted: false, code: "upgrade-required", reason: "No negotiated intercom link" },
+  { fault: "link-down", admitted: true, code: "unreachable", reason: "The route is unavailable" },
+  { fault: "link-down", admitted: false, code: "unreachable", reason: "The route is unavailable" },
 ] as const)("keeps tool sends and asks local with $fault failure, admitted=$admitted", async ({ fault, admitted, code, reason }) => {
   const inbox: string[] = [], replies: Promise<unknown>[] = [];
   const onMessage = (from: { id: string }, incoming: { id: string; content: { text: string }; expectsReply?: boolean }) => {

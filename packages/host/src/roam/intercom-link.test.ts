@@ -53,6 +53,19 @@ it.each(["hub/hub-session", "HUB/observer", "desk.invalid/observer", `${hubId}/h
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
 });
 
+it("reports the hub as unreachable when the broker has no active generation", async () => {
+  const { link, request } = enrolledBox();
+  request.mockResolvedValue({ kind: "linkGeneration", generation: null });
+  expect(await link.prepareLinkTarget("hub/observer")).toEqual({ kind: "refused", code: "unreachable" });
+  expect(await link.prepareLinkTarget("unknown.invalid/observer")).toEqual({ kind: "refused", code: "not-configured" });
+});
+
+it("asks for an upgrade only when the broker reports that it lacks link support", async () => {
+  const { link, request } = enrolledBox();
+  request.mockResolvedValue({ kind: "refused", code: "unsupported" });
+  expect(await link.prepareLinkTarget("hub/observer")).toEqual({ kind: "refused", code: "upgrade-required" });
+});
+
 it("routes a hub alias on the hub to the enrolled box", async () => {
   const root = mkdtempSync(join(testTmpDir(), "hub-link-"));
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
@@ -143,11 +156,11 @@ it("retries a correction by exact IDs even when the target machine ID is the loc
   expect(await link.prepareLinkTarget(miss.suggestion)).toEqual({ kind: "refused", code: "no-match" });
 });
 
-it("replies to the box named in the broker's live grant, not by a new lookup", async () => {
+it("replies to the box named in the broker's grant on the current generation without a new lookup", async () => {
   const { link, request } = enrolledBox();
   request.mockImplementation(async (_agent, frame) => {
     if (frame.kind === "linkGeneration") return { kind: "linkGeneration", generation: "current" };
-    if (frame.kind === "getReplyGrant") return { kind: "replyGrant", generation: "current", remainingMs: 10_000,
+    if (frame.kind === "getReplyGrant") return { kind: "replyGrant", generation: "before-reconnect", remainingMs: 10_000,
       recipient: frame.recipient, asker: { machineId: otherId, sessionId: "asker", scopeId: null, endpointEpoch: "other", pin: { kind: "resident" } } };
     if (frame.kind !== "submitLink" || frame.hubId !== hubId || frame.operation.kind !== "deliver") throw new Error("Expected a reply on the hub's poll");
     const op = frame.operation;

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
+import { readManagedLinkObservation } from "@spider/intercom/broker/relay-observations";
 import { qualifiedLinkSessionId, type LinkSessionPort } from "@spider/intercom/host-api";
 import { identifier, label, type LinkDelivery, type LinkOutcome, type LinkRefusal, type LinkSelector, type PinnedEndpoint, type RosterRow } from "@spider/intercom/roam-link";
 import type { LocalSessionInfo } from "@spider/intercom/types";
@@ -26,8 +27,19 @@ function readRoutes(root: string) {
       if (role === "box" && lower === "hub") return peer(hubMachineId);
       return peer(lower) ?? peers.find(candidate => candidate.alias?.toLowerCase() === lower);
     },
-    generation: (toMachineId: string, signal?: AbortSignal) => role === "hub"
-      ? currentHubLinkGeneration(root, toMachineId, signal) : currentBoxLinkGeneration(routes.agentDir, hubMachineId, signal),
+    async generation(toMachineId: string, signal?: AbortSignal): Promise<string | LinkRefusal> {
+      if (role === "hub") {
+        const generation = await currentHubLinkGeneration(root, toMachineId, signal);
+        if (generation) return generation;
+        const alias = peer(toMachineId)?.alias;
+        const failure = alias ? readManagedLinkObservation(root, { machineId: toMachineId, alias }, Date.now())?.failure : null;
+        return { kind: "refused", code: failure === "upgrade-required" ? "upgrade-required" : "unreachable" };
+      }
+      const generation = await currentBoxLinkGeneration(routes.agentDir, hubMachineId, signal);
+      if (generation) return generation;
+      const reply = await requestLinkBroker(routes.agentDir, { kind: "ready" }, signal);
+      return { kind: "refused", code: reply.kind === "refused" && reply.code === "unsupported" ? "upgrade-required" : "unreachable" };
+    },
     submit: (operation: LinkDispatchOperation, signal?: AbortSignal) => role === "hub"
       ? submitHubLinkOperation(root, hubMachineId, operation, signal) : submitBoxLinkOperation(routes.agentDir, hubMachineId, operation, signal),
   };
@@ -64,11 +76,10 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
       const from = sourcePin(source, routes.machineId);
       if (!from) return refuse("changed");
       const requestedMachine = peer?.machineId ?? delegatedLookupTarget(target.machine);
-      let generation: string | null;
+      let generation: string | LinkRefusal;
       try { generation = await routes.generation(requestedMachine, signal); } catch { return refuse("unreachable"); }
-      // Without a link, an unknown qualifier has no configured route. Only
-      // the enrolled hub can resolve additional box routes.
-      if (!generation) return refuse(peer ? "upgrade-required" : "not-configured");
+      // Without a link, only the box's configured hub route is known.
+      if (typeof generation !== "string") return peer ? generation : refuse("not-configured");
       const header = { from, generation };
       const lookup = async (by: LinkSelector["by"], toMachineId = requestedMachine) => {
         const result = await routes.submit({ ...header, toMachineId, kind: "lookup", operationId: randomUUID(),
@@ -116,13 +127,12 @@ export function createHostIntercomLink(root: string, source: LocalSessionInfo): 
       // On a box the grant pins the recipient and original remote asker.
       // The enrolled hub is the only authority that can route that reply.
       if (routes.role === "hub" ? !routes.peer(toMachineId) : !isMachineId(toMachineId)) return refused("not-configured");
-      let current: string | null;
+      let current: string | LinkRefusal;
       try { current = await routes.generation(toMachineId, signal); } catch { return refused("unreachable"); }
-      if (current !== grant.generation) return refused("changed");
-      // Handoff consumes the grant. Use its generation and both original pins,
-      // even if a newer generation is already available for unrelated work.
+      if (typeof current !== "string") return refused(current.code);
+      // The live link carries the reply. The grant still pins both original endpoints.
       return deliver(routes.submit, { kind: "deliver", delivery: "reply", operationId: randomUUID(), toMachineId,
-        generation: grant.generation, from: grant.recipient, target: grant.asker, replyTo: askId, message }, signal);
+        generation: current, from: grant.recipient, target: grant.asker, replyTo: askId, message }, signal);
     },
   };
 }

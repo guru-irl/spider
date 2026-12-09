@@ -10,6 +10,7 @@ import { createProvisionLock } from "./provision-lock";
 import type { ProvisionTransport } from "./transport";
 import { openLocalCore, readLocalIdentity } from "./runtime";
 import { setEnrolledPeerEnabled } from "./peer-enabled";
+import { recordRelease } from "./release-record";
 
 export interface ProductionProvisionOptions {
   root: string; hubMachineId: string; peer: Peer; operationId: string; transport: ProvisionTransport; journal: Journal; limits: Limits;
@@ -50,7 +51,12 @@ export function createProductionProvisionPorts(input: ProductionProvisionOptions
     source: input.source, destination: input.destination, release: input.release,
     confirm: input.confirm, present: input.present, report: input.report, resources: input.resources, bootId: input.bootId,
     beginInstall: input.beginInstall,
-    transfer: adapter, verifyPeer: adapter.verifyPeer, permissionTightening: adapter.permissionTightening,
+    transfer: { ...adapter, async installRelease(peer, release) {
+      const installed = await adapter.installRelease(peer, release);
+      try { await recordRelease(input.root, release.sha256, release.bytes); }
+      catch { await input.report([{ severity: "warning", repairCommand: null, reason: "Could not record this release's build identity. The upgrade can continue." }]); }
+      return installed;
+    } }, verifyPeer: adapter.verifyPeer, permissionTightening: adapter.permissionTightening,
     withPeerLock: lock,
     async assertCorePinReplaceIdle(peer) {
       const unavailable = () => Object.assign(new Error("Cannot inspect hub configuration or global store; run spider roam doctor on the hub"), { code: "core-pin-check-unavailable" });

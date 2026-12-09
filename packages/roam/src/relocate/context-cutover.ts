@@ -3,7 +3,7 @@ import { closeSync, constants, fsyncSync, lstatSync, openSync, readFileSync, rea
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { assertTestConfigPath, getBinding, openDb, readLocalRoamMachineRole, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { assertTestConfigPath, getBinding, openDb, openDbReadOnly, readLocalRoamMachineRole, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { roamMachineRoleMatches, writeRoamMachineRole } from "@spider/db-core/roam/machine-role";
@@ -534,7 +534,7 @@ function fileVersions(...files: string[]): string {
 }
 
 /** Pi may already own the ID lock and file lease. Leave conversion to the CLI. */
-export function cutoverBeforePiResolution(root: string, sessionId: string): boolean {
+export function cutoverBeforePiResolution(root: string, sessionId: string, busyTimeoutMs?: number): boolean {
   if (!sessionId) return true;
   let own = false;
   try {
@@ -549,7 +549,7 @@ export function cutoverBeforePiResolution(root: string, sessionId: string): bool
       own = true;
       if (saved.enrollment === enrollmentVersion()) return saved.ready;
     }
-    const db = openRoamPathReadOnly(file);
+    const db = openRoamPathReadOnly(file, path => openDbReadOnly(path, { busyTimeoutMs }));
     if (!db) return !own;
     try {
       own = hasTable(db, "roam_cursors") && hasLocalRecord(db, managed, sessionId);

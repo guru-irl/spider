@@ -131,7 +131,7 @@ it("supplies the conversation producer to move activation", async () => {
     spiderExtension(withPiEvents({ registerTool() {}, on() {} }), hostUnitPorts);
 
     // Invoke the lock callback admission uses at session start, without acquiring a lease.
-    const release = await ports.lock("move-fixture", join(root, "session.jsonl"));
+    const release = await ports.activate!("move-fixture", join(root, "session.jsonl"));
     try { expect(activate.mock.calls[0]?.[0].others).toContain(producer); }
     finally { await release(); }
   } finally { paths.globalRoot = previous; }

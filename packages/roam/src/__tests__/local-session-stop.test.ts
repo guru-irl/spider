@@ -32,7 +32,7 @@ const cleanup: Array<() => void> = [];
 vi.mock("@spider/herdr/client/hc", { spy: true });
 vi.mock("../relocate/local-writers", { spy: true });
 afterEach(() => {
-  vi.mocked(writers.inspectBackgroundScratch).mockReset();
+  vi.mocked(writers.scanBackgroundScratch).mockReset();
   vi.mocked(hc.observeCoreIdentity).mockReset();
   vi.mocked(hc.invokeCli).mockReset();
   vi.restoreAllMocks();
@@ -503,8 +503,11 @@ it("Kill now stops separately hosted workers before confirming their run and rep
   f.descendants.set(holder, [supervisor, hostedTool, jobChild, jobPid, child, holderSibling]);
   f.descendants.set(jobPid, [jobChild]);
   let held = true;
-  vi.mocked(writers.inspectBackgroundScratch).mockImplementation(async () => held
-    ? [{ id: jobId, description: "held job", excludedRoots: [jobPid], complete: true }] : []);
+  vi.mocked(writers.scanBackgroundScratch).mockImplementation(async () => ({
+    complete: true,
+    excludedRoots: new Set(held ? [jobPid] : []),
+    blockers: held ? [{ id: jobId, description: "held job", excludedRoots: [jobPid] }] : [],
+  }));
   const statusAtEffect: string[] = [], statusAtAbsence: string[] = [];
   const probe = f.io.probe;
   f.io.probe = async target => {
@@ -744,6 +747,47 @@ it("an acknowledgement does not clear a surviving owner", async () => {
   expect(f.membership()).toEqual({ state: "active", epoch: 7 });
   f.exit();
   expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+});
+
+it.each(["bare shell", "Pi launch"] as const)("checks a restored terminal when renewing Stop proof after reboot: %s", async kind => {
+  const f = fixture();
+  f.replicate(stopped);
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  f.reboot();
+  f.add(pid, "shell", false);
+  const labels = { "spider.kind": "session", "spider.session": id, "spider.machine": machine, "spider.roam.epoch": "7" };
+  vi.mocked(hc.invokeCli).mockImplementation(async (_binary, argv) => argv[0] === "ls"
+    ? { terminals: [{ address: "restored", state: "live", pid, labels }] }
+    : { address: "restored", identity: "kept-terminal", state: "live", pid, keep: true, foreground: { name: "bash" }, labels,
+      cwd: f.placement.cwd, argv: kind === "bare shell" ? ["/bin/bash"] : ["pi", "--session", f.placement.file] });
+  f.io.terminals = createLocalIO(f.options).terminals;
+  expect(await f.runtime.observeStopped(stopped)).toMatchObject({ bootId: bootB, evidence: { kind: "pending" } });
+  const want = kind === "bare shell" ? "confirmed" : "pending";
+  expect(await f.runtime.enforceStopped(stopped)).toMatchObject({ bootId: bootB, evidence: { kind: want } });
+  expect(await f.runtime.observeStopped(stopped)).toMatchObject({ bootId: bootB, evidence: { kind: want } });
+  expect(f.effects).toEqual([]);
+});
+
+it.each([
+  ["unknown child probe", false, false],
+  ["unknown child probe after confirmation", false, true],
+  ["unverified child ancestry", true, false],
+  ["unverified child ancestry after confirmation", true, true],
+] as const)("keeps Stop pending for a restored shell with %s", async (_name, unverified, confirmed) => {
+  const f = fixture(); f.replicate(stopped);
+  if (confirmed) expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  let gone = false;
+  f.io.terminals = async () => [{ terminal: "restored", state: "live", pid, kind: "session", plainShell: true }];
+  f.io.tree = async () => ({ groups: [], descendants: [{ pid: child, startIdentity: "child-birth", command: "pi",
+    ...(unverified ? { ancestryVerified: false as const } : {}) }] });
+  f.io.probe = async target => target === pid ? { kind: "live", startIdentity: "shell", pi: false }
+    : gone ? { kind: "absent" } : unverified ? { kind: "live", startIdentity: "child-birth", pi: true } : { kind: "unknown" };
+  if (confirmed) expect((await f.runtime.observeStopped(stopped)).evidence.kind).toBe("pending");
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("pending");
+  expect(f.effects).toEqual([]);
+  gone = true;
+  expect((await f.runtime.enforceStopped(stopped)).evidence.kind).toBe("confirmed");
+  expect(f.effects).toEqual([]);
 });
 
 it("late terminals invalidate the cheap confirmation after a lost launch reply", async () => {

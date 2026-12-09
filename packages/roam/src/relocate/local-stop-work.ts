@@ -22,11 +22,12 @@ import { reapStoppedSessionRuns } from "../../../subagents/src/reaper";
 import { emitStatus } from "../../../subagents/src/run-events";
 import { RunStore, type RunRow } from "../../../subagents/src/run-store";
 import { loadHerdrConfig } from "../host-config";
+import { resolveControlMachine } from "../commands";
 import { readStopPlacement } from "./local-records";
 import { toolPath } from "./launch-environment";
 import { insideDirectory } from "./local-process";
 import { contextStoreLinks } from "./context-placement";
-import { inspectBackgroundScratch } from "./local-writers";
+import { scanBackgroundScratch } from "./local-writers";
 import type { StopBlocker } from "./session-stop-types";
 import type { RelocateAdapterOptions, SessionId } from "./types";
 
@@ -269,7 +270,7 @@ function exitConflicts(finish: Pick<TerminalFinish, "exitCode" | "signal"> | nul
   return finish.exitCode !== exitCode || finish.signal !== signal;
 }
 
-async function inspectHerdrJob(job: JournalJob, directory: string, client: () => Promise<JobReads>, timeoutMs: number): Promise<JobBlocker | null> {
+async function inspectHerdrJob(job: JournalJob, directory: string, client: () => Promise<JobReads>, timeoutMs: number, remote: boolean): Promise<JobBlocker | null> {
   const pending = (cancelFromOwner: boolean): JobBlocker => ({ kind: "job", id: job.id, cancelFromOwner });
   if (job.evidenceConflict || job.localDirectory !== directory) return pending(false);
   // A definite pre-launch failure did not start a payload.
@@ -281,24 +282,36 @@ async function inspectHerdrJob(job: JournalJob, directory: string, client: () =>
   try {
     let receipt = await savedReceipt(job, directory);
     let native: Pick<TerminalFinish, "exitCode" | "signal"> | null = null;
-    let hc: JobReads | undefined;
+    let hc: JobReads | undefined, missingTerminal = false;
     if ("address" in job.phase && !(receipt && job.terminalReleased)) {
       const address = job.phase.address;
+      try { hc = await client(); }
+      catch (error) {
+        const offline = errorCode(error) === "core-unavailable" || isHerdrConnectivityFailure(error);
+        if (remote && offline && !receipt) return null;
+        if (!(receipt && job.phase.kind === "finished" && offline)) throw error;
+      }
       try {
-        hc = await client();
+        if (!hc) throw new HerdrError("core-unavailable", "Owner core unavailable");
         const terminal = await hc.get(address, { timeoutMs });
         if (observeJobIdentity(job, address, terminal).kind !== "matched") return pending(false);
         if (terminal.state === "live") return pending(eligible);
         native = terminal;
       } catch (error) {
         const offline = errorCode(error) === "core-unavailable" || isHerdrConnectivityFailure(error);
+        if (remote && offline && !receipt) return null;
         // A collected receipt is durable. A disconnected core is not a
         // contradiction, but a replaced core or mismatched terminal is.
         if (errorCode(error) !== "not_found" && !(receipt && job.phase.kind === "finished" && offline)) throw error;
+        missingTerminal = errorCode(error) === "not_found";
       }
     }
     if (!receipt) {
-      receipt = await remoteReceipt(job, hc ?? await client());
+      try { receipt = await remoteReceipt(job, hc ?? await client()); }
+      catch (error) {
+        if (remote && missingTerminal && (errorCode(error) === "not_found" || isHerdrConnectivityFailure(error))) return null;
+        throw error;
+      }
       // Do not accept the read if core replacement could have changed the route.
       await client();
     }
@@ -352,10 +365,9 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       // job journals are checked separately for exit, not signal authority.
       for (const scratch of scratchRoots) {
         try {
-          for (const job of await inspectBackgroundScratch(id, scratch, true)) {
-            complete &&= job.complete;
-            for (const pid of job.excludedRoots) excludedRoots.add(pid);
-          }
+          const evidence = await scanBackgroundScratch(id, scratch, { strict: true, inventoryOnly: true });
+          complete &&= evidence.complete;
+          for (const pid of evidence.excludedRoots) excludedRoots.add(pid);
         } catch { complete = false; }
       }
       return { excludedRoots: [...excludedRoots], complete };
@@ -375,11 +387,9 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       }
       for (const scratch of scratchRoots) {
         try {
-          for (const job of await inspectBackgroundScratch(id, scratch, true)) {
-            complete &&= job.complete;
-            for (const pid of job.excludedRoots) excludedRoots.add(pid);
-            jobs.set(job.id, { kind: "job", id: job.id, cancelFromOwner: false });
-          }
+          const evidence = await scanBackgroundScratch(id, scratch, { strict: true });
+          for (const pid of evidence.excludedRoots) excludedRoots.add(pid);
+          for (const job of evidence.blockers) jobs.set(job.id, { kind: "job", id: job.id, cancelFromOwner: false });
         } catch { incomplete("Session background job records could not be read."); }
       }
 
@@ -407,8 +417,10 @@ export function createStopWork(options: RelocateAdapterOptions): StopWorkPorts {
       try {
         for (const [job, ...duplicates] of ownedJobs.values()) {
           const directory = join(createJobStore(root, sessionId, job.runId).directory, "logs", job.id);
+          const machine = resolveControlMachine(job.machine, options.config);
           const blocker = duplicates.length ? { kind: "job" as const, id: job.id, cancelFromOwner: false }
-            : await inspectHerdrJob(job, directory, () => connections.connect(job.owner), options.limits.controlMs);
+            : await inspectHerdrJob(job, directory, () => connections.connect(job.owner), options.limits.controlMs,
+              machine !== null && machine !== options.config.machineId);
           if (blocker && !jobs.has(job.id)) jobs.set(job.id, blocker);
         }
       } finally { await connections.close(); }

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import type { PinnedEndpoint } from "../roam-link.js";
@@ -197,6 +197,21 @@ it("records a stale pin refusal, and fails closed if acceptance cannot be record
   expect(await fx.request({ kind: "deliver", delivery: linkDelivery(target, "no-record") }))
     .toEqual({ kind: "delivery", outcome: { kind: "refused", code: "unreachable", id: "no-record" } });
   expect(peer.frames.filter(frame => frame.type === "message")).toEqual([]);
+});
+
+it("records delivery when the private log has an extra owner permission", async () => {
+  const peer = await fx.register("target");
+  const target = await fx.lookup("target");
+  const file = join(fx.intercomDir, logFile);
+  writeFileSync(file, "", { mode: 0o600 });
+  chmodSync(file, 0o700);
+  expect(await fx.request({ kind: "deliver", delivery: linkDelivery(target, "owner-only") }))
+    .toMatchObject({ outcome: { kind: "socket_delivered", id: "owner-only" } });
+  expect(await peer.take("message")).toMatchObject({ message: { id: "owner-only" } });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ outcome: "accepted" });
+  chmodSync(file, 0o620);
+  expect(await fx.request({ kind: "deliver", delivery: linkDelivery(target, "unsafe-mode") }))
+    .toMatchObject({ outcome: { kind: "refused", code: "unreachable", id: "unsafe-mode" } });
 });
 
 it("accepts the next message after the attempt record recovers", async () => {

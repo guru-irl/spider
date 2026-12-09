@@ -1,13 +1,14 @@
-import { vi, it } from "vitest";
+import { vi, it, onTestFinished } from "vitest";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import test from "../test-support.js";
+import test, { testTmpDir } from "../test-support.js";
 import assert from "node:assert/strict";
 import net from "node:net";
 import path from "node:path";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync } from "node:fs";
 import { createMessageReader, writeMessage } from "./framing.js";
 import { spawnBrokerIfNeeded } from "./spawn.js";
+import { assertNoLiveBroker } from "./runtime-claim.js";
 
 async function fakeBroker(legacy = false, first: "normal" | "slow" | "close" = "normal") {
   const agentDir = mkdtempSync(path.join(path.resolve(".spider/scratch"), "spawn-agent-"));
@@ -41,6 +42,27 @@ test("an occupied legacy socket is never replaced by a newly spawned broker", as
     await assert.rejects(() => spawnBrokerIfNeeded("/nonexistent-fixture-command", [], { agentDir: broker.agentDir }), /unsupported-broker/);
     assert.equal(existsSync(broker.socketPath), true);
   } finally { await broker.close(); }
+});
+
+it.each(["", "stale\n", "123garbage\n", "1\n"])("checks startup rather than refusing the invalid pid record %j", async contents => {
+  const agentDir = mkdtempSync(path.join(testTmpDir(), "spawn-agent-"));
+  onTestFinished(() => rmSync(agentDir, { recursive: true, force: true }));
+  const intercomDir = path.join(agentDir, "intercom");
+  mkdirSync(intercomDir, { mode: 0o700 });
+  writeFileSync(path.join(intercomDir, "broker.pid"), contents, { mode: 0o600 });
+  await assert.rejects(() => spawnBrokerIfNeeded("/nonexistent-fixture-command", [], { agentDir }), /Failed to spawn.*ENOENT/);
+}, 5000);
+
+it("claims only a whole PID record that names a live broker process", () => {
+  const dir = mkdtempSync(path.join(testTmpDir(), "runtime-claim-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const pidPath = path.join(dir, "broker.pid");
+  for (const contents of [`${process.pid}garbage\n`, "1\n", "0\n"]) {
+    writeFileSync(pidPath, contents, { mode: 0o600 });
+    assert.doesNotThrow(() => assertNoLiveBroker(pidPath));
+  }
+  writeFileSync(pidPath, `${process.pid}\n`, { mode: 0o600 });
+  assert.throws(() => assertNoLiveBroker(pidPath), /Refusing to replace live intercom broker process/);
 });
 
 test("an aborted startup does not create runtime files", async () => {

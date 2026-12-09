@@ -313,6 +313,7 @@ export function outboxFits(usedBytes: number, frameBytes: number, slots: number)
 }
 // Keep the same limit on both ends; a result still uses the single-result frame.
 export const NEGOTIATED_RESULT_CALLS = 4;
+const NEGOTIATED_HANDOFF_MS = 10_000;
 type PickupDecision = true | LinkRefusalCode;
 // Boolean checks remain valid for in-process callers without a refusal code.
 type PickupCheck = PickupDecision | false | (() => PickupDecision);
@@ -403,7 +404,7 @@ function createNegotiatedOutbox(clock: RelayClock): NegotiatedOutbox {
     // Snapshot the private submission. The bytes charged must match what we send.
     const json = JSON.stringify(operation), bytes = Buffer.byteLength(json) + 1;
     if (!outboxFits(box.bytes, bytes, box.pending.size)) return refuse("outbox-full");
-    return enqueue(box, id, kind, messageId, { operation: JSON.parse(json), bytes, until: Math.min(now + RELAY_HANDOFF_MS, deadline) }, deadline, signal);
+    return enqueue(box, id, kind, messageId, { operation: JSON.parse(json), bytes, until: Math.min(now + NEGOTIATED_HANDOFF_MS, deadline) }, deadline, signal);
   }
   function enqueue(box: BoxGeneration, id: string, kind: LinkSubmission["kind"], messageId: string | null,
     waiting: NonNullable<OutboxEntry["waiting"]>, deadline: number, signal?: AbortSignal): Promise<SubmissionResult> {

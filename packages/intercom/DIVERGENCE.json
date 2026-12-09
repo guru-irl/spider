@@ -4,7 +4,7 @@
     {
       "path": "broker/broker.ts",
       "task": "4.3c",
-      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake closes local socket dispatch before acknowledging the bridge closure generation. Route homeless move-capable recipients through the bridge after broker restart so persisted intake fences cannot be bypassed. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation. Serve negotiated box polls on the private socket, recheck source admission at pickup, and refuse unpicked resident work when a fence is installed. Mark negotiated asks for local turn and reply handling. Confirm the resolved recipient in local delivery acknowledgements, including mailbox acceptance and replay.",
+      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake persists each local socket dispatch closure before acknowledging the bridge closure generation. After a restart, require a new close handshake before treating the stored generation as current. Use the active bridge for homeless move-capable recipients. During a bridge outage, allow direct local delivery to unfenced residents whose intake is open. Check disk fences for ordinary local delivery only on hosts with a POSIX uid. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation. Serve negotiated box polls on the private socket, recheck source admission at pickup, and refuse unpicked resident work when a fence is installed. Mark negotiated asks for local turn and reply handling. Confirm the resolved recipient in local delivery acknowledgements, including mailbox acceptance and replay.",
       "upstreamHash": "65d9ec1dbed5368ea952a1c7c3f978c83b44cd092e1922509085aa070f06829b"
     },
     {
@@ -52,7 +52,7 @@
     {
       "path": "broker/resident-fences.ts",
       "task": "3.6a-4",
-      "reason": "Persist local resident delivery fences before first-home assignment.",
+      "reason": "Persist local resident delivery fences before first-home assignment. Store move intake closures separately by scoped recipient address so they survive a broker restart.",
       "upstreamHash": null
     },
     {
@@ -78,6 +78,12 @@
       "task": "3.6a",
       "reason": "Call a private Unix broker once for roaming lookup, delivery, or an ask.",
       "upstreamHash": null
+    },
+    {
+      "path": "broker/runtime-claim.ts",
+      "task": "4.3d",
+      "reason": "Parse the whole PID record and ignore malformed records and PIDs 0 and 1, so a damaged file cannot name an unrelated live process.",
+      "upstreamHash": "e2290bba58d88f4b0ba5310c76fc1575d62cea70139358f741ac59777aac9e51"
     },
     {
       "path": "broker/spawn.ts",

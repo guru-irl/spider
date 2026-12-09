@@ -1996,8 +1996,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   }
   function requiresBridge(activeClient: IntercomClient, to: string, target: SessionInfo | null): boolean {
     const address = target ? sessionAddress(target, getIntercomScopeId() ?? null) : { sessionId: to, scopeId: getIntercomScopeId() ?? null };
-    const home = hostContext?.home?.(address);
-    if (home === "unknown") throw new Error("home-unavailable");
+    let home = hostContext?.home?.(address);
+    if (home === "unknown") home = hostContext?.home?.(address);
+    if (home === "unknown") {
+      if (!target || target.remote || target.homeEpoch != null || target.v0HomeEpoch !== undefined) throw new Error("home-unavailable");
+      return false;
+    }
     const bridge = target?.remote === true || !!home || target?.homeEpoch != null;
     if (bridge && !activeClient.supportsFeature(FEDERATION_FEATURE)) throw new Error("unsupported-broker");
     return bridge;

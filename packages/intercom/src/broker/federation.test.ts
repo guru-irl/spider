@@ -4,10 +4,10 @@ import { FEDERATION_FEATURE, type FederationBridge, type RemoteSessionInfo, type
 
 const address: SessionAddress = { sessionId: "sender", scopeId: null };
 const remote: RemoteSessionInfo = { remote: true, id: "recipient", address: { sessionId: "recipient", scopeId: null }, machineId: "machine-2", machineAlias: "box-1.invalid", homeEpoch: 2, activationEpoch: "activation-2", endpointEpoch: "activation-2", name: "helper", cwd: "/workspace", model: "fixture", startedAt: 1, lastActivity: 1 };
-function fixture() {
+function fixture(now = () => 100) {
   const dispatch = vi.fn<FederationBridge["dispatch"]>().mockResolvedValue({ delivery: "queued", retryable: false, outcomeKnown: true, acceptance: { accepted: true, durable: true, location: "source" } });
   const bridge: FederationBridge = { dispatch, receipt: vi.fn(), control: vi.fn() };
-  const federation = createFederation({ agentDir: "/fixture/agent", locals: () => [address], now: () => 100 });
+  const federation = createFederation({ agentDir: "/fixture/agent", locals: () => [address], now });
   const registration = { feature: FEDERATION_FEATURE, agentDir: "/fixture/agent", machineId: "machine-1", machineAlias: "local.invalid" };
   federation.registerBridge(registration, bridge);
   return { federation, bridge, dispatch, registration };
@@ -33,10 +33,26 @@ it("old bridge teardown cannot detach its replacement or erase route evidence", 
 
 it("remote identities cannot shadow local sessions", () => {
   const f = fixture();
-  expect(() => f.federation.publishPresence([{ ...remote, id: "sender", address }])).toThrow(/shadow/);
+  const shadow = { ...remote, id: "sender", address };
+  f.federation.publishPresence([shadow, remote]);
+  expect(f.federation.roster(null)).toEqual([remote]);
+  expect(f.federation.resolve("sender", null, [])).toBeNull();
+  expect(f.federation.connected()).toBe(true);
   expect(() => f.federation.publishPresence([{ ...remote, pid: 123 } as unknown as RemoteSessionInfo])).toThrow(/local-handle/);
   expect(() => f.federation.publishPresence([{ ...remote, terminalId: "untrusted" } as unknown as RemoteSessionInfo])).toThrow(/presence|handle/);
-  expect(f.federation.roster(null)).toEqual([]);
+  expect(f.federation.roster(null)).toEqual([remote]);
+}, 5000);
+
+it("retains the verified route when its address repeats or its home epoch regresses", () => {
+  const f = fixture();
+  f.federation.publishPresence([remote]);
+  const valid = { ...remote, id: "valid", address: { ...remote.address, sessionId: "valid" } };
+  const stale = { ...remote, homeEpoch: 1 };
+  const duplicate = { ...remote, homeEpoch: 3 };
+  f.federation.publishPresence([stale, valid]);
+  expect(f.federation.roster(null)).toEqual([remote, valid]);
+  f.federation.publishPresence([remote, duplicate, valid]);
+  expect(f.federation.roster(null)).toEqual([remote, valid]);
 }, 5000);
 
 it("all send producers route through federation", async () => {
@@ -86,6 +102,29 @@ it("one outbound ask and mutual waiting are fenced in both directions", async ()
   expect(f.federation.inspectBlockers(address).asks[0]?.to).toEqual(remote.address);
   f.federation.control(address, remote.address, { action: "cancel", messageId: "ask", timestamp: 3 });
   expect(f.federation.inspectBlockers(address).asks).toEqual([]);
+}, 5000);
+
+it("unblocks a new ask at the prior ask's deadline without erasing its delivery evidence", async () => {
+  let now = 100;
+  const f = fixture(() => now);
+  f.federation.publishPresence([remote]);
+  const ask = { id: "first", expectsReply: true, remainingMs: 500, timestamp: 1, content: { text: "question" } };
+  await f.federation.dispatch(address, remote, ask);
+  now += 499;
+  await expect(f.federation.dispatch(address, remote, { ...ask, id: "next" })).rejects.toThrow(/one-outbound-ask/);
+  now++;
+  await expect(f.federation.dispatch(address, remote, { ...ask, id: "next" })).resolves.toMatchObject({ delivery: "queued" });
+  expect(f.federation.inspectBlockers(address)).toMatchObject({ asks: [{ id: "next" }], unobservedReceipts: ["first", "next"] });
+}, 5000);
+
+it("unblocks another ask after an unknown dispatch without hiding the unknown outcome", async () => {
+  const f = fixture();
+  f.federation.publishPresence([remote]);
+  f.dispatch.mockRejectedValueOnce(new Error("bridge reply lost"));
+  const ask = { id: "first", expectsReply: true, remainingMs: 500, timestamp: 1, content: { text: "question" } };
+  await expect(f.federation.dispatch(address, remote, ask)).resolves.toMatchObject({ delivery: "unknown" });
+  await expect(f.federation.dispatch(address, remote, { ...ask, id: "next" })).resolves.toMatchObject({ delivery: "queued" });
+  expect(f.federation.inspectBlockers(address)).toMatchObject({ asks: [{ id: "next" }], unknownOutcomes: ["first"] });
 }, 5000);
 
 it("visible expiry clears a consumed question's remaining ask edge", async () => {

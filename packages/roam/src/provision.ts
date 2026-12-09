@@ -295,8 +295,10 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
         maxBytes: ports.limits.agentBytes, expectedBytes: selectedAuthSize ?? undefined }, ports.transfer.auth(peer, operationId));
     }
     switchState = "unconfirmed";
-    await ports.transfer.switchover(peer, operationId);
+    const switched = await ports.transfer.switchover(peer, operationId);
     switchState = "confirmed";
+    if (switched.launcherWarning === true) await ports.report([{ severity: "warning", repairCommand: null,
+      reason: "Could not install the box Pi launcher. Run spider roam doctor on the box." }]);
     // The intercom switchover may reconcile its own settings.json writes on
     // retry. Apply the theme after that step, before publishing the box.
     if ((look.theme || look.ui) && installLook) {
@@ -304,7 +306,7 @@ async function provisionLocked(input: ProvisionRequest, ports: ProvisionPorts): 
       if (warnings.length) await ports.report(warnings.map(reason => ({ severity: "warning", repairCommand: null, reason })));
     }
     await ports.persistPeer(peer);
-    const diagnostics = await doctorPeer(peer, ports);
+    const diagnostics = await doctorPeer(peer, ports, { allowDrainedOffline: true });
     await ports.report(diagnostics);
     const hostingReady = diagnostics.every(item => item.severity !== "block");
     await ports.setParticipation(peer, hostingReady);

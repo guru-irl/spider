@@ -249,7 +249,7 @@ function syncDirectory(path: string): void {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
-function atomicWrite(path: string, bytes: Buffer, mode: 0o600 | 0o700, exclusive: boolean, prefix = ".spider-roam-", beforeRename?: () => void): void {
+export function atomicWrite(path: string, bytes: Buffer, mode: 0o600 | 0o700, exclusive: boolean, prefix = ".spider-roam-", beforeRename?: () => void): void {
   const parent = dirname(path), temporary = join(parent, `${prefix}${randomUUID()}.tmp`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, mode);
   try {

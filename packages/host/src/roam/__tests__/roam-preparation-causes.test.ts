@@ -92,7 +92,8 @@ function fixture(failure: Failure, participant = false) {
   const gate = registerAdmission(host.pi as never, ports);
   cleanups.push(async () => { await gate.close(); db.close(); worktree?.db.close(); rmSync(root, { recursive: true, force: true }); });
   const start = async () => { for (const handler of host.hooks.get("session_start") ?? []) await handler({}, host.ctx); };
-  return { db, root, gate, start, worktree, manager, file, bumpCapture: () => { revision++; } };
+  return { db, root, gate, start, worktree, manager, file, bumpCapture: () => { revision++; },
+    attemptTool: () => host.hooks.get("tool_call")![0]({ toolName: "write" }, host.ctx) };
 }
 
 it.each([
@@ -230,10 +231,15 @@ it("classifies an unlinked box workspace as a mapping refusal through admission"
   expect(f.worktree!.db.prepare("SELECT 1 FROM roam_sessions WHERE session_id=?").get(SESSION)).toBeUndefined();
 });
 
-it("keeps a known participant blocked after a named preparation failure", async () => {
-  const f = fixture("mapping", true);
+it.each([
+  ["mapping", "participant-store-mapping-failed"],
+  ["stores", "participant-stores-unavailable"],
+  ["seed", "participant-seed-failed"],
+] as const)("refuses writes for a known box participant after %s fails", async (failure, causeCode) => {
+  const f = fixture(failure, true);
   await f.start();
-  expect(f.gate.inspect()).toMatchObject({ kind: "blocked", setupFailure: { stage: "preparation", causeCode: "participant-store-mapping-failed" } });
+  expect(f.gate.inspect()).toMatchObject({ kind: "blocked", setupFailure: { stage: "preparation", causeCode } });
+  expect(await f.attemptTool()).toMatchObject({ block: true, reason: expect.stringContaining(causeCode) });
 });
 
 it("shows the retained admission failure in public doctor while roaming is disabled", async () => {

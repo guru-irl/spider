@@ -30,6 +30,7 @@ import { inventory } from "./inventory";
 import manifest from "../../../package.json";
 import { isExactPiVersion, RELEASE_ENTRIES } from "./release-request";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
+import { recordRelease } from "./release-record";
 import { describeSelectedFiles, readPrivateBytes, SelectedFilesError } from "./selected-files";
 import { AuthError, previewPiAuthBytes } from "./auth";
 import { isProvisionFailureReason, isProvisionSuccessReason, provisionDisposition, provisionReservationAbandoned, type ProvisionPreview,
@@ -135,7 +136,7 @@ function archivePiPin(bytes: Buffer, expected: string): string {
 
 type StagedProvisionRelease = { file: string; sha256: string; pi?: string };
 export async function stageProvisionRelease(input: { root: string; operationId: string; release?: string; maximum: number;
-  bundleUrl?: URL; expectedPiPin?: string }): Promise<StagedProvisionRelease> {
+  bundleUrl?: URL; expectedPiPin?: string; recordWarning?: (message: string) => void }): Promise<StagedProvisionRelease> {
   if (!validProvisionOperationId(input.operationId)) throw new Error("invalid-provision-operation");
   const base = join(input.root, "roam", "provision-source"), directory = join(base, input.operationId), file = join(directory, "release.tgz");
   assertTestConfigPath(file); await privateDirectory(base); await privateDirectory(directory);
@@ -156,6 +157,10 @@ export async function stageProvisionRelease(input: { root: string; operationId: 
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !readPrivateBytes(directory, "release.tgz", input.maximum)?.equals(pinned.bytes)) throw new Error("release-arguments-changed"); }
     await unlink(temporary); const parent = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY);
     try { await parent.sync(); } finally { await parent.close(); }
+    if (!input.release) {
+      try { await recordRelease(input.root, pinned.sha256, pinned.bytes); }
+      catch { input.recordWarning?.("Could not record this release's build identity. The upgrade can continue."); }
+    }
     return result;
   } finally { await rm(work, { recursive: true, force: true }); }
 }
@@ -670,7 +675,7 @@ export async function runProvisionCli(input: ProvisionCliRequest, io: ProvisionC
       throw new Error("provision-provider-consent-required");
     }
     const pinned: StagedProvisionRelease = savedRequest ? { file: join(input.root, "roam", "provision-source", operationId, "release.tgz"), sha256: savedRequest.releaseHash as string }
-      : await stageProvisionRelease({ root: input.root, operationId, release: input.release, maximum: config.limits.agentBytes, bundleUrl: options.bundleUrl, expectedPiPin: runningPi });
+      : await stageProvisionRelease({ root: input.root, operationId, release: input.release, maximum: config.limits.agentBytes, bundleUrl: options.bundleUrl, expectedPiPin: runningPi, recordWarning: warning => io.err(`${warning}\n`) });
     if (!savedRequest && !pinnedAction) await stageProvisionLook(sourceDirectory, look, snapshotMaximum);
     const pi = pinned.pi ?? runningPi;
     if (savedRequest) await checkSuppliedRelease(pinned.sha256, config.limits.agentBytes);

@@ -9,6 +9,7 @@ import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
 import type { InteractiveReloadActivity } from "./reload-activity.js";
 import { sessionHistory, type HistoryCursor } from "./session-history.js";
+import { backgroundWarning } from "./warnings/index.js";
 
 export interface ReloadActivity extends InteractiveReloadActivity {
   bashRunning(ctx: ExtensionContext): boolean;
@@ -161,7 +162,15 @@ type BashBaseline =
   | { kind: "stock"; entryIds: Set<string> }
   | { kind: "windowed"; manager: ExtensionContext["sessionManager"]; cursor: HistoryCursor }
   | { kind: "unknown" };
-type PendingBash = { command: string; excluded: boolean; baseline: BashBaseline };
+type PendingBash = { command: string; excluded: boolean; baseline: BashBaseline; startedAt: number };
+const BASH_PENDING_LIMIT_MS = 30 * 60_000;
+type BashReloadHandoff = {
+  sessionId: string; pending: PendingBash[]; movePending: PendingBash[]; consumed: Set<string>; moveConsumed: Set<string>;
+};
+const bashHandoffKey = Symbol.for("spider.auto-reload.bash-handoff.v1");
+const reloadHost = globalThis as typeof globalThis & {
+  [bashHandoffKey]?: WeakMap<ExtensionContext["sessionManager"], BashReloadHandoff>;
+};
 
 export function registerAutoReload(
   pi: ExtensionAPI,
@@ -176,19 +185,32 @@ export function registerAutoReload(
   let automaticReload = false;
   let pendingBox: PendingBoxUpdate | undefined;
   let promptDepth = 0;
-  let pendingBash: PendingBash[] = [];
-  const consumedBashResults = new Set<string>();
-  const inspectBash = (ctx: ExtensionContext, consume: boolean): boolean => {
-    if (!pendingBash.length) return false;
+  let pendingBash: PendingBash[] = [], movePendingBash: PendingBash[] = [];
+  const consumedBashResults = new Set<string>(), consumedMoveBashResults = new Set<string>();
+  const warnBash = (ctx: ExtensionContext, text: string) => {
+    if (ctx.hasUI) backgroundWarning(ctx, text, "auto-reload");
+    else process.stderr.write(text + "\n");
+  };
+  const inspectBash = (ctx: ExtensionContext, consume: boolean, move = false): boolean => {
+    if (!move && pendingBash.length) {
+      const retained = pendingBash.filter(item => Date.now() - item.startedAt < BASH_PENDING_LIMIT_MS);
+      if (retained.length !== pendingBash.length) {
+        pendingBash = retained;
+        warnBash(ctx, "Bash result still missing after 30 minutes; reload will no longer wait for it.");
+      }
+    }
+    const outstanding = move ? movePendingBash : pendingBash;
+    const consumed = move ? consumedMoveBashResults : consumedBashResults;
+    if (!outstanding.length) return false;
     const manager = ctx.sessionManager;
     const history = sessionHistory(manager);
     if (history.kind === "unknown") return true;
-    const pending = pendingBash.slice();
+    const pending = outstanding.slice();
     const matched = new Set<string>();
     const inspect = (entries: Iterable<SessionEntry>, afterStart: (item: PendingBash, id: string) => boolean) => {
       for (const entry of entries) {
         if (entry.type !== "message" || entry.message.role !== "bashExecution" ||
-            consumedBashResults.has(entry.id) || matched.has(entry.id)) continue;
+            consumed.has(entry.id) || matched.has(entry.id)) continue;
         const { command, excludeFromContext } = entry.message;
         const index = pending.findIndex(item => item.command === command && item.excluded === !!excludeFromContext && afterStart(item, entry.id));
         if (index >= 0) { pending.splice(index, 1); matched.add(entry.id); }
@@ -225,15 +247,23 @@ export function registerAutoReload(
       if (read.kind === "unknown") return true;
     }
     if (consume) {
-      pendingBash = pending;
-      for (const id of matched) consumedBashResults.add(id);
+      if (move) movePendingBash = pending; else pendingBash = pending;
+      for (const id of matched) consumed.add(id);
     }
     return pending.length > 0;
+  };
+  const bashMayRun = (ctx: ExtensionContext) => {
+    try { return inspectBash(ctx, false, true); } catch { return movePendingBash.length > 0; }
+  };
+  const reloadBashRunning = (ctx: ExtensionContext) => {
+    // Consume completed move evidence here, never in a move inspection.
+    inspectBash(ctx, true, true);
+    return inspectBash(ctx, true);
   };
   // The idle restart workflow will read this target and revalidate it before acting.
   const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => pendingBox, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
-    bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
+    bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false, true), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
   if (process.env.PI_SUBAGENT_CHILD === "1") return activation;
   // Rebuilt bundles have separate module instances, but the process survives reload.
@@ -271,10 +301,10 @@ export function registerAutoReload(
   const eligibleAdmission = () => {
     try { return admitted(); } catch { return false; }
   };
-  const ready = (ctx: ExtensionContext, requireQuiet = true, requireEnabled = true) => {
+  const ready = (ctx: ExtensionContext, requireQuiet = true, requireEnabled = true, checkBash = true) => {
     try {
       // Pi's isIdle() is false while streaming or compacting.
-      return eligible(ctx) && ctx.isIdle() && !ctx.hasPendingMessages() && promptDepth === 0 && !inspectBash(ctx, true) &&
+      return eligible(ctx) && ctx.isIdle() && !ctx.hasPendingMessages() && promptDepth === 0 && (!checkBash || !reloadBashRunning(ctx)) &&
         !ctx.ui.getEditorText().trim() && (!requireQuiet || Date.now() - lastActivity >= 20_000) &&
         eligibleAdmission() && (!requireEnabled || enabled(ctx.cwd)) && !busy() && !wouldInterrupt(ctx.sessionManager.getSessionId());
     } catch { return false; }
@@ -313,8 +343,8 @@ export function registerAutoReload(
     pending = undefined;
     nativeRefusal = undefined;
     promptDepth = 0;
-    pendingBash.length = 0;
-    consumedBashResults.clear();
+    pendingBash.length = 0; movePendingBash.length = 0;
+    consumedBashResults.clear(); consumedMoveBashResults.clear();
     if (shared.active === owner) shared.active = undefined;
   };
   const owner = { stop };
@@ -327,7 +357,7 @@ export function registerAutoReload(
         let observation = readBoxObservation(box, loadedKey);
         if (observation.kind === "same") {
           clearBoxObservation(true);
-          if (!ready(ctx, false, false)) {
+          if (!ready(ctx, false, false, false)) {
             if (ctx.hasUI) ctx.ui.notify("Wait for the session to become idle before reloading.", "info");
             return;
           }
@@ -335,7 +365,10 @@ export function registerAutoReload(
           observation = readBoxObservation(box, loadedKey);
         }
         if (observation.kind === "same") {
-          if (nativeReady(ctx, box.file)) await ctx.reload();
+          if (nativeReady(ctx, box.file)) {
+            if (bashMayRun(ctx)) ctx.ui.notify("A bash command may still be running; its result may be lost on reload.", "warning");
+            await ctx.reload();
+          }
         } else if (observation.kind === "different") {
           // A manual observation never counts as the first of the two polls.
           if (previous !== observation.target.key) previous = undefined;
@@ -355,7 +388,7 @@ export function registerAutoReload(
       // internal messages are never treated as manual reloads.
       if (internal && (!target || args.trim() !== `${AUTO_RELOAD_ARG}${target.token}`)) return;
       if (internal) pending = undefined;
-      if (!ready(ctx, !!target)) {
+      if (!ready(ctx, !!target, true, internal)) {
         if (!target && ctx.hasUI) ctx.ui.notify("Wait for the session to become idle before reloading.", "info");
         return;
       }
@@ -370,6 +403,7 @@ export function registerAutoReload(
         try { update = readTarget(); } catch { /* No verified update to announce. */ }
       }
       if (!nativeReady(ctx, target ? fileURLToPath(bundle.url) : undefined, update, internal)) return;
+      if (!internal && bashMayRun(ctx)) ctx.ui.notify("A bash command may still be running; its result may be lost on reload.", "warning");
       if (target) {
         attempted.add(target.key);
         shared.notice = target;
@@ -398,8 +432,9 @@ export function registerAutoReload(
       const position = history.position();
       if (position.kind === "known") baseline = { kind: "windowed", manager, cursor: position.value };
     }
-    // Pi emits no completion event. A launch error with no result leaves reload blocked.
-    pendingBash.push({ command: event.command, excluded: event.excludeFromContext, baseline });
+    // Only a matching result clears the move fence. Automatic reload also has an age limit.
+    const pending = { command: event.command, excluded: event.excludeFromContext, baseline, startedAt: Date.now() };
+    pendingBash.push(pending); movePendingBash.push(pending);
   });
   pi.on("turn_end", activity);
   pi.on("agent_start", activity);
@@ -412,6 +447,16 @@ export function registerAutoReload(
   pi.on("session_start", (event, ctx) => {
     stop();
     shared.active?.stop();
+    if (event.reason === "reload" && reloadHost[bashHandoffKey] && ctx?.sessionManager) {
+      const manager = ctx.sessionManager;
+      const handoff = reloadHost[bashHandoffKey].get(manager);
+      reloadHost[bashHandoffKey].delete(manager);
+      if (handoff?.sessionId === manager.getSessionId()) {
+        pendingBash = handoff.pending; movePendingBash = handoff.movePending;
+        for (const id of handoff.consumed) consumedBashResults.add(id);
+        for (const id of handoff.moveConsumed) consumedMoveBashResults.add(id);
+      }
+    }
     activity();
     if (!box && event.reason === "reload" && shared.notice) {
       const notice = shared.notice;
@@ -452,6 +497,16 @@ export function registerAutoReload(
       } catch { clearBoxObservation(); }
     }, 30_000).unref();
   });
-  pi.on("session_shutdown", stop);
+  pi.on("session_shutdown", (event, ctx) => {
+    try {
+      if (event?.reason !== "reload" || !movePendingBash.length || !ctx?.sessionManager) return;
+      // Pi keeps the manager (and any running shell) when replacing the extension runner.
+      const manager = ctx.sessionManager;
+      (reloadHost[bashHandoffKey] ??= new WeakMap()).set(manager, {
+        sessionId: manager.getSessionId(), pending: pendingBash.slice(), movePending: movePendingBash.slice(),
+        consumed: new Set(consumedBashResults), moveConsumed: new Set(consumedMoveBashResults),
+      });
+    } finally { stop(); }
+  });
   return activation;
 }

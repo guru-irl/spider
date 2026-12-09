@@ -12,6 +12,7 @@ import { IntercomClient } from "../../../intercom/src/broker/client.js";
 import { getAgentDirPath, getBrokerSocketPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
 import { createMessageReader, writeMessage } from "../../../intercom/src/broker/framing.js";
 import { requestLinkBroker } from "../../../intercom/src/broker/roam-link-client.js";
+import { writeManagedLinkObservation } from "../../../intercom/src/broker/relay-observations.js";
 import { requestV0Broker } from "../../../intercom/src/broker/roam-v0-client.js";
 import type { LocalSessionInfo, RemoteSessionInfo } from "../../../intercom/src/types.js";
 import { INTERCOM_HOST_EVENT } from "../../../intercom/src/host-api.js";
@@ -280,6 +281,8 @@ it.each(["send", "ask"] as const)("does not submit %s traffic from an upgraded h
   });
   const createV0 = vi.spyOn(legacy, "createV0Intercom");
   await withConfiguredBoxHost(async execute => {
+    writeManagedLinkObservation(paths.globalRoot, { machineId: boxMachineId, alias: "old-box.invalid" },
+      { state: "down", failure: "upgrade-required", topologyRefusal: null, warnings: [] }, Date.now());
     const result = await execute(action, "old-box.invalid/already-homed", "do not transmit");
     expect(result.details).toMatchObject({ error: true, code: "upgrade-required" });
     expect(generation).toHaveBeenCalledWith(paths.globalRoot, boxMachineId, expect.any(AbortSignal));
@@ -428,8 +431,8 @@ it("keeps unhomed sends local without falling back to a legacy mailbox for a rem
 it.each([
   { fault: "route-config", admitted: true, code: "invalid-config", reason: "roam/intercom-v0.json" },
   { fault: "route-config", admitted: false, code: "invalid-config", reason: "roam/intercom-v0.json" },
-  { fault: "link-down", admitted: true, code: "upgrade-required", reason: "No negotiated intercom link" },
-  { fault: "link-down", admitted: false, code: "upgrade-required", reason: "No negotiated intercom link" },
+  { fault: "link-down", admitted: true, code: "unreachable", reason: "The route is unavailable" },
+  { fault: "link-down", admitted: false, code: "unreachable", reason: "The route is unavailable" },
 ] as const)("keeps tool sends and asks local with $fault failure, admitted=$admitted", async ({ fault, admitted, code, reason }) => {
   const inbox: string[] = [], replies: Promise<unknown>[] = [];
   const onMessage = (from: { id: string }, incoming: { id: string; content: { text: string }; expectsReply?: boolean }) => {

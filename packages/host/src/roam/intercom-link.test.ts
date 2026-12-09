@@ -53,6 +53,19 @@ it.each(["hub/hub-session", "HUB/observer", "desk.invalid/observer", `${hubId}/h
   expect(await plan.send({ id: "update", timestamp: 1, text: "ready" })).toEqual({ kind: "socket_delivered", id: "update" });
 });
 
+it("reports the hub as unreachable when the broker has no active generation", async () => {
+  const { link, request } = enrolledBox();
+  request.mockResolvedValue({ kind: "linkGeneration", generation: null });
+  expect(await link.prepareLinkTarget("hub/observer")).toEqual({ kind: "refused", code: "unreachable" });
+  expect(await link.prepareLinkTarget("unknown.invalid/observer")).toEqual({ kind: "refused", code: "not-configured" });
+});
+
+it("asks for an upgrade only when the broker reports that it lacks link support", async () => {
+  const { link, request } = enrolledBox();
+  request.mockResolvedValue({ kind: "refused", code: "unsupported" });
+  expect(await link.prepareLinkTarget("hub/observer")).toEqual({ kind: "refused", code: "upgrade-required" });
+});
+
 it("routes a hub alias on the hub to the enrolled box", async () => {
   const root = mkdtempSync(join(testTmpDir(), "hub-link-"));
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });

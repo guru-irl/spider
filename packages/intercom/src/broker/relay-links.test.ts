@@ -8,7 +8,7 @@ import { startTestBroker, stopTestBroker, testBrokerEnv, testTmpDir } from "../t
 import { decodeRelayPoll, encodeRelayPoll, isRelayResult, RELAY_POLL_CALL_MS, type RelayPoll, type RelayResult, type RelaySubmit } from "../relay-protocol.js";
 import { IntercomClient } from "./client.js";
 import { createRelayLinks, outboxFits } from "./relay-links.js";
-import { listV0RelayLinks, pollV0RelayBroker, submitV0Relay } from "./roam-relay-client.js";
+import { decodeNegotiatedPoll, decodeNegotiatedReply, listV0RelayLinks, pollV0RelayBroker, submitV0Relay } from "./roam-relay-client.js";
 import { requestV0Broker } from "./roam-v0-client.js";
 import { linkDelivery, useLinkBroker } from "./roam-link-fixture.js";
 
@@ -388,6 +388,16 @@ function negotiated() {
 }
 
 describe("negotiated box outbox", () => {
+  it("ignores added poll metadata but still correlates every reply", () => {
+    const frame = (value: object) => Buffer.from(JSON.stringify(value) + "\n");
+    const request = { ...negotiatedHeader, holdMs: 20_000 as const, pollId: "poll-extra" };
+    expect(decodeNegotiatedPoll(frame({ ...request, diagnostics: { queueDepth: 1 } }))).toEqual(request);
+    const { holdMs: _, ...header } = request;
+    expect(decodeNegotiatedReply(frame({ ...header, ok: true, diagnostics: { queueDepth: 1 } }), request))
+      .toEqual({ ok: true, submissions: [] });
+    expect(() => decodeNegotiatedReply(frame({ ...header, ok: true, generation: "old" }), request)).toThrow();
+    expect(() => decodeNegotiatedPoll(frame({ ...request, result: newResult("inline") }))).toThrow();
+  });
   it("emits only timing metadata in submission, pickup and acknowledgement order", async () => {
     const delivery = channel("spider.intercom.delivery");
     const events: Record<string, unknown>[] = [];
@@ -436,6 +446,26 @@ describe("negotiated box outbox", () => {
       // test-lessons-allow T6: Date.now is controlled by the fixture's fake clock.
       expect(Date.now() - start).toBeLessThan(2000);
     } finally { links.close(); await Promise.all(offers); }
+  });
+
+  it("delivers an offer after a five-second gap between held polls", async () => {
+    const { links, hold, send, result } = negotiated();
+    const initial = hold();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await initial).toEqual({ ok: true, submissions: [] });
+    const message = send("after-gap", Date.now() + 15_000);
+    try {
+      await vi.advanceTimersByTimeAsync(5000);
+      let picked: unknown;
+      const pickup = hold().then(reply => { picked = reply; });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(picked).toMatchObject({ submissions: [newOffer("after-gap")] });
+        const ack = newResult("after-gap");
+        await result(ack);
+        expect(await message).toEqual(ack);
+      } finally { links.close(); await pickup; }
+    } finally { links.close(); await message; }
   });
 
   it("accepts up to four concurrent result calls without taking the held lane", async () => {

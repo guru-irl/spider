@@ -55,6 +55,16 @@ async function fixture(restored: any[] = [], host?: (request: any) => void,
   return { client, inbound, entries, handlers, ctx, tool, endTurn: () => handlers.get("agent_end")?.({}, ctx), execute: (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx) };
 }
 
+it("can still send to a connected resident while the local home lookup is unavailable", async () => {
+  const f = await fixture([], request => { request.home = () => "unknown"; });
+  state.sessions.push({ ...state.sessions[0], id: "local", name: "local", address: { sessionId: "local", scopeId: null } });
+  const sends: string[] = [];
+  f.client.on("send", (to: string) => sends.push(to));
+  expect((await f.execute({ action: "send", to: "local", message: "hello" })).details.delivered).toBe(true);
+  expect((await f.execute({ action: "send", to: "peer", message: "hello" })).content[0].text).toContain("home-unavailable");
+  expect(sends).toEqual(["local"]);
+}, 5000);
+
 it("asks the production host to reconcile a restored owner before replay", async () => {
   const owner = { address: { sessionId: "own", scopeId: null }, machineId: "machine-local", homeEpoch: 1, activationEpoch: "old" };
   const calls: unknown[] = [];

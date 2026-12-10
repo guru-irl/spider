@@ -63,7 +63,8 @@ async function fixture(nodeVersion?: string) {
   const [runtime] = await runtimeParts.ensureRuntime(request, {} as never);
   await production.dispose();
   const target = { on, cwd: root, directory: runtimeDirectory, commands: config.machines[0].runtime.commands, environment: {}, nodePath: process.execPath, runtimePath: runtime.path, runtimeSha256: sha256(runtime.bytes) };
-  const output = createHostHerdrPorts({ hc: withRuntimeLocationProbe(hc), config, runtimeBytes: runtime.bytes, runtimePath: () => runtime.path });
+  // Keep per-test upload hooks visible to the collector through the probe adapter.
+  const output = createHostHerdrPorts({ hc: withRuntimeLocationProbe({ ...hc, fileWrite: (...args) => hc.fileWrite(...args) }), config, runtimeBytes: runtime.bytes, runtimePath: () => runtime.path });
   let count = 0;
   const jobs: JobHandle[] = [];
   let destinationSkew = 0;

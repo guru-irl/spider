@@ -376,10 +376,10 @@ function events() {
 it.each(['new', 'resume', 'fork', 'quit'] as const)('closes a top-level console at %s but preserves it on reload', async reason => {
   const { h, launch } = reason === 'quit' ? await fixture() : lifecycleFixture(reason);
   const request = await launch();
-  const store = reason === 'quit' ? null : await consoleModule.ensureAgentConsole(request, h.hc, h.localEnv);
-  const client = { ...h.hc, publishViewLease: h.hc.fileWrite };
+  const client = withRuntimeLocationProbe({ ...h.hc, publishViewLease: h.hc.fileWrite });
+  const store = reason === 'quit' ? null : await consoleModule.ensureAgentConsole(request, client, h.localEnv);
   const console = reason === 'quit' ? await openRetainedConsole(request, h.hc, h.localEnv)
-    : await consoleModule.openAgentConsoleView({ ...request, displayLeaseFile: '/fixture/display-lease.json' }, withRuntimeLocationProbe(client), h.localEnv);
+    : await consoleModule.openAgentConsoleView({ ...request, displayLeaseFile: '/fixture/display-lease.json' }, client, h.localEnv);
   if (reason !== 'quit') expect(store).not.toBeNull();
   const module = api(); const event = events();
   const registration = module.registerAgentConsoleLifecycle(event.pi, { hc: h.hc, currentOwner: () => h.owner, env: h.localEnv });

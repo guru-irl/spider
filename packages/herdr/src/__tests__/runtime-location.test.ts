@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, onTestFinished, test } from 'vitest';
-import { chmodSync, closeSync, fstatSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { ensureRemoteRuntime } from '../remote/transfer.js';
-import { installRuntimeDirectory, probeRuntimeDirectory } from '../remote/runtime.js';
+import { installRuntimeDirectory, parseRuntimePublication, probeRuntimeDirectory } from '../remote/runtime.js';
 import { isRuntimeRootProbe } from '../remote/node-version.js';
 import { runExec, type ExecCtx } from '../../../context/src/actions/exec.js';
 import { ensureAgentConsole } from '../remote/console.js';
@@ -14,9 +14,9 @@ import { parseHerdrConfig } from '../config.js';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
-import { assertRemoteRuntimeLocation, remoteRuntimeProbe, RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
+import { assertRemoteRuntimeLocation, ensureRemotePrivateDirectory, remoteRuntimeProbe, RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
 import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
-import { HERDR_KINDS, HERDR_LABELS, type CoreId, type JobRecord, type Owner, type HcClient, type MachineName, type MachineSummary, type TerminalAddress, type TerminalSummary } from '../contracts.js';
+import { HERDR_KINDS, HERDR_LABELS, type CoreId, type JobHandle, type JobRecord, type Owner, type HcClient, type MachineName, type MachineSummary, type TerminalAddress, type TerminalSummary } from '../contracts.js';
 
 const require = createRequire(import.meta.url);
 
@@ -233,6 +233,41 @@ test.each(['job', 'console'] as const)('creates a private %s directory before it
   expect(lstatSync(f.directory).mode & 0o777).toBe(0o755);
 });
 
+test('quarantines writable retained data instead of reusing a directory containing a symlink', async () => {
+  const f = fixture(); const { hc, machine } = localDestination(f);
+  const directory = join(f.directory, 'retained');
+  mkdirSync(directory, { recursive: true }); chmodSync(directory, 0o770);
+  symlinkSync(join(f.home, 'missing'), join(directory, 'old-link'));
+  const original = lstatSync(directory).ino;
+  await ensureRemotePrivateDirectory(hc, { on: machine.name, nodePath: process.execPath, directory: f.directory }, directory);
+  expect(lstatSync(directory).ino).not.toBe(original);
+  expect(lstatSync(directory).mode & 0o777).toBe(0o700);
+  expect(readdirSync(directory)).toEqual([]);
+  const quarantines = readdirSync(f.directory).filter(name => name !== 'retained');
+  expect(quarantines).toHaveLength(1);
+  expect(lstatSync(join(f.directory, quarantines[0])).mode & 0o777).toBe(0o700);
+});
+
+test('publishes a console command on a new inode and leaves the old file descriptor unchanged', async () => {
+  const f = fixture(); const { hc, machine } = localDestination(f);
+  const owner = { sessionId: 'atomic-command', generation: 'generation', cwd: f.root, sessionFile: null, name: null,
+    terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' } } as Owner;
+  const target = { on: machine.name, nodePath: process.execPath, runtimePath: f.file, directory: f.directory, runtimeSha256: '', commands: {}, environment: {}, cwd: null };
+  const request = { owner, on: machine.name, target, source: { kind: 'code', language: 'shell', code: 'true' } } as const;
+  const env = { HC_TERMINAL_ID: 'owner' };
+  const store = await ensureAgentConsole(request, hc, env);
+  const command = join(store!.directory, 'command-0.json');
+  writeFileSync(command, 'previous contents', { mode: 0o600 });
+  const previous = openSync(command, 'r');
+  onTestFinished(() => closeSync(previous));
+  const job = { id: 'job', remoteDirectory: join(f.directory, 'job') } as JobHandle;
+  await ensureAgentConsole({ ...request, job }, hc, env);
+  expect(lstatSync(command).ino).not.toBe(fstatSync(previous).ino);
+  expect(readFileSync(previous, 'utf8')).toBe('previous contents');
+  expect(parseRuntimePublication(readFileSync(command))).toMatchObject({ command: 'true', jobId: 'job' });
+  expect(parseRuntimePublication(readFileSync(join(store!.directory, 'head.json')))).toMatchObject({ count: 1 });
+});
+
 test.each([['shared', 'matching'], ['automatic', 'different']] as const)('%s installer replaces an exposed inode containing %s bytes', async (installer, existing) => {
   const f = fixture(); const bytes = Buffer.from('new runtime');
   const { hc, machine } = localDestination(f);
@@ -265,6 +300,16 @@ test('a tightened 755 runtime root passes the runtime and bootstrap probes', asy
   expect(isRuntimeRootProbe({ ...result, mode: 0o775 }, f.directory)).toBe(false);
 });
 
+
+test('read-only checks report missing owner rights and setup restores them', async () => {
+  const f = fixture(); mkdirSync(f.directory); chmodSync(f.directory, 0o500);
+  await expect(probeRuntimeDirectory(f.directory)).rejects.toMatchObject({ message: expect.stringMatching(/owner.*read.*write.*execute/i) });
+  expect(isRuntimeRootProbe({ directory: f.directory, mode: 0o500, uid: process.getuid!(), nodePath: process.execPath, nodeVersion: process.version }, f.directory)).toBe(false);
+  expect(f.check('dry').warnings?.join('\n')).toMatch(/owner.*read.*write.*execute/i);
+  expect(lstatSync(f.directory).mode & 0o777).toBe(0o500);
+  expect(f.check().ok).toBe(true);
+  await expect(probeRuntimeDirectory(f.directory)).resolves.toMatchObject({ mode: 0o700 });
+});
 
 test('remote exec reports runtime permission warnings without changing command output', async () => {
   const owner = { sessionId: 'owner', generation: 'generation', cwd: '/fixture', sessionFile: null, name: null,

@@ -111,6 +111,7 @@ export async function probeRuntimeDirectory(directory: string): Promise<RuntimeD
   const stat = await lstat(directory);
   if (!stat.isDirectory()) throw new RemoteRuntimeError('runtime-root-invalid', 'Runtime root must be a real directory, not a symlink');
   if (!process.getuid || stat.uid !== process.getuid()) throw new RemoteRuntimeError('runtime-root-owner', 'Runtime root must belong to the destination user');
+  if ((stat.mode & 0o700) !== 0o700) throw new RemoteRuntimeError('runtime-root-owner-permissions', 'Runtime root owner needs read, write and execute permissions');
   if (stat.mode & 0o022) throw new RemoteRuntimeError('runtime-root-unprivate', 'Runtime root must not be group or world writable');
   return { directory, uid: stat.uid, mode: stat.mode & 0o777, nodeVersion: process.version, nodePath: process.execPath };
 }

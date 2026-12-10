@@ -109,6 +109,7 @@ export function createMachineStatusPorts(root: string, options: { env?: Readonly
     },
     async listeners(ms) {
       const output = await runFile('netstat', ['-an', '-p', 'tcp'], Math.min(ms, 1000));
+      if (!/^Proto/m.test(output) && !/^\s*tcp\S*(?:\s|$)/im.test(output)) return null;
       const listeners = new Set<string>();
       for (const line of output.split('\n')) {
         const fields = line.trim().split(/\s+/);

@@ -117,6 +117,43 @@ describe('machine status', () => {
     expect(listeners).toHaveBeenCalledTimes(1);
   });
 
+  it('uses a connected report when the listener snapshot is unavailable', async () => {
+    const p = fixture([row('one.invalid')]);
+    p.sshConfig = async () => 'hostname localhost\nport 2200\n';
+    p.listeners = async () => null;
+    expect((await collectMachineStatus(p)).machines[1]?.tunnel).toBe('up');
+  });
+
+  it('uses a matching refusal when the listener snapshot is unavailable', async () => {
+    const p = fixture([row('one.invalid', { state: 'unreachable', why: ['ssh:', 'connect to host localhost port 2200: Connection refused'].join(' ') })]);
+    p.sshConfig = async () => 'hostname localhost\nport 2200\n';
+    p.listeners = async () => { throw new Error('unavailable'); };
+    expect((await collectMachineStatus(p)).machines[1]?.tunnel).toBe('down');
+  });
+
+  it('does not infer a tunnel state from an unrelated failure', async () => {
+    const p = fixture([
+      row('port.invalid', { state: 'unreachable', why: ['ssh:', 'connect to host localhost port 2201: Connection refused'].join(' ') }),
+      row('host.invalid', { state: 'unreachable', why: ['ssh:', 'connect to host 127.0.0.1 port 2200: Connection refused'].join(' ') }),
+      row('reason.invalid', { state: 'unreachable', why: 'Permission denied' }),
+    ]);
+    p.sshConfig = async () => 'hostname localhost\nport 2200\n';
+    p.listeners = async () => { throw new Error('unavailable'); };
+    expect((await collectMachineStatus(p)).machines.slice(1).map(m => m.tunnel)).toEqual(['unknown', 'unknown', 'unknown']);
+  });
+
+  it('prefers a valid listener snapshot over the connection report', async () => {
+    const p = fixture([
+      row('connected.invalid'),
+      row('refused.invalid', { state: 'unreachable', why: ['ssh:', 'connect to host localhost port 2200: Connection refused'].join(' ') }),
+    ]);
+    p.sshConfig = async () => 'hostname localhost\nport 2200\n';
+    p.listeners = async () => (_host, _port, _family) => false;
+    expect((await collectMachineStatus(p)).machines.slice(1).map(m => m.tunnel)).toEqual(['down', 'down']);
+    p.listeners = async () => (_host, _port, _family) => true;
+    expect((await collectMachineStatus(p)).machines.slice(1).map(m => m.tunnel)).toEqual(['up', 'up']);
+  });
+
   it('spends only the budget left after startup', async () => {
     vi.useFakeTimers(); onTestFinished(() => { vi.useRealTimers(); });
     const p = fixture([row('slow.invalid')]) as MachineStatusPorts & { deadline: number };
@@ -369,12 +406,36 @@ describe('local machine status ports', () => {
     ]);
   });
 
+  it.each(['', '   \n', 'unexpected output\n'])('rejects unavailable netstat output %j', async output => {
+    const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async () => output });
+    expect(await p.listeners(1000)).toBeNull();
+  });
+
+  it('uses the Herdr report when the real listener adapter receives empty output', async () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/machine-status-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const ssh = join(root, 'ssh'); writeFileSync(ssh, 'fixture'); chmodSync(ssh, 0o755);
+    const p = factory()(root, { env: { PATH: root }, coreAvailable: async () => true, runFile: async (file, args) => {
+      if (file === 'hc' && args[0] === 'machine') return JSON.stringify({ machines: [row('one.invalid')] });
+      if (file === ssh) return 'hostname localhost\nport 2200\n';
+      return '';
+    } });
+    expect((await collectMachineStatus(p)).machines[1]?.tunnel).toBe('up');
+  });
+
+  it('accepts a netstat header without TCP rows as an empty snapshot', async () => {
+    const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async () => 'Active Internet connections\nProto Recv-Q Send-Q Local Address Foreign Address State\n' });
+    const listening = await p.listeners(1000);
+    expect(listening?.('localhost', 2200, 'any')).toBe(false);
+  });
+
   it('reads one netstat snapshot and guards non-loopback hosts', async () => {
     const calls: { file: string; args: readonly string[]; timeout: number }[] = [];
     const p = factory()('/fixture', { coreAvailable: async () => true, runFile: async (file: string, args: readonly string[], timeout: number) => {
       calls.push({ file, args, timeout }); return 'tcp4 0 0 127.0.0.1.1234 *.* LISTEN\ntcp6 0 0 ::1.2345 *.* LISTEN\ntcp 0 0 0.0.0.0:3456 0.0.0.0:* LISTEN\ntcp 0 0 127.0.0.1:4567 0.0.0.0:* LISTEN\ntcp6 0 0 *.5678 *.* LISTEN\ntcp 0 0 127.0.0.1.6789 *.* ESTABLISHED\n';
     } });
     const listening = await p.listeners(1000);
+    if (!listening) throw new Error('expected a listener snapshot');
     expect([listening('localhost', 1234, 'any'), listening('::1', 2345, 'any'), listening('127.0.0.1', 4567, 'any'), listening('::1', 5678, 'any'), listening('127.0.0.1', 6789, 'any'), listening('192.0.2.1', 1234, 'any')]).toEqual([true, true, true, true, false, false]);
     expect(calls).toEqual([{ file: 'netstat', args: ['-an', '-p', 'tcp'], timeout: 1000 }]);
   });
@@ -406,8 +467,8 @@ describe('local machine status ports', () => {
     expect((await collectMachineStatus(p)).machines.slice(1).map(m => m.tunnel)).toEqual(['up', 'up', 'down', 'up', 'down', 'up', 'up', 'down', 'up', 'down', 'up', 'down']);
   });
 
-  it('treats a failed listener snapshot as unknown', async () => {
-    const p = fixture([row('one.invalid')]);
+  it('treats an unrelated failure without a listener snapshot as unknown', async () => {
+    const p = fixture([row('one.invalid', { state: 'unreachable', why: 'Permission denied' })]);
     p.sshConfig = async (_target: string, _ms: number) => 'hostname localhost\nport 1234\n';
     p.listeners = async (_ms: number) => { throw new Error('unavailable'); };
     expect((await collectMachineStatus(p)).machines[1]?.tunnel).toBe('unknown');

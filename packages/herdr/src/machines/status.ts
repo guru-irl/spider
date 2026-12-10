@@ -4,7 +4,7 @@
 export interface MachineStatusPorts {
   runHc(ms: number): Promise<string>;
   sshConfig(target: string, ms: number): Promise<string>;
-  listeners(ms: number): Promise<(host: string, port: number, family: 'inet' | 'inet6' | 'any') => boolean>;
+  listeners(ms: number): Promise<((host: string, port: number, family: 'inet' | 'inet6' | 'any') => boolean) | null>;
   localHerdrVersion(ms: number): Promise<string | null>;
   readRoamConfig(): Promise<unknown>;
   readRecordedReleases(): Promise<Record<string, { commit: string; builtAt: string }> | null>;
@@ -59,7 +59,7 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
     if (!obj(item) || !nameOk(item.name) || !(item.via === true ? typeof item.target === 'string' && item.target.length > 0 && item.target.length <= 200 : nameOk(item.target)) || typeof item.state !== 'string' || (item.via !== undefined && typeof item.via !== 'boolean') || names.has(item.name)) { error('Malformed Herdr machine entry'); continue; }
     names.add(item.name);
     entries.push({ name: item.name, target: item.target as string, state: item.state === 'connected' ? 'connected' : 'unreachable',
-      ...(typeof item.why === 'string' && item.why ? { why: safe(item.why) } : item.state !== 'connected' ? { why: safe(item.state) } : {}), ...(typeof item.version === 'string' ? { version: safe(item.version) } : {}),
+      ...(typeof item.why === 'string' && item.why ? { why: item.why } : item.state !== 'connected' ? { why: item.state } : {}), ...(typeof item.version === 'string' ? { version: safe(item.version) } : {}),
       ...(typeof item.since_ms === 'number' && Number.isFinite(item.since_ms) && item.since_ms >= 0 ? { since: item.since_ms } : {}), via: item.via === true });
   }
   if (data.machines.length > 63) error('Herdr machine list truncated');
@@ -76,7 +76,10 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
       const family = /^addressfamily\s+(\S+)\s*$/im.exec(config)?.[1]?.toLowerCase() ?? 'any';
       if (family !== 'any' && family !== 'inet' && family !== 'inet6') return 'unknown';
       const listening = await listenersPromise;
-      return listening === null ? 'unknown' : listening(host, port, family) ? 'up' : 'down';
+      if (listening !== null) return listening(host, port, family) ? 'up' : 'down';
+      if (entry.state === 'connected') return 'up';
+      const refusals = (entry.why ?? '').matchAll(/connect to host (\S+) port (\d+): Connection refused/g);
+      return [...refusals].some(match => match[1]?.toLowerCase() === host && Number(match[2]) === port) ? 'down' : 'unknown';
     } catch (cause) {
       if (cause instanceof SshUnavailableError && !errors.includes('SSH executable unavailable')) error('SSH executable unavailable');
       return 'unknown';
@@ -115,7 +118,7 @@ export async function collectMachineStatus(ports: MachineStatusPorts): Promise<{
   for (const [index, entry] of entries.entries()) {
     if (machines.length >= 64) break;
     const peer = peers.find(p => p.alias === entry.name);
-    machines.push({ name: entry.name, state: entry.state, ...(entry.why !== undefined ? { reason: entry.why } : {}),
+    machines.push({ name: entry.name, state: entry.state, ...(entry.why !== undefined ? { reason: safe(entry.why) } : {}),
       ...(entry.version !== undefined ? { herdrVersion: entry.version } : {}), ...(entry.since !== undefined ? { sinceMs: Math.max(0, ports.now() - entry.since) } : {}),
       tunnel: tunnelValues[index]!, release: peer ? peerRelease(peer) : null });
   }

@@ -31,7 +31,7 @@ The pane runs one command every 10 s, and only while the view is shown: `spider 
 3. resolves each target's address with `ssh -G <target>`, which prints the configuration and opens no connection. For loopback hosts and ports, it reads one local listening-socket snapshot using `netstat`; a matching listener is `tunnel up` and an absent listener is `tunnel down`. It opens no connection. A non-loopback address is `direct`, and a machine added with a command is `via command`;
 4. prints one JSON reply with a version field, a bounded list of machines and an error list.
 
-The whole command has a 5 s budget. A machine whose listener check fails keeps its other fields and shows `unknown` for the tunnel.
+The whole command has a 5 s budget. A snapshot is unavailable if netstat fails or its output has neither a `Proto` header nor a TCP line; in that case, a connected loopback machine is `up`, a refusal for the same host and port is `down`, and other cases are `unknown`. A valid snapshot takes precedence over Herdr’s report.
 
 ## Safety
 

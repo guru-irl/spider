@@ -3,8 +3,8 @@
 export const PANE_LEASE_WRITER: string = String.raw`
 try{
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),[root,id]=process.argv.slice(1),uid=process.getuid?.();
-const fail=()=>{throw new Error('pane-lease-unsafe')},check=(file,directory)=>{const s=fs.lstatSync(file);if(s.isSymbolicLink()||(directory?!s.isDirectory():!s.isFile())||uid!==undefined&&(s.uid!==uid||(s.mode&0o077)!==0))fail()};
-if(!path.isAbsolute(root)||fs.realpathSync(root)!==root||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id)||id==='.'||id==='..')fail();check(root,true);
+const fail=()=>{throw new Error('pane-lease-unsafe')},check=(file,directory,runtimeRoot=false)=>{const s=fs.lstatSync(file);if(s.isSymbolicLink()||(directory?!s.isDirectory():!s.isFile())||(runtimeRoot?(uid===undefined||s.uid!==uid||(s.mode&0o700)!==0o700||(s.mode&0o022)!==0):uid!==undefined&&(s.uid!==uid||(s.mode&0o077)!==0)))fail()};
+if(!path.isAbsolute(root)||fs.realpathSync(root)!==root||!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id)||id==='.'||id==='..')fail();check(root,true,true);
 const dir=path.join(root,'.view-leases');try{fs.mkdirSync(dir,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}check(dir,true);
 const bytes=fs.readFileSync(0);if(bytes.length>65536)fail();const value=JSON.parse(bytes);if(value.version!==1||value.leaseId!==id||!Number.isSafeInteger(value.expiresAt)||value.expiresAt<0)fail();
 const file=path.join(dir,id+'.json');try{check(file,false)}catch(e){if(e.code!=='ENOENT')throw e}
@@ -20,9 +20,11 @@ try {
   const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
   const [root, file] = process.argv.slice(1), uid = process.getuid?.();
   const fail = () => { throw new Error('console-binding-unsafe'); };
-  const check = (name, privateRoot) => {
+  const check = (name, runtimeRoot) => {
     const info = fs.lstatSync(name);
-    if (info.isSymbolicLink() || !info.isDirectory() || uid !== undefined && (info.uid !== uid || privateRoot && (info.mode & 0o077) !== 0)) fail();
+    if (info.isSymbolicLink() || !info.isDirectory() || (runtimeRoot
+      ? uid === undefined || info.uid !== uid || (info.mode & 0o700) !== 0o700 || (info.mode & 0o022) !== 0
+      : uid !== undefined && info.uid !== uid)) fail();
   };
   if (!path.isAbsolute(root) || fs.realpathSync(root) !== root || !path.isAbsolute(file) || path.resolve(file) !== file) fail();
   check(root, true);

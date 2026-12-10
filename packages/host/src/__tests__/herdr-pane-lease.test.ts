@@ -8,7 +8,7 @@ import { expect, test } from 'vitest';
 import { CONSOLE_BINDING_WRITER, PANE_LEASE_WRITER } from '../herdr/pane-lease.js';
 import { openPaneConsole, type PaneViewPorts } from '../herdr/pane-views.js';
 import type { ConsoleId, Owner, TerminalAddress } from '../../../herdr/src/contracts.js';
-test('console binding publication stays within a private runtime root', async () => {
+test('console binding publication stays within the runtime root', async () => {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-lease-tests'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'r-'));
   try {
     const directory = join(root, '.consoles', 'a'.repeat(32)); await mkdir(directory, { recursive: true });
@@ -80,6 +80,8 @@ test('opens a retained pane console with a 0755 runtime root', async () => {
     expect(result).toMatchObject({ kind: 'console', address, consoleId });
     expect((await stat(join(runtime, '.view-leases'))).mode & 0o777).toBe(0o700);
     expect((await stat(join(runtime, '.view-leases/lease-one.json'))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(runtime, '.consoles'))).mode & 0o777).toBe(0o700);
+    expect((await stat(directory)).mode & 0o777).toBe(0o700);
     expect((await stat(join(directory, 'view-lease.json'))).mode & 0o777).toBe(0o600);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -101,6 +103,7 @@ test('qualified console lease mirror is private, atomic and refuses a symlink', 
     expect(run().status).toBe(0); const file = join(root, '.view-leases/lease-1.json');
     expect((await stat(file)).mode & 0o777).toBe(0o600); expect((await stat(join(root, '.view-leases'))).mode & 0o777).toBe(0o700);
     expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(lease);
+    await chmod(join(root, '.view-leases'), 0o755); expect(run().status).toBe(1); await chmod(join(root, '.view-leases'), 0o700);
     await rm(file); await symlink(join(root, 'outside'), file); expect(run().status).toBe(1); await expect(stat(join(root, 'outside'))).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await rm(root, { recursive: true, force: true }); }
 });

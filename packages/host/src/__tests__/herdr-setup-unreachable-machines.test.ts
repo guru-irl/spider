@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
-import { chmod, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setupHerdr, undoHerdrUpgrade } from '../../../herdr/src/setup/installer.js';
 import { doctorHerdr } from '../../../herdr/src/setup/doctor.js';
 import { readJournal } from '../../../herdr/src/setup/backup.js';
+import { RUNTIME_LOCATION_CHECK } from '../../../herdr/src/remote/runtime-location.js';
 import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
 import { cleanup, type SetupFixture } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
@@ -119,7 +120,7 @@ test.each([
   expect(warnings).toEqual([expect.stringContaining(remote)]);
   expect(result.doctor.failures).toEqual([]);
   expect(await readJournal(f.request.journalRoot)).toMatchObject({ verified: true, pendingRuntimes: [remote], runtimes: [] });
-  const calls = await remoteCalls(f, start);
+  const calls = (await remoteCalls(f, start)).filter(argv => !(argv.includes(RUNTIME_LOCATION_CHECK) && argv[argv.indexOf(RUNTIME_LOCATION_CHECK) + 3] === 'cleanup'));
   expect(calls.at(-1)?.slice(0, argvPrefix.length)).toEqual(argvPrefix);
   for (const arg of argvIncludes) expect(calls.at(-1)).toContain(arg);
 });
@@ -194,6 +195,24 @@ test('setup verification does not execute a runtime in an unsafe root', async ()
   const doctor = await parts.verify(f.request, new Set());
   expect(doctor.failures.length).toBeGreaterThan(0);
   expect((await remoteCalls(f, start)).filter(argv => argv.includes('--probe'))).toEqual([]);
+});
+
+test.each(['permissions', 'digest'])('doctor does not launch a runtime with invalid %s', async problem => {
+  const f = await fixture();
+  const [runtime] = await f.parts.ensureRuntime(f.request, {} as never);
+  const directory = f.request.config.machines[0].runtime.directory;
+  await mkdir(directory, { mode: 0o700, recursive: true });
+  const bytes = problem === 'permissions' ? runtime.bytes : Buffer.from('// Different, inert runtime bytes');
+  const mode = problem === 'permissions' ? 0o664 : 0o600;
+  await writeFile(runtime.path, bytes);
+  await chmod(runtime.path, mode);
+  const start = (await f.h.calls()).length;
+  const doctor = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
+  const reason = problem === 'permissions' ? /would replace exposed runtime/i : /does not match this package/i;
+  expect(doctor.failures).toEqual(expect.arrayContaining([expect.objectContaining({ item: 'runtime-root', message: expect.stringMatching(reason) })]));
+  expect((await remoteCalls(f, start)).filter(argv => argv[0] === 'run' && argv.includes(runtime.path) && argv.includes('--probe'))).toEqual([]);
+  expect((await stat(runtime.path)).mode & 0o777).toBe(mode);
+  expect(await readFile(runtime.path)).toEqual(bytes);
 });
 
 test('setup rejects an unsupported remote Node version', async () => {

@@ -62,7 +62,8 @@ async function cacheFixture() {
     terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' } } as Owner;
   const on = 'remote.invalid' as MachineName, bytes = Buffer.from('fixture runtime');
   const runtime = { path: '/fixture/runtime.mjs', sha256: sha256(bytes) };
-  let targetPath = runtime.path, reads = 0, failure: Error | undefined, sequence = 0;
+  let targetPath = runtime.path, reads = 0, failure: Error | undefined, sequence = 0, revision = 0;
+  let installed: Buffer = bytes;
   const unexpected = async (): Promise<never> => { throw new Error('Unexpected HC operation'); };
   const hc = withRuntimeLocationProbe({ identity: unexpected, caller: unexpected,
     machines: async () => [{ id: 'destination-core' as CoreId, name: on, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null }],
@@ -71,8 +72,8 @@ async function cacheFixture() {
     fileRead: async (_machine, path) => {
       reads++; if (failure) throw failure;
       if (path !== runtime.path) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
-      return bytes;
-    }, events: () => { throw new Error('Unexpected HC events'); } } satisfies HcClient);
+      return installed;
+    }, events: () => { throw new Error('Unexpected HC events'); } } satisfies HcClient, { identity: () => String(revision) });
   const jobs: JobPort = { start: async prepare => {
     await prepare(); const id = `job-${++sequence}` as JobHandle['id'];
     const localDirectory = join(root, id); await mkdir(localDirectory);
@@ -84,7 +85,7 @@ async function cacheFixture() {
     logSink: async job => ({ collect: async () => ({ stdout: 'ok\n', stderr: '', stdoutBytes: 3, stderrBytes: 0, complete: true, capped: false,
       receipt: { version: 1, jobId: job.id, nonce: 'nonce', requestSha256: 'a'.repeat(64), indexSha256: 'b'.repeat(64), outcome: 'exited', exitCode: 0, signal: null, finishedAt: 1000, stdoutBytes: 3, stderrBytes: 0 } }), dispose() {} }) };
   const execute = () => executeRemote({ on, owner, source: { kind: 'code', language: 'javascript', code: 'console.log("ok")' } }, ports);
-  return { h: { owner }, runtime, ports, execute, reads: () => reads, fail: (error?: Error) => { failure = error; }, path: (path: string) => { targetPath = path; } };
+  return { h: { owner }, runtime, ports, execute, reads: () => reads, change: (bytes: Buffer) => { installed = bytes; revision++; }, fail: (error?: Error) => { failure = error; }, path: (path: string) => { targetPath = path; } };
 }
 
 it('verifies once for repeated and concurrent commands, but not for a different runtime path', async () => {
@@ -106,6 +107,13 @@ it.skipIf(process.env.SPIDER_HERDR_E2E !== '1' || !existsSync(process.env.SPIDER
   expect(await f.execute()).toMatchObject({ outcome: 'exited', stdout: 'ok\n' });
   expect(f.reads()).toBe(1);
 }, 45000);
+
+it('reverifies changed runtime bytes after a successful command', async () => {
+  const f = await cacheFixture();
+  expect(await f.execute()).toMatchObject({ outcome: 'exited' });
+  f.change(Buffer.from('// Different, inert runtime bytes'));
+  await expect(f.execute()).rejects.toMatchObject({ code: 'runtime-not-installed' });
+});
 
 it('invalidates the verified digest after an unknown result without a receipt', async () => {
   const f = await fixture();

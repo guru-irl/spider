@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { dirname, join } from 'node:path';
 import { expect, onTestFinished, test, vi } from 'vitest';
 import { installRemoteRuntime } from '../herdr/ports.js';
 import { runtimeInstallPath } from '../../../herdr/src/setup/installer.js';
@@ -16,7 +17,15 @@ function fixture(badProbe = false) {
     machines: async () => [{ id: 'core', name: on, aliases: [], state: 'connected' }],
     fileRead: async (_on: MachineName, path: string) => { const value = files.get(path); if (!value) throw Object.assign(new Error('missing'), { code: 'ENOENT' }); return value; },
     fileWrite: async (_on: MachineName, path: string, value: Buffer) => { files.set(path, value); },
-    run: async (request: HcRunRequest) => { requests.push(request); return { address: `${on}/t${requests.length}` as TerminalAddress, coreId: 'core' }; },
+    run: async (request: HcRunRequest) => {
+      requests.push(request);
+      if (request.argv[1] === '-e' && request.argv[5] === 'publish') {
+        const stage = join(dirname(runtimePath), '.runtime-stage-' + request.argv[6], 'artifact');
+        const contents = files.get(stage);
+        if (contents) { files.set(runtimePath, contents); files.delete(stage); }
+      }
+      return { address: `${on}/t${requests.length}` as TerminalAddress, coreId: 'core' };
+    },
     events: () => ({ ready: Promise.resolve(), lookup: async (address: TerminalAddress) => ({ address, state: 'finished', exitCode: 0, labels: { 'spider.kind': 'setup-probe' } }), dispose: async () => {} }),
     get: async (address: TerminalAddress) => ({ address, state: 'finished', labels: { 'spider.kind': 'setup-probe' } }),
     read: async (address: TerminalAddress) => requests[Number(address.split('/t')[1]) - 1]?.argv.includes('-e') ? JSON.stringify({ ok: true }) : JSON.stringify({ directory, uid: 1000, mode: badProbe ? 0o777 : 0o700, nodeVersion: 'v22.19.0', nodePath: '/usr/bin/node' }),

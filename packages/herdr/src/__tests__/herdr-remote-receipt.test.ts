@@ -68,7 +68,7 @@ async function failRoot(installed: Awaited<ReturnType<typeof fixture>>, kind: 'n
     console.info(`${h.mode === 'hc' ? 'real' : 'fake'} hc job folder with umask 0022: ${folderMode.toString(8)}`);
     expect(folderMode).toBe(0o755);
   }
-  await chmod(root, 0o755);
+  await chmod(root, 0o775);
   let argv = [h.nodeBinary, runtime.path, requestPath];
   if (kind === 'different-uid') {
     const wrapper = join(h.root, 'different-uid.mjs');
@@ -85,7 +85,7 @@ async function failRoot(installed: Awaited<ReturnType<typeof fixture>>, kind: 'n
   }
   const sink = await createFileLogSink(join(h.directories.local, 'logs'));
   const logs = await collectRemoteChunks(h.hc, { on, directory, jobId: 'job', nonce, requestSha256: sha256(request) }, sink);
-  expect(logs).toMatchObject({ complete: true, receipt: { outcome: 'spawn-error', error: expect.stringMatching(/0700.*rerun.*setup/i) } });
+  expect(logs).toMatchObject({ complete: true, receipt: { outcome: 'spawn-error', error: expect.stringMatching(/group or world writable.*rerun.*setup/i) } });
 }
 
 it('publishes early failures only in real, owned hc folders', async () => {

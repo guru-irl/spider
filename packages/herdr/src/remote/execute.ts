@@ -28,7 +28,7 @@ function waitForChange(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 const cancellationGraceMs = 5000;
-const verifiedRuntimes = new WeakMap<HcClient, Map<string, Promise<void>>>();
+const verifiedRuntimes = new WeakMap<HcClient, Map<string, Promise<string | null | undefined>>>();
 function isMissingFile(error: unknown): boolean {
   const e = error as { code?: string; message?: string };
   return e?.code === 'not_found' || e?.code === 'ENOENT' || e?.code === 'file-not-found'
@@ -51,18 +51,26 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
   let checks = verifiedRuntimes.get(ports.hc);
   if (!checks) { checks = new Map(); verifiedRuntimes.set(ports.hc, checks); }
   const identity = request.owner.terminal;
-  const checkKey = JSON.stringify([identity.coreId, identity.socket, identity.sessionNamespace, request.on, target.runtimePath, target.runtimeSha256]);
+  const checkKey = JSON.stringify([identity.coreId, identity.socket, identity.sessionNamespace, request.on, target.directory, target.runtimePath, target.runtimeSha256]);
   let check = checks.get(checkKey);
+  if (check) {
+    const identity = await check;
+    const current = await assertRemoteRuntimeLocation(ports.hc, target, false, false, { allowExposed: true, warn });
+    // A replacement or a write to the old file invalidates the cached digest.
+    if (current.exposed || current.identity === undefined || current.identity !== identity) {
+      if (checks.get(checkKey) === check) checks.delete(checkKey);
+      check = checks.get(checkKey);
+    }
+  }
   if (!check) {
     check = (async () => {
-      const read = async () => {
-        try { return await ports.hc.fileRead(request.on, target.runtimePath); }
-        catch (error) { if (isMissingFile(error)) return null; throw error; }
-      };
       if (ports.installRuntime) await ports.installRuntime(target, warn);
-      else await assertRemoteRuntimeLocation(ports.hc, target, false, false, { warn });
-      const bytes = await read();
+      const { identity } = await assertRemoteRuntimeLocation(ports.hc, target, false, false, { warn });
+      let bytes: Buffer | null;
+      try { bytes = await ports.hc.fileRead(request.on, target.runtimePath); }
+      catch (error) { if (!isMissingFile(error)) throw error; bytes = null; }
       if (!bytes || sha256(bytes) !== target.runtimeSha256) throw new RemoteRuntimeError('runtime-not-installed', `Remote runtime on ${request.on} is missing or outdated; rerun spider herdr setup`);
+      return identity;
     })();
     checks.set(checkKey, check);
   }
@@ -76,7 +84,6 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
     if (first) { const result = first; first = undefined; return result; }
     return { ...await ports.prepare(request.source, target), env };
   };
-  await assertRemoteRuntimeLocation(ports.hc, target, false, false, { warn });
   const job = await startWithAgentConsole({ ...request, target, program: prepare, jobs: ports.jobs, hc: ports.hc, options: { background: request.background, signal: request.signal, kind: request.kind ?? (request.source.kind === 'file' ? 'exec-file' : 'exec') }, startedAt });
   const remote = { jobId: job.id, machine: request.on, address: job.address };
   const logs = { stdout: join(job.localDirectory, 'stdout.log'), stderr: join(job.localDirectory, 'stderr.log') };

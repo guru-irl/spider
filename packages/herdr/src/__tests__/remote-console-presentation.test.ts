@@ -19,7 +19,8 @@ async function fixture() {
   const launches: HcRunRequest[] = [], killed: TerminalAddress[] = [], files = new Map<string, Buffer>(), terminals = new Map<TerminalAddress, TerminalSummary>();
   const hc: ConsoleViewClient = {
     identity: async () => ({ coreId: core, socket: '/fixture/console.sock', sessionNamespace: 'fixture' }), caller: async () => { throw new Error('No caller lookup'); },
-    machines: async () => [{ id: core, name: on, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null }],
+    machines: async () => [{ id: core, name: on, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null },
+      { id: 'other-core' as Owner['terminal']['coreId'], name: 'box-3.invalid' as MachineName, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null }],
     run: async request => { launches.push(request); const address = `${on}/t${launches.length}` as TerminalAddress;
       terminals.set(address, { address, parent: null, state: 'live', labels: request.labels ?? {}, status: null, exitCode: null, reason: null, signal: null, finishedAt: null, cols: 60, rows: 8 });
       const argv = request.argv; const directory = argv[argv.indexOf('--console')+1], instance = argv[argv.indexOf('--console')+2];

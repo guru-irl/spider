@@ -207,7 +207,7 @@ export async function runRemoteRuntime(requestFile: string): Promise<number> {
   const initializedLogs = new Set<PayloadStream>();
   const receipt = async (outcome: RuntimeReceipt['outcome'], exitCode: number | null, signal: string | null, error?: string) => {
     if (!indexPublished) {
-      // hc creates the job folder with the destination umask, even when the root is private.
+      // Legacy clients can submit requests in job folders made with the destination umask.
       const jobDirectory = await lstat(directory);
       if (!jobDirectory.isDirectory() || !process.getuid || jobDirectory.uid !== process.getuid())
         throw new RemoteRuntimeError('runtime-job-invalid', 'Job folder must be a real directory owned by the destination user');

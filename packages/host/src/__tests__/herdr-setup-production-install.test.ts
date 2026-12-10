@@ -5,6 +5,7 @@ import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { runHerdrCli } from '../../../herdr/src/setup/cli.js';
 import { readJournal, digest } from '../../../herdr/src/setup/backup.js';
 import { fontFixture } from '../../../herdr/src/__tests__/font-fixture.js';
+import { RUNTIME_LOCATION_CHECK } from '../../../herdr/src/remote/runtime-location.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { focusedSetupFixture } from './herdr-setup-focused-fixture.js';
 import { editUnrelated } from './herdr-setup-production-helpers.js';
@@ -17,7 +18,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 const offlineFixture = () => focusedSetupFixture({ startCores: false, localOnly: true });
 const fullFixture = (requireAppBackup = false) => focusedSetupFixture({ coreTransport: 'process' }, requireAppBackup);
 
-test('production CLI plan lists assets without changing files or launching probes', async () => {
+test('production CLI plan lists assets with only a read-only runtime location probe', async () => {
   const f = await fullFixture(), output: string[] = [], errors: string[] = [];
   const processes = join(f.h.directories.global, 'herdr/processes'); await mkdir(processes, { recursive: true });
   const selected = join(f.h.root, 'selected.jsonl'); await writeFile(selected, JSON.stringify({ type: 'session', id: 'selected', cwd: f.h.root }) + '\n');
@@ -37,9 +38,13 @@ test('production CLI plan lists assets without changing files or launching probe
   expect(output.join('')).not.toContain('skip runtime');
   expect(await fingerprint()).toEqual(before);
   const planCalls = (await f.h.calls()).slice(calls.length).map(call => call.argv);
-  expect(planCalls.filter(argv => argv[0] !== 'get' && !(argv[0] === 'server' && argv[1] === 'status'))).toEqual([
-    ['machine', 'ls', '--json'],
-  ]);
+  const launches = planCalls.filter(argv => argv[0] === 'run');
+  expect(launches).toHaveLength(1);
+  const script = launches[0].indexOf('-e');
+  expect(script).toBeGreaterThan(0);
+  expect(launches[0][script + 1]).toBe(RUNTIME_LOCATION_CHECK);
+  expect(launches[0][script + 4]).toBe('dry');
+  expect(planCalls.every(argv => ['machine', 'server', 'events', 'run', 'read', 'get', 'rm'].includes(argv[0]))).toBe(true);
 });
 
 test('production installs each theme where its consumer reads it', async () => {

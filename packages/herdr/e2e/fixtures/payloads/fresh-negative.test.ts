@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import assert from 'node:assert/strict';
 import { it } from 'vitest';
-import { readFile, writeFile, mkdir, access, chmod } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, access, chmod, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createSuite } from '../../harness/suite.js';
 import { storyId } from '../../harness/scenario.js';
@@ -20,7 +20,11 @@ it.each([false, true])('a fresh packed parent verifies its runtime root (unsafe=
     await mkdir(herdr, { recursive: true, mode: 0o700 });
     await chmod(herdr, 0o700);
     const runtimeRoot = join(suite.cores!.dest.env.HOME, 'absent-runtime');
-    if (unsafe) { await mkdir(runtimeRoot, { recursive: true }); await chmod(runtimeRoot, 0o777); }
+    if (unsafe) {
+      const redirect = join(suite.cores!.dest.env.HOME, 'redirect-runtime');
+      await mkdir(redirect, { mode: 0o700 });
+      await symlink(redirect, runtimeRoot);
+    }
     const configPath = suite.ownPath(join(herdr, 'config.json'));
     // An explicitly incomplete installation is the known-bad control. No runtime, templates, mods or journal are seeded.
     await writeFile(configPath, JSON.stringify({ enabled: true, app: { binary: suite.appConnection!.binary, home: suite.directories.HERDR_APP_HOME },

@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, onTestFinished, test } from 'vitest';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, openSync, readFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { ensureRemoteRuntime } from '../remote/transfer.js';
 import { installRuntimeDirectory, probeRuntimeDirectory } from '../remote/runtime.js';
 import { isRuntimeRootProbe } from '../remote/node-version.js';
 import { runExec, type ExecCtx } from '../../../context/src/actions/exec.js';
-import { installRemoteRuntime } from '../../../host/src/herdr/ports.js';
+import { ensureAgentConsole } from '../remote/console.js';
+import { createHostHerdrPorts, installRemoteRuntime } from '../../../host/src/herdr/ports.js';
 import { runtimeInstallPath, setupHerdr, type SetupParts, type SetupRequest } from '../setup/installer.js';
 import { parseHerdrConfig } from '../config.js';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { assertRemoteRuntimeLocation, remoteRuntimeProbe, RUNTIME_LOCATION_CHECK } from '../remote/runtime-location.js';
 import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
-import { HERDR_KINDS, HERDR_LABELS, type CoreId, type HcClient, type MachineName, type MachineSummary, type TerminalAddress, type TerminalSummary } from '../contracts.js';
+import { HERDR_KINDS, HERDR_LABELS, type CoreId, type JobRecord, type Owner, type HcClient, type MachineName, type MachineSummary, type TerminalAddress, type TerminalSummary } from '../contracts.js';
 
 const require = createRequire(import.meta.url);
 
@@ -84,7 +85,7 @@ test('rejects an unrelated address even with the selected core ID', async () => 
 });
 
 test('probes a destination configured by its exact core ID', async () => {
-  await expect(probeLocation('Core-A.invalid')).resolves.toEqual([]);
+  await expect(probeLocation('Core-A.invalid')).resolves.toMatchObject({ warnings: [] });
 });
 
 test('does not case-fold core IDs', async () => {
@@ -98,13 +99,26 @@ test('refuses a core ID that also names a different destination', async () => {
 
 test('creates a private runtime root under a safe home', () => {
   const f = fixture();
-  expect(f.check()).toEqual({ ok: true });
+  expect(f.check()).toMatchObject({ ok: true });
 });
 
 test('creates a private runtime root outside HOME', () => {
   const f = fixture(true);
-  expect(f.check()).toEqual({ ok: true });
+  expect(f.check()).toMatchObject({ ok: true });
   expect(lstatSync(f.directory).mode & 0o777).toBe(0o700);
+});
+
+test('rejects a root-owned sticky artifact parent but accepts a higher sticky ancestor', () => {
+  const f = fixture(); chmodSync(f.parent, 0o1777);
+  expect(f.check(true, f.parent, 0)).toMatchObject({ ok: false, message: expect.stringContaining(f.parent) });
+  chmodSync(f.parent, 0o700); chmodSync(f.root, 0o1777);
+  expect(f.check(true, f.root, 0)).toMatchObject({ ok: true });
+});
+
+test('tightens an owned artifact parent outside HOME', () => {
+  const f = fixture(true); chmodSync(f.parent, 0o775);
+  expect(f.check()).toMatchObject({ ok: true });
+  expect(lstatSync(f.parent).mode & 0o777).toBe(0o755);
 });
 
 test('refuses a group-writable ancestor above HOME and names its mode', () => {
@@ -119,17 +133,17 @@ test('refuses an owned writable sticky ancestor outside HOME', () => {
   expect(f.check()).toMatchObject({ ok: false, message: expect.stringContaining(f.root) });
 });
 
-test('tightens owned runtime directories and files and reports the old and new modes', () => {
+test('tightens owned runtime directories and reports an exposed file without chmod', () => {
   const f = fixture(); mkdirSync(f.directory); chmodSync(f.parent, 0o775); chmodSync(f.directory, 0o775);
   writeFileSync(f.file, 'runtime'); chmodSync(f.file, 0o664);
   const result = f.check();
   expect(result.ok).toBe(true);
   expect(result.warnings?.join('\n')).toContain(f.parent + ' (775 -> 755)');
   expect(result.warnings?.join('\n')).toContain(f.directory + ' (775 -> 755)');
-  expect(result.warnings?.join('\n')).toContain(f.file + ' (664 -> 644)');
+  expect(result).toMatchObject({ exposed: true });
   expect(lstatSync(f.parent).mode & 0o777).toBe(0o755);
   expect(lstatSync(f.directory).mode & 0o777).toBe(0o755);
-  expect(lstatSync(f.file).mode & 0o777).toBe(0o644);
+  expect(lstatSync(f.file).mode & 0o777).toBe(0o664);
 });
 
 test('dry run reports tightening without changing or creating anything', () => {
@@ -137,7 +151,7 @@ test('dry run reports tightening without changing or creating anything', () => {
   const result = f.check('dry');
   expect(result.ok).toBe(true);
   expect(result.warnings?.join('\n')).toContain(f.parent + ' (775 -> 755)');
-  expect(result.warnings?.join('\n')).toContain(f.file + ' (664 -> 644)');
+  expect(result.warnings?.join('\n')).toContain(f.file + ' (664 -> 600)');
   expect(lstatSync(f.parent).mode & 0o777).toBe(0o775);
   expect(lstatSync(f.file).mode & 0o777).toBe(0o664);
   expect(() => lstatSync(f.directory)).toThrow();
@@ -172,33 +186,72 @@ test('read-only checks do not create missing directories', () => {
 });
 
 
-test.each(['shared', 'automatic'] as const)('%s installer sets safe modes under umask 002', async installer => {
-  const f = fixture(); const bytes = Buffer.from('new runtime');
-  const machine: MachineSummary = { id: 'core' as CoreId, name: 'box' as MachineName, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null };
-  const terminal: TerminalSummary = { address: 'box/probe' as TerminalAddress, parent: null, labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe }, state: 'finished', status: null, exitCode: 0, reason: 'exited', signal: null, finishedAt: 0 };
+function localDestination(f: ReturnType<typeof fixture>, beforeWrite: (path: string) => void = () => {}) {
+  const machine: MachineSummary = { id: 'core' as CoreId, name: 'box.invalid' as MachineName, aliases: [], state: 'connected', sessionNamespace: 'fixture', runtime: null };
+  const terminal: TerminalSummary = { address: 'box.invalid/probe' as TerminalAddress, parent: null, labels: { [HERDR_LABELS.kind]: HERDR_KINDS.setupProbe }, state: 'finished', status: null, exitCode: 0, reason: 'exited', signal: null, finishedAt: 0 };
   let output = '';
   const unexpected = async (): Promise<never> => { throw new Error('Unexpected core operation'); };
   const hc: HcClient = { identity: unexpected, caller: unexpected, machines: async () => [machine],
     run: async request => {
       output = '';
       if (request.argv[1] === '-e') runInNewContext(request.argv[2], { require, process: { env: { HOME: f.home }, getuid: process.getuid,
-        argv: [process.execPath, ...request.argv.slice(3)], stdout: { write: (text: string) => { output += text; } } } });
+        argv: [process.execPath, ...request.argv.slice(3)], stdout: { write: (text: string) => { output += text; } }, Buffer } });
       else output = JSON.stringify(await probeRuntimeDirectory(f.directory));
       return { address: terminal.address, coreId: machine.id };
     }, get: async () => terminal, read: async () => output, kill: unexpected, rm: async () => {}, setLabels: unexpected,
     fileRead: async (_on, path) => require('node:fs').promises.readFile(path),
-    fileWrite: async (_on, path, data) => require('node:fs').promises.writeFile(path, data),
+    fileWrite: async (_on, path, data) => {
+      beforeWrite(path);
+      await require('node:fs').promises.mkdir(dirname(path), { recursive: true });
+      await require('node:fs').promises.writeFile(path, data);
+    },
     events: () => ({ ready: Promise.resolve(), lookup: async () => terminal, subscribe: () => () => {}, dispose: () => {} }) };
+  return { hc, machine };
+}
+
+test.each(['job', 'console'] as const)('creates a private %s directory before its first upload', async kind => {
+  const f = fixture(); mkdirSync(f.directory, { mode: 0o755 }); chmodSync(f.directory, 0o755);
+  const uploads: number[] = [];
+  const { hc, machine } = localDestination(f, file => {
+    uploads.push(require('node:fs').existsSync(dirname(file)) ? lstatSync(dirname(file)).mode & 0o777 : 0);
+  });
+  const bytes = Buffer.from('runtime');
+  const target = { on: machine.name, nodePath: process.execPath, runtimePath: f.file, directory: f.directory, runtimeSha256: createHash('sha256').update(bytes).digest('hex'), commands: {}, environment: {}, cwd: null };
+  if (kind === 'job') {
+    const config = parseHerdrConfig({ app: { binary: '/usr/bin/false', home: f.root }, core: { binary: '/usr/bin/false', config: join(f.root, 'core.toml') }, agentDirectory: f.root, globalRoot: f.root, shellRc: join(f.root, 'rc'), spaces: [], machines: [{ name: machine.name, nodePath: process.execPath, runtime: { directory: f.directory, cwd: null, commands: {} } }] });
+    const output = createHostHerdrPorts({ hc, config, runtimeBytes: bytes, runtimePath: () => f.file });
+    onTestFinished(() => output.dispose());
+    const job = { id: 'job', machine: machine.name, remoteDirectory: join(f.directory, 'job'), localDirectory: join(f.root, 'local') } as JobRecord;
+    const source = Buffer.from('source');
+    await output.outputCollector.prepare({ directory: job.remoteDirectory, cwd: null, argv: ['node'], env: {}, files: [{ path: join(job.remoteDirectory, 'source.cjs'), sha256: createHash('sha256').update(source).digest('hex'), bytes: source }] }, job);
+  } else {
+    const owner = { sessionId: 'private-console', generation: 'generation', cwd: f.root, sessionFile: null, name: null,
+      terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' } } as Owner;
+    expect(await ensureAgentConsole({ owner, on: machine.name, target, source: { kind: 'code', language: 'shell', code: 'true' } }, hc, { HC_TERMINAL_ID: 'owner' })).not.toBeNull();
+  }
+  expect(uploads).toEqual(Array(kind === 'job' ? 3 : 2).fill(0o700));
+  expect(lstatSync(f.directory).mode & 0o777).toBe(0o755);
+});
+
+test.each([['shared', 'matching'], ['automatic', 'different']] as const)('%s installer replaces an exposed inode containing %s bytes', async (installer, existing) => {
+  const f = fixture(); const bytes = Buffer.from('new runtime');
+  const { hc, machine } = localDestination(f);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const runtimePath = installer === 'automatic' ? runtimeInstallPath(f.directory, bytes) : f.file;
   const target = { on: machine.name, nodePath: process.execPath, runtimePath, directory: f.directory, runtimeSha256: sha256, cwd: null, commands: {}, environment: {} };
+  mkdirSync(f.directory, { mode: 0o700 });
+  writeFileSync(runtimePath, existing === 'matching' ? bytes : 'different runtime'); chmodSync(runtimePath, 0o664);
+  const priorFile = openSync(runtimePath, 'r+');
+  onTestFinished(() => closeSync(priorFile));
   const previous = process.umask(0o002);
   onTestFinished(() => { process.umask(previous); });
   try {
     if (installer === 'automatic') await installRemoteRuntime(hc, target, bytes, () => {});
     else await ensureRemoteRuntime(hc, target, bytes, sha256);
   } finally { process.umask(previous); }
+  expect(lstatSync(runtimePath).ino).not.toBe(fstatSync(priorFile).ino);
   expect(lstatSync(runtimePath).mode & 0o777).toBe(0o600);
+  expect(readFileSync(runtimePath)).toEqual(bytes);
   expect(lstatSync(f.directory).mode & 0o777).toBe(0o700);
 });
 
@@ -218,8 +271,8 @@ test('remote exec reports runtime permission warnings without changing command o
     terminal: { coreId: 'core', terminalId: 'owner', address: 'owner', socket: '/fixture/core.sock', sessionNamespace: 'fixture' } } as ExecCtx['owner'];
   const ctx: ExecCtx = { cwd: '/fixture', owner, remote: { execute: async () => ({ stdout: 'payload\n', stderr: '', exitCode: 0,
     outcome: 'exited', timedOut: false, warnings: ['Tightened /home/user/runtime (775 -> 755)'],
-    remote: { jobId: 'job' as never, machine: 'box' as MachineName, address: null } }) } };
-  const result = await runExec({ on: 'box', language: 'javascript', code: '0' }, ctx);
+    remote: { jobId: 'job' as never, machine: 'box.invalid' as MachineName, address: null } }) } };
+  const result = await runExec({ on: 'box.invalid', language: 'javascript', code: '0' }, ctx);
   expect(result.text).toContain('Tightened /home/user/runtime (775 -> 755)');
   expect(result.details.stdout).toBe('payload\n');
 });
@@ -238,14 +291,14 @@ test('setup preview invokes the no-change location check before returning a plan
     preflight: async () => ({ fingerprint: 'fixture', coreIdentity: { coreId: 'core' as CoreId, socket: join(f.root, 'core.sock'), sessionNamespace: 'fixture' }, mods: [], targets: [], retiredTerminals: [], layoutExport: true }),
     stageLook: async () => [], installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
     probeMachineNode: async () => { throw new Error('Unexpected node probe'); },
-    ensureRuntime: async () => [{ machine: 'box' as MachineName, path: f.file, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }],
+    ensureRuntime: async () => [{ machine: 'box.invalid' as MachineName, path: f.file, bytes, sha256: createHash('sha256').update(bytes).digest('hex') }],
     verifyRuntimeLocation: async req => { expect(req.dryRun).toBe(true); const checked = f.check('dry'); if (!checked.ok) throw new Error(checked.message); warnings.push(...checked.warnings ?? []); },
     bootstrapRuntime: async () => { throw new Error('Unexpected bootstrap'); },
     hc: { fileRead: async () => { throw new Error('Unexpected read'); }, fileWrite: async () => { throw new Error('Unexpected write'); } },
     cutover: async () => { throw new Error('Unexpected cutover'); }, verify: async () => ({ failures: [], warnings: [], probes: [] }), rollback: async () => {}, warn: () => {} };
   expect((await setupHerdr(request, parts)).plan).toBeDefined();
   expect(warnings.join('\n')).toContain(f.parent + ' (775 -> 755)');
-  expect(warnings.join('\n')).toContain(f.file + ' (664 -> 644)');
+  expect(warnings.join('\n')).toContain(f.file + ' (664 -> 600)');
   expect(lstatSync(f.parent).mode & 0o777).toBe(0o775);
   expect(lstatSync(f.file).mode & 0o777).toBe(0o664);
   expect(() => lstatSync(f.directory)).toThrow();
@@ -268,11 +321,7 @@ test('direct runtime root installation makes each new directory private under um
 });
 
 
-test('refuses a writable runtime-file parent outside HOME rather than tightening it', () => {
-  const f = fixture(true); chmodSync(f.parent, 0o775);
-  expect(f.check()).toMatchObject({ ok: false, message: expect.stringContaining(f.parent) });
-  expect(lstatSync(f.parent).mode & 0o777).toBe(0o775);
-});
+
 
 
 test('accepts a root-owned sticky writable ancestor, but refuses it without sticky protection', () => {

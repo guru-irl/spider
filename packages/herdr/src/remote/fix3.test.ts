@@ -52,6 +52,7 @@ async function fixture(nodeVersion?: string) {
   const parts: SetupParts = { ...runtimeParts, hc,
     runtimeInventory: async () => ({ unreachable: [], missing: [], ambiguous: [] }),
     verifyRuntimeLocation: async () => {},
+    publishRuntime: async (_request, runtime) => hc.fileWrite(runtime.machine, runtime.path, runtime.bytes),
     preflight: async () => ({ fingerprint: 'runtime-only', coreIdentity: owner.terminal, mods: [], targets: nodeVersion ? [{ machine: on, nodePath: process.execPath, coreStartedAt: 'start' }] : [], retiredTerminals: [], layoutExport: true }),
     stageLook: async () => [], installFiles: async () => [], generateTemplates: async () => [], installResume: async () => [],
     probeMachineNode: async () => nodeVersion ?? process.version,
@@ -62,7 +63,7 @@ async function fixture(nodeVersion?: string) {
   const [runtime] = await runtimeParts.ensureRuntime(request, {} as never);
   await production.dispose();
   const target = { on, cwd: root, directory: runtimeDirectory, commands: config.machines[0].runtime.commands, environment: {}, nodePath: process.execPath, runtimePath: runtime.path, runtimeSha256: sha256(runtime.bytes) };
-  const output = createHostHerdrPorts({ hc, config, runtimeBytes: runtime.bytes, runtimePath: () => runtime.path });
+  const output = createHostHerdrPorts({ hc: withRuntimeLocationProbe(hc), config, runtimeBytes: runtime.bytes, runtimePath: () => runtime.path });
   let count = 0;
   const jobs: JobHandle[] = [];
   let destinationSkew = 0;

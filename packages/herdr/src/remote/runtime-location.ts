@@ -40,7 +40,9 @@ try {
         } finally { fs.closeSync(fd); }
       }
     }
-    if (!created && (st.mode & 0o7777) !== next) {
+    // Routine tightening only removes group and world read/execute bits.
+    const routine = !ownerRepair && !(st.mode & 0o022) && !(next & ~st.mode) && !(st.mode & ~next & 0o7777 & ~0o055);
+    if (!created && (st.mode & 0o7777) !== next && (dry || !routine)) {
       const action = ownerRepair ? (dry ? 'Would restore owner read/write/execute on' : 'Restored owner read/write/execute on') : (dry ? 'Would tighten' : 'Tightened');
       note(name, st.mode, next, action);
     }

@@ -150,8 +150,8 @@ test('dry run reports tightening without changing or creating anything', () => {
   const f = fixture(); chmodSync(f.parent, 0o775); writeFileSync(f.file, 'x'); chmodSync(f.file, 0o664);
   const result = f.check('dry');
   expect(result.ok).toBe(true);
-  expect(result.warnings?.join('\n')).toContain(f.parent + ' (775 -> 755)');
-  expect(result.warnings?.join('\n')).toContain(f.file + ' (664 -> 600)');
+  expect(result.warnings?.join('\n')).toContain('Would tighten ' + f.parent + ' (775 -> 755)');
+  expect(result.warnings?.join('\n')).toContain('Would replace exposed runtime ' + f.file + ' (664 -> 600)');
   expect(lstatSync(f.parent).mode & 0o777).toBe(0o775);
   expect(lstatSync(f.file).mode & 0o777).toBe(0o664);
   expect(() => lstatSync(f.directory)).toThrow();
@@ -241,14 +241,14 @@ test('tightens a 755 console directory without warning', () => {
   expect(lstatSync(console).mode & 0o7777).toBe(0o700);
 });
 
-test('warns and quarantines a writable console directory', () => {
+test.each([['775', 0o775], ['757', 0o757]] as const)('warns and quarantines a writable console directory with mode %s', (modeText, mode) => {
   const f = fixture(); const console = join(f.directory, 'console');
-  mkdirSync(console, { recursive: true }); chmodSync(console, 0o775);
+  mkdirSync(console, { recursive: true }); chmodSync(console, mode);
   writeFileSync(join(console, 'old'), 'retained');
   const result = f.check('private', undefined, undefined, console);
   expect(result.ok).toBe(true);
   expect(result.warnings?.join('\n')).toContain('Quarantined exposed runtime data');
-  expect(result.warnings?.join('\n')).toContain(console + ' (775 -> 700)');
+  expect(result.warnings?.join('\n')).toContain(console + ' (' + modeText + ' -> 700)');
   expect(lstatSync(console).mode & 0o7777).toBe(0o700);
   expect(readdirSync(console)).toEqual([]);
   const quarantine = readdirSync(f.directory).find(name => name.startsWith('.runtime-quarantine-'));
@@ -346,7 +346,7 @@ test('read-only checks report missing owner rights and setup restores them', asy
   const f = fixture(); mkdirSync(f.directory); chmodSync(f.directory, 0o500);
   await expect(probeRuntimeDirectory(f.directory)).rejects.toMatchObject({ message: expect.stringMatching(/owner.*read.*write.*execute/i) });
   expect(isRuntimeRootProbe({ directory: f.directory, mode: 0o500, uid: process.getuid!(), nodePath: process.execPath, nodeVersion: process.version }, f.directory)).toBe(false);
-  expect(f.check('dry').warnings?.join('\n')).toMatch(/owner.*read.*write.*execute/i);
+  expect(f.check('dry').warnings?.join('\n')).toContain('Would restore owner read/write/execute on ' + f.directory + ' (500 -> 700)');
   expect(lstatSync(f.directory).mode & 0o777).toBe(0o500);
   expect(f.check().ok).toBe(true);
   await expect(probeRuntimeDirectory(f.directory)).resolves.toMatchObject({ mode: 0o700 });

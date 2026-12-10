@@ -192,7 +192,7 @@ function timeoutSummary(r: ExecResult, timeout: number | undefined): string {
 }
 
 const shape = (r: ExecResult, ctx: ExecCtx, timeout?: number) => {
-  let text = (r.remoteAbortInfo ? `${r.remoteAbortInfo}\n\n` : "") + r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : "");
+  let text = (r.warnings?.length ? `[warnings]\n${r.warnings.join("\n")}\n\n` : "") + (r.remoteAbortInfo ? `${r.remoteAbortInfo}\n\n` : "") + r.stdout + (r.stderr ? "\n[stderr]\n" + r.stderr : "");
 
   // Structured discriminator (see executor.ts's ExecOutcome). Fall back to a
   // conservative derivation for any hypothetical caller/result that predates
@@ -374,7 +374,7 @@ export async function runBatch(args: any, ctx: ExecCtx): Promise<{ text: string;
       // its header so the model can attribute a failure to the command that produced
       // it. Never synthesize a numeric code for signal/spawn/unknown outcomes.
       const header = `── [${i + 1}] ${cmd.language} · ${batchStatus(res)} ──`;
-      const output = foregroundTimedOut(res) ? shape(res, ctx, cmd.timeout) : res.stdout + (res.stderr ? "\n[stderr]\n" + res.stderr : "");
+      const output = foregroundTimedOut(res) ? shape(res, ctx, cmd.timeout) : (res.warnings?.length ? `[warnings]\n${res.warnings.join("\n")}\n\n` : "") + res.stdout + (res.stderr ? "\n[stderr]\n" + res.stderr : "");
       if (foregroundTimedOut(res)) timeoutNotices.push({ index: i, text: `${header}\n${timeoutSummary(res, cmd.timeout)}` });
       parts.push(`${header}\n${output}`);
       // A-H2: an abort mid-batch must stop the WHOLE batch, not just the currently running

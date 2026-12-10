@@ -111,12 +111,27 @@ export async function probeRuntimeDirectory(directory: string): Promise<RuntimeD
   const stat = await lstat(directory);
   if (!stat.isDirectory()) throw new RemoteRuntimeError('runtime-root-invalid', 'Runtime root must be a real directory, not a symlink');
   if (!process.getuid || stat.uid !== process.getuid()) throw new RemoteRuntimeError('runtime-root-owner', 'Runtime root must belong to the destination user');
-  if ((stat.mode & 0o777) !== 0o700) throw new RemoteRuntimeError('runtime-root-unprivate', 'Runtime root must have mode 0700');
+  if (stat.mode & 0o022) throw new RemoteRuntimeError('runtime-root-unprivate', 'Runtime root must not be group or world writable');
   return { directory, uid: stat.uid, mode: stat.mode & 0o777, nodeVersion: process.version, nodePath: process.execPath };
 }
 export async function installRuntimeDirectory(directory: string): Promise<RuntimeDirectoryProbe> {
   if (!isAbsolute(directory)) throw new RemoteRuntimeError('runtime-root-invalid', 'Runtime root must be absolute');
-  await mkdir(directory, { recursive: true, mode: 0o700 }); return probeRuntimeDirectory(directory);
+  const firstCreated = await mkdir(directory, { recursive: true, mode: 0o700 });
+  if (firstCreated) {
+    let current = firstCreated;
+    for (const part of ['', ...relative(firstCreated, directory).split(sep).filter(Boolean)]) {
+      if (part) current = join(current, part);
+      const st = await lstat(current);
+      if (!st.isDirectory() || !process.getuid || st.uid !== process.getuid()) throw new RemoteRuntimeError('runtime-root-invalid', 'Created runtime directory changed ownership or type');
+      const file = await open(current, fileFlags.O_RDONLY | (fileFlags.O_NOFOLLOW ?? 0));
+      try {
+        const actual = await file.stat();
+        if (actual.uid !== st.uid || actual.dev !== st.dev || actual.ino !== st.ino) throw new RemoteRuntimeError('runtime-root-invalid', 'Created runtime directory changed during installation');
+        await file.chmod(0o700);
+      } finally { await file.close(); }
+    }
+  }
+  return probeRuntimeDirectory(directory);
 }
 export async function verifyProgramMarker(directory: string, nonce: string): Promise<void> {
   const marker = await readBoundedFile(join(directory, '.spider-program'), 128);

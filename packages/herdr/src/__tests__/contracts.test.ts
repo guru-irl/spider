@@ -97,6 +97,7 @@ declare namespace Fixed {
   export interface JobExitEvidence { native: TerminalFinish; receipt: TerminalFinish }
   export interface JobFinish extends TerminalFinish { evidenceConflict?: boolean; exitEvidence?: JobExitEvidence }
   export interface RemoteResult {
+    warnings?: string[];
     evidenceConflict?: boolean;
     exitEvidence?: JobExitEvidence;
     stdout: string;

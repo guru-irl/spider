@@ -54,7 +54,7 @@ test('the production bootstrap accepts runtime probes from supported remote Node
 
 test('the production doctor factory diagnoses an unprivate runtime root with a setup repair', async () => {
   await withBootstrap(process.version, async (request, production) => {
-    await chmod(request.config.machines[0].runtime.directory, 0o755);
+    await chmod(request.config.machines[0].runtime.directory, 0o775);
     const report = await doctorHerdr(request, await production.doctorParts(request));
     expect(report.failures).toContainEqual(expect.objectContaining({ item: 'runtime-root', repair: expect.stringMatching(/rerun.*setup/i) }));
   });
@@ -72,20 +72,26 @@ test('unchanged production runtime setup recreates a deleted root and passes the
   });
 }, 30000);
 
-test.each(['permissive', 'symlink', 'foreign-owner'])('unchanged production runtime setup refuses a %s root instead of trusting its cached bootstrap', async state => {
+test('unchanged setup tightens a writable owned runtime root', async () => {
   await withBootstrap(process.version, async (request, _production, parts) => {
     const directory = request.config.machines[0].runtime.directory;
-    if (state === 'permissive') await chmod(directory, 0o755);
-    else if (state === 'symlink') {
+    await chmod(directory, 0o775);
+    await setupHerdr(request, parts);
+    expect((await stat(directory)).mode & 0o777).toBe(0o755);
+  });
+}, 30000);
+
+test.each(['symlink', 'foreign-owner'])('unchanged production runtime setup refuses a %s root instead of trusting its cached bootstrap', async state => {
+  await withBootstrap(process.version, async (request, _production, parts) => {
+    const directory = request.config.machines[0].runtime.directory;
+    if (state === 'symlink') {
       const target = join(directory, '..', 'alias-target'); await mkdir(target, { mode: 0o700 });
       await rm(directory, { recursive: true }); await symlink(target, directory);
     } else {
       const preload = join(request.packageRoot, 'node-version.mjs');
       await writeFile(preload, "const uid=process.getuid();process.getuid=()=>uid+1;\n");
     }
-    const expected = state === 'permissive'
-      ? { code: 'runtime-bootstrap-failed', message: expect.stringMatching(/rerun setup/i) }
-      : { code: 'unsafe-runtime-path', message: expect.stringContaining('Unsafe runtime directory') };
+    const expected = { code: 'unsafe-runtime-path', message: expect.stringContaining('Unsafe runtime directory') };
     await expect(setupHerdr(request, parts)).rejects.toMatchObject(expected);
   });
 }, 30000);

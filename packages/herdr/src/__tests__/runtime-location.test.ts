@@ -27,7 +27,7 @@ function fixture(outsideHome = false) {
   const home = join(root, 'home'); mkdirSync(home, { mode: 0o700 });
   const parent = join(outsideHome ? root : home, 'runtime'), directory = join(parent, 'programs'), file = join(parent, 'runtime.mjs');
   mkdirSync(parent, { mode: 0o700 });
-  const check = (create: boolean | 'dry' = true, foreignOwner?: string, ownerUid = process.getuid!() + 1) => {
+  const check = (create: boolean | 'dry' | 'private' = true, foreignOwner?: string, ownerUid = process.getuid!() + 1, checkedFile = file) => {
     let output = '';
     runInNewContext(RUNTIME_LOCATION_CHECK, {
       require: (name: string) => name === 'node:fs' && foreignOwner ? {
@@ -39,7 +39,7 @@ function fixture(outsideHome = false) {
         },
       } : require(name),
       process: { env: { HOME: home }, getuid: process.getuid,
-        argv: [process.execPath, file, directory, create === 'dry' ? 'dry' : create ? 'create' : 'check'],
+        argv: [process.execPath, checkedFile, directory, create === 'dry' || create === 'private' ? create : create ? 'create' : 'check'],
         stdout: { write: (text: string) => { output += text; } } },
     });
     return JSON.parse(output) as { ok: boolean; message?: string; warnings?: string[] };
@@ -231,6 +231,47 @@ test.each(['job', 'console'] as const)('creates a private %s directory before it
   }
   expect(uploads).toEqual(Array(kind === 'job' ? 3 : 2).fill(0o700));
   expect(lstatSync(f.directory).mode & 0o777).toBe(0o755);
+});
+
+test('tightens a 755 console directory without warning', () => {
+  const f = fixture(); const console = join(f.directory, 'console');
+  mkdirSync(console, { recursive: true }); chmodSync(console, 0o755);
+  const result = f.check('private', undefined, undefined, console);
+  expect(result).toMatchObject({ ok: true, warnings: [] });
+  expect(lstatSync(console).mode & 0o7777).toBe(0o700);
+});
+
+test('warns and quarantines a writable console directory', () => {
+  const f = fixture(); const console = join(f.directory, 'console');
+  mkdirSync(console, { recursive: true }); chmodSync(console, 0o775);
+  writeFileSync(join(console, 'old'), 'retained');
+  const result = f.check('private', undefined, undefined, console);
+  expect(result.ok).toBe(true);
+  expect(result.warnings?.join('\n')).toContain('Quarantined exposed runtime data');
+  expect(result.warnings?.join('\n')).toContain(console + ' (775 -> 700)');
+  expect(lstatSync(console).mode & 0o7777).toBe(0o700);
+  expect(readdirSync(console)).toEqual([]);
+  const quarantine = readdirSync(f.directory).find(name => name.startsWith('.runtime-quarantine-'));
+  expect(quarantine).toBeDefined();
+  expect(readFileSync(join(f.directory, quarantine!, 'console', 'old'), 'utf8')).toBe('retained');
+});
+
+test('warns when tightening a private directory restores owner permissions', () => {
+  const f = fixture(); const console = join(f.directory, 'console');
+  mkdirSync(console, { recursive: true }); chmodSync(console, 0o555);
+  const result = f.check('private', undefined, undefined, console);
+  expect(result.ok).toBe(true);
+  expect(result.warnings?.join('\n')).toContain(console + ' (555 -> 700)');
+  expect(lstatSync(console).mode & 0o7777).toBe(0o700);
+});
+
+test('warns when tightening removes special permission bits', () => {
+  const f = fixture(); const console = join(f.directory, 'console');
+  mkdirSync(console, { recursive: true }); chmodSync(console, 0o1755);
+  const result = f.check('private', undefined, undefined, console);
+  expect(result.ok).toBe(true);
+  expect(result.warnings?.join('\n')).toContain(console + ' (1755 -> 700)');
+  expect(lstatSync(console).mode & 0o7777).toBe(0o700);
 });
 
 test('quarantines writable retained data instead of reusing a directory containing a symlink', async () => {

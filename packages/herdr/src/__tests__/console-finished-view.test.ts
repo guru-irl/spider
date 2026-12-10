@@ -74,8 +74,8 @@ test.each([
   { name: 'while a payload is active', isConsoleIdle: async () => false },
 ])('replaces a finished current-runtime view $name', async ({ isConsoleIdle }) => {
   const f = fixture(), first = (await f.open())!;
-  await ensureAgentConsole({ ...f.request, job: job('job-one') }, f.hc, f.env);
-  await ensureAgentConsole({ ...f.request, job: job('job-two') }, f.hc, f.env);
+  await ensureAgentConsole({ ...f.request, job: job('job-one') }, withRuntimeLocationProbe(f.hc), f.env);
+  await ensureAgentConsole({ ...f.request, job: job('job-two') }, withRuntimeLocationProbe(f.hc), f.env);
   f.finish(first.address); const before = f.operations.length;
   const second = (await f.open({ isConsoleIdle }, '/fixture/new-display-lease.json'))!;
 

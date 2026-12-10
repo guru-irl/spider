@@ -18,7 +18,7 @@ it('an index published before the receipt keeps a silent background command inco
   });
   const ports = createHostHerdrPorts({ hc, config, runtimeBytes: Buffer.alloc(0), runtimePath: () => join(h.root, 'runtime.mjs') });
   try {
-    const directory = join(h.root, 'remote.invalid/program');
+    const directory = join(h.root, 'programs/program');
     const job: JobRecord = { version: 1, id: 'job-one' as never, owner: h.owner!, machine: 'remote.invalid' as never, kind: 'exec', phase: { kind: 'preparing' }, viewer: null, localDirectory: join(h.root, 'logs/job-one'), remoteDirectory: directory, detached: false, noticeMode: 'tool', notice: 'pending' };
     const program: PreparedProgram = { directory, argv: [process.execPath, '-e', 'setInterval(()=>{},1000)'], files: [], cwd: null, env: {} };
     const launch = await ports.outputCollector.prepare(program, job);

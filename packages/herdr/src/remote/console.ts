@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { assertRemoteRuntimeLocation } from './runtime-location.js';
+import { assertRemoteRuntimeLocation, ensureRemotePrivateDirectory } from './runtime-location.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { mkdir, lstat, realpath } from 'node:fs/promises';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { HERDR_KINDS, HERDR_LABELS, type ConsoleId, type CoreId, type Disposable, type HcClient, type JobHandle, type JobPort, type MachineName, type Owner, type PreparedProgram, type RemoteSource, type RunId, type RuntimeTarget, type TerminalHandle, type TerminalAddress, type TerminalSummary } from '../contracts.js';
-import { atomicRuntimeFile, readBoundedFile, encodeRuntimePublication, parseRuntimePublication, type ConsoleCommand } from './runtime.js';
+import { atomicRuntimeFile, readBoundedFile, encodeRuntimePublication, parseRuntimePublication, probeRuntimeDirectory, type ConsoleCommand } from './runtime.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HerdrError } from '../client/parse.js';
 import type { HcLiveTerminalLookup } from '../client/hc.js';
@@ -64,9 +64,10 @@ export async function readRetainedAgentConsole(request: AgentConsoleLaunch, hc: 
   if (record.consoleKey !== key || record.consoleId !== consoleId) throw new HerdrError('console-identity-collision', 'Console source identity differs');
   return { directory, consoleId, machineKey: request.on, name: typeof record.title === 'string' ? paneText(record.title) : null, runId: owner.runId ?? null };
 }
-async function retainedStore(request: AgentConsoleLaunch, hc: HcClient, env: Readonly<NodeJS.ProcessEnv>, owner: AgentConsoleOwner, key: string): Promise<AgentConsoleStore> {
+async function retainedStore(request: AgentConsoleLaunch, hc: HcClient, env: Readonly<NodeJS.ProcessEnv>, owner: AgentConsoleOwner, key: string, allowLocal = false): Promise<AgentConsoleStore> {
   const consoleId = consoleIdAtSource(key, owner, request.on);
   const directory = join(request.target.directory, '.consoles', createHash('sha256').update(key).digest('hex').slice(0, 32));
+  await ensureRemotePrivateDirectory(hc, { ...request.target, on: request.on }, directory, allowLocal);
   let previous: Record<string, unknown> | null = null;
   try { previous = parseRuntimePublication(await hc.fileRead(request.on, join(directory, 'console.json'))); }
   catch (error) { if (!missing(error)) throw error; }
@@ -239,8 +240,9 @@ export async function openSourceAgentConsoleView(request: AgentConsoleLaunch & {
   const identity = await hc.identity();
   if (identity.coreId !== expectedCoreId) throw new HerdrError('console-core-mismatch', 'Console source core changed');
   const root = resolve(request.target.directory);
-  if (!isAbsolute(request.target.directory) || await realpath(root) !== root || process.platform !== 'win32' && ((await lstat(root)).mode & 0o077))
-    throw new HerdrError('console-store-invalid', 'Console runtime root must be private and real');
+  if (!isAbsolute(request.target.directory) || await realpath(root) !== root)
+    throw new HerdrError('console-store-invalid', 'Console runtime root must be a canonical directory');
+  await probeRuntimeDirectory(root);
   const sourcePath = async (on: MachineName, file: string): Promise<string> => {
     if (on !== request.on) throw new HerdrError('console-core-mismatch', 'Console file route changed');
     const path = resolve(file), rel = relative(root, path);
@@ -271,11 +273,11 @@ export async function openAgentConsoleView(request: AgentConsoleLaunch & { displ
   if (!request.displayLeaseFile.startsWith('/') && !/^[A-Za-z]:[\\\\/]/.test(request.displayLeaseFile) || request.displayLeaseFile.includes('\0')) throw new HerdrError('console-lease-invalid', 'Console display lease must be absolute');
   const key = consoleKey(owner, request.on);
   return serialize(key, async () => {
-    const store = await retainedStore({ ...request, job: undefined }, hc, env, owner, key);
-    const candidates = (await snapshot(hc)).filter(terminal => ownsConsole(terminal, owner, request.on));
-    if (candidates.length > 1) throw new HerdrError('console-identity-collision', 'Multiple source console views');
     const machine = (await hc.machines()).find(machine => machine.state === 'connected' && (machine.name === request.on || machine.aliases.includes(request.on)));
     if (!machine) throw new HerdrError('machine-unavailable', 'Console execution machine is unavailable');
+    const store = await retainedStore({ ...request, job: undefined }, hc, env, owner, key, allowLocal);
+    const candidates = (await snapshot(hc)).filter(terminal => ownsConsole(terminal, owner, request.on));
+    if (candidates.length > 1) throw new HerdrError('console-identity-collision', 'Multiple source console views');
     const assertConsoleIdentity = (terminal: TerminalSummary) => {
       const labels = terminal.labels;
       if (!ownsConsole(terminal, owner, request.on) || labels['spider.console-id'] !== store.consoleId || labels['spider.console-key'] !== key

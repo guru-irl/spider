@@ -1,4 +1,4 @@
-import { assertRemoteRuntimeLocation, remoteRuntimeProbe } from '@spider/herdr/remote/runtime-location';
+import { assertRemoteRuntimeLocation, ensureRemotePrivateDirectory, publishRemoteRuntime, remoteRuntimeProbe } from '@spider/herdr/remote/runtime-location';
 import { localMachineLabel } from '../../../herdr/src/machine-label.js';
 import { planPaneEndpointInstallation, stagePaneEndpointInstallation, probeLocalPaneEndpoint } from './pane-installation.js';
 import { assertSetupNotUndoing } from '../../../herdr/src/setup/checkpoint.js';
@@ -49,7 +49,7 @@ import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCom
 import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
 import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
-import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation } from '@spider/herdr/setup/installer';
+import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation, type ProbeTarget } from '@spider/herdr/setup/installer';
 import { planToastFiles } from '@spider/herdr/setup/toast';
 import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
@@ -70,7 +70,7 @@ import { readLaunchHandoff, removeLaunchHandoff } from '@spider/herdr/sessions/l
 import { canonicalSessionFile, createTerminalRegistry, readPrivateJson, recordedExtensionArguments, withProcessLock } from '@spider/herdr/sessions/registry';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import { fixtureProcessDomain } from './fixture-process-domain.js';
-import { collectRemoteChunks, createFileLogSink, type LogSink, type RemoteLogLocation, type CollectedLogs } from '@spider/herdr/remote/transfer';
+import { collectRemoteChunks, createFileLogSink, ensureRemoteRuntime, type LogSink, type RemoteLogLocation, type CollectedLogs } from '@spider/herdr/remote/transfer';
 import { sha256, type RuntimeRequest } from '@spider/herdr/remote/runtime';
 import { checkRemoteNodeVersion, isRuntimeRootProbe } from '@spider/herdr/remote/node-version';
 import type { JobMonitorOptions } from '@spider/herdr/jobs/monitor';
@@ -165,17 +165,7 @@ async function legacyCancellation(job: JobRecord): Promise<'pending' | 'sent' | 
 export async function installRemoteRuntime(hc: HcClient, target: RuntimeTarget, bytes: Buffer, warn: (message: string) => void = message => process.stderr.write(message + '\n')): Promise<void> {
   if (sha256(bytes) !== target.runtimeSha256 || runtimeInstallPath(target.directory, bytes) !== target.runtimePath)
     throw new HerdrError('runtime-install-invalid', 'Runtime artifact does not match the selected destination');
-  await assertRemoteRuntimeLocation(hc, target, false, true, { warn });
-  let existing: Buffer | null;
-  try { existing = await hc.fileRead(target.on, target.runtimePath); }
-  catch (error) { if (!missingTransportFile(error)) throw error; existing = null; }
-  if (!existing || sha256(existing) !== target.runtimeSha256) {
-    if (existing) warn(`Replacing corrupt runtime on ${target.on}: ${target.runtimePath}`);
-    await hc.fileWrite(target.on, target.runtimePath, bytes);
-    await assertRemoteRuntimeLocation(hc, target, false, false, { installedFile: true, warn });
-    if (sha256(await hc.fileRead(target.on, target.runtimePath)) !== target.runtimeSha256)
-      throw new HerdrError('runtime-install-digest-mismatch', 'Installed runtime digest does not match');
-  }
+  await ensureRemoteRuntime(hc, target, bytes, target.runtimeSha256, warn);
   for (const operation of ['--install', '--probe']) {
     const output = await remoteRuntimeProbe(hc, target, [target.nodePath, target.runtimePath, operation, target.directory]);
     const result: unknown = JSON.parse(output);
@@ -223,6 +213,8 @@ export function createHostHerdrPorts(options: HostPortOptions): HostHerdrPorts {
   return {
     outputCollector: {
       async prepare(program, job) {
+        const { machine } = await resolveMachine(options.hc, options.config.machines, job.machine);
+        await ensureRemotePrivateDirectory(options.hc, { on: job.machine, nodePath: machine.nodePath ?? 'node', directory: machine.runtime.directory }, job.remoteDirectory);
         await mkdir(job.localDirectory, { recursive: true });
         for (const file of program.files) await options.hc.fileWrite(job.machine, file.path, file.bytes);
         const nonce = randomBytes(16).toString('hex');
@@ -231,7 +223,6 @@ export function createHostHerdrPorts(options: HostPortOptions): HostHerdrPorts {
         await options.hc.fileWrite(job.machine, requestPath, bytes);
         await options.hc.fileWrite(job.machine, requestPath + '.sha256', Buffer.from(sha256(bytes)));
         await get(job);
-        const { machine } = await resolveMachine(options.hc, options.config.machines, job.machine);
         return { nonce, program: { ...program, argv: [machine.nodePath ?? 'node', options.runtimePath(job.machine), requestPath] } };
       },
       async collect(job) {
@@ -879,6 +870,19 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     return filesFor(files.map(file => ({ path: file.path, bytes: Buffer.from(file.content) })), context);
   };
   type FallbackLook = { selection: Awaited<ReturnType<typeof releaseLook>>; files: readonly InstallFile[]; skipped: ReadonlySet<string> };
+  const inspectRuntimeRoot = async (request: SetupRequest, target: ProbeTarget, launch: HcRunRequest): Promise<string> => {
+    const machine = request.config.machines.find(value => value.name === target.machine);
+    if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
+    const bytes = await readFile(join(packageRoot, 'dist/herdr/remote-runtime.mjs'));
+    const runtimePath = runtimeInstallPath(machine.runtime.directory, bytes);
+    if (launch.argv[1] !== runtimePath) throw new HerdrError('runtime-digest-mismatch', 'Selected runtime does not match this package');
+    const hc = client(request);
+    const { warnings, root } = await assertRemoteRuntimeLocation(hc, { on: machine.name, nodePath: target.nodePath, runtimePath, directory: machine.runtime.directory }, false, false, { dryRun: true, warn: () => {} });
+    if (warnings.length) throw new HerdrError('unsafe-runtime-path', warnings.join('; '));
+    if (!root) throw new HerdrError('unsafe-runtime-path', 'Runtime root is missing');
+    if (!(await hc.fileRead(machine.name, runtimePath)).equals(bytes)) throw new HerdrError('runtime-digest-mismatch', 'Installed runtime does not match this package');
+    return JSON.stringify(root);
+  };
   const doctorParts = async (request: SetupRequest, fallback?: FallbackLook): Promise<DoctorParts> => {
     const inspectFeeds = createDoctorFeedInspection(join(request.config.globalRoot, 'herdr'), request.config.core.binary, env, () => client(request).identity());
     return { globalRoot, targets: () => targets(request), runtimeInventory,
@@ -922,12 +926,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       return launches.length ? launches : null;
     } finally { stream.dispose(); await hc.dispose(); }
   }, probeMachineNode: (_target, launch) => probe(request, launch),
-    probeRuntimeRoot: async (target, launch) => {
-      const machine = request.config.machines.find(value => value.name === target.machine);
-      if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
-      await assertRemoteRuntimeLocation(client(request), { on: machine.name, nodePath: target.nodePath, runtimePath: launch.argv[1], directory: machine.runtime.directory }, false, false, { dryRun: true, warn: () => {} });
-      return probe(request, launch);
-    },
+    probeRuntimeRoot: (target, launch) => inspectRuntimeRoot(request, target, launch),
     inspect: async (item, _request, runtimeAvailability) => {
       const failure = (code: string, message: string, repair = 'Run setup from a plain shell with the selected configuration.') => ({ failures: [{ item, code, message, repair }] });
       if (item === 'pane-core') {
@@ -1447,13 +1446,20 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         stagePaneEndpoint: request => request.config.paneSource === false ? Promise.resolve([]) : stagePaneEndpointInstallation(request.config.globalRoot, packageRoot),
         runtimeInventory,
         ensureRuntime: async request => {
+          if (!request.config.machines.length) return [];
           const bytes = await readFile(join(packageRoot, 'dist/herdr/remote-runtime.mjs')), hash = sha256(bytes);
           return request.config.machines.map(machine => ({ machine: machine.name, path: runtimeInstallPath(machine.runtime.directory, bytes), bytes, sha256: hash }));
         },
-        verifyRuntimeLocation: async (request, runtime, installedFile = false) => {
+        verifyRuntimeLocation: async (request, runtime) => {
           const machine = request.config.machines.find(value => value.name === runtime.machine);
           if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
-          await assertRemoteRuntimeLocation(client(request), { on: runtime.machine, nodePath: machine.nodePath ?? 'node', runtimePath: runtime.path, directory: machine.runtime.directory }, false, true, { dryRun: request.dryRun, installedFile, warn: message => process.stderr.write(`${runtime.machine}: ${message}\n`) });
+          const check = await assertRemoteRuntimeLocation(client(request), { on: runtime.machine, nodePath: machine.nodePath ?? 'node', runtimePath: runtime.path, directory: machine.runtime.directory }, false, true, { dryRun: request.dryRun, allowExposed: true, warn: message => process.stderr.write(`${runtime.machine}: ${message}\n`) });
+          return { exposed: check.exposed };
+        },
+        publishRuntime: async (request, runtime) => {
+          const machine = request.config.machines.find(value => value.name === runtime.machine);
+          if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
+          await publishRemoteRuntime(client(request), { on: runtime.machine, nodePath: machine.nodePath ?? 'node', runtimePath: runtime.path, directory: machine.runtime.directory }, runtime.bytes, runtime.sha256);
         },
         runtimeRootsHealthy: async (request, runtimes) => {
           for (const runtime of runtimes) {
@@ -1506,14 +1512,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           if (!result) throw new HerdrError('cutover-reconciliation-required', 'No confirmed session owners remain');
           return { terminals: result.tabs.map(tab => tab.terminal), identities: Object.fromEntries(result.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: result.placements, ...(result.stopped ? { stopped: result.stopped } : {}) };
         },
-        verify: async (request, deferredRuntimes) => doctorHerdr(request, { ...await doctorParts(request, fallbackLook), probeRuntimeRoot: async (target, launch) => {
-          const cached = rootProbes.get(rootKey(launch));
-          if (cached !== undefined) return cached;
-          const machine = request.config.machines.find(value => value.name === target.machine);
-          if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
-          await assertRemoteRuntimeLocation(client(request), { on: machine.name, nodePath: target.nodePath, runtimePath: launch.argv[1], directory: machine.runtime.directory });
-          return probe(request, launch);
-        }, cachedNodeObservations: async () => (await readJournal(request.journalRoot)).probes }, deferredRuntimes),
+        verify: async (request, deferredRuntimes) => doctorHerdr(request, { ...await doctorParts(request, fallbackLook), cachedNodeObservations: async () => (await readJournal(request.journalRoot)).probes }, deferredRuntimes),
         rollback: async (result, options) => {
           const spaces = getSpaces();
           const snapshot = await spaces.layoutSnapshot();

@@ -216,7 +216,8 @@ export interface SetupParts {
   stagePaneEndpoint?(request: SetupRequest): Promise<readonly string[]>;
   runtimeInventory?(request: SetupRequest): Promise<RuntimeInventory>;
   ensureRuntime(request: SetupRequest, context: SetupContext): Promise<readonly RuntimeFile[]>;
-  verifyRuntimeLocation(request: SetupRequest, runtime: RuntimeFile, installedFile?: boolean): Promise<void>;
+  verifyRuntimeLocation(request: SetupRequest, runtime: RuntimeFile): Promise<{ exposed: boolean } | void>;
+  publishRuntime?(request: SetupRequest, runtime: RuntimeFile): Promise<void>;
   bootstrapRuntime(request: SetupRequest, context: SetupContext, runtimes: readonly RuntimeFile[]): Promise<void>;
   runtimeRootsHealthy?(request: SetupRequest, runtimes: readonly RuntimeFile[]): Promise<boolean>;
   runtimeRootProbes?(request: SetupRequest, runtimes: readonly RuntimeFile[]): readonly RuntimeRootObservation[];
@@ -612,8 +613,8 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       if (!isAbsolute(runtime.path) || digest(runtime.bytes) !== runtime.sha256)
         throw new HerdrError('runtime-digest-mismatch', 'Runtime source digest or absolute path differs');
       await onMachine(runtime.machine, async () => {
-        await parts.verifyRuntimeLocation(request, runtime);
-        const bytes = await readRuntime(parts, runtime);
+        const exposed = (await parts.verifyRuntimeLocation(request, runtime))?.exposed === true;
+        const bytes = exposed ? null : await readRuntime(parts, runtime);
         const before = bytes === null ? null : digest(bytes);
         if (before !== null && before !== runtime.sha256) parts.warn(`Replacing corrupt runtime on ${runtime.machine}: ${runtime.path}`);
         runtimePlans.push({ runtime, before });
@@ -735,15 +736,16 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       for (const file of retired) journal.entries.find(entry => entry.path === file.path)!.after = null;
       if (retired.length) await saveSetupJournal();
       for (const { runtime, before } of runtimePlans) await onMachine(runtime.machine, async () => {
-        await parts.verifyRuntimeLocation(request, runtime);
-        const installed = await readRuntime(parts, runtime);
+        const exposed = (await parts.verifyRuntimeLocation(request, runtime))?.exposed === true;
+        const installed = exposed ? null : await readRuntime(parts, runtime);
         const current = installed === null ? null : digest(installed);
-        if (current === runtime.sha256) return;
-        if (current !== before)
+        if (current === runtime.sha256 && !exposed) return;
+        if (current !== before && !exposed)
           throw new HerdrError('runtime-digest-mismatch', `Runtime changed after preflight on ${runtime.machine}`);
         if (checkpoint) await recordRemoteWrite(request.journalRoot, checkpoint, runtime.machine, runtime.path);
-        await parts.hc.fileWrite(runtime.machine, runtime.path, runtime.bytes);
-        await parts.verifyRuntimeLocation(request, runtime, true);
+        if (parts.publishRuntime) await parts.publishRuntime(request, runtime);
+        else if (!exposed) await parts.hc.fileWrite(runtime.machine, runtime.path, runtime.bytes);
+        else throw new HerdrError('unsafe-runtime-path', `No atomic publisher can replace the exposed runtime on ${runtime.machine}`);
         if (digest(await parts.hc.fileRead(runtime.machine, runtime.path)) !== runtime.sha256)
           throw new HerdrError('runtime-digest-mismatch', `Runtime verification failed on ${runtime.machine}`);
       });

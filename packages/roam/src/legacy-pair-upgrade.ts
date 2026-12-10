@@ -445,10 +445,18 @@ class MarkerObservation {
   routeLedger(parent: string, mailbox?: MailboxSnapshot): void {
     try {
       if (!isAbsolute(parent) || resolve(parent) !== parent) throw new Error("Unsafe route root");
+      const ledger = join(parent, "intercom-routes");
+      if (!statIfPresent(ledger)) {
+        // There is no ledger to read. Pin the path to prove absence without checking its parent mode.
+        this.stat(parent, "route-root", "ancestor");
+        verifyMissingLegacyDirectory(ledger);
+        if (!mailbox?.verdictOnly) this.record("intercom-routes", "absent");
+        return;
+      }
       const before = this.directory(parent, "route-root", false, "ancestor");
       if (!before) return;
       withPinnedLegacyDirectory(parent, before, () => this.withStableEvidence(() => {
-        this.scan(join(parent, "intercom-routes"), "intercom-routes", false, false, 0, false, mailbox);
+        this.scan(ledger, "intercom-routes", false, false, 0, false, mailbox);
       }));
     } catch { this.unknown.add("legacy intercom route ledger unavailable"); }
   }

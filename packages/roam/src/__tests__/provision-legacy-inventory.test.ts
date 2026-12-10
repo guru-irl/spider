@@ -703,6 +703,23 @@ function seedInventoryStore(f: ReturnType<typeof fixture>, relative: string, sco
   return file;
 }
 
+it.each([
+  { scenario: "accepts an absent ledger under a group-writable parent", mode: 0o775, present: false, expected: readyPair },
+  { scenario: "accepts an absent ledger under a world-writable parent", mode: 0o777, present: false, expected: readyPair },
+  { scenario: "holds on a present ledger under a group-writable parent", mode: 0o775, present: true, expected: artifactProofHold },
+])("$scenario", ({ mode, present, expected }) => {
+  const f = fixture(), catalog = seedInventoryStore(f, "spider/spider.db", "global");
+  const parent = join(f.home, "workspace", ".spider");
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  chmodSync(parent, mode);
+  if (present) f.write("workspace/.spider/intercom-routes/route", "old route");
+  withWalHolder(catalog, db => {
+    db.prepare("INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)")
+      .run("repo", "workspace", dirname(parent));
+    expect(f.inspectInProcess()).toEqual(expected);
+  });
+});
+
 function inventoryStoreFixture(storage: "native" | "private" = "native") {
   const f = fixture(), catalog = seedInventoryStore(f, "spider/spider.db", "global");
   const store = seedInventoryStore(f, storage === "native" ? "linked/repo.db" :

@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { paths } from '@spider/db-core';
 import { expect, test } from 'vitest';
 import { CONSOLE_BINDING_WRITER, PANE_LEASE_WRITER } from '../herdr/pane-lease.js';
+import { openPaneConsole, type PaneViewPorts } from '../herdr/pane-views.js';
+import type { ConsoleId, Owner, TerminalAddress } from '../../../herdr/src/contracts.js';
 test('console binding publication stays within a private runtime root', async () => {
   const base = join(paths.scratch('worktree', process.cwd()), 'pane-lease-tests'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'r-'));
   try {
@@ -25,7 +27,7 @@ test('console binding publication stays within a private runtime root', async ()
     expect(run(file, 'third').status).toBe(0); expect(await readFile(outside, 'utf8')).toBe('untouched'); expect(await readFile(file, 'utf8')).toBe('third');
     await expectUnsafe(outside); await expectUnsafe(`${directory}/../${'a'.repeat(32)}/view-lease.json`);
     await expectUnsafe(file, 'x'.repeat(4097));
-    await chmod(root, 0o755); await expectUnsafe(file); await chmod(root, 0o700);
+    await chmod(root, 0o775); await expectUnsafe(file); await chmod(root, 0o700);
     await rm(directory, { recursive: true }); await symlink(root, directory); await expectUnsafe(file);
     await rm(directory); await mkdir(directory);
     const consoles = join(root, '.consoles'), realConsoles = join(root, 'real-consoles');
@@ -33,6 +35,52 @@ test('console binding publication stays within a private runtime root', async ()
     await expectUnsafe(file);
     await rm(consoles); await rename(realConsoles, consoles);
     await mkdir(file); await expectUnsafe(file);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+test.each(['lease', 'binding'] as const)('%s writer accepts a 0755 root but refuses unsafe root modes', async writer => {
+  const base = join(paths.scratch('worktree', process.cwd()), 'pane-lease-tests'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'r-'));
+  try {
+    const directory = join(root, '.consoles', 'a'.repeat(32)); await mkdir(directory, { recursive: true, mode: 0o700 });
+    const file = join(directory, 'view-lease.json');
+    const run = () => writer === 'lease'
+      ? spawnSync(process.execPath, ['-e', PANE_LEASE_WRITER, root, 'lease-1'], { input: JSON.stringify({ version: 1, leaseId: 'lease-1', expiresAt: 123 }), encoding: 'utf8' })
+      : spawnSync(process.execPath, ['-e', CONSOLE_BINDING_WRITER, root, file], { input: 'binding', encoding: 'utf8' });
+    await chmod(root, 0o755); expect(run().status).toBe(0);
+    for (const mode of [0o775, 0o757, 0o555]) { await chmod(root, mode); expect(run().status).toBe(1); }
+    await chmod(root, 0o700);
+    if (writer === 'lease') {
+      expect((await stat(join(root, '.view-leases'))).mode & 0o777).toBe(0o700);
+      expect((await stat(join(root, '.view-leases/lease-1.json'))).mode & 0o777).toBe(0o600);
+    } else expect((await stat(file)).mode & 0o777).toBe(0o600);
+  } finally { await chmod(root, 0o700); await rm(root, { recursive: true, force: true }); }
+});
+test('opens a retained pane console with a 0755 runtime root', async () => {
+  const base = join(paths.scratch('worktree', process.cwd()), 'pane-lease-tests'); await mkdir(base, { recursive: true }); const root = await mkdtemp(join(base, 'r-'));
+  try {
+    const runtime = join(root, 'runtime'), directory = join(runtime, '.consoles', 'a'.repeat(32));
+    await mkdir(directory, { recursive: true, mode: 0o700 }); await chmod(runtime, 0o755);
+    const consoleId = ('console-' + 'c'.repeat(64)) as ConsoleId;
+    const owner = { sessionId: 'session-one', generation: 'generation-one', terminal: { coreId: 'box-core', terminalId: 't7' } } as Owner;
+    const address = 'box-core/t8' as TerminalAddress;
+    const ports: PaneViewPorts = {
+      leaseRoot: join(root, 'local-leases'), clock: () => 100000,
+      readOwner: async () => owner, ownsRun: async () => true,
+      viewerLauncher: () => { throw new Error('not a subagent view'); }, stopTarget: async () => {},
+      consoleSource: async () => ({ consoleId, runId: null, launch: async file => {
+        const mirror = spawnSync(process.execPath, ['-e', PANE_LEASE_WRITER, runtime, 'lease-one'], { input: await readFile(file), encoding: 'utf8' });
+        if (mirror.status !== 0) throw new Error(mirror.stderr);
+        const binding = spawnSync(process.execPath, ['-e', CONSOLE_BINDING_WRITER, runtime, join(directory, 'view-lease.json')], { input: 'binding', encoding: 'utf8' });
+        if (binding.status !== 0) throw new Error(binding.stderr);
+        return address;
+      } }),
+      readTarget: async () => ({ coreId: owner.terminal.coreId, terminalId: 't8', address, createdMs: 1, identityLabels: {}, alias: null, machineId: null,
+        kind: 'console', sessionId: owner.sessionId, generation: owner.generation, homeEpoch: null, runId: null, consoleId, name: null, cwd: null } as Awaited<ReturnType<PaneViewPorts['readTarget']>>),
+    };
+    const result = await openPaneConsole({ sessionId: owner.sessionId, generation: owner.generation, machineKey: 'box-core', consoleId, leaseId: 'lease-one' }, ports);
+    expect(result).toMatchObject({ kind: 'console', address, consoleId });
+    expect((await stat(join(runtime, '.view-leases'))).mode & 0o777).toBe(0o700);
+    expect((await stat(join(runtime, '.view-leases/lease-one.json'))).mode & 0o777).toBe(0o600);
+    expect((await stat(join(directory, 'view-lease.json'))).mode & 0o777).toBe(0o600);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 test('a stopped console lease removes its mirror and repeated removal is safe', async () => {

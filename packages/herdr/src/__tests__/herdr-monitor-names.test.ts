@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { openRetainedConsole as ensureAgentConsole } from './console-view-fixture.js';
+import { withRuntimeLocationProbe } from './runtime-location-fixture.js';
 import { expect, it } from 'vitest';
 import { join } from 'node:path';
 import { createViewerLauncher } from '../viewers/register.js';
@@ -45,7 +46,7 @@ it('a console launches with agent @ machine while retaining its supervised ident
   h.hc.fileRead = async (_on, path) => { if (path.endsWith('/heartbeat.json')) return Buffer.from(JSON.stringify({ version: 1, instance })); throw Object.assign(new Error('missing'), { code: 'not_found' }); };
   h.hc.run = async request => { calls.push(request); instance = request.argv.at(-1)!; return run(request); };
   const target: RuntimeTarget = { on: 'remote.invalid' as never, directory: join(h.f.root, 'runtime'), cwd: null, commands: {}, environment: {}, nodePath: 'node', runtimePath: 'runtime.mjs', runtimeSha256: '' };
-  await ensureAgentConsole({ owner: { ...h.owner, sessionId: 'console-names' as never, name: 'Agent' }, on: target.on, target, source: { kind: 'code', language: 'shell', code: 'true' } }, h.hc, { HC_TERMINAL_ID: 'owner' });
+  await ensureAgentConsole({ owner: { ...h.owner, sessionId: 'console-names' as never, name: 'Agent' }, on: target.on, target, source: { kind: 'code', language: 'shell', code: 'true' } }, withRuntimeLocationProbe(h.hc), { HC_TERMINAL_ID: 'owner' });
   expect(calls[0].labels['spider.display-name']).toBe('Agent @ remote.invalid');
   expect(calls[0].name).toMatch(/^[a-z0-9][a-z0-9_.-]{0,31}$/);
   expect(calls[0].labels).toMatchObject({ 'spider.kind': 'remote-console', 'spider.machine': 'remote.invalid', 'spider.session': 'console-names' });

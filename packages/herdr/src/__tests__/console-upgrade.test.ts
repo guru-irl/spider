@@ -46,8 +46,9 @@ async function processFixture() {
 
 let fixtureNumber = 0;
 const ensureAgentConsole = async (request: AgentConsoleLaunch, hc: HcClient, env: Readonly<NodeJS.ProcessEnv>) => {
-  const store = await retainAgentConsole(request, hc, env); if (!store) return null;
-  return openAgentConsoleView({ ...request, job: undefined, displayLeaseFile: '/fixture/display-lease.json' }, withRuntimeLocationProbe({ ...hc, publishViewLease: hc.fileWrite }), env);
+  const client = withRuntimeLocationProbe({ ...hc, publishViewLease: hc.fileWrite });
+  const store = await retainAgentConsole(request, client, env); if (!store) return null;
+  return openAgentConsoleView({ ...request, job: undefined, displayLeaseFile: '/fixture/display-lease.json' }, client, env);
 };
 
 async function fixture(real = false) {
@@ -183,7 +184,7 @@ it('holds concurrent admission until the first job is registered', async () => {
     if (number === 1) { entered(); await gate; }
     return { id: `job-${number}` as JobHandle['id'], address: `remote.invalid/job-${number}` as JobHandle['address'], remoteDirectory: '/fixture/remote', localDirectory: '/fixture/local', finished: new Promise(() => {}), cancel: async () => {} };
   }, detach: async () => {}, toolReturned: async () => {}, consumeNotice: async () => {}, dispose() {} };
-  const request = { ...f.request, jobs, hc: f.h.hc, program: async () => ({ directory: '/fixture/remote', argv: [], cwd: null, files: [], env: {} }), options: {} };
+  const request = { ...f.request, jobs, hc: withRuntimeLocationProbe(f.h.hc), program: async () => ({ directory: '/fixture/remote', argv: [], cwd: null, files: [], env: {} }), options: {} };
   const first = startWithAgentConsole(request); await firstEntered;
   const second = startWithAgentConsole(request);
   try { await delay(500); expect(starts).toBe(1); }
@@ -232,7 +233,7 @@ it('replaces a console that disappears during retirement without reporting an er
 it('retained commands never launch or replace a view and still start the job', async () => {
   const f = await fixture(); const old = await f.seed('older-runtime'); const failure = new Error('console launch failed');
   vi.stubEnv('HC_TERMINAL_ID', f.h.owner!.terminal.terminalId); vi.stubEnv('PI_SUBAGENT_CHILD', '0');
-  const hc: HcClient = { ...f.h.hc, run: async () => { throw failure; } };
+  const hc = withRuntimeLocationProbe({ ...f.h.hc, run: async () => { throw failure; } });
   const handle: JobHandle = { id: 'job-one' as JobHandle['id'], address: 'remote.invalid/job-one' as JobHandle['address'], remoteDirectory: '/fixture/remote', localDirectory: '/fixture/local', finished: new Promise(() => {}), cancel: async () => {} };
   let started = 0;
   const jobs: JobPort & { consoleIdle: () => Promise<boolean>; consoleError: (error: unknown) => void } = {

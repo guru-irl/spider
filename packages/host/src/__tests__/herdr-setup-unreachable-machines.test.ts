@@ -197,20 +197,24 @@ test('setup verification does not execute a runtime in an unsafe root', async ()
   expect((await remoteCalls(f, start)).filter(argv => argv.includes('--probe'))).toEqual([]);
 });
 
-test.each(['permissions', 'digest'])('doctor does not launch a runtime with invalid %s', async problem => {
+test.each(['permissions', 'root owner permissions', 'digest'])('doctor does not launch a runtime with invalid %s', async problem => {
   const f = await fixture();
   const [runtime] = await f.parts.ensureRuntime(f.request, {} as never);
   const directory = f.request.config.machines[0].runtime.directory;
   await mkdir(directory, { mode: 0o700, recursive: true });
-  const bytes = problem === 'permissions' ? runtime.bytes : Buffer.from('// Different, inert runtime bytes');
+  const bytes = problem === 'digest' ? Buffer.from('// Different, inert runtime bytes') : runtime.bytes;
   const mode = problem === 'permissions' ? 0o664 : 0o600;
   await writeFile(runtime.path, bytes);
   await chmod(runtime.path, mode);
+  const rootMode = problem === 'root owner permissions' ? 0o500 : 0o700;
+  cleanup.push(() => chmod(directory, 0o700));
+  await chmod(directory, rootMode);
   const start = (await f.h.calls()).length;
   const doctor = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
-  const reason = problem === 'permissions' ? /would replace exposed runtime/i : /does not match this package/i;
+  const reason = problem === 'root owner permissions' ? /owner read\/write\/execute/i : problem === 'permissions' ? /would replace exposed runtime/i : /does not match this package/i;
   expect(doctor.failures).toEqual(expect.arrayContaining([expect.objectContaining({ item: 'runtime-root', message: expect.stringMatching(reason) })]));
   expect((await remoteCalls(f, start)).filter(argv => argv[0] === 'run' && argv.includes(runtime.path) && argv.includes('--probe'))).toEqual([]);
+  expect((await stat(directory)).mode & 0o777).toBe(rootMode);
   expect((await stat(runtime.path)).mode & 0o777).toBe(mode);
   expect(await readFile(runtime.path)).toEqual(bytes);
 });
@@ -271,12 +275,12 @@ test('doctor warns once for an unreachable runtime and does not probe it', async
 });
 
 test.each([
-  { check: 'Node version probe', flag: '--version' },
-  { check: 'runtime root probe', flag: '--probe' },
-])('doctor defers a machine that becomes unreachable at the $check', async ({ flag }) => {
+  { check: 'Node version probe', args: ['--version'] },
+  { check: 'runtime root probe', args: [RUNTIME_LOCATION_CHECK, 'dry'] },
+])('doctor defers a machine that becomes unreachable at the $check', async ({ args }) => {
   const f = await fixture();
   await apply(f);
-  await f.h.scenario({ steps: [{ argvPrefix: ['run'], argvIncludes: ['--on', remote, flag], ...unreachable }] });
+  await f.h.scenario({ steps: [{ argvPrefix: ['run'], argvIncludes: ['--on', remote, ...args], ...unreachable }] });
   const report = await doctorHerdr(f.request, await f.ports.doctorParts(f.request));
   expect(report.failures).toEqual([]);
   expect(report.deferredRuntimes).toEqual([remote]);

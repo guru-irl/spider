@@ -15,6 +15,7 @@ import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { setupHerdr, type SetupRequest } from '../../../herdr/src/setup/installer.js';
 import { installRuntimeDirectory } from '../../../herdr/src/remote/runtime.js';
 import { createProductionHerdrCliPorts } from '../herdr/ports.js';
+import { openRetainedConsole } from '../../../herdr/src/__tests__/console-view-fixture.js';
 import { writeFixturePaneEndpoint } from '../../../herdr/src/__tests__/endpoint-fixture.js';
 import { mountHerdr } from '../herdr/mount.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
@@ -142,11 +143,14 @@ async function firstConsoleRace(mode: 'fake' | 'hc') {
   let release!: () => void, launched!: (handle: TerminalHandle) => void;
   const blocked = new Promise<void>(resolve => { release = resolve; });
   const started = new Promise<TerminalHandle>(resolve => { launched = resolve; });
-  const hc: HcClient = { ...f.h.hc, run: async request => { const handle = await f.h.hc.run(request); launched(handle); await blocked; return handle; } };
-  const { openRetainedConsole: ensureAgentConsole } = await import('../../../herdr/src/__tests__/console-view-fixture.js');
+  const hc: HcClient = { ...f.h.hc, run: async request => {
+    const handle = await f.h.hc.run(request);
+    if (request.labels['spider.kind'] === 'remote-console') { launched(handle); await blocked; }
+    return handle;
+  } };
   const on = 'remote.invalid' as MachineName;
   const target = { on, ...f.config.machines[0].runtime, environment: {}, nodePath: f.h.nodeBinary, runtimePath: f.runtime.path, runtimeSha256: f.runtime.sha256 };
-  const starting = ensureAgentConsole({ owner: f.h.owner!, on, target, source: { kind: 'code', language: 'shell', code: 'echo unused' } }, hc,
+  const starting = openRetainedConsole({ owner: f.h.owner!, on, target, source: { kind: 'code', language: 'shell', code: 'echo unused' } }, hc,
     { ...f.h.localEnv, PI_SUBAGENT_CHILD: '1', PI_SUBAGENT_RUN_ID: run });
   const settled = starting.catch(() => null);
   try {

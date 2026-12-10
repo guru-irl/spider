@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { readJournal } from '../../../herdr/src/setup/backup.js';
 import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
 import { cleanup } from './herdr-setup-fixture.js';
@@ -22,7 +22,8 @@ it('rollback keeps the remote runtime shared by installs with the same digest', 
   const runtimePath = join(f.h.directories.remote, `spider-remote-runtime-${digest.slice(0, 16)}.mjs`);
   const machine = f.request.config.machines[0].name;
   const uploads = vi.spyOn(f.parts.hc, 'fileWrite');
-  const runtimeUploads = () => uploads.mock.calls.filter(([on, path]) => on === machine && path === runtimePath);
+  const runtimeUploads = () => uploads.mock.calls.filter(([on, path, bytes]) => on === machine && bytes.equals(runtimeBytes) &&
+    basename(path) === 'artifact' && basename(dirname(path)).startsWith('.runtime-stage-') && dirname(dirname(path)) === dirname(runtimePath));
 
   await setupHerdr(f.request, f.parts);
   expect(runtimeUploads()).toHaveLength(1);

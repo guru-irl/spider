@@ -25,17 +25,25 @@ try {
   const modeString = mode => (mode & 0o7777).toString(8).padStart(3, '0');
   const note = (name, old, next, verb) => warnings.push(verb + ' ' + name + ' (' + modeString(old) + ' -> ' + modeString(next) + ')');
   const openRead = (name, flags = 0) => fs.openSync(name, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | flags);
-  const tighten = (name, st, next, created) => {
-    if (!dry && (created || (st.mode & 0o7777) !== next)) {
-      const fd = openRead(name, fs.constants.O_DIRECTORY);
-      try {
-        const actual = fs.fstatSync(fd);
-        if (actual.uid !== uid || actual.dev !== st.dev || actual.ino !== st.ino)
-          throw new Error('Runtime path changed during permission check: ' + name);
-        fs.fchmodSync(fd, next);
-      } finally { fs.closeSync(fd); }
+  const tighten = (name, st, next, created, ownerRepair = false) => {
+    if (!dry && (st.mode & 0o7777) !== next) {
+      if (!(st.mode & 0o400) && (ownerRepair || created)) {
+        // The checked parent protects this owned entry. Opening it read-only needs the missing owner bit.
+        fs.chmodSync(name, next);
+      } else {
+        const fd = openRead(name, fs.constants.O_DIRECTORY);
+        try {
+          const actual = fs.fstatSync(fd);
+          if (actual.uid !== uid || actual.dev !== st.dev || actual.ino !== st.ino)
+            throw new Error('Runtime path changed during permission check: ' + name);
+          fs.fchmodSync(fd, next);
+        } finally { fs.closeSync(fd); }
+      }
     }
-    if (!created && (st.mode & 0o7777) !== next) note(name, st.mode, next, dry ? 'Would tighten' : 'Tightened');
+    if (!created && (st.mode & 0o7777) !== next) {
+      const action = ownerRepair ? (dry ? 'Would restore owner read/write/execute on' : 'Restored owner read/write/execute on') : (dry ? 'Would tighten' : 'Tightened');
+      note(name, st.mode, next, action);
+    }
   };
   const checkDir = (dir, mayCreate) => {
     if (checked.has(dir)) return;
@@ -51,8 +59,20 @@ try {
     const ancestor = dir !== fileDirectory && !inside(dir, directory);
     const unsafe = () => { throw new Error('Unsafe runtime directory ' + dir + ' (uid ' + st.uid + ', mode ' + modeString(st.mode) + '); check directory ownership and write permissions.'); };
     if (!st.isDirectory() || !(st.uid === uid || (ancestor && st.uid === 0))) unsafe();
-    if (created || privateData && dir !== directory && inside(dir, directory)) tighten(dir, st, 0o700, created);
-    else if (st.mode & 0o022) {
+    if (created) tighten(dir, st, 0o700, true);
+    else if (privateData && dir !== directory && inside(dir, directory)) {
+      if (st.mode & 0o022) {
+        // Preserve old data without trusting any of its entries. Only the fresh directory is used.
+        const quarantine = fs.mkdtempSync(path.join(path.dirname(dir), '.runtime-quarantine-'));
+        fs.chmodSync(quarantine, 0o700);
+        fs.renameSync(dir, path.join(quarantine, path.basename(dir)));
+        fs.mkdirSync(dir, { mode: 0o700 });
+        fs.chmodSync(dir, 0o700);
+        note(dir, st.mode, 0o700, 'Quarantined exposed runtime data at ' + quarantine + '; recreated');
+      } else tighten(dir, st, 0o700, false);
+    } else if (dir === directory && (st.mode & 0o700) !== 0o700) {
+      tighten(dir, st, ((st.mode & 0o7777) | 0o700) & ~0o022, false, true);
+    } else if (st.mode & 0o022) {
       if (ancestor && st.uid === 0 && (st.mode & 0o1000)) { /* A higher root-owned sticky ancestor can protect an owned child. */ }
       else if (st.uid === uid && (!ancestor || inside(dir, home))) tighten(dir, st, (st.mode & 0o7777) & ~0o022, false);
       else unsafe();
@@ -191,7 +211,7 @@ export async function assertRemoteRuntimeLocation(hc: HcClient, target: Location
   return result;
 }
 
-/** Upload only into private staging, then publish a new verified inode at the runtime path. */
+/** Upload only into private staging, then publish a new verified inode without following the destination. */
 export async function publishRemoteRuntime(hc: HcClient, target: LocationTarget, bytes: Buffer, sha256: string, warn?: (message: string) => void): Promise<void> {
   const token = randomUUID();
   await runtimeLocation(hc, target, 'stage', false, warn, token);

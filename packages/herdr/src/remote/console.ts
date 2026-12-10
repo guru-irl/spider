@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { assertRemoteRuntimeLocation, ensureRemotePrivateDirectory } from './runtime-location.js';
+import { assertRemoteRuntimeLocation, ensureRemotePrivateDirectory, publishRemoteRuntime } from './runtime-location.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { mkdir, lstat, realpath } from 'node:fs/promises';
@@ -84,7 +84,7 @@ async function retainedStore(request: AgentConsoleLaunch, hc: HcClient, env: Rea
     const command = encodeRuntimePublication({ version: 1, jobId: request.job.id, directory: request.job.remoteDirectory, command: request.source.code.split('\n')[0].slice(0, 1024),
       startedAt: request.startedAt ?? Date.now(), tool: kind === 'exec-file' ? 'exec_file' : kind });
     if (command.length > 8192) throw new HerdrError('console-command-invalid', 'Console descriptor exceeded its bound');
-    await hc.fileWrite(request.on, join(directory, `command-${count}.json`), command);
+    await publishRemoteRuntime(hc, { ...request.target, on: request.on, runtimePath: join(directory, `command-${count}.json`) }, command, createHash('sha256').update(command).digest('hex'));
     await hc.fileWrite(request.on, join(directory, 'head.json'), encodeRuntimePublication({ version: 1, count: count + 1 }));
   }
   return { directory, consoleId };

@@ -102,7 +102,10 @@ export async function scenario(mode: 'fake' | 'hc', legacyChildPolicy = false, l
     const journal = await createJobStore(join(config.globalRoot, 'herdr/jobs'), h.owner!.sessionId, 'child-run' as RunId).read();
     expect(journal.jobs[0]).toMatchObject({ owner: { sessionId: h.owner!.sessionId, terminal: { terminalId: h.owner!.terminal.terminalId } }, runId: 'child-run', kind: 'exec', terminalReleased: true });
     expect(journal.child?.pid).toBe(child.pid); expect(journal.jobs[0].viewer).toBeNull(); expect(journal.jobs[0].notice).toBe('observed');
-    child.stdin!.write(JSON.stringify({ id: 'background', action: 'exec', on: 'remote.invalid', language: 'javascript', background: true, timeout: 100, code: "setTimeout(()=>{console.log('survived child');process.exitCode=29},2500)" }) + '\n');
+    // Finish only after the parent has adopted the job, not after a fixed delay.
+    const handoffRelease = join(h.directories.remote, 'handoff-release');
+    const backgroundCode = `const fs = require('node:fs'); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(handoffRelease)})) { clearInterval(timer); console.log('survived child'); process.exitCode = 29; } }, 25);`;
+    child.stdin!.write(JSON.stringify({ id: 'background', action: 'exec', on: 'remote.invalid', language: 'javascript', background: true, timeout: 100, code: backgroundCode }) + '\n');
     const background = await message(m => m.id === 'background');
     expect(background.type, background.error).toBe('result'); expect(background.result.details).toMatchObject({ backgrounded: true, exitCode: null });
     expect(await h.hc.get(background.result.details.remote.address)).toMatchObject({ state: 'live' });
@@ -123,9 +126,15 @@ export async function scenario(mode: 'fake' | 'hc', legacyChildPolicy = false, l
     // A parent reload must leave a live child writer and its payload untouched.
     await monitor.shutdown('reload'); monitor = parentMonitor(); await monitor.activate({ ...h.owner!, generation: 'reloaded-parent' as never });
     expect(notices).toEqual([]); child.kill('SIGKILL'); await exit; await monitor.reconcile();
+    expect(await h.hc.get(background.result.details.remote.address)).toMatchObject({ state: 'live' });
     await vi.waitFor(async () => { await expect(h.hc.get(consoleAddress)).rejects.toMatchObject({ code: 'not_found' }); }, { timeout: 7000 });
-    const done = new Promise<void>((resolve, reject) => { const deadline = Date.now() + 15000; const timer = setInterval(() => { void monitor!.reconcile().then(() => { if (notices.length) { clearInterval(timer); resolve(); } else if (Date.now() > deadline) { clearInterval(timer); reject(new Error('Handoff completion timeout')); } }, error => { clearInterval(timer); reject(error); }); }, 100); });
-    await done; await monitor.reconcile();
+    await h.hc.fileWrite(on, handoffRelease, Buffer.from('release'));
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: unknown) => { clearTimeout(deadline); clearInterval(timer); if (error) reject(error); else resolve(); };
+      const deadline = setTimeout(() => finish(new Error('Handoff completion timeout')), 20000);
+      const timer = setInterval(() => { void monitor!.reconcile().then(() => { if (notices.length) finish(); }, finish); }, 100);
+    });
+    await monitor.reconcile();
     expect(notices.map(n => ({ runId: n.details.runId, jobId: n.details.jobId, exitCode: n.details.exitCode }))).toEqual([{ runId: 'child-run', jobId: background.result.details.remote.jobId, exitCode: 29 }]);
     expect(await readFile(join(background.result.details.backgroundJob.dir, 'stdout.log'), 'utf8')).toBe('survived child\n');
     await expect.poll(async () => (await childStore.read()).jobs.find(job => job.id === background.result.details.remote.jobId), { timeout: 5000 }).toMatchObject({ settledMarked: true, notice: 'submitted', noticeDelivered: true });

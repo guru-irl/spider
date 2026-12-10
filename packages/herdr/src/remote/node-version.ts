@@ -13,5 +13,5 @@ export function checkRemoteNodeVersion(version: string): boolean {
 export function isRuntimeRootProbe(value: unknown, directory: string): value is RuntimeDirectoryProbe {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const result = value as Record<string, unknown>;
-  return result.directory === directory && result.mode === 0o700 && typeof result.uid === 'number' && Number.isSafeInteger(result.uid) && result.uid >= 0 && typeof result.nodePath === 'string' && result.nodePath.length > 0 && typeof result.nodeVersion === 'string' && checkRemoteNodeVersion(result.nodeVersion);
+  return result.directory === directory && typeof result.mode === 'number' && Number.isInteger(result.mode) && result.mode >= 0 && result.mode <= 0o777 && (result.mode & 0o022) === 0 && typeof result.uid === 'number' && Number.isSafeInteger(result.uid) && result.uid >= 0 && typeof result.nodePath === 'string' && result.nodePath.length > 0 && typeof result.nodeVersion === 'string' && checkRemoteNodeVersion(result.nodeVersion);
 }

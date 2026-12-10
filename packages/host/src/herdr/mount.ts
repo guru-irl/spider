@@ -713,7 +713,7 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
       const bytes = await readFile(join(options.packageRoot, 'dist/herdr/remote-runtime.mjs'));
       runtimePaths.set(resolved.on, runtimeInstallPath(machine.runtime.directory, bytes));
       return { on: resolved.on, ...machine.runtime, nodePath: machine.nodePath ?? 'node', environment: {}, runtimePath: runtimePath(resolved.on), runtimeSha256: (await import('@spider/herdr/remote/runtime')).sha256(bytes) };
-    }, installRuntime: async target => installRemoteRuntime(hc, target, await readFile(join(options.packageRoot, 'dist/herdr/remote-runtime.mjs'))),
+    }, installRuntime: async (target, warn) => installRemoteRuntime(hc, target, await readFile(join(options.packageRoot, 'dist/herdr/remote-runtime.mjs')), warn),
     environmentPolicy: env => environment(env), logSink: async (job, readerOptions) => need(output).logReader(job.id, readerOptions), clock: Date.now }), hc, () => need(config).machines, () => join(need(config).globalRoot, 'herdr/copy-cleanup')) : undefined;
   }, jobIdsForToolResult,
     monitorOptions: () => ({ hc, ...(app ? { app } : {}), clock: Date.now, journalRoot: journalRoot(), outputCollector: need(output).outputCollector, reportError: report, recordCleanupError: error => options.reportError?.(error),

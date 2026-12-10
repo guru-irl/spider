@@ -498,10 +498,10 @@ test.each(['missing', 'outdated'])('a %s installed runtime fails before launchin
 }, 15000);
 
 test('an early runtime-root failure publishes a verified spawn-error receipt and a setup repair hint', async () => {
-  const f = await fixture(); await chmod(f.target.directory, 0o755);
+  const f = await fixture(); await chmod(f.target.directory, 0o775);
   const result = await f.execute("console.log('must not run')");
   expect(result).toMatchObject({ outcome: 'spawn-error', exitCode: null, stdout: '' });
-  expect(result.stderr).toMatch(/0700.*rerun.*setup/i);
+  expect(result.stderr).toMatch(/writ(e|able).*rerun.*setup/i);
   const receipt = JSON.parse(await readFile(join(f.jobs[0].remoteDirectory, 'receipt.json'), 'utf8'));
   expect(receipt).toMatchObject({ jobId: f.jobs[0].id, outcome: 'spawn-error', stdoutBytes: 0, stderrBytes: 0 });
   expect(await f.output.logReader(f.jobs[0].id).collect()).toMatchObject({ complete: true });
@@ -538,7 +538,7 @@ test('doctor accepts the supported remote Node 22.18.0', async () => {
 
 test.each(['missing', 'permissive'])('doctor detects a %s runtime root even with a correct installed runtime digest', async state => {
   const f = await fixture();
-  if (state === 'missing') await rm(f.target.directory, { recursive: true }); else await chmod(f.target.directory, 0o755);
+  if (state === 'missing') await rm(f.target.directory, { recursive: true }); else await chmod(f.target.directory, 0o775);
   const report = await doctorHerdr(f.request, await doctorParts(f));
   expect(report.failures).toContainEqual(expect.objectContaining({ item: 'runtime-root', repair: expect.stringMatching(/rerun.*setup/i) }));
 }, 15000);

@@ -12,7 +12,7 @@ export interface RemoteExecutionPorts {
   hc: HcClient; jobs: JobPort;
   prepare(source: RemoteSource, target: RuntimeTarget): Promise<PreparedProgram>;
   target(on: MachineName, owner: Owner): Promise<RuntimeTarget>;
-  installRuntime?(target: RuntimeTarget): Promise<void>;
+  installRuntime?(target: RuntimeTarget, warn: (message: string) => void): Promise<void>;
   environmentPolicy: ExecutionEnvironmentPolicy;
   /** Read through the job monitor's single collector; do not open a second write sink for this job. */
   logSink(job: JobHandle, options: { maxCaptureBytes: number; onData?: (text: string) => void }): Promise<RemoteLogReader>;
@@ -46,6 +46,8 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
   const resolved = await ports.target(request.on, request.owner);
   const target = { ...resolved, commands: Object.fromEntries(Object.entries(resolved.commands).map(([language, command]) => [language, [...command]])), environment: { ...resolved.environment } };
   request = { ...request, on: target.on };
+  const warnings: string[] = [];
+  const warn = (message: string) => warnings.push(`${target.on}: ${message}`);
   let checks = verifiedRuntimes.get(ports.hc);
   if (!checks) { checks = new Map(); verifiedRuntimes.set(ports.hc, checks); }
   const identity = request.owner.terminal;
@@ -57,8 +59,8 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
         try { return await ports.hc.fileRead(request.on, target.runtimePath); }
         catch (error) { if (isMissingFile(error)) return null; throw error; }
       };
-      if (ports.installRuntime) await ports.installRuntime(target);
-      else await assertRemoteRuntimeLocation(ports.hc, target);
+      if (ports.installRuntime) await ports.installRuntime(target, warn);
+      else await assertRemoteRuntimeLocation(ports.hc, target, false, false, { warn });
       const bytes = await read();
       if (!bytes || sha256(bytes) !== target.runtimeSha256) throw new RemoteRuntimeError('runtime-not-installed', `Remote runtime on ${request.on} is missing or outdated; rerun spider herdr setup`);
     })();
@@ -74,7 +76,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
     if (first) { const result = first; first = undefined; return result; }
     return { ...await ports.prepare(request.source, target), env };
   };
-  await assertRemoteRuntimeLocation(ports.hc, target);
+  await assertRemoteRuntimeLocation(ports.hc, target, false, false, { warn });
   const job = await startWithAgentConsole({ ...request, target, program: prepare, jobs: ports.jobs, hc: ports.hc, options: { background: request.background, signal: request.signal, kind: request.kind ?? (request.source.kind === 'file' ? 'exec-file' : 'exec') }, startedAt });
   const remote = { jobId: job.id, machine: request.on, address: job.address };
   const logs = { stdout: join(job.localDirectory, 'stdout.log'), stderr: join(job.localDirectory, 'stderr.log') };
@@ -89,6 +91,7 @@ export async function executeRemote(request: RemoteExecuteRequest, ports: Remote
   void job.finished.then(value => { finish = value; finishedAt = ports.clock(); if (value.reason === 'unknown' || value.reason === 'release-uncertain' || value.evidenceConflict) releaseCollection?.(); }, () => { finishLost = true; });
   const result = (outcome: RemoteResult['outcome'], exitCode: number | null, signal?: string): RemoteResult => ({
     stdout: latest.stdout, stderr: latest.stderr, exitCode, outcome, timedOut, remote,
+    ...(warnings.length ? { warnings } : {}),
     ...(signal ? { signal } : {}), ...(aborted ? { aborted: true } : {}),
     backgroundLogs: logs,
     ...(request.background || outcome === 'unknown' || outcome === 'timeout' ? { backgroundJob } : {}),

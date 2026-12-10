@@ -216,7 +216,7 @@ export interface SetupParts {
   stagePaneEndpoint?(request: SetupRequest): Promise<readonly string[]>;
   runtimeInventory?(request: SetupRequest): Promise<RuntimeInventory>;
   ensureRuntime(request: SetupRequest, context: SetupContext): Promise<readonly RuntimeFile[]>;
-  verifyRuntimeLocation(request: SetupRequest, runtime: RuntimeFile): Promise<void>;
+  verifyRuntimeLocation(request: SetupRequest, runtime: RuntimeFile, installedFile?: boolean): Promise<void>;
   bootstrapRuntime(request: SetupRequest, context: SetupContext, runtimes: readonly RuntimeFile[]): Promise<void>;
   runtimeRootsHealthy?(request: SetupRequest, runtimes: readonly RuntimeFile[]): Promise<boolean>;
   runtimeRootProbes?(request: SetupRequest, runtimes: readonly RuntimeFile[]): readonly RuntimeRootObservation[];
@@ -568,6 +568,15 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
       throw new HerdrError('machine-not-found', `Multiple entries in the local core inventory for: ${inventory.ambiguous.join(', ')}`);
     const deferred = new Set([...(inventory?.unreachable ?? []), ...(inventory?.missing ?? [])]);
     if (request.dryRun) {
+      const runtimes = await parts.ensureRuntime(request, context);
+      for (const runtime of runtimes) {
+        if (deferred.has(runtime.machine)) continue;
+        try { await parts.verifyRuntimeLocation(request, runtime); }
+        catch (error) {
+          if (!isHerdrConnectivityFailure(error)) throw error;
+          deferred.add(runtime.machine);
+        }
+      }
       if (migration) fileActions.push({ path: legacyPath, action: 'remove' });
       const cutover = [...(cutoverNeeded ? preflight.cutoverActions ?? ['Recheck recorded sessions and open only closed selections'] : []), ...(selectionMode ? [`Select the ${SPIDER_LAYOUT} layout${selectionMode === 'look' ? ' and installed theme' : ''}`] : [])];
       const skippedRuntimes = [...deferred].sort();
@@ -734,7 +743,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
           throw new HerdrError('runtime-digest-mismatch', `Runtime changed after preflight on ${runtime.machine}`);
         if (checkpoint) await recordRemoteWrite(request.journalRoot, checkpoint, runtime.machine, runtime.path);
         await parts.hc.fileWrite(runtime.machine, runtime.path, runtime.bytes);
-        await parts.verifyRuntimeLocation(request, runtime);
+        await parts.verifyRuntimeLocation(request, runtime, true);
         if (digest(await parts.hc.fileRead(runtime.machine, runtime.path)) !== runtime.sha256)
           throw new HerdrError('runtime-digest-mismatch', `Runtime verification failed on ${runtime.machine}`);
       });

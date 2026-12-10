@@ -97,6 +97,7 @@ function writeJobFile<T>(job: LocalBackgroundJob, write: () => T): T {
 export type ExecOutcome = "exited" | "signal" | "spawn-error" | "aborted" | "timeout" | "unknown";
 
 export interface ExecResult {
+  warnings?: RemoteResult["warnings"];
   remote?: RemoteResult["remote"];
   evidenceConflict?: RemoteResult["evidenceConflict"];
   exitEvidence?: RemoteResult["exitEvidence"];

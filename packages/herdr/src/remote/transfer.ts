@@ -181,6 +181,6 @@ export async function ensureRemoteRuntime(client: HcClient, target: { on: Machin
   await assertRemoteRuntimeLocation(client, target, false, true);
   try { if (sha256(await client.fileRead(on, path)) === expectedSha256) return; } catch (error) { if (!missing(error)) throw error; }
   await client.fileWrite(on, path, bytes);
-  await assertRemoteRuntimeLocation(client, target);
+  await assertRemoteRuntimeLocation(client, target, false, false, { installedFile: true });
   if (sha256(await client.fileRead(on, path)) !== expectedSha256) throw new RemoteRuntimeError('runtime-install-digest-mismatch', 'Installed runtime digest does not match');
 }

@@ -176,6 +176,7 @@ export interface RemoteExecutionPort {
 	copy?(request: RemoteCopyRequest): Promise<RemoteCopyResult>;
 }
 export interface RemoteResult {
+	warnings?: string[];
 	evidenceConflict?: boolean;
 	exitEvidence?: JobExitEvidence;
 	stdout: string;

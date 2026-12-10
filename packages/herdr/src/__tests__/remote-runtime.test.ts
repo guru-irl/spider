@@ -216,9 +216,9 @@ describe('destination runtime', () => {
     else await writeFile(join(job.root, 'payload.cjs'), "require('fs').writeFileSync('started','wrong')");
     await job.release(); expect((await job.finished).code).not.toBe(0); expect(await job.started()).toBe(false);
   });
-  it('a 0700 destination probe refuses a permissive or symlink root without changing it', async () => {
+  it('a destination probe refuses a writable or symlink root without changing it', async () => {
     const job = await runtime("console.log('unused')");
-    const root = join(job.root, 'runtime-root'); await mkdir(root, { mode: 0o755 });
+    const root = join(job.root, 'runtime-root'); await mkdir(root, { mode: 0o700 }); await chmod(root, 0o775);
     await expect(probeRuntimeDirectory(root)).rejects.toMatchObject({ code: 'runtime-root-unprivate' });
     await expect(installRuntimeDirectory(root)).rejects.toMatchObject({ code: 'runtime-root-unprivate' });
     await chmod(root, 0o700); expect(await probeRuntimeDirectory(root)).toMatchObject({ mode: 0o700, uid: process.getuid!() });

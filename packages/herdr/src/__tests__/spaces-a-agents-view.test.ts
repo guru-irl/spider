@@ -102,7 +102,7 @@ function loadView(source: string, ports: Record<string, unknown>): any {
   return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
 }
 function fixture(version: SpacesAVersion, options: { presented?: boolean; checking?: boolean; sortMenu?: boolean; feedRoot?: boolean; clipboard?: boolean; corruptStorage?: boolean; paneServiceConfigured?: boolean; scheduledModel?: boolean; ports?: Record<string, unknown> } = {}) {
-  const nativeAgents = [agent('box-1.invalid/unpinned', 'p1'), agent('local', 'p2'), agent('box-1.invalid/pinned', 'p3', true), agent('proxy', 'p4')];
+  const nativeAgents: (Omit<ReturnType<typeof agent>, 'program'> & { program?: ReturnType<typeof agent>['program'] })[] = [agent('box-1.invalid/unpinned', 'p1'), agent('local', 'p2'), agent('box-1.invalid/pinned', 'p3', true), agent('proxy', 'p4')];
   const nativeTerminals: any[] = [terminal('box-1.invalid/unpinned'), terminal('local'), terminal('box-1.invalid/pinned'),
     terminal('proxy', { 'spider.kind': 'roam-proxy', 'spider.machine': 'box-2.invalid', 'spider.owner-terminal': 'box-2.invalid/owner' })];
   const inventory = [
@@ -366,16 +366,63 @@ it.each([[true, true, false], [true, false, false], [false, true, false], [false
     if (!replaced) expect(h.overlays).toContainEqual(expect.objectContaining({ kind: 'toast', notification: expect.objectContaining({ title: 'Agent pane unavailable' }) }));
   });
 
+it.each([false, true].flatMap(snapshot => [
+  'retained', 'retained without listing', 'swapped', 'ambiguous', 'original live', 'different session',
+].map(change => ({ snapshot, change }))))(
+  'sidebar resolves a $change pane (snapshot: $snapshot)', async ({ snapshot: hasSnapshot, change }) => {
+    const old = { ...agent('box-1.invalid/t1', 'box-1.invalid/p1'), space: 'box-1.invalid/s1', tab: 'box-1.invalid/tab' };
+    const placements = [{ pane: old.pane, terminal: old.address, tab: old.tab, cwd: '/fixture' }];
+    const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => placements } });
+    onTestFinished(() => h.view.close());
+    const labels = { 'spider.session': 'writer', 'spider.kind': 'session' };
+    h.spaces.push({ ...h.spaces[0], id: old.space, machine: 'box-1.invalid', tabs: [{ ...h.spaces[0].tabs[0], id: old.tab }] } as any);
+    h.nativeAgents.splice(0, h.nativeAgents.length, old);
+    h.nativeTerminals.splice(0, h.nativeTerminals.length, terminal(old.address, labels));
+    if (hasSnapshot) {
+      const snapshot = { version: 1 as const, kind: 'snapshot' as const, revision: 1, complete: true, omittedRows: 0,
+        machines: [], targetFacts: {}, rows: [], presentations: [] };
+      h.view.spiderPaneSnapshot = snapshot;
+      h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot);
+    }
+    await h.ready();
+    const click = byId(h.view.render(h.cx), `ag-${old.address}`)!.events.on_click;
+    const replacement = { ...old, address: 'box-1.invalid/t2' };
+    h.nativeAgents.length = 0;
+    h.nativeTerminals.length = 0;
+    if (change === 'retained') h.nativeTerminals.push({ ...terminal(old.address, labels), state: 'finished' });
+    if (['swapped', 'ambiguous', 'different session'].includes(change)) {
+      placements[0].terminal = replacement.address;
+      h.nativeTerminals.push(terminal(replacement.address, change === 'different session' ? { ...labels, 'spider.session': 'other' } : labels));
+    }
+    if (change === 'original live') {
+      h.nativeAgents.push(old);
+      h.nativeTerminals.push(terminal(old.address, labels));
+    }
+    if (change === 'ambiguous' || change === 'original live') {
+      const second = { ...old, address: 'box-1.invalid/t3', pane: 'box-1.invalid/p2' };
+      if (change === 'ambiguous') h.nativeAgents.push(replacement);
+      h.nativeAgents.push(second);
+      h.nativeTerminals.push(terminal(second.address, labels));
+      placements.push({ ...placements[0], pane: second.pane, terminal: second.address });
+    }
+    click({}, h.cx);
+    const unavailable = change === 'ambiguous' || change === 'different session';
+    expect(h.commands.filter(([name]) => name === 'pane.focus')).toEqual(unavailable ? [] : [['pane.focus', { pane: old.pane }]]);
+    expect(h.overlays.some((overlay: any) => overlay.notification?.title === 'Agent pane unavailable')).toBe(unavailable);
+  });
+
 it.each([false, true])('hides a kept shell with a stale agent label (presented: %s)', async presented => {
   const h = fixture('0.1.18', { presented, ports: { projectNavigation: navigation.projectNavigation } });
   onTestFinished(() => h.view.close());
   const labels = { 'spider.session': 'writer', 'spider.kind': 'session' };
   const shell = { ...agent('old-shell', 'p5'), program: { key: 'shell', name: 'bash', shell: true } };
   const pi = agent('real-pi', 'p6');
-  h.nativeAgents.splice(0, h.nativeAgents.length, shell, pi);
+  const reporting = { ...agent('still-reporting', 'p7'), program: undefined };
+  h.nativeAgents.splice(0, h.nativeAgents.length, shell, pi, reporting);
   h.nativeTerminals.splice(0, h.nativeTerminals.length,
     { ...terminal(shell.address, labels), program: shell.program },
-    { ...terminal(pi.address, labels), program: shell.program });
+    { ...terminal(pi.address, labels), program: shell.program },
+    { ...terminal(reporting.address, { ...labels, 'spider.session': 'reviewer' }), program: { key: 'shell', name: 'Shell', shell: true } });
   if (presented) {
     const snapshot = { version: 1 as const, kind: 'snapshot' as const, revision: 1, complete: true, omittedRows: 0,
       machines: [], targetFacts: {}, rows: [], presentations: [] };
@@ -386,6 +433,7 @@ it.each([false, true])('hides a kept shell with a stale agent label (presented: 
   const frame = h.view.render(h.cx);
   expect(Boolean(byId(frame, 'ag-old-shell'))).toBe(false);
   expect(Boolean(byId(frame, 'ag-real-pi'))).toBe(true);
+  expect(Boolean(byId(frame, 'ag-still-reporting'))).toBe(true);
 });
 
 it('groups the old pane under its home without changing local focus or Reconnect', async ({ onTestFinished }) => {

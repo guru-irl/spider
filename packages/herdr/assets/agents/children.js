@@ -82,10 +82,13 @@ const state = t => typeof t.status === 'string' ? t.status : t.status?.state ?? 
 const isJob = (t, labels, kinds) => Boolean(t.labels[labels.job]) && [kinds.exec, kinds.execFile, kinds.batch].includes(t.labels[labels.kind]);
 const isConsole = (t, labels, kinds) => t.labels[labels.kind] === kinds.remoteConsole;
 
+const shellNames = new Set(['zsh', 'bash', 'fish', 'sh', 'dash', 'nu', 'pwsh', 'powershell', 'cmd', 'elvish', 'xonsh', 'tcsh', 'csh', 'ksh', 'ion']);
+
 function isStaleSessionShell(agent, terminal) {
   if (!terminal?.labels?.['spider.session']) return false;
   const programs = [agent?.program, terminal.program].filter(Boolean);
-  return programs.some(program => program.shell === true || program.key === 'shell')
+  // Without argv Herdr reports a generic Shell, not the name of a running shell.
+  return programs.some(program => (program.shell === true || program.key === 'shell') && shellNames.has(program.name?.toLowerCase()))
     && !programs.some(program => program.agent === true || program.key?.toLowerCase() === 'pi' || program.name?.toLowerCase() === 'pi');
 }
 

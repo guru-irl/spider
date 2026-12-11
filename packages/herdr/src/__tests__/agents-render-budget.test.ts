@@ -100,7 +100,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
       if (state.throwFeed) throw new Error('read failed');
       return { feeds: state.feeds, errors: state.errors, moves: state.moves };
     }, stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
-    initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }) }, props: () => config,
+    initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }), notify() {} }, props: () => config,
     agents: () => { agentReads++; return structuredClone(state.agents); }, terminals: () => structuredClone(state.terminals), panes: () => structuredClone(state.panes), spaces: () => structuredClone(state.spaces), machines: () => structuredClone(state.machines),
     focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => { sharedWrites++; sharedState.set(key, value); }, setAgentOrder() {},
     layout: () => ({ id: 'root', type: 'row', children: [

@@ -115,7 +115,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   const spaces = [{ id: 's1', index: 1, name: 'Work', machine: null, active: true, tabs: [{ id: 'tab', name: 'Writer', active: true, named: true, status: null }] }];
   const stored = new Map<string, string>(), state = new Map<string, unknown>([['agents.sort', 'machine']]);
   if (options.corruptStorage) { stored.set('changed', '{broken'); stored.set('pins', '{}'); }
-  const commands: [string, any][] = [], hcCalls: string[][] = [], execCalls: unknown[][] = [], timers: { delay: number; callback: (cx: any) => unknown; cancelled?: boolean; kind?: string }[] = [], copied: string[] = [], overlays: unknown[] = [], snapshots: any[] = [];
+  const commands: [string, any][] = [], hcCalls: string[][] = [], execCalls: unknown[][] = [], timers: { delay: number; callback: (cx: any) => unknown; cancelled?: boolean; kind?: string }[] = [], copied: string[] = [], overlays: unknown[] = [], notices: unknown[] = [], snapshots: any[] = [];
   const targets: any[] = [];
   let failed = false, addFails = false, notifications = 0, execStarted: (() => void) | null = null;
   let execResult: () => Promise<{ code: number; stdout: string; stderr: string }> = async () => ok({ ok: true, op: 'openSession', terminal: 'local' });
@@ -143,7 +143,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     Scrollbar: { vertical: () => element() }, gpuiBase: {}, TextView: { html: (id: string, value: string) => element(undefined, textViewMethods).id(id).child(value) },
     initMoveMenu() {}, renderMoveMenu: () => element(),
     projectNavigation: (snapshot: any) => { snapshots.push(snapshot); return [...targets]; },
-    herdr: version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false },
+    herdr: { ...(version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false }), notify: (notice: unknown) => notices.push(notice) },
     checking: () => options.checking ?? false,
     agents: () => nativeAgents, terminals: () => nativeTerminals, panes: () => [], machines: () => layouts, spaces: () => spaces,
     focused: () => ({ space: 's1', tab: 'tab', agent: null }), theme: () => palette, props: () => props,
@@ -188,7 +188,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
     return render(context);
   };
   return {
-    view, cx, host, nativeAgents, nativeTerminals, inventory, layouts, spaces, props, stored, state, commands, hcCalls, execCalls, timers, copied, overlays, snapshots, targets, waits, watches,
+    view, cx, host, nativeAgents, nativeTerminals, inventory, layouts, spaces, props, stored, state, commands, hcCalls, execCalls, timers, copied, overlays, notices, snapshots, targets, waits, watches,
     get notifications() { return notifications; },
     get readerClosed() { return readerClosed; },
     failRemote(value = true) { failed = value; },
@@ -363,7 +363,7 @@ it.each([[true, true, false], [true, false, false], [false, true, false], [false
 
     click({}, h.cx);
     expect(h.commands.filter(([name]) => name === 'pane.focus')).toEqual(replaced ? [['pane.focus', { pane: next.pane }]] : []);
-    if (!replaced) expect(h.overlays).toContainEqual(expect.objectContaining({ kind: 'toast', notification: expect.objectContaining({ title: 'Agent pane unavailable' }) }));
+    expect(h.notices).toEqual(replaced ? [] : [{ title: 'Agent pane unavailable', level: 'info' }]);
   });
 
 it.each([false, true].flatMap(snapshot => [
@@ -408,7 +408,7 @@ it.each([false, true].flatMap(snapshot => [
     click({}, h.cx);
     const unavailable = change === 'ambiguous' || change === 'different session';
     expect(h.commands.filter(([name]) => name === 'pane.focus')).toEqual(unavailable ? [] : [['pane.focus', { pane: old.pane }]]);
-    expect(h.overlays.some((overlay: any) => overlay.notification?.title === 'Agent pane unavailable')).toBe(unavailable);
+    expect(h.notices).toEqual(unavailable ? [{ title: 'Agent pane unavailable', level: 'info' }] : []);
   });
 
 it.each([false, true])('hides a kept shell with a stale agent label (presented: %s)', async presented => {

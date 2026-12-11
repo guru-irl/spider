@@ -82,9 +82,17 @@ const state = t => typeof t.status === 'string' ? t.status : t.status?.state ?? 
 const isJob = (t, labels, kinds) => Boolean(t.labels[labels.job]) && [kinds.exec, kinds.execFile, kinds.batch].includes(t.labels[labels.kind]);
 const isConsole = (t, labels, kinds) => t.labels[labels.kind] === kinds.remoteConsole;
 
+function isStaleSessionShell(agent, terminal) {
+  if (!terminal?.labels?.['spider.session']) return false;
+  const programs = [agent?.program, terminal.program].filter(Boolean);
+  return programs.some(program => program.shell === true || program.key === 'shell')
+    && !programs.some(program => program.agent === true || program.key?.toLowerCase() === 'pi' || program.name?.toLowerCase() === 'pi');
+}
+
 export function filterTopLevelAgents(agents, terminals, { labels, kinds }) {
   const hidden = new Set(terminals.filter(t => t.labels[labels.kind] === kinds.remoteObserver || t.labels[labels.kind] === kinds.subagentViewer || isJob(t, labels, kinds) || isConsole(t, labels, kinds)).map(t => t.address));
-  return agents.filter(a => !hidden.has(a.address));
+  const byAddress = new Map(terminals.map(t => [t.address, t]));
+  return agents.filter(a => !hidden.has(a.address) && !isStaleSessionShell(a, byAddress.get(a.address)));
 }
 
 // Retained run rows are roots. When the history is collapsed, only a retained

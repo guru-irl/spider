@@ -291,13 +291,13 @@
           "id": "b-navigation-a-agents-row-focus",
           "file": "main.js",
           "anchor": "\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) run(\"pane.focus\", { pane: a.pane }); }))\n        .when(!focusAvailable, el => el.tooltip(a.pane ? \"Machine unavailable\" : \"No pane available\"))",
-          "replacement": "\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) void this.peek(a.address); }))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
+          "replacement": "\n        .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
         },
         {
           "id": "b-navigation-a-agents-rail-focus",
           "file": "main.js",
           "anchor": "\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) run(\"pane.focus\", { pane: a.pane }); }))\n          .when(!focusAvailable, el => el.tooltip(a.pane ? \"Machine unavailable\" : \"No pane available\"))",
-          "replacement": "\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) void this.peek(a.address); }))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
+          "replacement": "\n          .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
         },
         {
           "id": "b-navigation-move-session-rail-hook",
@@ -315,7 +315,7 @@
           "id": "b-navigation-peek",
           "file": "main.js",
           "anchor": "  peek(addr) {",
-          "replacement": "  async peek(addr) {\n    const context = this.spiderCurrentNavigation(terminals());\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") return;\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    if (this.spiderModel?.snapshot?.paneNavigation || addr.includes(\"/\")) return;"
+          "replacement": "  sidebarPaneUnavailable() {\n    openOverlay({ kind: \"toast\", notification: { title: \"Agent pane unavailable\", level: \"info\" } });\n  }\n\n  sidebarReplacement(addr, session, current) {\n    if (!session) return null;\n    const machine = address => address.includes(\"/\") ? address.split(\"/\")[0] : null;\n    const paneAgents = new Set(filterTopLevelAgents(agents(), current, spiderProps().labelContract)\n      .filter(agent => agent.pane).map(agent => agent.address));\n    const matches = current.filter(t => t.state === \"live\" && paneAgents.has(t.address)\n      && machine(t.address) === machine(addr) && t.labels?.[\"spider.session\"] === session);\n    // Two live terminals with this identity are not interchangeable.\n    return matches.length === 1 ? matches[0].address : null;\n  }\n\n  clickSidebarAgent(a, canFocus, listed) {\n    if (!canFocus()) { this.sidebarPaneUnavailable(); return; }\n    const session = listed.find(t => t.address === a.address)?.labels?.[\"spider.session\"];\n    if (a.navigation) { void this.peek(a.address, { session }); return; }\n    const current = terminals(), shown = agents();\n    const old = current.some(t => t.address === a.address && t.state === \"live\")\n      ? shown.find(agent => agent.address === a.address)?.pane : null;\n    const address = old ? null : this.sidebarReplacement(a.address, session, current);\n    const pane = old ?? shown.find(agent => agent.address === address)?.pane;\n    if (pane) run(\"pane.focus\", { pane });\n    else this.sidebarPaneUnavailable();\n  }\n\n  async peek(addr, sidebar = null) {\n    const current = terminals();\n    const context = this.spiderCurrentNavigation(current);\n    if (context) {\n      let target = context.owners.get(addr);\n      if (sidebar?.session && (!target || !current.some(t => t.address === addr && t.state === \"live\"))) {\n        const replacement = this.sidebarReplacement(addr, sidebar.session, current);\n        target = context.owners.get(replacement);\n      }\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") {\n        if (sidebar) this.sidebarPaneUnavailable();\n        return;\n      }\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    if (sidebar) { this.sidebarPaneUnavailable(); return; }\n    if (this.spiderModel?.snapshot?.paneNavigation || addr.includes(\"/\")) return;"
         },
         {
           "id": "b-navigation-children",
@@ -645,13 +645,13 @@
           "id": "b-navigation-a-agents-row-focus",
           "file": "main.js",
           "anchor": "\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) run(\"pane.focus\", { pane: a.pane }); }))\n        .when(!focusAvailable, el => el.tooltip(a.pane ? \"Machine unavailable\" : \"No pane available\"))",
-          "replacement": "/* spider-look:b-native-row-focus */\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
+          "replacement": "/* spider-look:b-native-row-focus */\n        .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
         },
         {
           "id": "b-navigation-a-agents-rail-focus",
           "file": "main.js",
           "anchor": "\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) run(\"pane.focus\", { pane: a.pane }); }))\n          .when(!focusAvailable, el => el.tooltip(a.pane ? \"Machine unavailable\" : \"No pane available\"))",
-          "replacement": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
+          "replacement": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
         },
         {
           "id": "b-navigation-move-session-rail-hook",
@@ -669,7 +669,7 @@
           "id": "b-navigation-peek",
           "file": "main.js",
           "anchor": "  peek(addr) {",
-          "replacement": "  async peek(addr) {\n    const context = this.spiderCurrentNavigation(terminals());\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") return;\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;"
+          "replacement": "  sidebarPaneUnavailable() {\n    openOverlay({ kind: \"toast\", notification: { title: \"Agent pane unavailable\", level: \"info\" } });\n  }\n\n  sidebarReplacement(addr, session, current) {\n    if (!session) return null;\n    const machine = address => address.includes(\"/\") ? address.split(\"/\")[0] : null;\n    const paneAgents = new Set(filterTopLevelAgents(agents(), current, spiderProps().labelContract)\n      .filter(agent => agent.pane).map(agent => agent.address));\n    const matches = current.filter(t => t.state === \"live\" && paneAgents.has(t.address)\n      && machine(t.address) === machine(addr) && t.labels?.[\"spider.session\"] === session);\n    // Two live terminals with this identity are not interchangeable.\n    return matches.length === 1 ? matches[0].address : null;\n  }\n\n  clickSidebarAgent(a, canFocus, listed) {\n    if (!canFocus()) { this.sidebarPaneUnavailable(); return; }\n    const session = listed.find(t => t.address === a.address)?.labels?.[\"spider.session\"];\n    if (a.navigation) { void this.peek(a.address, { session }); return; }\n    const current = terminals(), shown = agents();\n    const old = current.some(t => t.address === a.address && t.state === \"live\")\n      ? shown.find(agent => agent.address === a.address)?.pane : null;\n    const address = old ? null : this.sidebarReplacement(a.address, session, current);\n    const pane = old ?? shown.find(agent => agent.address === address)?.pane;\n    if (pane) run(\"pane.focus\", { pane });\n    else this.sidebarPaneUnavailable();\n  }\n\n  async peek(addr, sidebar = null) {\n    const current = terminals();\n    const context = this.spiderCurrentNavigation(current);\n    if (context) {\n      let target = context.owners.get(addr);\n      if (sidebar?.session && (!target || !current.some(t => t.address === addr && t.state === \"live\"))) {\n        const replacement = this.sidebarReplacement(addr, sidebar.session, current);\n        target = context.owners.get(replacement);\n      }\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") {\n        if (sidebar) this.sidebarPaneUnavailable();\n        return;\n      }\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    if (sidebar) { this.sidebarPaneUnavailable(); return; }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;"
         },
         {
           "id": "b-navigation-children",
@@ -999,13 +999,13 @@
           "id": "b-navigation-a-agents-row-focus",
           "file": "main.js",
           "anchor": "\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) run(\"pane.focus\", { pane: a.pane }); }))\n        .when(!focusAvailable, el => el.tooltip(a.pane ? \"Machine unavailable\" : \"No pane available\"))",
-          "replacement": "/* spider-look:b-native-row-focus */\n        .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
+          "replacement": "/* spider-look:b-native-row-focus */\n        .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
         },
         {
           "id": "b-navigation-a-agents-rail-focus",
           "file": "main.js",
           "anchor": "\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) run(\"pane.focus\", { pane: a.pane }); }))\n          .when(!focusAvailable, el => el.tooltip(a.pane ? \"Machine unavailable\" : \"No pane available\"))",
-          "replacement": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => { if (canFocus()) { if (a.navigation) void this.peek(a.address); else run(\"pane.focus\", { pane: a.pane }); } }))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
+          "replacement": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))"
         },
         {
           "id": "b-navigation-move-session-rail-hook",
@@ -1023,7 +1023,7 @@
           "id": "b-navigation-peek",
           "file": "main.js",
           "anchor": "  peek(addr) {",
-          "replacement": "  async peek(addr) {\n    const context = this.spiderCurrentNavigation(terminals());\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") return;\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;"
+          "replacement": "  sidebarPaneUnavailable() {\n    openOverlay({ kind: \"toast\", notification: { title: \"Agent pane unavailable\", level: \"info\" } });\n  }\n\n  sidebarReplacement(addr, session, current) {\n    if (!session) return null;\n    const machine = address => address.includes(\"/\") ? address.split(\"/\")[0] : null;\n    const paneAgents = new Set(filterTopLevelAgents(agents(), current, spiderProps().labelContract)\n      .filter(agent => agent.pane).map(agent => agent.address));\n    const matches = current.filter(t => t.state === \"live\" && paneAgents.has(t.address)\n      && machine(t.address) === machine(addr) && t.labels?.[\"spider.session\"] === session);\n    // Two live terminals with this identity are not interchangeable.\n    return matches.length === 1 ? matches[0].address : null;\n  }\n\n  clickSidebarAgent(a, canFocus, listed) {\n    if (!canFocus()) { this.sidebarPaneUnavailable(); return; }\n    const session = listed.find(t => t.address === a.address)?.labels?.[\"spider.session\"];\n    if (a.navigation) { void this.peek(a.address, { session }); return; }\n    const current = terminals(), shown = agents();\n    const old = current.some(t => t.address === a.address && t.state === \"live\")\n      ? shown.find(agent => agent.address === a.address)?.pane : null;\n    const address = old ? null : this.sidebarReplacement(a.address, session, current);\n    const pane = old ?? shown.find(agent => agent.address === address)?.pane;\n    if (pane) run(\"pane.focus\", { pane });\n    else this.sidebarPaneUnavailable();\n  }\n\n  async peek(addr, sidebar = null) {\n    const current = terminals();\n    const context = this.spiderCurrentNavigation(current);\n    if (context) {\n      let target = context.owners.get(addr);\n      if (sidebar?.session && (!target || !current.some(t => t.address === addr && t.state === \"live\"))) {\n        const replacement = this.sidebarReplacement(addr, sidebar.session, current);\n        target = context.owners.get(replacement);\n      }\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") {\n        if (sidebar) this.sidebarPaneUnavailable();\n        return;\n      }\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    if (sidebar) { this.sidebarPaneUnavailable(); return; }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;"
         },
         {
           "id": "b-navigation-children",
@@ -1162,7 +1162,7 @@
   },
   "checks": {
     "0.1.13": {
-      "recordsHash": "4b6d26ff9142c3156a805fe36efa63d11e8bd20028edbc1e213e7c5ea4880e59",
+      "recordsHash": "a4204e8139661c45abc6e46ad9a9dde7354191b37add9fc75979dde533ef0da9",
       "inputHashes": {
         "agents/main.js": "bcc9407e7930a572c13cd43c48d80ef1e220f350dc4c790e43d20799d4f76d27",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1185,7 +1185,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "e73f5912d58b8614caa72aa13bcc784a432a9d9dd97ac52e9be10ad4078edc9c",
+        "agents/main.js": "d59339e7061693a7cc9e2387f14df55edf816c260d0484d386d070ebafe72163",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "d8d06247d3e9b6f749ad485f08c66b42cf43ffbe753a2f4b27f7c63a827b8932",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1213,7 +1213,7 @@
       }
     },
     "0.1.16": {
-      "recordsHash": "5f921082056517985fdf79e6661dde1eb0507136f1578cdc38af08b213cae1c8",
+      "recordsHash": "00c7c350eae05045a317385f5ee78a3f0093c6e2c5f79588e137da637f5a0bec",
       "inputHashes": {
         "agents/main.js": "466a65187176292690f7f579479ad7cce09eca25c074fb20b2131c739ae6aa6c",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1236,7 +1236,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "687bd87478a3954d655cc2d4860896df9aeb499df118d97e645fa9e95449be04",
+        "agents/main.js": "1195ae4234ab1e64636f719630ecfcc6f87faf63416e695a16cbe16e002730a0",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "04ef466ab13df6d98c8cbc0ad3b2bf6242b165c2ce40c06eccd9af3151ba9e87",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",
@@ -1264,7 +1264,7 @@
       }
     },
     "0.1.18": {
-      "recordsHash": "14055f06e3cf8fb5bb4832bb70cd2c5e3710f0607952ea0e6790718260b2bc2a",
+      "recordsHash": "c74c38a84f05335b67010ff3bf21db8509c0e65c3494e4ea3c3ef01aed0ca6f5",
       "inputHashes": {
         "agents/main.js": "ddfdb407c6953cd9e8b8be9b75fe52fe6004de2be07a9cc11175eb642039f22d",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
@@ -1287,7 +1287,7 @@
         "tabs/win-restore.svg": "69ccde33c78d83ce39972ef129e158dd09fb19d3002bd709047801802fbad51d"
       },
       "outputHashes": {
-        "agents/main.js": "71133dee03c9e85e8b073f2c3eebb6c25d754161ce9b866148bbc8a1179b6978",
+        "agents/main.js": "f1cefb42e1f851658ff10eade93bc510d08278f082b655d4dcd8ba18a11ccb4c",
         "agents/mod.json": "17d89d8b00e8e17343cda98c14838e338dba230957be7022d260362224db0b07",
         "menu/main.js": "56c0c7f40ce1974cf7b895b205e5b68db8bcc75ad79aa5f23c93a514bc8ad6d8",
         "menu/mod.json": "e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d",

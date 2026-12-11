@@ -337,6 +337,57 @@ it('0.1.16: focuses the native local pane when no pane snapshot is available', a
   await test.view.close();
 });
 
+it.each([[true, true, false], [true, false, false], [false, true, false], [false, false, false], [true, true, true], [false, true, true]])(
+  'a stale sidebar click follows its session or shows a notice (snapshot: %s, replacement: %s, old still listed: %s)', async (hasSnapshot, replaced, oldLingers) => {
+    const old = { ...agent('box-1.invalid/t1', 'box-1.invalid/p1'), space: 'box-1.invalid/s1', tab: 'box-1.invalid/tab' };
+    const next = replaced ? { ...old, address: 'box-1.invalid/t2', pane: 'box-1.invalid/p2' } : agent('local', 'p2');
+    const pane = (value: typeof old) => ({ pane: value.pane, terminal: value.address, tab: value.tab, cwd: '/fixture' });
+    const placements = [pane(old)];
+    const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => placements } });
+    onTestFinished(() => h.view.close());
+    const labels = { 'spider.session': 'writer', 'spider.kind': 'session' };
+    h.spaces.push({ ...h.spaces[0], id: old.space, machine: 'box-1.invalid', tabs: [{ ...h.spaces[0].tabs[0], id: old.tab }] } as any);
+    h.nativeAgents.splice(0, h.nativeAgents.length, old);
+    h.nativeTerminals.splice(0, h.nativeTerminals.length, terminal(old.address, labels));
+    const snapshot = { version: 1 as const, kind: 'snapshot' as const, revision: 1, complete: true, omittedRows: 0,
+      machines: [], targetFacts: {}, rows: [], presentations: [] };
+    if (hasSnapshot) {
+      h.view.spiderPaneSnapshot = snapshot;
+      h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot);
+    }
+    await h.ready();
+    const click = byId(h.view.render(h.cx), `ag-${old.address}`)!.events.on_click;
+    h.nativeAgents.splice(0, 1, next);
+    h.nativeTerminals.splice(0, oldLingers ? 0 : 1, terminal(next.address, labels));
+    placements.splice(0, 1, pane(next));
+
+    click({}, h.cx);
+    expect(h.commands.filter(([name]) => name === 'pane.focus')).toEqual(replaced ? [['pane.focus', { pane: next.pane }]] : []);
+    if (!replaced) expect(h.overlays).toContainEqual(expect.objectContaining({ kind: 'toast', notification: expect.objectContaining({ title: 'Agent pane unavailable' }) }));
+  });
+
+it.each([false, true])('hides a kept shell with a stale agent label (presented: %s)', async presented => {
+  const h = fixture('0.1.18', { presented, ports: { projectNavigation: navigation.projectNavigation } });
+  onTestFinished(() => h.view.close());
+  const labels = { 'spider.session': 'writer', 'spider.kind': 'session' };
+  const shell = { ...agent('old-shell', 'p5'), program: { key: 'shell', name: 'bash', shell: true } };
+  const pi = agent('real-pi', 'p6');
+  h.nativeAgents.splice(0, h.nativeAgents.length, shell, pi);
+  h.nativeTerminals.splice(0, h.nativeTerminals.length,
+    { ...terminal(shell.address, labels), program: shell.program },
+    { ...terminal(pi.address, labels), program: shell.program });
+  if (presented) {
+    const snapshot = { version: 1 as const, kind: 'snapshot' as const, revision: 1, complete: true, omittedRows: 0,
+      machines: [], targetFacts: {}, rows: [], presentations: [] };
+    h.view.spiderPaneSnapshot = snapshot;
+    h.view.spiderPaneIndex = navigation.indexPaneNavigation(snapshot);
+  }
+  await h.ready();
+  const frame = h.view.render(h.cx);
+  expect(Boolean(byId(frame, 'ag-old-shell'))).toBe(false);
+  expect(Boolean(byId(frame, 'ag-real-pi'))).toBe(true);
+});
+
 it('groups the old pane under its home without changing local focus or Reconnect', async ({ onTestFinished }) => {
   const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   onTestFinished(() => h.view.close());

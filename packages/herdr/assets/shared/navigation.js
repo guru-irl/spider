@@ -236,7 +236,7 @@ function presentedNavigation(snapshot) {
   const service = snapshot.paneSnapshot;
   const leftoverMachines = leftoverHomeMachines(snapshot.feeds, service.sessionHomes, snapshot.coreId, snapshot.terminals);
   // Another machine's agent counts only from its own pane in that machine's space here.
-  const facts = snapshot.agents.flatMap(agent => {
+  const facts = filterTopLevelAgents(snapshot.agents, snapshot.terminals, snapshot.contract).flatMap(agent => {
     const machine = machineOfAddress(agent.address);
     const terminal = snapshot.terminals.find(value => value.address === agent.address);
     const pane = snapshot.panes.find(value => value.terminal === agent.address);

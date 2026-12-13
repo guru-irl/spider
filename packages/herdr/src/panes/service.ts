@@ -13,7 +13,7 @@ import { prunePaneHistory } from './retention.js';
 import { createPaneMoveSlots, type PaneMoveArrival, type PaneMoveSlotAccess } from './move-slots.js';
 import type { MoveProgress } from '../../assets/shared/feed.js';
 import { encodePaneServiceRequest, parsePaneServiceRequest, parsePaneServiceReply, parsePanePresentation } from './codec.js';
-import { createPaneInventoryCache, createPaneServiceInventory, filterInventoryConsoles } from './inventory.js';
+import { createPaneInventoryCache, createPaneServiceInventory, filterInventoryConsoles, type RemoteInventorySnapshot } from './inventory.js';
 import { HERDR_LABELS } from '../contracts.js';
 import { confirmPresentationClose, parkPresentation, reconcilePendingClose, reconcilePresentationExit, samePaneTarget, type PaneLifecyclePorts } from './lifecycle.js';
 import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneSessionHomeHints, PaneTerminalFacts } from './types.js';
@@ -67,7 +67,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   let machines: readonly MachineChoice[] = [];
   let sourceSelection: PaneSourceSelection | undefined;
   let facts: Readonly<Record<string, PaneTerminalFacts>> = {};
-  const inventories = new Map<string, PrivatePaneInventory & Pick<MachineChoice, 'coreId' | 'machineId'> & { updatedAt: number | null }>();
+  const inventories = new Map<string, Omit<RemoteInventorySnapshot, 'machineKey'> & Pick<MachineChoice, 'machineId'>>();
   const retry = new Map<string, { after: number; failures: number }>();
   const pending = new Map<string, Promise<void>>();
   const replay = new Map<string, { bytes: string; reply: Promise<PaneServiceReply>; settledAt: number | null }>();
@@ -112,7 +112,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   }
   function unreachable(key: string) {
     const old = inventories.get(key);
-    if (old) inventories.set(key, { ...old, complete: false, stale: true, rows: old.rows.map(row => ({ ...row, status: 'unreachable' })) });
+    if (old) inventories.set(key, { ...old, complete: false, stale: true, displayRows: undefined, rows: old.rows.map(row => ({ ...row, status: 'unreachable' })) });
   }
   async function refresh(machine: MachineChoice) {
     const connected = machine.state === 'connected' && !!machine.coreId;
@@ -125,7 +125,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
         // the cached rows marked unreachable when the machine is disconnected or the read fails.
         const snapshot = await readInventory(machine, abort.signal);
         if (!connected && snapshot.rows.length === 0 && inventories.has(machine.key)) unreachable(machine.key);
-        else inventories.set(machine.key, { rows: snapshot.rows, complete: snapshot.complete, stale: snapshot.stale, coreId: machine.coreId, machineId: machine.machineId, updatedAt: snapshot.updatedAt });
+        else inventories.set(machine.key, { ...snapshot, machineId: machine.machineId });
         if (connected && snapshot.stale) {
           const failures = (retry.get(machine.key)?.failures ?? 0) + 1;
           retry.set(machine.key, { failures, after: ports.clock() + Math.min(1000 * 2 ** Math.min(failures - 1, 4), 10000) });
@@ -152,7 +152,8 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
       ? machine.coreId === console.target.coreId : machine.key === console.machineKey || machine.coreId === console.machineKey);
     for (const [key, page] of inventories) {
       if (!keys.has(key)) inventories.delete(key);
-      else inventories.set(key, { ...page, rows: filterInventoryConsoles(page.rows, includesConsole) });
+      else inventories.set(key, { ...page, rows: filterInventoryConsoles(page.rows, includesConsole),
+        displayRows: page.displayRows && filterInventoryConsoles(page.displayRows, includesConsole) });
     }
     for (const key of retry.keys()) if (!keys.has(key)) retry.delete(key);
     for (const key of leaseTicks.keys()) if (!keys.has(key)) leaseTicks.delete(key);
@@ -315,10 +316,10 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     const source = inventories.get(machine.key);
     return machine.state === 'connected' && source?.complete === true && !source.stale && source.coreId === machine.coreId && source.machineId === machine.machineId;
   }
-  const privateInventory = (): PrivatePaneInventory => {
+  const privateInventory = (forDisplay = false): PrivatePaneInventory => {
     const active = machines.map(machine => inventories.get(machine.key));
     const complete = (sourceSelection !== undefined || machines.length > 0) && machines.every(authoritative);
-    return { rows: active.flatMap(page => page?.rows ?? []), complete, stale: !complete || active.some(page => page?.stale) };
+    return { rows: active.flatMap(page => (forDisplay ? page?.displayRows : undefined) ?? page?.rows ?? []), complete, stale: !complete || active.some(page => page?.stale) };
   };
   function ownerLookupReady(request: Extract<PaneServiceRequest, { sessionId: unknown }>, inventory: PrivatePaneInventory): boolean {
     const matches = inventory.rows.filter(row => row.sessionId === request.sessionId && row.generation === request.generation);
@@ -375,7 +376,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
       // The first snapshot may bootstrap a service with no explicit startup.
       // Later polls read cached inventory; events and the timer refresh it.
       if (!reconciliationStarted) requestRefresh();
-      return paneSnapshot(visible, machines, privateInventory(), facts, request.withSessionHomes ? selection?.sessionHomes?.() : undefined);
+      return paneSnapshot(visible, machines, privateInventory(true), facts, request.withSessionHomes ? selection?.sessionHomes?.() : undefined);
     }
     const state = await ports.store.read();
     if (request.op === 'present-ready') {

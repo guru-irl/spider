@@ -405,6 +405,53 @@ it('closes the month reader and ledger when the panel close throws', async () =>
     try { ledger.close(); } catch { /* already closed */ }
   }
 });
+it.each([12000, 31000])('keeps a slow worker read alive after the deadline (%i ms)', async finishAt => {
+  vi.setSystemTime(now);
+  const roots = { ledgerFile: f.file, registryDb: join(f.root, 'absent.db'), sessionsDir: join(f.root, 'sessions'),
+    authPath: join(f.root, 'auth.json'), leaseDir: join(f.root, 'leases') };
+  const events = new EventEmitter(), port = new Port(), commands: UsageWorkerCommand[] = [];
+  let held: Extract<UsageWorkerCommand, { type: 'panel-usage' }> | undefined;
+  port.postMessage = event => { events.emit('message', event); };
+  const runtime = new UsageRuntime({ bundleUrl: 'file:///synthetic-worker.mjs', child: false, roots, supportsWorkers: () => true,
+    workerFactory: (_url, options) => {
+      void bootUsageWorker(port as unknown as MessagePort,
+        (options.workerData as { command: Extract<UsageWorkerCommand, { type: 'start' }> }).command,
+        { now: () => clock, discover: async () => { throw new Error('follower must not discover'); } });
+      return Object.assign(events, {
+        postMessage(command: UsageWorkerCommand) {
+          if (command.type === 'panel-usage') {
+            commands.push(command);
+            if (!held) { held = command; return; }
+          }
+          port.emit('message', command);
+        },
+        terminate: async () => 0, unref() {},
+      }) as unknown as UsageWorker;
+    } });
+  runtimes.push(runtime); runtime.start(false);
+  await vi.advanceTimersByTimeAsync(0);
+  const first = runtime.readPanel(now, 'human', 5000);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(await first).toBeNull();
+  if (finishAt > 30000) {
+    await vi.advanceTimersByTimeAsync(20000);
+    const next = runtime.readPanel(now + 30000, 'human', 5000);
+    expect(commands).toHaveLength(1);
+    expect(await next).toBeNull();
+  }
+  await vi.advanceTimersByTimeAsync(finishAt - (finishAt > 30000 ? 30000 : 10000));
+  expect(held).toBeDefined();
+  port.emit('message', held!);
+  expect(work.historyPasses).toBeGreaterThan(0);
+  const { historyPasses, ownership } = work;
+  const nextAt = finishAt > 30000 ? 60000 : 30000;
+  await vi.advanceTimersByTimeAsync(nextAt - finishAt);
+  const warm = await runtime.readPanel(now + nextAt, 'human', 5000);
+  expect(warm?.monthCost.credits).toBe(5);
+  expect(commands).toHaveLength(2);
+  expect(work.historyPasses).toBe(historyPasses);
+  expect(work.ownership).toBe(ownership);
+});
 it.each([{ cadence: 1000, kind: 'call' }, { cadence: 30000, kind: 'call' },
   { cadence: 1000, kind: 'checkpoint' }, { cadence: 30000, kind: 'checkpoint' }])('bounds $kind invalidation fan-out with three followers requesting every $cadence ms', async ({ cadence, kind }) => {
   vi.setSystemTime(now);

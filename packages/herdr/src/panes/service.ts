@@ -81,6 +81,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   let activeRequests = 0;
   let queuedRequests = 0;
   let initialized = false;
+  let reconciliationStarted = false;
   let refreshRequested = false;
   const leaseTicks = new Map<string, number>();
   const renewing = new Map<string, Promise<void>>();
@@ -253,6 +254,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   function reconcile(): Promise<void> {
     if (refreshing) return refreshing;
     initialized = true;
+    reconciliationStarted = true;
     refreshing = withHcOperation(async () => {
       await live();
       const moves = await ports.moveProgress?.(abort.signal).catch(() => null);
@@ -355,7 +357,9 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
       // A concurrent refresh may have selected new sources before retiring their bindings.
       const selection = sourceSelection;
       const visible = selection ? { ...state, presentations: state.presentations.filter(p => !excludedPresentation(p, selection.excluded)) } : state;
-      requestRefresh();
+      // The first snapshot may bootstrap a service with no explicit startup.
+      // Later polls read cached inventory; events and the timer refresh it.
+      if (!reconciliationStarted) requestRefresh();
       return paneSnapshot(visible, machines, privateInventory(), facts, request.withSessionHomes ? selection?.sessionHomes?.() : undefined);
     }
     const state = await ports.store.read();

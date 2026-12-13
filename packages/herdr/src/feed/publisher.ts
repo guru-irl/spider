@@ -3,7 +3,7 @@
 import { constants, type Stats } from 'node:fs';
 import { chmod, lstat, mkdir, open, rename, rm, rmdir } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import type { Owner, SessionFeed } from '../contracts.js';
 import { applyFeedHeartbeat, parseFeed, runForFeedWire } from '../../assets/shared/feed.js';
 import { ensureFeedWriter, releaseFeedWriter, withFeedWriterLock, feedWriterLiveness, removeDeadFeedWriter } from './writer.js';
@@ -60,15 +60,24 @@ export async function readPrivateText(path: string, maxBytes: number): Promise<s
     return bytes.subarray(0, bytesRead).toString('utf8');
   } finally { await file.close(); }
 }
-export async function atomicPrivateWrite(path: string, text: string): Promise<void> {
+export function atomicPrivateWrite(path: string, text: string): Promise<void> {
+  return publishPrivateText(path, text, join(dirname(path), `.${randomUUID()}.part`), true);
+}
+async function publishPrivateText(path: string, text: string, temporary: string, durable: boolean): Promise<void> {
   await privateDirectory(dirname(path));
   await rejectSymlinks(path);
-  const temporary = join(dirname(path), `.${randomUUID()}.part`);
   const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
-    await file.writeFile(text, 'utf8'); await file.sync(); await file.close();
+    try { await file.writeFile(text, 'utf8'); if (durable) await file.sync(); }
+    finally { await file.close(); }
     await rejectSymlinks(path); await rename(temporary, path);
-  } finally { await file.close(); await rm(temporary, { force: true }); }
+  } finally { await rm(temporary, { force: true }); }
+}
+const feedStagingId = randomUUID();
+// Only called under the session's writer lock. The process nonce also keeps
+// a crashed writer's abandoned staging file from blocking its replacement.
+function publishFeedFile(path: string, text: string, kind: 'snapshot' | 'heartbeat'): Promise<void> {
+  return publishPrivateText(path, text, join(dirname(path), `.${basename(path)}.${feedStagingId}.part`), kind === 'snapshot');
 }
 interface Published {
   stamp: string; generation: string; lifecycle: SessionFeed['lifecycle']; contentHash?: string; receipt?: symbol;
@@ -108,7 +117,8 @@ async function writeHeartbeat(root: string, owner: Pick<Owner, 'sessionId' | 'ge
   if (value.heartbeat && updatedAt - value.heartbeat.at < 1000 && await unchanged(file, value.heartbeat.stamp, 1024)) return;
   const text = JSON.stringify({ version: 1, sessionId: owner.sessionId, generation: owner.generation, updatedAt });
   if (Buffer.byteLength(text) > 1024) throw feedError('heartbeat-too-large');
-  await atomicPrivateWrite(file, text);
+  // A lost heartbeat only makes readers fall back to the last snapshot.
+  await publishFeedFile(file, text, 'heartbeat');
   value.heartbeat = { at: updatedAt, stamp: stamp(await privateMetadata(file, 1024)) };
 }
 export function sessionFeedWritePending(root: string, owner: Pick<Owner, 'sessionId' | 'generation'>): boolean {
@@ -223,7 +233,7 @@ async function writeSessionFeed(root: string, feed: SessionFeed): Promise<symbol
   let receipt: symbol | undefined;
   await withFeedWriterLock(root, feed.sessionId, async () => {
     await ensureFeedWriter(root, feed);
-    await atomicPrivateWrite(file, text);
+    await publishFeedFile(file, text, 'snapshot');
     const previous = published.get(key);
     const value: Published = { stamp: stamp(await privateMetadata(file, MAX_FEED_BYTES)), contentHash, generation: feed.generation, lifecycle: feed.lifecycle, receipt: Symbol('feed-publication'),
       ...(previous?.generation === feed.generation && previous.heartbeat ? { heartbeat: previous.heartbeat } : {}) };

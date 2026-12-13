@@ -660,6 +660,31 @@ test('cold auxiliary lookup refreshes and finds an existing owner before launch'
   } finally { await service.stop(); }
 });
 
+test('an incomplete source shows observed statuses without replacing the cache or authorizing a launch', async ({ onTestFinished }) => {
+  const f = await fixture(), row = availableOwnerRow(f.presentation), launch = observeOwnerLookup(f);
+  const cache = createPaneInventoryCache(f.ports.root);
+  let now = 100, observed = false;
+  f.ports.clock = () => now;
+  f.ports.inventory = async () => ({ version: 1, rows: observed ? [row] as never : [], next: null, complete: !observed });
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  await service.reconcile();
+  expect(await cache.readCache('box-1.invalid')).toMatchObject({ updatedAt: 100, page: { rows: [] } });
+
+  observed = true;
+  now = 200;
+  await service.reconcile();
+  const snapshot = { version: 1 as const, op: 'snapshot' as const, operationId: 'partial-source' };
+  const display = { kind: 'snapshot', complete: false, rows: [{ sessionId: 'session-1', status: 'working' }] };
+  await expect(service.request(snapshot)).resolves.toMatchObject(display);
+  now = 1_500; // The service may retry before the inventory reader's five-second backoff ends.
+  await service.reconcile();
+  await expect(service.request(snapshot)).resolves.toMatchObject(display);
+  await expect(service.request(coldAuxiliary)).resolves.toMatchObject({ outcome: { status: 'pending', reason: 'inventory-unavailable' } });
+  expect(launch).not.toHaveBeenCalled();
+  expect(await cache.readCache('box-1.invalid')).toMatchObject({ updatedAt: 100, page: { rows: [] } });
+});
+
 test('persisted owner rows cannot authorize a launch when refresh fails', async () => {
   const f = await fixture(true), row = availableOwnerRow(f.presentation), launch = observeOwnerLookup(f);
   f.ports.inventory = vi.fn(async () => ({ version: 1 as const, rows: [row] as never, next: null, complete: true }));

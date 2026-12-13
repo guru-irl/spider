@@ -13,6 +13,8 @@ import type { MachineChoice, PaneAgentRow, PaneConsoleRow, PaneInventoryPage } f
 export interface RemoteInventorySnapshot {
   machineKey: string; coreId: CoreId | null; updatedAt: number | null;
   complete: boolean; stale: boolean; rows: readonly PaneAgentRow[];
+  /** Fresh rows from an explicitly incomplete scan. Never cached or used for actions. */
+  displayRows?: readonly PaneAgentRow[];
 }
 export interface PaneInventoryPorts {
   readPage(machine: MachineChoice, cursor: string | null, signal?: AbortSignal): Promise<unknown>;
@@ -172,7 +174,7 @@ export function createRemotePaneInventoryReader(ports: PaneRemoteInventoryTransp
     return result.page;
   };
 }
-interface Flight { promise: Promise<RemoteInventorySnapshot>; retryAt: number; failed: boolean }
+interface Flight { promise: Promise<RemoteInventorySnapshot>; retryAt: number; failed: boolean; hasDisplayRows?: boolean }
 const flights = new WeakMap<PaneInventoryPorts, Map<string, Flight>>();
 function validatePage(value: unknown, machine: MachineChoice): PaneInventoryPage {
   const page = parsePaneInventoryPage(value), ids = new Set<string>();
@@ -208,7 +210,7 @@ export async function readRemotePaneInventory(machine: MachineChoice, cursor: st
   const previous = map.get(key);
   if (previous) {
     if (!previous.failed) return previous.promise;
-    if (ports.clock() < previous.retryAt) return unavailable(machine, ports);
+    if (ports.clock() < previous.retryAt) return previous.hasDisplayRows ? previous.promise : unavailable(machine, ports);
     map.delete(key);
   }
   const flight: Flight = { promise: Promise.resolve(empty(machine)), retryAt: 0, failed: false };
@@ -217,7 +219,7 @@ export async function readRemotePaneInventory(machine: MachineChoice, cursor: st
   const updatedAt = ports.clock();
   // Reserve room for metadata and for status changes when returning a stale snapshot.
   const metadataBytes = Buffer.byteLength(JSON.stringify({ ...empty(machine), updatedAt })) + 1024;
-  let sourceBytes = metadataBytes, projectedBytes = metadataBytes, expired = false;
+  let sourceBytes = metadataBytes, projectedBytes = metadataBytes, expired = false, incompletePage = false;
   const walk = async (): Promise<RemoteInventorySnapshot> => {
     let next: string | null = null;
     for (let pageNumber = 0; pageNumber < MAX_PAGES; pageNumber++) {
@@ -230,7 +232,10 @@ export async function readRemotePaneInventory(machine: MachineChoice, cursor: st
         if (partial.length >= MAX_ROWS || sourceBytes + sourceSize > PANE_REPLY_LIMIT || projectedBytes + displaySize > PANE_REPLY_LIMIT) throw new HerdrError('pane-inventory-too-large', 'Inventory snapshot exceeds its bound');
         ids.add(row.sessionId); partial.push(row); sourceBytes += sourceSize; projectedBytes += displaySize;
       }
-      if (!page.complete) throw new HerdrError('pane-inventory-incomplete', 'Source inventory is incomplete');
+      if (!page.complete) {
+        incompletePage = true;
+        throw new HerdrError('pane-inventory-incomplete', 'Source inventory is incomplete');
+      }
       if (page.next === null) return { machineKey: machine.key, coreId: machine.coreId, updatedAt, complete: true, stale: false, rows: partial };
       if (cursors.has(page.next)) throw new HerdrError('invalid-pane-cursor', 'Inventory cursor repeated');
       cursors.add(page.next); next = page.next;
@@ -251,7 +256,10 @@ export async function readRemotePaneInventory(machine: MachineChoice, cursor: st
       flight.failed = true;
       // A hung read stays single-flight, even after the visible deadline.
       flight.retryAt = settled ? ports.clock() + 5000 : Number.POSITIVE_INFINITY;
-      return unavailable(machine, ports, partial);
+      const fallback = await unavailable(machine, ports, partial);
+      if (!incompletePage || !partial.length) return fallback;
+      flight.hasDisplayRows = true;
+      return { ...fallback, displayRows: partial.map(row => project(row, machine)) };
     } finally { clearTimeout(timer); }
   })();
   return flight.promise;

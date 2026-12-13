@@ -208,6 +208,17 @@ it('does not add a native call on top of the historical copy it replaces', async
   expect(panel(now + 30_000)?.monthCost.credits).toBe(11);
   expect(panel(now + 300_000)?.monthCost.credits).toBe(11);
 });
+it('waits for the rebuild before replacing a cached report with native detail', async () => {
+  f.ledger.apply(dashboardBatch([dashboardCall('cached-report', { sessionId: 'human', runId: 'reported-run',
+    actor: 'subagent', ts: now - 2, sourceKind: 'report', aggregate: true })]));
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(11);
+  f.ledger.apply(dashboardBatch([dashboardCall('native-detail', { sessionId: 'human', runId: 'reported-run',
+    actor: 'subagent', ts: now - 1 })]));
+  expect(panel(now + 30_000)?.monthCost.credits).toBe(11);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(11);
+});
 it('adds newly visible calls and drops expired calls from the trailing fallback', async () => {
   const at = START + 9 * DAY;
   f.db.exec('DELETE FROM counter_snapshots');

@@ -22,7 +22,7 @@ export class PanelCreditRange {
   #previous = { start: 0, end: 0, rowid: 0 };
   #factors = new Map<number, number>();
   #generations = new Map<string, number>();
-  #coveredRuns = '[]';
+  #coveredRuns = new Set<string>();
 
   read(ctx: DashboardQueryContext, period: Period, billingStart: number, session?: { id: string; scope: () => Scope | null }): { calls: number; credits: number | null } {
     if (session && !supportedDetailId(session.id)) return { calls: 0, credits: null };
@@ -70,10 +70,12 @@ export class PanelCreditRange {
         day.credits = day.priced ? day.credits + sign * row.credits : 0;
       }
     }
+    const admittedReports: Slice[] = [];
     if (stale && (rowid > this.#previous.rowid || exists.get(this.#previous.end, now))) {
-      for (const row of deltaCalls(ctx, from, now, this.#previous, seed.rowid, this.#generations, this.#coveredRuns, session?.id)) {
+      for (const row of deltaCalls(ctx, from, now, this.#previous, seed.rowid, this.#generations, JSON.stringify([...this.#coveredRuns]), session?.id)) {
         const day = days.get((Math.floor(row.ts / DAY_MS) + 1) * DAY_MS)!;
         day.calls++;
+        if (row.isReport) admittedReports.push([0, row.ts, row.ts + 1]);
         if (row.aic !== null) { day.priced++; day.credits += row.aic; }
       }
     }
@@ -84,15 +86,16 @@ export class PanelCreditRange {
       // A newer source generation can replace rows already in these subtotals.
       this.#generations = new Map((ctx.db.prepare('SELECT path,generation FROM import_state WHERE generation>0').all() as { path: string; generation: number }[])
         .map(row => [row.path, row.generation]));
-      // Preserve coverage from this snapshot even if later ingestion removes an edge or report.
-      const covered = ctx.db.prepare(`WITH RECURSIVE ${selectionCtes},
-        seeded_coverage(id) AS (
-          SELECT r.run_id FROM calls r INDEXED BY calls_reports
-          WHERE r.is_report=1 AND r.ts>=? AND r.ts<? AND ${selectedPredicate('r', storedSelection(ctx.db))}
-          UNION SELECT edges.child FROM seeded_coverage JOIN edges ON edges.parent=seeded_coverage.id
-        ) SELECT id FROM seeded_coverage`).all(from, now) as { id: string }[];
-      this.#coveredRuns = JSON.stringify(covered.map(row => row.id));
+      // Preserve coverage even if later ingestion removes an edge or report.
+      this.#coveredRuns = new Set(reportCoverage(ctx, [[0, from, now]]));
       this.#factors.clear();
+    } else {
+      // A future-dated report can become visible on either delta path.
+      if (!stale && added.length) {
+        const reportExists = ctx.db.prepare('SELECT 1 FROM calls INDEXED BY calls_period_read WHERE ts>=? AND ts<? AND is_report=1 LIMIT 1');
+        if (added.some(([, start, end]) => reportExists.get(start, end))) admittedReports.push(...added);
+      }
+      if (admittedReports.length) for (const id of reportCoverage(ctx, admittedReports)) this.#coveredRuns.add(id);
     }
     const used = [...days].filter(([, day]) => day.calls);
     if (!used.length) return { calls: 0, credits: null };
@@ -107,11 +110,23 @@ export class PanelCreditRange {
   }
 }
 
-type Call = { id: number; ts: number; actor: string; aic: number | null; sessionId: string | null; runId: string | null; sourceFile: string; generation: number };
+function reportCoverage(ctx: DashboardQueryContext, slices: Slice[]): string[] {
+  const rows = ctx.db.prepare(`WITH RECURSIVE ${selectionCtes},
+    seeded_coverage(id) AS (
+      SELECT r.run_id FROM calls r INDEXED BY calls_reports
+      WHERE r.is_report=1 AND EXISTS (SELECT 1 FROM json_each(?) slice
+        WHERE r.ts>=json_extract(slice.value,'$[1]') AND r.ts<json_extract(slice.value,'$[2]'))
+        AND ${selectedPredicate('r', storedSelection(ctx.db))}
+      UNION SELECT edges.child FROM seeded_coverage JOIN edges ON edges.parent=seeded_coverage.id
+    ) SELECT id FROM seeded_coverage`).all(JSON.stringify(slices)) as { id: string }[];
+  return rows.map(row => row.id);
+}
+
+type Call = { id: number; ts: number; actor: string; aic: number | null; sessionId: string | null; runId: string | null; sourceFile: string; generation: number; isReport: number };
 const DELTA_PAGE = 512;
 function* deltaCalls(ctx: DashboardQueryContext, from: number, to: number, previous: { end: number; rowid: number }, seededRowid: number, generations: Map<string, number>, coveredRuns: string, sessionId?: string): Iterable<Call> {
   const selected = selectedPredicate('c', storedSelection(ctx.db));
-  const cols = 'c.rowid AS id,c.ts,c.actor,c.aic,c.session_id AS sessionId,c.run_id AS runId,c.source_file AS sourceFile,c.source_generation AS generation';
+  const cols = 'c.rowid AS id,c.ts,c.actor,c.aic,c.session_id AS sessionId,c.run_id AS runId,c.source_file AS sourceFile,c.source_generation AS generation,c.is_report AS isReport';
   // Reports, native details that supersede a cached report, and replacements
   // for a copied call are corrections, not additive usage.
   const additive = `(c.rowid<=@seededRowid OR (c.is_report=0 AND NOT EXISTS (

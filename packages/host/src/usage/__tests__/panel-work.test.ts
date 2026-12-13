@@ -300,6 +300,21 @@ it('waits for the rebuild before replacing a cached report with native detail', 
   expect(panel(now + 30_000)?.monthCost.credits).toBe(11);
   expect(panel(now + 300_000)?.monthCost.credits).toBe(13);
 });
+it.each(['unchanged', 'dirty'] as const)('defers native detail after a report becomes visible on a %s ledger', async revision => {
+  const price = (aic: number) => ({ status: 'priced' as const, aic,
+    components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' as const });
+  f.ledger.apply(dashboardBatch([dashboardCall('future-report', { sessionId: 'human', runId: 'future-run',
+    actor: 'subagent', ts: now + 1, sourceKind: 'report', aggregate: true, price: price(1) })]));
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(10);
+  if (revision === 'dirty') f.ledger.apply(dashboardBatch([dashboardCall('unrelated-revision', { sessionId: 'other', sourceFile: 'synthetic/other.jsonl', ts: now - 1 })]));
+  expect(panel(now + 30000)?.monthCost.credits).toBe(11);
+  f.ledger.apply(dashboardBatch([dashboardCall('future-native', { sessionId: 'human', runId: 'future-run',
+    actor: 'subagent', ts: now + 2, price: price(3) })]));
+  expect(panel(now + 60000)?.monthCost.credits).toBe(11);
+  expect(panel(now + 300000)?.monthCost.credits).toBe(13);
+});
 it.each(['new', 'preexisting', 'edge removed'] as const)('defers %s child detail covered by a replaced parent report', async childKind => {
   const price = (aic: number) => ({ status: 'priced' as const, aic,
     components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' as const });

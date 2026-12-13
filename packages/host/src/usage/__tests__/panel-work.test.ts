@@ -33,12 +33,6 @@ vi.mock('../ledger.js', async original => {
     return ledger;
   } };
 });
-vi.mock('../query-redesign-shared.js', async original => {
-  const actual = await original<typeof import('../query-redesign-shared.js')>();
-  return { ...actual, readCorrectedTotal: (...args: Parameters<typeof actual.readCorrectedTotal>) => {
-    work.totals++; return actual.readCorrectedTotal(...args);
-  } };
-});
 vi.mock('../dashboard-reader.js', async original => {
   const actual = await original<typeof import('../dashboard-reader.js')>();
   return { ...actual, openDashboardReader: (...args: Parameters<typeof actual.openDashboardReader>) => {
@@ -49,11 +43,13 @@ vi.mock('../dashboard-reader.js', async original => {
       if (work.failRead) throw new Error('injected read failure');
       return reader.snapshot(ctx => {
         const captured = captureQueries(ctx, () => read(ctx));
-        const plans = explainQueries(ctx.db, captured.queries);
+        // MAX(rowid) seeks the last row without walking the ledger.
+        const plans = explainQueries(ctx.db, captured.queries.filter(query => query.sql !== 'SELECT COALESCE(MAX(rowid),0) AS id FROM calls'));
         assertCallPlans(plans);
         work.fits += callPassQueries(ctx.db, captured.queries.filter(query => query.calibration !== undefined)).length;
         work.ownership += callPassQueries(ctx.db, captured.queries.filter(query => query.sql.includes('AS own FROM json_each'))).length;
         work.historyPasses += callPassQueries(ctx.db, captured.queries.filter(query => /\b(SUM|COUNT)\(/i.test(query.sql))).length;
+        work.totals += captured.queries.filter(query => query.sql.includes('COUNT(aic)') && !query.sql.includes('@sessions')).length;
         return captured.value as T;
       });
     }, close() { work.closed++; reader.close(); if (work.failClose) { work.failClose = false; throw new Error('injected close failure'); } } };
@@ -70,7 +66,7 @@ const runtimes: UsageRuntime[] = [];
 const now = START + 4.5 * DAY;
 beforeEach(() => {
   vi.useFakeTimers();
-  Object.assign(work, { totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, failRead: false, failClose: false, writable: undefined, readers: [] });
+  Object.assign(work, { totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, historyPasses: 0, failRead: false, failClose: false, writable: undefined, readers: [] });
   clock = now;
   f = createDashboardFixture(false); p = new Port();
   const price = (aic: number) => ({ status: 'priced' as const, aic,
@@ -176,6 +172,69 @@ it('does not rescan an oversized session or the account on a warm refresh', asyn
   expect(work.ownership).toBe(ownership);
   expect(work.historyPasses).toBe(historyPasses);
 });
+it('adds new calls without a month rebuild while checkpoints and corrections advance the revision', async () => {
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(10);
+  const { historyPasses, ownership } = work;
+  f.db.prepare('INSERT INTO import_state(path,generation,offset,size,last_ingest_at) VALUES (?,0,1,2,?)').run('unrelated.jsonl', now);
+  f.db.exec("UPDATE calls SET aic=25 WHERE id='own'");
+  f.ledger.apply(dashboardBatch([dashboardCall('late-new-call', { sessionId: 'human', ts: now - 1 })]));
+  for (let i = 1; i < 10; i++) {
+    f.db.exec("UPDATE import_state SET offset=offset+1,size=size+1 WHERE path='unrelated.jsonl'");
+    expect(panel(now + i * 30_000)?.monthCost.credits).toBe(11);
+  }
+  expect(work.historyPasses).toBe(historyPasses);
+  expect(work.ownership).toBe(ownership);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(26);
+  expect(work.historyPasses).toBeGreaterThan(historyPasses);
+});
+it('includes every new call even when a page boundary splits one timestamp', async () => {
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(10);
+  f.ledger.apply(dashboardBatch(Array.from({ length: 513 }, (_, i) =>
+    dashboardCall(`appended-page-${i}`, { sessionId: 'human', ts: now + 1 }))));
+  expect(panel(now + 30_000)?.monthCost.credits).toBe(523);
+  expect(panel(now + 60_000)?.monthCost.credits).toBe(523);
+});
+it('does not add a native call on top of the historical copy it replaces', async () => {
+  const ts = now - 1;
+  f.ledger.apply(dashboardBatch([dashboardCall('copied-call', { sessionId: 'human', ts, copied: true, responseId: 'same-response' })]));
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(11);
+  f.ledger.apply(dashboardBatch([dashboardCall('canonical-call', { sessionId: 'human', ts, responseId: 'same-response' })]));
+  expect(panel(now + 30_000)?.monthCost.credits).toBe(11);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(11);
+});
+it('adds newly visible calls and drops expired calls from the trailing fallback', async () => {
+  const at = START + 9 * DAY;
+  f.db.exec('DELETE FROM counter_snapshots');
+  f.ledger.apply(dashboardBatch([
+    dashboardCall('trailing-first', { ts: at - 7 * DAY, sessionId: 'human' }),
+    dashboardCall('just-beyond', { ts: at, sessionId: 'human' }),
+    dashboardCall('still-beyond', { ts: at + 1, sessionId: 'human' }),
+  ]));
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel(at)?.monthCost.credits).toBe(11);
+  expect(panel(at)?.pace.ratePerDay).toBeCloseTo(311 / 7, 10);
+  expect(panel(at + 1)?.monthCost.credits).toBe(12);
+  expect(panel(at + 1)?.pace.ratePerDay).toBeCloseTo(311 / 7, 10);
+  expect(panel(at + 2)?.monthCost.credits).toBe(13);
+  expect(panel(at + 2)?.pace.ratePerDay).toBeCloseTo(12 / 7, 10);
+});
+it('keeps an out-of-period report authoritative over an in-period detail call', async () => {
+  f.ledger.apply(dashboardBatch([
+    dashboardCall('covered', { ts: START + 1, sessionId: 'human', runId: 'detail-run', actor: 'subagent' }),
+    dashboardCall('covering', { ts: START - 1, sessionId: 'another', runId: 'report-run', actor: 'subagent',
+      sourceKind: 'report', aggregate: true }),
+  ], { coverageEdges: [{ reportRunId: 'report-run', includedRunId: 'detail-run', evidence: 'transcript' }] }));
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(10);
+});
 it('releases an idle panel identity and rebuilds it on the next panel read', async () => {
   // Idle workers release even the compact identity cache.
   await boot();
@@ -274,8 +333,8 @@ it.each([{ cadence: 1000, kind: 'call' }, { cadence: 30000, kind: 'call' },
     if (second * 1000 % cadence === 0) await read();
   }
   expect(revision()).not.toEqual(before);
-  expect(work.fits - fits).toBe(2 * fits);
-  expect(work.ownership - ownership).toBe(2 * ownership);
+  expect(work.fits).toBe(fits);
+  expect(work.ownership).toBe(ownership);
   expect(sent).toBe(9);
   expect(work.totals).toBe(0);
   const atRest = work.fits;
@@ -315,13 +374,15 @@ it('refreshes cached fits for counter-only appends without a call revision chang
   expect(value?.pace).toMatchObject({ used: 1450, ratePerDay: 180 });
   expect(work.fits).toBeGreaterThan(fits);
 });
-it('refreshes cached fits and session totals after a call commit', async () => {
+it('adds a new call immediately and refreshes cached fits at the next rebuild', async () => {
   await boot();
   expect(panel()?.monthCost.credits).toBe(5);
   const fits = work.fits;
   f.ledger.apply(dashboardBatch([dashboardCall('additional', { ts: START + 3 * DAY + 2, sessionId: 'human',
     price: { status: 'priced', aic: 20, components: { input: 20, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' } })]));
   expect(panel()?.monthCost.credits).toBe(15);
+  expect(work.fits).toBe(fits);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(15);
   expect(work.fits).toBeGreaterThan(fits);
 });
 it('does not cache panel values across owners, budgets, time ranges or calibration modes', async () => {
@@ -338,7 +399,7 @@ it('does not cache panel values across owners, budgets, time ranges or calibrati
   expect(panel()?.monthCost.credits).toBe(5);
   expect(panel(START + 32 * DAY)?.monthCost.credits).toBe(0);
 });
-it('invalidates ownership after a session metadata-only reassignment', async () => {
+it('applies a session metadata reassignment at the next rebuild', async () => {
   const session = (id: string, ownerSessionId: string | null) => ({ id, ownerSessionId, name: id, nameSource: 'name' as const,
     project: null, firstActivity: START, lastActivity: now, nameOrder: 1 });
   f.ledger.apply(dashboardBatch([dashboardCall('child', { sessionId: 'child', ts: START + 3 * DAY + 2 })], {
@@ -347,8 +408,9 @@ it('invalidates ownership after a session metadata-only reassignment', async () 
   await boot();
   expect(panel()?.monthCost.credits).toBe(5.5);
   f.db.exec("UPDATE sessions SET owner_session_id='other' WHERE id='child'");
-  expect(panel()?.monthCost.credits).toBe(5);
-  expect(panel(now, 'other')?.monthCost.credits).toBe(300.5);
+  expect(panel()?.monthCost.credits).toBe(5.5);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(5);
+  expect(panel(now + 300_000, 'other')?.monthCost.credits).toBe(300.5);
 });
 it('invalidates a missing identity when its first call is ingested', async () => {
   await boot();

@@ -49,7 +49,13 @@ function ownership(ctx: DashboardQueryContext, candidates: readonly string[] = [
   }
   return data;
 }
-function ownerFrom(data: Ownership, sessionId: string | null, runId: string | null): string | null {
+type OwnershipLookup = {
+  sessions: Pick<Map<string, Session>, 'get'>;
+  runs: Pick<Map<string, Run[]>, 'get'>;
+  humans: Pick<Set<string>, 'has'>;
+  childRuns: Pick<Map<string, Set<string>>, 'get'>;
+};
+function ownerFrom(data: OwnershipLookup, sessionId: string | null, runId: string | null): string | null {
   const walk = (kind: "s" | "r", id: string, seen: Set<string>): string | null => {
     const key = `${kind}:${id}`; if (seen.has(key)) return null;
     const next = new Set(seen); next.add(key);
@@ -85,7 +91,7 @@ function ownerFrom(data: Ownership, sessionId: string | null, runId: string | nu
     const owner = walk("r", runId, new Set());
     if (owner !== null) return owner;
     // Known cyclic/ambiguous run evidence must not be repaired by an arbitrary call id.
-    if (data.runs.has(runId)) return null;
+    if (data.runs.get(runId)?.length) return null;
   }
   return sessionId === null ? null : walk("s", sessionId, new Set());
 }
@@ -119,6 +125,34 @@ export function sessionOwnerResolver(ctx: DashboardQueryContext, candidates: rea
       data.humans.delete(row.session);
     }
   }
+  return (sessionId, runId) => ownerFrom(data, sessionId, runId);
+}
+
+/** The panel delta has few candidate rows. Resolve only their ancestor chains,
+ * using the same precedence and ambiguity checks as the bulk resolver. */
+export function panelOwnerResolver(ctx: DashboardQueryContext): (sessionId: string | null, runId: string | null) => string | null {
+  const session = ctx.db.prepare('SELECT id,owner_session_id AS owner,name,project,last_activity AS lastActive FROM sessions WHERE id=?');
+  const run = ctx.db.prepare('SELECT id,session_id AS session,parent_run_id AS parent,role,agent FROM runs_meta WHERE id=?');
+  const canonical = storedSelection(ctx.db) ? 'c.selection_shadowed = 0' : `NOT EXISTS (SELECT 1 FROM calls prior WHERE prior.fingerprint=c.fingerprint
+    AND (prior.copied,prior.source_file,prior.entry_id,prior.id)<(c.copied,c.source_file,c.entry_id,c.id))`;
+  const native = ctx.db.prepare(`SELECT 1 FROM calls c INDEXED BY calls_session_read WHERE c.session_id=? AND c.run_id IS NULL
+    AND c.copied=0 AND c.source_kind='transcript' AND c.actor IN ('parent','compaction','aux','warmer') AND ${canonical} LIMIT 1`);
+  const children = ctx.db.prepare(`SELECT DISTINCT run_id FROM calls INDEXED BY calls_session_read WHERE session_id=?
+    AND run_id IS NOT NULL AND copied=0 AND source_kind='transcript' LIMIT 2`);
+  const memo = <T>(read: (id: string) => T) => {
+    const values = new Map<string, T>();
+    return (id: string) => { if (!values.has(id)) values.set(id, read(id)); return values.get(id)!; };
+  };
+  const getSession = memo(id => session.get(id) as Session | undefined);
+  const evidence = memo(id => {
+    if (native.get(id)) return { human: true, runs: undefined };
+    const runs = new Set((children.all(id) as { run_id: string }[]).map(row => row.run_id));
+    return { human: !runs.size && getSession(id)?.owner === null, runs };
+  });
+  const data: OwnershipLookup = {
+    sessions: { get: getSession }, runs: { get: memo(id => run.all(id) as Run[]) },
+    humans: { has: id => evidence(id).human }, childRuns: { get: id => evidence(id).runs },
+  };
   return (sessionId, runId) => ownerFrom(data, sessionId, runId);
 }
 

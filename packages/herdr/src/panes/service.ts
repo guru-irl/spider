@@ -19,6 +19,7 @@ import { confirmPresentationClose, parkPresentation, reconcilePendingClose, reco
 import type { AppPaneCapabilities, FolderMapPort, MachineChoice, PaneActionOutcome, PaneAgentRow, PaneConsoleRow, PaneInventoryPage, PanePlacementStore, PanePresentation, PaneServiceReply, PaneServiceRequest, PaneSessionHomeHints, PaneTerminalFacts } from './types.js';
 export interface PaneService {
   request(input: PaneServiceRequest): Promise<PaneServiceReply>;
+  /** Wait for a pass that starts after this call. Concurrent callers can share the next pass. */
   reconcile(): Promise<void>;
   stop(): Promise<void>;
 }
@@ -83,6 +84,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   let initialized = false;
   let reconciliationStarted = false;
   let refreshRequested = false;
+  let nextReconcile: { done: Promise<void>; resolve(pass: Promise<void>): void; reject(error: HerdrError): void } | null = null;
   const leaseTicks = new Map<string, number>();
   const renewing = new Map<string, Promise<void>>();
   let renewalSweep: Promise<void> | null = null;
@@ -228,9 +230,8 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     if (prune) await ports.store.update(current => prunePaneHistory(current, removed));
   }
   function kickRefresh() {
-    if (!initialized || stopped || activeRequests || queuedRequests || refreshing || !refreshRequested) return;
-    refreshRequested = false;
-    void reconcile().catch(() => {});
+    if (!initialized || stopped || activeRequests || queuedRequests || refreshing || loading || (!refreshRequested && !nextReconcile)) return;
+    void startReconciliation().catch(() => {});
   }
   function requestRefresh() {
     if (!initialized || stopped) return;
@@ -252,7 +253,20 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     return work;
   }
   function reconcile(): Promise<void> {
-    if (refreshing) return refreshing;
+    if (stopped) return Promise.reject(new HerdrError('service-stopped', 'Presentation service stopped'));
+    if (!refreshing && !loading) return startReconciliation();
+    // An in-flight pass or inventory load may have already read the old source settings.
+    if (!nextReconcile) {
+      let resolve!: (pass: Promise<void>) => void, reject!: (error: HerdrError) => void;
+      const done = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+      nextReconcile = { done, resolve, reject };
+    }
+    return nextReconcile.done;
+  }
+  function startReconciliation(): Promise<void> {
+    const requested = nextReconcile;
+    nextReconcile = null;
+    refreshRequested = false;
     initialized = true;
     reconciliationStarted = true;
     refreshing = withHcOperation(async () => {
@@ -294,6 +308,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
         await pruneHistory(true);
       });
     }).finally(() => { refreshing = null; kickRefresh(); });
+    requested?.resolve(refreshing);
     return refreshing;
   }
   function authoritative(machine: MachineChoice): boolean {
@@ -506,6 +521,13 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
       void reply.then(() => { entry.settledAt = ports.clock(); }, () => { entry.settledAt = ports.clock(); });
       return response(reply);
     }, reconcile,
-    async stop() { if (stopped) return; stopped = true; abort.abort(); unsubscribe(); cancelTimer(); cancelLeaseTimer(); await queue; await refreshing?.catch(() => {}); await loading?.done.catch(() => {}); await renewalSweep; await Promise.all(renewing.values()); },
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      nextReconcile?.reject(new HerdrError('service-stopped', 'Presentation service stopped'));
+      nextReconcile = null;
+      abort.abort(); unsubscribe(); cancelTimer(); cancelLeaseTimer();
+      await queue; await refreshing?.catch(() => {}); await loading?.done.catch(() => {}); await renewalSweep; await Promise.all(renewing.values());
+    },
   };
 }

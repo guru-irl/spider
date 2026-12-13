@@ -7,7 +7,7 @@ import type { Value } from "./dashboard-v4-contract.js";
 import { PANEL_USAGE_INTERVAL_MS, type PanelUsage, type SourceErrorDiagnostics, type UsageRuntimeSnapshot, type UsageWorkerCommand, type UsageWorkerEvent } from "./protocol.js";
 
 type PanelRead = {
-  sessionId: string; budget: number | undefined; at: number; startedAt: number; month: number;
+  sessionId: string; budget: number | undefined; at: number; startedAt: number; month: number; mode: 'auto' | 'off';
   period?: PanelUsage['pace']['period']; promise: Promise<PanelUsage | null>; settled: boolean; subscribers: number;
 };
 const copyPanel = (value: PanelUsage | null): PanelUsage | null => value === null ? null : structuredClone(value);
@@ -66,7 +66,7 @@ export class UsageRuntime {
   private nextReadRequest = 0;
   private visitRequest?: { id: number; settle(value: Value | null): void };
   private panelRead: PanelRead | undefined;
-  private readonly panelRequests = new Map<number, { settle(value: PanelUsage | null): void }>();
+  private readonly panelRequests = new Map<number, { reading: PanelRead; settle(value: PanelUsage | null): void }>();
   private current: UsageRuntimeSnapshot = { health: null, counter: null, backfill: "pending", reconciliation: null, errorCode: null };
   constructor(private readonly options: UsageRuntimeOptions) {}
 
@@ -119,20 +119,33 @@ export class UsageRuntime {
       }
       return previous.promise.then(copyPanel);
     }
+    // A caller timeout does not cancel a synchronous worker read. Keep its
+    // slot until the worker replies so later ticks cannot queue the same work.
+    const inFlight = [...this.panelRequests.values()].find(({ reading }) => reading.sessionId === sessionId
+      && reading.budget === budget && reading.month === month && reading.mode === (this.calibrationMode ?? 'auto')
+      && now >= reading.at);
+    if (inFlight) {
+      const reading = inFlight.reading;
+      if (reading.settled || reading.subscribers >= 8) return Promise.resolve(null);
+      reading.subscribers++;
+      return reading.promise.then(copyPanel);
+    }
     if (this.panelRequests.size >= 8) return Promise.resolve(null);
     const requestId = ++this.nextReadRequest;
     let resolve!: (value: PanelUsage | null) => void;
     const promise = new Promise<PanelUsage | null>(done => { resolve = done; });
-    const reading: PanelRead = { sessionId, budget, at: now, startedAt, month, promise, settled: false, subscribers: 1 };
+    const reading: PanelRead = { sessionId, budget, at: now, startedAt, month, mode: this.calibrationMode ?? 'auto', promise, settled: false, subscribers: 1 };
     this.panelRead = reading;
-    const timer = setTimeout(() => settle(null), 10000);
+    const timer = setTimeout(() => { reading.settled = true; resolve(null); }, 10000);
     timer.unref?.();
     const settle = (value: PanelUsage | null) => {
-      clearTimeout(timer); this.panelRequests.delete(requestId); reading.settled = true;
+      clearTimeout(timer); this.panelRequests.delete(requestId);
+      if (reading.settled) return;
+      reading.settled = true;
       if (value) reading.period = value.pace.period;
       resolve(value === null ? null : { ...value, sampledAt: reading.at });
     };
-    this.panelRequests.set(requestId, { settle });
+    this.panelRequests.set(requestId, { reading, settle });
     this.send({ type: 'panel-usage', requestId, now, sessionId, budget });
     return promise.then(copyPanel);
   }

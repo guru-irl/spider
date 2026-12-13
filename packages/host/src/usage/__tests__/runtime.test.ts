@@ -112,6 +112,40 @@ it('does not queue replacement work after timeout until the sampling interval ex
   expect(panelCommands(f.worker)).toHaveLength(2);
   reply(f.worker, 1); expect((await next)?.monthCost.credits).toBe(5);
 });
+it('retains the worker limit after callers time out and releases a slot on a late reply', async () => {
+  const f = await panelFixture(), at = Date.now();
+  const pending = Array.from({ length: 8 }, (_, i) => f.runtime.readPanel(at, `session-${i}`));
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(await Promise.all(pending)).toEqual(Array(8).fill(null));
+  const overflow = f.runtime.readPanel(at + 30000, 'overflow');
+  expect(panelCommands(f.worker)).toHaveLength(8);
+  expect(await overflow).toBeNull();
+  reply(f.worker, 0);
+  const accepted = f.runtime.readPanel(at + 30000, 'overflow');
+  expect(panelCommands(f.worker)).toHaveLength(9);
+  reply(f.worker, 8);
+  expect((await accepted)?.monthCost.credits).toBe(5);
+});
+it('does not queue a timed-out duplicate when another session was requested later', async () => {
+  const f = await panelFixture(), at = Date.now();
+  const a = f.runtime.readPanel(at, 'human'), b = f.runtime.readPanel(at, 'other');
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(await Promise.all([a, b])).toEqual([null, null]);
+  const again = f.runtime.readPanel(at + 30000, 'human');
+  expect(panelCommands(f.worker)).toHaveLength(2);
+  expect(await again).toBeNull();
+  reply(f.worker, 0); reply(f.worker, 1);
+});
+it('does not reuse timed-out work across a calibration change', async () => {
+  const f = await panelFixture(), at = Date.now();
+  const old = f.runtime.readPanel(at, 'human');
+  await vi.advanceTimersByTimeAsync(10000); expect(await old).toBeNull();
+  f.runtime.configure(false, 'off');
+  const updated = f.runtime.readPanel(at + 30000, 'human');
+  expect(panelCommands(f.worker)).toHaveLength(2);
+  reply(f.worker, 0); reply(f.worker, 1);
+  expect((await updated)?.monthCost.credits).toBe(5);
+});
 it('rejects a ninth pending subscriber without waiting for the worker deadline', async () => {
   const f = await panelFixture(), pending = Array.from({ length: 8 }, () => f.runtime.readPanel(Date.now(), 'human'));
   const excess = f.runtime.readPanel(Date.now(), 'human'); let settled = false;

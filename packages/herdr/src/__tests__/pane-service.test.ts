@@ -143,6 +143,27 @@ test.each(['timer', 'event', 'both'])('%s during a pass queues one follow-up', a
   await service.stop();
   expect(scans).toBe(2);
 });
+test('an explicit reconcile applies opt-out after a pass selected the old sources', async ({ onTestFinished }) => {
+  const f = await fixture();
+  const machines = await f.ports.machines();
+  let enabled = true, release!: () => void, entered!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  f.ports.sourceSelection = async () => {
+    const excluded = !enabled;
+    return { machines: excluded ? [] : machines, excluded: () => excluded };
+  };
+  f.ports.targetFacts = async () => { entered(); await held; return {}; };
+  const service = createPaneService(f.ports);
+  onTestFinished(async () => { release(); await service.stop(); });
+  const old = service.reconcile();
+  await started;
+  enabled = false;
+  const optOut = service.reconcile();
+  release();
+  await Promise.all([old, optOut]);
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'opted-out' })).toMatchObject({ machines: [], presentations: [] });
+});
 test('a core heartbeat does not make the idle service reread placement', async ({ onTestFinished }) => {
   const f = await fixture(), read = vi.spyOn(f.ports.store, 'read');
   let notify!: (event: HcEvent) => void;

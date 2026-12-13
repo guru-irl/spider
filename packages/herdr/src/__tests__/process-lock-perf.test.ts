@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { processStartTime, resetProcessStartTimeForTests } from '../../../subagents/src/process-identity.js';
@@ -59,6 +61,89 @@ it('lets twenty local contenders finish with one ticket at a time', async () => 
   expect(results.every(result => result.status === 'fulfilled')).toBe(true);
   expect(counts).toEqual(Array(20).fill(1));
   expect(events).toEqual(Array.from({ length: 20 }, (_, i) => i));
+  expect(await readdir(directory)).toEqual([]);
+});
+it('publishes a unique ticket for each acquisition and leaves no staging files', async () => {
+  await fixture();
+  const directory = join(root!, 'locks', hash('unique'));
+  const tickets = await Promise.all([1, 2, 3].map(() => withProcessLock(root!, 'unique', async () => {
+    const files = await readdir(directory);
+    expect(files).toHaveLength(1);
+    return files[0];
+  })));
+  expect(new Set(tickets).size).toBe(3);
+  expect(await readdir(directory)).toEqual([]);
+});
+it('recovers a leftover staging file but refuses a symlink at that name', async ({ onTestFinished }) => {
+  await fixture();
+  const directory = join(root!, 'locks', hash('leftover'));
+  const originalRename = fs.promises.rename, originalUnlink = fs.promises.unlink;
+  let leftover = '';
+  const renameSpy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, destination) => {
+    if (String(source).includes('.ticket-')) { leftover = String(source); throw Object.assign(new Error('rename failed'), { code: 'EIO' }); }
+    return originalRename(source, destination);
+  });
+  const unlinkSpy = vi.spyOn(fs.promises, 'unlink').mockImplementation(async path => {
+    if (String(path) === leftover) throw Object.assign(new Error('cleanup failed'), { code: 'EIO' });
+    return originalUnlink(path);
+  });
+  syncBuiltinESMExports();
+  const restore = () => { renameSpy.mockRestore(); unlinkSpy.mockRestore(); syncBuiltinESMExports(); };
+  onTestFinished(restore);
+  await expect(withProcessLock(root!, 'leftover', async () => {})).rejects.toThrow();
+  restore();
+  expect(await readdir(directory)).toEqual([leftover.split('/').pop()]);
+  await unlink(leftover);
+  const target = join(root!, 'target'); await writeFile(target, 'untouched'); await symlink(target, leftover);
+  await expect(withProcessLock(root!, 'leftover', async () => {})).rejects.toThrow();
+  expect(await readFile(target, 'utf8')).toBe('untouched');
+  await unlink(leftover); await writeFile(leftover, 'abandoned', { mode: 0o600 });
+  await expect(withProcessLock(root!, 'leftover', async () => 'acquired')).resolves.toBe('acquired');
+  expect(await readdir(directory)).toEqual([]);
+});
+it('keeps differently cased lock roots from interfering on a case-insensitive volume', async ({ onTestFinished }) => {
+  await fixture();
+  const canonical = join(root!, 'CaseRoot'), alternate = join(root!, 'caseroot');
+  await mkdir(canonical);
+  const alternateStat = await stat(alternate).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  if (!alternateStat) return; // A case-sensitive volume cannot reproduce the alias.
+  expect(alternateStat.ino).toBe((await stat(canonical)).ino);
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const originalOpen = fs.promises.open;
+  let held = false;
+  const spy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+    const handle = await originalOpen(...args);
+    if (!held && String(args[0]).startsWith(canonical) && String(args[0]).includes('.ticket-')) {
+      held = true; entered(); await gate;
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { release(); spy.mockRestore(); syncBuiltinESMExports(); });
+  const good = withProcessLock(canonical, 'same', async () => 'acquired');
+  try {
+    await started;
+    await expect(withProcessLock(alternate, 'same', async () => 'unexpected')).rejects.toMatchObject({ code: 'unsafe-state-path' });
+  } finally { release(); }
+  await expect(good).resolves.toBe('acquired');
+});
+it('keeps a live foreign owner exclusive and admits a contender after its death', async () => {
+  await fixture();
+  child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  await once(child, 'spawn');
+  const pid = child.pid!, startIdentity = processStartTime(pid)!;
+  const directory = join(root!, 'locks', hash('foreign-live'));
+  await writePrivateJson(join(directory, 'holder.json'), { version: 1, pid, startIdentity, number: 1 });
+  let entered = 0;
+  const contend = (timeoutMs?: number) => withProcessLock(root!, 'foreign-live', async () => { entered++; }, { timeoutMs });
+  await expect(contend(0)).rejects.toMatchObject({ code: 'lock-occupied' });
+  expect(await readdir(directory)).toEqual(['holder.json']);
+  expect(entered).toBe(0);
+  const closed = once(child, 'close'); child.kill(); await closed; child = undefined;
+  await contend();
+  expect(entered).toBe(1);
   expect(await readdir(directory)).toEqual([]);
 });
 it('fails a zero-timeout local contender without running it', async () => {

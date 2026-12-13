@@ -203,7 +203,11 @@ if(a[0]==='terminal-shell') {
         if (gateEnabled) await gateFs.writeFile(join(gateRoot, 'resume-gate-finished'), 'finished');
         return result;`);
     }
-    if (id.endsWith('/sessions/registry.ts')) return code.replace('await rename(temporary, path);', `await rename(temporary, path); if(path.endsWith('/spaces.json')) {${fault.replace('__KIND__', "'spaces'")}}`);
+    if (id.endsWith('/spaces/setup.ts')) {
+      const site = /await writePrivateJson\(path,\s*\{\s*\.\.\.journal,\s*version:\s*2,\s*tabs,?\s*\}\);/g;
+      if (code.match(site)?.length !== 1) throw new Error('Expected one spaces journal fault site');
+      return code.replace(site, match => match + fault.replace('__KIND__', "'spaces'"));
+    }
     if (id.endsWith('/setup/backup.ts')) {
       const site = /await atomicWrite\(path, bytes, (?:0o600|384), current.hash\);/;
       if (!site.test(code)) throw new Error('Installer journal fault site not found');

@@ -6,7 +6,7 @@ import { connect } from 'node:net';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
 import { HerdrError } from '../client/parse.js';
 import { servePaneRequests } from '../panes/socket.js';
 import { createPaneService, type PaneServicePorts } from '../panes/service.js';
@@ -99,6 +99,82 @@ test('the service rechecks an unsafe cache after monotonic time even if its wall
   await vi.advanceTimersByTimeAsync(5000);
   await expect(service.reconcile()).resolves.toBeUndefined();
 });
+test('warm snapshot polls do not start extra reconciliation passes', async ({ onTestFinished }) => {
+  const f = await fixture();
+  let scans = 0;
+  f.ports.moveProgress = async () => { scans++; return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  await service.reconcile();
+  for (const operationId of ['display-one', 'display-two', 'display-three']) {
+    expect(await service.request({ version: 1, op: 'snapshot', operationId })).toMatchObject({ kind: 'snapshot' });
+  }
+  await service.stop();
+  expect(scans).toBe(1);
+});
+test('a warm snapshot during a pass does not queue another pass', async ({ onTestFinished }) => {
+  const f = await fixture();
+  let release!: () => void, entered!: () => void, scans = 0;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  f.ports.moveProgress = async () => { scans++; if (scans === 1) { entered(); await gate; } return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(async () => { release(); await service.stop(); });
+  const first = service.reconcile(); await started;
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'warm' })).toMatchObject({ kind: 'snapshot' });
+  release(); await first; await service.stop();
+  expect(scans).toBe(1);
+});
+test.each(['timer', 'event', 'both'])('%s during a pass queues one follow-up', async trigger => {
+  const f = await fixture();
+  let notify!: (event: HcEvent) => void, release!: () => void, entered!: () => void;
+  f.ports.subscribe = listener => { notify = listener; return () => {}; };
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let scans = 0;
+  f.ports.moveProgress = async () => { scans++; if (scans === 1) { entered(); await gate; } return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(async () => { release(); await service.stop(); });
+  const first = service.reconcile(); await started;
+  if (trigger !== 'event') { f.tick(); f.tick(); }
+  if (trigger !== 'timer') { notify({ type: 'status', seq: 1, terminal: 't8' as never, data: { status: null } }); }
+  release(); await first;
+  await vi.waitFor(() => expect(scans).toBe(2), { timeout: 10000 });
+  await service.stop();
+  expect(scans).toBe(2);
+});
+test('explicit requests during a pass share one new pass', async ({ onTestFinished }) => {
+  const f = await fixture();
+  let scans = 0;
+  f.ports.moveProgress = async () => { scans++; return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  const first = service.reconcile();
+  const second = service.reconcile(), third = service.reconcile();
+  await Promise.all([first, second, third]);
+  expect(scans).toBe(2);
+});
+test('an explicit reconcile applies opt-out after a pass selected the old sources', async ({ onTestFinished }) => {
+  const f = await fixture();
+  const machines = await f.ports.machines();
+  let enabled = true, release!: () => void, entered!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  f.ports.sourceSelection = async () => {
+    const excluded = !enabled;
+    return { machines: excluded ? [] : machines, excluded: () => excluded };
+  };
+  f.ports.targetFacts = async () => { entered(); await held; return {}; };
+  const service = createPaneService(f.ports);
+  onTestFinished(async () => { release(); await service.stop(); });
+  const old = service.reconcile();
+  await started;
+  enabled = false;
+  const optOut = service.reconcile();
+  release();
+  await Promise.all([old, optOut]);
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'opted-out' })).toMatchObject({ machines: [], presentations: [] });
+});
 test('a core heartbeat does not make the idle service reread placement', async ({ onTestFinished }) => {
   const f = await fixture(), read = vi.spyOn(f.ports.store, 'read');
   let notify!: (event: HcEvent) => void;
@@ -121,8 +197,11 @@ test('idle reconciliation does not renew empty display leases or run a second ma
   try {
     await service.reconcile();
     vi.mocked(ports.machines).mockClear();
+    let markReconciled!: () => void;
+    const reconciled = new Promise<void>(resolve => { markReconciled = resolve; });
+    ports.reconcileInventory = async () => { markReconciled(); };
     f.tick();
-    await service.reconcile();
+    await reconciled;
   } finally { await service.stop(); }
   expect(ports.machines).toHaveBeenCalledTimes(1);
   expect(ports.renewLeases).not.toHaveBeenCalled();

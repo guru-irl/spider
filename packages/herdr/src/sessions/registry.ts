@@ -31,14 +31,15 @@ export async function canonicalSessionFile(file: string): Promise<string> {
     return join(await canonicalSessionFile(parent), basename(file));
   }
 }
-export async function privateDirectory(path: string): Promise<void> {
-  const parent = dirname(path); if (parent !== path) await privateDirectory(parent);
+export async function privateDirectory(path: string, create = true): Promise<void> {
+  const parent = dirname(path); if (parent !== path) await privateDirectory(parent, create);
   const info = await lstat(path).catch(async error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (!create) return;
     try { await mkdir(path, { mode: 0o700 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     return lstat(path);
   });
-  if (!info.isDirectory() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'State directories cannot be symlinks');
+  if (info && (!info.isDirectory() || info.isSymbolicLink())) throw new HerdrError('unsafe-state-path', 'State directories cannot be symlinks');
 }
 export async function readPrivateJson(path: string, inspect?: (handle: FileHandle) => Promise<void>, maximumBytes: number = 1024 * 1024): Promise<unknown | null> {
   let parent = dirname(path);
@@ -57,13 +58,27 @@ export async function readPrivateJson(path: string, inspect?: (handle: FileHandl
   } finally { await handle.close(); }
 }
 export async function writePrivateJson(path: string, value: unknown, publish?: (source: string, destination: string) => Promise<void>, maximumBytes: number = 1024 * 1024): Promise<void> {
+  await publishPrivateJson(path, value, `${path}.${randomBytes(8).toString('hex')}.new`, true, publish, maximumBytes);
+}
+async function publishPrivateJson(path: string, value: unknown, temporary: string, syncDirectory: boolean,
+  publish: (source: string, destination: string) => Promise<void> = rename, maximumBytes = 1024 * 1024): Promise<void> {
   await privateDirectory(dirname(path));
   try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'Refusing a non-regular state destination'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const bytes = JSON.stringify(value); if (Buffer.byteLength(bytes) > maximumBytes) throw new HerdrError('state-too-large', 'State exceeds its size limit');
-  const temporary = `${path}.${randomBytes(8).toString('hex')}.new`;
-  try { const handle = await open(temporary, 'wx', 0o600); try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); } if (publish) await publish(temporary, path); else { await rename(temporary, path); } await syncStateDirectory(dirname(path)); }
-  finally { await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
+  if (!syncDirectory) {
+    try {
+      const info = await lstat(temporary);
+      if (!info.isFile() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'Refusing a non-regular staging file');
+      await unlink(temporary);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  const handle = await open(temporary, 'wx', 0o600);
+  try {
+    try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+    await publish(temporary, path);
+    if (syncDirectory) await syncStateDirectory(dirname(path));
+  } finally { await unlink(temporary).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }); }
 }
 export async function syncStateDirectory(path: string): Promise<void> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -239,6 +254,7 @@ export function createTerminalRegistry(root: string): TerminalRegistry {
 interface LockTicket extends ProcessIdentity { version: 1; number: number | null }
 export interface ProcessLockOptions { signal?: AbortSignal; identity?: ProcessIdentity; probe?(pid: number, owner?: ProcessIdentity): Promise<ProcessProbe>; timeoutMs?: number; reclaimReusedOwner?: boolean }
 const localLocks = new Map<string, Promise<void>>();
+const stagingId = randomBytes(16).toString('hex');
 /** Local contenders queue before entering the cross-process bakery lock. */
 export async function withProcessLock<T>(root: string, key: string, operation: () => Promise<T>, options: ProcessLockOptions = {}): Promise<T> {
   const queueKey = join(resolve(root), 'locks', hash(key));
@@ -289,6 +305,11 @@ async function acquireProcessLock<T>(root: string, key: string, operation: () =>
   };
   const directory = join(root, 'locks', hash(key)); await privateDirectory(directory);
   const name = `${identity.pid}-${hash(identity.startIdentity)}-${randomBytes(16).toString('hex')}.json`; const path = join(directory, name);
+  // The local queue owns staging for this key. Only the .json destination is
+  // visible to contenders, and its name is never reused. Sync each payload so
+  // a ticket that survives a crash is parseable, but need not sync its name.
+  const temporary = join(directory, `.ticket-${stagingId}-${hash(resolve(directory)).slice(0, 16)}.new`);
+  const publishTicket = (number: number | null) => publishPrivateJson(path, { version: 1, ...identity, number }, temporary, false);
   async function tickets(): Promise<{ name: string; ticket: LockTicket }[]> {
     const rows: { name: string; ticket: LockTicket }[] = [];
     for (const file of await jsonFiles(directory)) {
@@ -306,10 +327,10 @@ async function acquireProcessLock<T>(root: string, key: string, operation: () =>
     return rows;
   }
   try {
-    await writePrivateJson(path, { version: 1, ...identity, number: null });
+    await publishTicket(null);
     const number = Math.max(0, ...(await tickets()).map(r => r.ticket.number ?? 0)) + 1;
     if (!Number.isSafeInteger(number)) throw new HerdrError('invalid-lock-ticket', 'Lock ticket sequence is exhausted');
-    await writePrivateJson(path, { version: 1, ...identity, number });
+    await publishTicket(number);
     for (;;) {
       if (options.signal?.aborted) throw new HerdrError('aborted', 'Lock acquisition aborted');
       const rows = await tickets();

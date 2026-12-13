@@ -20,15 +20,15 @@ async function checkPrivate(path: string, directory: boolean, missing = false): 
     return true;
   } catch (error) { if (missing && errorCode(error) === 'ENOENT') return false; throw error; }
 }
-async function prepareRoot(root: string, key: string): Promise<void> {
+async function prepareRoot(root: string, key: string, create = true): Promise<void> {
   if (!isAbsolute(root)) throw new HerdrError('unsafe-state-path', 'Pane state root must be absolute');
-  await privateDirectory(root); await checkPrivate(root, true);
+  await privateDirectory(root, create); await checkPrivate(root, true, !create);
   await checkPrivate(join(root, 'locks'), true, true); await checkPrivate(join(root, 'locks', hash(key)), true, true);
 }
-async function prepareBindings(root: string): Promise<void> {
+async function prepareBindings(root: string, create = true): Promise<void> {
   if (!isAbsolute(root)) throw new HerdrError('unsafe-state-path', 'Pane binding root must be absolute');
-  await privateDirectory(join(root, 'bindings'));
-  await checkPrivate(root, true); await checkPrivate(join(root, 'bindings'), true);
+  await privateDirectory(join(root, 'bindings'), create);
+  await checkPrivate(root, true, !create); await checkPrivate(join(root, 'bindings'), true, !create);
 }
 async function load(root: string): Promise<PlacementState | LegacyPlacementState> {
   const exists = await checkPrivate(statePath(root), false, true);
@@ -65,21 +65,28 @@ function migrate(before: LegacyPlacementState): PlacementState {
   }
   return parsePlacementState(state);
 }
+const bindingPath = (root: string, id: string) => join(root, 'bindings', `${id}.json`);
+const bindingKey = (id: string) => `pane-binding:${id}`;
+async function loadProjection(path: string, authoritative: boolean): Promise<unknown> {
+  await checkPrivate(path, false, true);
+  try { return await readPrivateJson(path); }
+  catch (error) { if (authoritative && error instanceof SyntaxError) return null; throw error; }
+}
 async function publishProjection(root: string, presentation: PanePresentation, authoritative: boolean): Promise<void> {
-  const key = `pane-binding:${presentation.id}`;
+  const key = bindingKey(presentation.id), path = bindingPath(root, presentation.id);
+  await prepareRoot(root, key, false); await prepareBindings(root, false);
+  const bytes = JSON.stringify(presentation);
+  if (JSON.stringify(await loadProjection(path, authoritative)) === bytes) return;
   await prepareRoot(root, key); await prepareBindings(root);
-  const path = join(root, 'bindings', `${presentation.id}.json`);
   await withProcessLock(root, key, async () => {
-    await checkPrivate(path, false, true);
-    let previous: unknown;
-    try { previous = await readPrivateJson(path); }
-    catch (error) { if (!authoritative || !(error instanceof SyntaxError)) throw error; }
-    if (!authoritative && previous !== null && previous !== undefined) {
+    const previous = await loadProjection(path, authoritative);
+    if (JSON.stringify(previous) === bytes) return;
+    if (!authoritative && previous !== null) {
       const parsed = parsePanePresentation(previous);
-      if (parsed.revision > presentation.revision || parsed.revision === presentation.revision && JSON.stringify(parsed) !== JSON.stringify(presentation))
+      if (parsed.revision > presentation.revision || parsed.revision === presentation.revision && JSON.stringify(parsed) !== bytes)
         throw new HerdrError('stale-pane-binding', 'A stale projection cannot replace a newer binding');
     }
-    if (JSON.stringify(previous) !== JSON.stringify(presentation)) await writePrivateJson(path, presentation);
+    await writePrivateJson(path, presentation);
   });
 }
 async function publishState(root: string, state: PlacementState): Promise<void> {
@@ -120,7 +127,23 @@ export function createPanePlacementStore(root: string): PanePlacementStore {
       return next;
     });
   };
-  return { read: () => transact(), update: change => transact(change) };
+  return {
+    async read() {
+      await prepareRoot(root, 'roam-placement', false);
+      const state = await load(root);
+      if (state.version === 1) return transact();
+      const panesRoot = panesRootFor(root);
+      await prepareBindings(panesRoot, false);
+      for (const p of state.presentations) {
+        await prepareRoot(panesRoot, bindingKey(p.id), false);
+        // Repair only after reloading authority under its lock. This snapshot
+        // may have been replaced while the other process published bindings.
+        if (JSON.stringify(await loadProjection(bindingPath(panesRoot, p.id), true)) !== JSON.stringify(p)) return transact();
+      }
+      return state;
+    },
+    update: change => transact(change),
+  };
 }
 /**
  * root is join(globalRoot, 'herdr', 'panes'), not the placement directory.

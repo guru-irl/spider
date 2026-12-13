@@ -1,7 +1,8 @@
 import { EventEmitter } from 'node:events';
 import type { MessagePort } from 'node:worker_threads';
 import { join } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { openDb } from '@spider/db-core';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DashboardReader } from '../dashboard-contract.js';
@@ -18,7 +19,7 @@ import { assertCallPlans, callPassQueries, captureQueries, explainQueries } from
 
 // The message handler is exercised inline; only its thread-identity guard is replaced.
 vi.mock('node:worker_threads', async original => ({ ...await original<typeof import('node:worker_threads')>(), isMainThread: false }));
-const work = vi.hoisted(() => ({ totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, historyPasses: 0, failRead: false, failClose: false,
+const work = vi.hoisted(() => ({ totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, historyPasses: 0, failRead: false, failClose: false, tinyTempCache: false, deltaPlans: [] as string[],
   writable: undefined as UsageLedger | undefined, readers: [] as DashboardReader[] }));
 vi.mock('../ledger.js', async original => {
   const actual = await original<typeof import('../ledger.js')>();
@@ -42,10 +43,12 @@ vi.mock('../dashboard-reader.js', async original => {
     return { ...reader, snapshot<T>(read: Parameters<DashboardReader['snapshot']>[0]): T {
       if (work.failRead) throw new Error('injected read failure');
       return reader.snapshot(ctx => {
+        if (work.tinyTempCache) { ctx.db.pragma('temp_store=FILE'); ctx.db.pragma('temp.cache_size=5'); }
         const captured = captureQueries(ctx, () => read(ctx));
         // MAX(rowid) seeks the last row without walking the ledger.
         const plans = explainQueries(ctx.db, captured.queries.filter(query => query.sql !== 'SELECT COALESCE(MAX(rowid),0) AS id FROM calls'));
         assertCallPlans(plans);
+        work.deltaPlans.push(...explainQueries(ctx.db, captured.queries.filter(query => query.sql.includes("c.rowid>@cursor"))).map(plan => plan.detail));
         work.fits += callPassQueries(ctx.db, captured.queries.filter(query => query.calibration !== undefined)).length;
         work.ownership += callPassQueries(ctx.db, captured.queries.filter(query => query.sql.includes('AS own FROM json_each'))).length;
         work.historyPasses += callPassQueries(ctx.db, captured.queries.filter(query => /\b(SUM|COUNT)\(/i.test(query.sql))).length;
@@ -66,7 +69,7 @@ const runtimes: UsageRuntime[] = [];
 const now = START + 4.5 * DAY;
 beforeEach(() => {
   vi.useFakeTimers();
-  Object.assign(work, { totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, historyPasses: 0, failRead: false, failClose: false, writable: undefined, readers: [] });
+  Object.assign(work, { totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, historyPasses: 0, failRead: false, failClose: false, tinyTempCache: false, deltaPlans: [], writable: undefined, readers: [] });
   clock = now;
   f = createDashboardFixture(false); p = new Port();
   const price = (aic: number) => ({ status: 'priced' as const, aic,
@@ -153,22 +156,53 @@ it('keeps ownership of distinct call pairs when a later time range becomes visib
   expect(panel(now + 2000)?.monthCost.credits).toBe(11);
   expect(work.ownership).toBe(probes);
 });
+// macOS ru_oublock (process.resourceUsage().fsWrite) stays zero for SQLite
+// pwrite calls. Read the OS byte counter for this process instead.
+function processWriteBytes(): number {
+  if (process.platform === 'darwin') {
+    const code = `import ctypes, sys
+class Usage(ctypes.Structure):
+    _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in 'user system idle interrupt pageins wired resident footprint start exit child_user child_system child_idle child_interrupt child_pageins child_elapsed read written'.split()]
+u=Usage()
+lib=ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+if lib.proc_pid_rusage(int(sys.argv[1]), 2, ctypes.byref(u)): raise OSError(ctypes.get_errno())
+print(u.written)`;
+    return Number(execFileSync('/usr/bin/python3', ['-c', code, String(process.pid)], { encoding: 'utf8' }).trim());
+  }
+  if (process.platform === 'linux') return Number(/^write_bytes:\s*(\d+)/m.exec(readFileSync('/proc/self/io', 'utf8'))![1]);
+  return process.resourceUsage().fsWrite;
+}
 it('does not rescan an oversized session or the account on a warm refresh', async () => {
   const suffix = 'x'.repeat(128);
   f.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
     INSERT INTO runs_meta(id,db_path,session_id,role,started_at,ended_at,status)
     SELECT 'run-'||i||'${suffix}','synthetic/runs.db','human','worker',0,${now},'done' FROM n`);
+  // A historical candidate materialization of these wide rows spills to disk.
+  const columns = (f.db.prepare('PRAGMA table_xinfo(calls)').all() as { name: string; hidden: number }[])
+    .filter(column => column.hidden === 0).map(column => column.name);
+  const values = columns.map(column => ({ id: "'old-'||n", entry_id: "'old-'||n", fingerprint: "'old-'||n",
+    agent: `'${'x'.repeat(65536)}'`, ts: String(START - DAY) } as Record<string, string>)[column] ?? `template.${column}`);
+  f.db.exec(`WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<500)
+    INSERT INTO calls(${columns.join(',')}) SELECT ${values.join(',')} FROM seq CROSS JOIN calls template WHERE template.id='own'`);
   f.db.exec('DELETE FROM counter_snapshots');
+  work.tinyTempCache = true;
   await boot();
   expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 610, rateSource: 'pi' } });
   const { ownership, historyPasses } = work;
   expect(ownership).toBeGreaterThan(0);
   expect(historyPasses).toBeGreaterThan(0);
-  const writes = process.resourceUsage().fsWrite;
+  // Positive control: prove this observer sees SQLite's unlinked temp files.
+  f.db.exec('PRAGMA temp_store=FILE; PRAGMA temp.cache_size=5');
+  const control = processWriteBytes();
+  f.db.exec(`CREATE TEMP TABLE spill_probe(x BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2048)
+    INSERT INTO spill_probe SELECT randomblob(4096) FROM n`);
+  expect(processWriteBytes()).toBeGreaterThan(control);
+  f.db.exec('DROP TABLE spill_probe');
+  const writes = processWriteBytes();
   for (let i = 1; i <= 10; i++) {
     expect(panel(now + i * 30_000)).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 610, rateSource: 'pi' } });
   }
-  expect(process.resourceUsage().fsWrite - writes).toBe(0);
+  expect(processWriteBytes() - writes).toBe(0);
   expect(work.ownership).toBe(ownership);
   expect(work.historyPasses).toBe(historyPasses);
 });
@@ -189,14 +223,61 @@ it('adds new calls without a month rebuild while checkpoints and corrections adv
   expect(panel(now + 300_000)?.monthCost.credits).toBe(26);
   expect(work.historyPasses).toBeGreaterThan(historyPasses);
 });
-it('includes every new call even when a page boundary splits one timestamp', async () => {
+it.each([-1, 1])('includes every call across a page boundary at offset %i', async offset => {
   await boot();
   p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
   expect(panel()?.monthCost.credits).toBe(10);
   f.ledger.apply(dashboardBatch(Array.from({ length: 513 }, (_, i) =>
-    dashboardCall(`appended-page-${i}`, { sessionId: 'human', ts: now + 1 }))));
+    dashboardCall(`appended-page-${i}`, { sessionId: 'human', ts: now + offset }))));
   expect(panel(now + 30_000)?.monthCost.credits).toBe(523);
   expect(panel(now + 60_000)?.monthCost.credits).toBe(523);
+});
+it('seeks appended calls by rowid', async () => {
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(10);
+  f.ledger.apply(dashboardBatch([dashboardCall('late-plan', { sessionId: 'human', ts: now - 1 })]));
+  expect(panel(now + 30_000)?.monthCost.credits).toBe(11);
+  expect(work.deltaPlans.some(detail => /SEARCH c USING INTEGER PRIMARY KEY \(rowid>\?\)/.test(detail))).toBe(true);
+});
+it.each([0, 1])('does not double a source re-imported after generation %i', async generation => {
+  f.db.exec('DELETE FROM counter_snapshots');
+  if (generation) {
+    f.db.prepare('INSERT INTO import_state(path,generation,offset,size,last_ingest_at) VALUES (?,1,1,1,?)').run('synthetic/parent.jsonl', now);
+    f.db.prepare('UPDATE calls SET source_generation=1 WHERE source_file=?').run('synthetic/parent.jsonl');
+  }
+  f.ledger.apply(dashboardBatch([dashboardCall('unrelated-tail', { ts: START + 3 * DAY + 5, sessionId: 'elsewhere', sourceFile: 'synthetic/elsewhere.jsonl' })]));
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 611 } });
+  const price = (aic: number) => ({ status: 'priced' as const, aic,
+    components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' as const });
+  const state = { path: 'synthetic/parent.jsonl', inode: 'i', size: 10, offset: 10, mtimeMs: now, parseErrors: 0, generation: generation + 1, prefixHash: 'h2' };
+  f.ledger.apply(dashboardBatch([
+    dashboardCall('other-first', { ts: START + DAY + 1, sessionId: 'other', price: price(300), sourceGeneration: generation + 1 }),
+    dashboardCall('other-second', { ts: START + 2 * DAY + 1, sessionId: 'other', price: price(300), sourceGeneration: generation + 1 }),
+    dashboardCall('own', { ts: START + 3 * DAY + 1, sessionId: 'human', price: price(10), sourceGeneration: generation + 1 }),
+  ], { states: [state], resetSources: [{ path: state.path, generation: generation + 1 }] }));
+  expect(panel(now + 30_000)).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 611 } });
+  f.ledger.apply(dashboardBatch([dashboardCall('new-unrelated-source', { sessionId: 'human', ts: now - 1, sourceFile: 'synthetic/new.jsonl' })]));
+  expect(panel(now + 60_000)?.monthCost.credits).toBe(11);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(11);
+});
+it('reconciles an unrelated call with a reused rowid at the scheduled rebuild', async () => {
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(10);
+  const watermark = (f.db.prepare('SELECT MAX(rowid) AS id FROM calls').get() as { id: number }).id;
+  const price = { status: 'priced' as const, aic: 10, components: { input: 10, cacheRead: 0, cacheWrite: 0, output: 0 },
+    rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' as const };
+  const state = { path: 'synthetic/parent.jsonl', inode: 'i', size: 10, offset: 10, mtimeMs: now, parseErrors: 0, generation: 1, prefixHash: 'h2' };
+  f.ledger.apply(dashboardBatch([
+    dashboardCall('own', { ts: START + 3 * DAY + 1, sessionId: 'human', price, sourceGeneration: 1 }),
+    dashboardCall('unrelated-reused', { ts: now - 1, sessionId: 'human', sourceFile: 'synthetic/new.jsonl' }),
+  ], { states: [state], resetSources: [{ path: state.path, generation: 1 }] }));
+  expect((f.db.prepare("SELECT rowid AS id FROM calls WHERE id='unrelated-reused'").get() as { id: number }).id).toBeLessThanOrEqual(watermark);
+  expect(panel(now + 30_000)?.monthCost.credits).toBe(10);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(11);
 });
 it('does not add a native call on top of the historical copy it replaces', async () => {
   const ts = now - 1;
@@ -215,9 +296,28 @@ it('waits for the rebuild before replacing a cached report with native detail', 
   p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
   expect(panel()?.monthCost.credits).toBe(11);
   f.ledger.apply(dashboardBatch([dashboardCall('native-detail', { sessionId: 'human', runId: 'reported-run',
-    actor: 'subagent', ts: now - 1 })]));
+    actor: 'subagent', ts: now - 1, price: { status: 'priced', aic: 3, components: { input: 3, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' } })]));
   expect(panel(now + 30_000)?.monthCost.credits).toBe(11);
-  expect(panel(now + 300_000)?.monthCost.credits).toBe(11);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(13);
+});
+it.each(['new', 'preexisting', 'edge removed'] as const)('defers %s child detail covered by a replaced parent report', async childKind => {
+  const price = (aic: number) => ({ status: 'priced' as const, aic,
+    components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' as const });
+  f.ledger.apply(dashboardBatch([dashboardCall('parent-report', { sessionId: 'human', runId: 'parent-run',
+    actor: 'subagent', ts: now - 2, sourceKind: 'report', aggregate: true, price: price(1) })],
+    { coverageEdges: [{ reportRunId: 'parent-run', includedRunId: 'child-run', evidence: 'transcript' }] }));
+  const child = dashboardCall('child-native', { sessionId: 'human', runId: 'child-run', actor: 'subagent', ts: now + 1, price: price(4) });
+  if (childKind === 'preexisting') f.ledger.apply(dashboardBatch([child]));
+  await boot();
+  p.emit('message', { type: 'configure', poll: false, calibration: 'off' });
+  expect(panel()?.monthCost.credits).toBe(11);
+  if (childKind === 'edge removed') f.db.exec("DELETE FROM coverage_edges WHERE report_run_id='parent-run'");
+  f.ledger.apply(dashboardBatch([
+    dashboardCall('parent-native', { sessionId: 'human', runId: 'parent-run', actor: 'subagent', ts: now - 1, price: price(3) }),
+    ...(childKind !== 'preexisting' ? [child] : []),
+  ]));
+  expect(panel(now + 30_000)?.monthCost.credits).toBe(11);
+  expect(panel(now + 300_000)?.monthCost.credits).toBe(17);
 });
 it('adds newly visible calls and drops expired calls from the trailing fallback', async () => {
   const at = START + 9 * DAY;

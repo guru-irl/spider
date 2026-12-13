@@ -18,7 +18,7 @@ import { assertCallPlans, callPassQueries, captureQueries, explainQueries } from
 
 // The message handler is exercised inline; only its thread-identity guard is replaced.
 vi.mock('node:worker_threads', async original => ({ ...await original<typeof import('node:worker_threads')>(), isMainThread: false }));
-const work = vi.hoisted(() => ({ totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, failRead: false, failClose: false,
+const work = vi.hoisted(() => ({ totals: 0, fits: 0, opened: 0, closed: 0, panelOpened: 0, ownership: 0, inspections: 0, historyPasses: 0, failRead: false, failClose: false,
   writable: undefined as UsageLedger | undefined, readers: [] as DashboardReader[] }));
 vi.mock('../ledger.js', async original => {
   const actual = await original<typeof import('../ledger.js')>();
@@ -53,6 +53,7 @@ vi.mock('../dashboard-reader.js', async original => {
         assertCallPlans(plans);
         work.fits += callPassQueries(ctx.db, captured.queries.filter(query => query.calibration !== undefined)).length;
         work.ownership += callPassQueries(ctx.db, captured.queries.filter(query => query.sql.includes('AS own FROM json_each'))).length;
+        work.historyPasses += callPassQueries(ctx.db, captured.queries.filter(query => /\b(SUM|COUNT)\(/i.test(query.sql))).length;
         return captured.value as T;
       });
     }, close() { work.closed++; reader.close(); if (work.failClose) { work.failClose = false; throw new Error('injected close failure'); } } };
@@ -156,17 +157,24 @@ it('keeps ownership of distinct call pairs when a later time range becomes visib
   expect(panel(now + 2000)?.monthCost.credits).toBe(11);
   expect(work.ownership).toBe(probes);
 });
-it('rebuilds an oversized derived identity instead of retaining it', async () => {
+it('does not rescan an oversized session or the account on a warm refresh', async () => {
   const suffix = 'x'.repeat(128);
   f.db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
     INSERT INTO runs_meta(id,db_path,session_id,role,started_at,ended_at,status)
     SELECT 'run-'||i||'${suffix}','synthetic/runs.db','human','worker',0,${now},'done' FROM n`);
+  f.db.exec('DELETE FROM counter_snapshots');
   await boot();
-  expect(panel()?.monthCost.credits).toBe(5);
-  const probes = work.ownership;
-  expect(probes).toBeGreaterThan(0);
-  expect(panel()?.monthCost.credits).toBe(5);
-  expect(work.ownership).toBeGreaterThan(probes);
+  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 610, rateSource: 'pi' } });
+  const { ownership, historyPasses } = work;
+  expect(ownership).toBeGreaterThan(0);
+  expect(historyPasses).toBeGreaterThan(0);
+  const writes = process.resourceUsage().fsWrite;
+  for (let i = 1; i <= 10; i++) {
+    expect(panel(now + i * 30_000)).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 610, rateSource: 'pi' } });
+  }
+  expect(process.resourceUsage().fsWrite - writes).toBe(0);
+  expect(work.ownership).toBe(ownership);
+  expect(work.historyPasses).toBe(historyPasses);
 });
 it('releases an idle panel identity and rebuilds it on the next panel read', async () => {
   // Idle workers release even the compact identity cache.

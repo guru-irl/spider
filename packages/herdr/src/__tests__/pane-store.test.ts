@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { createPanePlacementStore, readPaneBinding, writePaneBinding } from '../panes/store.js';
@@ -29,6 +29,37 @@ async function fixture() {
 function presentation(revision = 1): PanePresentation {
   return { id: 'pane-1', revision, mode: 'proxy', role: 'agent', target: parsePaneTarget({ coreId: 'core-remote', terminalId: 't7', address: 'core-remote/t7', createdMs: 17, identityLabels: { 'spider.session': 'session-1' }, alias: 'box-1.invalid', machineId: null, kind: 'session', sessionId: 'session-1', generation: 'gen-1', homeEpoch: 2, runId: null, consoleId: null, name: 'Example', cwd: '/home/example/work' }), proxy: null, slot: { space: 'space-1' as SpaceId, tab: 'tab-1' as TabId, pane: null }, visibility: 'parked', launch: 'uncertain', closeOperationId: null, conversion: null };
 }
+test('reading a missing placement store does not create state directories', async () => {
+  const h = await fixture();
+  const missing = join(h.globalRoot, 'uninitialized', 'placement');
+  const state = await createPanePlacementStore(missing).read();
+  expect(state.presentations).toEqual([]);
+  await expect(stat(join(h.globalRoot, 'uninitialized'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+async function unchangedPaths(paths: readonly string[], operation: () => Promise<unknown>) {
+  // Set a known old mtime so even a ticket created and removed between observations changes it.
+  for (const path of paths) await utimes(path, 1000, 1000);
+  const snapshot = () => Promise.all(paths.map(async path => {
+    const info = await stat(path, { bigint: true });
+    return [info.ino, info.size, info.mtimeNs, info.ctimeNs];
+  }));
+  const before = await snapshot();
+  await operation();
+  expect(await snapshot()).toEqual(before);
+}
+test('reading current placement leaves authority, bindings and lock directories untouched', async () => {
+  const h = await fixture(); const p = presentation();
+  const state = await h.store.update(before => ({ ...before, presentations: [p] }));
+  await unchangedPaths([h.file, h.binding(p.id), join(h.root, 'locks', registry.hash('roam-placement'))], async () => {
+    expect(await h.store.read()).toEqual(state);
+  });
+});
+test('publishing a matching binding leaves its file and lock directory untouched', async () => {
+  const h = await fixture(); const p = presentation();
+  await writePaneBinding(h.panesRoot, p);
+  await unchangedPaths([h.binding(p.id), join(h.panesRoot, 'locks', registry.hash(`pane-binding:${p.id}`))],
+    () => writePaneBinding(h.panesRoot, p));
+});
 test('v1 closed claim migrates to parked without relaunch', async () => {
   const h = await fixture(); await h.write(h.before);
   const after = await h.store.read();

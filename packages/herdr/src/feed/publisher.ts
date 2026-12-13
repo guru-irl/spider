@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { constants, type Stats } from 'node:fs';
-import { chmod, lstat, mkdir, open, rename, rm, rmdir } from 'node:fs/promises';
+import { chmod, lstat, mkdir, open, rename, rm, rmdir, unlink } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import type { Owner, SessionFeed } from '../contracts.js';
@@ -63,9 +63,16 @@ export async function readPrivateText(path: string, maxBytes: number): Promise<s
 export function atomicPrivateWrite(path: string, text: string): Promise<void> {
   return publishPrivateText(path, text, join(dirname(path), `.${randomUUID()}.part`), true);
 }
-async function publishPrivateText(path: string, text: string, temporary: string, durable: boolean): Promise<void> {
+async function publishPrivateText(path: string, text: string, temporary: string, durable: boolean, reusable = false): Promise<void> {
   await privateDirectory(dirname(path));
   await rejectSymlinks(path);
+  if (reusable) {
+    try {
+      const info = await lstat(temporary);
+      if (!info.isFile() || info.isSymbolicLink()) throw feedError('unsafe-private-file');
+      await unlink(temporary);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
   const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
     try { await file.writeFile(text, 'utf8'); if (durable) await file.sync(); }
@@ -77,7 +84,7 @@ const feedStagingId = randomUUID();
 // Only called under the session's writer lock. The process nonce also keeps
 // a crashed writer's abandoned staging file from blocking its replacement.
 function publishFeedFile(path: string, text: string, kind: 'snapshot' | 'heartbeat'): Promise<void> {
-  return publishPrivateText(path, text, join(dirname(path), `.${basename(path)}.${feedStagingId}.part`), kind === 'snapshot');
+  return publishPrivateText(path, text, join(dirname(path), `.${basename(path)}.${feedStagingId}.part`), kind === 'snapshot', true);
 }
 interface Published {
   stamp: string; generation: string; lifecycle: SessionFeed['lifecycle']; contentHash?: string; receipt?: symbol;

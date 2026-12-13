@@ -436,11 +436,11 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     } finally { clearTimeout(timer); }
   }
   const unsubscribe = ports.subscribe(event => {
-    if (event.type !== 'heartbeat' && initialized && (!refreshing || activeRequests)) requestRefresh();
+    if (event.type !== 'heartbeat' && initialized) requestRefresh();
   });
   // Feed writes, app placement and hub move arrivals need not emit a core event.
   const cancelTimer = ports.schedule(() => {
-    if (initialized && !stopped && !refreshing) requestRefresh();
+    if (initialized && !stopped) requestRefresh();
   }, 5000);
   const cancelLeaseTimer = ports.schedule(() => {
     if (!initialized || stopped || renewalSweep || ports.hasLeaseWork?.() === false) return;

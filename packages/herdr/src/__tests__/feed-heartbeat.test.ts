@@ -3,7 +3,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile, chmod, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile, chmod, readdir, symlink, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import * as publisher from '../feed/publisher.js';
@@ -35,21 +35,43 @@ it('keeps content and its revision unchanged when only heartbeat time and snapsh
   expect((await stat(file('heartbeat.json'))).mode & 0o777).toBe(0o600);
   expect(codec.parseFeed(text)?.revision).toBe(1);
 });
-it('reuses a private temporary name per feed file across atomic rewrites', async ({ onTestFinished }) => {
+it('publishes private feed rewrites without leaving temporary files', async () => {
   const feed = await fixture(); await publisher.publishSessionFeed(root!, feed);
-  const renames = vi.spyOn(fs.promises, 'rename'); syncBuiltinESMExports();
-  onTestFinished(() => { renames.mockRestore(); syncBuiltinESMExports(); });
   for (const revision of [2, 3, 4]) {
     await publisher.publishSessionFeed(root!, { ...feed, revision, updatedAt: revision * 1000, status: { ...feed.status, message: String(revision) } });
   }
   expect(JSON.parse(await readFile(file('heartbeat.json'), 'utf8')).updatedAt).toBe(4000);
   expect(codec.parseFeed(await readFile(file(), 'utf8'))?.revision).toBe(4);
   for (const destination of [file(), file('heartbeat.json')]) {
-    const sources = renames.mock.calls.filter(([, target]) => target === destination).map(([source]) => source);
-    expect(sources).toHaveLength(3);
-    expect(new Set(sources).size).toBe(1);
     expect((await stat(destination)).mode & 0o777).toBe(0o600);
   }
+  expect((await readdir(join(root!, 'sessions', 'planner'))).sort()).toEqual(['heartbeat.json', 'session.json']);
+});
+it('recovers a leftover heartbeat staging file but refuses a symlink at that name', async ({ onTestFinished }) => {
+  const feed = await fixture(); await publisher.publishSessionFeed(root!, feed);
+  const originalRename = fs.promises.rename, originalRm = fs.promises.rm;
+  let leftover = '';
+  const renameSpy = vi.spyOn(fs.promises, 'rename').mockImplementation(async (source, destination) => {
+    if (String(destination) === file('heartbeat.json')) { leftover = String(source); throw Object.assign(new Error('rename failed'), { code: 'EIO' }); }
+    return originalRename(source, destination);
+  });
+  const rmSpy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (path, options) => {
+    if (String(path) === leftover) throw Object.assign(new Error('cleanup failed'), { code: 'EIO' });
+    return originalRm(path, options);
+  });
+  syncBuiltinESMExports();
+  const restore = () => { renameSpy.mockRestore(); rmSpy.mockRestore(); syncBuiltinESMExports(); };
+  onTestFinished(restore);
+  await expect(publisher.publishSessionHeartbeat(root!, feed.owner, 3000)).rejects.toThrow();
+  restore();
+  await unlink(leftover);
+  const target = join(root!, 'target'); await writeFile(target, 'untouched'); await symlink(target, leftover);
+  await expect(publisher.publishSessionHeartbeat(root!, feed.owner, 3000)).rejects.toThrow();
+  expect(await readFile(target, 'utf8')).toBe('untouched');
+  await unlink(leftover); await writeFile(leftover, 'abandoned', { mode: 0o600 });
+  await publisher.publishSessionHeartbeat(root!, feed.owner, 3000);
+  expect(JSON.parse(await readFile(file('heartbeat.json'), 'utf8')).updatedAt).toBe(3000);
+  expect((await readdir(join(root!, 'sessions', 'planner'))).sort()).toEqual(['heartbeat.json', 'session.json']);
 });
 it('still publishes a changed status and a terminal closed snapshot', async () => {
   const feed = await fixture(); await publisher.publishSessionFeed(root!, feed);

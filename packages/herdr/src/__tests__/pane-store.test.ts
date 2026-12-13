@@ -50,7 +50,7 @@ async function unchangedPaths(paths: readonly string[], operation: () => Promise
 test('reading current placement leaves authority, bindings and lock directories untouched', async () => {
   const h = await fixture(); const p = presentation();
   const state = await h.store.update(before => ({ ...before, presentations: [p] }));
-  await unchangedPaths([h.file, h.binding(p.id), join(h.root, 'locks', registry.hash('roam-placement'))], async () => {
+  await unchangedPaths([h.file, h.binding(p.id), join(h.root, 'locks', registry.hash('roam-placement')), join(h.panesRoot, 'locks', registry.hash(`pane-binding:${p.id}`))], async () => {
     expect(await h.store.read()).toEqual(state);
   });
 });

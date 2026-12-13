@@ -143,6 +143,17 @@ test.each(['timer', 'event', 'both'])('%s during a pass queues one follow-up', a
   await service.stop();
   expect(scans).toBe(2);
 });
+test('explicit requests during a pass share one new pass', async ({ onTestFinished }) => {
+  const f = await fixture();
+  let scans = 0;
+  f.ports.moveProgress = async () => { scans++; return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  const first = service.reconcile();
+  const second = service.reconcile(), third = service.reconcile();
+  await Promise.all([first, second, third]);
+  expect(scans).toBe(2);
+});
 test('an explicit reconcile applies opt-out after a pass selected the old sources', async ({ onTestFinished }) => {
   const f = await fixture();
   const machines = await f.ports.machines();
@@ -186,8 +197,11 @@ test('idle reconciliation does not renew empty display leases or run a second ma
   try {
     await service.reconcile();
     vi.mocked(ports.machines).mockClear();
+    let markReconciled!: () => void;
+    const reconciled = new Promise<void>(resolve => { markReconciled = resolve; });
+    ports.reconcileInventory = async () => { markReconciled(); };
     f.tick();
-    await service.reconcile();
+    await reconciled;
   } finally { await service.stop(); }
   expect(ports.machines).toHaveBeenCalledTimes(1);
   expect(ports.renewLeases).not.toHaveBeenCalled();

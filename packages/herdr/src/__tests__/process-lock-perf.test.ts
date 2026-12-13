@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -59,6 +61,37 @@ it('lets twenty local contenders finish with one ticket at a time', async () => 
   expect(results.every(result => result.status === 'fulfilled')).toBe(true);
   expect(counts).toEqual(Array(20).fill(1));
   expect(events).toEqual(Array.from({ length: 20 }, (_, i) => i));
+  expect(await readdir(directory)).toEqual([]);
+});
+it('reuses a staging name while publishing a unique ticket for each acquisition', async ({ onTestFinished }) => {
+  await fixture();
+  const renames = vi.spyOn(fs.promises, 'rename'); syncBuiltinESMExports();
+  onTestFinished(() => { renames.mockRestore(); syncBuiltinESMExports(); });
+  const directory = join(root!, 'locks', hash('unique'));
+  const tickets = await Promise.all([1, 2, 3].map(() => withProcessLock(root!, 'unique', async () => {
+    const files = await readdir(directory);
+    expect(files).toHaveLength(1);
+    return files[0];
+  })));
+  expect(new Set(tickets).size).toBe(3);
+  expect(new Set(renames.mock.calls.map(([source]) => source)).size).toBe(1);
+  expect(await readdir(directory)).toEqual([]);
+});
+it('keeps a live foreign owner exclusive and admits a contender after its death', async () => {
+  await fixture();
+  child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  await once(child, 'spawn');
+  const pid = child.pid!, startIdentity = processStartTime(pid)!;
+  const directory = join(root!, 'locks', hash('foreign-live'));
+  await writePrivateJson(join(directory, 'holder.json'), { version: 1, pid, startIdentity, number: 1 });
+  let entered = 0;
+  const contend = (timeoutMs?: number) => withProcessLock(root!, 'foreign-live', async () => { entered++; }, { timeoutMs });
+  await expect(contend(0)).rejects.toMatchObject({ code: 'lock-occupied' });
+  expect(await readdir(directory)).toEqual(['holder.json']);
+  expect(entered).toBe(0);
+  const closed = once(child, 'close'); child.kill(); await closed; child = undefined;
+  await contend();
+  expect(entered).toBe(1);
   expect(await readdir(directory)).toEqual([]);
 });
 it('fails a zero-timeout local contender without running it', async () => {

@@ -99,6 +99,19 @@ test('the service rechecks an unsafe cache after monotonic time even if its wall
   await vi.advanceTimersByTimeAsync(5000);
   await expect(service.reconcile()).resolves.toBeUndefined();
 });
+test('warm snapshot polls do not start extra reconciliation passes', async ({ onTestFinished }) => {
+  const f = await fixture();
+  let scans = 0;
+  f.ports.moveProgress = async () => { scans++; return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(() => service.stop());
+  await service.reconcile();
+  for (const operationId of ['display-one', 'display-two', 'display-three']) {
+    expect(await service.request({ version: 1, op: 'snapshot', operationId })).toMatchObject({ kind: 'snapshot' });
+  }
+  await service.stop();
+  expect(scans).toBe(1);
+});
 test('a core heartbeat does not make the idle service reread placement', async ({ onTestFinished }) => {
   const f = await fixture(), read = vi.spyOn(f.ports.store, 'read');
   let notify!: (event: HcEvent) => void;

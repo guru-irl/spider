@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile, chmod, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -32,6 +34,22 @@ it('keeps content and its revision unchanged when only heartbeat time and snapsh
   expect(JSON.parse(await readFile(file('heartbeat.json'), 'utf8'))).toEqual({ version: 1, sessionId: 'planner', generation: 'g', updatedAt: 2000 });
   expect((await stat(file('heartbeat.json'))).mode & 0o777).toBe(0o600);
   expect(codec.parseFeed(text)?.revision).toBe(1);
+});
+it('reuses a private temporary name per feed file across atomic rewrites', async ({ onTestFinished }) => {
+  const feed = await fixture(); await publisher.publishSessionFeed(root!, feed);
+  const renames = vi.spyOn(fs.promises, 'rename'); syncBuiltinESMExports();
+  onTestFinished(() => { renames.mockRestore(); syncBuiltinESMExports(); });
+  for (const revision of [2, 3, 4]) {
+    await publisher.publishSessionFeed(root!, { ...feed, revision, updatedAt: revision * 1000, status: { ...feed.status, message: String(revision) } });
+  }
+  expect(JSON.parse(await readFile(file('heartbeat.json'), 'utf8')).updatedAt).toBe(4000);
+  expect(codec.parseFeed(await readFile(file(), 'utf8'))?.revision).toBe(4);
+  for (const destination of [file(), file('heartbeat.json')]) {
+    const sources = renames.mock.calls.filter(([, target]) => target === destination).map(([source]) => source);
+    expect(sources).toHaveLength(3);
+    expect(new Set(sources).size).toBe(1);
+    expect((await stat(destination)).mode & 0o777).toBe(0o600);
+  }
 });
 it('still publishes a changed status and a terminal closed snapshot', async () => {
   const feed = await fixture(); await publisher.publishSessionFeed(root!, feed);

@@ -6,7 +6,7 @@ import { connect } from 'node:net';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { paths } from '@spider/db-core';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
 import { HerdrError } from '../client/parse.js';
 import { servePaneRequests } from '../panes/socket.js';
 import { createPaneService, type PaneServicePorts } from '../panes/service.js';
@@ -111,6 +111,37 @@ test('warm snapshot polls do not start extra reconciliation passes', async ({ on
   }
   await service.stop();
   expect(scans).toBe(1);
+});
+test('a warm snapshot during a pass does not queue another pass', async ({ onTestFinished }) => {
+  const f = await fixture();
+  let release!: () => void, entered!: () => void, scans = 0;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  f.ports.moveProgress = async () => { scans++; if (scans === 1) { entered(); await gate; } return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(async () => { release(); await service.stop(); });
+  const first = service.reconcile(); await started;
+  expect(await service.request({ version: 1, op: 'snapshot', operationId: 'warm' })).toMatchObject({ kind: 'snapshot' });
+  release(); await first; await service.stop();
+  expect(scans).toBe(1);
+});
+test.each(['timer', 'event', 'both'])('%s during a pass queues one follow-up', async trigger => {
+  const f = await fixture();
+  let notify!: (event: HcEvent) => void, release!: () => void, entered!: () => void;
+  f.ports.subscribe = listener => { notify = listener; return () => {}; };
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let scans = 0;
+  f.ports.moveProgress = async () => { scans++; if (scans === 1) { entered(); await gate; } return []; };
+  const service = createPaneService(f.ports);
+  onTestFinished(async () => { release(); await service.stop(); });
+  const first = service.reconcile(); await started;
+  if (trigger !== 'event') { f.tick(); f.tick(); }
+  if (trigger !== 'timer') { notify({ type: 'status', seq: 1, terminal: 't8' as never, data: { status: null } }); }
+  release(); await first;
+  await vi.waitFor(() => expect(scans).toBe(2), { timeout: 10000 });
+  await service.stop();
+  expect(scans).toBe(2);
 });
 test('a core heartbeat does not make the idle service reread placement', async ({ onTestFinished }) => {
   const f = await fixture(), read = vi.spyOn(f.ports.store, 'read');

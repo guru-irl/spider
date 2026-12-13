@@ -66,6 +66,13 @@ async function publishPrivateJson(path: string, value: unknown, temporary: strin
   try { const info = await lstat(path); if (!info.isFile() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'Refusing a non-regular state destination'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const bytes = JSON.stringify(value); if (Buffer.byteLength(bytes) > maximumBytes) throw new HerdrError('state-too-large', 'State exceeds its size limit');
+  if (!syncDirectory) {
+    try {
+      const info = await lstat(temporary);
+      if (!info.isFile() || info.isSymbolicLink()) throw new HerdrError('unsafe-state-path', 'Refusing a non-regular staging file');
+      await unlink(temporary);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
   const handle = await open(temporary, 'wx', 0o600);
   try {
     try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
@@ -301,7 +308,7 @@ async function acquireProcessLock<T>(root: string, key: string, operation: () =>
   // The local queue owns staging for this key. Only the .json destination is
   // visible to contenders, and its name is never reused. Sync each payload so
   // a ticket that survives a crash is parseable, but need not sync its name.
-  const temporary = join(directory, `.ticket-${stagingId}.new`);
+  const temporary = join(directory, `.ticket-${stagingId}-${hash(resolve(directory)).slice(0, 16)}.new`);
   const publishTicket = (number: number | null) => publishPrivateJson(path, { version: 1, ...identity, number }, temporary, false);
   async function tickets(): Promise<{ name: string; ticket: LockTicket }[]> {
     const rows: { name: string; ticket: LockTicket }[] = [];

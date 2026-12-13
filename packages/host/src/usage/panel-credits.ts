@@ -96,10 +96,15 @@ const DELTA_PAGE = 512;
 function* deltaCalls(ctx: DashboardQueryContext, from: number, to: number, previous: { end: number; rowid: number }, seededRowid: number, sessionId?: string): Iterable<Call> {
   const selected = selectedPredicate('c', storedSelection(ctx.db));
   const cols = 'c.rowid AS id,c.ts,c.actor,c.aic,c.session_id AS sessionId,c.run_id AS runId';
-  // An appended report or replacement copy can supersede existing credits.
-  // Defer those replacements until the same snapshot can also remove the old side.
+  // Reports, native details that supersede a cached report, and replacements
+  // for a copied call are corrections, not additive usage.
   const additive = `(c.rowid<=@seededRowid OR (c.is_report=0 AND NOT EXISTS (
-    SELECT 1 FROM calls prior WHERE prior.fingerprint=c.fingerprint AND prior.rowid<=@rowid AND prior.ts>=@from AND prior.ts<@end)))`;
+    SELECT 1 FROM calls prior WHERE prior.fingerprint=c.fingerprint AND prior.rowid<=@rowid AND prior.ts>=@from AND prior.ts<@end)
+    AND (c.run_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM calls report INDEXED BY calls_reports
+      WHERE report.run_id=c.run_id AND report.is_report=1 AND report.rowid<=@seededRowid AND report.ts>=@from AND report.ts<@end
+        AND NOT EXISTS (SELECT 1 FROM calls detail INDEXED BY calls_native_sources
+          WHERE detail.run_id=c.run_id AND detail.is_report=0 AND detail.copied=0 AND detail.source_kind='transcript' AND detail.rowid<=@seededRowid)))))`;
   const bounds = `${additive} AND ${selected}`;
   const base = { from, to, seededRowid, end: previous.end, rowid: previous.rowid, limit: DELTA_PAGE };
   const appended = ctx.db.prepare(`WITH RECURSIVE ${selectionCtes}

@@ -745,8 +745,9 @@ function renderSpiderResultBody(
       } : entry;
       const cleanDetails = Array.isArray(restored.details) ? restored.details.map(cleanEntry) : cleanEntry(restored.details);
       const d = toExecDetails(action, context?.args, cleanDetails, partialText === undefined ? undefined : terminalOutput(partialText));
-      // Pi times ordinary calls with its own clock. A handoff or an uncertain
-      // outcome isn't a command duration, even though the tool call returned.
+      // Pi times the whole tool call, including remote transfer and collection.
+      // A job notice instead times the payload using its remote receipt.
+      // A handoff or uncertain outcome isn't a completed command duration.
       if (!isPartial && action !== "batch" && !d.detached && !context?.args?.copy
         && !["timeout", "unknown", "aborted"].includes(cleanDetails?.outcome)
         && (typeof cleanDetails?.exitCode === "number" || isKnownFailureOutcome(cleanDetails?.outcome))) {
@@ -982,9 +983,8 @@ export function renderJobDone(message: { details?: unknown; content?: unknown },
   const jobId = inline(d.jobId), address = inline(d.address), local = inline(d.localDirectory), remote = inline(d.remoteDirectory);
   const exitCode = number(d.exitCode) ?? null;
   const signal = number(d.signal);
-  const timedOut = d.reason === "release-timeout";
   const outcome = d.reason === "cancelled" ? "cancelled" : d.reason === "signal" || signal !== undefined ? "signal"
-    : d.reason === "spawn-error" || timedOut ? "spawn-error" : undefined;
+    : d.reason === "release-timeout" ? "release-timeout" : d.reason === "spawn-error" ? "spawn-error" : undefined;
   const isError = outcome !== undefined || (exitCode !== null && exitCode !== 0);
   const ok = exitCode === 0 && !isError;
   const args = { action: "exec", code: command, on: machine || undefined };
@@ -1007,9 +1007,15 @@ export function renderJobDone(message: { details?: unknown; content?: unknown },
   if (local && remote && fallback.at(-1) === `Logs: ${local}; remote receipt: ${remote}/receipt.json`) fallback.pop();
   const stdout = hasStreams ? text(card.stdout) : fallback.join("\n");
   const stderr = hasStreams ? text(card.stderr) : "";
-  const preview = [...nonblankLines(stdout), ...nonblankLines(stderr)];
+  const preview = nonblankLines(stdout);
+  // These are monitor/collector notes before the stream labels, not output lines.
+  const notes: string[] = [];
+  if (hasStreams) for (const line of fallback) {
+    if (line === "Cancelled because caller crashed." || /^Exit \d+ \(SIG[A-Z0-9]+ convention\)\.$/u.test(line)) notes.push(line);
+    else break;
+  }
   const details: ExecDetails = {
-    kind: "exec", commands: execCallCommands("exec", args), ok, exitCode, outcome, timedOut,
+    kind: "exec", commands: execCallCommands("exec", args), ok, exitCode, outcome,
     signal: signal === undefined ? undefined : String(signal),
     outLines: hasStreams && d.complete === true ? count(card.lineCount) : undefined, ms: count(card.elapsedMs), preview,
     ...(expanded ? { expandedOutput: expandedExecTail("exec", { stdout, stderr }) } : {}),
@@ -1017,7 +1023,10 @@ export function renderJobDone(message: { details?: unknown; content?: unknown },
   box.addChild(flushLeft({
     render: width => {
       const rows = renderExecResult(details, { theme: adaptTheme(t), width, expanded });
+      rows.push(...fitResultLines(notes.map(note => cardDetailIndent() + t.fg("muted", note)), width, expanded, CARD_TEXT_COLUMN));
       if (expanded) {
+        const disclosure = hasStreams ? "Output excerpt; see logs for more" : fallback.some(Boolean) ? "Output may be incomplete; see logs" : "";
+        if (disclosure) rows.push(...fitResultLines([cardDetailIndent() + t.fg("muted", disclosure)], width, true, CARD_TEXT_COLUMN));
         const metadata = [jobId && `job: ${jobId}`, address && `address: ${address}`, local && `logs: ${local}`,
           remote && `remote receipt: ${remote}/receipt.json`].filter(Boolean);
         rows.push(...fitResultLines(metadata.map(line => cardDetailIndent() + t.fg("muted", line)), width, true, CARD_TEXT_COLUMN));

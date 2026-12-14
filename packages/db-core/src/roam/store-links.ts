@@ -44,6 +44,13 @@ const decimal = (value: unknown) => typeof value === "string" && /^(0|[1-9][0-9]
 const canonicalPath = (value: unknown): value is string => text(value) && isAbsolute(value) && resolve(value) === value;
 const owned = (stat: { uid: bigint }) => typeof process.getuid !== "function" || stat.uid === BigInt(process.getuid());
 
+// A macOS volume can get a different st_dev after reboot. Use this only to
+// compare a saved identity at the same verified canonical path, not two stats
+// taken during an open or identities from different paths.
+export function matchesSavedInodeAtSamePath(saved: { dev: string; ino: string }, current: { dev: string | bigint; ino: string | bigint }): boolean {
+  return saved.ino === String(current.ino) && (process.platform === "darwin" || saved.dev === String(current.dev));
+}
+
 export function containsPath(root: string, path: string): boolean {
   const suffix = relative(root, path);
   return !isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(`..${sep}`);
@@ -117,13 +124,13 @@ export function isPrivateStorePath(catalog: RoamCatalogSource, file: string): bo
 }
 
 function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
-  const { file, key, storage, dev, ino } = link;
+  const { file, key, storage } = link;
   assertTestDbPath(file);
   const parent = dirname(file);
   const directory = lstatSync(parent, { bigint: true, throwIfNoEntry: false });
   const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!directory?.isDirectory() || !owned(directory) || !stat?.isFile() || !owned(stat) ||
-      realpathSync(parent) !== parent || stat.ino === 0n || String(stat.dev) !== dev || String(stat.ino) !== ino ||
+      realpathSync(parent) !== parent || stat.ino === 0n || !matchesSavedInodeAtSamePath(link, stat) ||
       (storage === "private" ? file !== join(privateRoamRoot(catalog), "stores", `${keyHash(key)}.db`)
         : isPrivateStorePath(catalog, file))) throw new StoreProofError(`Store link does not match the local file: ${key}`);
   const requireSafeMode = (path: string, mode: bigint) => {
@@ -136,20 +143,23 @@ function requireStoreFile(catalog: RoamCatalogSource, link: StoreLink) {
     if (sidecar && (!sidecar.isFile() || !owned(sidecar))) throw new Error(`Store link has an unsafe SQLite sidecar: ${key}`);
     if (sidecar) requireSafeMode(file + suffix, sidecar.mode);
   }
+  return stat;
 }
 
 /** Check the recorded pathname before and after opening without a raw fd close.
  * These checks do not identify the inode SQLite actually opened. */
 export function openLinkedStore(catalog: RoamCatalogSource, link: StoreLink, open: (file: string) => Db | undefined): Db {
   assertStoreLink(link);
-  requireStoreFile(catalog, link);
+  const before = requireStoreFile(catalog, link);
   const redirect = mappingRedirect(catalog, link.key);
   if (redirect && redirect !== link.file) throw new MappingFenceError(link.key);
   let db: Db | undefined;
   try {
     db = open(link.file);
     if (!db) throw new StoreProofError(`Store link file is missing: ${link.key}`);
-    requireStoreFile(catalog, link);
+    const after = requireStoreFile(catalog, link);
+    if (before.dev !== after.dev || before.ino !== after.ino)
+      throw new StoreProofError(`Store link does not match the local file: ${link.key}`);
     const meta = db.prepare(`SELECT store_key,machine_id,stream_id,
       EXISTS (SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?) AS fenced
       FROM roam_meta WHERE id=1`).get(FENCE_MACHINE, FENCE_STREAM) as
@@ -178,7 +188,7 @@ export function linkVerifiedStore(catalog: Db, link: StoreLink): void {
     const prior = readStoreLink(catalog, link.key);
     if (prior) {
       if (prior.file === link.file && prior.storage === link.storage && prior.machineId === link.machineId &&
-          prior.streamId === link.streamId && prior.dev === link.dev && prior.ino === link.ino) return;
+          prior.streamId === link.streamId && matchesSavedInodeAtSamePath(prior, link)) return;
       throw new Error(`Store link conflict: ${link.key} already has a different locator`);
     }
     if (catalog.prepare("SELECT 1 FROM roam_store_links WHERE file=? OR (dev=? AND ino=?)").get(link.file, link.dev, link.ino))
@@ -204,7 +214,7 @@ function decodeFolder({ gitCommonDir, ...row }: FolderRow): FolderAssociation {
 export function verifyAssociatedFolder(folder: FolderAssociation): void {
   const stat = lstatSync(folder.path, { bigint: true, throwIfNoEntry: false });
   if (!stat?.isDirectory() || !owned(stat) || stat.ino === 0n || realpathSync(folder.path) !== folder.path ||
-      String(stat.dev) !== folder.dev || String(stat.ino) !== folder.ino)
+      !matchesSavedInodeAtSamePath(folder, stat))
     throw new StoreProofError(`Folder association no longer matches ${folder.path}`);
 }
 
@@ -219,7 +229,7 @@ export function associateFolder(catalog: Db, association: FolderAssociation): vo
     const row = catalog.prepare(`${FOLDER} WHERE path=?`).get(path) as FolderRow | undefined;
     if (row && (row.worktreeKey !== worktreeKey || row.repoKey !== repoKey)) throw new Error(`Folder association conflicts at ${path}`);
     // A folder recreated and proved by the caller may have a new identity.
-    const common = folder.gitCommonDir ?? (row?.dev === dev && row.ino === ino ? row.gitCommonDir : null);
+    const common = folder.gitCommonDir ?? (row && matchesSavedInodeAtSamePath(row, folder) ? row.gitCommonDir : null);
     if (common !== null && (realpathSync(common) !== common || !lstatSync(common).isDirectory() ||
         catalog.prepare("SELECT 1 FROM roam_folder_associations WHERE git_common_dir=? AND repo_key<>?").get(common, repoKey)))
       throw new Error(`Folder association has a conflicting Git common directory: ${common}`);

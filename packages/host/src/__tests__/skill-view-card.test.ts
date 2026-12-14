@@ -108,6 +108,14 @@ it("preserves missing results, errors and older wrapped rows", () => {
   expect(plain(error.render(80)).join("\n")).toContain("missing name");
 });
 
+it("shows a missing skill for a saved JSON null without details", () => {
+  const result = { content: [{ type: "text", text: "null" }] };
+  for (const expanded of [false, true]) {
+    const card = renderSpiderResult(result, { expanded }, theme, { args });
+    expect(plain(card.render(80)).join("\n")).toContain("Skill not found.");
+  }
+});
+
 it("keeps older text-only results readable without dumping them collapsed", () => {
   const saved = `## review-code\n- review-code (bundled example, active, active)\npath: /example/SKILL.md\n\n${body}`;
   const result = { details: null, content: [{ type: "text", text: saved }] };

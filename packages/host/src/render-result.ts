@@ -95,7 +95,11 @@ function skillViewBody(details: any, expanded: boolean, content: any): Component
     ? content.filter((block: any) => block?.type === "text" && typeof block.text === "string").map((block: any) => block.text).join("\n") : "";
   let value = details?.row ?? details;
   if (saved) {
-    try { const parsed = JSON.parse(saved); value = parsed?.row ?? parsed; } catch { /* Older text panels are not JSON. */ }
+    try {
+      const parsed = JSON.parse(saved);
+      if (parsed === null) return plainBody("Skill not found.", expanded);
+      value = parsed?.row ?? parsed;
+    } catch { /* Older text panels are not JSON. */ }
   }
   const rows = (Array.isArray(value) ? value : value ? [value] : [])
     .filter((row): row is SkillRow => row && typeof row.name === "string");

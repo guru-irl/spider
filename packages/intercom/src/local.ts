@@ -3657,7 +3657,11 @@ Usage:
             } else await resolveSessionTarget(connectedClient, target.from.id);
             let result: Awaited<ReturnType<IntercomClient["send"]>>;
             try {
-              result = await connectedClient.send(target.from.id, { text: message, attachments, replyTo: target.message.id });
+              result = await connectedClient.send(target.from.id, {
+                text: message,
+                ...(replySource && attachments?.length === 0 ? {} : { attachments }),
+                replyTo: target.message.id,
+              });
             } catch (error) {
               if (!replySource) throw error;
               return {

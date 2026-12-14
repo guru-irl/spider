@@ -10,6 +10,14 @@ function lineCount(count: number): string {
   return `${count} line${count === 1 ? "" : "s"}`;
 }
 
+function formatElapsed(ms: number): string {
+  const rounded = Math.round(ms);
+  if (rounded < 1000) return `${rounded}ms`;
+  if (Math.round(ms / 100) < 600) return `${(ms / 1000).toFixed(1)}s`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
 function formatSize(bytes: number): string {
   return bytes < 1024 ? `${bytes}B` : bytes < 1024 * 1024
     ? `${(bytes / 1024).toFixed(1)}KB` : `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
@@ -64,6 +72,11 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   const trim = resultTrimmer(expanded);
   const out: string[] = [];
   const timeoutLabel = (label: string) => details.timedOut ? `timed out · ${label}` : label;
+  const lines = details.outLines === undefined ? undefined : lineCount(details.outLines);
+  const statusParts = (label: string, elapsed = true) => [label,
+    ...(lines === undefined ? [] : [lines]),
+    ...(elapsed && details.ms !== undefined && Number.isFinite(details.ms) && details.ms >= 0 ? [formatElapsed(details.ms)] : []),
+  ];
 
   // While running we do not know the exit code, so claiming "✓ exit 0" would be a lie that
   // looks like success. Show a running marker and every line streamed so far — the whole
@@ -85,7 +98,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // collapses multiple distinct failures down to just the first.
   if (details.failures && details.failures.length > 1) {
     const icon = statusIcon(theme, "fail");
-    const metaParts = [details.failures.join(", "), `${lineCount(details.outLines)}`];
+    const metaParts = statusParts(details.failures.join(", "));
     if (details.unknownCount) metaParts.push(`${details.unknownCount} unknown`);
     if (details.timedOutUnknown) metaParts.push("timed out · outcome unknown");
     out.push(trim(`${cardMarker(icon)}${theme.fg("muted", metaParts.join(" · "))}`, width, ""));
@@ -109,8 +122,8 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const indeterminate = details.outcome === "unknown";
     out.push(trim(
       indeterminate
-        ? `${cardMarker(statusIcon(theme, "pending"))}${theme.fg("muted", `${timeoutLabel("outcome unknown")} · ${lineCount(details.outLines)}`)}`
-        : `${cardMarker(statusIcon(theme, "pending"))}${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown · ${lineCount(details.outLines)} so far`)}`,
+        ? `${cardMarker(statusIcon(theme, "pending"))}${theme.fg("muted", statusParts(timeoutLabel("outcome unknown"), false).join(" · "))}`
+        : `${cardMarker(statusIcon(theme, "pending"))}${theme.fg("muted", `detached · pid ${d.pid ?? "?"} · exit unknown${lines ? ` · ${lines} so far` : ""}`)}`,
       width, ""));
     if (d.jobDir) out.push(trim(`${cardDetailIndent()}${theme.fg("muted", `logs: ${terminalOutput(d.jobDir)}`)}`, width, ""));
     // m-1: both sinks now word this row's receipt disclosure identically —
@@ -141,8 +154,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
       details.outcome === "spawn-error" ? "spawn error" :
       details.outcome === "aborted" ? `aborted · exit ${details.exitCode}` :
       `exit ${details.exitCode}`;
-    const meta = [timeoutLabel(label), `${lineCount(details.outLines)}`];
-    if (details.ms !== undefined) meta.push(`${details.ms}ms`);
+    const meta = statusParts(timeoutLabel(label));
     meta.push("logs retained");
     out.push(trim(`${cardMarker(icon)}${theme.fg("muted", meta.join(" · "))}`, width, ""));
     out.push(trim(
@@ -167,8 +179,8 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // clean 0. C-1: EXCEPT a KNOWN signal death or spawn error with NOTHING
   // retained (its process group WAS provably empty) — that outcome is known
   // and must render as a real, visible failure, never neutral.
-  if (details.exitCode === null) {
-    const known = details.outcome === "signal" || details.outcome === "spawn-error";
+  if (details.exitCode === null || details.outcome === "cancelled") {
+    const known = details.outcome === "signal" || details.outcome === "spawn-error" || details.outcome === "cancelled";
     const icon = known ? statusIcon(theme, "fail") : statusIcon(theme, "pending");
     // M-b/m-4: an empty batch (no commands at all) is neutral "no commands",
     // not the generic "exit unknown" wording reserved for a genuinely
@@ -178,12 +190,13 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const label =
       details.outcome === "signal" ? `signal ${details.signal ?? "?"}` :
       details.outcome === "spawn-error" ? "spawn error" :
+      details.outcome === "cancelled" ? details.exitCode === null ? "cancelled" : `cancelled · exit ${details.exitCode}` :
       isEmptyBatch ? "no commands" :
       "exit unknown";
     // F-1: a KNOWN signal/spawn-error batch failure that ALSO has at least one
     // genuinely unknown entry alongside it must disclose both facts — never
     // collapse the mix down to just the named failure.
-    const metaParts = [timeoutLabel(label), `${lineCount(details.outLines)}`];
+    const metaParts = statusParts(timeoutLabel(label), known);
     if (known && details.unknownCount) metaParts.push(`${details.unknownCount} unknown`);
     if (details.timedOutUnknown) metaParts.push("timed out · outcome unknown");
     out.push(trim(
@@ -196,8 +209,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   }
 
   const icon = statusIcon(theme, details.ok ? "ok" : "fail");
-  const meta = [timeoutLabel(`exit ${details.exitCode}`), `${lineCount(details.outLines)}`];
-  if (details.ms !== undefined) meta.push(`${details.ms}ms`);
+  const meta = statusParts(timeoutLabel(`exit ${details.exitCode}`));
   // M-c: mixed batch failure+unknown discloses BOTH facts, not just the
   // aggregate numeric failure.
   if (details.unknownCount) meta.push(`${details.unknownCount} unknown`);

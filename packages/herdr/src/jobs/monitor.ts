@@ -10,7 +10,7 @@ import { compactFailedPhase } from './diagnostics.js';
 import { join } from 'node:path';
 import { terminalOutput } from '../../../ui/src/renderers/terminal-output.js';
 import { rm } from 'node:fs/promises';
-import { createJobStore, ensurePrivateDirectory, MAX_BYTES, type JournalJob, type JobJournal } from './store.js';
+import { createJobStore, ensurePrivateDirectory, MAX_BYTES, type JobCardOutput, type JournalJob, type JobJournal } from './store.js';
 import { jobPruneCandidates } from './prune.js';
 import { HerdrError } from '../client/parse.js';
 import { createJobHandoff, prepareJobRecovery, reconcileJobRecovery, type ChildJobWriter, type JobHandoff, type CloseAgentConsoles } from './handoff.js';
@@ -22,7 +22,8 @@ export interface JobOutput {
   complete: boolean;
   /** Bounded, secret-scrubbed summary supplied by the host collector, not raw command output. */
   summary: string;
-  receipt: { jobId: JobId; nonce: string; finish: TerminalFinish } | null;
+  card?: Omit<JobCardOutput, 'elapsedMs'>;
+  receipt: { jobId: JobId; nonce: string; finish: TerminalFinish; startedAt?: number } | null;
 }
 export interface JobLaunch {
   program: PreparedProgram;
@@ -32,7 +33,7 @@ export interface JobNotice {
   customType: 'spider.job_done';
   content: string;
   display: true;
-  details: { jobId: JobId; nonce: string; generation: Owner['generation']; runId?: RunId; machine: string; address: TerminalAddress; exitCode: number | null; reason: string; signal: number | null; complete: boolean; localDirectory: string; remoteDirectory: string };
+  details: { jobId: JobId; nonce: string; generation: Owner['generation']; runId?: RunId; machine: string; address: TerminalAddress; exitCode: number | null; reason: string; signal: number | null; complete: boolean; localDirectory: string; remoteDirectory: string; commandPreview?: string; card?: JobCardOutput };
 }
 export interface JobSlot { id: string }
 export interface JobObserver { viewer: TerminalAddress; release(): Promise<void> }
@@ -437,7 +438,7 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
     const summary = Buffer.from(clean(job.output.summary)).subarray(0, 2048).toString('utf8');
     const notice: JobNotice = { customType: 'spider.job_done', display: true,
       content: `Job ${clean(job.id)}${job.runId ? ` (run ${clean(job.runId)})` : ''} on ${clean(job.machine)} (${clean(job.phase.address)}): ${clean(result.reason)}; exit=${clean(result.exitCode ?? 'unknown')}, signal=${clean(result.signal ?? 'none')}.\n${summary}\nLogs: ${clean(job.localDirectory)}; remote receipt: ${clean(job.remoteDirectory)}/receipt.json`,
-      details: { jobId: job.id, nonce: job.nonce, generation: owner!.generation, ...(job.runId ? { runId: job.runId } : {}), machine: job.machine, address: job.phase.address, exitCode: result.exitCode, reason: result.reason, signal: result.signal, complete: job.output.complete, localDirectory: job.localDirectory, remoteDirectory: job.remoteDirectory } };
+      details: { jobId: job.id, nonce: job.nonce, generation: owner!.generation, ...(job.runId ? { runId: job.runId } : {}), machine: job.machine, address: job.phase.address, exitCode: result.exitCode, reason: result.reason, signal: result.signal, complete: job.output.complete, localDirectory: job.localDirectory, remoteDirectory: job.remoteDirectory, ...(job.commandPreview ? { commandPreview: job.commandPreview } : {}), ...(job.output.card ? { card: job.output.card } : {}) } };
     // Persist eligibility/outcome before calling pi. Mark submission before the call so an uncertain call is not retried blindly.
     job.notice = 'submitted'; await persist();
     await options.notifier(notice);
@@ -574,6 +575,15 @@ export function createJobMonitor(options: JobMonitorOptions, sharedCleanup?: Cle
       if (job.originalFinish) job.exitEvidence ??= { native: { ...job.originalFinish }, receipt: { ...receipt.finish } };
       await persist();
       waiter(job.id).resolve({ exitCode: null, reason: 'unknown', signal: null, finishedAt: options.clock(), evidenceConflict: true, ...(job.exitEvidence ? { exitEvidence: job.exitEvidence } : {}) }); return;
+    }
+    // Only the accepted receipt supplies both times. Never subtract a host
+    // observation, journal update, or notice delivery time from a remote time.
+    const startedAt = receipt.startedAt;
+    const finishedAt = receipt.finish.finishedAt;
+    const elapsedMs = startedAt !== undefined && Number.isSafeInteger(startedAt) && startedAt >= 0
+      && Number.isSafeInteger(finishedAt) && finishedAt >= startedAt ? finishedAt - startedAt : undefined;
+    if (output.card || elapsedMs !== undefined) {
+      job.output.card = { ...output.card, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
     }
     if (job.phase.kind !== 'finished') { job.phase = { kind: 'finished', address, result: receipt.finish }; job.updatedAt = options.clock(); }
     await persist(); waiter(job.id).resolve(receipt.finish); holdFinal(job); await deliver(job); await markSettled(job);

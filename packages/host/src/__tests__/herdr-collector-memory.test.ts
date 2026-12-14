@@ -50,18 +50,34 @@ it('releases the previous result after a job collection settles', async () => {
   expect(await ports.logReader(job.id).collect()).toMatchObject({ complete: false, stdout: '', stderr: '' });
 });
 
-it('checks completion with bounded log reads even when full capture is unavailable', async () => {
-  const { job, files, request, ports } = await fixture();
-  const text = 'Saved output.\n'.repeat(8192);
+async function publishCompletedOutput(f: Awaited<ReturnType<typeof fixture>>, stdout: string, stderr: string, startedAt?: number) {
+  const { job, files, request } = f;
   await fs.mkdir(job.localDirectory);
-  for (const stream of ['stdout', 'stderr']) {
-    await fs.writeFile(join(job.localDirectory, stream + '.log'), stream === 'stdout' ? text : '');
-    await fs.writeFile(join(job.localDirectory, stream + '.offset'), JSON.stringify({ version: 1, offset: stream === 'stdout' ? Buffer.byteLength(text) : 0 }));
+  for (const [stream, text] of [['stdout', stdout], ['stderr', stderr]]) {
+    await fs.writeFile(join(job.localDirectory, stream + '.log'), text);
+    await fs.writeFile(join(job.localDirectory, stream + '.offset'), JSON.stringify({ version: 1, offset: Buffer.byteLength(text) }));
   }
   const index = Buffer.from(JSON.stringify({ version: 1, jobId: 'job', nonce: 'nonce', head: null, chunks: [] }));
   const receipt = Buffer.from(JSON.stringify({ version: 1, jobId: 'job', nonce: 'nonce', requestSha256: sha256(request), indexSha256: sha256(index),
-    stdoutBytes: Buffer.byteLength(text), stderrBytes: 0, finishedAt: 1, outcome: 'exited', exitCode: 0, signal: null }));
+    stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr), startedAt, finishedAt: 1340, outcome: 'exited', exitCode: 0, signal: null }));
   files.set('index.json', index); files.set('receipt.json', receipt); files.set('receipt.json.sha256', Buffer.from(sha256(receipt)));
+}
+
+it('collects scrubbed card output, a count from whole logs, and the verified receipt start', async () => {
+  const f = await fixture();
+  const token = 'ghp_' + 'A'.repeat(36);
+  await publishCompletedOutput(f, `ready\n${token}\n`, 'warning\n', 1000);
+  const output = await f.ports.outputCollector.collect(f.job);
+  expect(output).toMatchObject({ complete: true, card: { stdout: 'ready\n[REDACTED:github_personal_token]', stderr: 'warning', lineCount: 3 },
+    receipt: { startedAt: 1000, finish: { finishedAt: 1340 } } });
+  expect(output.summary).toBe('stdout:\nready\n[REDACTED:github_personal_token]\nstderr:\nwarning');
+  expect(JSON.stringify(output)).not.toContain(token);
+});
+
+it('checks completion with bounded log reads even when full capture is unavailable', async () => {
+  const { job, files, request, ports } = await fixture();
+  const text = 'Saved output.\n'.repeat(8192);
+  await publishCompletedOutput({ job, files, request, ports }, text, '');
   const { open } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   const limited = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
     const file = await open(...args);
@@ -74,7 +90,9 @@ it('checks completion with bounded log reads even when full capture is unavailab
       return typeof value === 'function' ? value.bind(target) : value;
     } });
   });
-  expect(await ports.outputCollector.collect(job)).toMatchObject({ complete: true, receipt: { finish: { exitCode: 0 } } });
+  const output = await ports.outputCollector.collect(job);
+  expect(output).toMatchObject({ complete: true, card: { stdout: 'Saved output.\n'.repeat(4) + 'Saved output.', stderr: '' }, receipt: { finish: { exitCode: 0 } } });
+  expect(output.card).not.toHaveProperty('lineCount');
   await expect(ports.logReader(job.id).collect()).rejects.toThrow('Full capture unavailable');
   limited.mockRestore();
   expect(await ports.logReader(job.id).collect()).toMatchObject({ complete: true, stdout: text, stderr: '' });

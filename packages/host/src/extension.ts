@@ -123,7 +123,7 @@ export { openSessionRunDb } from "./session-run-db";
 import { mountAgentsUI, registerDockItems } from "./agents/mount";
 import { registerAgentsUI, type RunViewHost } from "./agents/agents-ui";
 import { STALE_SHIM_NOTICE } from "./shim-version";
-import { renderSpiderResult, renderSpiderCall, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
+import { renderSpiderResult, renderSpiderCall, renderJobDone, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
 import { memoryReviewerSettings, modelReviewer } from "./memory-reviewer";
 import { todoReviewOptions } from "./todo-reviewer";
 import { createAdmissionPorts, protectAdmissionApi, registerAdmission } from "./roam/admission.js";
@@ -1638,6 +1638,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   } catch {
     /* best-effort cutover; never break load */
   }
+
+  pi.registerMessageRenderer?.("spider.job_done", withClickExpansion((message, options, theme) =>
+    renderJobDone(message, options, theme, iconStyle()),
+  ));
 
   // Expand a completion card to see the full curated output.
   pi.registerMessageRenderer?.("spider.subagent_done", withClickExpansion((message, options, theme) =>

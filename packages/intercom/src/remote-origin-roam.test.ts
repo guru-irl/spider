@@ -203,6 +203,33 @@ it("explains why a negotiated plain send cannot be replied to and still lets the
   expect(localSend).not.toHaveBeenCalled();
 });
 
+it("accepts default-filled routed replies by ID but refuses real options", async () => {
+  const replies: { id: string; text: string }[] = [];
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: noOutbound,
+    reply: async (id, message) => { replies.push({ id, text: message.text }); return { kind: "socket_delivered", id: message.id }; },
+  }));
+  f.client.emit("message", remote, { id: "ask-id", expectsReply: true, linkAsk: true, remainingMs: 10000,
+    timestamp: 1, content: { text: "question" } });
+  await vi.advanceTimersByTimeAsync(0);
+  const request = { action: "reply", to: "", message: "answer", replyTo: "ask-id", cwd: "", attachments: [],
+    messageId: "", supersedes: "", retryOf: "", openProjectPaneIfMissing: false, focus: false };
+  const wrongId = await f.execute({ ...request, replyTo: "other-id" });
+  expect(wrongId.details.error).toBe(true);
+  for (const option of [
+    { cwd: "/workspace" }, { attachments: [{ type: "snippet", name: "note", content: "text" }] },
+    { messageId: "id" }, { supersedes: "old" }, { retryOf: "old" },
+    { openProjectPaneIfMissing: true }, { focus: true },
+  ]) {
+    const result = await f.execute({ ...request, ...option });
+    expect(result.details).toMatchObject({ error: true, code: "unsupported" });
+  }
+  expect(replies).toEqual([]);
+  const result = await f.execute(request);
+  expect(result.details).toMatchObject({ delivered: true, replyTo: "ask-id" });
+  expect(replies).toEqual([{ id: "ask-id", text: "answer" }]);
+});
+
 it("answers a negotiated ask using the address printed in its prompt", async () => {
   const reply = vi.fn<LinkSessionPort["reply"]>(async (id, message) => id === "ask-id"
     ? { kind: "socket_delivered", id: message.id } : { kind: "refused", code: "changed", id: message.id });
@@ -280,6 +307,59 @@ it("puts a wrong-machine suggestion in the tool error without sending", async ()
   expect(result.details).toMatchObject({ error: true, code: "no-match" });
 });
 
+const emptyRemoteOptions = { cwd: "", attachments: [], replyTo: "", messageId: "", supersedes: "", retryOf: "", openProjectPaneIfMissing: false, focus: false };
+const remoteCases = [
+  ["negotiated", "send"], ["negotiated", "ask"], ["legacy", "send"], ["legacy", "ask"],
+] as const;
+
+it.each(remoteCases)("treats default-filled options as omitted on %s remote %s", async (route, action) => {
+  const dispatched: string[] = [];
+  const target = { machine: "old.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "helper", id: "peer" };
+  const plan = {
+    kind: "remote" as const, label: "old.invalid/peer", target,
+    send: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "socket_delivered" as const, id: message.id }; },
+    ask: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "replied" as const, id: message.id, replyId: "answer", text: "ready" }; },
+  };
+  const options = route === "negotiated" ? linkOptions({ prepareLinkTarget: async () => plan, reply: noOutbound })
+    : { homeEpoch: () => 7, prepare: async () => plan };
+  const f = await fixture([], undefined, undefined, options);
+  if (route === "legacy") state.sessions[0].v0HomeEpoch = 7;
+  const request = { action, to: "old.invalid/helper", message: "update" };
+  const expected = action === "send" ? { delivered: true } : { delivery: "replied" };
+  expect((await f.execute(request)).details).toMatchObject(expected);
+  expect((await f.execute({ ...request, ...emptyRemoteOptions })).details).toMatchObject(expected);
+  expect((await f.execute({ ...request, ...emptyRemoteOptions, cwd: "  ", replyTo: "  ", messageId: "  ", supersedes: "  ", retryOf: "  " })).details).toMatchObject(expected);
+  expect(dispatched).toEqual(["update", "update", "update"]);
+});
+
+it.each(remoteCases)("refuses real options mixed with defaults on %s remote %s", async (route, action) => {
+  const dispatched: string[] = [];
+  const plan = {
+    kind: "remote" as const, label: "old.invalid/peer", target: { machine: "old.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "helper", id: "peer" },
+    send: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "socket_delivered" as const, id: message.id }; },
+    ask: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "no_reply" as const, id: message.id }; },
+  };
+  const options = route === "negotiated" ? linkOptions({ prepareLinkTarget: async () => plan, reply: noOutbound })
+    : { homeEpoch: () => 7, prepare: async () => plan };
+  const f = await fixture([], undefined, undefined, options);
+  if (route === "legacy") state.sessions[0].v0HomeEpoch = 7;
+  const request = { action, to: "old.invalid/helper", message: "update", ...emptyRemoteOptions };
+  const cases = [
+    ["cwd", { cwd: "/workspace" }],
+    ["attachments", { attachments: [{ type: "snippet", name: "note", content: "text" }] }],
+    ["replyTo", { replyTo: "question" }], ["messageId", { messageId: "id" }],
+    ["supersedes", { supersedes: "old" }], ["retryOf", { retryOf: "old" }],
+    ["openProjectPaneIfMissing", { cwd: "/workspace", openProjectPaneIfMissing: true }],
+    ["focus", { focus: true }],
+  ] as const;
+  for (const [option, values] of cases) {
+    const result = await f.execute({ ...request, ...values });
+    expect(result.details).toMatchObject({ error: true, code: "unsupported" });
+    expect(result.content[0].text).toContain(option);
+  }
+  expect(dispatched).toEqual([]);
+});
+
 it.each(["send", "ask"] as const)("names every unsupported option on a remote %s", async action => {
   const dispatched: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({
@@ -291,12 +371,12 @@ it.each(["send", "ask"] as const)("names every unsupported option on a remote %s
     reply: async (_id, message) => ({ kind: "refused", code: "changed", id: message.id }),
   }));
   const request = { action, to: "old.invalid/helper", message: "update" };
-  const result = await f.execute({ ...request, cwd: "/workspace", attachments: [], replyTo: "question",
-    supersedes: "old", retryOf: "old", messageId: "new", openProjectPaneIfMissing: true, focus: false });
+  const result = await f.execute({ ...request, cwd: "/workspace", attachments: [{ type: "snippet", name: "note", content: "text" }], replyTo: "question",
+    supersedes: "old", retryOf: "old", messageId: "new", openProjectPaneIfMissing: true, focus: true });
   expect(result.details).toMatchObject({ error: true, code: "unsupported" });
   expect(result.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, attachments, replyTo, supersedes, retryOf, messageId, openProjectPaneIfMissing, focus. Omit replyTo for a fresh remote send. To reply to an ask, use the reply action with the ask's message ID.");
 
-  const noReplyTo = await f.execute({ ...request, cwd: "/workspace", focus: false });
+  const noReplyTo = await f.execute({ ...request, cwd: "/workspace", focus: true });
   expect(noReplyTo.details).toMatchObject({ error: true, code: "unsupported" });
   expect(noReplyTo.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, focus.");
   expect(dispatched).toEqual([]);
@@ -313,7 +393,7 @@ it.each(["send", "ask"] as const)("names every unsupported option on a legacy re
     }),
   });
   state.sessions[0].v0HomeEpoch = 7;
-  const result = await f.execute({ action, to: "old.invalid/helper", message: "update", cwd: "/workspace", replyTo: "question", focus: false });
+  const result = await f.execute({ action, to: "old.invalid/helper", message: "update", cwd: "/workspace", replyTo: "question", focus: true });
   expect(result.details).toMatchObject({ error: true, code: "unsupported" });
   expect(result.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, replyTo, focus. Omit replyTo for a fresh remote send. To reply to an ask, use the reply action with the ask's message ID.");
   expect(dispatched).toEqual([]);

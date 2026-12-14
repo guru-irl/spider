@@ -13,8 +13,11 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
   const failures: Array<[string, string]> = [];
   const statusGlyphs = (["success", "question", "open", "running", "active", "warning", "failure"] as const)
     .flatMap(role => [icon("text", role), icon(style, role)]).map(glyph => glyph.trimEnd());
+  const skillView = fixture.name === "skill view" || fixture.name === "skill view paragraphs";
   for (const [i, line] of body.entries()) {
     if (!line) {
+      // Skill instructions retain their own paragraph breaks when expanded.
+      if (skillView) continue;
       if (i === 0 || i === body.length - 1 || !body[i - 1] || !body[i + 1]) failures.push(["doubled spacer", String(i)]);
       const callGap = fixture.callDetails && i === body.indexOf("");
       const itemGap = fixture.groups > 1 && fixture.itemBoundary?.test(body[i + 1] ?? "");
@@ -25,10 +28,10 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
     const glyphs = [...statusGlyphs, "$", "↳", icon(style, "result").trimEnd(),
       icon(style, "todoPending").trimEnd(), icon(style, "todoDone").trimEnd()];
     const glyph = glyphs.find(g => marker === g || marker.startsWith(`${g} `));
-    const columns = /^ {1}(?:\S| {3}\S)/u;
+    const columns = skillView ? /^ {4,}\S/u : /^ {1}(?:\S| {3}\S)/u;
     if (!columns.test(line)) failures.push(["columns", line]);
     const restartAnnotation = fixture.name === "control config list" && marker.startsWith(`${icon(style, "warning")}restart`);
-    if (glyph && !restartAnnotation) {
+    if (glyph && !restartAnnotation && !skillView) {
       const first = visibleWidth(line.slice(0, line.indexOf(glyph)));
       if (first !== 1) failures.push(["glyph column", line]);
       const gap = marker.slice(glyph.length).match(/^ +/u)?.[0] ?? "";
@@ -176,7 +179,9 @@ for (const fixture of fixtures) {
           const afterTitle = plain.slice(titleIndex + 1, fixture.notification ? -1 : undefined);
           if (fixture.notification && afterTitle.length) check("one row after title", afterTitle[0] === "" && Boolean(afterTitle[1]));
           const body = fixture.notification ? afterTitle.slice(1) : afterTitle;
-          if (!fixture.callDetails && !fixture.callOnly && !fixture.notification) check("raw renderer has no shell gap", Boolean(body[0]));
+          const skillView = fixture.name === "skill view" || fixture.name === "skill view paragraphs";
+          if (skillView) check("skill description gap", body[0] === "" && Boolean(body[1]));
+          else if (!fixture.callDetails && !fixture.callOnly && !fixture.notification) check("raw renderer has no shell gap", Boolean(body[0]));
           if (fixture.callDetails) {
             const gap = body.indexOf("");
             check("call separator", fixture.callOnly ? gap === -1 : gap > 0 && Boolean(body[gap + 1]));

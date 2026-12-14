@@ -120,10 +120,10 @@ export function resultTrimmer(expanded: boolean): (line: string, width: number, 
 export interface RenderCtx { theme: ThemeAdapter; width: number; expanded?: boolean; }
 
 export type ExecKind = "exec" | "exec_file" | "batch";
-/** Executor outcomes plus job-notice outcomes such as release-timeout.
+/** Mirrors executor.ts's `ExecOutcome` — see there for the full contract.
  *  Optional so existing/hand-built fixtures that predate this field keep
  *  working (the renderer derives a conservative fallback when absent). */
-export type ExecOutcome = "exited" | "signal" | "spawn-error" | "release-timeout" | "aborted" | "cancelled" | "timeout" | "unknown";
+export type ExecOutcome = "exited" | "signal" | "spawn-error" | "aborted" | "timeout" | "unknown";
 export interface ExecDetails {
   kind: ExecKind; commands: string[]; ok: boolean;
   /** `null` means the exit code genuinely is not known yet, OR a KNOWN outcome
@@ -168,7 +168,7 @@ export interface ExecDetails {
    *  `batch` aggregate this is the outcome of whichever entry made the batch
    *  a KNOWN failure via a null exitCode (signal/spawn-error) — never set
    *  when the aggregate failure is a real numeric exit code instead. */
-  outcome?: ExecOutcome;
+  outcome?: ExecOutcome | "cancelled" | "release-timeout";
   /** Named signal, present only when `outcome === "signal"`. */
   signal?: string;
   /** C-H2 (batch only): every DISTINCT failure kind present in the batch, in first-seen

@@ -123,7 +123,7 @@ export type ExecKind = "exec" | "exec_file" | "batch";
 /** Mirrors executor.ts's `ExecOutcome` — see there for the full contract.
  *  Optional so existing/hand-built fixtures that predate this field keep
  *  working (the renderer derives a conservative fallback when absent). */
-export type ExecOutcome = "exited" | "signal" | "spawn-error" | "aborted" | "timeout" | "unknown";
+export type ExecOutcome = "exited" | "signal" | "spawn-error" | "aborted" | "cancelled" | "timeout" | "unknown";
 export interface ExecDetails {
   kind: ExecKind; commands: string[]; ok: boolean;
   /** `null` means the exit code genuinely is not known yet, OR a KNOWN outcome
@@ -133,7 +133,8 @@ export interface ExecDetails {
    *  order) before ever falling back to a bare "exit unknown" — see those
    *  fields. */
   exitCode: number | null;
-  outLines: number; ms?: number; preview: string[]; indexed?: { source: string; chunks: number };
+  /** Omitted when only a bounded summary is available and the total is unknown. */
+  outLines?: number; ms?: number; preview: string[]; indexed?: { source: string; chunks: number };
   /** Captured tail in stdout-then-stderr order, populated only for expanded completed results. */
   expandedOutput?: { rows: { text: string; stream: "stdout" | "stderr" }[]; hidden: number;
     partial?: { line: number; shownBytes: number; totalBytes: number } };

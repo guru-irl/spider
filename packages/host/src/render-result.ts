@@ -745,6 +745,13 @@ function renderSpiderResultBody(
       } : entry;
       const cleanDetails = Array.isArray(restored.details) ? restored.details.map(cleanEntry) : cleanEntry(restored.details);
       const d = toExecDetails(action, context?.args, cleanDetails, partialText === undefined ? undefined : terminalOutput(partialText));
+      // Pi times ordinary calls with its own clock. A handoff or an uncertain
+      // outcome isn't a command duration, even though the tool call returned.
+      if (!isPartial && action !== "batch" && !d.detached && !context?.args?.copy
+        && !["timeout", "unknown", "aborted"].includes(cleanDetails?.outcome)
+        && (typeof cleanDetails?.exitCode === "number" || isKnownFailureOutcome(cleanDetails?.outcome))) {
+        d.ms = context?.durationMs;
+      }
       if (expanded && !isPartial) d.expandedOutput = expandedExecTail(action, cleanDetails);
       const th = adaptTheme(t);
       return { render: (w: number) => renderExecResult(d, { theme: th, width: w, expanded }), invalidate() {} };
@@ -841,6 +848,10 @@ function execCallCommands(action: ExecKind, args: any): string[] {
   return [String(args?.code ?? "")];
 }
 
+function separateExecResult(commands: readonly string[], rows: string[]): string[] {
+  return commands.some(command => command.trim()) ? ["", ...rows] : rows;
+}
+
 export function toolCardBarColor(name: unknown, args: unknown, result: unknown, partial: unknown): "dim" | "success" | "error" {
   const field = (value: unknown, key: string): unknown => value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
   const action = field(args, "action");
@@ -899,7 +910,7 @@ export function renderSpiderResult(result: any, options: any, theme: any, contex
     const action = String(context?.args?.action ?? "");
     const rows = body.render(width);
     const lines = isExecAction(action)
-      ? [...(execCallCommands(action, context.args).some(command => command.trim()) ? [""] : []), ...rows]
+      ? separateExecResult(execCallCommands(action, context.args), rows)
       : fitResultLines(rows, width, options?.expanded === true, CARD_TEXT_COLUMN);
     return restoreCardBackground(lines, theme, cardBackground(context));
   }, () => {
@@ -919,9 +930,9 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     const t = mkTheme(theme, context?.iconStyle);
     const action = String(args?.action ?? "");
     const color = titleColor();
-    const label = action || "run";
+    const label = context?.titleLabel ?? (action || "run");
     const { title: verb, pill } = renderCardTitle(theme, "spider", label, t.iconStyle, {
-      action: context?.titleTool ?? label, color, background: cardBackground(context),
+      action: context?.titleTool ?? (action || "run"), color, background: cardBackground(context),
     });
     const subjectLine = (subject: string) => " " + t.fg("toolTitle", pill ? subject : `· ${subject}`);
     let suffix = verb;
@@ -957,6 +968,66 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
 }
 
 interface NotificationOptions { expanded?: boolean; outputPad?: number }
+
+/** Adapt the notice to the exec card. Neither capture nor log I/O belongs in a renderer. */
+export function renderJobDone(message: { details?: unknown; content?: unknown }, options: NotificationOptions, theme: Theme, iconStyle?: IconStyle): PiComponent {
+  const record = (value: unknown) => value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const text = (value: unknown) => typeof value === "string" ? terminalOutput(value, false) : "";
+  const inline = (value: unknown) => text(value).replace(/[\t\n]/g, " ");
+  const number = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
+  const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const d = record(message.details);
+  const card = record(d.card);
+  const machine = inline(d.machine), command = inline(d.commandPreview).slice(0, 180);
+  const jobId = inline(d.jobId), address = inline(d.address), local = inline(d.localDirectory), remote = inline(d.remoteDirectory);
+  const exitCode = number(d.exitCode) ?? null;
+  const signal = number(d.signal);
+  const timedOut = d.reason === "release-timeout";
+  const outcome = d.reason === "cancelled" ? "cancelled" : d.reason === "signal" || signal !== undefined ? "signal"
+    : d.reason === "spawn-error" || timedOut ? "spawn-error" : undefined;
+  const isError = outcome !== undefined || (exitCode !== null && exitCode !== 0);
+  const ok = exitCode === 0 && !isError;
+  const args = { action: "exec", code: command, on: machine || undefined };
+  const barColor = toolCardBarColor("spider", args, { details: { exitCode }, isError }, false);
+  const expanded = options.expanded === true;
+  const background = cardBackground({ isError, isPartial: !ok && !isError });
+  const context = { cardBackground: background, expanded, iconStyle, titleLabel: "job" };
+  const t = mkTheme(theme, iconStyle);
+  const box = createHalfBox(options.outputPad ?? 1, line => t.bg(background, line), glyph => t.fg(barColor, glyph), true);
+  box.addChild(flushLeft(renderSpiderCall(args, theme, context, barColor)));
+
+  const hasStreams = typeof card.stdout === "string" && typeof card.stderr === "string";
+  const content = Array.isArray(message.content)
+    ? message.content.map(block => record(block)).filter(block => block.type === "text").map(block => text(block.text)).join("\n")
+    : text(message.content);
+  const fallback = content.split("\n");
+  // Old notices carry the summary between a known envelope and footer. Only
+  // strip rows we can reconstruct from details; otherwise show the old text.
+  if (jobId && fallback[0]?.startsWith(`Job ${jobId} `)) fallback.shift();
+  if (local && remote && fallback.at(-1) === `Logs: ${local}; remote receipt: ${remote}/receipt.json`) fallback.pop();
+  const stdout = hasStreams ? text(card.stdout) : fallback.join("\n");
+  const stderr = hasStreams ? text(card.stderr) : "";
+  const preview = [...nonblankLines(stdout), ...nonblankLines(stderr)];
+  const details: ExecDetails = {
+    kind: "exec", commands: execCallCommands("exec", args), ok, exitCode, outcome, timedOut,
+    signal: signal === undefined ? undefined : String(signal),
+    outLines: hasStreams && d.complete === true ? count(card.lineCount) : undefined, ms: count(card.elapsedMs), preview,
+    ...(expanded ? { expandedOutput: expandedExecTail("exec", { stdout, stderr }) } : {}),
+  };
+  box.addChild(flushLeft({
+    render: width => {
+      const rows = renderExecResult(details, { theme: adaptTheme(t), width, expanded });
+      if (expanded) {
+        const metadata = [jobId && `job: ${jobId}`, address && `address: ${address}`, local && `logs: ${local}`,
+          remote && `remote receipt: ${remote}/receipt.json`].filter(Boolean);
+        rows.push(...fitResultLines(metadata.map(line => cardDetailIndent() + t.fg("muted", line)), width, true, CARD_TEXT_COLUMN));
+      }
+      return restoreCardBackground(separateExecResult(details.commands, rows), theme, background);
+    },
+    invalidate() {},
+  }));
+  return cachedLines(width => box.render(width).slice(), () => box.invalidate());
+}
 
 function runTitleDetails(name: unknown, agent: unknown): { text: string; agent: boolean }[] {
   const role = typeof agent === "string" && agent ? agent : undefined;

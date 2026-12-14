@@ -120,10 +120,10 @@ export function resultTrimmer(expanded: boolean): (line: string, width: number, 
 export interface RenderCtx { theme: ThemeAdapter; width: number; expanded?: boolean; }
 
 export type ExecKind = "exec" | "exec_file" | "batch";
-/** Mirrors executor.ts's `ExecOutcome` — see there for the full contract.
+/** Executor outcomes plus job-notice outcomes such as release-timeout.
  *  Optional so existing/hand-built fixtures that predate this field keep
  *  working (the renderer derives a conservative fallback when absent). */
-export type ExecOutcome = "exited" | "signal" | "spawn-error" | "aborted" | "cancelled" | "timeout" | "unknown";
+export type ExecOutcome = "exited" | "signal" | "spawn-error" | "release-timeout" | "aborted" | "cancelled" | "timeout" | "unknown";
 export interface ExecDetails {
   kind: ExecKind; commands: string[]; ok: boolean;
   /** `null` means the exit code genuinely is not known yet, OR a KNOWN outcome

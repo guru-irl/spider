@@ -115,7 +115,50 @@ describe("solid tool title pills", () => {
     expect(plainRows(job).join("\n")).toContain("stderr:\n▌    warning");
   });
 
-  it.each([[340, "340ms"], [138000, "2m 18s"]] as const)("shows completed exec duration %i but not a handoff duration", (durationMs, label) => {
+  it("reports a release timeout without claiming a spawn failure", () => {
+    const job = jobCard({ reason: "release-timeout", exitCode: null, complete: true, card: { stdout: "", stderr: "", lineCount: 0 } });
+    const rows = plainRows(job).join("\n");
+    expect(rows).toContain("release timed out");
+    expect(rows).not.toContain("spawn error");
+  });
+
+  it("preserves cancellation and exit-convention notes beside captured output", () => {
+    const job = jobCard({ jobId: "fixture", exitCode: 143, reason: "exited", complete: true,
+      card: { stdout: "ready", stderr: "", lineCount: 1 }, localDirectory: "/logs", remoteDirectory: "/remote" },
+    "Job fixture on machine: exited; exit=143, signal=none.\nCancelled because caller crashed.\nExit 143 (SIGTERM convention).\nstdout:\nready\nLogs: /logs; remote receipt: /remote/receipt.json");
+    job.setExpanded(true);
+    const rows = plainRows(job).join("\n");
+    expect(rows).toContain("Cancelled because caller crashed.");
+    expect(rows).toContain("Exit 143 (SIGTERM convention).");
+    expect(rows).toContain("ready");
+  });
+
+  it("uses stdout for the collapsed preview like exec, and does not invent an unknown count", () => {
+    const job = jobCard({ exitCode: 0, reason: "exited", complete: true,
+      card: { stdout: "out", stderr: "warning" }, localDirectory: "/logs" });
+    const collapsed = plainRows(job).join("\n");
+    expect(collapsed).toContain("out");
+    expect(collapsed).not.toContain("warning");
+    expect(collapsed).not.toContain("… 1 more");
+    expect(collapsed).not.toMatch(/\d+ lines?/u);
+    job.setExpanded(true);
+    const expanded = plainRows(job).join("\n");
+    expect(expanded).toContain("warning");
+    expect(expanded).toContain("Output excerpt");
+    expect(expanded).toContain("logs: /logs");
+    expect(expanded).not.toMatch(/\d+ earlier output lines? hidden/u);
+  });
+
+  it("uses the notice content when incomplete capture only has a duration", () => {
+    const job = jobCard({ exitCode: 0, reason: "exited", complete: false, card: { elapsedMs: 340 } }, "Remote output is incomplete.\nstdout:\ncaptured");
+    expect(plainRows(job).join("\n")).toContain("340ms");
+    job.setExpanded(true);
+    expect(plainRows(job).join("\n")).toContain("Remote output is incomplete.");
+    expect(plainRows(job).join("\n")).toContain("captured");
+    expect(plainRows(job).join("\n")).toContain("Output may be incomplete");
+  });
+
+  it.each([[340, "340ms"], [138000, "2m 18s"], [11112000, "3h 5m 12s"]] as const)("shows completed exec duration %i but not a handoff duration", (durationMs, label) => {
     const card = execCard();
     card.updateResult({ content: [{ type: "text", text: "working" }], details: undefined, isError: false, durationMs }, true);
     expect(plainRows(card).join("\n")).toContain("running…");

@@ -136,7 +136,10 @@ async function noticeLogTail(path: string): Promise<{ tail: string; lineCount?: 
     const tail = lines.slice(-5).join('\n');
     // Leave room for both streams in the monitor's 2 KiB summary budget.
     const encoded = Buffer.from(tail);
-    return { tail: encoded.length <= JOB_CARD_STREAM_BYTES ? tail : `…${encoded.subarray(encoded.length - (JOB_CARD_STREAM_BYTES - 3)).toString('utf8').replace(/^\ufffd/, '')}`, lineCount };
+    if (encoded.length <= JOB_CARD_STREAM_BYTES) return { tail, lineCount };
+    let offset = encoded.length - (JOB_CARD_STREAM_BYTES - Buffer.byteLength('…'));
+    while (offset < encoded.length && (encoded[offset] & 0xc0) === 0x80) offset++;
+    return { tail: `…${encoded.subarray(offset).toString('utf8')}`, lineCount };
   } finally { await file.close(); }
 }
 
@@ -146,7 +149,8 @@ async function noticeSummary(directory: string, complete: boolean): Promise<Pick
     const stderr = await noticeLogTail(join(directory, 'stderr.log'));
     const summary = [complete ? '' : 'Remote output is incomplete.', stdout.tail ? `stdout:\n${stdout.tail}` : '', stderr.tail ? `stderr:\n${stderr.tail}` : ''].filter(Boolean).join('\n') || 'No output.';
     if (!complete) return { summary };
-    const lineCount = stdout.lineCount !== undefined && stderr.lineCount !== undefined ? stdout.lineCount + stderr.lineCount : undefined;
+    // Match exec's non-empty stdout line count; stderr is shown separately.
+    const lineCount = stdout.lineCount;
     return { summary, card: { stdout: stdout.tail, stderr: stderr.tail, ...(lineCount !== undefined ? { lineCount } : {}) } };
   } catch {
     return { summary: complete ? 'Output summary unavailable. See the job logs.' : 'Remote output is incomplete. See the job logs.' };

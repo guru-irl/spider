@@ -15,6 +15,7 @@ function formatElapsed(ms: number): string {
   if (rounded < 1000) return `${rounded}ms`;
   if (Math.round(ms / 100) < 600) return `${(ms / 1000).toFixed(1)}s`;
   const seconds = Math.round(ms / 1000);
+  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m ${seconds % 60}s`;
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
@@ -180,7 +181,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
   // retained (its process group WAS provably empty) — that outcome is known
   // and must render as a real, visible failure, never neutral.
   if (details.exitCode === null || details.outcome === "cancelled") {
-    const known = details.outcome === "signal" || details.outcome === "spawn-error" || details.outcome === "cancelled";
+    const known = details.outcome === "signal" || details.outcome === "spawn-error" || details.outcome === "release-timeout" || details.outcome === "cancelled";
     const icon = known ? statusIcon(theme, "fail") : statusIcon(theme, "pending");
     // M-b/m-4: an empty batch (no commands at all) is neutral "no commands",
     // not the generic "exit unknown" wording reserved for a genuinely
@@ -190,6 +191,7 @@ export function renderExecResult(details: ExecDetails, ctx: RenderCtx): string[]
     const label =
       details.outcome === "signal" ? `signal ${details.signal ?? "?"}` :
       details.outcome === "spawn-error" ? "spawn error" :
+      details.outcome === "release-timeout" ? "release timed out" :
       details.outcome === "cancelled" ? details.exitCode === null ? "cancelled" : `cancelled · exit ${details.exitCode}` :
       isEmptyBatch ? "no commands" :
       "exit unknown";

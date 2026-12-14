@@ -279,6 +279,24 @@ it("names an inferred plain message and points to an older pending ask", async (
   expect(noPending.content[0].text).not.toContain(advice);
 });
 
+it("omits default-filled empty attachments on a direct legacy-v0 reply", async () => {
+  const f = await fixture([], undefined, undefined, {
+    homeEpoch: () => 7,
+    prepare: async () => { throw new Error("A direct inbound reply must not route outbound"); },
+  });
+  state.sessions[0].v0HomeEpoch = 7;
+  f.client.emit("message", remote, { id: "original-ask", expectsReply: true, remainingMs: 10000,
+    timestamp: 1, content: { text: "question" } });
+  await vi.advanceTimersByTimeAsync(0);
+  const sent: unknown[] = [];
+  f.client.on("send", (to: string, options: unknown) => sent.push([to, options]));
+
+  const result = await f.execute({ action: "reply", replyTo: "original-ask", message: "answer", attachments: [] });
+
+  expect(result.details).toMatchObject({ delivered: true, replyTo: "original-ask" });
+  expect(sent).toEqual([["peer", { text: "answer", replyTo: "original-ask" }]]);
+});
+
 it("refuses replyTo on a remote send and accepts the same text without it", async () => {
   const deliveries: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({

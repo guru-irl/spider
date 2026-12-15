@@ -400,7 +400,7 @@ Remote file tools refuse private launch records, including paths that reach them
 
 `write` and `edit` publish through a temporary file in the destination directory. Overwriting requires a file owned by the remote account with no other hard links. Spider preserves the owner, group, and ordinary permissions, but does not copy extended attributes. It refuses to publish if it detects an access control list on the original or temporary file, sees special mode bits on the original, or cannot verify that the permissions are safe.
 
-Remote `write` and `edit` support macOS and Linux. On Linux, they require a supported local filesystem: ext2, ext3, ext4, XFS, Btrfs, or tmpfs. Spider checks access control with `/usr/bin/python3`, or with `/usr/bin/getfacl` if Python is missing. `read` doesn't require either checker or a supported mutation filesystem. Use copy for moving files between machines.
+Remote `write` and `edit` support macOS and Linux. On Linux, they require a supported local filesystem: ext2, ext3, ext4, XFS, Btrfs, or tmpfs. Spider checks access control with `/usr/bin/python3`, or with `/usr/bin/getfacl` if Python is missing. On Linux, `write` refuses to publish a new file if its parent directory has a default ACL. `read` doesn't require either checker or a supported mutation filesystem. Use copy for moving files between machines.
 
 ### Copy a file
 

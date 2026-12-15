@@ -1884,7 +1884,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
 
   // Pi keeps the last truthy before-compact result. The organism returns undefined;
   // register the managed summary after it, for both parent and child activations.
-  const readContext = registerCompaction(pi as unknown as ExtensionAPI, { readConfig: cwd => configValues(cwd).config, status: compactionStatus });
+  const readContext = registerCompaction(pi as unknown as ExtensionAPI, {
+    readConfig: cwd => configValues(cwd).config, status: compactionStatus,
+    admitted: ordinaryWorkAllowed, onBusyCompaction: conversations ? conversations.catchUp : undefined,
+  });
   // Registered LAST: shutdown awaits the worker before closing its resources.
   pi.on("session_shutdown", async (event: any) => {
     try {

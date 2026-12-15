@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import {
   createAgentSession, createEditToolDefinition, createReadToolDefinition, DefaultResourceLoader,
-  ModelRuntime, SessionManager, SettingsManager, type AgentToolResult, type ExtensionAPI,
+  ModelRuntime, SessionManager, SettingsManager, type AgentToolResult, type ExtensionAPI, type MessageEndEvent,
 } from '@earendil-works/pi-coding-agent';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { listEvents, openDbAt } from '@spider/db-core';
@@ -83,14 +83,15 @@ it('does not preview a local edit when the final remote target was absent in the
   const pending = renderer(args as never, theme as never, ctx as never);
   // Pi sends the final assistant message to extensions, then marks the
   // pending row complete without replacing its last streamed arguments.
-  handlers.get('message_end')!({ message: { role: 'assistant', content: [
-    { type: 'toolCall', id: ctx.toolCallId, name: 'edit', arguments: { ...args, on: target } },
-  ] } });
+  handlers.get('message_end')!({
+    type: 'message_end',
+    message: fauxAssistantMessage(fauxToolCall('edit', { ...args, on: target }, { id: ctx.toolCallId }), { stopReason: 'toolUse' }),
+  } satisfies MessageEndEvent);
   const complete = { ...ctx, argsComplete: true, lastComponent: pending };
   const rendered = renderer(args as never, theme as never, complete as never);
   expect.soft(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
   expect(rendered.render(120).join('\n')).toContain(target);
-  handlers.get('message_end')!({ message: { role: 'assistant', content: [] } });
+  handlers.get('message_end')!({ type: 'message_end', message: fauxAssistantMessage('Done') } satisfies MessageEndEvent);
   expect(renderer(args as never, theme as never, complete as never).render(120).join('\n')).toContain(target);
   expect(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
 });

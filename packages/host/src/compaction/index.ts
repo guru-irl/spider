@@ -1,5 +1,5 @@
 /**
- * Opt-in per-model compaction. Child drafts mirror pi's unexported recovery
+ * Opt-in per-model compaction. Boundary drafts mirror pi's unexported recovery
  * cut correction and file helpers, verified against pi 0.87, 1.2.0, 1.5.2 and 1.6.0.
  * Marked-hook checkpoint recovery is spider-specific. Re-run fuzz on upgrades.
  */
@@ -256,6 +256,31 @@ async function summarize(
   };
 }
 
+async function managedSummary(
+  ctx: ExtensionContext, config: ReturnType<typeof readCompactionConfig>, summaryModel: string,
+  messages: SummaryMessages, reserveTokens: number, signal: AbortSignal | undefined,
+  customInstructions: string | undefined, previousSummary: string | undefined,
+  retry: Parameters<typeof generateSummaryWithUsage>[11], fileOps: ReturnType<typeof createFileOps>,
+  previous: CompactionEntry | undefined,
+) {
+  const separator = summaryModel.indexOf("/");
+  const model = ctx.modelRegistry.find(summaryModel.slice(0, separator), summaryModel.slice(separator + 1));
+  if (!model) throw new Error("model not found in registry");
+  if (!ctx.modelRegistry.getAvailable().some((available) =>
+    available.provider === model.provider && available.id === model.id)) {
+    throw new Error("model not available (authentication or provider availability)");
+  }
+  const summary = await summarize(
+    ctx, messages, model, Math.max(reserveTokens, Math.ceil(config.minSummaryOutputTokens / 0.8)), signal,
+    customInstructions, previousSummary, config.summaryThinking, retry, fileOps,
+    computeMainFileLists(messages, fileOps, previous, config.fileListCap),
+  );
+  const measurements = measureMainSummary(
+    summary.summary, formatFileOperations(summary.details.readFiles, summary.details.modifiedFiles),
+  );
+  return { ...summary, details: { ...summary.details, summaryModel, summaryThinking: config.summaryThinking, ...measurements } };
+}
+
 export interface CompactionStatusState {
   current?: { label: string; percent: number; threshold: number };
 }
@@ -267,8 +292,33 @@ export interface CompactionDeps {
   status?: CompactionStatusState;
 }
 
+interface ContextReport {
+  tokens: number | null;
+  contextWindow: number | null;
+  percent: number | null;
+  thresholds: { idle?: number; checkpoint?: number; warning?: number; compact: number } | null;
+  stage: 'unknown' | 'unconfigured' | 'below' | 'checkpoint' | 'warning' | 'compact';
+}
+
+function contextThresholds(first: number, child: boolean): NonNullable<ContextReport['thresholds']> {
+  if (child) return { compact: first };
+  // Never advance a configured threshold, even one above 99%. At the
+  // ceiling the highest due action wins over coincident warnings.
+  const ceiling = Math.max(99, first);
+  return { idle: first, checkpoint: first, warning: Math.min(first + 5, ceiling), compact: Math.min(first + 10, ceiling) };
+}
+
+function contextStage(percent: number | null, thresholds: ContextReport['thresholds']): ContextReport['stage'] {
+  if (percent === null) return 'unknown';
+  if (!thresholds) return 'unconfigured';
+  if (percent >= thresholds.compact) return 'compact';
+  if (thresholds.warning !== undefined && percent >= thresholds.warning) return 'warning';
+  if (thresholds.checkpoint !== undefined && percent >= thresholds.checkpoint) return 'checkpoint';
+  return 'below';
+}
+
 /** Parent and child paths share the single pi summary call. Registration is inert. */
-export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void {
+export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx: ExtensionContext) => ContextReport {
   const isChild = process.env.PI_SUBAGENT_CHILD === "1";
   const modelsPath = deps.modelsPath ?? join(getAgentDir(), 'models.json');
   const warnedSkipReasons = new Set<string>();
@@ -282,7 +332,11 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
 
   let cache: { mtimeMs: number; map: ThresholdMap } | null = null;
   let warnedParseError = false;
-  let compacting = false;
+  // Pi's manual/automatic compaction owns the gate until its terminal event.
+  // Our idle trigger releases its own gate from ctx.compact callbacks instead.
+  const nativeAttempt = {};
+  let compacting: object | undefined;
+  let cycle: { key: string; stage?: 'checkpoint' | 'warning' | 'compact' } | undefined;
   let parentAttempt: object | undefined;
 
   // Disk removal does not unload a parent extension; only registration/reload does.
@@ -318,14 +372,16 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
     return true;
   }
   const clearSession = () => {
-    compacting = false;
+    compacting = undefined;
+    cycle = undefined;
+    failedSummaryTokens = undefined;
     parentAttempt = undefined;
     if (deps.status) deps.status.current = undefined;
   };
   pi.on('session_start', (_event, ctx) => { clearSession(); inactive(ctx); });
   pi.on('session_shutdown', clearSession);
 
-  function loadThresholds(ctx: ExtensionContext): ThresholdMap {
+  function loadThresholds(ctx: ExtensionContext, silent = false): ThresholdMap {
     let mtimeMs: number;
     try {
       mtimeMs = statSync(modelsPath).mtimeMs;
@@ -361,6 +417,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       }
       warnedParseError = false;
     } catch (error) {
+      if (silent) return new Map();
       // Fail closed: empty map -> pi default behavior for every model.
       if (!warnedParseError && (isChild || ctx.hasUI)) {
         warnedParseError = true;
@@ -375,6 +432,21 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
 
     cache = { mtimeMs, map };
     return map;
+  }
+
+  function readContext(ctx: ExtensionContext) {
+    const model = ctx.model;
+    const first = model && loadThresholds(ctx, true).get(`${model.provider}/${model.id}`);
+    const thresholds = first === undefined ? null : contextThresholds(first, isChild);
+    let usage: ReturnType<ExtensionContext['getContextUsage']>;
+    try { usage = ctx.getContextUsage(); } catch { /* No live estimate. */ }
+    const tokens = usage?.tokens ?? null;
+    const percent = tokens === null ? null : usage?.percent ?? null;
+    const window = usage?.contextWindow ?? model?.contextWindow;
+    return {
+      tokens, contextWindow: window && window > 0 ? window : null,
+      percent, thresholds, stage: contextStage(percent, thresholds),
+    };
   }
 
   // Use the frozen branch boundary where Pi supplies one; do not read history
@@ -397,107 +469,154 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
     if (!VERSION.startsWith("0.87.") && VERSION !== "1.2.0" && VERSION !== "1.5.2" && VERSION !== "1.6.0") {
       warnSkip(`mirrored pi 0.87/1.2.0/1.5.2/1.6.0 internals; running ${VERSION}, re-run the fuzz`);
     }
-    pi.on("turn_end", async (event, ctx) => {
-      if (
-        compacting ||
-        event.outcome !== "completed" ||
-        event.toolResults.length === 0 ||
-        event.entries.some((entry) => entry.type === "compaction") ||
-        ctx.signal?.aborted
-      ) return;
-
-      let attemptTokens: number | null | undefined;
-      try {
-        const model = ctx.model;
-        if (!model) return;
-        const threshold = loadThresholds(ctx).get(`${model.provider}/${model.id}`);
-        if (threshold === undefined) return;
-        const usage = ctx.getContextUsage();
-        if (!usage || usage.percent === null || usage.percent < threshold) return;
-        if (inactive(ctx)) return;
-
-        if (event.entries.some((entry) => entry.type === "context_edit")) {
-          warnSkip("pending context edit; skipping this turn");
-          return;
-        }
-        compacting = true;
-        const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
-        const settings = {
-          ...DEFAULT_COMPACTION_SETTINGS,
-          ...settingsManager.getCompactionSettings(model),
-        };
-        if (failedSummaryTokens !== undefined && (
-          failedSummaryTokens === null || usage.tokens == null ||
-          !(usage.tokens - failedSummaryTokens >= settings.keepRecentTokens)
-        )) {
-          warnSkip("failed summary back-off; waiting for keepRecentTokens of token growth");
-          return;
-        }
-        // Projection starts with the latest summary, then its firstKeptEntryId
-        // range and the new tail. It also applies context edits and converts
-        // custom_message and branch_summary entries using pi's own rules.
-        const history = sessionHistory(ctx.sessionManager);
-        const projection = history.kind === "stock"
-          ? { kind: "known" as const, value: buildSessionProjection(ctx.sessionManager.getBranch()) }
-          : history.kind === "windowed" ? history.projection() : history;
-        if (projection.kind === "unknown") { warnSkip("session history is unavailable"); return; }
-        const projected = projection.value.entries;
-        const previous = projected[0]?.sourceEntry;
-        const start = previous?.type === "compaction" ? 1 : 0;
-        const previousSummary = previous?.type === "compaction" ? previous.summary : undefined;
-
-        // Let the exported cut finder see edited, model-visible messages, not
-        // omitted raw content. Preserve IDs and invisible metadata boundaries.
-        const cutEntries: SessionEntry[] = projected.map(({ sourceEntry, messages }) => {
-          if (sourceEntry.type === "compaction") return { ...sourceEntry, summary: "", systemMessage: undefined };
-          if (messages.length > 0) return { ...sourceEntry, type: "message", message: messages[0] };
-          return { ...sourceEntry, type: "custom", customType: "per-model-compaction-invisible" };
-        });
-        const cut = findCutPoint(cutEntries, start, cutEntries.length, settings.keepRecentTokens);
-        // Defensive: advancement is unreachable at the current completed-tool-turn gate,
-        // but kept for pi parity if that gate changes.
-        const firstKeptEntryIndex = advanceRecoveryCut(projected, start, cut.firstKeptEntryIndex, settings.keepRecentTokens);
-        const firstKeptEntryId = projected[firstKeptEntryIndex]?.sourceEntry.id;
-        // Include the complete history AND any split-turn prefix in one call.
-        // System state is checkpointed by pi when it appends the draft.
-        const messages = projected.slice(start, firstKeptEntryIndex).flatMap((entry) =>
-          entry.sourceEntry.type === "compaction" ? [] : entry.messages.filter((message) => message.role !== "system"),
-        );
-        if (!firstKeptEntryId || messages.length === 0) {
-          warnSkip("nothing to compact");
-          return;
-        }
-        if (messages.reduce((tokens, message) => tokens + estimateTokens(message), 0) < settings.keepRecentTokens) {
-          warnSkip("too little to compact");
-          return;
-        }
-
-        const fileOps = extractFileOperations(messages, previous?.type === "compaction" ? previous : undefined);
-        attemptTokens = usage.tokens ?? null;
-        const summary = await summarize(
-          ctx, messages, model, settings.reserveTokens, ctx.signal,
-          undefined, previousSummary, pi.getThinkingLevel(),
-          settingsManager.getRetrySettings(), fileOps,
-        );
-        failedSummaryTokens = undefined;
-        return {
-          entries: [...event.entries, {
-            type: "compaction" as const,
-            ...summary,
-            firstKeptEntryId,
-          }],
-        };
-      } catch (error) {
-        if (attemptTokens !== undefined) failedSummaryTokens = attemptTokens;
-        warn(error);
-      } finally {
-        compacting = false;
-      }
+  } else {
+    const releaseNative = () => { if (compacting === nativeAttempt) compacting = undefined; };
+    pi.on('session_compact_failed', releaseNative);
+    pi.on('session_compact', () => {
+      releaseNative();
+      cycle = undefined;
+      failedSummaryTokens = undefined;
     });
-    return; // Never pay for agent_end compaction after child work is finished.
   }
 
+  function showStatus(ctx: ExtensionContext, model: NonNullable<ExtensionContext['model']>, percent: number, threshold: number) {
+    const label = modelName(ctx.modelRegistry, `${model.provider}/${model.id}`) ?? model.id;
+    const current = { label, percent, threshold };
+    if (deps.status) deps.status.current = current;
+    return current;
+  }
+
+  pi.on("turn_end", async (event, ctx) => {
+    if (
+      compacting ||
+      event.outcome !== "completed" ||
+      event.toolResults.length === 0 ||
+      event.entries.some((entry) => entry.type === "compaction") ||
+      ctx.signal?.aborted
+    ) return;
+
+    if (!isChild && (event.context?.canContinue === false || event.toolResults.some(result => result.isError) ||
+      (event.toolResultEntryIds && event.toolResultEntryIds.length !== event.toolResults.length))) return;
+
+    let attemptTokens: number | null | undefined;
+    let attempt: object | undefined;
+    try {
+      const model = ctx.model;
+      if (!model) return;
+      const key = `${model.provider}/${model.id}`;
+      const threshold = loadThresholds(ctx).get(key);
+      if (threshold === undefined) return;
+      // Pi has already persisted this batch and included its estimates in usage.
+      const usage = ctx.getContextUsage();
+      if (!usage || usage.percent === null || !Number.isFinite(usage.percent)) return;
+      if (!isChild && !Number.isFinite(usage.tokens)) return;
+      if (!isChild && (cycle?.key !== `${key}:${threshold}` || usage.percent < threshold)) {
+        cycle = { key: `${key}:${threshold}` };
+        failedSummaryTokens = undefined;
+      }
+      if (usage.percent < threshold || cycle?.stage === 'compact') return;
+      const values = readValues(ctx);
+      if (!values || inactive(ctx, values)) return;
+      if (event.entries.some((entry) => entry.type === "context_edit")) {
+        warnSkip("pending context edit; skipping this turn");
+        return;
+      }
+      const thresholds = contextThresholds(threshold, isChild);
+      const stage = contextStage(usage.percent, thresholds);
+      if (cycle && (stage === 'checkpoint' || stage === 'warning')) {
+        if (cycle.stage === 'warning' || cycle.stage === stage) return;
+        cycle.stage = stage;
+        const lead = stage === 'checkpoint' ? 'Checkpoint now' : 'Final warning: checkpoint now';
+        const content = `Context ${Number(usage.percent.toFixed(2))}% used. ${lead}: record progress, outstanding tasks and the next step. ` +
+          `At ${thresholds.compact}% Spider compacts after a safe tool batch. Resume naturally; do not schedule a wakeup for compaction.`;
+        return { entries: [...event.entries, { type: 'custom_message' as const, customType: 'spider-context', content, display: false }] };
+      }
+      attempt = isChild ? {} : showStatus(ctx, model, usage.percent, thresholds.compact);
+      compacting = attempt;
+      const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
+      const settings = {
+        ...DEFAULT_COMPACTION_SETTINGS,
+        ...settingsManager.getCompactionSettings(model),
+      };
+      if (failedSummaryTokens !== undefined && (
+        failedSummaryTokens === null || usage.tokens == null ||
+        !(usage.tokens - failedSummaryTokens >= settings.keepRecentTokens)
+      )) {
+        warnSkip("failed summary back-off; waiting for keepRecentTokens of token growth");
+        return;
+      }
+      // Projection starts with the latest summary, then its firstKeptEntryId
+      // range and the new tail. It also applies context edits and converts
+      // custom_message and branch_summary entries using pi's own rules.
+      const history = sessionHistory(ctx.sessionManager);
+      const projection = history.kind === "stock"
+        ? { kind: "known" as const, value: buildSessionProjection(ctx.sessionManager.getBranch()) }
+        : history.kind === "windowed" ? history.projection() : history;
+      if (projection.kind === "unknown") { warnSkip("session history is unavailable"); return; }
+      const projected = projection.value.entries;
+      const previous = projected[0]?.sourceEntry;
+      const start = previous?.type === "compaction" ? 1 : 0;
+      const previousSummary = previous?.type === "compaction" ? previous.summary : undefined;
+
+      // Let the exported cut finder see edited, model-visible messages, not
+      // omitted raw content. Preserve IDs and invisible metadata boundaries.
+      const cutEntries: SessionEntry[] = projected.map(({ sourceEntry, messages }) => {
+        if (sourceEntry.type === "compaction") return { ...sourceEntry, summary: "", systemMessage: undefined };
+        if (messages.length > 0) return { ...sourceEntry, type: "message", message: messages[0] };
+        return { ...sourceEntry, type: "custom", customType: "per-model-compaction-invisible" };
+      });
+      const cut = findCutPoint(cutEntries, start, cutEntries.length, settings.keepRecentTokens);
+      // Defensive: advancement is unreachable at the current completed-tool-turn gate,
+      // but kept for pi parity if that gate changes.
+      const firstKeptEntryIndex = advanceRecoveryCut(projected, start, cut.firstKeptEntryIndex, settings.keepRecentTokens);
+      const firstKeptEntryId = projected[firstKeptEntryIndex]?.sourceEntry.id;
+      // Include the complete history AND any split-turn prefix in one call.
+      // System state is checkpointed by pi when it appends the draft.
+      const messages = projected.slice(start, firstKeptEntryIndex).flatMap((entry) =>
+        entry.sourceEntry.type === "compaction" ? [] : entry.messages.filter((message) => message.role !== "system"),
+      );
+      if (!firstKeptEntryId || messages.length === 0) {
+        warnSkip("nothing to compact");
+        return;
+      }
+      if (messages.reduce((tokens, message) => tokens + estimateTokens(message), 0) < settings.keepRecentTokens) {
+        warnSkip("too little to compact");
+        return;
+      }
+
+      const fileOps = extractFileOperations(messages, previous?.type === "compaction" ? previous : undefined);
+      attemptTokens = usage.tokens ?? null;
+      const config = isChild ? undefined : readCompactionConfig(values);
+      const retry = settingsManager.getRetrySettings();
+      const summary = config?.summaryModel
+        ? await managedSummary(ctx, config, config.summaryModel, messages, settings.reserveTokens, ctx.signal,
+          undefined, previousSummary, retry, fileOps, previous?.type === 'compaction' ? previous : undefined)
+        : await summarize(ctx, messages, model, settings.reserveTokens, ctx.signal,
+          undefined, previousSummary, pi.getThinkingLevel(), retry, fileOps);
+      if (compacting !== attempt || ctx.signal?.aborted) return;
+      if (cycle) cycle.stage = 'compact';
+      failedSummaryTokens = undefined;
+      return {
+        entries: [...event.entries, {
+          type: "compaction" as const,
+          ...summary,
+          firstKeptEntryId,
+        }],
+      };
+    } catch (error) {
+      if (attempt && compacting !== attempt) return;
+      if (!isChild && error instanceof SummaryAbortedError) return;
+      if (attemptTokens !== undefined) failedSummaryTokens = attemptTokens;
+      warn(isChild ? error : `busy compaction failed (${diagnosticKind(error)})`);
+    } finally {
+      if (attempt && compacting === attempt) compacting = undefined;
+      if (attempt && deps.status?.current === attempt) deps.status.current = undefined;
+    }
+  });
+  if (isChild) return readContext; // Never compact after child work is finished.
+
   pi.on("session_before_compact", async (event, ctx) => {
+    if (!parentAttempt) compacting = nativeAttempt;
     let previous: ReturnType<typeof previousCheckpoint> | undefined;
     const latest = () => previous ??= previousCheckpoint(event, ctx);
     qualify(event, latest);
@@ -509,41 +628,19 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
     const SUMMARY_MODEL = config.summaryModel;
     if (SUMMARY_MODEL === null) return;
     if (inactive(ctx, values, inline)) return;
-    const SUMMARY_THINKING = config.summaryThinking;
-    const SUMMARY_MIN_RESERVE_TOKENS = Math.ceil(config.minSummaryOutputTokens / 0.8);
     // Throwing here does not cancel compaction: pi's extension runner catches
     // handler errors. Return the documented cancellation result on abort instead.
     if (event.signal.aborted) return { cancel: true };
     try {
-      const separator = SUMMARY_MODEL.indexOf("/");
-      const model = ctx.modelRegistry.find(SUMMARY_MODEL.slice(0, separator), SUMMARY_MODEL.slice(separator + 1));
-      if (!model) throw new Error("model not found in registry");
-      if (!ctx.modelRegistry.getAvailable().some((available) =>
-        available.provider === model.provider && available.id === model.id)) {
-        throw new Error("model not available (authentication or provider availability)");
-      }
       const { preparation } = event;
       const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
       const retry = settingsManager.getRetrySettings();
       const checkpoint = latest();
       if (checkpoint.kind === "unknown") throw Error("Session history is unavailable");
       const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
-      const summary = await summarize(
-        ctx, messages, model, Math.max(preparation.settings.reserveTokens, SUMMARY_MIN_RESERVE_TOKENS), event.signal,
-        event.customInstructions, preparation.previousSummary, SUMMARY_THINKING, retry, preparation.fileOps,
-        computeMainFileLists(messages, preparation.fileOps, checkpoint.value, config.fileListCap),
-      );
-      const measurements = measureMainSummary(
-        summary.summary, formatFileOperations(summary.details.readFiles, summary.details.modifiedFiles),
-      );
-      return {
-        compaction: {
-          ...summary,
-          firstKeptEntryId: preparation.firstKeptEntryId,
-          tokensBefore: preparation.tokensBefore,
-          details: { ...summary.details, summaryModel: SUMMARY_MODEL, summaryThinking: SUMMARY_THINKING, ...measurements },
-        },
-      };
+      const summary = await managedSummary(ctx, config, SUMMARY_MODEL, messages, preparation.settings.reserveTokens,
+        event.signal, event.customInstructions, preparation.previousSummary, retry, preparation.fileOps, checkpoint.value);
+      return { compaction: { ...summary, firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
     } catch (error) {
       if (event.signal.aborted || error instanceof SummaryAbortedError) return { cancel: true };
       // If the configured summary fails after an earlier hook compaction, pi 0.87's default fallback
@@ -571,17 +668,14 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
     const usage = ctx.getContextUsage();
     // percent is null right after a compaction (tokens unknown) -> skip.
     if (!usage || usage.percent === null) return;
-    if (usage.percent < threshold) return;
+    if (usage.percent < threshold) { cycle = undefined; return; }
+    if (cycle?.stage === 'compact' && cycle.key === `${model.provider}/${model.id}:${threshold}`) return;
     if (inactive(ctx)) return;
 
-    compacting = true;
-    const registry = ctx.modelRegistry;
-    const sessionLabel = modelName(registry, `${model.provider}/${model.id}`) ?? model.id;
-    const current = { label: sessionLabel, percent: usage.percent, threshold };
-    parentAttempt = current;
-    if (deps.status) deps.status.current = current;
+    const current = showStatus(ctx, model, usage.percent, threshold);
+    compacting = parentAttempt = current;
     const finish = () => {
-      if (parentAttempt === current) { compacting = false; parentAttempt = undefined; }
+      if (parentAttempt === current) { compacting = undefined; parentAttempt = undefined; }
       if (deps.status?.current === current) deps.status.current = undefined;
     };
     try {
@@ -595,4 +689,5 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       } catch { /* The session is gone. */ }
     }
   });
+  return readContext;
 }

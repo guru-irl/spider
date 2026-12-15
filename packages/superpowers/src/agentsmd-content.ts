@@ -58,26 +58,9 @@ Prefer \`spider\` verbs over raw built-ins:
   \`context:"fresh"\` and tell them not to edit source.
   While a child runs, \`spider exec\` and \`spider batch\` block foreground sleeps,
   even with \`background:true\`; use \`spider schedule\` for external CI or deploy waits.
-- \`spider todo\` — durable, per-project + per-session task tracking
-  (\`list\`/\`add\`/\`toggle\`/\`remove\`/\`clear\`/\`sessions\`/\`view\`). One todo per
-  checklist item; toggle as you complete each. Remove obsolete items with op=remove;
-  clear only removes done items unless force:true, always in the current session;
-  clear rejects session selectors. Use session id/prefix/name for
-  toggle/remove in another session in this project; session:"all" is rejected.
-- \`spider loop\` / \`spider schedule\` wait on external work (CI, deploys,
-  timers), never subagents or remote spider jobs; completion notices arrive automatically. Persistent
-  top-level sessions only, including RPC. Named triggers replace only the same
-  name, with defaults \`loop\` and \`wakeup\`. Loop accepts \`interval\` or numeric
-  \`cron\` with an IANA \`tz\`; cron has no immediate first prompt. Schedule accepts
-  \`delaySeconds\` or an offset-bearing \`at\`. Self-paced re-arms require the same
-  name and exact \`/loop <prompt>\`; pass \`name:"loop"\` for the default loop.
-  Busy interval occurrences stay due and fire once, then advance from the anchor.
-  Tool loop stop leaves an independent one-shot intact. \`/loop\` lists all triggers;
-  \`/loop stop\` stops both defaults, \`/loop stop <name>\` stops one, and
-  \`/loop stop all\` stops all. Extra stop words are not a self-paced prompt.
-  Definitions survive \`/reload\` and same-session resume; new and fork start empty.
-  Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late.
-  Intervals resume from their anchor without catch-up.
+- \`spider context\` reads live usage and stages. On warning, pause and checkpoint progress, outstanding tasks and the next step. Delegate independent work only if appropriate. After compaction, let Pi continue the tool run. No timer. If yielding unfinished work, arrange ONE continuation: an existing child or job completion or a named \`spider schedule\` one-shot for an external wait. Never duplicate it or start a loop.
+- \`spider todo\` — durable per project and session (list/add/toggle/\`remove\`/clear/sessions/view). One per checklist item; toggle when done. Remove obsolete items with op=remove. Clear only removes done items unless force:true; current session only. Use session ID/prefix/name (never all) for cross-session toggle/remove in this project.
+- \`spider loop\` / \`spider schedule\` wait for CI, deploys or timers, never children or remote jobs (automatic notices). Persistent top-level sessions only, including RPC. Names replace only themselves (defaults \`loop\`, \`wakeup\`). Loop: \`interval\` or numeric \`cron\` with IANA \`tz\` (no immediate cron prompt). Schedule: \`delaySeconds\` or offset-bearing \`at\`. Self-paced re-arms need the same name and exact \`/loop <prompt>\` (default \`name:"loop"\`). Tool loop stop preserves one-shots. \`/loop\` lists triggers; \`/loop stop\` stops both defaults, \`/loop stop <name>\` one, \`/loop stop all\` all. Extra stop words aren't prompts. Triggers survive reload and resume, not new or fork. Nothing fires while closed or asleep. Late one-shots and cron fire once; intervals coalesce while busy and resume from their anchor without catch-up.
 - \`spider message\` — wake a specific peer/reviewer session directly.
 - \`spider status\` with \`op: "set"\`: Update the status report when a long task starts, after each milestone, or when asked for progress. Answer progress questions from the report. Use plain words and short bullets, without hashes or jargon. \`op: "pr"\` \`add\`s a PR when you open it; merged or closed PRs drop off.
 - \`spider control <command>\` — admin: \`doctor\`, \`stats\`, \`insights\`,

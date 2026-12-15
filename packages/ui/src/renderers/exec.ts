@@ -25,13 +25,26 @@ function formatSize(bytes: number): string {
     ? `${(bytes / 1024).toFixed(1)}KB` : `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
 }
 
-function formatTransferSize(bytes: number): string {
+function formatTransferSize(bytes: number, fractionDigits?: number): string {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
   let value = bytes;
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
-  const shown = unit === 0 ? String(value) : String(value >= 100 ? Math.round(value) : Number(value.toFixed(1)));
+  const digits = fractionDigits ?? (value >= 100 ? 0 : 1);
+  const shown = unit === 0 ? String(value) : String(Number(value.toFixed(digits)));
   return `${shown} ${units[unit]}`;
+}
+
+function formatTransferCounts(transferred: number, total: number): string {
+  let current = formatTransferSize(transferred);
+  let complete = formatTransferSize(total);
+  if (transferred !== total && current === complete) {
+    for (let digits = 1; digits <= 8 && current === complete; digits++) {
+      current = formatTransferSize(transferred, digits);
+      complete = formatTransferSize(total, digits);
+    }
+  }
+  return `${current} / ${complete}`;
 }
 
 const inline = (value: string): string => terminalOutput(value, false).replace(/[\t\r\n]+/g, " ");
@@ -95,23 +108,24 @@ export function renderExecCall(
 function transferProgressRows(details: ExecDetails, ctx: RenderCtx): string[] {
   const { theme, width } = ctx;
   const expanded = ctx.expanded === true;
+  const trim = resultTrimmer(expanded);
   const transfer = details.transfer!;
   const progress = transfer.progress;
   const prefix = cardMarker(statusIcon(theme, transfer.verified ? "ok" : "pending"));
   const rows: string[] = [];
-  const addLine = (compact: string, meta: string, value?: number, max?: number) => {
+  const addLine = (compact: string, meta: string, value?: number, max?: number, reserveEmpty = false) => {
     const available = Math.max(0, width - visibleWidth(prefix));
     const full = meta ? `${compact}  ${meta}` : compact;
     const canDrawBar = value !== undefined && max !== undefined;
     const barWidth = canDrawBar ? Math.min(28, available - 2 - visibleWidth(full)) : 0;
     if (canDrawBar && barWidth >= 6) {
       const bar = renderProgressBar(theme, { value, max, width: barWidth,
-        filledToken: transfer.verified ? "success" : "toolOutput" });
-      rows.push(truncateToWidth(prefix + bar + "  " + theme.fg("toolOutput", full), width, "…"));
+        filledToken: transfer.verified ? "success" : "toolOutput", reserveEmpty });
+      rows.push(trim(prefix + bar + "  " + theme.fg("toolOutput", full), width, "…"));
       return;
     }
-    rows.push(truncateToWidth(prefix + theme.fg("toolOutput", compact), width, "…"));
-    if (meta) rows.push(truncateToWidth(`${cardDetailIndent()}${theme.fg("muted", meta)}`, width, "…"));
+    rows.push(trim(prefix + theme.fg("toolOutput", compact), width, "…"));
+    if (meta) rows.push(trim(`${cardDetailIndent()}${theme.fg("muted", meta)}`, width, "…"));
   };
 
   if (transfer.verified) {
@@ -120,14 +134,15 @@ function transferProgressRows(details: ExecDetails, ctx: RenderCtx): string[] {
       ? ` · ${formatElapsed(details.ms)}` : "";
     addLine("100%  Verified", `${formatTransferSize(bytes)}${timing}`, 1, 1);
   } else if (!progress) {
-    rows.push(truncateToWidth(`${prefix}${theme.fg("muted", "Preparing…")}`, width, "…"));
+    rows.push(trim(`${prefix}${theme.fg("muted", "Preparing…")}`, width, "…"));
   } else {
     const complete = progress.transferredBytes === progress.totalBytes;
     const percent = complete ? 100 : Math.min(99, Math.floor(progress.totalBytes === 0
-      ? 0 : progress.transferredBytes / progress.totalBytes * 100));
+      ? 0 : progress.transferredBytes * 100 / progress.totalBytes));
     const compact = complete ? `${percent}%  Verifying…` : `${percent}%`;
-    const counts = `${formatTransferSize(progress.transferredBytes)} / ${formatTransferSize(progress.totalBytes)}`;
-    addLine(compact, counts, complete ? 1 : progress.transferredBytes, complete ? 1 : progress.totalBytes || 1);
+    const counts = formatTransferCounts(progress.transferredBytes, progress.totalBytes);
+    addLine(compact, counts, complete ? 1 : progress.transferredBytes,
+      complete ? 1 : progress.totalBytes || 1, !complete);
   }
 
   if (transfer.note) rows.push(`${cardDetailIndent()}${theme.fg("muted", inline(transfer.note))}`);

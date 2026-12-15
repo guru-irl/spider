@@ -1,4 +1,4 @@
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { renderSpiderCall, renderSpiderResult, toolCardBarColor } from "../render-result.js";
 
@@ -23,18 +23,19 @@ function progressText(transferredBytes: number, totalBytes: number): string {
 }
 
 function renderCopy(args: Record<string, unknown>, options: { expanded?: boolean; partial?: string | null;
-  details?: Record<string, unknown>; isError?: boolean; durationMs?: number; errorText?: string }, width = 80): string[] {
+  details?: Record<string, unknown>; isError?: boolean; durationMs?: number; errorText?: string; finalText?: string }, width = 80): string[] {
   const state = {};
   const context = { args, state, expanded: options.expanded === true, isPartial: options.partial !== undefined,
     isError: options.isError === true, durationMs: options.durationMs };
+  const finalText = options.errorText ?? options.finalText;
   const result = options.partial !== undefined
-    ? { content: options.partial === null ? [] : [{ type: "text", text: options.partial }], details: undefined,
-      ...(options.isError ? { isError: true } : {}) }
-    : { details: options.details, isError: options.isError === true,
-      ...(options.isError && options.errorText ? { content: [{ type: "text", text: options.errorText }] } : {}) };
+    ? { content: options.partial === null ? [] : [{ type: "text", text: options.partial }], details: options.details }
+    : { details: options.details,
+      ...(finalText !== undefined ? { content: [{ type: "text", text: finalText }] } : {}) };
+  // Pi constructs the call before the result and renders those two children in that order.
+  const renderedCall = renderSpiderCall(args, theme, context);
   const renderedResult = renderSpiderResult(result, { expanded: options.expanded === true,
     isPartial: options.partial !== undefined }, theme, context);
-  const renderedCall = renderSpiderCall(args, theme, context);
   return [...renderedCall.render(width), ...renderedResult.render(width)];
 }
 
@@ -95,6 +96,47 @@ describe("transfer card rendering", () => {
     } }, false)).toBe("success");
   });
 
+  it("honors Pi's context error when a failed copy retains its final receipt", () => {
+    const failure = "Remote copy step failed: Remote process exited with code 0. Job copy-job; logs retained.";
+    const rows = renderCopy(uploadArgs, {
+      isError: true,
+      errorText: failure,
+      details: { direction: "to", machine: "copy.example.invalid", source: uploadArgs.copy.local,
+        destination: uploadArgs.copy.remote, bytes: 7, mode: 0o644, sha256: "a".repeat(64) },
+    });
+    const text = stripTerminalSequences(rows.join(" ")).replace(/\s+/gu, " ");
+    expect(text).toContain(failure);
+    expect(text).not.toContain("Verified");
+    expect(text).not.toContain("100%");
+  });
+
+  it("classifies a retained receipt as partial progress until Pi sends the final result", () => {
+    const rows = renderCopy(uploadArgs, {
+      partial: progressText(1, 4),
+      details: { direction: "to", machine: "copy.example.invalid", source: uploadArgs.copy.local,
+        destination: uploadArgs.copy.remote, bytes: 4, mode: 0o644, sha256: "b".repeat(64) },
+    });
+    const text = rows.join("\n");
+    expect(text).toContain("25%");
+    expect(text).not.toContain("Verified");
+  });
+
+  it("falls back to final text when the copy receipt is missing", () => {
+    const rows = renderCopy(uploadArgs, { finalText: "Copied to /var/tmp/build-output.tar.gz" });
+    const text = rows.join("\n");
+    expect(text).toContain("Copied to /var/tmp/build-output.tar.gz");
+    expect(text).not.toContain("Preparing…");
+    expect(text).not.toContain("Verified");
+  });
+
+  it("leaves ordinary rich exec failures on their existing result path", () => {
+    const rows = renderSpiderResult({ details: { stdout: "", stderr: "command failed", exitCode: 7 } },
+      { expanded: true, isPartial: false }, theme,
+      { args: { action: "exec", code: "exit 7" }, state: {}, isError: true }).render(80).join("\n");
+    expect(rows).toContain("exit 7");
+    expect(rows).toContain("command failed");
+  });
+
   it("uses Pi's expanded state for both paths and final details without owning clicks", () => {
     const args = uploadArgs;
     const collapsed = renderCopy(args, { expanded: false, partial: progressText(1, 4) });
@@ -116,6 +158,30 @@ describe("transfer card rendering", () => {
       { args, expanded: false, isPartial: true });
     expect(call).not.toHaveProperty("handleInput");
     expect(result).not.toHaveProperty("handleInput");
+  });
+
+  it("calculates transfer percentages before applying the scale", () => {
+    const chunk = 384 * 1024;
+    const text = renderCopy(uploadArgs, { partial: progressText(29 * chunk, 100 * chunk) }).join("\n");
+    expect(text).toContain("29%");
+    expect(text).not.toContain("28%");
+  });
+
+  it("keeps distinct byte counts and an unfilled cell for an incomplete transfer", () => {
+    const rows = renderCopy(uploadArgs, { partial: progressText(384 * 1024, 393_223) });
+    const text = rows.join("\n");
+    const progressRow = rows.find(row => row.includes("99%"));
+    expect(text).toContain("99%");
+    expect(text).toMatch(/384 KiB \/ 384\.\d+ KiB/u);
+    expect(progressRow).toContain("░");
+  });
+
+  it("wraps the full expanded state and counts at narrow widths", () => {
+    const rows = renderCopy(uploadArgs, { expanded: true, partial: progressText(384 * 1024, 384 * 1024) }, 18);
+    const text = stripTerminalSequences(rows.join(" ")).replace(/\s+/gu, " ");
+    expect(rows.every(row => visibleWidth(row) <= 18)).toBe(true);
+    expect(text).toContain("100% Verifying…");
+    expect(text).toContain("384 KiB / 384 KiB");
   });
 
   it("adapts progress rows to narrow and wide terminals", () => {

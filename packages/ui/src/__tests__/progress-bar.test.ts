@@ -18,6 +18,12 @@ describe("renderProgressBar", () => {
   it("guards tiny width", () => {
     expect(renderProgressBar(id, { value: 1, max: 2, width: 0 })).toBe("");
   });
+  it("keeps default rounding while transfers can reserve an end cell", () => {
+    expect(renderProgressBar(id, { value: 99, max: 100, width: 28,
+      filled: "#", empty: "-" })).toBe("#".repeat(28));
+    expect(renderProgressBar(id, { value: 99, max: 100, width: 28,
+      filled: "#", empty: "-", reserveEmpty: true })).toBe("#".repeat(27) + "-");
+  });
   it("uses supplied semantic colors for transfer states", () => {
     const themed: ThemeAdapter = { ...id, fg: (token, text) => `<${token}>${text}</${token}>` };
     expect(renderProgressBar(themed, { value: 1, max: 2, width: 4,

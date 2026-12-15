@@ -471,13 +471,16 @@ function toExecDetails(action: string, args: any, details: any, partialText?: st
   const kind = action as ExecKind;
   const transfer = action === "exec" ? execCopyTransfer(args) : undefined;
   if (transfer) {
+    if (partialText !== undefined) {
+      const progress = parseCopyProgressUpdate(partialText);
+      return { kind, commands: [], ok: true, exitCode: 0, outLines: 0, preview: [], running: true,
+        transfer: { ...transfer, ...(progress ? { progress } : {}) } };
+    }
     const verified = verifiedCopyTransfer(transfer, details);
     if (verified) {
       return { kind, commands: [], ok: true, exitCode: 0, outLines: 0, preview: [], transfer: verified };
     }
-    const progress = partialText === undefined ? undefined : parseCopyProgressUpdate(partialText);
-    return { kind, commands: [], ok: true, exitCode: 0, outLines: 0, preview: [], running: true,
-      transfer: { ...transfer, ...(progress ? { progress } : {}) } };
+    return { kind, commands: [], ok: true, exitCode: 0, outLines: 0, preview: [], running: true, transfer };
   }
   if (partialText !== undefined) {
     const lines = partialText.split("\n").filter(Boolean);
@@ -731,9 +734,14 @@ function renderSpiderResultBody(
 ): Component {
   const t = { ...mkTheme(theme, context?.iconStyle, cardBackground(context)), modelName: context?.modelName };
   const expanded = options?.expanded === true;
+  const isPartial = (options as { isPartial?: boolean } | undefined)?.isPartial === true;
   const action = String(context?.args?.action ?? "");
   const sub = String(context?.args?.sub ?? context?.args?.command ?? "");
   const details = result?.details;
+  const copyTransfer = action === "exec" ? execCopyTransfer(context?.args) : undefined;
+  const copyState = copyTransfer
+    ? isPartial ? "partial" : context?.isError === true ? "failed" : "settled"
+    : undefined;
   // Pi passes {content, details} here, with isError on context, not result.
   // Thrown errors have bare details. Rich results may also set context.isError
   // (exec exit != 0, doctor issues, etc.) and must retain their action cards.
@@ -743,7 +751,8 @@ function renderSpiderResultBody(
   const rememberReceipt = action === "remember" || (action === "control" && context?.args?.command === "memory" && sub === "approve");
   const messageNote = action === "message" && details?.delivery !== "unavailable"
     && (details?.queued === true || ["child-accepted", "queued", "broker-accepted", "delivered", "accepted but not confirmed", "no reply yet, delivery unknown"].includes(details?.delivery));
-  if ((context?.isError === true && bareDetails) || (details?.error != null && !messageNote) || (rememberReceipt && !details?.status)) {
+  if ((context?.isError === true && (bareDetails || copyState === "failed"))
+    || (details?.error != null && !messageNote) || (rememberReceipt && !details?.status)) {
     const content = Array.isArray(result?.content)
       ? result.content.filter((block: any) => block?.type === "text" && typeof block.text === "string")
         .map((block: any) => block.text).join("\n").trim()
@@ -774,7 +783,6 @@ function renderSpiderResultBody(
     case "batch": {
       // A partial update carries text in `content` and no `details`. Detect that and render
       // the running state; otherwise render the finished result.
-      const isPartial = (options as { isPartial?: boolean } | undefined)?.isPartial === true;
       const partialText = isPartial
         ? (Array.isArray((result as any)?.content)
             ? (result as any).content.map((c: any) => String(c?.text ?? "")).join("")
@@ -789,6 +797,9 @@ function renderSpiderResultBody(
         ...(typeof entry.stderr === "string" ? { stderr: terminalOutput(entry.stderr) } : {}),
       } : entry;
       const cleanDetails = Array.isArray(restored.details) ? restored.details.map(cleanEntry) : cleanEntry(restored.details);
+      if (copyState === "settled" && copyTransfer && !verifiedCopyTransfer(copyTransfer, cleanDetails)) {
+        return textComponent(result, expanded, true);
+      }
       const d = toExecDetails(action, context?.args, cleanDetails, partialText === undefined ? undefined : terminalOutput(partialText));
       // Pi times the whole tool call, including remote transfer and collection.
       // A job notice instead times the payload using its remote receipt.

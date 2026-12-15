@@ -790,6 +790,23 @@ describe("Copilot model sync thinking levels", () => {
   const lowToMax = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: "max" };
   const justHigh = { off: null, minimal: null, low: null, medium: null, high: "high", xhigh: null, max: null };
 
+  it("rejects conflicting catalog duplicates without writing any models", () => {
+    const before = config();
+    const result = run([advertised("model-new", ["high"]), advertised("model-new", ["max"])], before);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/duplicate.*model-new/i);
+    expect(saved()).toEqual(before);
+  });
+
+  it("preserves override-only models outside the fallback snapshot", () => {
+    writeFileSync(builtinPath, 'export const GITHUB_COPILOT_MODELS = {};\n');
+    const before = { providers: { "github-copilot": { modelOverrides: { "model-new": { thinkingLevelMap: justHigh } } } } };
+    const result = run([advertised("model-new", ["max"])], before);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toMatch(/snapshot/i);
+    expect(saved()).toEqual(before);
+  });
+
   it("adds only the advertised efforts, with max distinct from xhigh and none mapped to off", () => {
     const result = run([
       advertised("claude-fixture", ["low", "medium", "high", "max"], "Anthropic"),

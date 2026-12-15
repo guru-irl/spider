@@ -62,7 +62,6 @@ export function withRemoteCopy(remote: RemoteExecutionPort, hc: HcClient, config
       const result = await transport('step', () => remote.execute({ on: selected.on, owner: request.owner, source: { kind: 'code', language: 'javascript', code }, signal }));
       if (result.outcome === 'unknown' || result.outcome === 'timeout' || result.backgrounded || result.outcome === 'aborted' && result.remoteAbortInfo?.includes('state unknown')) cleanupSafe = false;
       if (!cleanupSafe) throw new HerdrError('remote-copy-uncertain', `Remote copy step ${result.remote.jobId} may still be running; do not retry before checking it. Staging retained at ${stage}.`);
-      if (result.outcome === 'aborted' && signal?.aborted) cancelled(signal);
       if (result.outcome !== 'exited' || result.exitCode !== 0) throw new HerdrError('remote-copy-failed', `Remote copy step failed: ${(result.remoteAbortInfo || result.stderr || result.outcome).slice(0, 1000)}`);
       return result.stdout.trim();
     };

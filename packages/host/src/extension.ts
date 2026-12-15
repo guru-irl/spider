@@ -1806,7 +1806,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       indexLargeOutput: (text, source) => makeIndexer(routingDb())(text, source),
       admitted: ordinaryWorkAllowed,
       async runRemoteFile(on, request, signal) {
-        return herdr?.remoteFile(on, request, signal) ?? fileToolError(on, request, HERDR_NOTICES.remoteDisabled.text);
+        return herdr?.remoteFile?.(on, request, signal) ?? fileToolError(on, request, HERDR_NOTICES.remoteDisabled.text);
       },
     });
   } catch (e) {

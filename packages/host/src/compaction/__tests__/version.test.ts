@@ -13,7 +13,7 @@ test.each([
 ] as const)('pi %s warns only when unverified (%s) and skips the child agent-end summary', (version, warning) => {
   tested.version = version;
   vi.stubEnv('PI_SUBAGENT_CHILD', '1');
-  onTestFinished(() => vi.unstubAllEnvs());
+  onTestFinished(() => { vi.unstubAllEnvs(); });
   const write = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   const names: string[] = [];
   try {

@@ -201,7 +201,7 @@ export interface HerdrMount extends Disposable {
   /** End owner streams before quit cancels children; publish the final feed afterward. */
   prepareSessionQuit?(): Promise<void>;
   execution(): { owner?: Owner; remote?: RemoteExecutionPort; remoteUnavailableReason?: string; environmentPolicy: ExecutionEnvironmentPolicy; supervisorHcBinary?: string };
-  remoteFile: RemoteFileTool;
+  remoteFile?: RemoteFileTool;
   findKillJobs(id: string): Promise<Array<{ id: string }>>;
   killJob(id: string): Promise<KillJobResult>;
   guard: RoutingPorts extends never ? never : (event: { toolName: string; input: Record<string, unknown> }) => Promise<{ block: true; reason: string } | undefined>;

@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import {
   createAgentSession, createEditToolDefinition, createReadToolDefinition, DefaultResourceLoader,
-  ModelRuntime, SessionManager, SettingsManager, type ExtensionAPI, type ToolDefinition,
+  ModelRuntime, SessionManager, SettingsManager, type AgentToolResult, type ExtensionAPI,
 } from '@earendil-works/pi-coding-agent';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, getCurrentTools, InMemoryCredentialStore, InMemoryModelsStore } from '@earendil-works/pi-ai';
 import { listEvents, openDbAt } from '@spider/db-core';
@@ -28,15 +28,16 @@ function fixture() {
 
 function register(f: ReturnType<typeof fixture>, extra: Record<string, unknown> = {}) {
   // If an override is absent, Pi retains its built-in definition.
-  const tools = new Map<string, ToolDefinition<any>>([['read', createReadToolDefinition(f.cwd)]]);
-  const pi = { on() {}, registerTool(tool: ToolDefinition<any>) { tools.set(tool.name, tool); } };
+  type FixtureTool = ReturnType<typeof createReadToolDefinition>;
+  const tools = new Map<string, FixtureTool>([['read', createReadToolDefinition(f.cwd)]]);
+  const pi = { on() {}, registerTool(tool: FixtureTool) { tools.set(tool.name, tool); } };
   registerRouting(pi as unknown as ExtensionAPI, { ...f.deps, ...extra });
   const invoke = (name: string, params: object, signal?: AbortSignal) =>
     tools.get(name)!.execute(`call-${name}`, { path: f.path, ...params }, signal, undefined, { cwd: f.cwd } as never);
   return { tools, invoke };
 }
 
-function text(result: Awaited<ReturnType<ToolDefinition['execute']>>) {
+function text(result: Pick<AgentToolResult<unknown>, 'content'>) {
   return result.content.map(block => block.type === 'text' ? block.text : '').join('');
 }
 

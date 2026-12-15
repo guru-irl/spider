@@ -454,6 +454,7 @@ describe("spider extension entry", () => {
       ["tasks", props.tasks.description],
       ["tasks[].name", props.tasks.items.properties.name.description],
       ["chain[].name", props.chain.items.properties.name.description],
+      ["pipeline[].name", props.pipeline.items.properties.name.description],
     ]) {
       expect(description, field).toContain(guidance);
     }

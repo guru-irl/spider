@@ -311,8 +311,12 @@ async function main() {
   }
   const existing = new Set([...positions.keys(), ...Object.keys(gh.modelOverrides || {})]);
   const candidates = all.filter((m) => m.capabilities?.type === "chat" && m.model_picker_enabled && available.has(m.id));
+  const thinkingById = new Map();
+  for (const m of candidates) {
+    if (thinkingById.has(m.id)) fail(`duplicate Copilot catalog ID ${m.id}; models.json was not written.`);
+    thinkingById.set(m.id, advertisedThinking(m.capabilities.supports?.reasoning_effort));
+  }
   const missing = candidates.filter((m) => !builtin.has(m.id) && !existing.has(m.id));
-  const thinkingById = new Map(candidates.map((m) => [m.id, advertisedThinking(m.capabilities.supports?.reasoning_effort)]));
 
   const migrations = snapshot ? [] : entries.filter((entry) => builtin.has(entry.id)).map((entry) => {
     const thinking = thinkingById.get(entry.id);
@@ -381,7 +385,7 @@ async function main() {
     const entry = entries[positions.get(id)];
     const base = builtin.get(id);
     const hasOverride = Object.hasOwn(gh.modelOverrides || {}, id);
-    if (!entry && snapshot && builtin.has(id)) continue;
+    if (!entry && snapshot) continue;
     if (!entry && !base && !hasOverride) continue; // Handled as an addition.
     const prior = hasOverride ? gh.modelOverrides[id] : {};
     if (!prior || typeof prior !== "object" || Array.isArray(prior)) fail(`${id}: invalid modelOverrides entry; models.json was not written.`);

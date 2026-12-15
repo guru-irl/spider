@@ -2,6 +2,7 @@ import childProcess from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join, relative } from "node:path";
+import type { SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { openProject, paths, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
 import { OrganismWorker, readLastDrainReport, type DrainReport } from "@spider/organism";
 import { addTodo, listTodos, toggleTodo } from "@spider/todo";
@@ -99,7 +100,7 @@ function fixture() {
   function mount(modelRegistry?: ReturnType<typeof registry>) {
     const tools: Record<string, RegisteredTool> = {};
     const context = { cwd, modelRegistry, model: { provider: "fixture", id: "active" }, sessionManager: { getSessionId: () => "current" } };
-    const compactHooks: Array<(event: { branchEntries: [] }, ctx: typeof context) => unknown> = [];
+    const compactHooks: Array<(event: SessionBeforeCompactEvent, ctx: typeof context) => unknown> = [];
     const entries: DrainReport[] = [];
     const published = deferred<DrainReport>();
     const pi = withPiEvents({
@@ -123,7 +124,15 @@ function fixture() {
       pending.push(operation);
       return operation;
     };
-    return Object.assign(runTool, { entries, published: published.promise, compact: () => compactHooks.map(hook => hook({ branchEntries: [] }, context)) });
+    return Object.assign(runTool, { entries, published: published.promise, compact: () => {
+      const event: SessionBeforeCompactEvent = {
+        type: "session_before_compact", branchEntries: [], reason: "manual", willRetry: false, signal: stop.signal,
+        preparation: { firstKeptEntryId: "fixture", messagesToSummarize: [], turnPrefixMessages: [], isSplitTurn: false,
+          tokensBefore: 1, fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+          settings: { enabled: true, reserveTokens: 1000, keepRecentTokens: 20 } },
+      };
+      return compactHooks.map(hook => hook(event, context));
+    } });
   }
   function hold() {
     const started = deferred<void>();
@@ -322,7 +331,7 @@ it("publishes and renders a drain that only dropped an unreviewed todo", async (
   controlConfig("set", f.project, "memory.reviewer.enabled", false, "global");
   const modelRegistry = registry(async () => message(digest));
   const host = f.mount(modelRegistry);
-  host.compact();
+  await Promise.all(host.compact());
   const work = f.drain.mock.results[0]?.value;
   expect(work).toBeInstanceOf(Promise);
   await work;

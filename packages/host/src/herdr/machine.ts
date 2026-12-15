@@ -18,8 +18,11 @@ export async function resolveMachine(hc: Pick<HcClient, 'machines'>, configured:
   const matches = rows.filter(row => row.aliases.some(alias => key(alias) === key(requested)));
   if (matches.length === 1 && !matches[0].ambiguous) {
     const { machine, live } = matches[0];
+    // These checks only affect the direct route. Other callers still use the
+    // configured machine and legacy name selected above.
     const direct: DirectRoute = !live ? { kind: 'unavailable' }
-      : inventory.some(row => row !== live && [row.id, row.name, ...row.aliases].some(alias => key(alias) === key(live.id))) ? { kind: 'ambiguous' }
+      : inventory.some(row => row !== live && [row.id, row.name, ...row.aliases].some(alias =>
+        key(alias) === key(live.id) || key(row.id) !== key(live.id) && key(alias) === key(requested))) ? { kind: 'ambiguous' }
       : { kind: 'unique', live };
     return { machine, on: live?.name ?? machine.name, direct };
   }

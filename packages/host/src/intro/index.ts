@@ -5,6 +5,7 @@ import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-wor
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { coverTranscript, FULLSCREEN_READER_OVERLAY, isIntroStyle, renderDocked, StartupHeader, TabbedReader,
   type IconStyle, type IntroTheme, type StartupFacts } from "@spider/ui";
+import { hasRemoteFileTarget } from "../herdr/file-tools.js";
 import { controlConfig } from "../control.js";
 import { modelName } from "../model-name.js";
 import { openSessionHistoryDb } from "../session-run-db.js";
@@ -189,12 +190,12 @@ export function registerIntro(pi: ExtensionAPI, options: IntroOptions): void {
   pi.on("thinking_level_select", (_event, ctx) => refresh(ctx));
 
   pi.on("tool_call", async (event, ctx) => {
-    if (mount && options.admitted() && (event.toolName === "edit" || event.toolName === "write")) {
+    if (mount && options.admitted() && (event.toolName === "edit" || event.toolName === "write") && !hasRemoteFileTarget("on" in event.input ? event.input.on : undefined)) {
       await beginChange(mount.visit.changes, ctx.cwd, event.toolCallId, event.input.path);
     }
   });
   pi.on("tool_result", async event => {
-    if (mount && options.admitted() && (event.toolName === "edit" || event.toolName === "write")) {
+    if (mount && options.admitted() && (event.toolName === "edit" || event.toolName === "write") && !hasRemoteFileTarget("on" in event.input ? event.input.on : undefined)) {
       await finishChange(mount.visit.changes, event.toolCallId, event.isError);
     }
   });

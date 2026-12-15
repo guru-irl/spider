@@ -145,7 +145,7 @@ it.each([false, true])('routes registered tools through the active Herdr mount (
   expect(edited.isError).not.toBe(true);
   expect(edited.details).toMatchObject({ on: 'workbench.invalid', diff: expect.stringContaining('remote edited') });
   expect(boundary.machines).toHaveBeenCalledTimes(3);
-  expect(boundary.exec.mock.calls.map(([target, , opts]) => [target, JSON.parse(opts.stdin!.toString()).op])).toEqual([
+  expect(boundary.exec.mock.calls.map(([target, , opts]) => [target, JSON.parse(opts.stdinForTimeout!(10_000).toString()).op])).toEqual([
     ['workbench-core', 'read'], ['workbench-core', 'write'], ['workbench-core', 'edit'],
   ]);
   expect(readFileSync(f.path, 'utf8')).toBe('local twin');

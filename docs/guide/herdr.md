@@ -396,7 +396,11 @@ Omit `on` to work locally. An empty string, which some models fill in for an omi
 - `write` creates missing parent directories and replaces whole UTF-8 files up to 8 MiB. A request, including the new content and the path, must fit in 256 KiB.
 - `edit` checks up to 32 exact, unique, non-overlapping replacements against the original UTF-8 file. Both the original and the result must fit in 512 KiB, and the request must fit in 256 KiB. If any replacement doesn't match, none are saved. Large changes can omit the diff preview.
 
-Remote file tools refuse final symlinks, directories, and special files. Overwriting requires a file owned by the remote account with no other hard links. Replacing a file preserves its ordinary permissions, but not extended attributes or ACLs. Use copy for moving files between machines.
+Remote file tools refuse private launch records, including paths that reach them through a symlink. They also refuse final symlinks, directories, and special files.
+
+`write` and `edit` publish through a temporary file in the destination directory. Overwriting requires a file owned by the remote account with no other hard links. Spider preserves the owner, group, and ordinary permissions, but does not copy extended attributes. It refuses to publish if it detects an access control list on the original or temporary file, sees special mode bits on the original, or cannot verify that the permissions are safe.
+
+Remote mutations support macOS and Linux. On Linux they require `/usr/bin/getfacl` and a supported local filesystem: ext2/3/4, XFS, Btrfs, or tmpfs. A destination that doesn't meet these requirements remains readable with `read`. Use copy for moving files between machines.
 
 ### Copy a file
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from '@earendil-works/pi-coding-agent';
+import { isPrivateLaunchPath } from '@spider/herdr/sessions/launch-path';
 
 export const FILE_REQUEST_BYTES: number = 256 * 1024;
 export const FILE_REPLY_BYTES: number = 256 * 1024;
@@ -15,10 +16,11 @@ export const DIFF_LINES = 200;
 export const FILE_TOOL_PROGRAM: string = `const limits = ${JSON.stringify({
   request: FILE_REQUEST_BYTES, image: IMAGE_BYTES, text: TEXT_BYTES, edit: EDIT_BYTES, edits: EDIT_COUNT,
   readBytes: DEFAULT_MAX_BYTES, readLines: DEFAULT_MAX_LINES, diffBytes: DIFF_BYTES, diffLines: DIFF_LINES,
-})};\n` + String.raw`
+})};\nconst isPrivateLaunchPath = ${isPrivateLaunchPath.toString()};\n` + String.raw`
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { spawnSync } = require('node:child_process');
 const { O_RDONLY, O_RDWR, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
 const fail = (code, number) => { throw { code, number }; };
 const bytes = s => Buffer.byteLength(s, 'utf8');
@@ -48,6 +50,38 @@ function checkText(text) {
   if (typeof text !== 'string' || text.includes('\0') || !text.isWellFormed()) fail('invalid_text');
 }
 function stat(file) { return fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }); }
+function rejectPrivate(candidate) {
+  if (isPrivateLaunchPath(candidate) || isPrivateLaunchPath(path.normalize(candidate))) fail('private_launch');
+}
+function resolveDirectory(dir, allowMissing) {
+  let resolved;
+  try { resolved = fs.realpathSync.native(dir); }
+  catch (error) {
+    if (!allowMissing || error?.code !== 'ENOENT' || stat(dir)) throw error;
+    return path.join(resolveDirectory(path.dirname(dir), true), path.basename(dir));
+  }
+  if (!fs.statSync(resolved).isDirectory()) fail('ENOTDIR');
+  return resolved;
+}
+function selectFile(request) {
+  rejectPrivate(request.path);
+  const name = path.basename(request.path), write = request.op === 'write';
+  // Resolve the existing ancestors even if the write would create directories.
+  const dir = resolveDirectory(path.dirname(request.path), write);
+  rejectPrivate(path.join(dir, name));
+  if (write) fs.mkdirSync(dir, { recursive: true });
+  // Pin the verified parent for all subsequent filesystem operations.
+  process.chdir(dir);
+  const actual = fs.realpathSync.native('.');
+  rejectPrivate(path.join(actual, name));
+  if (actual !== dir) fail('file_changed');
+  if (stat(name)?.isSymbolicLink()) {
+    try { rejectPrivate(fs.realpathSync.native(name)); }
+    catch (error) { if (error?.code === 'private_launch') throw error; }
+    fail('file_type');
+  }
+  return name;
+}
 function sameVersion(a, b) {
   return !a || !b ? a === b : a.dev === b.dev && a.ino === b.ino && a.ctimeNs === b.ctimeNs && a.mtimeNs === b.mtimeNs && a.size === b.size;
 }
@@ -124,7 +158,9 @@ function preview(original, ranges) {
   const groups = [];
   for (const edit of ranges) {
     const from = edit.start === 0 ? 0 : original.lastIndexOf('\n', edit.start - 1) + 1;
-    const lf = original.indexOf('\n', edit.end);
+    const preservesBoundary = original[edit.end - 1] === '\n' &&
+      (edit.newText.endsWith('\n') || edit.newText === '' && edit.start === from);
+    const lf = preservesBoundary ? edit.end - 1 : original.indexOf('\n', edit.end);
     const to = lf < 0 ? original.length : lf + 1;
     const last = groups.at(-1);
     if (last && from < last.to) { last.to = to; last.edits.push(edit); }
@@ -147,14 +183,44 @@ function preview(original, ranges) {
   }
   return hunks;
 }
+// Node cannot inspect ACLs. Use bounded, fixed system probes and refuse to
+// publish if the original or the staging inode has an ACL or cannot be checked.
+function requireSimpleAccess(file) {
+  const options = { encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 1000, maxBuffer: 32 * 1024, killSignal: 'SIGKILL' };
+  const operand = './' + file; // A file named '-' is not the probe's stdin marker.
+  let result;
+  if (process.platform === 'linux') {
+    // Limit this probe to local filesystems with POSIX ACLs. getfacl cannot
+    // establish that an alternate ACL model (for example NFSv4) is absent.
+    if (![0xef53, 0x58465342, 0x9123683e, 0x01021994].includes(fs.statfsSync('.').type)) fail('access_control');
+    result = spawnSync('/usr/bin/getfacl', ['-cns', '--', operand], options);
+    if (!result.error && result.status === 0 && !result.stderr && result.stdout.trim() === '') return;
+  } else if (process.platform === 'darwin') {
+    result = spawnSync('/bin/ls', ['-lde', '-q', '-n', '--', operand], options);
+    // -q replaces embedded newlines; -e produces a separate line per ACL
+    // entry even when the mode marker is @ because xattrs are also present.
+    if (!result.error && result.status === 0 && !result.stderr && /^-[rwxstST-]{9}@? +[^\n]+\n$/.test(result.stdout)) return;
+  }
+  fail('access_control');
+}
 function publish(file, previous, text) {
+  if (previous) {
+    if (previous.mode & 0o7000n) fail('access_control');
+    requireSimpleAccess(file);
+  }
   const temp = path.join(path.dirname(file), '.spider-file-' + randomUUID());
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
     try {
+      requireSimpleAccess(temp); // Never write user data through an inherited ACL.
+      if (!sameVersion(fs.fstatSync(fd, { bigint: true }), stat(temp))) fail('file_changed');
       fs.writeFileSync(fd, text, 'utf8');
       if (previous && fs.fstatSync(fd, { bigint: true }).gid !== previous.gid) fs.fchownSync(fd, Number(previous.uid), Number(previous.gid));
-      fs.fchmodSync(fd, previous ? Number(previous.mode & 0o777n) : 0o666 & ~process.umask());
+      const mode = previous ? Number(previous.mode & 0o777n) : 0o666 & ~process.umask();
+      fs.fchmodSync(fd, mode);
+      const staged = fs.fstatSync(fd, { bigint: true });
+      if ((staged.mode & 0o7777n) !== BigInt(mode) || previous && (staged.uid !== previous.uid || staged.gid !== previous.gid)) fail('access_control');
+      if (!sameVersion(staged, stat(temp))) fail('file_changed');
     } finally { fs.closeSync(fd); }
     if (!sameVersion(previous, stat(file))) fail('file_changed');
     if (previous) fs.renameSync(temp, file);
@@ -167,9 +233,7 @@ function mutate(request) {
     if (!Array.isArray(request.edits) || !request.edits.length || request.edits.length > limits.edits) fail('edit_count');
     for (const { oldText, newText } of request.edits) { checkText(oldText); checkText(newText); if (!oldText) fail('empty_edit'); }
   }
-  const dir = path.dirname(request.path);
-  if (request.op === 'write') fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(fs.realpathSync.native(dir), path.basename(request.path));
+  const file = selectFile(request);
   const previous = stat(file);
   if (request.op === 'write') {
     const old = previous ? decode(readRegular(file, previous, limits.text, true)) : null;
@@ -198,7 +262,7 @@ function main() {
   const request = JSON.parse(decode(raw));
   if (!request || !['read', 'write', 'edit'].includes(request.op) || typeof request.path !== 'string' ||
       !path.isAbsolute(request.path) || request.path.includes('\0') || request.path.endsWith('/') || ['.', '..'].includes(path.basename(request.path))) fail('path');
-  return request.op === 'read' ? readFile(request.path, request.offset, request.limit) : mutate(request);
+  return request.op === 'read' ? readFile(selectFile(request), request.offset, request.limit) : mutate(request);
 }
 let reply;
 try { reply = main(); }

@@ -1,4 +1,5 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -778,6 +779,136 @@ describe("Copilot model sync catalog", () => {
     expect(saved().providers["github-copilot"].models[1].id).toBe("model-b");
     expect(saved().providers["github-copilot"].modelOverrides).toBeUndefined();
     expect(readdirSync(join(fixture, ".pi/agent")).filter(name => name.startsWith("models.json.bak-"))).toEqual([]);
+  });
+});
+
+describe("Copilot model sync thinking levels", () => {
+  function advertised(id: string, effort: unknown, vendor = "Example") {
+    const entry = model(id, vendor);
+    return { ...entry, capabilities: { ...entry.capabilities, supports: { reasoning_effort: effort } } };
+  }
+  const lowToMax = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: "max" };
+  const justHigh = { off: null, minimal: null, low: null, medium: null, high: "high", xhigh: null, max: null };
+
+  it("adds only the advertised efforts, with max distinct from xhigh and none mapped to off", () => {
+    const result = run([
+      advertised("claude-fixture", ["low", "medium", "high", "max"], "Anthropic"),
+      advertised("gpt-fixture", ["none", "minimal", "xhigh"], "OpenAI"),
+      advertised("off-fixture", ["none"]),
+    ], config());
+    expect(result.status, result.stderr).toBe(0);
+    const entries = saved().providers["github-copilot"].models;
+    expect(entries).toHaveLength(3);
+    expect(entries[0]).toMatchObject({ id: "claude-fixture", reasoning: true });
+    expect(entries[0].thinkingLevelMap).toEqual(lowToMax);
+    expect(getSupportedThinkingLevels(entries[0])).toEqual(["low", "medium", "high", "max"]);
+    expect(entries[1]).toMatchObject({ id: "gpt-fixture", reasoning: true });
+    expect(entries[1].thinkingLevelMap).toEqual({ off: "none", minimal: "minimal", low: null, medium: null, high: null, xhigh: "xhigh", max: null });
+    expect(entries[2]).toMatchObject({ id: "off-fixture", reasoning: true });
+    expect(entries[2].thinkingLevelMap).toEqual({ off: "none", minimal: null, low: null, medium: null, high: null, xhigh: null, max: null });
+  });
+
+  it("updates thinking on custom entries and the overrides Pi applies on top without changing other settings", () => {
+    const entry = { id: "model-custom", reasoning: false, thinkingLevelMap: { minimal: "low", xhigh: "max" }, promptCache: { short: 42 } };
+    const overridden = { id: "model-overridden", name: "Custom model" };
+    const override = { reasoning: false, thinkingLevelMap: { xhigh: "max" }, compactAtPercent: 70 };
+    const other = { models: [{ id: "model-custom", reasoning: false }] };
+    const before = { providers: { "github-copilot": { models: [entry, overridden], modelOverrides: { "model-overridden": override } }, other } };
+    const result = run([advertised(entry.id, ["high"]), advertised(overridden.id, ["high"])], before);
+    expect(result.status, result.stderr).toBe(0);
+    const after = saved();
+    expect(after.providers.other).toEqual(other);
+    const gh = after.providers["github-copilot"];
+    expect(gh.models[0]).toEqual({ ...entry, reasoning: true, thinkingLevelMap: justHigh });
+    expect(gh.models[1].name).toBe(overridden.name);
+    expect(gh.modelOverrides[overridden.id].compactAtPercent).toBe(70);
+    // Pi merges the override into the model after loading the custom entry.
+    expect(gh.modelOverrides[overridden.id].reasoning ?? gh.models[1].reasoning).toBe(true);
+    expect({ ...gh.models[1].thinkingLevelMap, ...gh.modelOverrides[overridden.id].thinkingLevelMap }).toEqual(justHigh);
+  });
+
+  it("updates native overrides with a backup and does not rewrite on a second sync", () => {
+    writeFileSync(builtinPath, `export const GITHUB_COPILOT_MODELS = [
+      { id: "model-native", reasoning: true, thinkingLevelMap: { xhigh: "max" } },
+      { id: "model-overridden", reasoning: false, thinkingLevelMap: { off: "none", xhigh: "xhigh" } },
+    ];\n`);
+    const agent = join(fixture, ".pi/agent");
+    const before = { providers: { "github-copilot": {
+      modelOverrides: { "model-overridden": { reasoning: false, thinkingLevelMap: { minimal: "low" }, compactAtPercent: 70 } },
+    } } };
+    const dry = run([advertised("model-native", ["low", "medium", "high", "max"]), advertised("model-overridden", ["high"])], before, false);
+    expect(dry.status, dry.stderr).toBe(0);
+    expect(dry.stdout).toContain("model-native");
+    expect(dry.stdout).toContain('"max":"max"');
+    const dryAgain = invoke(false);
+    expect(dryAgain.status, dryAgain.stderr).toBe(0);
+    expect(dryAgain.stdout).toBe(dry.stdout);
+    expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
+    expect(readdirSync(agent)).toEqual(["models.json"]);
+
+    const result = invoke();
+    expect(result.status, result.stderr).toBe(0);
+    const gh = saved().providers["github-copilot"];
+    expect(gh.models ?? []).toEqual([]);
+    expect(gh.modelOverrides["model-native"].thinkingLevelMap).toEqual(lowToMax);
+    expect(gh.modelOverrides["model-overridden"]).toEqual({ reasoning: true, thinkingLevelMap: justHigh, compactAtPercent: 70 });
+    const backups = readdirSync(agent).filter(name => name.startsWith("models.json.bak-"));
+    expect(backups).toHaveLength(1);
+    expect(readFileSync(join(agent, backups[0]), "utf8")).toBe(JSON.stringify(before));
+    const once = readFileSync(modelsPath, "utf8");
+    const mtime = statSync(modelsPath).mtimeMs;
+
+    const again = invoke();
+    expect(again.status, again.stderr).toBe(0);
+    expect(readFileSync(modelsPath, "utf8")).toBe(once);
+    expect(statSync(modelsPath).mtimeMs).toBe(mtime);
+    expect(readdirSync(agent).filter(name => name.startsWith("models.json.bak-"))).toEqual(backups);
+  });
+
+  it("migrates a shadow and resolves stale thinking conflicts using the advertised list", () => {
+    writeFileSync(builtinPath, 'export const GITHUB_COPILOT_MODELS = [{ id: "model-a", reasoning: false }];\n');
+    const before = { providers: { "github-copilot": {
+      models: [{ id: "model-a", reasoning: true, thinkingLevelMap: { xhigh: "max" }, compactAtPercent: 30 }],
+      modelOverrides: { "model-a": { reasoning: false, thinkingLevelMap: { minimal: "low" }, name: "Keep" } },
+    } } };
+    const result = run([advertised("model-a", ["high"])], before);
+    expect(result.status, result.stderr).toBe(0);
+    const gh = saved().providers["github-copilot"];
+    expect(gh.models).toEqual([]);
+    expect(gh.modelOverrides).toEqual({ "model-a": { name: "Keep", compactAtPercent: 30, reasoning: true, thinkingLevelMap: justHigh } });
+  });
+
+  it("does not infer thinking from missing, empty, malformed, or unrecognized efforts", () => {
+    const models = [
+      advertised("model-absent", undefined), advertised("model-empty", []), advertised("model-malformed", "max"),
+      advertised("model-unknown", ["max", "future"]), advertised("model-invalid", ["max", null]),
+    ];
+    const entries = models.map(({ id }) => ({ id, reasoning: false, thinkingLevelMap: { xhigh: "max" } }));
+    const before = { providers: { "github-copilot": { models: entries } } };
+    const result = run([...models, advertised("model-new", ["max", "future"])], before);
+    expect(result.status, result.stderr).toBe(0);
+    const gh = saved().providers["github-copilot"];
+    expect(gh.models.slice(0, entries.length)).toEqual(entries);
+    expect(gh.models.at(-1)).toMatchObject({ id: "model-new", reasoning: false });
+    expect(gh.models.at(-1)).not.toHaveProperty("thinkingLevelMap");
+  });
+
+  it("leaves disabled, non-chat, and unavailable catalog entries untouched", () => {
+    const chat = advertised("model-disabled", ["max"]);
+    const catalog = [
+      { ...chat, model_picker_enabled: false },
+      { ...chat, id: "model-classifier", capabilities: { ...chat.capabilities, type: "classifier" } },
+      advertised("model-unavailable", ["max"]),
+    ];
+    const before = { providers: { "github-copilot": { models: catalog.map(({ id }) => ({ id, thinkingLevelMap: { xhigh: "max" } })) } } };
+    writeFileSync(join(fixture, "catalog.json"), JSON.stringify({ data: catalog }));
+    writeFileSync(modelsPath, JSON.stringify(before));
+    const result = invoke(true, false, false, undefined, { FIXTURE_AUTH: JSON.stringify({
+      type: "oauth", access: "fixture", expires: Date.now() + 3600000, availableModelIds: ["model-disabled", "model-classifier"],
+    }) });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(modelsPath, "utf8")).toBe(JSON.stringify(before));
+    expect(readdirSync(join(fixture, ".pi/agent"))).toEqual(["models.json"]);
   });
 });
 

@@ -183,18 +183,19 @@ function preview(original, ranges) {
   }
   return hunks;
 }
-// ENODATA is the only result that proves the access ACL is absent.
+// ENODATA is the only result that proves the requested ACL is absent.
 const linuxAclProbe = [
   'import errno, os, sys',
   'try:',
-  "    os.getxattr(sys.argv[1], 'system.posix_acl_access', follow_symlinks=False)",
+  '    os.getxattr(sys.argv[2], sys.argv[1], follow_symlinks=False)',
   'except OSError as error:',
   '    sys.exit(0 if error.errno == errno.ENODATA else 1)',
   'sys.exit(1)',
 ].join('\n');
 // Node cannot inspect ACLs. Use bounded, fixed system probes and refuse to
-// publish if the original or the staging inode has an ACL or cannot be checked.
-function requireSimpleAccess(file) {
+// publish if the original or staged inode has an access ACL, a checked
+// parent has a default ACL, or an applicable check is inconclusive.
+function requireSimpleAccess(file, checkDefault = false) {
   const options = { encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 1000, maxBuffer: 32 * 1024, killSignal: 'SIGKILL' };
   const operand = './' + file; // A file named '-' is not the probe's stdin marker.
   let result;
@@ -202,10 +203,11 @@ function requireSimpleAccess(file) {
     // Limit both probes to local filesystems with POSIX ACLs. Neither can
     // establish that an alternate ACL model (for example NFSv4) is absent.
     if (![0xef53, 0x58465342, 0x9123683e, 0x01021994].includes(fs.statfsSync('.').type)) fail('access_control');
-    result = spawnSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', linuxAclProbe, operand], options);
+    const attribute = checkDefault ? 'system.posix_acl_default' : 'system.posix_acl_access';
+    result = spawnSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', linuxAclProbe, attribute, operand], options);
     // An inconclusive Python result is a refusal, not a reason to try getfacl.
     if (result.error?.code === 'ENOENT') {
-      result = spawnSync('/usr/bin/getfacl', ['-cns', '--', operand], options);
+      result = spawnSync('/usr/bin/getfacl', [checkDefault ? '-cdn' : '-cns', '--', operand], options);
     }
     if (!result.error && result.status === 0 && !result.stderr && result.stdout.trim() === '') return;
   } else if (process.platform === 'darwin') {
@@ -220,6 +222,9 @@ function publish(file, previous, text) {
   if (previous) {
     if (previous.mode & 0o7000n) fail('access_control');
     requireSimpleAccess(file);
+  } else if (process.platform === 'linux') {
+    // Mode 0600 can mask an inherited restriction that chmod would undo.
+    requireSimpleAccess('.', true); // selectFile pinned the destination parent.
   }
   const temp = path.join(path.dirname(file), '.spider-file-' + randomUUID());
   const fd = fs.openSync(temp, 'wx', 0o600);

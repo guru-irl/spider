@@ -1,4 +1,5 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, onTestFinished } from "vitest";
+import { createEditToolDefinition, createWriteToolDefinition } from "@earendil-works/pi-coding-agent";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -244,18 +245,23 @@ describe("edit override", () => {
     } finally { db.close(); rmSync(cwd, { recursive: true, force: true }); }
   });
 
-  it("overrides omit renderCall/renderResult (native diff renderer inherited)", () => {
+  it.each([undefined, ""])("renders local edit and write like Pi when on=%s", on => {
     const db = mkdb();
+    onTestFinished(() => { db.close(); });
+    const cwd = process.cwd();
     const pi = fakePi();
-    registerEditWriteOverrides(pi as any, {
-      db,
-      getSessionId: () => "s1",
-      getCwd: () => process.cwd(),
-    });
-    for (const t of pi.tools) {
-      expect(t.renderCall).toBeUndefined();
-      expect(t.renderResult).toBeUndefined();
+    registerEditWriteOverrides(pi, { db, getSessionId: () => "s1", getCwd: () => cwd });
+    const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text };
+    const args = { path: "sample.txt", content: "ready", edits: [{ oldText: "draft", newText: "ready" }], on };
+    const context = () => ({ args, cwd, argsComplete: false, state: {}, outputPad: 1, isError: true, isPartial: false });
+    const failure = { content: [{ type: "text" as const, text: "Fixture error" }], details: undefined, isError: true };
+    const options = { expanded: false, isPartial: false };
+    for (const native of [createEditToolDefinition(cwd), createWriteToolDefinition(cwd)]) {
+      const tool = pi.tools.find(t => t.name === native.name);
+      expect((tool.renderCall ?? native.renderCall)(args, theme, context()).render(120))
+        .toEqual(native.renderCall!(args, theme as never, context() as never).render(120));
+      expect((tool.renderResult ?? native.renderResult)(failure, options, theme, context()).render(120))
+        .toEqual(native.renderResult!(failure, options, theme as never, context() as never).render(120));
     }
-    db.close();
   });
 });

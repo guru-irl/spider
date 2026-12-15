@@ -20,6 +20,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
   type SessionEntry,
+  type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 
 import { SUMMARY_SECTION_NAMES, readCompactionConfig } from './config.js';
@@ -27,6 +28,7 @@ import { legacyCompactionPath, legacyCompactionWarning } from './legacy.js';
 import { modelName } from '../model-name.js';
 import { backgroundWarning } from '../warnings/index.js';
 import { sessionHistory } from '../session-history.js';
+import { fileTargetLabel, hasRemoteFileTarget, isFileTool } from '../herdr/file-tools.js';
 
 function warn(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
@@ -59,33 +61,41 @@ type SummaryMessages = Parameters<typeof generateSummaryWithUsage>[0];
 function createFileOps() {
   return { read: new Set<string>(), written: new Set<string>(), edited: new Set<string>() };
 }
-function extractFileOpsFromMessage(message: SummaryMessages[number], fileOps: ReturnType<typeof createFileOps>) {
+function fileCalls(message: SummaryMessages[number]): ReadonlyArray<{ name: string; arguments?: Record<string, unknown> }> {
   if (message.role === "toolResult") {
-    // Calls made from codemode scripts are recorded on the script's result.
-    // Structural typing keeps this port compatible with pi 0.87's older types.
-    const nestedCalls = (message as typeof message & {
-      nestedCalls?: { calls: Array<{ name: string; arguments?: Record<string, unknown> }> };
-    }).nestedCalls;
-    for (const call of nestedCalls?.calls ?? []) addFileOp(call.name, call.arguments, fileOps);
-    return;
+    // Codemode records the calls it makes on the script's tool result.
+    return (message as typeof message & { nestedCalls?: { calls: Array<{ name: string; arguments?: Record<string, unknown> }> } }).nestedCalls?.calls ?? [];
   }
-  if (message.role !== "assistant") return;
-  if (!("content" in message) || !Array.isArray(message.content)) return;
-
-  for (const block of message.content) {
-    if (typeof block !== "object" || block === null) continue;
-    if (!("type" in block) || block.type !== "toolCall") continue;
-    if (!("arguments" in block) || !("name" in block)) continue;
-    addFileOp(block.name, block.arguments as Record<string, unknown> | undefined, fileOps);
-  }
+  return message.role === "assistant" && Array.isArray(message.content) ? message.content.filter(block => block?.type === "toolCall") : [];
 }
+const operation = { read: "read", write: "written", edit: "edited" } as const;
 function addFileOp(toolName: string, args: Record<string, unknown> | undefined, fileOps: ReturnType<typeof createFileOps>) {
-  const path = typeof args?.path === "string" ? args.path : undefined;
-  if (!path) return;
-  switch (toolName) {
-    case "read": fileOps.read.add(path); break;
-    case "write": fileOps.written.add(path); break;
-    case "edit": fileOps.edited.add(path); break;
+  if (!isFileTool(toolName) || typeof args?.path !== "string" || !args.path) return;
+  fileOps[operation[toolName]].add(hasRemoteFileTarget(args.on) ? fileTargetLabel(args.on, args.path.replace(/^@/, '')) : args.path);
+}
+
+// Pi prepares its file sets before the hook and ignores `on`. Replace only the
+// bare entries contributed by remote calls, preserving actual local touches
+// and the preceding Pi checkpoint. This also covers stock fallback.
+function qualifyPreparedFileOps(preparation: SessionBeforeCompactEvent['preparation'], previous: () => CompactionEntry | undefined) {
+  const local = createFileOps();
+  const remote: { kind: keyof typeof local; path: string; on: unknown }[] = [];
+  for (const messages of [preparation.messagesToSummarize, preparation.turnPrefixMessages]) {
+    for (const message of messages) for (const { name, arguments: args } of fileCalls(message)) {
+      if (!isFileTool(name) || typeof args?.path !== 'string' || !args.path) continue;
+      if (hasRemoteFileTarget(args.on)) remote.push({ kind: operation[name], path: args.path, on: args.on });
+      else local[operation[name]].add(args.path);
+    }
+  }
+  if (!remote.length) return;
+  const checkpoint = previous();
+  const details = !checkpoint?.fromHook ? checkpoint?.details as { readFiles?: string[]; modifiedFiles?: string[] } | undefined : undefined;
+  if (Array.isArray(details?.readFiles)) for (const path of details.readFiles) local.read.add(path);
+  if (Array.isArray(details?.modifiedFiles)) for (const path of details.modifiedFiles) local.edited.add(path);
+  for (const { kind, path, on } of remote) {
+    const files = preparation.fileOps[kind];
+    if (!local[kind].has(path)) files.delete(path);
+    files.add(fileTargetLabel(on, path.replace(/^@/, '')));
   }
 }
 function extractFileOperations(messages: SummaryMessages, previous?: CompactionEntry) {
@@ -96,7 +106,7 @@ function extractFileOperations(messages: SummaryMessages, previous?: CompactionE
     if (Array.isArray(details.readFiles)) for (const file of details.readFiles) fileOps.read.add(file);
     if (Array.isArray(details.modifiedFiles)) for (const file of details.modifiedFiles) fileOps.edited.add(file);
   }
-  for (const message of messages) extractFileOpsFromMessage(message, fileOps);
+  for (const message of messages) for (const call of fileCalls(message)) addFileOp(call.name, call.arguments, fileOps);
   return fileOps;
 }
 function computeFileLists(fileOps: ReturnType<typeof createFileOps>) {
@@ -119,16 +129,7 @@ function computeMainFileLists(
     addFileOp(name === "write" ? "edit" : name, args, recent);
   };
   for (const message of [...messages].reverse()) {
-    if (message.role === "toolResult") {
-      const nested = (message as typeof message & {
-        nestedCalls?: { calls: Array<{ name: string; arguments?: Record<string, unknown> }> };
-      }).nestedCalls;
-      for (const call of [...(nested?.calls ?? [])].reverse()) record(call.name, call.arguments);
-    } else if (message.role === "assistant" && Array.isArray(message.content)) {
-      for (const block of [...message.content].reverse()) {
-        if (block.type === "toolCall") record(block.name, block.arguments);
-      }
-    }
+    for (const call of [...fileCalls(message)].reverse()) record(call.name, call.arguments);
   }
   const details = previous?.details as { readFiles?: string[]; modifiedFiles?: string[]; source?: unknown } | undefined;
   const eligible = previous && (!previous.fromHook || details?.source === "per-model-compaction" || details?.source === "spider-compaction");
@@ -376,7 +377,23 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
     return map;
   }
 
+  // Use the frozen branch boundary where Pi supplies one; do not read history
+  // just to qualify file lists when there are no remote calls.
+  const previousCheckpoint = (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => {
+    const history = sessionHistory(ctx.sessionManager);
+    return history.kind === "stock"
+      ? { kind: "known" as const, value: event.branchEntries.findLast(entry => entry.type === "compaction") }
+      : history.kind === "windowed" ? history.latestCompaction({ event }) : history;
+  };
+  const qualify = (event: SessionBeforeCompactEvent, previous: () => ReturnType<typeof previousCheckpoint>) => {
+    qualifyPreparedFileOps(event.preparation, () => {
+      const checkpoint = previous();
+      return checkpoint.kind === "known" ? checkpoint.value : undefined;
+    });
+  };
+
   if (isChild) {
+    pi.on("session_before_compact", (event, ctx) => { qualify(event, () => previousCheckpoint(event, ctx)); });
     if (!VERSION.startsWith("0.87.") && VERSION !== "1.2.0" && VERSION !== "1.5.2" && VERSION !== "1.6.0") {
       warnSkip(`mirrored pi 0.87/1.2.0/1.5.2/1.6.0 internals; running ${VERSION}, re-run the fuzz`);
     }
@@ -481,6 +498,9 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
   }
 
   pi.on("session_before_compact", async (event, ctx) => {
+    let previous: ReturnType<typeof previousCheckpoint> | undefined;
+    const latest = () => previous ??= previousCheckpoint(event, ctx);
+    qualify(event, latest);
     // Pi also labels the compaction started by our agent_end hook as manual.
     const inline = event.reason === "manual" && !parentAttempt;
     const values = readValues(ctx, inline);
@@ -505,16 +525,13 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): void
       const { preparation } = event;
       const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
       const retry = settingsManager.getRetrySettings();
-      const history = sessionHistory(ctx.sessionManager);
-      const previous = history.kind === "stock"
-        ? { kind: "known" as const, value: event.branchEntries.findLast(entry => entry.type === "compaction") }
-        : history.kind === "windowed" ? history.latestCompaction({ event }) : history;
-      if (previous.kind === "unknown") throw Error("Session history is unavailable");
+      const checkpoint = latest();
+      if (checkpoint.kind === "unknown") throw Error("Session history is unavailable");
       const messages = [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages];
       const summary = await summarize(
         ctx, messages, model, Math.max(preparation.settings.reserveTokens, SUMMARY_MIN_RESERVE_TOKENS), event.signal,
         event.customInstructions, preparation.previousSummary, SUMMARY_THINKING, retry, preparation.fileOps,
-        computeMainFileLists(messages, preparation.fileOps, previous.value, config.fileListCap),
+        computeMainFileLists(messages, preparation.fileOps, checkpoint.value, config.fileListCap),
       );
       const measurements = measureMainSummary(
         summary.summary, formatFileOperations(summary.details.readFiles, summary.details.modifiedFiles),

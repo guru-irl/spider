@@ -72,6 +72,14 @@ it.each(['read', 'write', 'edit'])('refuses an explicit %s target without Herdr,
   expect(readFileSync(f.path, 'utf8')).toBe('local\nkeep');
 });
 
+it('only sends read fields from a remote read call', async () => {
+  const f = fixture();
+  const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Read on workbench.invalid' }], details: { on: target } }));
+  const { invoke } = register(f, { runRemoteFile });
+  await invoke('read', { on: target, offset: 2, limit: 1, op: 'write', content: 'unused' });
+  expect(runRemoteFile).toHaveBeenCalledExactlyOnceWith(target, { op: 'read', path: f.path, offset: 2, limit: 1 }, undefined);
+});
+
 it('does not dispatch remote edits without a reason or after session admission is lost', async () => {
   const f = fixture();
   let admitted = true;
@@ -85,7 +93,7 @@ it('does not dispatch remote edits without a reason or after session admission i
 
 // This runs Pi's schema emission, argument preparation/validation and tool hooks with a
 // scripted model. No credential, model download, CLI or network call is involved.
-async function withPi(f: ReturnType<typeof fixture>, names: string[]) {
+async function withPi(f: ReturnType<typeof fixture>, names?: string[]) {
   const agentDir = join(f.cwd, 'agent');
   const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: 'off' });
   const faux = fauxProvider({ models: [{ id: 'fixture' }], tokensPerSecond: 100_000 });
@@ -130,6 +138,11 @@ it('emits optional on in Pi and keeps omitted, null and empty inputs local', asy
   expect(text(results[2])).toBe('keep');
   expect(text(results[3])).toContain(target);
   expect(readFileSync(f.path, 'utf8')).toBe('updated\nkeep');
+});
+
+it('keeps read, write and edit active in Pi’s default tool set', async () => {
+  const { session } = await withPi(fixture());
+  expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(['read', 'write', 'edit']));
 });
 
 it('does not activate file tools outside the explicit Pi tool selection', async () => {

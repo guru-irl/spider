@@ -21,6 +21,7 @@ import { startUsageServerIngest } from "./usage/server-ingest.js";
 export { runUsageServerEntry } from "./usage/server-entry.js";
 export { UsageRuntime } from "./usage/runtime.js";
 import { mountHerdr, effectiveHerdrConfigPath, standardHerdrConfigPath, type HerdrMount } from "./herdr/mount.js";
+import { fileToolError, isFileTool } from "./herdr/file-tools.js";
 import type { HostDataSourceOptions } from "./herdr/data-source.js";
 import { routeKillAction } from "./herdr/kill-job.js";
 import { publishDecisionNotification } from "./decisions/notifications";
@@ -1676,7 +1677,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       (pi as unknown as ExtensionAPI).sendMessage?.({ customType: "spider.command", content, display: true, details: { args: { command: "herdr-setup" }, result: { text: content } } });
     },
   });
-  registerHooks(pi, event => herdr?.guard(event) ?? Promise.resolve(undefined), ordinaryWorkAllowed);
+  registerHooks(pi, event => isFileTool(event.toolName) ? Promise.resolve(undefined) : herdr?.guard(event) ?? Promise.resolve(undefined), ordinaryWorkAllowed);
   pi.on("session_start", (_event: unknown, ctx: unknown) => {
     if (!ordinaryWorkAllowed() || structuredToolsRegistered || controlConfig("get", cwdOf(ctx) ?? process.cwd(), "tools.structured") !== true) return;
     registerStructuredTools(pi, spiderTool as AdapterTool, (args, callCtx) =>
@@ -1804,6 +1805,9 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       get config() { return readRoutingConfig(routingProject()); },
       indexLargeOutput: (text, source) => makeIndexer(routingDb())(text, source),
       admitted: ordinaryWorkAllowed,
+      async runRemoteFile(on, request, signal) {
+        return herdr?.remoteFile(on, request, signal) ?? fileToolError(on, request, HERDR_NOTICES.remoteDisabled.text);
+      },
     });
   } catch (e) {
     // A-M3: previously fully swallowed with nothing anywhere reporting it. Extension

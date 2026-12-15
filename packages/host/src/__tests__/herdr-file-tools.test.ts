@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { resolveMachine } from '../herdr/machine.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -20,25 +20,44 @@ vi.mock('../../../herdr/src/client/argv-client.js', () => ({ createArgvClient: (
 
 // Emulate fixed ACL checker replies on any CI host. The remote program still
 // opens, edits, publishes and checks real files in the isolated fixture.
-const fakeAclCheck = (state: 'none' | 'existing' | 'inherited' | 'unavailable', platform = process.platform) => `
+const fakeAclCheck = (
+  state: 'none' | 'existing' | 'inherited' | 'unavailable' | 'missing',
+  platform = process.platform,
+  python: 'missing' | 'available' | 'error' | 'timeout' | 'warning' = 'missing',
+  fsType = 0xef53,
+) => `
 Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });
 const child = require('node:child_process');
-require('node:fs').statfsSync = () => ({ type: 0xef53 });
+const fixtureFs = require('node:fs');
+fixtureFs.statfsSync = () => ({ type: ${fsType} });
 child.spawnSync = (file, args) => {
   const mode = ${JSON.stringify(state)};
   const path = args.at(-1);
   const tmp = require('node:path').basename(path).startsWith('.spider-file-');
   const acl = mode === 'existing' && !tmp || mode === 'inherited' && tmp;
-  if (path === '-') return { status: 0, stdout: '', stderr: '' }; // Bare '-' selects stdin.
-  if (file.endsWith('/getfacl')) return { status: mode === 'unavailable' ? 1 : 0,
-    stdout: acl ? 'user:123:r--\\n' : '', stderr: '' };
+  if (file === '/usr/bin/python3') {
+    const python = ${JSON.stringify(python)};
+    if (python === 'missing') return { status: null, error: { code: 'ENOENT' } };
+    if (args.length !== 6 || args.slice(0, 4).join(' ') !== '-I -S -B -c' ||
+        !path.startsWith('./') || args[4].includes(path)) throw new Error('Invalid Python invocation');
+    const stat = fixtureFs.lstatSync(path);
+    if (!stat.isFile() || tmp && stat.size !== 0) throw new Error('Probe must check the empty staged file');
+    if (python === 'timeout') return { status: null, signal: 'SIGKILL', error: { code: 'ETIMEDOUT' }, stdout: '', stderr: '' };
+    return { status: acl || python === 'error' ? 1 : 0, stdout: '', stderr: python === 'warning' ? 'unexpected diagnostic' : '' };
+  }
+  if (file === '/usr/bin/getfacl') {
+    if (mode === 'missing') return { status: null, error: { code: 'ENOENT' } };
+    if (path === '-') return { status: 0, stdout: '', stderr: '' }; // Bare '-' selects stdin.
+    return { status: mode === 'unavailable' ? 1 : 0, stdout: acl ? 'user:123:r--\\n' : '', stderr: '' };
+  }
   if (file === '/bin/ls') return { status: mode === 'unavailable' ? 1 : 0,
     stdout: acl ? '-rw-r-----@ 1 1 1 4 Dec 15 00:00 sample\\n 0: user:fixture allow read\\n' : '-rw-r----- 1 1 1 4 Dec 15 00:00 sample\\n', stderr: '' };
   throw new Error('Unexpected ACL checker');
 };
 `;
 
-function fixture(acl: Parameters<typeof fakeAclCheck>[0] | 'real' = 'none', platform?: NodeJS.Platform) {
+function fixture(acl: Parameters<typeof fakeAclCheck>[0] | 'real' = 'none', platform?: NodeJS.Platform,
+  python?: Parameters<typeof fakeAclCheck>[2], fsType?: number) {
   const root = mkdtempSync(testScratchPath('remote-program-'));
   argvClient.exec.mockReset();
   onTestFinished(() => { argvClient.exec.mockReset(); rmSync(root, { recursive: true, force: true }); });
@@ -62,7 +81,7 @@ function fixture(acl: Parameters<typeof fakeAclCheck>[0] | 'real' = 'none', plat
     expect(childPath).not.toMatch(/^\.\.(?:\/|$)/);
     expect(argv[2]).not.toContain(root);
     send();
-    const script = acl === 'real' ? argv[2] : fakeAclCheck(acl, platform) + argv[2];
+    const script = acl === 'real' ? argv[2] : fakeAclCheck(acl, platform, python, fsType) + argv[2];
     const reply = spawnSync(argv[0], ['-e', script], { input: stdin, cwd: root, env: {}, maxBuffer: options.maxBytes, timeout: options.timeoutMs });
     expect(reply.error).toBeUndefined();
     expect(reply.stderr.toString()).toBe('');
@@ -409,6 +428,43 @@ it.each([
   expect(statSync(path).mode & 0o777).toBe(0o640);
 });
 
+
+it.each(['write', 'edit'] as const)('can %s on Linux with Python and no getfacl', async op => {
+  const f = fixture('missing', 'linux', 'available');
+  const path = join(f.root, "-quote's\né.txt");
+  writeFileSync(path, 'original', { mode: 0o640 });
+  const result = await f.invoke(alias, op === 'write' ? { op, path, content: 'replacement' } :
+    { op, path, edits: [{ oldText: 'original', newText: 'replacement' }] });
+  expect(result.isError, text(result)).not.toBe(true);
+  expect(readFileSync(path, 'utf8')).toBe('replacement');
+  expect(statSync(path).mode & 0o777).toBe(0o640);
+});
+
+it('uses getfacl on Linux when Python is missing', async () => {
+  const f = fixture('none', 'linux');
+  const result = await f.invoke(alias, { op: 'write', path: f.path, content: 'new file' });
+  expect(result.isError, text(result)).not.toBe(true);
+  expect(readFileSync(f.path, 'utf8')).toBe('new file');
+});
+
+it.each([
+  ['existing ACL', 'existing', 'available', 0xef53],
+  ['inherited ACL', 'inherited', 'available', 0xef53],
+  ['xattr lookup error', 'none', 'error', 0xef53],
+  ['checker timeout', 'none', 'timeout', 0xef53],
+  ['checker diagnostic', 'none', 'warning', 0xef53],
+  ['missing checkers', 'missing', 'missing', 0xef53],
+  ['unsupported filesystem', 'none', 'available', 0x6969],
+] as const)('refuses to publish on Linux with %s', async (_label, acl, python, fsType) => {
+  const f = fixture(acl, 'linux', python, fsType);
+  writeFileSync(f.path, 'original', { mode: 0o640 });
+  const result = await f.invoke(alias, { op: 'write', path: f.path, content: 'replacement' });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(/access control/i);
+  expect(result.details.outcome).toBeUndefined();
+  expect(readFileSync(f.path, 'utf8')).toBe('original');
+  expect(readdirSync(f.root)).toEqual(['sample.txt']);
+});
 
 it('refuses an ACL even on a filename with an embedded newline', async () => {
   // Use real Darwin ACLs where available. Other hosts exercise the same

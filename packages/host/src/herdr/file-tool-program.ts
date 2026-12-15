@@ -183,6 +183,15 @@ function preview(original, ranges) {
   }
   return hunks;
 }
+// ENODATA is the only result that proves the access ACL is absent.
+const linuxAclProbe = [
+  'import errno, os, sys',
+  'try:',
+  "    os.getxattr(sys.argv[1], 'system.posix_acl_access', follow_symlinks=False)",
+  'except OSError as error:',
+  '    sys.exit(0 if error.errno == errno.ENODATA else 1)',
+  'sys.exit(1)',
+].join('\n');
 // Node cannot inspect ACLs. Use bounded, fixed system probes and refuse to
 // publish if the original or the staging inode has an ACL or cannot be checked.
 function requireSimpleAccess(file) {
@@ -190,10 +199,14 @@ function requireSimpleAccess(file) {
   const operand = './' + file; // A file named '-' is not the probe's stdin marker.
   let result;
   if (process.platform === 'linux') {
-    // Limit this probe to local filesystems with POSIX ACLs. getfacl cannot
+    // Limit both probes to local filesystems with POSIX ACLs. Neither can
     // establish that an alternate ACL model (for example NFSv4) is absent.
     if (![0xef53, 0x58465342, 0x9123683e, 0x01021994].includes(fs.statfsSync('.').type)) fail('access_control');
-    result = spawnSync('/usr/bin/getfacl', ['-cns', '--', operand], options);
+    result = spawnSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', linuxAclProbe, operand], options);
+    // An inconclusive Python result is a refusal, not a reason to try getfacl.
+    if (result.error?.code === 'ENOENT') {
+      result = spawnSync('/usr/bin/getfacl', ['-cns', '--', operand], options);
+    }
     if (!result.error && result.status === 0 && !result.stderr && result.stdout.trim() === '') return;
   } else if (process.platform === 'darwin') {
     result = spawnSync('/bin/ls', ['-lde', '-q', '-n', '--', operand], options);

@@ -86,6 +86,7 @@ declare namespace Fixed {
   }
   export interface RemoteCopyRequest {
     on: MachineName; owner: Owner; direction: 'to' | 'from'; local: string; remote: string; signal?: AbortSignal;
+    onProgress?: (progress: { transferredBytes: number; totalBytes: number }) => void;
   }
   export interface RemoteCopyResult {
     direction: 'to' | 'from'; machine: MachineName; source: string; destination: string; bytes: number; mode: number; sha256: string; note?: string;

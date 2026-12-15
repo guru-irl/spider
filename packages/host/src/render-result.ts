@@ -3,10 +3,11 @@
 // pi paints the standard tool shell and renderCall supplies its title, so
 // renderResult renders only the BODY. `options.expanded` reflects the in-chat Ctrl+O toggle;
 // `context.args` are the call params; `result.details` is the structured payload.
+import { basename, isAbsolute, posix } from "node:path";
 import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -15,7 +16,7 @@ import {
   type StageResult,
   type MemoryRecord,
 } from "@spider/memory";
-import { renderImportResult, isKnownFailureOutcome, foregroundTimedOut, isExecError } from "@spider/context";
+import { renderImportResult, isKnownFailureOutcome, foregroundTimedOut, isExecError, parseCopyProgressUpdate } from "@spider/context";
 import type { ModelEntry } from "@spider/models";
 import { renderSkillList, renderSkillView, renderDistill, renderCurateResult, type DrainReport, type SkillRow } from "@spider/organism";
 import { UI_CONFIG_SCHEMA, modelThinkingDisplay } from "./ui-thinking";
@@ -429,11 +430,58 @@ function expandedExecTail(action: string, details: any): NonNullable<ExecDetails
   return { rows: rows.slice(start), hidden: start };
 }
 
+function execCopyTransfer(args: any): ExecTransferDetails | undefined {
+  if (args?.action !== undefined && args.action !== "exec") return undefined;
+  const copy = args?.copy;
+  if (!copy || typeof copy !== "object" || Array.isArray(copy)
+    || typeof args?.on !== "string" || !args.on
+    || (copy.direction !== "to" && copy.direction !== "from")
+    || typeof copy.local !== "string" || typeof copy.remote !== "string"
+    || !isAbsolute(copy.local) || !posix.isAbsolute(copy.remote)
+    || copy.local.includes("\0") || copy.remote.includes("\0")
+    || args.code !== undefined || args.language !== undefined
+    || args.background !== undefined || args.timeout !== undefined) return undefined;
+  const source = copy.direction === "to" ? copy.local : copy.remote;
+  const sourceName = copy.direction === "to" ? basename(copy.local) : posix.basename(copy.remote);
+  return {
+    direction: copy.direction, machine: args.on, source, destination: copy.direction === "to" ? copy.remote : copy.local,
+    sourceName: sourceName || source,
+  };
+}
+
+function verifiedCopyTransfer(base: ExecTransferDetails, result: any): ExecTransferDetails | undefined {
+  if (!result || typeof result !== "object"
+    || result.direction !== base.direction || typeof result.machine !== "string"
+    || typeof result.source !== "string" || typeof result.destination !== "string"
+    || !Number.isSafeInteger(result.bytes) || result.bytes < 0
+    || !Number.isInteger(result.mode)
+    || typeof result.sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(result.sha256)) return undefined;
+  return {
+    ...base, machine: result.machine, source: result.source, destination: result.destination,
+    progress: { transferredBytes: result.bytes, totalBytes: result.bytes }, verified: true,
+    bytes: result.bytes, mode: result.mode, sha256: result.sha256,
+    ...(typeof result.note === "string" ? { note: result.note } : {}),
+  };
+}
+
 /** Map the raw executor result(s) → ExecDetails for renderExecResult.
  *  `partialText` is set only while streaming: pi's partial updates carry the output in
  *  `content`, not `details`, so without it a running command renders as "exit 0 · 0 lines". */
 function toExecDetails(action: string, args: any, details: any, partialText?: string): ExecDetails {
   const kind = action as ExecKind;
+  const transfer = action === "exec" ? execCopyTransfer(args) : undefined;
+  if (transfer) {
+    if (partialText !== undefined) {
+      const progress = parseCopyProgressUpdate(partialText);
+      return { kind, commands: [], ok: true, exitCode: 0, outLines: 0, preview: [], running: true,
+        transfer: { ...transfer, ...(progress ? { progress } : {}) } };
+    }
+    const verified = verifiedCopyTransfer(transfer, details);
+    if (verified) {
+      return { kind, commands: [], ok: true, exitCode: 0, outLines: 0, preview: [], transfer: verified };
+    }
+    return { kind, commands: [], ok: true, exitCode: 0, outLines: 0, preview: [], running: true, transfer };
+  }
   if (partialText !== undefined) {
     const lines = partialText.split("\n").filter(Boolean);
     const cmd = action === "exec_file" ? String(args?.path ?? "file") : String(args?.code ?? "");
@@ -686,9 +734,14 @@ function renderSpiderResultBody(
 ): Component {
   const t = { ...mkTheme(theme, context?.iconStyle, cardBackground(context)), modelName: context?.modelName };
   const expanded = options?.expanded === true;
+  const isPartial = (options as { isPartial?: boolean } | undefined)?.isPartial === true;
   const action = String(context?.args?.action ?? "");
   const sub = String(context?.args?.sub ?? context?.args?.command ?? "");
   const details = result?.details;
+  const copyTransfer = action === "exec" ? execCopyTransfer(context?.args) : undefined;
+  const copyState = copyTransfer
+    ? isPartial ? "partial" : context?.isError === true ? "failed" : "settled"
+    : undefined;
   // Pi passes {content, details} here, with isError on context, not result.
   // Thrown errors have bare details. Rich results may also set context.isError
   // (exec exit != 0, doctor issues, etc.) and must retain their action cards.
@@ -698,7 +751,8 @@ function renderSpiderResultBody(
   const rememberReceipt = action === "remember" || (action === "control" && context?.args?.command === "memory" && sub === "approve");
   const messageNote = action === "message" && details?.delivery !== "unavailable"
     && (details?.queued === true || ["child-accepted", "queued", "broker-accepted", "delivered", "accepted but not confirmed", "no reply yet, delivery unknown"].includes(details?.delivery));
-  if ((context?.isError === true && bareDetails) || (details?.error != null && !messageNote) || (rememberReceipt && !details?.status)) {
+  if ((context?.isError === true && (bareDetails || copyState === "failed"))
+    || (details?.error != null && !messageNote) || (rememberReceipt && !details?.status)) {
     const content = Array.isArray(result?.content)
       ? result.content.filter((block: any) => block?.type === "text" && typeof block.text === "string")
         .map((block: any) => block.text).join("\n").trim()
@@ -729,7 +783,6 @@ function renderSpiderResultBody(
     case "batch": {
       // A partial update carries text in `content` and no `details`. Detect that and render
       // the running state; otherwise render the finished result.
-      const isPartial = (options as { isPartial?: boolean } | undefined)?.isPartial === true;
       const partialText = isPartial
         ? (Array.isArray((result as any)?.content)
             ? (result as any).content.map((c: any) => String(c?.text ?? "")).join("")
@@ -744,16 +797,20 @@ function renderSpiderResultBody(
         ...(typeof entry.stderr === "string" ? { stderr: terminalOutput(entry.stderr) } : {}),
       } : entry;
       const cleanDetails = Array.isArray(restored.details) ? restored.details.map(cleanEntry) : cleanEntry(restored.details);
+      if (copyState === "settled" && copyTransfer && !verifiedCopyTransfer(copyTransfer, cleanDetails)) {
+        return textComponent(result, expanded, true);
+      }
       const d = toExecDetails(action, context?.args, cleanDetails, partialText === undefined ? undefined : terminalOutput(partialText));
       // Pi times the whole tool call, including remote transfer and collection.
       // A job notice instead times the payload using its remote receipt.
       // A handoff or uncertain outcome isn't a completed command duration.
-      if (!isPartial && action !== "batch" && !d.detached && !context?.args?.copy
+      if (!isPartial && action !== "batch" && !d.detached
+        && (!context?.args?.copy || d.transfer?.verified === true)
         && !["timeout", "unknown", "aborted"].includes(cleanDetails?.outcome)
-        && (typeof cleanDetails?.exitCode === "number" || isKnownFailureOutcome(cleanDetails?.outcome))) {
+        && (d.transfer?.verified === true || typeof cleanDetails?.exitCode === "number" || isKnownFailureOutcome(cleanDetails?.outcome))) {
         d.ms = context?.durationMs;
       }
-      if (expanded && !isPartial) d.expandedOutput = expandedExecTail(action, cleanDetails);
+      if (expanded && !isPartial && !d.transfer) d.expandedOutput = expandedExecTail(action, cleanDetails);
       const th = adaptTheme(t);
       return { render: (w: number) => renderExecResult(d, { theme: th, width: w, expanded }), invalidate() {} };
     }
@@ -843,14 +900,15 @@ function isExecAction(action: string): action is ExecKind {
 }
 
 function execCallCommands(action: ExecKind, args: any): string[] {
+  if (action === "exec" && execCopyTransfer(args)) return [];
   if (action === "exec_file") return [String(args?.path ?? "file")];
   if (action === "batch") return Array.isArray(args?.commands)
     ? args.commands.map((command: any) => String(command?.label ?? command?.code ?? command?.language ?? "cmd")) : [];
   return [String(args?.code ?? "")];
 }
 
-function separateExecResult(commands: readonly string[], rows: string[]): string[] {
-  return commands.some(command => command.trim()) ? ["", ...rows] : rows;
+function separateExecResult(commands: readonly string[], rows: string[], transfer = false): string[] {
+  return transfer || commands.some(command => command.trim()) ? ["", ...rows] : rows;
 }
 
 export function toolCardBarColor(name: unknown, args: unknown, result: unknown, partial: unknown): "dim" | "success" | "error" {
@@ -859,6 +917,11 @@ export function toolCardBarColor(name: unknown, args: unknown, result: unknown, 
   if (name !== "bash" && (name !== "spider" || !["exec", "exec_file", "batch", "run"].includes(String(action)))) return "dim";
   const details = field(result, "details");
   if (partial === true) return "dim";
+  const transfer = name === "spider" && action === "exec" ? execCopyTransfer(args) : undefined;
+  if (transfer) {
+    if (field(result, "isError") === true || field(details, "error") != null) return "error";
+    return verifiedCopyTransfer(transfer, details) ? "success" : "dim";
+  }
   if (name === "spider" && action === "run") {
     const listed = field(details, "runs");
     const single = field(details, "run");
@@ -895,7 +958,8 @@ const TITLE_BAR_COLOR = Symbol("spider-title-bar-color");
 /** The tool and command messages share the same render-time width boundary. */
 export function renderSpiderResult(result: any, options: any, theme: any, context: any): Component {
   if (context?.state && typeof context.state === "object") {
-    context.state[TITLE_BAR_COLOR] = toolCardBarColor("spider", context.args, result, options?.isPartial);
+    const resultForColor = context?.isError === true ? { ...(result ?? {}), isError: true } : result;
+    context.state[TITLE_BAR_COLOR] = toolCardBarColor("spider", context.args, resultForColor, options?.isPartial);
   }
   const runs: RunLike[] = context?.args?.action === "run"
     ? Array.isArray(result?.details?.runs) ? result.details.runs : result?.details?.run ? [result.details.run] : []
@@ -911,7 +975,7 @@ export function renderSpiderResult(result: any, options: any, theme: any, contex
     const action = String(context?.args?.action ?? "");
     const rows = body.render(width);
     const lines = isExecAction(action)
-      ? separateExecResult(execCallCommands(action, context.args), rows)
+      ? separateExecResult(execCallCommands(action, context.args), rows, execCopyTransfer(context?.args) !== undefined)
       : fitResultLines(rows, width, options?.expanded === true, CARD_TEXT_COLUMN);
     return restoreCardBackground(lines, theme, cardBackground(context));
   }, () => {
@@ -930,14 +994,18 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
   return cachedLines((w: number) => {
     const t = mkTheme(theme, context?.iconStyle);
     const action = String(args?.action ?? "");
+    const transfer = action === "exec" ? execCopyTransfer(args) : undefined;
+    const transferLabel = transfer?.direction === "to" ? "upload" : "download";
     const color = titleColor();
-    const label = context?.titleLabel ?? (action || "run");
+    const label = transfer ? transferLabel : context?.titleLabel ?? (action || "run");
     const { title: verb, pill } = renderCardTitle(theme, "spider", label, t.iconStyle, {
-      action: context?.titleTool ?? (action || "run"), color, background: cardBackground(context),
+      action: transfer ? transferLabel : context?.titleTool ?? (action || "run"), color, background: cardBackground(context),
     });
     const subjectLine = (subject: string) => " " + t.fg("toolTitle", pill ? subject : `· ${subject}`);
     let suffix = verb;
-    if (action === "run") {
+    if (transfer) {
+      suffix += subjectLine(`${transfer.direction === "to" ? "to" : "from"} ${terminalOutput(transfer.machine, false).replace(/[\t\r\n]+/g, " ")}`);
+    } else if (action === "run") {
       const mode = Array.isArray(args?.pipeline) ? "pipeline"
         : Array.isArray(args?.chain) ? "chain"
         : Array.isArray(args?.tasks) ? "parallel" : "single";
@@ -962,7 +1030,8 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
 
     // The call is visible before a result exists. Keep the commands here in both modes.
     const lines = isExecAction(action)
-      ? renderExecCall({ kind: action, commands: execCallCommands(action, args) }, { theme: adaptTheme(t), width: w, expanded: context?.expanded === true }, line)
+      ? renderExecCall({ kind: action, commands: execCallCommands(action, args), ...(transfer ? { transfer } : {}) },
+        { theme: adaptTheme(t), width: w, expanded: context?.expanded === true }, line)
       : [clip(line, w)];
     return restoreCardBackground(lines, theme, cardBackground(context));
   }, undefined, titleColor);

@@ -23,11 +23,12 @@ function metadata(value: unknown): Metadata {
   return item as Metadata;
 }
 
-async function localSource(path: string): Promise<{ bytes: Buffer; mode: number }> {
+async function localSource(path: string, onSize: (bytes: number) => void): Promise<{ bytes: Buffer; mode: number }> {
   const file = await open(path, fileFlags.O_RDONLY | (fileFlags.O_NOFOLLOW ?? 0));
   try {
     const info = await file.stat();
     if (!info.isFile() || info.size > MAX_BYTES) throw new HerdrError('copy-source-invalid', 'The source must be a regular file no larger than 64 MiB');
+    onSize(info.size);
     const bytes = Buffer.alloc(info.size); let offset = 0;
     while (offset < bytes.length) {
       const read = await file.read(bytes, offset, bytes.length - offset, offset);
@@ -69,11 +70,15 @@ export function withRemoteCopy(remote: RemoteExecutionPort, hc: HcClient, config
       await run(`require('node:fs').mkdirSync(${literal(stage)}, { mode: 0o700 });`, request.signal);
       staged = true;
       if (request.direction === 'to') {
-        const source = await localSource(request.local), sha256 = digest(source.bytes), parts = Math.ceil(source.bytes.length / CHUNK_BYTES);
+        const source = await localSource(request.local, totalBytes => request.onProgress?.({ transferredBytes: 0, totalBytes }));
+        const sha256 = digest(source.bytes), parts = Math.ceil(source.bytes.length / CHUNK_BYTES);
+        let transferred = 0;
         for (let i = 0; i < parts; i++) {
           cancelled(request.signal);
           const bytes = source.bytes.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES);
           await transport('chunk upload', () => hc.fileWrite(selected.on, posix.join(stage, `chunk-${i}`), Buffer.from(bytes.toString('base64'))));
+          transferred += bytes.length;
+          request.onProgress?.({ transferredBytes: transferred, totalBytes: source.bytes.length });
         }
         cancelled(request.signal);
         const script = `const fs=require('node:fs'),crypto=require('node:crypto'),path=require('node:path');const stage=${literal(stage)},dest=${literal(request.remote)},parts=${parts},size=${source.bytes.length},mode=${source.mode},want=${literal(sha256)};let fd,created=false;try{fd=fs.openSync(dest,'wx',mode);created=true;const hash=crypto.createHash('sha256');let total=0;for(let i=0;i<parts;i++){const text=fs.readFileSync(path.join(stage,'chunk-'+i),'utf8'),b=Buffer.from(text,'base64');if(b.toString('base64')!==text)throw Error('Invalid copy chunk');fs.writeFileSync(fd,b);hash.update(b);total+=b.length}if(total!==size||hash.digest('hex')!==want)throw Error('Copy digest mismatch');fs.fchmodSync(fd,mode);fs.closeSync(fd);fd=undefined;console.log(JSON.stringify({bytes:size,mode,sha256:want,parts}));}catch(e){if(fd!==undefined)fs.closeSync(fd);if(created)fs.unlinkSync(dest);throw e}`;
@@ -82,6 +87,7 @@ export function withRemoteCopy(remote: RemoteExecutionPort, hc: HcClient, config
       }
       const script = `const fs=require('node:fs'),crypto=require('node:crypto'),path=require('node:path');const stage=${literal(stage)},source=${literal(request.remote)};const privateLaunchPath=${isPrivateLaunchPath.toString()};if(privateLaunchPath(fs.realpathSync(source)))throw Error('Private launch records never leave their machine');const stat=fs.statSync(source);if(!stat.isFile()||stat.size>${MAX_BYTES})throw Error('Source must be a regular file no larger than 64 MiB');const data=fs.readFileSync(source);if(data.length>${MAX_BYTES})throw Error('Source is too large');const parts=Math.ceil(data.length/${CHUNK_BYTES});for(let i=0;i<parts;i++)fs.writeFileSync(path.join(stage,'chunk-'+i),data.subarray(i*${CHUNK_BYTES},(i+1)*${CHUNK_BYTES}).toString('base64'),{mode:0o600});console.log(JSON.stringify({bytes:data.length,mode:stat.mode&0o7777,sha256:crypto.createHash('sha256').update(data).digest('hex'),parts}));`;
       const info = metadata(JSON.parse(await run(script, request.signal)));
+      request.onProgress?.({ transferredBytes: 0, totalBytes: info.bytes });
       const file = await open(request.local, 'wx', 0o600); let complete = false;
       try {
         const hash = createHash('sha256'); let total = 0;
@@ -91,6 +97,7 @@ export function withRemoteCopy(remote: RemoteExecutionPort, hc: HcClient, config
           const bytes = Buffer.from(text, 'base64');
           if (bytes.toString('base64') !== text || bytes.length > CHUNK_BYTES || total + bytes.length > info.bytes) throw new HerdrError('copy-chunk-invalid', 'Remote copy chunk is invalid');
           await file.writeFile(bytes); hash.update(bytes); total += bytes.length;
+          request.onProgress?.({ transferredBytes: total, totalBytes: info.bytes });
         }
         if (total !== info.bytes || hash.digest('hex') !== info.sha256) throw new HerdrError('copy-digest-mismatch', 'File copy digest does not match');
         await file.chmod(info.mode); complete = true;

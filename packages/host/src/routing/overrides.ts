@@ -1,5 +1,5 @@
-import { Type } from "typebox";
-import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, formatReadLineRange, type EditToolDetails, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type, type TSchema } from "typebox";
+import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefinition, formatReadLineRange, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 import { HERDR_NOTICES } from "@spider/herdr/notices";
 import { existsSync, readFileSync } from "node:fs";
@@ -30,7 +30,7 @@ export function countPatchLines(patch: string): { added: number; removed: number
 }
 
 function errorResult(message: string) {
-  return { content: [{ type: "text", text: message }], details: {}, isError: true };
+  return { content: [{ type: "text" as const, text: message }], details: {}, isError: true };
 }
 
 export interface OverrideDeps {
@@ -54,19 +54,22 @@ async function remoteFile(deps: OverrideDeps, on: unknown, request: RemoteFileRe
 
 // In particular, Pi's native edit call renderer opens the file to preview a diff.
 // A local renderer must never receive a remote path, even for a blocked tool call.
-function fileCallRenderer(tool: ToolDefinition<any>): NonNullable<ToolDefinition<any>["renderCall"]> {
+type FileRenderArgs = { path?: unknown; on?: unknown; offset?: unknown; limit?: unknown };
+function fileCallRenderer<P extends TSchema, D, S>(tool: ToolDefinition<P, D, S>): NonNullable<ToolDefinition<P, D, S>["renderCall"]> {
   return (args, theme, ctx) => {
-    if (!hasRemoteFileTarget(args?.on)) {
-      if (ctx.state.remoteFileCall) {
-        delete ctx.state.remoteFileCall;
+    const { on, path, offset, limit } = (args ?? {}) as FileRenderArgs;
+    const state = ctx.state as Record<string, unknown>;
+    if (!hasRemoteFileTarget(on)) {
+      if (state.remoteFileCall) {
+        delete state.remoteFileCall;
         return tool.renderCall!(args, theme, { ...ctx, lastComponent: undefined });
       }
       return tool.renderCall!(args, theme, ctx);
     }
-    ctx.state.remoteFileCall = true;
-    delete ctx.state.callComponent; // Drop any local edit header created while arguments were streaming.
-    const range = tool.name === "read" ? formatReadLineRange(args.offset, args.limit) : "";
-    const text = theme.fg("toolTitle", theme.bold(tool.name)) + " " + theme.fg("accent", fileTargetLabel(args.on, args.path)) + theme.fg("warning", range);
+    state.remoteFileCall = true;
+    delete state.callComponent; // Drop any local edit header created while arguments were streaming.
+    const range = tool.name === "read" ? formatReadLineRange(offset, limit) : "";
+    const text = theme.fg("toolTitle", theme.bold(tool.name)) + " " + theme.fg("accent", fileTargetLabel(on, path)) + theme.fg("warning", range);
     if (tool.name !== "edit") return new Text(text, 0, 0);
     const bg = ctx.isPartial ? "toolPendingBg" : ctx.isError ? "toolErrorBg" : "toolSuccessBg";
     const box = new Box(ctx.outputPad, 0, line => theme.bg(bg, line));
@@ -114,8 +117,8 @@ export function registerEditWriteOverrides(pi: { registerTool: Function }, deps:
   const writeDelegate = deps.makeWriteDelegate ?? ((cwd: string) => createWriteToolDefinition(cwd));
   const edit = createEditToolDefinition(process.cwd());
   const write = createWriteToolDefinition(process.cwd());
-  const renderEditResult: NonNullable<ToolDefinition<any, EditToolDetails>["renderResult"]> = (result, options, theme, ctx) => {
-    if (!hasRemoteFileTarget(ctx.args?.on) || ctx.isError || result.details?.diff) return edit.renderResult!(result, options, theme, ctx);
+  const renderEditResult: NonNullable<typeof edit.renderResult> = (result, options, theme, ctx) => {
+    if (!hasRemoteFileTarget((ctx.args as FileRenderArgs | undefined)?.on) || ctx.isError || result.details?.diff) return edit.renderResult!(result, options, theme, ctx);
     return new Text(result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"), ctx.outputPad, 0);
   };
   pi.registerTool({

@@ -102,7 +102,8 @@ function fixture(child: boolean, enabled: boolean, hasRun = true) {
   const emit = async (name: string, event: unknown) => {
     for (const handler of f.hooks.get(name) ?? []) {
       const result = await handler(event, f.ctx);
-      if (name === 'tool_call' && result && typeof result === 'object' && 'block' in result) return result;
+      if (name === 'tool_call' && result && typeof result === 'object' && 'block' in result && result.block === true &&
+          'reason' in result && typeof result.reason === 'string') return { reason: result.reason };
     }
   };
   shutdown = () => emit('session_shutdown', { reason: 'reload' });
@@ -112,7 +113,7 @@ function fixture(child: boolean, enabled: boolean, hasRun = true) {
   const invoke = async (name: 'read' | 'write' | 'edit', params: object) => {
     const input = { path, ...params };
     const block = await emit('tool_call', { toolName: name, toolCallId: 'fixture-call', input });
-    if (block) return { content: [{ type: 'text', text: (block as { reason: string }).reason }], details: undefined, isError: true };
+    if (block) return { content: [{ type: 'text', text: block.reason }], details: undefined, isError: true };
     const tool = (f.pi as unknown as { getAllTools(): ToolDefinition[] }).getAllTools().findLast(tool => tool.name === name);
     if (!tool) throw new Error(`Pi did not receive the ${name} override`);
     return await tool.execute('fixture-call', input, undefined, undefined, f.ctx as never);

@@ -15,5 +15,5 @@ export const KNOWN_RUN_EVENT_TYPES: readonly string[] = [
   "completion_delivered", "spider_usage_reported", "rpc_wait_resumed", "child_supervisor", "child_transcript", "chain_steps",
 ];
 
-export interface PipelineStage { agent: string; role?: string; phase?: string; task?: string; as?: string; model?: string; thinking?: string; skill?: string; context?: "fresh" | "fork"; count?: number; wakeOn?: "done" | "accepted"; }
+export interface PipelineStage { agent: string; name?: string; role?: string; phase?: string; task?: string; as?: string; model?: string; thinking?: string; skill?: string; context?: "fresh" | "fork"; count?: number; wakeOn?: "done" | "accepted"; }
 export interface RunPipelineArgs { pipeline: PipelineStage[]; handoff: "intercom" | "wait"; }

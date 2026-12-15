@@ -327,7 +327,7 @@ export const SPIDER_PARAMETERS = {
     pipeline: {
       type: "array", description: "PIPELINE-mode stages (advanced push-based auto-wake).",
       items: { type: "object", properties: {
-        agent: { type: "string" }, role: { type: "string" }, phase: { type: "string" },
+        agent: { type: "string" }, name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." }, role: { type: "string" }, phase: { type: "string" },
         task: { type: "string", description: "Template: {task}, {previous}, {handoff}, {outputs.<as>}." },
         as: { type: "string" }, model: { type: "string", description: "Per-stage model override for this pipeline stage." }, thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "Per-stage reasoning/thinking level for this pipeline stage; overrides the resolved model suffix." },
         skill: { type: "string" }, context: { type: "string", enum: ["fresh", "fork"] },

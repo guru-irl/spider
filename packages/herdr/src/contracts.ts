@@ -160,6 +160,7 @@ export interface RemoteCopyRequest {
 	local: string;
 	remote: string;
 	signal?: AbortSignal;
+	onProgress?: (progress: { transferredBytes: number; totalBytes: number }) => void;
 }
 export interface RemoteCopyResult {
 	direction: 'to' | 'from';

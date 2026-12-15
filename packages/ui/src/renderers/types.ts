@@ -124,8 +124,23 @@ export type ExecKind = "exec" | "exec_file" | "batch";
  *  Optional so existing/hand-built fixtures that predate this field keep
  *  working (the renderer derives a conservative fallback when absent). */
 export type ExecOutcome = "exited" | "signal" | "spawn-error" | "aborted" | "timeout" | "unknown";
+export interface ExecTransferDetails {
+  direction: "to" | "from";
+  machine: string;
+  source: string;
+  destination: string;
+  sourceName: string;
+  progress?: { transferredBytes: number; totalBytes: number };
+  /** Set only after the copy function returns a verified result. */
+  verified?: boolean;
+  bytes?: number;
+  mode?: number;
+  sha256?: string;
+  note?: string;
+}
 export interface ExecDetails {
   kind: ExecKind; commands: string[]; ok: boolean;
+  transfer?: ExecTransferDetails;
   /** `null` means the exit code genuinely is not known yet, OR a KNOWN outcome
    *  (a signal death or spawn error — see `outcome`/`signal`) that legitimately
    *  never had a numeric one to report. Never rendered as `0` either way. The

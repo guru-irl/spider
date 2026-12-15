@@ -51,6 +51,64 @@ const mk = (ctx: ExecCtx) => new PolyglotExecutor({
  *  a chatty command emits hundreds of chunks a second and repainting on each one costs
  *  more than the output is worth. */
 const PARTIAL_THROTTLE_MS = 100;
+const COPY_PROGRESS_PREFIX = "spider-copy-progress:";
+
+export interface CopyProgress {
+  transferredBytes: number;
+  totalBytes: number;
+}
+
+function validCopyProgress(progress: CopyProgress): boolean {
+  return Number.isSafeInteger(progress.transferredBytes) && Number.isSafeInteger(progress.totalBytes)
+    && progress.transferredBytes >= 0 && progress.totalBytes >= 0
+    && progress.transferredBytes <= progress.totalBytes;
+}
+
+export function formatCopyProgressUpdate(progress: CopyProgress): string {
+  return `${COPY_PROGRESS_PREFIX}${progress.transferredBytes}/${progress.totalBytes}`;
+}
+
+/** Parse only progress snapshots owned by the local copy action. Ordinary exec output never
+ *  crosses this reserved shape, and invalid counts are ignored instead of inventing progress. */
+export function parseCopyProgressUpdate(text: string): CopyProgress | undefined {
+  const match = new RegExp(`^${COPY_PROGRESS_PREFIX}(\\d+)/(\\d+)$`, "u").exec(text);
+  if (!match) return undefined;
+  const progress = { transferredBytes: Number(match[1]), totalBytes: Number(match[2]) };
+  return validCopyProgress(progress) ? progress : undefined;
+}
+
+/** A per-copy, best-effort Pi progress updater. The transport reports every acknowledged
+ *  byte boundary; this local boundary alone throttles intermediate UI snapshots. Terminal
+ *  snapshots are immediate because equal counts mean verification is about to begin. */
+export function makeCopyProgressStreamer(ctx: ExecCtx): (((progress: CopyProgress) => void) & { flush: () => void }) | undefined {
+  if (typeof ctx.onPartial !== "function") return undefined;
+  let lastAt: number | undefined;
+  let last: string | undefined;
+  let pending: CopyProgress | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const clear = () => { if (timer) { clearTimeout(timer); timer = undefined; } };
+  const emit = (progress: CopyProgress) => {
+    pending = undefined;
+    lastAt = Date.now();
+    const snapshot = formatCopyProgressUpdate(progress);
+    if (snapshot === last) return;
+    last = snapshot;
+    try { ctx.onPartial!(snapshot); } catch { /* UI-only updates never fail the copy. */ }
+  };
+  const streamer = ((progress: CopyProgress) => {
+    if (!validCopyProgress(progress)) return;
+    pending = { ...progress };
+    const now = Date.now();
+    if (progress.transferredBytes === progress.totalBytes || lastAt === undefined || now - lastAt >= PARTIAL_THROTTLE_MS) {
+      clear();
+      emit(progress);
+      return;
+    }
+    timer ??= setTimeout(() => { timer = undefined; const next = pending; if (next) emit(next); }, PARTIAL_THROTTLE_MS - (now - lastAt));
+  }) as ((progress: CopyProgress) => void) & { flush: () => void };
+  streamer.flush = () => { clear(); if (pending) emit(pending); };
+  return streamer;
+}
 
 /** I2 (background-fix-review): the emitted partial preview was already capped
  *  (capExecOutput), but the RETAINED accumulator behind it must be bounded too —
@@ -281,8 +339,17 @@ export async function runExec(args: any, ctx: ExecCtx): Promise<{ text: string; 
     const copy = args.copy;
     if (!copy || typeof copy !== 'object' || !['to', 'from'].includes(copy.direction) || typeof copy.local !== 'string' || typeof copy.remote !== 'string' || !isAbsolute(copy.local) || !posix.isAbsolute(copy.remote) || copy.local.includes('\0') || copy.remote.includes('\0')) throw new Error('File copy requires direction to or from and absolute local and remote paths');
     if (args.code !== undefined || args.language !== undefined || args.background !== undefined || args.timeout !== undefined) throw new Error('File copy cannot be combined with code, language, background, or timeout');
-    const result = await ctx.remote.copy({ ...copy, on: args.on, owner: ctx.owner, signal: ctx.signal });
-    return { text: `Copied to ${result.destination}${result.note ? `\n${result.note}` : ''}`, details: result, isError: false };
+    const onProgress = makeCopyProgressStreamer(ctx);
+    try {
+      const result = await ctx.remote.copy({
+        direction: copy.direction, local: copy.local, remote: copy.remote,
+        on: args.on, owner: ctx.owner, signal: ctx.signal,
+        ...(onProgress ? { onProgress } : {}),
+      });
+      return { text: `Copied to ${result.destination}${result.note ? `\n${result.note}` : ''}`, details: result, isError: false };
+    } finally {
+      onProgress?.flush();
+    }
   }
   const onData = makeStreamer(ctx);
   let res: ExecResult;

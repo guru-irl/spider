@@ -114,7 +114,7 @@ export { renderDocked, type DockedFacts, type DockedUsage } from "./components/d
 
 // ---- Phase 8: per-action renderers ----
 export type {
-  RenderCtx, ExecKind, ExecDetails, IndexDetails, MemoryRecordView, MemoryCardDetails,
+  RenderCtx, ExecKind, ExecDetails, ExecTransferDetails, IndexDetails, MemoryRecordView, MemoryCardDetails,
   TodoItemView, TodoChecklistDetails, RunView, RunResultDetails, MessageDetails,
 } from "./renderers/types";
 export { card, kv, statusIcon, sectionRule, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft } from "./renderers/types";

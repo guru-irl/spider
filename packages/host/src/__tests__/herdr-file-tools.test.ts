@@ -21,7 +21,7 @@ vi.mock('../../../herdr/src/client/argv-client.js', () => ({ createArgvClient: (
 // Emulate fixed ACL checker replies on any CI host. The remote program still
 // opens, edits, publishes and checks real files in the isolated fixture.
 const fakeAclCheck = (
-  state: 'none' | 'existing' | 'inherited' | 'unavailable' | 'missing',
+  state: 'none' | 'existing' | 'inherited' | 'parent-default' | 'unavailable' | 'missing',
   platform = process.platform,
   python: 'missing' | 'available' | 'error' | 'timeout' | 'warning' = 'missing',
   fsType = 0xef53,
@@ -38,17 +38,21 @@ child.spawnSync = (file, args) => {
   if (file === '/usr/bin/python3') {
     const python = ${JSON.stringify(python)};
     if (python === 'missing') return { status: null, error: { code: 'ENOENT' } };
-    if (args.length !== 6 || args.slice(0, 4).join(' ') !== '-I -S -B -c' ||
+    if (![6, 7].includes(args.length) || args.slice(0, 4).join(' ') !== '-I -S -B -c' ||
         !path.startsWith('./') || args[4].includes(path)) throw new Error('Invalid Python invocation');
     const stat = fixtureFs.lstatSync(path);
-    if (!stat.isFile() || tmp && stat.size !== 0) throw new Error('Probe must check the empty staged file');
+    const parentDefault = args[5] === 'system.posix_acl_default' && stat.isDirectory();
+    if (!parentDefault && (!stat.isFile() || tmp && stat.size !== 0)) throw new Error('Probe must check the empty staged file');
     if (python === 'timeout') return { status: null, signal: 'SIGKILL', error: { code: 'ETIMEDOUT' }, stdout: '', stderr: '' };
-    return { status: acl || python === 'error' ? 1 : 0, stdout: '', stderr: python === 'warning' ? 'unexpected diagnostic' : '' };
+    return { status: acl || parentDefault && mode === 'parent-default' || python === 'error' ? 1 : 0,
+      stdout: '', stderr: python === 'warning' ? 'unexpected diagnostic' : '' };
   }
   if (file === '/usr/bin/getfacl') {
     if (mode === 'missing') return { status: null, error: { code: 'ENOENT' } };
     if (path === '-') return { status: 0, stdout: '', stderr: '' }; // Bare '-' selects stdin.
-    return { status: mode === 'unavailable' ? 1 : 0, stdout: acl ? 'user:123:r--\\n' : '', stderr: '' };
+    const parentDefault = args[0].includes('d') && fixtureFs.lstatSync(path).isDirectory();
+    const stdout = parentDefault && mode === 'parent-default' ? 'default:user::rwx\\ndefault:group::---\\ndefault:other::---\\n' : acl ? 'user:123:r--\\n' : '';
+    return { status: mode === 'unavailable' ? 1 : 0, stdout, stderr: '' };
   }
   if (file === '/bin/ls') return { status: mode === 'unavailable' ? 1 : 0,
     stdout: acl ? '-rw-r-----@ 1 1 1 4 Dec 15 00:00 sample\\n 0: user:fixture allow read\\n' : '-rw-r----- 1 1 1 4 Dec 15 00:00 sample\\n', stderr: '' };
@@ -438,6 +442,17 @@ it.each(['write', 'edit'] as const)('can %s on Linux with Python and no getfacl'
   expect(result.isError, text(result)).not.toBe(true);
   expect(readFileSync(path, 'utf8')).toBe('replacement');
   expect(statSync(path).mode & 0o777).toBe(0o640);
+});
+
+it.each(['available', 'missing'] as const)('refuses new Linux files under a default ACL (Python %s)', async python => {
+  // A base-only default ACL can restrict normal creation without leaving an
+  // extended access ACL on the 0600 staged inode.
+  const f = fixture('parent-default', 'linux', python);
+  const result = await f.invoke(alias, { op: 'write', path: f.path, content: 'not published' });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(/access control/i);
+  expect(result.details.outcome).toBeUndefined();
+  expect(readdirSync(f.root)).toEqual([]);
 });
 
 it('uses getfacl on Linux when Python is missing', async () => {

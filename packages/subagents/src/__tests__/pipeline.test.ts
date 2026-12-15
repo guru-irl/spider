@@ -56,10 +56,16 @@ describe("PipelineCoordinator", () => {
     bus.emit({ runId: first.firstRunId, sessionId: "named-pipeline", ts: Date.now(), type: "status", payload: { status: "done" } });
 
     const rows = store.listForSession("named-pipeline");
+    expect(rows).toHaveLength(2);
+    const worker = rows.find((row) => row.id === first.firstRunId);
+    const reviewer = rows.find((row) => row.parent_run_id === first.firstRunId);
     expect(rows.map(row => row.task?.startsWith("Work inline, no subagents."))).toEqual([true, true]);
-    expect(rows.map(row => row.name)).toEqual(["implementation", "verification"]);
-    expect(rows.map(row => row.role)).toEqual(["implementer", null]);
-    expect(rows.map(row => row.phase)).toEqual(["build", "review"]);
+    expect(worker?.name).toBe("implementation");
+    expect(reviewer?.name).toBe("verification");
+    expect(worker?.role).toBe("implementer");
+    expect(reviewer?.role).toBeNull();
+    expect(worker?.phase).toBe("build");
+    expect(reviewer?.phase).toBe("review");
   });
 
   it("advances through fresh task handoffs without creating an unreachable child mailbox", async () => {

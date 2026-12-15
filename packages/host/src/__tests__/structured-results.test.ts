@@ -1,7 +1,7 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { ContentStore } from "@spider/context";
 import * as context from "@spider/context";
@@ -11,12 +11,14 @@ import { Value } from "typebox/value";
 import spiderExtension, { buildActionCtx } from "../extension";
 import { controlConfig } from "../control";
 import { applyConfigEdit } from "../control/config-cmd";
+import { testScratchPath } from "./testutil.js";
 
-const root = join(process.cwd(), ".spider", "scratch", `structured-results-${process.pid}`);
+let root: string;
 const dbs: Db[] = [];
 const hosts: Array<{ hooks: Map<string, Function[]> }> = [];
 beforeEach(() => {
-  mkdirSync(root, { recursive: true }); execFileSync("git", ["init", "-q", root]);
+  root = mkdtempSync(testScratchPath("structured-results-"));
+  execFileSync("git", ["init", "-q", root]);
   setGlobalDbPathForTests(join(root, "global.db")); vi.stubEnv("PI_SUBAGENT_CHILD", "1");
 });
 afterEach(async () => {
@@ -49,7 +51,7 @@ function check(pi: ReturnType<typeof host>, name: string, result: any) {
 
 it("is off by default, registers no adapters, and leaves the spider declaration unchanged", () => {
   const off = host(); const explicit = host(false);
-  expect([...off.tools.keys()].sort()).toEqual(["edit", "intercom", "spider", "write"]);
+  expect([...off.tools.keys()].sort()).toEqual(["edit", "intercom", "read", "spider", "write"]);
   expect([...explicit.tools.keys()]).toEqual([...off.tools.keys()]);
   expect(explicit.tools.get("spider").description).toBe(off.tools.get("spider").description);
   expect(off.tools.get("spider").outputSchema).toBeUndefined();

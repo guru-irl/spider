@@ -1,10 +1,11 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sessionIdFromCtx } from "@spider/subagents";
-import { recordIntent, recordResult, correlateResult, isExempt } from "./tracking";
+import { recordIntent, recordResult, correlateResult, isExempt, REMOTE_ACTIVITY_WARNING } from "./tracking";
 import { guardForegroundSleep } from "./sleep-guard";
 import { processToolContent, sanitizeIntentPayload, scrubToolData } from "./safety";
 import { autoIndexOutput } from "./autoindex";
-import { registerEditWriteOverrides, registerReadOverride, type OverrideDeps } from "./overrides";
+import { registerEditWriteOverrides, registerReadOverride, type FileRenderTracking, type OverrideDeps } from "./overrides";
+import { hasRemoteFileTarget, isFileTool } from "../herdr/file-tools.js";
 import { packExecMessage } from "../exec-session-storage";
 
 export interface RoutingConfig {
@@ -34,8 +35,12 @@ function textOf(content: unknown): string {
 }
 
 export function registerRouting(pi: ExtensionAPI, deps: RoutingDeps): void {
-  registerReadOverride(pi, deps);
-  registerEditWriteOverrides(pi, deps);
+  // Only keep the latest assistant message's remote display arguments. Pi
+  // notifies extensions of the final message before completing streamed rows.
+  const finalized = new Map<string, { on: unknown; path: unknown; offset: unknown; limit: unknown }>();
+  const rendering: FileRenderTracking = { finalRemoteArgs: id => finalized.get(id), pendingEdits: new Map() };
+  registerReadOverride(pi, deps, rendering);
+  registerEditWriteOverrides(pi, deps, rendering);
 
   const routeToolCall = (event: any, ctx: ExtensionContext) => {
     if (deps.admitted?.() === false) return { block: true, reason: "Session ownership is not available; run /spider roam doctor." };
@@ -50,7 +55,21 @@ export function registerRouting(pi: ExtensionAPI, deps: RoutingDeps): void {
   };
   pi.on("tool_call", routeToolCall);
 
+  pi.on("message_start", event => {
+    if (event.message.role !== "assistant") return;
+    finalized.clear();
+    rendering.pendingEdits.clear();
+  });
+  pi.on("tool_execution_end", event => { rendering.pendingEdits.delete(event.toolCallId); });
   pi.on("message_end", (event) => {
+    if (event.message.role === "assistant") {
+      finalized.clear();
+      for (const call of event.message.content) {
+        if (call.type !== "toolCall" || !isFileTool(call.name) || !hasRemoteFileTarget(call.arguments?.on)) continue;
+        const { on, path, offset, limit } = call.arguments;
+        finalized.set(call.id, { on, path, offset, limit });
+      }
+    }
     if (deps.admitted?.() === false) return undefined;
     const message = packExecMessage(event.message);
     return message ? { message } : undefined;
@@ -60,31 +79,47 @@ export function registerRouting(pi: ExtensionAPI, deps: RoutingDeps): void {
     if (deps.admitted?.() === false) return;
     const tool = event?.toolName;
     if (!tool) return;
+    const confirmedRemoteChange = !event.isError && OVERRIDDEN.has(tool) && hasRemoteFileTarget(event.input?.on);
+    let accountingFailed = false;
+    const account = (write: () => boolean | void) => {
+      try {
+        if (write() === false && confirmedRemoteChange) accountingFailed = true;
+      } catch (error) {
+        if (!confirmedRemoteChange) throw error;
+        accountingFailed = true;
+      }
+    };
+    let config: RoutingConfig | undefined;
+    account(() => { config = deps.config; });
+    // Even if local configuration is unavailable, scrub the remote reply.
+    const safety = config ?? DEFAULT_ROUTING_CONFIG;
     const text = textOf(event.content);
-    const safe = processToolContent(text, isExempt(tool) ? { ...deps.config, injectionScan: false } : deps.config);
-    const details = scrubToolData(event.details, deps.config.secretScrub);
-    const structured = scrubToolData(event.structuredContent, deps.config.secretScrub);
+    const safe = processToolContent(text, isExempt(tool) ? { ...safety, injectionScan: false } : safety);
+    const details = scrubToolData(event.details, safety.secretScrub);
+    const structured = scrubToolData(event.structuredContent, safety.secretScrub);
     if (isExempt(tool)) {
       if (safe.changed || details.changed || structured.changed) return { content: [{ type: "text", text: safe.content }], details: details.value, structuredContent: structured.value };
       return;
     }
     // Auto-index the SCRUBBED content (never the raw output) so secrets never enter
     // the recall corpus (content/content_fts/embeddings).
-    if (safe.content.length >= deps.config.autoIndexThreshold) {
-      autoIndexOutput(deps.db, safe.content, `tool:${tool}`, {
-        threshold: deps.config.autoIndexThreshold,
-        indexLargeOutput: deps.indexLargeOutput,
+    if (config && safe.content && safe.content.length >= config.autoIndexThreshold) {
+      const threshold = config.autoIndexThreshold;
+      account(() => autoIndexOutput(deps.db, safe.content, `tool:${tool}`, { threshold, indexLargeOutput: deps.indexLargeOutput }));
+    }
+    if (config?.tracking) {
+      account(() => {
+        const activity = { sessionId: deps.getSessionId(), tool, flagged: safe.flagged,
+          toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId };
+        if (OVERRIDDEN.has(tool)) correlateResult(deps.db, activity);
+        else recordResult(deps.db, activity);
       });
     }
-    if (deps.config.tracking) {
-      const activity = { sessionId: deps.getSessionId(), tool, flagged: safe.flagged,
-        toolCallId: event.toolCallId, parentToolCallId: event.parentToolCallId };
-      if (OVERRIDDEN.has(tool)) correlateResult(deps.db, activity);
-      else recordResult(deps.db, activity);
-    }
-    if (safe.changed || details.changed || structured.changed) return {
-      content: safe.changed ? [{ type: "text", text: safe.content }] : event.content,
-      details: details.value, structuredContent: structured.value,
+    accountingFailed &&= event.details?.activityAccountingFailed !== true;
+    const content = safe.changed ? [{ type: "text", text: safe.content }] : event.content;
+    if (safe.changed || details.changed || structured.changed || accountingFailed) return {
+      content: accountingFailed ? [...content, { type: "text", text: `\n${REMOTE_ACTIVITY_WARNING}` }] : content,
+      details: accountingFailed ? { ...details.value, activityAccountingFailed: true } : details.value, structuredContent: structured.value,
     };
     return;
   });

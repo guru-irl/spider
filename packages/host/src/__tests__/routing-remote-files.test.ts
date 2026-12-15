@@ -30,11 +30,12 @@ function register(f: ReturnType<typeof fixture>, extra: Record<string, unknown> 
   // If an override is absent, Pi retains its built-in definition.
   type FixtureTool = ReturnType<typeof createReadToolDefinition>;
   const tools = new Map<string, FixtureTool>([['read', createReadToolDefinition(f.cwd)]]);
-  const pi = { on() {}, registerTool(tool: FixtureTool) { tools.set(tool.name, tool); } };
+  const handlers = new Map<string, (event: any) => any>();
+  const pi = { on(name: string, handler: (event: any) => any) { handlers.set(name, handler); }, registerTool(tool: FixtureTool) { tools.set(tool.name, tool); } };
   registerRouting(pi as unknown as ExtensionAPI, { ...f.deps, ...extra });
   const invoke = (name: string, params: object, signal?: AbortSignal) =>
     tools.get(name)!.execute(`call-${name}`, { path: f.path, ...params }, signal, undefined, { cwd: f.cwd } as never);
-  return { tools, invoke };
+  return { tools, invoke, handlers };
 }
 
 function text(result: Pick<AgentToolResult<unknown>, 'content'>) {
@@ -50,18 +51,83 @@ it('does not read the local twin for remote accounting or for a remote edit prev
   });
   const localRead = vi.spyOn(fs, 'readFileSync');
   const localAccess = vi.spyOn(fsPromises, 'access');
+  const localAsyncRead = vi.spyOn(fsPromises, 'readFile');
   syncBuiltinESMExports();
   const args = { on: target, path: f.path, description, edits };
   const renderer = tools.get('edit')?.renderCall ?? createEditToolDefinition(f.cwd).renderCall!;
   const theme = { fg: (_color: string, s: string) => s, bg: (_color: string, s: string) => s, bold: (s: string) => s };
-  const rendered = renderer(args, theme as never, { cwd: f.cwd, argsComplete: true, state: {}, invalidate() {}, outputPad: 1 } as never);
+  const ctx = { cwd: f.cwd, argsComplete: false, state: {}, invalidate() {}, outputPad: 1 };
+  // The model may stream the target last, after the path and edit blocks.
+  const pending = renderer({ path: f.path, edits } as never, theme as never, ctx as never);
+  const rendered = renderer(args, theme as never, { ...ctx, argsComplete: true, lastComponent: pending } as never);
   const result = await invoke('write', { on: target, description, content: 'new' });
   expect(rendered.render(120).join('\n')).toContain(target);
   expect(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
+  expect(localAsyncRead.mock.calls.some(([path]) => path === f.path)).toBe(false);
   expect(localRead.mock.calls.some(([path]) => path === f.path)).toBe(false);
   expect(result.details).toMatchObject({ on: target });
   expect(readFileSync(f.path, 'utf8')).toBe('local\nkeep');
   expect(listEvents(f.db, { phase: 'after' })[0]).toMatchObject({ tool: 'write', description, added: 1, removed: 7, payload: { on: target } });
+});
+
+
+it('does not preview a local edit when the final remote target was absent in the last stream update', () => {
+  const f = fixture();
+  const { tools, handlers } = register(f);
+  const localAccess = vi.spyOn(fsPromises, 'access');
+  syncBuiltinESMExports();
+  const args = { path: f.path, edits };
+  const renderer = tools.get('edit')!.renderCall!;
+  const theme = { fg: (_color: string, value: string) => value, bg: (_color: string, value: string) => value, bold: (value: string) => value };
+  const ctx = { cwd: f.cwd, toolCallId: 'call-edit', argsComplete: false, state: {}, invalidate() {}, outputPad: 1 };
+  const pending = renderer(args as never, theme as never, ctx as never);
+  // Pi sends the final assistant message to extensions, then marks the
+  // pending row complete without replacing its last streamed arguments.
+  handlers.get('message_end')!({ message: { role: 'assistant', content: [
+    { type: 'toolCall', id: ctx.toolCallId, name: 'edit', arguments: { ...args, on: target } },
+  ] } });
+  const complete = { ...ctx, argsComplete: true, lastComponent: pending };
+  const rendered = renderer(args as never, theme as never, complete as never);
+  expect.soft(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
+  expect(rendered.render(120).join('\n')).toContain(target);
+  handlers.get('message_end')!({ message: { role: 'assistant', content: [] } });
+  expect(renderer(args as never, theme as never, complete as never).render(120).join('\n')).toContain(target);
+  expect(localAccess.mock.calls.some(([path]) => path === f.path)).toBe(false);
+});
+
+
+it.each(['local', 'remote'])('defers the edit preview until execution confirms the %s target', async route => {
+  const f = fixture();
+  const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Confirmed remote success' }], details: { on: target } }));
+  const { tools, invoke } = register(f, { runRemoteFile });
+  const localAccess = vi.spyOn(fsPromises, 'access');
+  syncBuiltinESMExports();
+  const args = { path: f.path, edits };
+  const renderer = tools.get('edit')!.renderCall!;
+  const theme = { fg: (_color: string, value: string) => value, bg: (_color: string, value: string) => value, bold: (value: string) => value };
+  let component: ReturnType<typeof renderer> | undefined;
+  let settle!: () => void;
+  const preview = new Promise<void>(resolve => { settle = resolve; });
+  let previewStarted = false;
+  const render = () => {
+    const before = localAccess.mock.calls.length;
+    component = renderer(args as never, theme as never, { ...ctx, lastComponent: component } as never);
+    previewStarted ||= localAccess.mock.calls.slice(before).some(([path]) => path === f.path);
+  };
+  const ctx = { cwd: f.cwd, toolCallId: 'call-edit', argsComplete: true, isPartial: true, state: {}, outputPad: 1,
+    invalidate() { if (previewStarted) settle(); else render(); },
+  };
+  try {
+    render();
+    expect.soft(previewStarted).toBe(false);
+    const on = route === 'remote' ? target : undefined;
+    const result = await invoke('edit', { on, description, edits });
+    expect(result.isError).not.toBe(true);
+    expect(previewStarted).toBe(route === 'local');
+    expect(runRemoteFile).toHaveBeenCalledTimes(route === 'remote' ? 1 : 0);
+    if (on) expect(component!.render(120).join('\n')).toContain(on);
+  } finally { if (previewStarted) await preview; }
+  expect(readFileSync(f.path, 'utf8')).toBe(route === 'local' ? 'changed\nkeep' : 'local\nkeep');
 });
 
 it.each(['read', 'write', 'edit'])('refuses an explicit %s target without Herdr, leaving the local twin alone', async name => {
@@ -150,4 +216,57 @@ it('does not activate file tools outside the explicit Pi tool selection', async 
   const { session } = await withPi(fixture(), ['grep']);
   expect(session.getActiveToolNames()).toEqual(['grep']);
   expect(session.getAllTools().filter(tool => ['read', 'write', 'edit'].includes(tool.name))).toEqual([]);
+});
+
+
+it.each(['edit', 'write'])('preserves confirmed remote %s success if local accounting fails', async name => {
+  const f = fixture();
+  const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Confirmed remote success' }], details: { on: target } }));
+  const { invoke, handlers } = register(f, { runRemoteFile });
+  const input = { on: target, path: f.path, description, edits, content: 'new' };
+  const failure = vi.spyOn(f.db, 'withRetry')
+    .mockImplementationOnce(() => { throw new Error('test accounting error'); })
+    .mockImplementationOnce(() => { throw new Error('test correlation error'); });
+  const result = await invoke(name, input);
+  const patch = handlers.get('tool_result')!({ ...result, toolName: name, toolCallId: `call-${name}`, parentToolCallId: 'parent', input });
+  expect(result.isError).not.toBe(true);
+  expect(text(patch ?? result)).toMatch(/Confirmed remote success.*local activity accounting/s);
+  expect(text(patch ?? result).match(/local activity accounting/gi)).toHaveLength(1);
+  expect(text(patch ?? result)).not.toContain('test accounting error');
+  expect(listEvents(f.db, { phase: 'after' })).toEqual([]);
+  expect(runRemoteFile).toHaveBeenCalledTimes(1);
+  failure.mockRestore();
+});
+
+it('keeps the recorded result and reports a post-mutation routing hook failure separately', async () => {
+  const f = fixture();
+  const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Confirmed remote success' }], details: { on: target } }));
+  const { invoke, handlers } = register(f, { runRemoteFile });
+  const input = { on: target, path: f.path, description, content: 'new' };
+  const result = await invoke('write', input);
+  vi.spyOn(f.db, 'withRetry').mockImplementationOnce(() => { throw new Error('test correlation error'); });
+  const patch = handlers.get('tool_result')!({ ...result, toolName: 'write', toolCallId: 'call-write', parentToolCallId: 'parent', input });
+  expect(patch?.isError).not.toBe(true);
+  expect(text(patch)).toMatch(/Confirmed remote success.*local activity accounting/s);
+  expect(text(patch)).not.toContain('test correlation error');
+  expect(listEvents(f.db, { phase: 'after' })).toHaveLength(1);
+  expect(runRemoteFile).toHaveBeenCalledTimes(1);
+});
+
+
+it('keeps a confirmed remote mutation when routing cannot index its output', async () => {
+  const f = fixture();
+  const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Confirmed remote success' }], details: { on: target } }));
+  const indexLargeOutput = vi.fn(() => { throw new Error('test index error'); });
+  const { invoke, handlers } = register(f, {
+    runRemoteFile, indexLargeOutput, config: { ...DEFAULT_ROUTING_CONFIG, autoIndexThreshold: 1 },
+  });
+  const input = { on: target, path: f.path, description, content: 'new' };
+  const result = await invoke('write', input);
+  const patch = handlers.get('tool_result')!({ ...result, toolName: 'write', toolCallId: 'call-write', parentToolCallId: 'parent', input });
+  expect(patch?.isError).not.toBe(true);
+  expect(text(patch)).toMatch(/Confirmed remote success.*local activity accounting/s);
+  expect(listEvents(f.db, { phase: 'after' })).toMatchObject([{ payload: { parentToolCallId: 'parent' } }]);
+  expect(indexLargeOutput).toHaveBeenCalledTimes(1);
+  expect(runRemoteFile).toHaveBeenCalledTimes(1);
 });

@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
+import { resolveMachine } from '../herdr/machine.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import type { CoreId, HcArgvClient, HerdrConfig, MachineSummary, Owner } from '@spider/herdr';
 import { HerdrError } from '@spider/herdr/client/parse';
@@ -8,16 +9,36 @@ import { createRemoteFileTool, type RemoteFileRequest, type RemoteFileTool } fro
 import { testScratchPath } from './testutil.js';
 
 const destination = 'workbench.invalid';
-const alias = 'workbench';
+const alias = 'workbench.test';
 const localCore = 'owner-core' as CoreId;
 const remoteCore = 'workbench-core' as CoreId;
 const machinesFor = (state: MachineSummary['state'] = 'connected', id = remoteCore): MachineSummary[] => [
-  { id, name: destination as MachineSummary['name'], aliases: ['other-alias'], state, sessionNamespace: 'fixture', runtime: null },
+  { id, name: destination as MachineSummary['name'], aliases: ['other-alias.invalid'], state, sessionNamespace: 'fixture', runtime: null },
 ];
 const argvClient = vi.hoisted(() => ({ exec: vi.fn<HcArgvClient['exec']>() }));
 vi.mock('../../../herdr/src/client/argv-client.js', () => ({ createArgvClient: () => argvClient }));
 
-function fixture() {
+// Emulate fixed ACL checker replies on any CI host. The remote program still
+// opens, edits, publishes and checks real files in the isolated fixture.
+const fakeAclCheck = (state: 'none' | 'existing' | 'inherited' | 'unavailable', platform = process.platform) => `
+Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });
+const child = require('node:child_process');
+require('node:fs').statfsSync = () => ({ type: 0xef53 });
+child.spawnSync = (file, args) => {
+  const mode = ${JSON.stringify(state)};
+  const path = args.at(-1);
+  const tmp = require('node:path').basename(path).startsWith('.spider-file-');
+  const acl = mode === 'existing' && !tmp || mode === 'inherited' && tmp;
+  if (path === '-') return { status: 0, stdout: '', stderr: '' }; // Bare '-' selects stdin.
+  if (file.endsWith('/getfacl')) return { status: mode === 'unavailable' ? 1 : 0,
+    stdout: acl ? 'user:123:r--\\n' : '', stderr: '' };
+  if (file === '/bin/ls') return { status: mode === 'unavailable' ? 1 : 0,
+    stdout: acl ? '-rw-r-----@ 1 1 1 4 Dec 15 00:00 sample\\n 0: user:fixture allow read\\n' : '-rw-r----- 1 1 1 4 Dec 15 00:00 sample\\n', stderr: '' };
+  throw new Error('Unexpected ACL checker');
+};
+`;
+
+function fixture(acl: Parameters<typeof fakeAclCheck>[0] | 'real' = 'none', platform?: NodeJS.Platform) {
   const root = mkdtempSync(testScratchPath('remote-program-'));
   argvClient.exec.mockReset();
   onTestFinished(() => { argvClient.exec.mockReset(); rmSync(root, { recursive: true, force: true }); });
@@ -29,16 +50,20 @@ function fixture() {
   const owner = { terminal: { coreId: localCore } } as Owner;
   const env = {};
   let active = true, dropReply = false;
+  const send = vi.fn();
   argvClient.exec.mockImplementation(async (on, argv, options) => {
     expect(on).toBe(remoteCore);
     // No ambient executable, credential, socket, or path can be used by this fake transport.
     expect(argv).toHaveLength(3);
     expect(argv.slice(0, 2)).toEqual([process.execPath, '-e']);
-    const input = JSON.parse(options.stdin!.toString()) as RemoteFileRequest;
+    const stdin = options.stdinForTimeout?.(10_000) ?? options.stdin!;
+    const input = JSON.parse(stdin.toString()) as RemoteFileRequest;
     const childPath = relative(root, input.path);
     expect(childPath).not.toMatch(/^\.\.(?:\/|$)/);
     expect(argv[2]).not.toContain(root);
-    const reply = spawnSync(argv[0], argv.slice(1), { input: options.stdin, cwd: root, env: {}, maxBuffer: options.maxBytes, timeout: options.timeoutMs });
+    send();
+    const script = acl === 'real' ? argv[2] : fakeAclCheck(acl, platform) + argv[2];
+    const reply = spawnSync(argv[0], ['-e', script], { input: stdin, cwd: root, env: {}, maxBuffer: options.maxBytes, timeout: options.timeoutMs });
     expect(reply.error).toBeUndefined();
     expect(reply.stderr.toString()).toBe('');
     expect(reply.status).toBe(0);
@@ -47,7 +72,7 @@ function fixture() {
     return reply.stdout;
   });
   const invoke = createRemoteFileTool(() => active ? { hc: { machines }, config, owner, env } : undefined, async () => undefined);
-  return { root, path, invoke, machines, retire: () => { active = false; }, dropReply: () => { dropReply = true; }, exec: argvClient.exec };
+  return { root, path, invoke, machines, config, send, retire: () => { active = false; }, dropReply: () => { dropReply = true; }, exec: argvClient.exec };
 }
 
 const text = (r: Awaited<ReturnType<RemoteFileTool>>) => r.content.find(block => block.type === 'text')?.text;
@@ -118,7 +143,7 @@ it('creates directories and overwrites a regular file without changing its mode'
   expect(statSync(path).mode & 0o777).toBe(0o640);
   expect(f.exec).toHaveBeenCalledTimes(2);
   expect(f.exec.mock.calls[0][1]).toEqual(f.exec.mock.calls[1][1]);
-  expect(JSON.parse(f.exec.mock.calls[0][2].stdin!.toString())).toEqual({ op: 'write', path, content });
+  expect(JSON.parse((f.exec.mock.calls[0][2].stdinForTimeout?.(10_000) ?? f.exec.mock.calls[0][2].stdin!).toString())).toEqual({ op: 'write', path, content });
   expect(f.exec.mock.calls[0][1][2]).not.toContain(content);
 });
 
@@ -134,7 +159,7 @@ it('sends exact edit blocks once and returns only a localized diff', async () =>
   expect(result.details.diff).not.toContain('unchanged-tail');
   expect(readFileSync(f.path, 'utf8')).toBe('\uFEFFunchanged-preamble\r\nmore original context\r\nword: new\r\nrepeat? no\r\n\nword: green\nunchanged-tail');
   expect(f.exec).toHaveBeenCalledTimes(1);
-  expect(JSON.parse(f.exec.mock.calls[0][2].stdin!.toString())).toEqual({ op: 'edit', path: f.path, edits });
+  expect(JSON.parse((f.exec.mock.calls[0][2].stdinForTimeout?.(10_000) ?? f.exec.mock.calls[0][2].stdin!).toString())).toEqual({ op: 'edit', path: f.path, edits });
 });
 
 it.each([
@@ -255,4 +280,151 @@ it('reports a lost mutation reply as unknown and never retries it', async () => 
   expect(result.details).toMatchObject({ on: destination, outcome: 'unknown' });
   expect(readFileSync(f.path, 'utf8')).toBe('sent once');
   expect(f.exec).toHaveBeenCalledTimes(1);
+});
+
+
+it.each([destination, alias, 'other-alias.invalid'])('refuses %s when it also identifies an unconfigured core', async on => {
+  const f = fixture();
+  const [selected] = machinesFor();
+  f.machines.mockResolvedValue([selected, { ...selected, id: 'foreign-core' as CoreId,
+    name: 'foreign.invalid' as MachineSummary['name'], aliases: [on.toUpperCase()], state: 'disconnected' }]);
+  const result = await f.invoke(on, { op: 'write', path: f.path, content: 'must not run' });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(/ambiguous/i);
+  expect(f.exec).not.toHaveBeenCalled();
+  // Copy and exec still use the configured machine and name.
+  expect(await resolveMachine({ machines: f.machines }, f.config.machines, on)).toMatchObject({
+    machine: { name: destination }, on: destination,
+  });
+});
+
+it('checks admission again when the last probe completes, before sending stdin', async () => {
+  const f = fixture();
+  const dispatch = f.exec.getMockImplementation()!;
+  f.exec.mockImplementationOnce(async (...args) => {
+    // The argv client awaits its liveness probe, then prepares stdin and sends.
+    await Promise.resolve().then(f.retire);
+    return dispatch(...args);
+  });
+  const result = await f.invoke(alias, { op: 'write', path: f.path, content: 'must not run' });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(/session changed before/i);
+  expect(result.details.outcome).toBeUndefined();
+  expect(f.send).not.toHaveBeenCalled();
+  expect(existsSync(f.path)).toBe(false);
+});
+
+it('reports a non-directory path component as a confirmed refusal', async () => {
+  const f = fixture();
+  writeFileSync(f.path, 'unchanged');
+  const result = await f.invoke(alias, { op: 'write', path: join(f.path, 'child.txt'), content: 'not written' });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(/not a directory/i);
+  expect(result.details.outcome).toBeUndefined();
+  expect(readFileSync(f.path, 'utf8')).toBe('unchanged');
+});
+
+it.each([['ENOSPC', /no space/i], ['EDQUOT', /quota/i]])('reports a valid %s reply as a confirmed refusal', async (code, message) => {
+  const f = fixture();
+  f.exec.mockResolvedValueOnce(Buffer.from(JSON.stringify({ kind: 'error', code })));
+  const result = await f.invoke(alias, { op: 'write', path: f.path, content: 'not written' });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(message);
+  expect(result.details.outcome).toBeUndefined();
+  expect(f.exec).toHaveBeenCalledTimes(1);
+});
+
+it('does not treat a malformed refusal as proof that no mutation happened', async () => {
+  const f = fixture();
+  f.exec.mockResolvedValueOnce(Buffer.from('{"kind":"error","code":"missing"}'));
+  const result = await f.invoke(alias, { op: 'edit', path: f.path, edits: [{ oldText: 'old', newText: 'new' }] });
+  expect(result.isError).toBe(true);
+  expect(result.details.outcome).toBe('unknown');
+  expect(text(result)).toMatch(/invalid file response.*read/i);
+  expect(f.exec).toHaveBeenCalledTimes(1);
+});
+
+it.each([['short', 'unchanged next line'], ['long', 'x'.repeat(16 * 1024)]])('omits a %s unchanged following line from the preview', async (_label, tail) => {
+  const f = fixture();
+  const original = `prefix\nold\n${tail}\n`;
+  writeFileSync(f.path, original);
+  const result = await f.invoke(alias, { op: 'edit', path: f.path, edits: [{ oldText: 'old\n', newText: 'new\n' }] });
+  expect(result.isError).not.toBe(true);
+  expect(result.details.diff).toMatch(/-2 old\n\+2 new/);
+  expect(result.details.diff).not.toContain(tail);
+  expect(readFileSync(f.path, 'utf8')).toBe(`prefix\nnew\n${tail}\n`);
+});
+
+it('includes the following line in the diff when an edit joins it to the changed line', async () => {
+  const f = fixture();
+  writeFileSync(f.path, 'prefix\nold\nnext\n');
+  const result = await f.invoke(alias, { op: 'edit', path: f.path, edits: [{ oldText: 'old\n', newText: 'new ' }] });
+  expect(result.isError).not.toBe(true);
+  expect(result.details.diff).toMatch(/-2 old\n-3 next\n\+2 new next/);
+  expect(readFileSync(f.path, 'utf8')).toBe('prefix\nnew next\n');
+});
+
+it('refuses private launch records by absolute or canonical path without touching them', async () => {
+  const f = fixture();
+  const dir = join(f.root, 'spider', 'herdr', 'launch-environments');
+  mkdirSync(dir, { recursive: true });
+  const original = 'synthetic original';
+  const file = join(dir, 'terminal.json');
+  writeFileSync(file, original);
+  const indirect = join(f.root, 'indirect');
+  symlinkSync(dir, indirect);
+  const finalLink = join(f.root, 'file-link');
+  symlinkSync(file, finalLink);
+  const linked = join(indirect, 'terminal.json');
+  const missing = join(indirect, 'not-created', 'other.json');
+  const requests: RemoteFileRequest[] = [
+    { op: 'read', path: file }, { op: 'read', path: linked }, { op: 'read', path: finalLink },
+    { op: 'edit', path: linked, edits: [{ oldText: original, newText: 'replacement' }] },
+    { op: 'write', path: missing, content: 'must not create a directory' },
+  ];
+  for (const request of requests) {
+    const result = await f.invoke(alias, request);
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(/private launch/i);
+    expect(text(result)).not.toContain(original);
+    expect(result.details.outcome).toBeUndefined();
+  }
+  expect(readFileSync(file, 'utf8')).toBe(original);
+  expect(existsSync(dirname(missing))).toBe(false);
+});
+
+
+it.each([
+  ['darwin', 'existing'], ['linux', 'existing'], ['darwin', 'inherited'],
+  ['linux', 'inherited'], ['darwin', 'unavailable'], ['linux', 'unavailable'],
+] as const)('%s leaves the original alone when ACL safety is %s', async (platform, mode) => {
+  const f = fixture(mode, platform);
+  const path = join(f.root, '-');
+  writeFileSync(path, 'original', { mode: 0o640 });
+  const result = await f.invoke(alias, { op: 'edit', path, edits: [{ oldText: 'original', newText: 'replacement' }] });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(/access control/i);
+  expect(result.details.outcome).toBeUndefined();
+  expect(readFileSync(path, 'utf8')).toBe('original');
+  expect(statSync(path).mode & 0o777).toBe(0o640);
+});
+
+
+it('refuses an ACL even on a filename with an embedded newline', async () => {
+  // Use real Darwin ACLs where available. Other hosts exercise the same
+  // destination program with a fixed Darwin ACL listing.
+  const native = process.platform === 'darwin';
+  const f = fixture(native ? 'real' : 'existing', 'darwin');
+  const path = join(f.root, 'sample\nname.txt');
+  writeFileSync(path, 'original', { mode: 0o600 });
+  if (native) {
+    const simple = await f.invoke(alias, { op: 'write', path, content: 'original' });
+    expect(simple.isError).not.toBe(true);
+    expect(spawnSync('/bin/chmod', ['+a', 'everyone allow read', path], { env: {}, timeout: 5000 }).status).toBe(0);
+  }
+  const result = await f.invoke(alias, { op: 'write', path, content: 'replacement' });
+  expect(result.isError).toBe(true);
+  expect(text(result)).toMatch(/access control/i);
+  expect(result.details.outcome).toBeUndefined();
+  expect(readFileSync(path, 'utf8')).toBe('original');
 });

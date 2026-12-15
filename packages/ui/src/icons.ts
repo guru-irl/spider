@@ -99,7 +99,8 @@ export const CARD_TITLE_ICON_WIDTH = 2;
 
 /** One glyph plus one pad cell, even for ASCII and text icons. */
 export function cardTitleIcon(style: IconStyle | undefined, tool: string): string {
-  const glyph = tool === "exec" ? icon(style, "spider").trimEnd() : tool === "command" ? "/"
+  const glyph = tool === "exec" ? icon(style, "spider").trimEnd() : tool === "upload" ? icon(style, "arrowUp").trimEnd()
+    : tool === "download" ? icon(style, "arrowDown").trimEnd() : tool === "command" ? "/"
     : tool === "ask" ? icon(style, "decision").trimEnd()
     : (style === "nerd" ? TOOL_CARD_NERD_ICONS.get(tool) : undefined) ?? ICONS.active.text;
   return `${glyph} `;

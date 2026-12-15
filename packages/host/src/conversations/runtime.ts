@@ -24,7 +24,11 @@ export interface ConversationRuntimeOptions {
 const stopped = new Set<string>();
 const warnings = new Map<string, Set<string>>();
 
-export function registerConversations(pi: ExtensionAPI, options: ConversationRuntimeOptions): PausableProducer | false {
+interface ConversationRuntime extends PausableProducer {
+  catchUp(ctx: ExtensionContext): void;
+}
+
+export function registerConversations(pi: ExtensionAPI, options: ConversationRuntimeOptions): ConversationRuntime | false {
   if (isSubagentChild()) return false;
   let entry: URL;
   try {
@@ -91,11 +95,12 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
       posted++;
     } catch { terminate(); warn(ctx, "worker failed"); }
   }
-  pi.on("session_compact", (_event, ctx) => {
+  function catchUp(ctx: ExtensionContext): void {
     if (!allowed(ctx)) return;
     const file = ctx.sessionManager.getSessionFile();
     if (file) post(ctx, { type: "catch-up", cwd: ctx.cwd, file });
-  });
+  }
+  pi.on("session_compact", (_event, ctx) => catchUp(ctx));
   pi.on("session_start", (event, ctx) => {
     if (!allowed(ctx)) return;
     current = ctx;
@@ -111,6 +116,7 @@ export function registerConversations(pi: ExtensionAPI, options: ConversationRun
     clearSweep(); terminate(); current = undefined;
   });
   return {
+    catchUp,
     async pause() {
       paused = true;
       clearSweep();

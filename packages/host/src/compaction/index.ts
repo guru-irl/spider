@@ -3,6 +3,7 @@
  * cut correction and file helpers, verified against pi 0.87, 1.2.0, 1.5.2 and 1.6.0.
  * Marked-hook checkpoint recovery is spider-specific. Re-run fuzz on upgrades.
  */
+import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -290,6 +291,8 @@ export interface CompactionDeps {
   /** Inject a fixture path in tests instead of an environment override. */
   modelsPath?: string;
   status?: CompactionStatusState;
+  admitted?(): boolean;
+  onBusyCompaction?(ctx: ExtensionContext): void;
 }
 
 interface ContextReport {
@@ -324,10 +327,15 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
   const warnedSkipReasons = new Set<string>();
   let failedSummaryTokens: number | null | undefined;
 
-  function warnSkip(reason: string) {
+  const admitted = () => isChild || deps.admitted?.() !== false;
+  function busyWarning(ctx: ExtensionContext | undefined, message: string) {
+    if (!isChild && ctx?.hasUI) backgroundWarning(ctx, `spider-compaction: ${message}`, "compaction");
+    else warn(message);
+  }
+  function warnSkip(reason: string, ctx?: ExtensionContext) {
     if (warnedSkipReasons.has(reason)) return;
     warnedSkipReasons.add(reason);
-    warn(reason);
+    busyWarning(ctx, reason);
   }
 
   let cache: { mtimeMs: number; map: ThresholdMap } | null = null;
@@ -336,8 +344,45 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
   // Our idle trigger releases its own gate from ctx.compact callbacks instead.
   const nativeAttempt = {};
   let compacting: object | undefined;
-  let cycle: { key: string; stage?: 'checkpoint' | 'warning' | 'compact' } | undefined;
   let parentAttempt: object | undefined;
+  type Cycle = { key: string; stage?: 'checkpoint' | 'warning' }
+    | { key: string; stage: 'compact'; keepRecentTokens: number; baseline?: number };
+  let cycle: Cycle | undefined;
+  let pending: { id: string; summary: string; firstKeptEntryId: string } | undefined;
+
+  // Pi reports unknown usage immediately after a draft. A large retained
+  // tool result can keep the first known reading above even the last warning.
+  function parentReady(key: string, threshold: number, percent: number, tokens: number | null) {
+    if (tokens === null || !Number.isFinite(tokens) || !Number.isFinite(percent)) return false;
+    const cycleKey = `${key}:${threshold}`;
+    if (cycle?.key !== cycleKey || percent < threshold) {
+      cycle = { key: cycleKey };
+      failedSummaryTokens = undefined;
+    } else if (cycle.stage === 'compact') {
+      cycle.baseline ??= tokens;
+      if (tokens - cycle.baseline < cycle.keepRecentTokens) return false;
+      cycle = { key: cycleKey };
+    }
+    return percent >= threshold;
+  }
+
+  // A turn_end proposal can be replaced by a later handler. Pi appends the
+  // final entries without session_compact, so confirm our draft on the branch.
+  function confirmDraft(ctx: ExtensionContext) {
+    const draft = pending;
+    if (!draft) return;
+    pending = undefined;
+    if (!admitted()) return;
+    const history = sessionHistory(ctx.sessionManager);
+    const latest = history.kind === 'stock'
+      ? { kind: 'known' as const, value: ctx.sessionManager.getBranch().findLast(entry => entry.type === 'compaction') }
+      : history.kind === 'windowed' ? history.latestCompaction() : history;
+    if (latest.kind !== 'known' || !latest.value) return;
+    const entry = latest.value;
+    if ((entry.details as { busyDraftId?: unknown } | undefined)?.busyDraftId !== draft.id ||
+      entry.firstKeptEntryId !== draft.firstKeptEntryId || entry.summary !== draft.summary) return;
+    deps.onBusyCompaction?.(ctx);
+  }
 
   // Disk removal does not unload a parent extension; only registration/reload does.
   const latchedLegacy = isChild ? undefined : legacyCompactionPath({});
@@ -349,10 +394,12 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
     } catch (error) {
       if (!warnedConfigError) {
         warnedConfigError = true;
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = inline || (isChild && !ctx.hasUI)
+          ? error instanceof Error ? error.message : String(error)
+          : diagnosticKind(error);
         const message = `spider-compaction: could not read config (${reason}); inactive for this attempt`;
         if (ctx.hasUI && inline) ctx.ui.notify(message, 'warning');
-        else if (ctx.hasUI) backgroundWarning(ctx, `spider-compaction: could not read config (${diagnosticKind(error)}); inactive for this attempt`, 'compaction');
+        else if (ctx.hasUI) backgroundWarning(ctx, message, 'compaction');
         else warn(message.replace(/^spider-compaction: /, ''));
       }
       return undefined;
@@ -374,6 +421,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
   const clearSession = () => {
     compacting = undefined;
     cycle = undefined;
+    pending = undefined;
     failedSummaryTokens = undefined;
     parentAttempt = undefined;
     if (deps.status) deps.status.current = undefined;
@@ -471,9 +519,11 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
     }
   } else {
     const releaseNative = () => { if (compacting === nativeAttempt) compacting = undefined; };
+    pi.on('turn_start', (_event, ctx) => confirmDraft(ctx));
     pi.on('session_compact_failed', releaseNative);
     pi.on('session_compact', () => {
       releaseNative();
+      pending = undefined;
       cycle = undefined;
       failedSummaryTokens = undefined;
     });
@@ -488,14 +538,14 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
 
   pi.on("turn_end", async (event, ctx) => {
     if (
-      compacting ||
+      compacting || !admitted() ||
       event.outcome !== "completed" ||
       event.toolResults.length === 0 ||
       event.entries.some((entry) => entry.type === "compaction") ||
       ctx.signal?.aborted
     ) return;
 
-    if (!isChild && (event.context?.canContinue === false || event.toolResults.some(result => result.isError) ||
+    if (!isChild && (event.context?.canContinue === false ||
       (event.toolResultEntryIds && event.toolResultEntryIds.length !== event.toolResults.length))) return;
 
     let attemptTokens: number | null | undefined;
@@ -509,16 +559,11 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
       // Pi has already persisted this batch and included its estimates in usage.
       const usage = ctx.getContextUsage();
       if (!usage || usage.percent === null || !Number.isFinite(usage.percent)) return;
-      if (!isChild && !Number.isFinite(usage.tokens)) return;
-      if (!isChild && (cycle?.key !== `${key}:${threshold}` || usage.percent < threshold)) {
-        cycle = { key: `${key}:${threshold}` };
-        failedSummaryTokens = undefined;
-      }
-      if (usage.percent < threshold || cycle?.stage === 'compact') return;
+      if (isChild ? usage.percent < threshold : !parentReady(key, threshold, usage.percent, usage.tokens)) return;
       const values = readValues(ctx);
       if (!values || inactive(ctx, values)) return;
       if (event.entries.some((entry) => entry.type === "context_edit")) {
-        warnSkip("pending context edit; skipping this turn");
+        warnSkip("pending context edit; skipping this turn", ctx);
         return;
       }
       const thresholds = contextThresholds(threshold, isChild);
@@ -531,6 +576,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
           `At ${thresholds.compact}% Spider compacts after a safe tool batch. Resume naturally; do not schedule a wakeup for compaction.`;
         return { entries: [...event.entries, { type: 'custom_message' as const, customType: 'spider-context', content, display: false }] };
       }
+      if (!isChild && event.toolResults.some(result => result.isError)) return;
       attempt = isChild ? {} : showStatus(ctx, model, usage.percent, thresholds.compact);
       compacting = attempt;
       const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
@@ -542,7 +588,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
         failedSummaryTokens === null || usage.tokens == null ||
         !(usage.tokens - failedSummaryTokens >= settings.keepRecentTokens)
       )) {
-        warnSkip("failed summary back-off; waiting for keepRecentTokens of token growth");
+        warnSkip("failed summary back-off; waiting for keepRecentTokens of token growth", ctx);
         return;
       }
       // Projection starts with the latest summary, then its firstKeptEntryId
@@ -552,7 +598,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
       const projection = history.kind === "stock"
         ? { kind: "known" as const, value: buildSessionProjection(ctx.sessionManager.getBranch()) }
         : history.kind === "windowed" ? history.projection() : history;
-      if (projection.kind === "unknown") { warnSkip("session history is unavailable"); return; }
+      if (projection.kind === "unknown") { warnSkip("session history is unavailable", ctx); return; }
       const projected = projection.value.entries;
       const previous = projected[0]?.sourceEntry;
       const start = previous?.type === "compaction" ? 1 : 0;
@@ -576,11 +622,11 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
         entry.sourceEntry.type === "compaction" ? [] : entry.messages.filter((message) => message.role !== "system"),
       );
       if (!firstKeptEntryId || messages.length === 0) {
-        warnSkip("nothing to compact");
+        warnSkip("nothing to compact", ctx);
         return;
       }
       if (messages.reduce((tokens, message) => tokens + estimateTokens(message), 0) < settings.keepRecentTokens) {
-        warnSkip("too little to compact");
+        warnSkip("too little to compact", ctx);
         return;
       }
 
@@ -593,21 +639,25 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
           undefined, previousSummary, retry, fileOps, previous?.type === 'compaction' ? previous : undefined)
         : await summarize(ctx, messages, model, settings.reserveTokens, ctx.signal,
           undefined, previousSummary, pi.getThinkingLevel(), retry, fileOps);
-      if (compacting !== attempt || ctx.signal?.aborted) return;
-      if (cycle) cycle.stage = 'compact';
+      if (compacting !== attempt || ctx.signal?.aborted || !admitted()) return;
+      const busyDraftId = cycle && deps.onBusyCompaction ? randomUUID() : undefined;
+      if (busyDraftId) pending = { id: busyDraftId, summary: summary.summary, firstKeptEntryId };
+      if (cycle) cycle = { key: cycle.key, stage: 'compact', keepRecentTokens: Math.max(1, settings.keepRecentTokens) };
       failedSummaryTokens = undefined;
       return {
         entries: [...event.entries, {
           type: "compaction" as const,
           ...summary,
+          details: busyDraftId ? { ...summary.details, busyDraftId } : summary.details,
           firstKeptEntryId,
         }],
       };
     } catch (error) {
       if (attempt && compacting !== attempt) return;
-      if (!isChild && error instanceof SummaryAbortedError) return;
+      if (!isChild && (ctx.signal?.aborted || !admitted())) return;
       if (attemptTokens !== undefined) failedSummaryTokens = attemptTokens;
-      warn(isChild ? error : `busy compaction failed (${diagnosticKind(error)})`);
+      if (isChild) warn(error);
+      else busyWarning(ctx, `busy compaction failed (${diagnosticKind(error)})`);
     } finally {
       if (attempt && compacting === attempt) compacting = undefined;
       if (attempt && deps.status?.current === attempt) deps.status.current = undefined;
@@ -658,7 +708,8 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
   });
 
   pi.on("agent_end", async (_event, ctx) => {
-    if (compacting) return; // don't stack compactions
+    confirmDraft(ctx);
+    if (compacting || !admitted()) return; // don't stack compactions
     const model = ctx.model;
     if (!model) return;
 
@@ -668,8 +719,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
     const usage = ctx.getContextUsage();
     // percent is null right after a compaction (tokens unknown) -> skip.
     if (!usage || usage.percent === null) return;
-    if (usage.percent < threshold) { cycle = undefined; return; }
-    if (cycle?.stage === 'compact' && cycle.key === `${model.provider}/${model.id}:${threshold}`) return;
+    if (!parentReady(`${model.provider}/${model.id}`, threshold, usage.percent, usage.tokens)) return;
     if (inactive(ctx)) return;
 
     const current = showStatus(ctx, model, usage.percent, threshold);

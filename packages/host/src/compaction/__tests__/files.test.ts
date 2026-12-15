@@ -8,7 +8,7 @@ const { prepareCompaction } = await import(new URL('../../../../../node_modules/
 beforeEach(() => { summaryCalls.length = 0; });
 const range = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}.ts`);
 function calls(ops: string[][]) {
-  return { ...assistant(''), content: ops.map(([name, path], i) => ({ type: 'toolCall', id: `call-${i}`, name, arguments: { path } })), stopReason: 'toolUse' };
+  return { ...assistant(''), content: ops.map(([name, path, on], i) => ({ type: 'toolCall', id: `call-${i}`, name, arguments: { path, ...(on === undefined ? {} : { on }) } })), stopReason: 'toolUse' };
 }
 function textLists(summary: string) {
   const list = (tag: string) => { const m = summary.match(new RegExp(`<${tag}>\\n([\\s\\S]*?)\\n</${tag}>`, 'g')); assert.ok(!m || m.length === 1, `one ${tag} block`); return m ? m[0].split('\n').slice(1, -1) : []; };
@@ -18,6 +18,27 @@ function assertLists(r: any, expected: any) {
   assert.deepEqual({ readFiles: r.details.readFiles, modifiedFiles: r.details.modifiedFiles }, expected);
   assert.deepEqual(textLists(r.summary), expected);
 }
+test.each(['managed', 'stock', 'child'] as const)('keeps same-path files on different machines distinct in %s compaction', async mode => {
+  const f = setupIsolated(mode === 'child');
+  const path = '/workspace/sample.txt';
+  if (mode === 'stock') delete f.config['compaction.summaryModel'];
+  f.event.preparation.messagesToSummarize = [
+    calls([['read', path, ''], ['edit', path, 'workbench.invalid']]),
+    { role: 'toolResult', nestedCalls: { calls: [{ name: 'read', arguments: { path, on: 'builder.invalid' } }] }, content: [], toolCallId: 'nested', toolName: 'codemode', timestamp: 1, isError: false },
+  ];
+  f.event.preparation.turnPrefixMessages = [];
+  f.event.preparation.fileOps = { read: new Set([path]), edited: new Set([path]), written: new Set() };
+  const result = await f.run();
+  const wanted = { readFiles: ['builder.invalid:/workspace/sample.txt', path], modifiedFiles: ['workbench.invalid:/workspace/sample.txt'] };
+  if (mode === 'managed') assertLists(result.compaction, wanted);
+  else {
+    assert.equal(result, undefined, 'keep Pi’s summarizer in stock mode');
+    assert.equal(summaryCalls.length, 0);
+    assert.deepEqual([...f.event.preparation.fileOps.read].sort(), [...wanted.readFiles].sort());
+    assert.deepEqual([...f.event.preparation.fileOps.edited], wanted.modifiedFiles);
+  }
+});
+
 // Break: cumulative preparation sets win over fresh calls or stored list order; sorting; nested/split ops lost.
 test('file lists prioritize newest direct nested and split calls then stored order with dedupe and 50 each', async () => {
   const f = setup(); f.config['compaction.fileListCap'] = 50;

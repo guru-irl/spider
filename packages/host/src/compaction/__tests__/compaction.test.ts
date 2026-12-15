@@ -1,7 +1,7 @@
 import { loggedWarnings } from '../../__tests__/fixtures/warning-log.js';
 import assert from 'node:assert/strict';
 import { test } from 'vitest';
-import { setup, summaryCalls, pi, USAGE, user, assistant, sessionModel, summaryOutputLimit } from './harness.js';
+import { setup, setupIsolated, summaryCalls, pi, USAGE, user, assistant, sessionModel, summaryOutputLimit } from './harness.js';
 // Break: wrong model/reason dispatch or session thinking leaks into the summary request.
 for (const reason of ['manual', 'threshold', 'overflow']) test(`parent ${reason} uses configured model high in exactly one summary call`, async () => {
   const f = setup(); f.event.reason = reason; f.event.willRetry = reason === 'overflow';
@@ -143,7 +143,10 @@ test('headless parent fallback reports reason to stderr without UI', async () =>
 });
 // Break: helper refactor routes child through configured model/high or changes its drafts/back-off.
 test('child retains session model thinking usage file details thresholds and back-off', async () => {
-  const f = setup(true); assert.ok(f.handlers.has('turn_end')); assert.ok(!f.handlers.has('agent_end')); assert.ok(!f.handlers.has('session_before_compact'));
+  const f = setupIsolated(true); assert.ok(f.handlers.has('turn_end')); assert.ok(!f.handlers.has('agent_end'));
+  assert.equal(await f.run(), undefined);
+  assert.equal(f.readConfig.mock.calls.length, 0);
+  assert.equal(summaryCalls.length, 0);
   const sm = pi.SessionManager.inMemory(f.ctx.cwd);
   sm.appendMessage(user('HISTORY ' + 'h'.repeat(2000)));
   sm.appendMessage({ ...assistant(''), content: [{ type: 'toolCall', id: 'old-call', name: 'read', arguments: { path: 'history.ts' } }], stopReason: 'toolUse' });

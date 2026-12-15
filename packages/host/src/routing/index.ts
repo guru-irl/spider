@@ -1,11 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Db } from "@spider/db-core";
 import { sessionIdFromCtx } from "@spider/subagents";
 import { recordIntent, recordResult, correlateResult, isExempt } from "./tracking";
 import { guardForegroundSleep } from "./sleep-guard";
 import { processToolContent, sanitizeIntentPayload, scrubToolData } from "./safety";
 import { autoIndexOutput } from "./autoindex";
-import { registerEditWriteOverrides } from "./overrides";
+import { registerEditWriteOverrides, registerReadOverride, type OverrideDeps } from "./overrides";
 import { packExecMessage } from "../exec-session-storage";
 
 export interface RoutingConfig {
@@ -15,13 +14,9 @@ export interface RoutingConfig {
   autoIndexThreshold: number;
 }
 
-export interface RoutingDeps {
-  db: Db;
-  getSessionId: () => string;
-  getCwd: () => string;
+export interface RoutingDeps extends OverrideDeps {
   config: RoutingConfig;
   indexLargeOutput?: (text: string, source: string) => void;
-  admitted?: () => boolean;
 }
 
 export const DEFAULT_ROUTING_CONFIG: RoutingConfig = {
@@ -39,7 +34,8 @@ function textOf(content: unknown): string {
 }
 
 export function registerRouting(pi: ExtensionAPI, deps: RoutingDeps): void {
-  registerEditWriteOverrides(pi as unknown as { registerTool: Function }, deps);
+  registerReadOverride(pi, deps);
+  registerEditWriteOverrides(pi, deps);
 
   const routeToolCall = (event: any, ctx: ExtensionContext) => {
     if (deps.admitted?.() === false) return { block: true, reason: "Session ownership is not available; run /spider roam doctor." };

@@ -380,6 +380,24 @@ Output works as it does locally. Stdout and stderr stay separate, stdin is empty
 
 Each session or subagent run keeps local logs for its newest 64 settled jobs, plus any job settled in the last 10 minutes. A finished job settles after its call returns, its result or completion notice is read, and its terminal is released. This applies to foreground and background jobs. Spider cleans older local logs and journal records during the run. Under heavy use, it can remove settled logs sooner, oldest first, to make room for the next job. On startup, a separate cleanup removes foreground results older than seven days.
 
+### Read or change a file in place
+
+Use Pi's `read`, `write`, or `edit` tool with `on` set to a configured, connected Herdr machine. Use an absolute path on that machine. Remote file tools require an active Herdr session with remote execution available, and Node.js 22 or later on a POSIX destination. They don't start a job or install anything there. The result names the destination as `machine:/path`.
+
+```text
+read({ path: "/workspace/example.txt", on: "build-box", offset: 2, limit: 5 })
+write({ path: "/workspace/example.txt", on: "build-box", content: "Draft\n", description: "Create a review draft" })
+edit({ path: "/workspace/example.txt", on: "build-box", edits: [{ oldText: "Draft", newText: "Ready" }], description: "Mark the example ready" })
+```
+
+Omit `on` to work locally. An empty string, which some models fill in for an omitted field, also means local. A nonempty target never falls back to local, including when Herdr is off. To check a change whose result says the outcome is unknown, `read` the same path with the same `on` before you retry.
+
+- `read` accepts UTF-8 files up to 8 MiB. It returns up to 2,000 lines or 50 KiB of text; follow the continuation offset in the result. PNG, JPEG, GIF, and WebP files up to 128 KiB are returned as attachments without resizing.
+- `write` creates missing parent directories and replaces whole UTF-8 files up to 8 MiB. A request, including the new content and the path, must fit in 256 KiB.
+- `edit` checks up to 32 exact, unique, non-overlapping replacements against the original UTF-8 file. Both the original and the result must fit in 512 KiB, and the request must fit in 256 KiB. If any replacement doesn't match, none are saved. Large changes can omit the diff preview.
+
+Remote file tools refuse final symlinks, directories, and special files. Overwriting requires a file owned by the remote account with no other hard links. Replacing a file preserves its ordinary permissions, but not extended attributes or ACLs. Use copy for moving files between machines.
+
 ### Copy a file
 
 Use `exec` with `on` and a `copy` object. Use absolute paths on both machines.

@@ -1,0 +1,138 @@
+import { describe, expect, it } from "vitest";
+import { stripTerminalSequences, visibleWidth, type Container } from "@earendil-works/pi-tui";
+import { icon, type IconStyle } from "@spider/ui";
+import { renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result";
+import { withClickExpansion } from "../message-click-expansion";
+import { accentFixtureTheme } from "./fixtures/accent-theme";
+
+const theme = accentFixtureTheme();
+const plain = (rows: readonly string[]) => rows.map(row => stripTerminalSequences(row).trimEnd());
+const chain = [{ name: "build", task: "Build the package" }, { name: "check", task: "Check the package" }, { name: "publish", task: "Publish" }];
+const running = { outcome: "running", step: 1, total: 3, notStarted: ["check", "publish"] };
+const notice = { name: "build", agent: "worker", status: "done", model: "github-copilot/gpt-6.2-sol", output: "first line\nsecond line\nthird line", chain: running };
+const launch = (args: object, runs: object[], style: IconStyle, width = 90, expanded = false) => {
+  const context = { args: { action: "run", ...args }, iconStyle: style };
+  return renderSpiderResult({ details: { runs } }, { expanded }, theme, context).render(width);
+};
+const done = (details: object, style: IconStyle, width = 90, expanded = false) =>
+  renderSubagentDone({ details }, { expanded }, theme, style).render(width);
+
+// A badge uses an opaque inverse, bold fill with one cell of padding on each side.
+function badge(row: string, rgb: string, label: string) {
+  expect(row).toContain(`\x1b[38;2;${rgb}m\x1b[48;2;16;16;18m\x1b[1m\x1b[7m ${label} \x1b[27m`);
+}
+function stripe(rows: readonly string[], color: "success" | "error" | "dim") {
+  expect(rows.some(row => row.includes(theme.fg(color, "▌")))).toBe(true);
+}
+
+for (const style of ["text", "nerd"] as const) {
+  describe(`${style} numbered chain cards`, () => {
+    // Break: a chain row keeps a status dot or uses the same fill for every state.
+    it("numbers launch rows and colors each status without dots", () => {
+      const args = { chain: [...chain, { name: "retry" }] };
+      const rows = launch(args, [
+        { name: "build", agent: "worker", status: "running", task: chain[0].task },
+        { name: "check", agent: "reviewer", status: "pending", task: chain[1].task },
+        { name: "publish", agent: "worker", status: "done" },
+        { name: "retry", agent: "worker", status: "failed" },
+      ], style);
+      const text = plain(rows);
+      for (const [name, number, color] of [["build", "1", "248;248;242"], ["check", "2", "155;155;156"], ["publish", "3", "80;250;123"], ["retry", "4", "255;110;110"]]) {
+        const index = text.findIndex(row => row.includes(name));
+        expect(text[index]).toMatch(new RegExp(`^  ${number}  ${name} ·`));
+        badge(rows[index], color, number);
+      }
+      expect(text.join("\n")).not.toMatch(/[●○✓×]/u);
+      expect(text.join("\n")).toContain("Build the package");
+    });
+
+    // Break: a successfully completed step looks like a running or finished chain.
+    it("shows a green completed step and a muted next step, not a launch claim", () => {
+      const rows = done(notice, style);
+      const text = plain(rows);
+      expect(text.join("\n")).toContain("step 1 of 3");
+      const completed = text.findIndex(row => row.includes("build ·"));
+      const next = text.findIndex(row => row.includes("Next: check"));
+      expect(text[completed]).toMatch(/^  1  build ·/u);
+      expect(text[next]).toMatch(/^  2  Next: check/u);
+      badge(rows[completed], "80;250;123", "1");
+      badge(rows[next], "155;155;156", "2");
+      stripe(rows, "success");
+      expect(text.join("\n")).not.toMatch(/started|chain complete|third line/iu);
+      expect(plain(done(notice, style, 90, true)).join("\n")).toContain("third line");
+    });
+
+    // Break: terminal outcomes lose their reason, imply a next launch, or paint a stop green.
+    it("preserves terminal outcomes and paints every stopped chain red", () => {
+      const complete = done({ ...notice, chain: { outcome: "complete", step: 3, total: 3, notStarted: [] } }, style);
+      expect(plain(complete).join("\n")).toContain("chain complete");
+      expect(plain(complete).join("\n")).toContain("step 3 of 3");
+      expect(plain(complete).join("\n")).not.toContain("Next:");
+      stripe(complete, "success");
+      for (const status of ["done", "failed", "cancelled"]) {
+        const rows = done({ ...notice, status, chain: { outcome: "stopped", step: 2, total: 3, cause: "provider failed", notStarted: ["publish"] } }, style);
+        const text = plain(rows);
+        expect(text.join("\n")).toContain("chain stopped at step 2 of 3: provider failed");
+        expect(text.join("\n")).not.toContain("Next:");
+        badge(rows[text.findIndex(row => row.includes("build ·"))], "255;110;110", "2");
+        stripe(rows, "error");
+      }
+    });
+
+    // Break: absent or corrupt metadata invents a chain step or a next child.
+    it("falls back to the status glyph for unknown or malformed chain metadata", () => {
+      for (const invalid of [undefined, {}, { outcome: "running", step: 0, total: 3 }, { outcome: "running", step: 4, total: 3 }, { outcome: "running", step: 1.5, total: 3 }, { outcome: "mystery", step: 1, total: 3 }]) {
+        const text = plain(done({ ...notice, chain: invalid }, style)).join("\n");
+        expect(text).toContain(icon(style, "success").trimEnd());
+        expect(text).not.toContain("step 1 of 3");
+        expect(text).not.toContain("Next:");
+      }
+      for (const notStarted of [[], [""], [42], null]) {
+        const text = plain(done({ ...notice, chain: { ...running, notStarted } }, style)).join("\n");
+        expect(text).not.toContain("Next:");
+      }
+      expect(plain(done({ ...notice, status: undefined }, style)).join("\n")).not.toContain("Next:");
+    });
+
+    // Break: multi-digit badges overflow, truncate their numbers, or misalign the row labels.
+    it("fits narrow cards and aligns double-digit steps", () => {
+      const twelve = Array.from({ length: 12 }, (_, i) => ({ name: `step${i + 1}` }));
+      for (const expanded of [false, true]) {
+        const rows = launch({ chain: twelve }, twelve.map(({ name }) => ({ name, agent: "worker", status: "pending" })), style, 28, expanded);
+        expect(rows.every(row => visibleWidth(row) <= 28)).toBe(true);
+        const text = plain(rows);
+        expect(text.find(row => row.includes("step1 ·"))).toMatch(/^   1  step1/u);
+        expect(text.find(row => row.includes("step10 ·"))).toMatch(/^  10  step10/u);
+        const finished = done({ ...notice, chain: { outcome: "running", step: 10, total: 12, notStarted: ["check"] } }, style, 28, expanded);
+        expect(finished.every(row => visibleWidth(row) <= 28)).toBe(true);
+        expect(plain(finished).join("\n")).toContain("step 10 of 12");
+        expect(plain(finished).join("\n")).toContain("11  Next: check");
+      }
+    });
+  });
+}
+
+it("leaves standalone, parallel and pipeline run markers unchanged", () => {
+  const runs = [{ name: "build", agent: "worker", status: "running" }];
+  for (const args of [{}, { tasks: [{}] }, { pipeline: [{}], chain: [{}] }]) {
+    const text = plain(launch(args, runs, "text")).join("\n");
+    expect(text).toMatch(/●\s+build/u);
+    expect(text).not.toMatch(/\s1\s+build/u);
+  }
+  expect(plain(renderSpiderCall({ action: "run", pipeline: [{}], chain: [{}] }, theme, {}).render(90)).join("\n")).toContain("pipeline · 1 started");
+});
+
+it("keeps native click expansion for a numbered completion card", () => {
+  const render = withClickExpansion((message, options, t) => renderSubagentDone(message, options, t, "text"));
+  const component = render({ details: notice } as never, { expanded: false } as never, theme) as Container;
+  const width = 90;
+  const text = () => plain(component.render(width)).join("\n");
+  const click = (x: number) => component.handleMouse({ type: "click", button: "left", x, y: 2, width, height: component.render(width).length, screenX: x, screenY: 2, shift: false, alt: false, ctrl: false });
+  expect(text()).not.toContain("third line");
+  expect(click(width)).toBeUndefined();
+  expect(click(3)).toMatchObject({ handled: true });
+  expect(text()).toContain("third line");
+  expect(text()).toContain("Next: check");
+  expect(click(3)).toMatchObject({ handled: true });
+  expect(text()).not.toContain("third line");
+});

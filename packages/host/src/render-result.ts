@@ -105,6 +105,14 @@ function chainBadge(t: T, step: number, total: number, color: string): string {
   return t.pill!(color, String(step).padStart(String(total).length), "solid");
 }
 
+function chainMarker(t: T, step: number, total: number, color: string): string {
+  return ` ${chainBadge(t, step, total, color)} `;
+}
+
+function chainNameIndent(t: T, total: number): string {
+  return " ".repeat(visibleWidth(chainMarker(t, total, total, "dim")));
+}
+
 function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, includeSubject: boolean, chain?: ChainStep): string[] {
   const status = r.status ?? (chain ? "unknown" : "running");
   const glyph = t.fg(status === "failed" ? "error" : status === "cancelled" || status === "waiting" ? "warning" : status === "done" ? "success" : "toolTitle",
@@ -118,9 +126,10 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
     if (r.name && r.name !== agent) subjects.push(t.bold(r.name));
     subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   }
-  if (status === "waiting") subjects.push(t.fg("muted", "waiting"));
-  const color = chain?.color ?? (status === "done" ? "success" : status === "failed" || status === "error" ? "error" : status === "running" ? "toolTitle" : "dim");
-  const marker = chain ? ` ${chainBadge(t, chain.step, chain.total, color)} ` : cardMarker(glyph);
+  if (status === "waiting" || (chain && ["queued", "paused", "cancelled"].includes(status))) subjects.push(t.fg("muted", status));
+  const color = chain?.color ?? (status === "done" ? "success" : status === "failed" || status === "error" ? "error"
+    : ["cancelled", "waiting", "paused"].includes(status) ? "warning" : status === "running" || status === "queued" ? "toolTitle" : "dim");
+  const marker = chain ? chainMarker(t, chain.step, chain.total, color) : cardMarker(glyph);
   const subjectIndent = chain ? " ".repeat(visibleWidth(marker)) : "";
   const indent = chain ? subjectIndent + "   " : cardDetailIndent();
   const detailMarker = (glyph: string) => chain ? subjectIndent + glyph + " ".repeat(Math.max(0, 3 - visibleWidth(glyph))) : cardMarker(glyph);
@@ -140,7 +149,7 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   if (!fits()) right = model;
   if (!fits()) right = truncateToWidth(model, Math.max(0, width - visibleWidth(base) - 1), "…");
   const header = right ? left + " ".repeat(Math.max(1, width - visibleWidth(left) - visibleWidth(right))) + right : left;
-  const lines = cardRow("", header, width, expanded);
+  const lines = cardRow("", header, width, expanded, chain ? visibleWidth(subjectIndent) : CARD_TEXT_COLUMN);
   const taskLines = nonblankLines((r.task ?? "").trim());
   if (taskLines.length) {
     const textWidth = Math.max(1, width - visibleWidth(indent));
@@ -172,14 +181,14 @@ function thinkingNoticeLines(t: T, details: any, width: number, expanded: boolea
   const diagnostics: any[] = Array.isArray(details?.thinkingDiagnostics) ? details.thinkingDiagnostics : [];
   return [...new Set(diagnostics.filter(info => info?.effective === "off" || info?.requested !== info?.effective)
     .map(info => info?.notice).filter((notice): notice is string => typeof notice === "string"))]
-    .flatMap(notice => cardRow(indent, t.fg("muted", notice), width, expanded));
+    .flatMap(notice => cardRow(indent, t.fg("muted", notice), width, expanded, visibleWidth(indent)));
 }
 
 function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), includeSubject = true, chain?: Omit<ChainStep, "step"> & { step?: number }): Component {
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
   return {
     render(width: number): string[] {
-      const indent = cardDetailIndent();
+      const indent = chain ? chainNameIndent(t, chain.total) : cardDetailIndent();
       const lines = runs.length ? [] : [indent + t.fg("muted", "(no runs)")];
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
@@ -941,7 +950,7 @@ function separateExecResult(commands: readonly string[], rows: string[], transfe
   return transfer || commands.some(command => command.trim()) ? ["", ...rows] : rows;
 }
 
-export function toolCardBarColor(name: unknown, args: unknown, result: unknown, partial: unknown): "dim" | "success" | "error" {
+export function toolCardBarColor(name: unknown, args: unknown, result: unknown, partial: unknown): "dim" | "success" | "error" | "warning" {
   const field = (value: unknown, key: string): unknown => value !== null && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
   const action = field(args, "action");
   if (name !== "bash" && (name !== "spider" || !["exec", "exec_file", "batch", "run"].includes(String(action)))) return "dim";
@@ -958,6 +967,9 @@ export function toolCardBarColor(name: unknown, args: unknown, result: unknown, 
     const runs = Array.isArray(listed) ? listed : single ? [single] : [];
     const statuses = runs.map(run => field(run, "status"));
     if (statuses.some(status => status === "failed" || status === "error")) return "error";
+    const chain = field(args, "chain");
+    if (!Array.isArray(field(args, "pipeline")) && Array.isArray(chain) && chain.length > 0
+      && runs.length <= chain.length && statuses.some(status => status === "cancelled")) return "warning";
     if (statuses.some(status => status === "cancelled" || status === "killed")) return "dim";
     if (field(result, "isError") === true) return "error";
     const tasks = field(args, "tasks");
@@ -1158,13 +1170,14 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
     && (info.outcome !== "running" || info.step < info.total)
     && (info.outcome !== "complete" || info.step === info.total);
   const stopped = info?.outcome === "stopped";
-  const background = status === "failed" || stopped ? "toolErrorBg" : status === "done" ? "toolSuccessBg" : "toolPendingBg";
+  const cancelledChain = knownChain && status === "cancelled";
+  const background = cancelledChain ? "toolPendingBg" : status === "failed" || stopped ? "toolErrorBg" : status === "done" ? "toolSuccessBg" : "toolPendingBg";
   const expanded = options?.expanded === true;
   const t = { ...mkTheme(theme, iconStyle, background), modelName };
   const run: RunLike = { name: d.name, agent: d.agent, model: d.model, thinking: d.thinking, status, result: d.output, token_count: d.tokenCount, cost: d.cost, costText: d.costText, compactionCount: d.compactionCount };
   const detail = renderRun(t, { run }, expanded, undefined, true,
-    knownChain ? { step: info.step, total: info.total, compactOutput: true, ...(stopped ? { color: "error" as const } : {}) } : undefined);
-  const barColor = status === "failed" || status === "error" || stopped ? "error"
+    knownChain ? { step: info.step, total: info.total, compactOutput: true, ...(stopped && !cancelledChain ? { color: "error" as const } : {}) } : undefined);
+  const barColor = cancelledChain ? "warning" : status === "failed" || status === "error" || stopped ? "error"
     : status === "done" && (!info || info.outcome === "complete" || (knownChain && info.outcome === "running")) ? "success" : "dim";
   const next = knownChain && info.outcome === "running" && status === "done" && info.step < info.total
     && Array.isArray(info.notStarted) && typeof info.notStarted[0] === "string"
@@ -1179,12 +1192,14 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
       const lines = detail.render(width);
       if (next) {
         lines.push("");
-        lines.push(...cardRow(` ${chainBadge(t, info.step + 1, info.total, "dim")} `, `${t.fg("muted", "Next:")} ${t.bold(next)}`, width, expanded));
+        const marker = chainMarker(t, info.step + 1, info.total, "dim");
+        lines.push(...cardRow(marker, `${t.fg("muted", "Next:")} ${t.bold(next)}`, width, expanded, visibleWidth(marker)));
       }
       if (d.chain?.outcome === "complete" || d.chain?.outcome === "stopped") {
         const headline = d.chain.outcome === "complete" ? "chain complete"
           : `chain stopped at step ${d.chain.step} of ${d.chain.total}: ${d.chain.cause}`;
-        lines.push(...cardRow(cardDetailIndent(), t.fg("toolTitle", headline), width, expanded));
+        const indent = knownChain ? chainNameIndent(t, info.total) : cardDetailIndent();
+        lines.push(...cardRow(indent, t.fg("toolTitle", headline), width, expanded, visibleWidth(indent)));
       }
       return restoreCardBackground(lines, theme, background);
     },

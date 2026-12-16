@@ -21,7 +21,7 @@ const done = (details: object, style: IconStyle, width = 90, expanded = false) =
 function badge(row: string, rgb: string, label: string) {
   expect(row).toContain(`\x1b[38;2;${rgb}m\x1b[48;2;16;16;18m\x1b[1m\x1b[7m ${label} \x1b[27m`);
 }
-function stripe(rows: readonly string[], color: "success" | "error" | "dim") {
+function stripe(rows: readonly string[], color: "success" | "error" | "dim" | "warning") {
   expect(rows.some(row => row.includes(theme.fg(color, "▌")))).toBe(true);
 }
 
@@ -44,6 +44,42 @@ for (const style of ["text", "nerd"] as const) {
       }
       expect(text.join("\n")).not.toMatch(/[●○✓×]/u);
       expect(text.join("\n")).toContain("Build the package");
+    });
+
+    // Break: an active or cancelled step looks like an unstarted pending step.
+    it.each(["queued", "paused", "waiting", "cancelled"])("labels a %s launch step", status => {
+      const rows = launch({ chain: [{ name: "build" }] }, [{ name: "build", agent: "worker", status }], style);
+      const row = rows.find(line => stripTerminalSequences(line).includes("build"))!;
+      expect(stripTerminalSequences(row)).toContain(`· ${status}`);
+    });
+
+    it.each([
+      ["queued", "248;248;242"], ["paused", "255;203;107"],
+      ["waiting", "255;203;107"], ["cancelled", "255;203;107"],
+    ])("colors the %s launch badge distinctly from pending", (status, color) => {
+      const rows = launch({ chain: [{ name: "build" }] }, [{ name: "build", agent: "worker", status }], style);
+      badge(rows.find(line => stripTerminalSequences(line).includes("build"))!, color, "1");
+    });
+
+    const cancelled = { ...notice, status: "cancelled", chain: { outcome: "stopped", step: 2, total: 3, cause: "cancelled", notStarted: ["publish"] } };
+    it("labels and colors a cancelled completion", () => {
+      const rows = done(cancelled, style);
+      const row = rows.find(line => stripTerminalSequences(line).includes("build ·"))!;
+      expect(stripTerminalSequences(row)).toContain("· cancelled");
+      stripe(rows, "warning");
+      expect(rows.some(line => line.includes(theme.fg("error", "▌")))).toBe(false);
+    });
+
+    it("colors the cancelled completion badge warning", () => {
+      const rows = done(cancelled, style);
+      badge(rows.find(line => stripTerminalSequences(line).includes("build ·"))!, "255;203;107", "2");
+    });
+
+    it("uses a non-error background for a cancelled completion", () => {
+      const bgTheme = { fg: (_token: string, text: string) => text, bg: (token: string, text: string) => `[${token}]${text}` };
+      const shell = renderSubagentDone({ details: cancelled }, {}, bgTheme, style).render(90).join("\n");
+      expect(shell).toContain("[toolPendingBg]");
+      expect(shell).not.toContain("[toolErrorBg]");
     });
 
     // Break: a missing status is presented as an active white step.
@@ -80,13 +116,13 @@ for (const style of ["text", "nerd"] as const) {
     });
 
     // Break: terminal outcomes lose their reason, imply a next launch, or paint a stop green.
-    it("preserves terminal outcomes and paints every stopped chain red", () => {
+    it("preserves terminal outcomes and paints stopped failures red", () => {
       const complete = done({ ...notice, chain: { outcome: "complete", step: 3, total: 3, notStarted: [] } }, style);
       expect(plain(complete).join("\n")).toContain("chain complete");
       expect(plain(complete).join("\n")).toContain("step 3 of 3");
       expect(plain(complete).join("\n")).not.toContain("Next:");
       stripe(complete, "success");
-      for (const status of ["done", "failed", "cancelled"]) {
+      for (const status of ["done", "failed"]) {
         const rows = done({ ...notice, status, chain: { outcome: "stopped", step: 2, total: 3, cause: "provider failed", notStarted: ["publish"] } }, style);
         const text = plain(rows);
         expect(text.join("\n")).toContain("chain stopped at step 2 of 3: provider failed");
@@ -109,6 +145,50 @@ for (const style of ["text", "nerd"] as const) {
         expect(text).not.toContain("Next:");
       }
       expect(plain(done({ ...notice, status: undefined }, style)).join("\n")).not.toContain("Next:");
+    });
+
+    // Break: wrapped rows return to the generic card indent instead of the badge's name column.
+    it.each([3, 12])("aligns wrapped chain headers for %i steps", total => {
+      const args = { action: "run", chain: Array.from({ length: total }, () => ({})) };
+      const details = { runs: [{ name: "alpha beta gamma delta epsilon", agent: "worker", status: "running" }] };
+      const rows = plain(renderSpiderResult({ details }, { expanded: true }, theme, { args, iconStyle: style }).render(26));
+      const nameRow = rows.findIndex(row => row.includes("alpha beta"));
+      const nameColumn = rows[nameRow].indexOf("alpha");
+      expect(rows[nameRow + 1].search(/\S/u)).toBe(nameColumn);
+      expect(rows.join(" ").replace(/\s+/gu, " ")).toContain("alpha beta gamma delta epsilon · worker");
+    });
+
+    it.each([3, 12])("aligns thinking notices for %i steps", total => {
+      const args = { action: "run", chain: Array.from({ length: total }, () => ({})) };
+      const details = { runs: [{ name: "build", agent: "worker", status: "running" }],
+        thinkingDiagnostics: [{ requested: "max", effective: "high", notice: "notice alpha beta gamma delta epsilon zeta" }] };
+      const rows = plain(renderSpiderResult({ details }, { expanded: true }, theme, { args, iconStyle: style }).render(26));
+      const column = rows.find(row => row.includes("build"))!.indexOf("build");
+      const line = rows.findIndex(row => row.includes("notice alpha"));
+      expect(rows[line].indexOf("notice")).toBe(column);
+      expect(rows[line + 1].search(/\S/u)).toBe(column);
+      expect(rows.slice(line).join(" ").replace(/\s+/gu, " ")).toContain("notice alpha beta gamma delta epsilon zeta");
+    });
+
+    it.each([3, 12])("aligns terminal outcome text for %i steps", total => {
+      for (const outcome of ["complete", "stopped"]) {
+        const info = { outcome, step: total, total, cause: "alpha beta gamma delta", notStarted: [] };
+        const rows = plain(done({ ...notice, output: "", chain: info }, style, 28, true));
+        const column = rows.find(row => row.includes("build ·"))!.indexOf("build");
+        const line = rows.findIndex(row => row.includes("chain "));
+        expect(rows[line].indexOf("chain ")).toBe(column);
+        if (outcome === "stopped") expect(rows[line + 1].slice(1).search(/\S/u) + 1).toBe(column);
+      }
+    });
+
+    it.each([3, 12])("aligns a wrapped Next row for %i steps", total => {
+      const step = total === 3 ? 1 : 10;
+      const next = plain(done({ ...notice, output: "", chain: { outcome: "running", step, total, notStarted: ["alpha beta gamma delta epsilon zeta"] } }, style, 28, true));
+      const column = next.find(row => row.includes("build ·"))!.indexOf("build");
+      const nextRow = next.findIndex(row => row.includes("Next:"));
+      expect(next[nextRow].indexOf("Next:")).toBe(column);
+      expect(next[nextRow + 1].slice(1).search(/\S/u) + 1).toBe(column);
+      expect(next.slice(nextRow).map(row => row.slice(1)).join(" ").replace(/\s+/gu, " ")).toContain("Next: alpha beta gamma delta epsilon zeta");
     });
 
     // Break: wrapped completion output jumps left when the card is expanded.

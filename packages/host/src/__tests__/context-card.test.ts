@@ -28,6 +28,13 @@ describe("context usage card", () => {
   });
 
   it.each([
+    [999_949, "999.9k"], [999_950, "1M"], [999_999, "1M"], [1_000_000, "1M"],
+  ])("formats %i without a 1000k count", (count, label) => {
+    const text = plain(body({ ...report, tokens: count, contextWindow: count }));
+    expect(text).toContain(`${label} / ${label} tokens`);
+  });
+
+  it.each([
     ["below", 14.4, "Next: checkpoint at 30%", "text"],
     ["checkpoint", 30, "Next: warning at 35%", "warning"],
     ["warning", 35, "Next: compact at 40%", "orange"],

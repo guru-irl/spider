@@ -222,6 +222,10 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       // Runner needs the requested level to record adjustment notices in the run log.
       return { launch: { ...item, model, thinking: resolution.requested }, card: { ...markers, thinking: resolution.effective } };
     };
+    // Ownership evidence is keyed by row identity and must survive DB shutdown.
+    // Only pending steps need a predicted thinking level; started rows have their own.
+    const markStarted = (row: RunRow, { fallback, override }: { fallback?: boolean; override?: boolean }) =>
+      Object.assign(row, { ...(fallback && { fallback }), ...(override && { override }) });
     if (stages) {
       const prepared = (stages as PipelineStage[]).map(stage => prepare(stage));
       const pipeline = prepared.map(item => item.launch);
@@ -233,10 +237,10 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       coords.pipelines.push(coord);
       const { pipelineId, firstRunId } = coord.start({ pipeline, handoff: args.handoff ?? "intercom" });
       const first = store.get(firstRunId);
-      const runs = prepared.map(({ launch, card }, index) => ({
+      const runs = prepared.map(({ launch, card }, index) => index === 0 && first ? markStarted(first, card) : {
         agent: launch.agent, name: launch.name, model: launch.model, ...card,
-        ...(index === 0 ? first ?? { id: firstRunId, status: "running" } : { status: "pending" }),
-      }));
+        ...(index === 0 ? { id: firstRunId, status: "running" } : { status: "pending" }),
+      });
       return { content: `pipeline ${pipelineId} started (${pipeline.length} stages), first run ${firstRunId}`,
         details: withWarning({ pipelineId, firstRunId, runs }) };
     }
@@ -263,7 +267,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
         name: step.name, agent: step.agent ?? "worker", status: "pending" as const,
         model: step.model, task: step.task, ...prepared[index + 1].card,
       })) : [];
-      const runs = [{ ...prepared[0].card, ...first }, ...pending];
+      const runs = [markStarted(first, prepared[0].card), ...pending];
       const list = runs.map(r => `  • ${r.name ?? r.agent}${"id" in r ? ` — ${r.id}` : ""} (${r.status})`).join("\n");
       const notStarted = stopped && chain.length > 1 ? [`later steps not started: ${chain.slice(1).map(step => step.name ?? step.agent ?? "worker").join(", ")}`] : [];
       return { content: [`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), details: withWarning({ chain: chain.length, first: first.name ?? first.agent, runs }) };
@@ -274,11 +278,11 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       const rows = await runParallel(runner, tasks, { concurrency: args.concurrency, context: args.context ?? "fresh", skill, async: true });
       const cards = prepared.flatMap(({ launch, card }) => Array.from({ length: launch.count ?? 1 }, () => card));
       const list = rows.map((r: any) => `  • ${r.name ?? r.agent} — ${r.id} (${r.status})`).join("\n");
-      return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows.map((row, i) => ({ ...cards[i], ...row })) }) };
+      return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows.map((row, i) => markStarted(row, cards[i])) }) };
     }
     const { launch, card } = prepare(args);
     const row: any = await runSingle(runner, { agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, context: args.context ?? "fresh", async: true });
-    return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: { ...card, ...row } }) };
+    return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: markStarted(row, card) }) };
   };
 }
 

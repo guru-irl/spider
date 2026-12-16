@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -36,6 +36,12 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
   const evidenceGate = new Promise<void>(r => { release = r; }), evidenceSeen = new Promise<void>(r => { seen = r; }), toolCollected = new Promise<void>(r => { collected = r; });
   let collecting!: () => void;
   const collectionStarted = new Promise<void>(resolve => { collecting = resolve; });
+  // Vitest can time out while release is still pending. Cancel that launch and
+  // wait for the fixture's finally block before another case installs its spy.
+  const launch = new AbortController();
+  let cleaned!: () => void;
+  const cleanup = new Promise<void>(resolve => { cleaned = resolve; });
+  if (slowObservable) onTestFinished(async () => { launch.abort(); await cleanup; });
   let executing: ReturnType<typeof runExec> | undefined;
   let receiptVisible = !delayedReceipt, intervalExpired = false, collectionIntervals = 0;
   const receiptReads: { durationMs: number; nativeFinished: boolean }[] = [];
@@ -90,12 +96,15 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
       }) as typeof setTimeout);
       restoreDeadline = () => { spy.mockRestore(); };
     }
-    executing = runExec({ language: 'shell', code: (slowObservable ? `while [ ! -f '${exitFile}' ]; do sleep 0.1; done; ` : 'sleep 0.2; ') + 'printf "conflict-output\\n"; exit 23', on: target.on }, { cwd: h.root, remote, owner: h.owner! });
+    executing = runExec({ language: 'shell', code: (slowObservable ? `while [ ! -f '${exitFile}' ]; do sleep 0.1; done; ` : 'sleep 0.2; ') + 'printf "conflict-output\\n"; exit 23', on: target.on }, { cwd: h.root, remote, owner: h.owner!, signal: slowObservable ? launch.signal : undefined });
     const store = createJobStore(journalRoot, h.owner!.sessionId);
     if (slowObservable) {
       // CLI startup can outlast the old setup poll. The monitor persists running
       // before entering the collector, which is held until we observe the renewal.
-      const premature = executing.then(() => { throw new Error('Execution settled before the live command was allowed to exit'); });
+      const premature = executing.then(({ details }) => {
+        const result = details as RemoteResult;
+        throw new Error(`Execution settled before the live command was allowed to exit: ${result.outcome}, exit ${result.exitCode}`);
+      });
       await Promise.race([collectionStarted, premature]);
       expect((await store.read()).jobs[0]?.phase.kind).toBe('running');
       await Promise.race([expect.poll(() => collectionIntervals, { timeout: 5000 }).toBeGreaterThanOrEqual(2), premature]);
@@ -152,7 +161,7 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
     try {
       restoreDeadline(); receiptVisible = true; release(); await writeFile(exitFile, 'exit'); await jobs?.reconcile(); await executing?.catch(() => {}); source?.dispose(); await jobs?.shutdown('reload'); output?.dispose(); vi.unstubAllEnvs(); await h.close();
       expect(await h.remainingOwnedResources()).toEqual([]);
-    } finally { restoreTransport?.(); }
+    } finally { cleaned(); restoreTransport?.(); }
   }
 }
 it('a plain local command keeps its pre-fix result text byte-identical', async () => {

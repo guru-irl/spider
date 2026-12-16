@@ -119,9 +119,7 @@ When a reviewed plan is ready and the user has not already chosen a method,
 offer **Subagent-driven** (fresh worker and read-only reviewer per task) or
 **Inline** (implement tasks in this session, then one fresh whole-branch
 `spider run` reviewer). If the user supplied a method, keep it. The final
-review in either method uses `context:"fresh"`, an explicit
-provider-qualified `model:` resolved from reviewer role defaults via
-`spider control models`, and a read-only task. Children report asynchronously
+review in either method uses `context:"fresh"`, the configured reviewer defaults, and a read-only task. Children report asynchronously
 through `spider.subagent_done`; do not poll. `spider message` does not
 resume a headless child. Pipeline `handoff:"intercom"` starts a fresh
 continuation child.

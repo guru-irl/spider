@@ -163,8 +163,19 @@ describe("run action routing", () => {
     expect((res as any).content).toContain("worker");
   });
 
+  it("rejects invalid or misplaced profiles before launching any child", async () => {
+    const handler = makeRunHandler({ makeStore: () => { throw Error("started setup"); } });
+    const worker = { agent: "worker", task: "do" };
+    for (const agent of ["worker_complex", "reviewer"]) {
+      const bad = { ...worker, agent, profile: "complex" };
+      for (const args of [bad, { ...worker, profile: "heavy" }, { tasks: [worker, bad] }, { chain: [worker, bad] }, { pipeline: [worker, bad] }, { profile: "complex", tasks: [worker] }]) {
+        await expect(handler(args, { cwd: "." })).rejects.toThrow(/profile/i);
+      }
+    }
+  });
+
   it("resolves each pipeline stage using the shared explicit, role-default, parent order", async () => {
-    const db = freshDb();
+    const db = isolatedRunDb();
     const store = new RunStore(db);
     let stages: any[] = [];
     const handler = makeRunHandler({
@@ -172,9 +183,19 @@ describe("run action routing", () => {
       makeRunner: () => ({ runAsync: () => { throw new Error("stubbed coordinator"); } }) as any,
       makePipeline: () => ({ start: (o: any) => { stages = o.pipeline; return { pipelineId: "p", firstRunId: "r" }; }, dispose() {} }) as any,
     });
-    const ctx: any = { db, globalDb: db, sessionId: "pipeline-model", cwd: process.cwd(), project: { dbPath: testScratchPath("pipeline.db") }, pi: { events: { on() {}, emit() {} } }, model: { id: "prov/parent:low" }, modelDefaults: { reviewer: "prov/reviewer:high" } };
+    const ctx: any = { db, globalDb: db, sessionId: "pipeline-model", cwd: process.cwd(), project: { dbPath: db.raw.name }, pi: { events: { on() {}, emit() {} } }, model: { id: "prov/parent:low" }, modelDefaults: { reviewer: "prov/reviewer:high" } };
     await handler({ pipeline: [{ agent: "reviewer", task: "review" }, { agent: "worker", task: "work" }, { agent: "reviewer", task: "explicit", model: "prov/explicit:medium" }] }, ctx);
     expect(stages.map(s => [s.model, s.thinking])).toEqual([["prov/reviewer", "high"], ["prov/parent", "low"], ["prov/explicit", "medium"]]);
+    ctx.modelDefaults.worker_complex = "prov/complex:high";
+    const result = await handler({ pipeline: [
+      { agent: "worker", name: "build", task: "work", profile: "complex" },
+      { agent: "reviewer", name: "verify", task: "review", model: "prov/other:low" },
+    ] }, ctx);
+    expect(stages[0]).toMatchObject({ agent: "worker", model: "prov/complex", thinking: "high" });
+    expect(result.details.runs).toMatchObject([
+      { name: "build", id: "r", model: "prov/complex" },
+      { name: "verify", status: "pending", model: "prov/other", override: true },
+    ]);
   });
 
   it("forwards resolved thinking to the runner for single, parallel and chain modes", async () => {
@@ -199,6 +220,14 @@ describe("run action routing", () => {
     await handler({ chain: [{ agent: "worker", task: "chain", model: "prov/chain:medium" }] }, ctx);
     expect(seen).toHaveLength(3);
     expect(seen.map(s => [s.model, s.thinking])).toEqual([["prov/explicit", "xhigh"], ["prov/review", "high"], ["prov/chain", "medium"]]);
+    ctx.modelDefaults.worker = "prov/regular:medium";
+    const task = { agent: "worker", profile: "complex", task: "compare" };
+    expect((await handler(task, ctx)).details.run).toMatchObject({ model: "prov/regular", thinking: "medium", fallback: true });
+    ctx.modelDefaults.worker_complex = "prov/complex:high";
+    const parallel = await handler({ tasks: [{ ...task, count: 2 }, { ...task, profile: "regular", thinking: "medium" }] }, ctx);
+    expect(parallel.details.runs.map((row: any) => !!row.override)).toEqual([false, false, true]);
+    await handler({ chain: [task] }, ctx);
+    expect(seen.slice(-3).map(s => [s.agent, s.model, s.thinking])).toEqual([["worker", "prov/complex", "high"], ["worker", "prov/regular", "medium"], ["worker", "prov/complex", "high"]]);
   });
 
   it("forwards resolved thinking through the real coordinator at initial and handoff stages", async () => {

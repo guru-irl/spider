@@ -71,15 +71,7 @@ on main without explicit consent.
 
 ## Model Routing and Runtime
 
-Before **each** `spider run`, check `spider control models` for current role
-defaults, resolve a model for the role, and pass an explicit
-**provider-qualified** `model:`. Routing precedence is explicit model, then
-worktree-local override, then global default, then shipped role default, then parent model. The role
-lookup does not itself supply the explicit argument: put its resolved value on
-every worker, fixer and reviewer run, including each pipeline stage. Scale
-reasoning to the task. Set `thinking` on EACH parallel, chain or pipeline
-item; top-level `thinking` applies only to a single run. If a default is unavailable, resolve it before dispatch,
-not by omitting `model:`. No model name in this skill is a fixed policy.
+Use the configured worker by default. For harder tasks, set `profile:"complex"` on the worker. Omit `model` and `thinking` unless the user requests an override. Set profiles and overrides on each parallel task, chain step or pipeline stage. Use `spider control models` to inspect the effective assignments. Do not copy model names from memory.
 
 `spider run` children start in the background and report via a
 `spider.subagent_done` message. **There is no blocking wait or polling.**
@@ -92,7 +84,7 @@ report, findings and diff paths.
 
 For phases fully specifiable up front, `spider run` supports
 `pipeline:[worker, reviewer], handoff:"intercom"`. Each stage is a **new**
-child and needs its own explicit provider-qualified model and fresh context.
+child with its own role and fresh context.
 The controller supplies BASE and the absolute plan path to the worker stage;
 the worker generates `review-package` from BASE..HEAD, checks that the report
 and package exist, and hands their absolute paths and HEAD to the reviewer.
@@ -112,9 +104,7 @@ Never paste the whole plan or past conversation. A genuinely small batch of
 independent same-shape edits may share one brief and review, but name every
 file explicitly. Implementers must not dispatch nested workers or reviewers.
 
-Dispatch `spider run` with `agent:"worker"`, `context:"fresh"`, an explicit
-provider-qualified `model:` from the worker role default, and a concrete
-task. Ask for TDD RED/GREEN evidence, covering tests, self-review and report
+Dispatch `spider run` with `agent:"worker"`, `context:"fresh"` and a concrete task. Ask for TDD RED/GREEN evidence, covering tests, self-review and report
 status. No two workers edit this branch at once. After dispatch, continue
 local work; process its terminal message when it arrives.
 
@@ -136,8 +126,7 @@ local work; process its terminal message when it arrives.
 
 The task reviewer receives absolute brief, report and review-package paths
 plus exact Global Constraints via [task-reviewer-prompt.md](task-reviewer-prompt.md).
-Run with `agent:"reviewer"`, `context:"fresh"` and explicit role-default
-provider-qualified `model:`. Reviews are **read-only**: no source, index or
+Run with `agent:"reviewer"`, `context:"fresh"` and the configured reviewer model. Reviews are **read-only**: no source, index or
 branch edits, no nested subagents. Require **two verdicts**, spec compliance
 and task quality; resolve every `⚠️ Cannot verify from diff` yourself. Do not
 pre-rate findings or ask reviewers to ignore a named defect. Reviewers read
@@ -159,8 +148,7 @@ five rounds per task. Send the open findings verbatim, the original brief,
 report and diff paths, and the partial-tree state to the new worker. Name the
 covering tests, require it to append its fix command/output to the report,
 and capture `FIX_BASE` (the HEAD the previous reviewer saw) before the fix.
-Rounds 4 and 5 may use a more capable available worker model after checking
-current role routing. Do not assume the original worker can be resumed, even
+Rounds 4 and 5 may use the complex worker profile. Do not assume the original worker can be resumed, even
 in rounds 1 through 3. Check fix test evidence before review. Generate
 `bash scripts/review-package PLAN_FILE FIX_BASE HEAD`, then run a **fresh**
 read-only reviewer with [re-review-prompt.md](re-review-prompt.md). It marks
@@ -198,8 +186,7 @@ open unruled Critical/Important findings.
 
 After all tasks, run `bash scripts/review-package PLAN_FILE MERGE_BASE HEAD`
 using the recorded branch merge base (not the last task BASE). Run a **fresh**
-read-only `spider run` reviewer with `context:"fresh"`, an explicit
-provider-qualified reviewer model from `spider control models`, the
+read-only `spider run` reviewer with `context:"fresh"`, the
 [whole-branch review template](../requesting-code-review/code-reviewer.md),
 and absolute package/plan/spec/ledger paths. Give it deferred minors and
 rulings to triage. Await the `spider.subagent_done` event, not a poll.

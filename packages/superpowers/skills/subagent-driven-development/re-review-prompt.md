@@ -2,14 +2,12 @@
 
 Use after a fix round. Review only the previous findings and the fix diff, not
 unchanged code. The controller dispatches a **fresh** `spider run` reviewer
-with `context:"fresh"` and an explicit provider-qualified `model:` resolved
-from `spider control models` role defaults.
+with `context:"fresh"` and the configured reviewer defaults.
 
 ```text
 spider run:
   agent: reviewer
   context: "fresh"
-  model: [PROVIDER-QUALIFIED REVIEWER MODEL FROM ROLE DEFAULTS]
   task: |
     Re-review Task N fix round R. Read [BRIEF_FILE], [REPORT_FILE]
     (including appended fix results), and [DIFF_FILE]. The prior findings

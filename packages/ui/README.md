@@ -68,7 +68,7 @@ This package does not do the following, by design:
 | `stats-view.ts` | `renderStats` and `StatsView` show token savings, row counts, and a per-model table. |
 | `insights-view.ts` | `renderInsights` and `InsightsView` show the organism's learning graph as a stats line, a node list, and an edge list. Both lists have a length cap. |
 | `models-model.ts` | Exports `catalogRows`, `resolveDefault`, `MODEL_ROLES` and `ModelThinkingDisplay`. The module groups the model catalog by tier and marks which entries are configured role defaults. |
-| `models-view.ts` | `renderModels` and `ModelsView` show one section per tier. Each model gets one line with an availability glyph, thinking and vision badges, and role-default markers. |
+| `models-view.ts` | `renderAssignments` aligns agent and automation assignments and expands to show provider references, sources and supported levels. `renderModels` still displays saved catalog results. |
 | `config-schema.ts` | Exports `CONFIG_SCHEMA`, `createConfigSchema`, `getField` and `coerce`. These define the declarative schema, with reviewer thinking enums that host injects, and convert strings to typed values with min, max and enum checks. |
 | `config-model.ts` | Exports `buildConfigModel` and `readPath`. The module resolves each field's current value against a config object. It checks the flat dotted key first, then falls back to walking the nested object. |
 | `config-view.ts` | `renderConfig` and `ConfigView` show one section per group and one status row per field (default or overridden), with a restart marker where it applies. |

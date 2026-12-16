@@ -204,7 +204,7 @@ The global-only `conversations.enabled` setting defaults to `true`. To turn it o
 | `doctor` | Check health and compare the loaded bundle with the installed one. |
 | `config` | Read, set, or unset configuration keys. |
 | `memory` | Use `pending`, `approve`, `reject`, `status`, or `forget`. |
-| `models` | List the model catalog. `op:"set"` sets a global role default. `control models clear` with `op:"clear"` removes a local role override. |
+| `models` | Show effective assignments. Expand for provider references, sources and supported levels. Use `worker_complex` for the complex worker profile. `op:"set"` sets a global role default. `control models clear` with `op:"clear"` removes a local role override. |
 | `stats` | Show token savings and row counts. |
 | `insights` | Inspect the learning graph. |
 | `skill` | Use `sub:"curate"` to run curation, with optional `force` and `consolidate`. |

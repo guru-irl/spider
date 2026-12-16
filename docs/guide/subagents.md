@@ -30,7 +30,7 @@
 - Other actions that take `cwd`, such as `todo`, use the project database of that directory.
 
 ```text
-spider run agent:"reviewer" task:"Review the parser diff; do not edit source" model:"github-copilot/claude-opus-5.5" thinking:"high" context:"fresh"
+spider run agent:"reviewer" task:"Review the parser diff; do not edit source" context:"fresh"
 spider kill id:"<run-id>"
 ```
 
@@ -56,12 +56,13 @@ To protect the working tree from accidental edits by a reviewer, keep the review
 
 ## Models and thinking
 
-- Prefix each model reference with its provider, and use a model that pi has credentials for.
-- For a single run, set `model` and `thinking` at the top level. For tasks, chain steps and pipeline stages, set them on each item.
+- Omit `model` and `thinking` to use Spider’s configuration. A model name from memory can be stale and overrides the current assignment.
+- Use `spider run agent:"worker" profile:"complex" task:"Plan the parser migration"` for harder work. Only workers accept `profile`. It defaults to `regular`. If `worker_complex` is unset, Spider uses the regular worker and marks the fallback.
+- For a single run, set `profile` or an explicit `model` or `thinking` override at the top level. For tasks, chain steps and pipeline stages, set them on each item. Use an authenticated `provider/model` for an override. The launch card marks overrides.
 - The thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
 - A suffix such as `provider/model:max` also sets the thinking level. An explicit thinking field overrides the suffix. Children receive the resolved level through `--thinking`.
 - [Configuration](configuration.md#model-role-defaults) lists the model role defaults and their precedence.
-- The models card lists the levels each model supports, based on pi's `reasoning` and `thinkingLevelMap`. A level mapped to an explicit `null` is unsupported, and so is an omitted `xhigh` or `max`.
+- Expand the models card to see the levels each assigned model supports, based on pi's `reasoning` and `thinkingLevelMap`. A level mapped to an explicit `null` is unsupported, and so is an omitted `xhigh` or `max`.
 - If a level is missing, pi uses the next supported higher level, or a lower one if there is no higher one. Run details and completion notices report `thinking adjusted` or `thinking capped`.
 - A thinking request on a model without reasoning reports thinking as off. For unknown models, the effective level stays unverified.
 - When a provider's mapping differs from the pi level, diagnostics name the mapping. Aliases that the provider honors stay in the structured receipt metadata and raise no warning.

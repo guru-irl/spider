@@ -1,3 +1,4 @@
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ThemeAdapter } from "../agents/types.js";
 import { icon } from "../icons.js";
 import type { ModelEntry } from "@spider/models";
@@ -58,4 +59,61 @@ export class ModelsView {
     this.cachedWidth = width;
     return this.cachedLines;
   }
+}
+
+export interface ModelAssignment {
+  role: string;
+  model?: string;
+  source: string;
+  thinkingSource?: string;
+  thinking?: string;
+  requested?: string;
+  supported?: readonly string[];
+  invalid?: boolean;
+  unavailable?: boolean;
+  fallback?: boolean;
+}
+
+const labels: Record<string, string> = {
+  worker_complex: "Complex worker", background_review: "Background review",
+  memory_review: "Memory review", skill_review: "Skill review",
+};
+
+/** Use one set of column stops for both groups. Pi owns expansion and wrapping. */
+export function renderAssignments(rows: ModelAssignment[], theme: ThemeAdapter, width: number, expanded: boolean): string[] {
+  const indent = cardDetailIndent();
+  const lines: string[] = [];
+  const items = rows.map(row => ({ ...row,
+    label: labels[row.role] ?? row.role[0].toUpperCase() + row.role.slice(1),
+    name: row.model ? theme.modelName?.(row.model)?.trim() || row.model.slice(row.model.indexOf("/") + 1) : "—",
+  }));
+  const roleWidth = Math.max(4, ...items.map(item => visibleWidth(item.label)));
+  const modelWidth = Math.max(5, Math.min(width - indent.length - roleWidth - 12, Math.max(...items.map(item => visibleWidth(item.name)))));
+  const cell = (text: string, size: number) => {
+    const clipped = truncateToWidth(text, size, "…");
+    return clipped + " ".repeat(size + 2 - visibleWidth(clipped));
+  };
+  for (const agents of [true, false]) {
+    const group = items.filter(item => isAgentModelRole(item.role) === agents);
+    if (!group.length) continue;
+    lines.push(indent + sectionRule(theme, agents ? "AGENTS" : "AUTOMATION", Math.max(1, width - indent.length)));
+    lines.push(indent + theme.fg("dim", cell("Role", roleWidth) + cell("Model", modelWidth) + "Thinking"));
+    for (const row of group) {
+      const level = row.thinking ?? (row.unavailable || row.invalid ? "—" : "default");
+      const flags = [row.invalid ? "invalid" : row.unavailable ? "unavailable" : "",
+        row.fallback ? "worker fallback" : "", row.requested && row.thinking && row.requested !== row.thinking ? `from ${row.requested}` : ""].filter(Boolean);
+      const line = indent + cell(agents ? theme.italic?.(row.label) ?? row.label : row.label, roleWidth)
+        + cell(theme.fg("text", row.name), modelWidth) + theme.fg("muted", level);
+      const note = theme.fg(row.invalid || row.unavailable ? "error" : "muted", flags.join(" · "));
+      if (!flags.length) lines.push(line);
+      else if (visibleWidth(line) + 2 + visibleWidth(note) <= width) lines.push(line + "  " + note);
+      else lines.push(line, indent + "  " + note);
+      if (expanded) {
+        const thinking = row.thinkingSource && row.thinkingSource !== row.source ? ` · thinking: ${row.thinkingSource}` : "";
+        const levels = row.supported?.length ? ` · supports ${row.supported.join(", ")}` : "";
+        lines.push(indent + "  " + theme.fg("dim", `${row.model ?? "—"} · ${row.source}${thinking}${levels}`));
+      }
+    }
+  }
+  return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
 }

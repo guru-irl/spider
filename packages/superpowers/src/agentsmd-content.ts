@@ -49,8 +49,11 @@ Prefer \`spider\` verbs over raw built-ins:
 - \`spider run\` — dispatch subagents (single / chain / parallel / pipeline,
   always async). Use one or two words describing the job (e.g. fresh-weights),
   or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).
-  Pass an explicit **provider-qualified** \`model:\` (e.g.
-  \`github-copilot/gpt-6.1-sol\`) scaled to task complexity, plus \`thinking:\`.
+  Use Spider's configured role defaults, not model names from memory. For harder
+  work use \`agent:"worker"\` with \`profile:"complex"\`; regular is the default.
+  Omit \`model\` and \`thinking\` unless the user requests an override. Put profiles
+  and overrides on each task, chain step or pipeline stage. Inspect assignments
+  with \`spider control models\`.
   Answer a waiting child by run ID with \`spider message\`.
   Only completion sends \`spider.subagent_done\`.
   For multi-phase work use

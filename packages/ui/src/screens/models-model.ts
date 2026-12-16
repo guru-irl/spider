@@ -2,8 +2,8 @@ import type { ModelEntry, Tier } from "@spider/models";
 
 /** Configurable model defaults include agent roles and internal model uses. */
 const MODEL_ROLE_KIND: Record<string, "agent" | "internal"> = {
-  reviewer: "agent", worker: "agent", scout: "agent", planner: "agent", researcher: "agent",
-  oracle: "agent", digest: "internal", self_name: "internal", upstream_watch: "internal", watcher: "agent",
+  worker: "agent", worker_complex: "agent", reviewer: "agent", planner: "agent", researcher: "agent",
+  oracle: "agent", scout: "agent", watcher: "agent", digest: "internal", self_name: "internal", upstream_watch: "internal",
 };
 export const MODEL_ROLES: string[] = Object.keys(MODEL_ROLE_KIND);
 

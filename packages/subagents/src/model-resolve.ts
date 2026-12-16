@@ -1,4 +1,4 @@
-import { resolveThinking, type ThinkingModel, type ThinkingResolution } from "@spider/db-core";
+import { stripThinkingSuffix, thinkingFromModel, resolveThinking, type ThinkingModel, type ThinkingResolution } from "@spider/db-core";
 
 /**
  * Resolve a subagent model id to a provider-qualified ref.
@@ -69,15 +69,16 @@ export function resolveRoleModel(
 export function listPiModels(registry: unknown): ListedModel[] {
   try {
     const r = registry as { getAll?: () => unknown[]; getAvailable?: () => unknown[] } | undefined;
-    if (typeof r?.getAll !== "function") return [];
+    if (!r) return [];
     const availableKeys = new Set<string>();
     const hasAvailability = typeof r.getAvailable === "function";
+    const available = r.getAvailable?.() ?? [];
     if (hasAvailability) {
-      for (const m of (r.getAvailable!() ?? []) as Array<Record<string, unknown>>) {
+      for (const m of available as Array<Record<string, unknown>>) {
         availableKeys.add(`${String(m.provider ?? "")}/${String(m.id ?? "")}`);
       }
     }
-    return ((r.getAll() ?? []) as Array<Record<string, unknown>>).map((m) => {
+    return ((r.getAll?.() ?? available) as Array<Record<string, unknown>>).map((m) => {
       const provider = String(m.provider ?? "");
       const id = String(m.id ?? "");
       return {
@@ -94,12 +95,39 @@ export function listPiModels(registry: unknown): ListedModel[] {
 
 /** Resolve capabilities from pi's public registry, never from family heuristics. */
 export function resolveModelThinking(registry: unknown, ref?: string, requested?: string): ThinkingResolution {
-  const r = registry as { find?: (provider: string, id: string) => ThinkingModel | undefined; getAll?: () => Array<ThinkingModel & { provider: string; id: string }> } | undefined;
+  type List = () => Array<ThinkingModel & { provider: string; id: string }>;
+  const r = registry as { find?: (provider: string, id: string) => ThinkingModel | undefined; getAll?: List; getAvailable?: List } | undefined;
   const slash = ref?.indexOf("/") ?? -1;
   let model: ThinkingModel | undefined;
   try {
     if (ref && slash > 0 && r?.find) model = r.find(ref.slice(0, slash), ref.slice(slash + 1));
-    else model = r?.getAll?.().find(m => `${m.provider}/${m.id}` === ref || m.id === ref);
+    if (!model) model = (r?.getAll?.() ?? r?.getAvailable?.())?.find(m => `${m.provider}/${m.id}` === ref || m.id === ref);
   } catch { /* Missing capabilities must be reported as unknown, not claimed. */ }
   return resolveThinking(model, requested);
+}
+
+export const WORKER_PROFILES = ["regular", "complex"] as const;
+export interface ModelRequest {
+  agent?: string;
+  profile?: typeof WORKER_PROFILES[number];
+  model?: string;
+  thinking?: string;
+}
+
+/** One resolution policy for the assignment card and all four launch shapes. */
+export function assignmentResolver(registry: unknown, defaults: Record<string, string> = {}, parent?: string):
+  (request: ModelRequest) => { key: string; model?: string; resolution: ThinkingResolution; markers: { fallback?: boolean; override?: boolean } } {
+  const listed = listPiModels(registry);
+  return ({ agent = "worker", profile, model: explicit, thinking }: ModelRequest) => {
+    const complex = agent === "worker" && profile === "complex";
+    const key = complex && defaults.worker_complex !== undefined ? "worker_complex" : agent;
+    const full = resolveRoleModel(explicit, key, defaults, parent);
+    const model = qualifyModelProvider(stripThinkingSuffix(full), listed);
+    const resolution = resolveModelThinking(registry, model, thinking ?? thinkingFromModel(full));
+    const markers = {
+      ...(complex && key === "worker" && explicit === undefined ? { fallback: true } : {}),
+      ...(explicit !== undefined || thinking !== undefined ? { override: true } : {}),
+    };
+    return { key, model, resolution, markers };
+  };
 }

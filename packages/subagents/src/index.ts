@@ -1,4 +1,5 @@
 export * from "./run-store";
+export { assignmentResolver, WORKER_PROFILES } from "./model-resolve";
 export * from "./roam-origin";
 export * from "./blockers";
 export * from "./run-events";

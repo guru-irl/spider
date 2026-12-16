@@ -4,7 +4,7 @@
 // renderResult renders only the BODY. `options.expanded` reflects the in-chat Ctrl+O toggle;
 // `context.args` are the call params; `result.details` is the structured payload.
 import { basename, isAbsolute, posix } from "node:path";
-import { truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
+import { mixColors, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
@@ -28,6 +28,7 @@ import { makeRunCostFormatter } from "./run-credits";
 import { restoreExecDetails } from "./exec-session-storage";
 import { piTheme } from "./agents/theme-adapter";
 import { renderDecisionResult } from "./decisions/card-body.js";
+import { renderContextCard } from "./context-card.js";
 
 interface T { fg(tok: string, s: string): string; bold(s: string): string; italic(s: string): string; bg(tok: string, s: string): string; strong(s: string, color?: string): string; iconStyle?: IconStyle; modelName?: (model: string) => string | undefined; roleTint?: ThemeAdapter["roleTint"]; pill?: ThemeAdapter["pill"]; }
 
@@ -779,6 +780,14 @@ function renderSpiderResultBody(
   }
 
   switch (action) {
+    case "context":
+      return renderContextCard(details, expanded, {
+        fg: t.fg,
+        orange: text => {
+          try { return theme.style(text, { fg: mixColors(theme.colors.warning, theme.colors.error, 0.5, "srgb") }); }
+          catch { return t.fg("warning", text); }
+        },
+      });
     case "ask":
     case "status":
       return renderDecisionResult(action, context?.args?.op, details, result?.content, expanded, t);

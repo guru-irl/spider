@@ -24,7 +24,7 @@ Twenty-four engineering principles. Each is a short skill that an agent applies 
 
 The copies keep upstream's wording, except where a term belongs to another host or to the rest of pstack:
 
-- Skills dispatch subagents through `spider run` (a scout or reviewer role, `context: "fresh"`, told not to edit files). The skills run shell commands through `spider exec`, search through `spider search`, and read web pages through `spider fetch`.
+- Skills dispatch subagents through `spider run` (a researcher, scout or reviewer role, `context: "fresh"`, told not to edit files). The skills run shell commands through `spider exec`, search through `spider search`, and read web pages through `spider fetch`.
 - Skills name agent roles. Spider resolves each model and thinking level from configuration.
 - References to pstack skills that spider does not ship, to pstack's per-platform mappings, and to its model override sheet were removed or rewritten, so each instruction makes sense without them.
 - `why` routes only to sources spider can reach: git and the codebase, GitHub through `gh`, past sessions and memory through `spider search`, and web pages through `spider fetch`. Its connector guides for other services were removed.

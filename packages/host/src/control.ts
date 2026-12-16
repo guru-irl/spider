@@ -227,7 +227,7 @@ export function configReadErrors(cwd: string): string[] { return configLayers(cw
 
 function roleMap(value: unknown): Record<string, string> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim().length > 0));
 }
 
 /** Per-role precedence: explicit local roles shadow global roles, not the entire map. */

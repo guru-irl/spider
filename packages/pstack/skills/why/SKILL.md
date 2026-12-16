@@ -7,7 +7,7 @@ description: "Use for 'why does X work this way', 'why we picked Y', design rati
 
 Investigate the motivation and intent behind code. The companion `how` skill answers what the code does and how it works. `why` answers what forces led to its shape.
 
-Every spawn uses `spider run` with `agent: "scout"`, `context: "fresh"` and instructions not to edit files. Use the configured scout model and thinking level unless the user requests an override.
+Use `spider run` with `agent: "researcher"` for investigators and the synthesizer. Give every child `context: "fresh"` and instructions not to edit files.
 
 Tell every spawn not to edit files, commit, or change external state. Investigators still need `spider exec` (for `git`, `gh`, and `rg`), `spider search`, and `spider fetch`, and the synthesizer needs them for its citation spot-checks, so don't strip those tools.
 
@@ -92,7 +92,4 @@ After Sources Consulted, if the user's `why` question is a precursor to changing
 
 ## Models
 
-Use the scout role for each job. `spider control models` shows the current assignment.
-
-- why investigators: a capable model
-- why synthesizer: a capable model
+Use the configured researcher model and thinking level unless the user requests an override. Reserve `agent: "scout"` for cheap lookups that need no analysis. Check assignments with `spider control models`.

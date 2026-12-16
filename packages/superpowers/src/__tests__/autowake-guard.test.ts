@@ -57,9 +57,9 @@ describe("configured dispatch instructions", () => {
     "using-superpowers/SKILL.md", "using-superpowers/references/pi-tools.md", "writing-plans/SKILL.md", ...pstack,
   ];
   // Match dispatch fields (including JSON and example placeholders), not mentions of overrides.
-  const pin = /provider-qualified|github-copilot\/|\b(?:model|thinking)["'`]?\s*:\s*["'`<]|pass it as `model`/i;
+  const pin = /provider-qualified|github-copilot\/|\b(?:model|thinking)["'`]?\s*:\s*(?:["'`<\[]|[\w.-]+\/|(?:off|minimal|low|medium|high|xhigh|max)\b)|pass it as `model`/i;
   it("detects pinned examples without rejecting override guidance", () => {
-    for (const example of ['model: "other/id"', '"thinking": "low"', 'model: <default>', 'pass it as `model`']) expect(example).toMatch(pin);
+    for (const example of ['model: "other/id"', '"thinking": "low"', 'model: <default>', 'model: [MODEL]', 'model: other/id', 'thinking: low', 'pass it as `model`']) expect(example).toMatch(pin);
     expect('Omit `model` and `thinking` unless requested. Check `spider control models`.').not.toMatch(pin);
   });
   it("keeps managed guidance and all dispatch prompts free of pins", () => {

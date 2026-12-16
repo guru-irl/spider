@@ -139,7 +139,7 @@ export type { StatsInput, StatsSummary, ModelStatRow } from "./screens/stats-col
 export { renderStats, StatsView } from "./screens/stats-view";
 export { renderInsights, InsightsView } from "./screens/insights-view";
 export type { InsightGraphView } from "./screens/insights-view";
-export { catalogRows, resolveDefault, MODEL_ROLES, isAgentModelRole } from "./screens/models-model";
+export { catalogRows, resolveDefault, MODEL_ROLES, CONFIGURABLE_MODEL_ROLES, isAgentModelRole } from "./screens/models-model";
 export type { CatalogRow, TierGroup, ModelThinkingDisplay } from "./screens/models-model";
 export { renderModels, ModelsView, renderAssignments, type ModelAssignment } from "./screens/models-view";
 export { isAbsolutePathList } from "./screens/absolute-paths";

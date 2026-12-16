@@ -114,9 +114,17 @@ export interface ModelRequest {
   thinking?: string;
 }
 
+// A colon can belong to the ID itself. Check the full registry, not just the
+// available models, before treating an unrecognized tail as a bad level.
+function unknownThinkingSuffix(model: string | undefined, listed: ListedModel[]): boolean {
+  if (!model || !model.includes(":")) return false;
+  const known = (ref: string) => listed.some(m => m.id === ref || `${m.provider}/${m.id}` === ref);
+  return !known(model) && known(model.slice(0, model.lastIndexOf(":")));
+}
+
 /** One resolution policy for the assignment card and all four launch shapes. */
 export function assignmentResolver(registry: unknown, defaults: Record<string, string> = {}, parent?: string):
-  (request: ModelRequest) => { key: string; model?: string; resolution: ThinkingResolution; markers: { fallback?: boolean; override?: boolean } } {
+  (request: ModelRequest) => { key: string; model?: string; invalidSuffix: boolean; resolution: ThinkingResolution; markers: { fallback?: boolean; override?: boolean } } {
   const listed = listPiModels(registry);
   return ({ agent = "worker", profile, model: explicit, thinking }: ModelRequest) => {
     const complex = agent === "worker" && profile === "complex";
@@ -125,9 +133,9 @@ export function assignmentResolver(registry: unknown, defaults: Record<string, s
     const model = qualifyModelProvider(stripThinkingSuffix(full), listed);
     const resolution = resolveModelThinking(registry, model, thinking ?? thinkingFromModel(full));
     const markers = {
-      ...(complex && key === "worker" && explicit === undefined ? { fallback: true } : {}),
+      ...(complex && key === "worker" && defaults.worker !== undefined && explicit === undefined ? { fallback: true } : {}),
       ...(explicit !== undefined || thinking !== undefined ? { override: true } : {}),
     };
-    return { key, model, resolution, markers };
+    return { key, model, resolution, markers, invalidSuffix: unknownThinkingSuffix(model, listed) };
   };
 }

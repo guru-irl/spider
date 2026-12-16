@@ -2,7 +2,7 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ThemeAdapter } from "../agents/types.js";
 import { icon } from "../icons.js";
 import type { ModelEntry } from "@spider/models";
-import { catalogRows, isAgentModelRole, type ModelThinkingDisplay } from "./models-model.js";
+import { catalogRows, CONFIGURABLE_MODEL_ROLES, isAgentModelRole, type ModelThinkingDisplay } from "./models-model.js";
 import { CARD_TEXT_COLUMN, cardDetailIndent, cardMarker, sectionRule, fitResultLines, resultTrimmer } from "../renderers/types.js";
 
 /** Model catalog grouped by tier. Each row shows availability, the model reference,
@@ -94,7 +94,7 @@ export function renderAssignments(rows: ModelAssignment[], theme: ThemeAdapter, 
     return clipped + " ".repeat(size + 2 - visibleWidth(clipped));
   };
   for (const agents of [true, false]) {
-    const group = items.filter(item => isAgentModelRole(item.role) === agents);
+    const group = items.filter(item => CONFIGURABLE_MODEL_ROLES.includes(item.role) === agents);
     if (!group.length) continue;
     lines.push(indent + sectionRule(theme, agents ? "AGENTS" : "AUTOMATION", Math.max(1, width - indent.length)));
     lines.push(indent + theme.fg("dim", cell("Role", roleWidth) + cell("Model", modelWidth) + "Thinking"));

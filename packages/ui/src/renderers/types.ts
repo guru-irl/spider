@@ -124,8 +124,23 @@ export type ExecKind = "exec" | "exec_file" | "batch";
  *  Optional so existing/hand-built fixtures that predate this field keep
  *  working (the renderer derives a conservative fallback when absent). */
 export type ExecOutcome = "exited" | "signal" | "spawn-error" | "aborted" | "timeout" | "unknown";
+export interface ExecTransferDetails {
+  direction: "to" | "from";
+  machine: string;
+  source: string;
+  destination: string;
+  sourceName: string;
+  progress?: { transferredBytes: number; totalBytes: number };
+  /** Set only after the copy function returns a verified result. */
+  verified?: boolean;
+  bytes?: number;
+  mode?: number;
+  sha256?: string;
+  note?: string;
+}
 export interface ExecDetails {
   kind: ExecKind; commands: string[]; ok: boolean;
+  transfer?: ExecTransferDetails;
   /** `null` means the exit code genuinely is not known yet, OR a KNOWN outcome
    *  (a signal death or spawn error — see `outcome`/`signal`) that legitimately
    *  never had a numeric one to report. Never rendered as `0` either way. The
@@ -133,7 +148,8 @@ export interface ExecDetails {
    *  order) before ever falling back to a bare "exit unknown" — see those
    *  fields. */
   exitCode: number | null;
-  outLines: number; ms?: number; preview: string[]; indexed?: { source: string; chunks: number };
+  /** Omitted when only a bounded summary is available and the total is unknown. */
+  outLines?: number; ms?: number; preview: string[]; indexed?: { source: string; chunks: number };
   /** Captured tail in stdout-then-stderr order, populated only for expanded completed results. */
   expandedOutput?: { rows: { text: string; stream: "stdout" | "stderr" }[]; hidden: number;
     partial?: { line: number; shownBytes: number; totalBytes: number } };
@@ -167,7 +183,7 @@ export interface ExecDetails {
    *  `batch` aggregate this is the outcome of whichever entry made the batch
    *  a KNOWN failure via a null exitCode (signal/spawn-error) — never set
    *  when the aggregate failure is a real numeric exit code instead. */
-  outcome?: ExecOutcome;
+  outcome?: ExecOutcome | "cancelled" | "release-timeout";
   /** Named signal, present only when `outcome === "signal"`. */
   signal?: string;
   /** C-H2 (batch only): every DISTINCT failure kind present in the batch, in first-seen

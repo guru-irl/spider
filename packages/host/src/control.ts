@@ -154,6 +154,10 @@ function configLayers(cwd: ConfigProject, localRoot = configStateRoot(cwd), glob
     const value = layer.config["models.defaults"];
     if (value !== undefined && (!value || typeof value !== "object" || Array.isArray(value))) {
       errors.push(`invalid models.defaults in ${file}: expected an object`);
+    } else if (value) {
+      for (const [role, ref] of Object.entries(value)) {
+        if (typeof ref !== "string" || !ref.trim()) errors.push(`invalid models.defaults.${role} in ${file}: expected a model reference`);
+      }
     }
     if (Object.hasOwn(layer.config, "subagents.extensions")) {
       const extensions = layer.config["subagents.extensions"];
@@ -223,7 +227,7 @@ export function configReadErrors(cwd: string): string[] { return configLayers(cw
 
 function roleMap(value: unknown): Record<string, string> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
-  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim().length > 0));
 }
 
 /** Per-role precedence: explicit local roles shadow global roles, not the entire map. */

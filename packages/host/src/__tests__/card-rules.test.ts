@@ -14,6 +14,9 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
   const statusGlyphs = (["success", "question", "open", "running", "active", "warning", "failure"] as const)
     .flatMap(role => [icon("text", role), icon(style, role)]).map(glyph => glyph.trimEnd());
   const skillView = fixture.name === "skill view" || fixture.name === "skill view paragraphs";
+  const numbered = fixture.name === "run chain" || fixture.name === "notification: chain stopped";
+  const badge = numbered ? body.map(line => /^( {2,}\d+ {2})\S/u.exec(line)).find(Boolean)?.[1] : undefined;
+  const chainColumn = badge?.length ?? 5;
   for (const [i, line] of body.entries()) {
     if (!line) {
       // Skill instructions retain their own paragraph breaks when expanded.
@@ -28,6 +31,18 @@ function bodyViolations(body: string[], fixture: Pick<Fixture, "name" | "verb" |
     const glyphs = [...statusGlyphs, "$", "↳", icon(style, "result").trimEnd(),
       icon(style, "todoPending").trimEnd(), icon(style, "todoDone").trimEnd()];
     const glyph = glyphs.find(g => marker === g || marker.startsWith(`${g} `));
+    if (numbered) {
+      const rowBadge = /^( {2,}\d+ {2})\S/u.exec(line)?.[1];
+      if (rowBadge) {
+        if (rowBadge.length !== chainColumn) failures.push(["badge column", line]);
+      } else if (glyph) {
+        const first = visibleWidth(line.slice(0, line.indexOf(glyph)));
+        const gap = marker.slice(glyph.length).match(/^ +/u)?.[0] ?? "";
+        if (first !== chainColumn) failures.push(["glyph column", line]);
+        if (gap && first + visibleWidth(glyph + gap) !== chainColumn + 3) failures.push(["glyph text column", line]);
+      } else if (!/^ {4,}\S/u.test(line)) failures.push(["columns", line]);
+      continue;
+    }
     const columns = skillView ? /^ {4,}\S/u : /^ {1}(?:\S| {3}\S)/u;
     if (!columns.test(line)) failures.push(["columns", line]);
     const restartAnnotation = fixture.name === "control config list" && marker.startsWith(`${icon(style, "warning")}restart`);
@@ -60,6 +75,10 @@ test("layout checks reject misplaced glyphs and invalid blank rows", () => {
   expect(bodyViolations(["    continuation"], single, "nerd")).toEqual([]);
   expect(bodyViolations([" ✓  completed"], { ...single, verb: "run" }, "text")).toEqual([]);
   expect(bodyViolations([" ✓ misplaced"], { ...single, verb: "run" }, "text")).toContainEqual(["glyph text column", " ✓ misplaced"]);
+  const chain = { ...single, name: "run chain", verb: "run" };
+  expect(bodyViolations(["  1  build", "     ↳  task"], chain, "text")).toEqual([]);
+  expect(bodyViolations(["  1  build", " ↳  task"], chain, "text")).toContainEqual(["glyph column", " ↳  task"]);
+  expect(bodyViolations(["  1  build", "   2  check"], chain, "text")).toContainEqual(["badge column", "   2  check"]);
   expect(bodyViolations([" item", "", " detail"], single, "text").map(([rule]) => rule)).toContain("blank inside item");
   expect(bodyViolations([" item", "", "", " next"], single, "text").map(([rule]) => rule)).toContain("doubled spacer");
   expect(bodyViolations([" item", ""], single, "text").map(([rule]) => rule)).toContain("doubled spacer");

@@ -121,8 +121,8 @@ it("renders the actual started chain rather than an empty card", async () => {
   const card = renderSpiderResult({ details: result.details, content: [{ type: "text", text: result.content }] }, {}, {},
     { args: { action: "run", chain } }).render(120).join("\n");
   expect(card, "a started chain has run rows").not.toContain("(no runs)");
-  expect(card).toMatch(/●\s+build/u);
-  expect(card).toMatch(/○\s+check/u);
+  expect(card).toMatch(/ 1  build/u);
+  expect(card).toMatch(/ 2  check/u);
 });
 
 // Break: the title claims pending steps have already started or counts a lower-priority mode.

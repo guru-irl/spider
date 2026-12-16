@@ -1127,14 +1127,17 @@ it("refuses unsupported remote reply options and leaves the ask pending", async 
     const unsupported = [
       { cwd: "/fixture" }, { attachments: [{ type: "snippet", name: "x", content: "x" }] },
       { supersedes: "old" }, { retryOf: "old" }, { messageId: "old" },
-      { supersedes: " " }, { retryOf: " " }, { messageId: " " },
       { openProjectPaneIfMissing: true }, { focus: true },
     ];
     for (const flags of unsupported) {
       const result = await f.tool.execute("reply", { action: "reply", replyTo: "reply-options-question", message: "answer", ...flags }, new AbortController().signal, undefined, f.ctx);
       expect(result.details).toMatchObject({ error: true, code: "unsupported" });
     }
-    const reply = await f.tool.execute("reply", { action: "reply", replyTo: "reply-options-question", message: "plain answer" }, new AbortController().signal, undefined, f.ctx);
+    const reply = await f.tool.execute("reply", {
+      action: "reply", to: "", replyTo: "reply-options-question", message: "plain answer",
+      cwd: "", attachments: [], supersedes: "", retryOf: "", messageId: "",
+      openProjectPaneIfMissing: false, focus: false,
+    }, new AbortController().signal, undefined, f.ctx);
     expect(reply.details).toMatchObject({ delivered: true, replyTo: "reply-options-question" });
     expect(await pending).toMatchObject({ kind: "replied", id: "reply-options-question", text: "plain answer" });
   } finally { abort.abort(); await pending; await f.cleanup(); }
@@ -1493,7 +1496,6 @@ it("refuses remote-only unsupported options without dispatching", async () => {
     const unsupported = [
       { cwd: "/fixture" }, { attachments: [{ type: "snippet", name: "x", content: "x" }] },
       { replyTo: "question" }, { supersedes: "old" }, { retryOf: "old" }, { messageId: "old" },
-      { replyTo: " " }, { supersedes: " " }, { retryOf: " " }, { messageId: " " },
       { openProjectPaneIfMissing: true }, { focus: true },
     ];
     for (const flags of unsupported) {
@@ -1501,6 +1503,13 @@ it("refuses remote-only unsupported options without dispatching", async () => {
       expect(result.details).toMatchObject({ error: true });
       expect(sent).toEqual([]);
     }
+    const result = await f.tool.execute("send", {
+      action: "send", to: "ben", message: "private text", cwd: "", attachments: [],
+      replyTo: "", supersedes: "", retryOf: "", messageId: "",
+      openProjectPaneIfMissing: false, focus: false,
+    }, new AbortController().signal, undefined, f.ctx);
+    expect(result.details).toMatchObject({ delivered: true, delivery: "socket_delivered" });
+    expect(sent).toEqual([expect.objectContaining({ text: "private text" })]);
   } finally { await f.cleanup(); }
 });
 
@@ -1532,7 +1541,6 @@ it("refuses unsupported remote ask options without dispatching", async () => {
     const unsupported = [
       { cwd: "/fixture" }, { attachments: [{ type: "snippet", name: "x", content: "x" }] },
       { replyTo: "question" }, { supersedes: "old" }, { retryOf: "old" }, { messageId: "old" },
-      { replyTo: " " }, { supersedes: " " }, { retryOf: " " }, { messageId: " " },
       { openProjectPaneIfMissing: true }, { focus: true },
     ];
     for (const flags of unsupported) {
@@ -1540,6 +1548,13 @@ it("refuses unsupported remote ask options without dispatching", async () => {
       expect(result.details).toMatchObject({ error: true });
       expect(questions).toEqual([]);
     }
+    const result = await f.tool.execute("ask", {
+      action: "ask", to: "ben", message: "private text", cwd: "", attachments: [],
+      replyTo: "", supersedes: "", retryOf: "", messageId: "",
+      openProjectPaneIfMissing: false, focus: false,
+    }, new AbortController().signal, undefined, f.ctx);
+    expect(result.details).toMatchObject({ error: true, delivery: "no_reply" });
+    expect(questions).toEqual([expect.objectContaining({ text: "private text" })]);
   } finally { await f.cleanup(); }
 });
 

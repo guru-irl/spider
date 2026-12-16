@@ -28,6 +28,7 @@ import { createExecutionEnvironmentPolicy, ordinaryExecutionEnvironment, sshShim
 import { readMachineSnapshot, type CacheDescriptor, type MachineSnapshot } from '@spider/herdr/ssh/cache';
 import type { HcClient, HerdrConfig, Owner, RemoteExecutionPort, ExecutionEnvironmentPolicy, MachineName } from '@spider/herdr';
 import { createRemoteFileResolver } from './remote-file.js';
+import { createRemoteFileTool } from './file-tools.js';
 import { resolveMachine } from './machine.js';
 import { withRemoteCopy } from './copy.js';
 import { killOwnedJob, findOwnedKillJobs } from './kill-job.js';
@@ -229,16 +230,19 @@ export function mountChildHerdr(pi: ExtensionAPI, options: HostHerdrOptions, job
     enabled: () => Boolean(owner || inheritedDescriptor), readShellFile: async (file, on) => on ? need(remoteFiles).read(file, on as MachineName) : readFile(resolve(context?.cwd ?? process.cwd(), file), 'utf8'),
   };
   const localRouting: RoutingPorts = { ...routing, policy: makePolicy(false) };
-  return { owner: () => owner, enabled: () => Boolean(owner && config && config.enabled !== false), queueNotification: () => false, findKillJobs: id => findOwnedKillJobs(id, need(owner), jobJournalRoot(need(config).globalRoot)), killJob: id => killOwnedJob(id, need(owner), hc, need(config).machines, jobJournalRoot(need(config).globalRoot), remote), execution: () => ({ ...(owner ? { owner } : {}), ...(remote ? { remote } : {}), ...(!remote ? { remoteUnavailableReason: remoteUnavailableReason ?? HERDR_NOTICES.remoteDisabled.text } : {}), environmentPolicy: env => environment(env) }), guard: async event => {
-      const on = event.input.on !== undefined;
-      if (on) await probeCore();
-      if (!coreLost && !remote && remoteUnavailableReason && event.input.on !== undefined) return { block: true, reason: remoteUnavailableReason };
-      if (!owner && event.input.on !== undefined) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : HERDR_NOTICES.remoteDisabled.text };
-      const refusal = await guardHerdrToolCall(event, on ? routing : localRouting);
-      if (refusal && on) await probeCore();
-      if (coreLost) return event.input.on !== undefined ? { block: true, reason: HERDR_NOTICES.childCoreLost.text } : undefined;
-      return refusal;
-    },
+  const guard: HerdrMount['guard'] = async event => {
+    const on = event.input.on !== undefined;
+    if (on) await probeCore();
+    if (!coreLost && !remote && remoteUnavailableReason && on) return { block: true, reason: remoteUnavailableReason };
+    if (!owner && on) return { block: true, reason: coreLost ? HERDR_NOTICES.childCoreLost.text : HERDR_NOTICES.remoteDisabled.text };
+    const refusal = await guardHerdrToolCall(event, on ? routing : localRouting);
+    if (refusal && on) await probeCore();
+    if (coreLost) return on ? { block: true, reason: HERDR_NOTICES.childCoreLost.text } : undefined;
+    return refusal;
+  };
+  const remoteFile = createRemoteFileTool(() => remote && owner && client && config && activationEnv && !coreLost && !disposed &&
+    !options.stopRequested?.() && options.admitted?.() !== false ? { owner, hc: client, config, env: activationEnv } : undefined, guard);
+  return { remoteFile, guard, owner: () => owner, enabled: () => Boolean(owner && config && config.enabled !== false), queueNotification: () => false, findKillJobs: id => findOwnedKillJobs(id, need(owner), jobJournalRoot(need(config).globalRoot)), killJob: id => killOwnedJob(id, need(owner), hc, need(config).machines, jobJournalRoot(need(config).globalRoot), remote), execution: () => ({ ...(owner ? { owner } : {}), ...(remote ? { remote } : {}), ...(!remote ? { remoteUnavailableReason: remoteUnavailableReason ?? HERDR_NOTICES.remoteDisabled.text } : {}), environmentPolicy: env => environment(env) }),
     async dispose() { if (disposed) return; disposed = true; for (const off of offs) off(); await jobs.dispose(); await consoles.dispose(); await closeResources(); await presence.remove(identity); },
   };
 }

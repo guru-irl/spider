@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // scripts/sync-copilot-models.mjs
-// Add Copilot models absent from the active pi catalog and migrate shadowing
-// entries to modelOverrides without silently dropping differing fields. Existing
-// override keys are preserved; conflicts and unsupported fields stop migration.
-// A dated snapshot permits additions but never migration. Dry-run does not write
-// models.json, but pi may refresh auth.json. --write backs up models.json before
-// migration and is idempotent.
+// Add missing Copilot models and sync advertised thinking levels. Migrate
+// shadowing entries to modelOverrides, preserving unrelated settings and
+// refusing conflicts or unsupported fields. A dated snapshot permits additions
+// but not migration or updates to unverified built-ins. Dry-run does not write
+// models.json, but pi may refresh auth.json. --write backs up existing entries
+// before updating or migrating them.
 import { readFileSync, writeFileSync, existsSync, copyFileSync, constants, accessSync, realpathSync, statSync, openSync, closeSync, fchmodSync, renameSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -14,7 +14,7 @@ import { createRequire } from "node:module";
 import https from "node:https";
 import { isDeepStrictEqual } from "node:util";
 import { piAgentDir } from "./pi-agent-dir.mjs";
-import { isThinkingLevel } from "../packages/db-core/src/thinking.ts";
+import { isThinkingLevel, THINKING_LEVELS } from "../packages/db-core/src/thinking.ts";
 
 const agentDir = await piAgentDir();
 const AUTH_PATH = join(agentDir, "auth.json");
@@ -170,8 +170,8 @@ async function resolveBuiltinIds(pi) {
       return { models, snapshot: false, overrideFields: await resolveOverrideFields(pi.root) };
     }
   } catch {}
-  console.warn("[sync-copilot-models] built-in catalog: using dated SNAPSHOT (" + BUILTIN_SNAPSHOT.size + " ids); migration skipped because the real catalog could not be read.");
-  return { models: new Map([...BUILTIN_SNAPSHOT].map((id) => [id, undefined])), snapshot: true, overrideFields: new Set() };
+  console.warn("[sync-copilot-models] built-in catalog: using dated SNAPSHOT (" + BUILTIN_SNAPSHOT.size + " ids); migration skipped and built-in thinking levels left unchanged.");
+  return { models: new Map([...BUILTIN_SNAPSHOT].map((id) => [id, undefined])), snapshot: true, overrideFields: await resolveOverrideFields(pi.root) };
 }
 
 function familyApi(vendor) {
@@ -181,14 +181,35 @@ function familyApi(vendor) {
   return "openai-responses"; // OpenAI, Microsoft (mai-code), xAI, others
 }
 
-function synth(m) {
+function advertisedThinking(effort) {
+  // A partial mapping for a list with unknown values would hide advertised levels.
+  if (!Array.isArray(effort) || !effort.length || !effort.every(
+    (value) => value === "none" || (value !== "off" && isThinkingLevel(value)),
+  )) return undefined;
+  const supported = new Set(effort);
+  return {
+    reasoning: true,
+    thinkingLevelMap: Object.fromEntries(THINKING_LEVELS.map((level) => {
+      const value = level === "off" ? "none" : level;
+      return [level, supported.has(value) ? value : null];
+    })),
+  };
+}
+
+function setThinkingOverride(id, override, patch, overrideFields) {
+  const unsupported = Object.keys(patch).filter((key) => !overrideFields.has(key));
+  if (unsupported.length) fail(`${id}: active pi does not support override fields ${unsupported.join(", ")}; models.json was not written.`);
+  return { ...override, ...patch };
+}
+
+function synth(m, thinking) {
   const s = m.capabilities?.supports || {};
   const lim = m.capabilities?.limits || {};
   const entry = { id: m.id, name: m.name || m.id, api: familyApi(m.vendor), baseUrl: COPILOT_BASE_URL, headers: { ...COPILOT_HEADERS } };
   if (/^claude(?:-|$)/i.test(m.id) && entry.api === "anthropic-messages") entry.promptCache = { short: 300 };
   if (s.adaptive_thinking) entry.compat = { forceAdaptiveThinking: true };
-  entry.reasoning = !!(s.adaptive_thinking || (Array.isArray(s.reasoning_effort) && s.reasoning_effort.length));
-  if (Array.isArray(s.reasoning_effort) && s.reasoning_effort.includes("max")) entry.thinkingLevelMap = { minimal: "low", xhigh: "max" };
+  entry.reasoning = Boolean(s.adaptive_thinking);
+  Object.assign(entry, thinking);
   entry.input = s.vision ? ["text", "image"] : ["text"];
   entry.contextWindow = lim.max_context_window_tokens || 128000;
   entry.maxTokens = lim.max_output_tokens || 16000;
@@ -223,7 +244,7 @@ function previewOverride(override) {
     else if (key === "reasoning" && typeof value === "boolean") preview[key] = value;
     else if (key === "input" && Array.isArray(value) && value.every((v) => v === "text" || v === "image")) preview[key] = value;
     else if (key === "thinkingLevelMap" && value && typeof value === "object" && !Array.isArray(value) &&
-      Object.entries(value).every(([k, v]) => isThinkingLevel(k) && (v === null || isThinkingLevel(v)))) preview[key] = value;
+      Object.entries(value).every(([k, v]) => isThinkingLevel(k) && (v === null || isThinkingLevel(v) || (k === "off" && v === "none")))) preview[key] = value;
     else preview[key] = "[redacted]";
   }
   return JSON.stringify(preview);
@@ -272,9 +293,9 @@ async function main() {
   mj.providers ||= {};
   mj.providers["github-copilot"] ||= {};
   const gh = mj.providers["github-copilot"];
-  gh.models ||= [];
+  const entries = gh.models ?? [];
   const positions = new Map();
-  for (const [index, entry] of gh.models.entries()) {
+  for (const [index, entry] of entries.entries()) {
     if (positions.has(entry.id)) {
       fail(`duplicate model ID ${entry.id}: models[${positions.get(entry.id)}] and models[${index}]; no changes were written.`);
     }
@@ -288,11 +309,17 @@ async function main() {
     const status = Number.isInteger(error?.statusCode) ? ` (HTTP ${error.statusCode})` : "";
     fail(`could not fetch the Copilot model catalog${status}.`);
   }
-  const existing = new Set([...gh.models.map((m) => m.id), ...Object.keys(gh.modelOverrides || {})]);
+  const existing = new Set([...positions.keys(), ...Object.keys(gh.modelOverrides || {})]);
   const candidates = all.filter((m) => m.capabilities?.type === "chat" && m.model_picker_enabled && available.has(m.id));
+  const thinkingById = new Map();
+  for (const m of candidates) {
+    if (thinkingById.has(m.id)) fail(`duplicate Copilot catalog ID ${m.id}; models.json was not written.`);
+    thinkingById.set(m.id, advertisedThinking(m.capabilities.supports?.reasoning_effort));
+  }
   const missing = candidates.filter((m) => !builtin.has(m.id) && !existing.has(m.id));
 
-  const migrations = snapshot ? [] : gh.models.filter((entry) => builtin.has(entry.id)).map((entry) => {
+  const migrations = snapshot ? [] : entries.filter((entry) => builtin.has(entry.id)).map((entry) => {
+    const thinking = thinkingById.get(entry.id);
     const differences = {};
     const inherited = [];
     const unsupported = [];
@@ -301,7 +328,8 @@ async function main() {
     const prior = hasOverride ? gh.modelOverrides[entry.id] : {};
     if (!prior || typeof prior !== "object" || Array.isArray(prior)) unsupported.push("modelOverrides");
     else for (const [key, value] of Object.entries(entry)) {
-      if (key === "id") continue;
+      // The current catalog supersedes old thinking settings on both layers.
+      if (key === "id" || (thinking && Object.hasOwn(thinking, key))) continue;
       const equalsBuiltin = isDeepStrictEqual(value, builtin.get(entry.id)[key]);
       if (key === "headers" && Object.hasOwn(prior, key)) {
         // Model entry headers take precedence before migration, even if they
@@ -331,7 +359,8 @@ async function main() {
       else if (!Object.hasOwn(prior, key)) differences[key] = value;
       else if (key !== "headers" && !isDeepStrictEqual(value, prior[key])) conflicts.push({ key });
     }
-    return { id: entry.id, override: { ...differences, ...prior }, hasOverride, inherited, unsupported, conflicts };
+    if (thinking) unsupported.push(...Object.keys(thinking).filter((key) => !overrideFields.has(key)));
+    return { id: entry.id, override: { ...differences, ...prior, ...thinking }, hasOverride, inherited, unsupported, conflicts };
   });
 
   for (const m of migrations) {
@@ -349,22 +378,57 @@ async function main() {
     }
     fail("cannot migrate conflicting or unsupported fields; models.json was not written.");
   }
+  const migrating = new Set(migrations.map((m) => m.id));
+  const updates = new Map();
+  for (const [id, thinking] of thinkingById) {
+    if (!thinking || migrating.has(id)) continue;
+    const entry = entries[positions.get(id)];
+    const base = builtin.get(id);
+    const hasOverride = Object.hasOwn(gh.modelOverrides || {}, id);
+    if (!entry && snapshot) continue;
+    if (!entry && !base && !hasOverride) continue; // Handled as an addition.
+    const prior = hasOverride ? gh.modelOverrides[id] : {};
+    if (!prior || typeof prior !== "object" || Array.isArray(prior)) fail(`${id}: invalid modelOverrides entry; models.json was not written.`);
+
+    const patch = {};
+    if (entry) {
+      // A custom entry supplies the base; its override still takes precedence.
+      for (const [key, value] of Object.entries(thinking)) {
+        if (Object.hasOwn(prior, key) && !isDeepStrictEqual(prior[key], value)) patch[key] = value;
+      }
+      if (entry.reasoning !== thinking.reasoning || !isDeepStrictEqual(entry.thinkingLevelMap, thinking.thinkingLevelMap)) {
+        Object.assign(entry, thinking);
+        updates.set(id, thinking);
+      }
+    } else {
+      if ((prior.reasoning ?? base?.reasoning) !== thinking.reasoning) patch.reasoning = thinking.reasoning;
+      const effectiveMap = { ...base?.thinkingLevelMap, ...prior.thinkingLevelMap };
+      if (THINKING_LEVELS.some((level) => effectiveMap[level] !== thinking.thinkingLevelMap[level])) {
+        patch.thinkingLevelMap = thinking.thinkingLevelMap;
+      }
+    }
+    if (Object.keys(patch).length) {
+      gh.modelOverrides = { ...gh.modelOverrides, [id]: setThinkingOverride(id, prior, patch, overrideFields) };
+      updates.set(id, thinking);
+    }
+  }
+
   console.log(`[sync-copilot-models] usable picker chat models: ${candidates.length}; built-in: ${builtin.size}; already in models.json: ${existing.size}`);
-  console.log(`[sync-copilot-models] ${missing.length} to add; ${migrations.length} to migrate.`);
-  if (!missing.length && !migrations.length) return;
-  const synthed = missing.map(synth);
-  for (const e of synthed) console.log(`  + ${e.id.padEnd(28)} api=${e.api} ctx=${e.contextWindow} out=${e.maxTokens} reasoning=${e.reasoning} vision=${e.input.includes("image")}`);
-  for (const m of migrations) console.log(`  ~ ${m.id} -> ${previewOverride(m.override)}${m.hasOverride ? " (existing override keys kept)" : ""}`);
+  console.log(`[sync-copilot-models] ${missing.length} to add; ${migrations.length} to migrate; ${updates.size} thinking update(s).`);
+  if (!missing.length && !migrations.length && !updates.size) return;
+  const synthed = missing.map((m) => synth(m, thinkingById.get(m.id)));
+  for (const e of synthed) console.log(`  + ${e.id.padEnd(28)} api=${e.api} ctx=${e.contextWindow} out=${e.maxTokens} reasoning=${e.reasoning} vision=${e.input.includes("image")}${e.thinkingLevelMap ? ` thinking=${JSON.stringify(e.thinkingLevelMap)}` : ""}`);
+  for (const m of migrations) console.log(`  ~ ${m.id} -> ${previewOverride(m.override)}${m.hasOverride ? " (existing override retained)" : ""}`);
+  for (const [id, thinking] of updates) console.log(`  ~ ${id} -> ${previewOverride(thinking)}`);
   if (!WRITE) { console.log("[sync-copilot-models] dry-run: models.json was not written; pi may have refreshed the Copilot sign-in in auth.json. Re-run with --write to apply."); return; }
-  if (migrations.length) {
+  if ((migrations.length || updates.size) && existsSync(MODELS_PATH)) {
     const backup = MODELS_PATH + ".bak-" + Date.now();
     copyFileSync(MODELS_PATH, backup, constants.COPYFILE_EXCL);
     console.log(`[sync-copilot-models] backup: ${backup}`);
-    gh.models = gh.models.filter((entry) => !builtin.has(entry.id));
-    for (const m of migrations) gh.modelOverrides = { ...gh.modelOverrides, [m.id]: m.override };
   }
-  gh.models.push(...synthed);
+  if (migrations.length || synthed.length) gh.models = [...entries.filter((entry) => !migrating.has(entry.id)), ...synthed];
+  for (const m of migrations) gh.modelOverrides = { ...gh.modelOverrides, [m.id]: m.override };
   writeModelsAtomically(JSON.stringify(mj, null, 2) + "\n");
-  console.log(`[sync-copilot-models] wrote ${synthed.length} addition(s) and ${migrations.length} migration(s) to ${MODELS_PATH}`);
+  console.log(`[sync-copilot-models] wrote ${synthed.length} addition(s), ${migrations.length} migration(s), and ${updates.size} thinking update(s) to ${MODELS_PATH}`);
 }
 main().catch((e) => fail(e.message || String(e)));

@@ -1,8 +1,7 @@
 # Implementer Subagent Prompt Template
 
 Use this template in a `spider run` worker task with `context:"fresh"`.
-Resolve the explicit provider-qualified model from `spider control models`
-role defaults before dispatch.
+Use the configured worker by default. For harder tasks, set `profile:"complex"` on the worker. Omit `model` and `thinking` unless the user requests an override.
 
 ```
 This is a `spider run` task brief.
@@ -11,7 +10,6 @@ spider run:
   agent: worker
   context: "fresh"
   name: "Implement Task N: [task name]"
-  model: [PROVIDER-QUALIFIED WORKER MODEL FROM ROLE DEFAULTS]
   task: |
     You are implementing Task N: [task name]
 
@@ -85,7 +83,7 @@ spider run:
 
     **How to escalate:** Report back with status BLOCKED or NEEDS_CONTEXT. Describe
     specifically what you're stuck on, what you've tried, and what kind of help you need.
-    The controller can provide more context, `spider run` again with a more capable model,
+    The controller can provide more context, `spider run` again with the complex worker profile,
     or break the task into smaller pieces.
 
     ## Before Reporting Back: Self-Review

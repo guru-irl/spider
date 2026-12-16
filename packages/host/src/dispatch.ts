@@ -5,7 +5,7 @@ import type { InjectionSnapshot } from "./injection-snapshot";
 import type { DecisionAccess } from "./decisions/actions";
 
 export type SpiderAction =
-  | "search" | "remember" | "recall" | "exec" | "exec_file" | "batch"
+  | "context" | "search" | "remember" | "recall" | "exec" | "exec_file" | "batch"
   | "index" | "fetch" | "run" | "todo" | "skill" | "import" | "message" | "notify" | "control" | "kill" | "loop" | "schedule" | "ask" | "status";
 
 export interface SpiderArgs { action: SpiderAction; [k: string]: unknown; }
@@ -63,7 +63,7 @@ export interface ActionCtx {
 export type ActionHandler = (args: SpiderArgs, ctx: ActionCtx) => Promise<unknown> | unknown;
 
 const VALID: ReadonlySet<string> = new Set<SpiderAction>([
-  "search", "remember", "recall", "exec", "exec_file", "batch",
+  "context", "search", "remember", "recall", "exec", "exec_file", "batch",
   "index", "fetch", "run", "todo", "skill", "import", "message", "notify", "control", "kill", "loop", "schedule", "ask", "status",
 ]);
 

@@ -128,11 +128,7 @@ After all tasks, generate
 `bash ../subagent-driven-development/scripts/review-package PLAN_FILE MERGE_BASE HEAD`
 with the recorded branch merge base. The script refuses empty or
 non-descendant ranges. Run a **fresh** review-only `spider run` with
-`agent:"reviewer"`, `context:"fresh"`, a concrete task and explicit
-**provider-qualified** `model:` resolved from reviewer role defaults via
-`spider control models`. Routing precedence is explicit model, worktree-local
-override, global default, shipped role default, then parent model. Check defaults before the run;
-never rely on omission of `model:`. Supply the absolute review-package,
+`agent:"reviewer"`, `context:"fresh"`, a concrete task and the configured reviewer defaults. Supply the absolute review-package,
 plan, spec and ledger paths, Review Focus and Global Constraints, and
 [code-reviewer.md](../requesting-code-review/code-reviewer.md). Reviewers
 must not edit source, index, HEAD or branch, or dispatch nested subagents.

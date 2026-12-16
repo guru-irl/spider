@@ -1,6 +1,7 @@
 import childProcess, { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { join } from "node:path";
 import { SessionManager, Theme, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { parseColor, stripTerminalSequences, visibleWidth, type TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -491,4 +492,38 @@ describe("interactive intro lifecycle", () => {
     expect(before.printed).toEqual([]);
     expect(stripTerminalSequences(after.printed[0]!)).toMatch(/Changes\s+\+2 −0 \(partial\)/);
   });
+});
+
+
+it("excludes both remote edit and write events from the interactive visit receipt", async () => {
+  const exec = vi.spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
+    args.at(-1)(null, "", "");
+    return {} as never;
+  });
+  const open = vi.spyOn(fsPromises, "open");
+  const realpath = vi.spyOn(fsPromises, "realpath");
+  syncBuiltinESMExports();
+  onTestFinished(() => { exec.mockRestore(); open.mockRestore(); realpath.mockRestore(); syncBuiltinESMExports(); });
+  const cwd = temporaryCwd();
+  const projectRoot = vi.spyOn(paths, "projectRoot").mockReturnValue(join(cwd, "project-state"));
+  onTestFinished(() => projectRoot.mockRestore());
+  const f = fixture({ cwd, mode: "tui" });
+  const path = join(f.cwd, "local-twin.txt");
+  writeFileSync(path, "original\n");
+  await f.start();
+  try {
+    for (const toolName of ["edit", "write"]) {
+      const input = { path, on: "workbench.invalid" };
+      await f.emit("tool_call", { toolName, toolCallId: toolName, input });
+      // An unrelated local change while the remote tool was running.
+      writeFileSync(`${path}.new`, `${toolName}\nchanged outside the tool\n`);
+      renameSync(`${path}.new`, path);
+      await f.emit("tool_result", { toolName, toolCallId: toolName, input, isError: false });
+    }
+  } finally { f.terminal.restored = true; await f.shutdown(); }
+  const receipt = stripTerminalSequences(f.printed[0]!);
+  expect.soft(open.mock.calls.filter(([file]) => file === path)).toEqual([]);
+  expect.soft(realpath.mock.calls.filter(([file]) => file === path)).toEqual([]);
+  expect(receipt).toMatch(/Changes\s+\+0 −0/);
+  expect(receipt).not.toContain("partial");
 });

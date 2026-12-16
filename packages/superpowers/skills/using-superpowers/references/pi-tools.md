@@ -40,15 +40,9 @@ Load the matching `SKILL.md` with `read` when `spider skill` is unavailable.
 ## Subagents and auto-wake handoff
 
 `spider run` starts children in the background; completion is pushed as a
-`spider.subagent_done` message. There is no blocking wait and no poll. Pass
-an explicit provider-qualified `model:` on **every** run, obtained for its
-role from `spider control models` (explicit model, worktree-local override,
-global default, shipped role default, then parent model). For multi-phase work use
+`spider.subagent_done` message. There is no blocking wait and no poll. Use the configured worker by default. For harder tasks, set `profile:"complex"` on the worker. Omit `model` and `thinking` unless the user requests an override. For multi-phase work use
 `spider run { pipeline:[stageA, stageB], handoff:"intercom" }`: each stage is
-a **fresh** child with the prior stage's output, not a resumed process. Each
-stage specifies its own model, context and `thinking`. Set `thinking` on
-EACH parallel, chain or pipeline item; top-level `thinking` applies only to
-single runs. `spider message { to, message }`
+a **fresh** child with the prior stage's output, not a resumed process. Set the agent, context and optional worker profile on each task, chain step or pipeline stage. `spider message { to, message }`
 delivers to a live peer session; a headless child cannot be messaged or
 redirected, whether already running or finished. A fix means a fresh run
 from the partial tree, not a message to the original worker.

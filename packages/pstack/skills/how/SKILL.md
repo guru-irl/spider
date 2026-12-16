@@ -7,7 +7,7 @@ description: "Use for \"how does X work\", code walkthroughs before changing som
 
 Explore the codebase to answer "how does X work?" questions. Produce architectural explanations at the level of a senior engineer onboarding onto a subsystem, enough to build a working mental model, not so much that it reads like annotated source code.
 
-Every spawn is a `spider run` child with `agent: "scout"` and `context: "fresh"`, told not to edit files. Explorers and every explainer use a capable model (see [Models](#models)). Resolve it for the role from `spider control models` and pass it as `model`. Pick each subagent's `thinking` level for the job.
+Use `spider run` with `agent: "researcher"` for explorers and explainers. Give every child `context: "fresh"` and instructions not to edit files.
 
 ## 1. Assess complexity
 
@@ -36,7 +36,4 @@ The explanation uses the sections defined in `references/explainer-prompt.md`, d
 
 ## Models
 
-Name roles, not model ids. Resolve each from `spider control models` when you dispatch.
-
-- how explorer: a capable model
-- how explainer: a capable model
+Use the configured researcher model and thinking level unless the user requests an override. Reserve `agent: "scout"` for cheap lookups that need no analysis. Check assignments with `spider control models`.

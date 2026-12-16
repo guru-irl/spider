@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { IntercomBrokerPort } from '@spider/intercom';
-import type { ExtensionAPI, SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, MessageEndEvent, SessionEntry, SessionManager } from '@earendil-works/pi-coding-agent';
 export interface PiEventsFixture { on<T>(name: string, handler: (value: T) => void): () => void; emit(name: string, value?: unknown): void }
 export function createPiEvents(): PiEventsFixture {
   const bus = new EventEmitter();
@@ -26,7 +26,7 @@ export function withPiEvents<T extends object>(pi: T): T & { events: ReturnType<
 }
 type HostFixtureHook = (event: any, ctx: any) => unknown;
 type HostFixtureEntry = Record<string, unknown> & { id: string };
-type HostFixtureMessage = { customType: string } & Partial<Parameters<ExtensionAPI['sendMessage']>[0]>;
+type HostFixtureMessage = Parameters<ExtensionAPI['sendMessage']>[0];
 interface HostFixtureContext {
   cwd: string; mode: string; hasUI: boolean; isIdle(): boolean; model: { id: string };
   ui: { notify(message: string): void; setStatus(): void }; abort(): void;
@@ -63,12 +63,15 @@ export function createHostSessionFixture(options: {
     sendMessage(message: HostFixtureMessage) {
       sent.push(message);
       if (persist) {
-        if (options.sessionManager) options.sessionManager.appendCustomMessageEntry(message.customType, message.content ?? '', message.display ?? true, message.details);
+        if (options.sessionManager) options.sessionManager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
         else entries.push({ ...message, type: 'custom_message', id: `physical-entry-${entries.length + 1}` });
       }
-      if (message.customType === 'intercom_message') queueMicrotask(() => {
-        for (const handler of hooks.get('message_end') ?? []) handler({}, ctx);
-      });
+      if (message.customType === 'intercom_message') {
+        const event: MessageEndEvent = { type: 'message_end', message: { ...message, role: 'custom', timestamp: Date.now() } };
+        queueMicrotask(() => {
+          for (const handler of hooks.get('message_end') ?? []) handler(event, ctx);
+        });
+      }
     },
     sendUserMessage() {}, appendEntry() {},
   });

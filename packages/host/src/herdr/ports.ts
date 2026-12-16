@@ -21,7 +21,7 @@ import { createAppClient } from '@spider/herdr/client/app';
 import { parseHerdrConfig } from '@spider/herdr/config';
 import { runSshShim, ordinaryExecutionEnvironment, SSH_DESCRIPTOR_ENV } from '@spider/herdr/ssh/shim';
 import { runRemoteObserver, observerMarker } from '@spider/herdr/jobs/observer';
-import { createJobStore, jobJournalRoot, type JournalJob } from '@spider/herdr/jobs/store';
+import { createJobStore, jobJournalRoot, JOB_CARD_STREAM_BYTES, type JournalJob } from '@spider/herdr/jobs/store';
 import { preflightSpaces, setupSpaces, readCutoverRecovery, reconcileSpaceJournal, inspectSpaceCutover, tabTerminals, forgetCutoverTabs, type SpaceSetupPorts, type LayoutSnapshot } from '@spider/herdr/spaces/setup';
 import { inspectPanePlacement } from '@spider/herdr/panes/store';
 import { createRoamPresentationPorts, type RoamPresentationPorts } from './roam-presentations.js';
@@ -73,7 +73,7 @@ import { fixtureProcessDomain } from './fixture-process-domain.js';
 import { collectRemoteChunks, createFileLogSink, ensureRemoteRuntime, type LogSink, type RemoteLogLocation, type CollectedLogs } from '@spider/herdr/remote/transfer';
 import { sha256, type RuntimeRequest } from '@spider/herdr/remote/runtime';
 import { checkRemoteNodeVersion, isRuntimeRootProbe } from '@spider/herdr/remote/node-version';
-import type { JobMonitorOptions } from '@spider/herdr/jobs/monitor';
+import type { JobMonitorOptions, JobOutput } from '@spider/herdr/jobs/monitor';
 import { readChildJobJournals } from '@spider/herdr/jobs/handoff';
 import type { HcClient, HerdrConfig, JobRecord, JobId, Owner, RunId, SessionId, RuntimeTarget } from '@spider/herdr';
 import type { HostViewOptions } from './views.js';
@@ -118,7 +118,7 @@ function missingTransportFile(error: unknown): boolean {
   return false;
 }
 
-async function noticeLogTail(path: string): Promise<string> {
+async function noticeLogTail(path: string): Promise<{ tail: string; lineCount?: number }> {
   const file = await open(path, fileFlags.O_RDONLY | (fileFlags.O_NOFOLLOW ?? 0));
   try {
     const info = await file.stat();
@@ -131,20 +131,29 @@ async function noticeLogTail(path: string): Promise<string> {
       text = firstNewline < 0 ? '[long output line omitted]' : text.slice(firstNewline + 1);
     }
     text = scrubSecrets(stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '')).text;
-    const lines = text.replace(/\n+$/, '').split('\n').slice(-5).join('\n');
+    const lines = text.replace(/\n+$/, '').split('\n');
+    const lineCount = info.size === bytesRead ? lines.filter(Boolean).length : undefined;
+    const tail = lines.slice(-5).join('\n');
     // Leave room for both streams in the monitor's 2 KiB summary budget.
-    const encoded = Buffer.from(lines);
-    return encoded.length <= 700 ? lines : `…${encoded.subarray(encoded.length - 697).toString('utf8').replace(/^\ufffd/, '')}`;
+    const encoded = Buffer.from(tail);
+    if (encoded.length <= JOB_CARD_STREAM_BYTES) return { tail, lineCount };
+    let offset = encoded.length - (JOB_CARD_STREAM_BYTES - Buffer.byteLength('…'));
+    while (offset < encoded.length && (encoded[offset] & 0xc0) === 0x80) offset++;
+    return { tail: `…${encoded.subarray(offset).toString('utf8')}`, lineCount };
   } finally { await file.close(); }
 }
 
-async function noticeSummary(directory: string, complete: boolean): Promise<string> {
+async function noticeSummary(directory: string, complete: boolean): Promise<Pick<JobOutput, 'summary' | 'card'>> {
   try {
     const stdout = await noticeLogTail(join(directory, 'stdout.log'));
     const stderr = await noticeLogTail(join(directory, 'stderr.log'));
-    return [complete ? '' : 'Remote output is incomplete.', stdout ? `stdout:\n${stdout}` : '', stderr ? `stderr:\n${stderr}` : ''].filter(Boolean).join('\n') || 'No output.';
+    const summary = [complete ? '' : 'Remote output is incomplete.', stdout.tail ? `stdout:\n${stdout.tail}` : '', stderr.tail ? `stderr:\n${stderr.tail}` : ''].filter(Boolean).join('\n') || 'No output.';
+    if (!complete) return { summary };
+    // Match exec's non-empty stdout line count; stderr is shown separately.
+    const lineCount = stdout.lineCount;
+    return { summary, card: { stdout: stdout.tail, stderr: stderr.tail, ...(lineCount !== undefined ? { lineCount } : {}) } };
   } catch {
-    return complete ? 'Output summary unavailable. See the job logs.' : 'Remote output is incomplete. See the job logs.';
+    return { summary: complete ? 'Output summary unavailable. See the job logs.' : 'Remote output is incomplete. See the job logs.' };
   }
 }
 
@@ -228,11 +237,11 @@ export function createHostHerdrPorts(options: HostPortOptions): HostHerdrPorts {
       async collect(job) {
         await get(job); const result = await collect(job.id, false);
         const receipt = result.receipt;
-        const summary = await noticeSummary(job.localDirectory, result.complete);
+        const { summary, card } = await noticeSummary(job.localDirectory, result.complete);
         const annotated = receipt?.signalHint ? `Exit ${receipt.exitCode} (${receipt.signalHint} convention).\n${summary}` : summary;
         const legacy = receipt ? await legacyCancellation(job) : null;
         if (legacy === 'pending') return { complete: false, summary: annotated, receipt: null };
-        return { complete: result.complete, summary: annotated, receipt: receipt ? { jobId: job.id, nonce: receipt.nonce, finish: { exitCode: receipt.exitCode, reason: legacy === 'sent' ? 'cancelled' : receipt.outcome, signal: receipt.signal ? (await import('node:os')).constants.signals[receipt.signal as NodeJS.Signals] : null, finishedAt: receipt.finishedAt } } : null };
+        return { complete: result.complete, summary: annotated, ...(card ? { card } : {}), receipt: receipt ? { jobId: job.id, nonce: receipt.nonce, startedAt: receipt.startedAt, finish: { exitCode: receipt.exitCode, reason: legacy === 'sent' ? 'cancelled' : receipt.outcome, signal: receipt.signal ? (await import('node:os')).constants.signals[receipt.signal as NodeJS.Signals] : null, finishedAt: receipt.finishedAt } } : null };
       },
     },
     logReader(id, readerOptions) {

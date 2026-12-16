@@ -32,7 +32,7 @@ Thresholds live in pi's `models.json`, not in spider config. Add `compactAtPerce
   "providers": {
     "example-provider": {
       "modelOverrides": {
-        "example-model": { "compactAtPercent": 60 }
+        "example-model": { "compactAtPercent": 30 }
       }
     }
   }
@@ -42,6 +42,16 @@ Thresholds live in pi's `models.json`, not in spider config. Add `compactAtPerce
 A value must be a finite number strictly between 0 and 100. A valid override wins over a matching `models[]` value. Pi's built-in behavior stays in charge for unlisted models, a missing file, an invalid percentage or a parse failure. Spider caches the file by modification time. Spider resolves pi's agent directory, including `PI_CODING_AGENT_DIR`. Pi 1.2.0's models schema and runtime accept the custom `compactAtPercent` key.
 
 In a parent session, if usage has crossed the configured threshold at `agent_end`, spider calls `ctx.compact()`. Notices report what triggered the compaction and when it finished. For a managed compaction, the completion notice names the model that wrote the summary. These early triggers work even when pi's `compaction.enabled` is false. Pi's own automatic compaction still runs as the backstop.
+
+## During a tool run
+
+Call `spider` with `{"action":"context"}` in a parent or child to read Pi's live `tokens`, `contextWindow`, `percent` used, configured `thresholds` and current usage `stage`. Unknown counts and percentages are `null`, not zero. Reading does not trigger a warning or compaction.
+
+With `compactAtPercent: 30`, a busy parent gets a checkpoint instruction at 30% used and a final warning at 35%. At 40%, Spider compacts at the first safe completed tool batch, even if the agent ignored both warnings. Other thresholds use the same offsets of 5 and 10 percentage points, capped at 99% but never earlier than the configured value. Jumps take only the highest action. Each warning appears once per cycle. After a draft, Spider starts another cycle when usage falls below the configured threshold. If the retained messages keep usage above that threshold, Spider waits for `keepRecentTokens` of growth from the first known token count after the draft. This rule also applies at `agent_end`.
+
+Pause at a warning. Record progress, outstanding tasks and the next step. Delegate independent work only when appropriate. Pi continues from the tool results after compaction. Do not set a timer. If you deliberately yield with work unfinished, rely on one existing completion notice or schedule one named wakeup for an external wait. Never add a duplicate or recurring loop.
+
+A failed tool can still trigger a checkpoint warning. Busy compaction uses the managed summary settings below, or the session model if none is configured. It skips failed or cancelled turns, incomplete or failed tool batches, pending context edits, competing compactions and spans too small to summarize. A failed summary leaves history intact and backs off until `keepRecentTokens` more tokens accumulate. Pi's manual and idle compactions retain their normal fallback.
 
 ## Managed parent summaries
 

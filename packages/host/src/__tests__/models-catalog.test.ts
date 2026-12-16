@@ -1,17 +1,11 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { join, resolve } from "node:path";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { paths } from "@spider/db-core";
 import { controlConfig } from "../control";
 import { listCatalog } from "../control/models-cmd";
 import spiderExtension from "../extension";
-import { isolatedCwd } from "./isolated-cwd";
-const fixtureCwd = isolatedCwd("models-catalog");
-const originalGlobalRoot = paths.globalRoot;
-afterEach(() => { paths.globalRoot = originalGlobalRoot; });
-
 // A stand-in for pi's real ModelRegistry (dist/core/model-registry.d.ts).
 // Field names are pi's, not ours: `reasoning` (not thinking) and
 // `input: ("text"|"image")[]` (not a vision boolean).
@@ -61,18 +55,23 @@ describe("control models catalog", () => {
 });
 
 describe("control models is wired through the real tool", () => {
-  it("reports each effective role default's source when local overrides global", async () => {
-    const cwd = mkdtempSync(join(resolve(".spider/scratch"), "model-sources-"));
-    execFileSync("git", ["init", "-q"], { cwd });
-    try {
+  const originalGlobalRoot = paths.globalRoot;
+  let cwd: string;
+  beforeEach(() => {
+    const root = resolve(process.env.SPIDER_TEST_FIXTURE_CHECKOUT!, ".spider/scratch");
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
+    cwd = mkdtempSync(join(root, "model-catalog-"));
     paths.globalRoot = join(cwd, "global");
+  });
+  afterEach(() => {
+    paths.globalRoot = originalGlobalRoot;
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it("reports each effective role default's source when local overrides global", async () => {
     controlConfig("set", cwd, "models.defaults", { worker: "github-copilot/claude-opus-5" });
-    // The global model set action is exercised separately; this fixture supplies a global
-    // value directly to assert control models reports both sources and shadowed values.
-    mkdirSync(paths.globalRoot, { recursive: true });
-    writeFileSync(join(paths.globalRoot, "config.json"), JSON.stringify({
-      "models.defaults": { worker: "github-copilot/claude-sonnet-5", reviewer: "github-copilot/claude-opus-5" },
-    }));
+    controlConfig("set", cwd, "models.defaults", { worker: "github-copilot/claude-sonnet-5", reviewer: "github-copilot/claude-opus-5" }, "global");
     let tool: any;
     const pi: any = {
       registerTool: (t: any) => { if (t?.name === "spider") tool = t; },
@@ -83,37 +82,26 @@ describe("control models is wired through the real tool", () => {
     const r: any = await tool.execute("m2", { action: "control", command: "models" }, undefined, undefined, {
       cwd, sessionId: "s-model-sources", modelRegistry: mkRegistry([model("github-copilot", "claude-sonnet-5")]),
     });
-    expect(r.details.defaults).toEqual({
-      worker: "github-copilot/claude-opus-5", reviewer: "github-copilot/claude-opus-5",
-      planner: "github-copilot/claude-sonnet-5:high", researcher: "github-copilot/claude-sonnet-5:high",
-      oracle: "github-copilot/claude-sonnet-5:medium", scout: "github-copilot/claude-sonnet-5:low",
-      digest: "github-copilot/claude-sonnet-5:low", self_name: "github-copilot/claude-sonnet-5:low",
-      upstream_watch: "github-copilot/claude-sonnet-5:low", watcher: "github-copilot/claude-sonnet-5:low",
-    });
-    expect(r.details.sources).toEqual({
-      worker: "local", reviewer: "global", planner: "default", researcher: "default", oracle: "default",
-      scout: "default", digest: "default", self_name: "default", upstream_watch: "default", watcher: "default",
-    });
-    } finally { rmSync(cwd, { recursive: true, force: true }); }
+    expect(r.details.assignments.slice(0, 3)).toMatchObject([
+      { role: "worker", source: "local", model: "github-copilot/claude-opus-5", unavailable: true },
+      { role: "worker_complex", source: "local", fallback: true },
+      { role: "reviewer", source: "global", model: "github-copilot/claude-opus-5", unavailable: true },
+    ]);
+    expect(r.details.assignments.slice(3, 8).every((row: any) => row.source === "default" && row.thinking === "off")).toBe(true);
   });
 
   it("control models clear removes only the selected local role", async () => {
-    const cwd = mkdtempSync(join(resolve(".spider/scratch"), "model-clear-"));
-    execFileSync("git", ["init", "-q"], { cwd });
-    try {
-      paths.globalRoot = join(cwd, "global");
-      controlConfig("set", cwd, "models.defaults", { worker: "prov/local", reviewer: "prov/reviewer" });
-      controlConfig("set", cwd, "models.defaults", { worker: "prov/global" }, "global");
-      let tool: any;
-      const pi: any = { registerTool: (t: any) => { if (t?.name === "spider") tool = t; }, registerCommand: () => {}, registerMessageRenderer: () => {}, registerRenderer: () => {}, registerShortcut: () => {}, on: () => pi, sendMessage: () => {}, addMessage: () => {} };
-      spiderExtension(withPiEvents(pi), hostUnitPorts);
-      const r: any = await tool.execute("m-clear", { action: "control", command: "models", op: "clear", key: "worker" }, undefined, undefined, { cwd, sessionId: "s-clear", modelRegistry: mkRegistry([]) });
-      expect(r.details).toMatchObject({ ok: true, cleared: true, role: "worker" });
-      expect(controlConfig("get", cwd, "models.defaults")).toEqual({ worker: "prov/global", reviewer: "prov/reviewer" });
-    } finally { rmSync(cwd, { recursive: true, force: true }); }
+    controlConfig("set", cwd, "models.defaults", { worker: "prov/local", reviewer: "prov/reviewer" });
+    controlConfig("set", cwd, "models.defaults", { worker: "prov/global" }, "global");
+    let tool: any;
+    const pi: any = { registerTool: (t: any) => { if (t?.name === "spider") tool = t; }, registerCommand: () => {}, registerMessageRenderer: () => {}, registerRenderer: () => {}, registerShortcut: () => {}, on: () => pi, sendMessage: () => {}, addMessage: () => {} };
+    spiderExtension(withPiEvents(pi), hostUnitPorts);
+    const r: any = await tool.execute("m-clear", { action: "control", command: "models", op: "clear", key: "worker" }, undefined, undefined, { cwd, sessionId: "s-clear", modelRegistry: mkRegistry([]) });
+    expect(r.details).toMatchObject({ ok: true, cleared: true, role: "worker" });
+    expect(controlConfig("get", cwd, "models.defaults")).toEqual({ worker: "prov/global", reviewer: "prov/reviewer" });
   });
 
-  it("returns a NON-EMPTY catalog when the host provides a registry", async () => {
+  it("returns assigned models without a catalog when the host provides a registry", async () => {
     let tool: any;
     const pi: any = {
       registerTool: (t: any) => { if (t?.name === "spider") tool = t; },
@@ -122,12 +110,12 @@ describe("control models is wired through the real tool", () => {
     };
     spiderExtension(withPiEvents(pi), hostUnitPorts);
     const r: any = await tool.execute("m1", { action: "control", command: "models" }, undefined, undefined, {
-      cwd: fixtureCwd,
+      cwd,
       sessionId: "s-models",
       modelRegistry: mkRegistry([model("github-copilot", "claude-sonnet-5")]),
     });
-    // Mutation this catches: stop threading modelRegistry -> catalog is [] again.
-    expect(r.details.catalog.length).toBeGreaterThan(0);
+    expect(r.details.catalog).toBeUndefined();
+    expect(r.details.assignments[0].model).toBe("github-copilot/claude-sonnet-5");
   });
 });
 

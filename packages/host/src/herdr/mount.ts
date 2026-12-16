@@ -14,6 +14,7 @@ import { bus, openGlobalReadOnly, paths } from '@spider/db-core';
 import { RunStore, makeKillHandler, steerOwnedRun, teardownSessionAsync, type OwnedSteerContext } from '@spider/subagents';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
 import { createRemoteFileResolver } from './remote-file.js';
+import { createRemoteFileTool, type RemoteFileTool } from './file-tools.js';
 import { resolveMachine } from './machine.js';
 import { withRemoteCopy } from './copy.js';
 import { killOwnedJob, findOwnedKillJobs, type KillJobResult } from './kill-job.js';
@@ -200,6 +201,7 @@ export interface HerdrMount extends Disposable {
   /** End owner streams before quit cancels children; publish the final feed afterward. */
   prepareSessionQuit?(): Promise<void>;
   execution(): { owner?: Owner; remote?: RemoteExecutionPort; remoteUnavailableReason?: string; environmentPolicy: ExecutionEnvironmentPolicy; supervisorHcBinary?: string };
+  remoteFile?: RemoteFileTool;
   findKillJobs(id: string): Promise<Array<{ id: string }>>;
   killJob(id: string): Promise<KillJobResult>;
   guard: RoutingPorts extends never ? never : (event: { toolName: string; input: Record<string, unknown> }) => Promise<{ block: true; reason: string } | undefined>;
@@ -894,7 +896,9 @@ export function mountHerdr(pi: ExtensionAPI, options: HostHerdrOptions, testTimi
     if (!owner || stopped || config?.enabled === false || !config) return event.input.on !== undefined ? { block: true, reason: HERDR_NOTICES.remoteDisabled.text } : undefined;
     return guardHerdrToolCall(event, routingPorts);
   };
-  return { drainRoamFeeds: async () => { await publishing; await heartbeatPending; }, owner: () => owner, enabled: () => Boolean(owner && !stopped), publishSessionAccent, queueNotification(sessionId) {
+  const remoteFile = createRemoteFileTool(() => remote && owner && client && config && activationEnv && !stopped && !disposed &&
+    !options.stopRequested?.() && options.admitted?.() !== false ? { owner, hc: client, config, env: activationEnv } : undefined, guard);
+  return { remoteFile, drainRoamFeeds: async () => { await publishing; await heartbeatPending; }, owner: () => owner, enabled: () => Boolean(owner && !stopped), publishSessionAccent, queueNotification(sessionId) {
       if (!owner || owner.sessionId !== sessionId || !source || !config || stopped || disposed || options.admitted?.() === false) return false;
       void publish().catch(report); return true;
     }, findKillJobs: id => findOwnedKillJobs(id, need(owner), journalRoot()), killJob: id => cancelJob(id, need(owner)),

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BranchSummaryMessageComponent, CompactionSummaryMessageComponent, CustomEditor, CustomMessageComponent, InteractiveMode, SkillInvocationMessageComponent, ToolExecutionComponent, UserMessageComponent, Theme, initTheme } from "@earendil-works/pi-coding-agent";
-import { Box, Container, KeybindingsManager, Markdown, Spacer, Text, TruncatedText, TUI_KEYBINDINGS, parseColor, stripTerminalSequences, visibleWidth, type EditorTheme, type TUI } from "@earendil-works/pi-tui";
+import { Box, Container, KeybindingsManager, Markdown, Spacer, Text, TruncatedText, TUI_KEYBINDINGS, parseColor, stripTerminalSequences, visibleWidth, type EditorTheme, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { flushLeft } from "@spider/ui";
 import { installTranscriptBands } from "./transcript.js";
 import { createHalfBox } from "./box.js";
@@ -8,7 +8,7 @@ import { withClickExpansion } from "../message-click-expansion.js";
 import { installCompactionCard } from "./compaction-card.js";
 import { installPendingBands } from "./pending.js";
 import { createBandEditor } from "./editor.js";
-import { renderCommandOutput, renderEscalationMessage, renderOrganismEntry, renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result.js";
+import { renderCommandOutput, renderEscalationMessage, renderJobDone, renderOrganismEntry, renderSpiderCall, renderSpiderResult, renderSubagentDone } from "../render-result.js";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 
 const colors = Object.fromEntries(Object.entries(glass.colors).map(([role, value]) => [role, glass.vars[value as keyof typeof glass.vars] ?? value]));
@@ -54,6 +54,128 @@ describe("solid tool title pills", () => {
     }, tui, "/project");
   }
   const execCard = (outputPad = 1) => spiderCard({ action: "exec", code: "true" }, outputPad);
+
+  it("paints a cancelled chain launch title warning and labels the step", () => {
+    const card = spiderCard({ action: "run", chain: [{ name: "build" }, { name: "check" }] }, 1, "text");
+    update(card, { runs: [{ name: "build", agent: "worker", status: "cancelled" }] });
+    const rows = card.render(64);
+    expectTitle(rows, "warning", "◆  run");
+    expect(rows.map(stripTerminalSequences).join("\n")).toContain("build · worker · cancelled");
+  });
+
+  function jobCard(details?: object, content = "Original notice for the agent.") {
+    return new CustomMessageComponent({ role: "custom", customType: "spider.job_done", content, display: true, timestamp: 0, details },
+      withClickExpansion((message, options) => renderJobDone(message, options, theme, "nerd")));
+  }
+  const plainRows = (card: { render(width: number): readonly string[] }, width = 64) =>
+    card.render(width).map(row => stripTerminalSequences(row).trimEnd());
+
+  it("renders a completed job and a remote exec on the same grid, with their own labels", () => {
+    const code = "printf 'ready\\nnext\\n'";
+    const on = "build.invalid";
+    const exec = spiderCard({ action: "exec", code, on }, 1, "nerd");
+    exec.updateResult({ content: [], details: { exitCode: 0, stdout: "ready\nnext\n" }, isError: false, durationMs: 12400 });
+    const job = jobCard({ jobId: "fixture-job", machine: on, address: `${on}/t2`, commandPreview: code, exitCode: 0, reason: "exited", complete: true,
+      card: { stdout: "ready\nnext", stderr: "", lineCount: 2, elapsedMs: 12400 }, localDirectory: "/fixture/logs", remoteDirectory: "/fixture/job" });
+    const execRows = plainRows(exec);
+    const jobRows = plainRows(job);
+    const execTitle = execRows.find(row => row.includes("exec  on"))!;
+    expect(execTitle).toBeDefined();
+    expect(jobRows).toEqual(execRows.map(row => row === execTitle ? row.replace("exec", "job") : row));
+    expect(execRows.slice(3, 9)).toEqual(["▌", `▌ $  ${code}`, "▌", "▌ \u{F012C}  exit 0 · 2 lines · 12.4s", "▌    ready", "▌    … 1 more"]);
+    expectTitle(exec.render(64), "success", `${execTitle.split("  exec")[0].slice(2)}  exec`);
+    expectTitle(job.render(64), "success", `${execTitle.split("  exec")[0].slice(2)}  job`);
+    for (const [component, status, output] of [[exec, "exit 0", "next"], [job, "exit 0", "fixture-job"]] as const) {
+      const rows = plainRows(component);
+      const y = rows.findIndex(row => row.includes(status));
+      const click: TuiMouseEvent = { type: "click", button: "left", x: 7, y, width: 64, height: rows.length,
+        screenX: 7, screenY: y, shift: false, alt: false, ctrl: false };
+      expect(component.handleMouse(click)).toMatchObject({ handled: true });
+      expect(plainRows(component).slice(y).join("\n")).toContain(output);
+    }
+    expect(plainRows(job)).toContain("▌    next");
+    expect(plainRows(job).join("\n")).toContain("address: build.invalid/t2");
+    expect(plainRows(job).join("\n")).toContain("logs: /fixture/logs");
+    expect(plainRows(job).join("\n")).toContain("remote receipt: /fixture/job/receipt.json");
+    for (const component of [exec, job]) for (const width of [9, 24]) {
+      expect(component.render(width).every(row => visibleWidth(row) <= width)).toBe(true);
+    }
+  });
+
+  it("does not infer exit, command, count or duration from a legacy notice summary", () => {
+    const card = jobCard({ machine: "build.invalid" }, "Partial output: first\nsecond");
+    const collapsed = plainRows(card).join("\n");
+    expect(collapsed).toContain("exit unknown");
+    expect(collapsed).not.toMatch(/\$|exit 0|2 lines| ms|second/u);
+    card.setExpanded(true);
+    expect(plainRows(card).join("\n")).toContain("second");
+  });
+
+  it("keeps a partial capture visible without listing its rows as the job's total", () => {
+    const job = jobCard({ machine: "build.invalid", reason: "signal", signal: 15, exitCode: null, complete: false,
+      card: { stdout: "captured line", stderr: "warning", elapsedMs: 340, lineCount: 2 } });
+    const collapsed = plainRows(job).join("\n");
+    expect(collapsed).toContain("signal 15 · 340ms");
+    expect(collapsed).toContain("captured line");
+    expect(collapsed).not.toContain("2 lines");
+    expectTitle(job.render(64), "error", "\u{F0BCA}  job");
+    job.setExpanded(true);
+    expect(plainRows(job).join("\n")).toContain("stderr:\n▌    warning");
+  });
+
+  it("reports a release timeout without claiming a spawn failure", () => {
+    const job = jobCard({ reason: "release-timeout", exitCode: null, complete: true, card: { stdout: "", stderr: "", lineCount: 0 } });
+    const rows = plainRows(job).join("\n");
+    expect(rows).toContain("release timed out");
+    expect(rows).not.toContain("spawn error");
+  });
+
+  it("preserves cancellation and exit-convention notes beside captured output", () => {
+    const job = jobCard({ jobId: "fixture", exitCode: 143, reason: "exited", complete: true,
+      card: { stdout: "ready", stderr: "", lineCount: 1 }, localDirectory: "/logs", remoteDirectory: "/remote" },
+    "Job fixture on machine: exited; exit=143, signal=none.\nCancelled because caller crashed.\nExit 143 (SIGTERM convention).\nstdout:\nready\nLogs: /logs; remote receipt: /remote/receipt.json");
+    job.setExpanded(true);
+    const rows = plainRows(job).join("\n");
+    expect(rows).toContain("Cancelled because caller crashed.");
+    expect(rows).toContain("Exit 143 (SIGTERM convention).");
+    expect(rows).toContain("ready");
+  });
+
+  it("uses stdout for the collapsed preview like exec, and does not invent an unknown count", () => {
+    const job = jobCard({ exitCode: 0, reason: "exited", complete: true,
+      card: { stdout: "out", stderr: "warning" }, localDirectory: "/logs" });
+    const collapsed = plainRows(job).join("\n");
+    expect(collapsed).toContain("out");
+    expect(collapsed).not.toContain("warning");
+    expect(collapsed).not.toContain("… 1 more");
+    expect(collapsed).not.toMatch(/\d+ lines?/u);
+    job.setExpanded(true);
+    const expanded = plainRows(job).join("\n");
+    expect(expanded).toContain("warning");
+    expect(expanded).toContain("Output excerpt");
+    expect(expanded).toContain("logs: /logs");
+    expect(expanded).not.toMatch(/\d+ earlier output lines? hidden/u);
+  });
+
+  it("uses the notice content when incomplete capture only has a duration", () => {
+    const job = jobCard({ exitCode: 0, reason: "exited", complete: false, card: { elapsedMs: 340 } }, "Remote output is incomplete.\nstdout:\ncaptured");
+    expect(plainRows(job).join("\n")).toContain("340ms");
+    job.setExpanded(true);
+    expect(plainRows(job).join("\n")).toContain("Remote output is incomplete.");
+    expect(plainRows(job).join("\n")).toContain("captured");
+    expect(plainRows(job).join("\n")).toContain("Output may be incomplete");
+  });
+
+  it.each([[340, "340ms"], [138000, "2m 18s"], [11112000, "3h 5m 12s"]] as const)("shows completed exec duration %i but not a handoff duration", (durationMs, label) => {
+    const card = execCard();
+    card.updateResult({ content: [{ type: "text", text: "working" }], details: undefined, isError: false, durationMs }, true);
+    expect(plainRows(card).join("\n")).toContain("running…");
+    expect(plainRows(card).join("\n")).not.toContain(label);
+    card.updateResult({ content: [], details: { exitCode: null, outcome: "timeout", pid: 7 }, isError: false, durationMs });
+    expect(plainRows(card).join("\n")).not.toContain(label);
+    card.updateResult({ content: [], details: { exitCode: 0, stdout: "yes" }, isError: false, durationMs });
+    expect(plainRows(card).join("\n")).toContain(`exit 0 · 1 line · ${label}`);
+  });
 
   it.each(["nerd", "text"] as const)("puts the %s ask and status receipts under their title pills", style => {
     const fixtures = [
@@ -279,11 +401,16 @@ describe("transcript card bars", () => {
     check(renderSubagentDone({ details: { status, agent: "worker" } }, {}, theme, "text").render(64), color);
   });
   it.each([
-    ["done", "running", "dim"], ["done", "complete", "success"],
-    ["done", "stopped", "error"], ["failed", "stopped", "error"], ["cancelled", "stopped", "dim"],
+    ["done", "running", "success"], ["done", "complete", "success"],
+    ["done", "stopped", "error"], ["failed", "stopped", "error"], ["cancelled", "stopped", "warning"],
   ] as const)("paints chain step %s with chain %s", (status, outcome, color) => {
     const details = { status, agent: "worker", chain: { outcome, step: 1, total: 2, notStarted: ["next"] } };
     check(renderSubagentDone({ details }, {}, theme, "text").render(64), color);
+  });
+  it("paints a cancelled chain launch warning, without changing parallel runs", () => {
+    const card = tool("spider", { action: "run", chain: [{ agent: "worker" }, { agent: "worker" }] });
+    update(card, { runs: [{ status: "cancelled" }, { status: "pending" }] });
+    check(card.render(64), "warning");
   });
   it.each([
     [["running"], "dim"], [["done"], "success"], [["failed"], "error"],

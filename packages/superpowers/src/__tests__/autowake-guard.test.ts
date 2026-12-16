@@ -1,3 +1,4 @@
+import { buildSpiderBlock } from "../agentsmd-content";
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import * as path from "node:path";
@@ -47,14 +48,41 @@ describe("test-driven-development is spider-native", () => {
   });
 });
 
+describe("configured dispatch instructions", () => {
+  const pstack = ["how", "why"].map(skill => `../../pstack/skills/${skill}/SKILL.md`);
+  const instructions = [
+    "dispatching-parallel-agents/SKILL.md", "executing-plans/SKILL.md", "requesting-code-review/SKILL.md",
+    "subagent-driven-development/SKILL.md", "subagent-driven-development/implementer-prompt.md",
+    "subagent-driven-development/re-review-prompt.md", "subagent-driven-development/task-reviewer-prompt.md",
+    "using-superpowers/SKILL.md", "using-superpowers/references/pi-tools.md", "writing-plans/SKILL.md", ...pstack,
+  ];
+  // Match dispatch fields (including JSON and example placeholders), not mentions of overrides.
+  const pin = /provider-qualified|github-copilot\/|\b(?:model|thinking)["'`]?\s*:\s*(?:["'`<\[]|[\w.-]+\/|(?:off|minimal|low|medium|high|xhigh|max)\b)|pass it as `model`/i;
+  it("detects pinned examples without rejecting override guidance", () => {
+    for (const example of ['model: "other/id"', '"thinking": "low"', 'model: <default>', 'model: [MODEL]', 'model: other/id', 'thinking: low', 'pass it as `model`']) expect(example).toMatch(pin);
+    expect('Omit `model` and `thinking` unless requested. Check `spider control models`.').not.toMatch(pin);
+  });
+  it("keeps managed guidance and all dispatch prompts free of pins", () => {
+    expect(buildSpiderBlock()).not.toMatch(pin);
+    for (const rel of instructions) expect(read(rel), rel).not.toMatch(pin);
+  });
+  it.each(pstack)("uses researcher for substantive work in %s", rel => {
+    expect(read(rel)).toMatch(/agent:\s*"researcher"/);
+    expect(read(rel)).not.toMatch(/scout role for each job/i);
+  });
+});
+
 describe("dispatching-parallel-agents is spider-native", () => {
   const md = read("dispatching-parallel-agents/SKILL.md");
-  it("names the async completion event and per-task thinking", () => {
+  it("uses configured roles and profiles instead of model pins", () => {
     expect(md).toMatch(/spider\.subagent_done/);
-    expect(md).toMatch(/each task[^\n]*thinking:|thinking:[^\n]*each task/i);
+    for (const text of [md, buildSpiderBlock(), read("subagent-driven-development/SKILL.md")]) {
+      expect(text).toContain('profile:"complex"');
+      expect(text).not.toMatch(/provider-qualified|github-copilot\//);
+    }
     const examples = md.split("\n").filter((line) => line.includes('agent: "worker"') && line.includes('task: "Fix'));
     expect(examples.length).toBeGreaterThan(0);
-    for (const example of examples) expect(example).toMatch(/thinking:/);
+    for (const example of examples) expect(example).not.toMatch(/model:|thinking:/);
   });
 });
 

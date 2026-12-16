@@ -1,8 +1,7 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { join } from "node:path";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { paths } from "@spider/db-core";
-import { execFileSync } from "node:child_process";
 import { setModelDefault, clearLocalModelDefault, listCatalog } from "../control/models-cmd.js";
 import { controlConfig, modelDefaultLayers } from "../control.js";
 import type { ModelEntry } from "@spider/models";
@@ -10,7 +9,7 @@ import { renderSpiderResult } from "../render-result";
 
 const cleanups: (() => void)[] = [];
 const originalGlobalRoot = paths.globalRoot;
-afterEach(() => { paths.globalRoot = originalGlobalRoot; for (const c of cleanups.splice(0)) c(); });
+afterEach(() => { vi.unstubAllEnvs(); paths.globalRoot = originalGlobalRoot; for (const c of cleanups.splice(0)) c(); });
 
 function isolatedGlobal(): string {
   const root = join(scratchDir(), "global");
@@ -18,18 +17,13 @@ function isolatedGlobal(): string {
   return root;
 }
 
-// paths.projectRoot() resolves via `git rev-parse --show-toplevel` from cwd, walking UP to
-// the nearest enclosing repo. A bare mkdtemp'd dir nested inside THIS repo's worktree is
-// therefore never its own project root — every controlConfig write lands in spider's own
-// real `.spider/config.json` (verified: it happened, mutating this repo's actual dev config
-// with test literals). git-init the temp dir so it is its own worktree root, same pattern as
-// exec-enforce-protection.test.ts.
+// Stop Git discovery before it reaches the checkout. Verify isolation before writing.
 function scratchDir(): string {
-  const scratch = join(process.cwd(), ".spider/scratch/host-tests");
-  mkdirSync(scratch, { recursive: true });
+  const scratch = join(process.env.SPIDER_TEST_FIXTURE_CHECKOUT!, ".spider/scratch");
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", scratch);
   const dir = mkdtempSync(join(scratch, "mdl-"));
-  execFileSync("git", ["init", "-q"], { cwd: dir });
-  cleanups.push(() => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  expect(paths.projectRoot(dir)).toBe(join(dir, ".spider"));
   return dir;
 }
 
@@ -85,7 +79,9 @@ describe("setModelDefault", () => {
     const root = isolatedGlobal();
     const dir = scratchDir();
     controlConfig("set", dir, "models.defaults", { planner: { nested: 1 }, worker: "old/model" }, "global");
-    expect(setModelDefault(dir, "worker", "github-copilot/claude-sonnet-5", CATALOG)).toEqual({ ok: true });
+    expect(setModelDefault(dir, "worker", "github-copilot/claude-sonnet-5", CATALOG)).toEqual({
+      ok: true, errors: [`invalid models.defaults.planner in ${join(root, "config.json")}: expected a model reference`],
+    });
     expect(JSON.parse(readFileSync(join(root, "config.json"), "utf8"))["models.defaults"]).toEqual({ planner: { nested: 1 }, worker: "github-copilot/claude-sonnet-5" });
     controlConfig("set", dir, "models.defaults", { planner: { nested: 1 }, worker: "old/model" });
     expect(clearLocalModelDefault(dir, "worker")).toEqual({ ok: true, cleared: true });

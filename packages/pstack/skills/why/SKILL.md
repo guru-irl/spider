@@ -7,7 +7,7 @@ description: "Use for 'why does X work this way', 'why we picked Y', design rati
 
 Investigate the motivation and intent behind code. The companion `how` skill answers what the code does and how it works. `why` answers what forces led to its shape.
 
-Every spawn below is a `spider run` child with `agent: "scout"` and `context: "fresh"`, and names a role in [Models](#models). Resolve that role's model from `spider control models` and pass it as `model`. Pick each subagent's `thinking` level for the job.
+Use `spider run` with `agent: "researcher"` for investigators and the synthesizer. Give every child `context: "fresh"` and instructions not to edit files.
 
 Tell every spawn not to edit files, commit, or change external state. Investigators still need `spider exec` (for `git`, `gh`, and `rg`), `spider search`, and `spider fetch`, and the synthesizer needs them for its citation spot-checks, so don't strip those tools.
 
@@ -40,7 +40,7 @@ Map each source spider can reach to one evidence category:
 
 Source control is always available through git. Check the others before spawning: the repository has a GitHub remote and `gh auth status` passes, `spider search` returns session or memory results for the target, and the anchor, code comments, or docs name URLs worth reading. Record ambiguous cases in the coverage map.
 
-Spawn one investigator per category with a reachable source, all in one `spider run` call (`tasks: [...]`) so they run concurrently, each owning exactly one source. Don't ask one agent to cover several sources. `model`: the why investigators role in [Models](#models).
+Spawn one investigator per category with a reachable source, all in one `spider run` call (`tasks: [...]`) so they run concurrently, each owning exactly one source. Don't ask one agent to cover several sources.
 
 Each investigator's prompt is `references/investigator-prompt.md` filled in, plus:
 - the playbook for its category from `references/source-playbook.md` (for source control, the full guide `references/sources/code-archaeology.md`)
@@ -69,7 +69,7 @@ If your scope assessment suggests a single-commit trivial target where the PR de
 
 ## Step 4. Synthesize
 
-Spawn one synthesizer. `model`: the why synthesizer role in [Models](#models). It gets:
+Spawn one synthesizer. It gets:
 1. The investigator findings, including any null results and any categories skipped with justification
 2. The code anchor
 3. The user's original question
@@ -92,7 +92,4 @@ After Sources Consulted, if the user's `why` question is a precursor to changing
 
 ## Models
 
-Name roles, not model ids. Resolve each from `spider control models` when you dispatch.
-
-- why investigators: a capable model
-- why synthesizer: a capable model
+Use the configured researcher model and thinking level unless the user requests an override. Reserve `agent: "scout"` for cheap lookups that need no analysis. Check assignments with `spider control models`.

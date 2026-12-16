@@ -7,13 +7,13 @@ import { hasOwnership, isLocalRun } from "../roam-origin";
 import { runUsageSummary, sumUsage, safelyReportUsage } from "../usage";
 import { RunEventTailer } from "../event-tailer";
 import { Runner, UNDELIVERED_RUN_QUERY, type Spawner } from "../runner";
+import type { PipelineStage } from "../schemas";
 import { PipelineCoordinator } from "../pipeline";
 import { getCoordinators, notifyCurrentWait, setupEscalationNotifier, trackChain, type SessionCoordinators } from "../coordinators";
 import { runChain } from "../chain";
 import { runParallel } from "../parallel";
 import { runSingle } from "../single";
-import { thinkingFromModel, stripThinkingSuffix } from "../pi-args";
-import { qualifyModelProvider, listPiModels, resolveRoleModel, resolveModelThinking } from "../model-resolve";
+import { assignmentResolver, WORKER_PROFILES, type ModelRequest } from "../model-resolve";
 import { defaultSpawner } from "../spawn-default";
 import { latestRunOutput } from "../completion-output";
 import { adoptShared, adoptableFor, CHAIN_STEPS_QUERY, getShared, sharedRegistry, type AdoptResult } from "../child-registry";
@@ -147,6 +147,14 @@ interface RunDeps {
 /** The `run` action handler. Routes by args shape: pipeline > chain > tasks > single. */
 export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) => Promise<{ content: string; details: any }> {
   return async function runHandler(args: any, ctx: any) {
+    const groups = [args.tasks, args.chain, args.pipeline].filter(Array.isArray);
+    if (groups.length && args.profile !== undefined) throw Error("Specify profile on each worker, not on the group.");
+    for (const item of groups.length ? groups.flat() : [args]) {
+      if (item.agent === "worker_complex") throw Error('Use agent "worker" with profile "complex".');
+      if (item.profile !== undefined && ((item.agent ?? "worker") !== "worker" || !WORKER_PROFILES.includes(item.profile))) {
+        throw Error('Only a worker accepts profile "regular" or "complex".');
+      }
+    }
     // Use pi's loaded catalog, including resources_discover contributions, rather
     // than guessing skill locations or independently repeating pi's discovery rules.
     const resolveSkill = (name: string | undefined): string | undefined => {
@@ -207,31 +215,20 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       ? overrides.makeRunner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps)
       : new Runner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps);
 
-    // Resolve configured or shipped role defaults, then the parent for unknown roles, so the
-    // (static) run block and footer show them immediately instead of "—". Thinking is often
-    // encoded as a model suffix (e.g. "prov/opus:high"); split it out so the model column stays
-    // clean and the thinking level renders as its own segment. spawnFor uses the explicit --thinking flag.
-    const parentModel: string | undefined = ctx.model?.id;
-    // pi resolves a BARE model id (e.g. "gpt-6.1-sol") to its default provider, which may
-    // be unauthenticated in the child (→ silent "No API key" death). Qualify to the provider
-    // pi lists as available (e.g. "github-copilot/gpt-6.1-sol"). Already-qualified refs pass through.
-    const piModels = listPiModels((ctx as { modelRegistry?: unknown }).modelRegistry);
-    // models.defaults[<role>] (control models set), threaded in via ActionCtx because
-    // subagents cannot import @spider/host to read config directly. Precedence: explicit
-    // model: on the call -> configured or shipped role default -> inherit the parent (last
-    // resort, so nothing regresses when no default is configured).
-    const modelDefaults = (ctx as { modelDefaults?: Record<string, string> }).modelDefaults;
-    const resolveMT = (m?: string, th?: string, role?: string, step?: number): { model?: string; thinking?: string } => {
-      const full = resolveRoleModel(m, role, modelDefaults, parentModel);
-      const model = qualifyModelProvider(stripThinkingSuffix(full), piModels);
-      const thinking = th ?? thinkingFromModel(full);
-      const resolution = resolveModelThinking(ctx.modelRegistry, model, thinking);
+    const resolveAssignment = assignmentResolver(ctx.modelRegistry, ctx.modelDefaults, ctx.parentModel ?? ctx.model?.id);
+    const prepare = <T extends ModelRequest>(item: T, step?: number) => {
+      const { model, resolution, markers } = resolveAssignment(item);
       if (resolution.notice) thinkingDiagnostics.push({ model, ...resolution, ...(step !== undefined ? { step } : {}) });
-      return { model, thinking };
+      // Runner needs the requested level to record adjustment notices in the run log.
+      return { launch: { ...item, model, thinking: resolution.requested }, card: { ...markers, thinking: resolution.effective } };
     };
-
+    // Ownership evidence is keyed by row identity and must survive DB shutdown.
+    // Only pending steps need a predicted thinking level; started rows have their own.
+    const markStarted = (row: RunRow, { fallback, override }: { fallback?: boolean; override?: boolean }) =>
+      Object.assign(row, { ...(fallback && { fallback }), ...(override && { override }) });
     if (stages) {
-      const pipeline = stages.map((stage: any) => ({ ...stage, ...resolveMT(stage.model, stage.thinking, stage.agent ?? "worker") }));
+      const prepared = (stages as PipelineStage[]).map(stage => prepare(stage));
+      const pipeline = prepared.map(item => item.launch);
       const deps = { db: ctx.db, globalDb: ctx.globalDb, store, runner, pi: ctx.pi, sessionId: ctx.sessionId, onDispose: () => {
         const index = coords.pipelines.indexOf(coord);
         if (index >= 0) coords.pipelines.splice(index, 1);
@@ -239,11 +236,18 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       const coord: PipelineCoordinator = overrides.makePipeline ? overrides.makePipeline(deps) : new PipelineCoordinator(deps);
       coords.pipelines.push(coord);
       const { pipelineId, firstRunId } = coord.start({ pipeline, handoff: args.handoff ?? "intercom" });
-      return { content: `pipeline ${pipelineId} started (${args.pipeline.length} stages), first run ${firstRunId}`, details: withWarning({ pipelineId, firstRunId }) };
+      const first = store.get(firstRunId);
+      const runs = prepared.map(({ launch, card }, index) => index === 0 && first ? markStarted(first, card) : {
+        agent: launch.agent, name: launch.name, model: launch.model, ...card,
+        ...(index === 0 ? { id: firstRunId, status: "running" } : { status: "pending" }),
+      });
+      return { content: `pipeline ${pipelineId} started (${pipeline.length} stages), first run ${firstRunId}`,
+        details: withWarning({ pipelineId, firstRunId, runs }) };
     }
     if (Array.isArray(args.chain)) {
       // Each foreground step reports on exit, including the final chain outcome when applicable.
-      const chain: Parameters<typeof runChain>[1] = args.chain.map((c: any, index: number) => ({ ...c, ...resolveMT(c.model, c.thinking, c.agent ?? "worker", index + 1) }));
+      const prepared = (args.chain as Parameters<typeof runChain>[1]).map((item, index) => prepare(item, index + 1));
+      const chain = prepared.map(item => item.launch);
       if (!chain.length) return { content: "chain has no steps", details: withWarning({ chain: 0, runs: [] }) };
       const releaseChain = trackChain(ctx.sessionId);
       // Dispatch waits for the first row; the chain itself keeps its existing lifetime.
@@ -259,24 +263,26 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       }, error => { if (!started) rejectFirst(error); }).finally(releaseChain);
       const first = await firstStarted;
       const stopped = first.status === "failed" || first.status === "cancelled";
-      const pending = !stopped ? chain.slice(1).map(step => ({
+      const pending = !stopped ? chain.slice(1).map((step, index) => ({
         name: step.name, agent: step.agent ?? "worker", status: "pending" as const,
-        model: step.model, thinking: step.thinking, task: step.task,
+        model: step.model, task: step.task, ...prepared[index + 1].card,
       })) : [];
-      const runs = [first, ...pending];
+      const runs = [markStarted(first, prepared[0].card), ...pending];
       const list = runs.map(r => `  • ${r.name ?? r.agent}${"id" in r ? ` — ${r.id}` : ""} (${r.status})`).join("\n");
       const notStarted = stopped && chain.length > 1 ? [`later steps not started: ${chain.slice(1).map(step => step.name ?? step.agent ?? "worker").join(", ")}`] : [];
       return { content: [`chain started: ${chain.length} step(s)`, list, ...notStarted, ...thinkingDiagnostics.map(info => `step ${info.step}: ${info.notice}`)].join("\n"), details: withWarning({ chain: chain.length, first: first.name ?? first.agent, runs }) };
     }
     if (Array.isArray(args.tasks)) {
-      const tasks = args.tasks.map((t: any) => ({ ...t, ...resolveMT(t.model, t.thinking, t.agent) }));
+      const prepared = (args.tasks as Parameters<typeof runParallel>[1]).map(task => prepare(task));
+      const tasks = prepared.map(item => item.launch);
       const rows = await runParallel(runner, tasks, { concurrency: args.concurrency, context: args.context ?? "fresh", skill, async: true });
+      const cards = prepared.flatMap(({ launch, card }) => Array.from({ length: launch.count ?? 1 }, () => card));
       const list = rows.map((r: any) => `  • ${r.name ?? r.agent} — ${r.id} (${r.status})`).join("\n");
-      return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows }) };
+      return { content: `parallel started: ${rows.length} run(s)\n${list}`, details: withWarning({ runs: rows.map((row, i) => markStarted(row, cards[i])) }) };
     }
-    const { model: singleModel, thinking: singleThinking } = resolveMT(args.model, args.thinking, args.agent ?? "worker");
-    const row: any = await runSingle(runner, { agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: singleModel, skill, thinking: singleThinking, context: args.context ?? "fresh", async: true });
-    return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: row }) };
+    const { launch, card } = prepare(args);
+    const row: any = await runSingle(runner, { agent: args.agent ?? "worker", task: args.task, name: args.name as string | undefined, model: launch.model, skill, thinking: launch.thinking, context: args.context ?? "fresh", async: true });
+    return { content: `run "${row?.name ?? row?.agent}" — ${row?.id} (${row?.status})`, details: withWarning({ run: markStarted(row, card) }) };
   };
 }
 

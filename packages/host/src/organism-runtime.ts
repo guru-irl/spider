@@ -11,6 +11,7 @@ import {
   type OrganismActionDeps, type WorkerDeps, type DrainReport, type ExistingSkill,
 } from "@spider/organism";
 import { controlConfig } from "./control";
+import { backgroundModel, configuredAux, BACKGROUND_THINKING } from "./control/background-model";
 import { listCatalog } from "./control/models-cmd";
 import { cwdOf, sessionIdOf } from "./session-context";
 
@@ -34,20 +35,7 @@ function boundedPrompt(messages: readonly { role: string; content: string }[]): 
   const note = "[Earlier input omitted to bound background review; recent conversation follows.]\n";
   return note + text.slice(-(BACKGROUND_INPUT_CHAR_CAP - note.length));
 }
-function object(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" ? value as Record<string, unknown> : {};
-}
-export const AUXILIARY_CONFIG_KEYS = ["auxiliary.background_review.provider", "auxiliary.background_review.model"] as const;
-function configuredAux(cfg: unknown): { provider?: string; model?: string } {
-  const all = object(cfg);
-  const nested = object(object(all.auxiliary).background_review);
-  const grouped = object(all["auxiliary.background_review"]);
-  const read = (key: "provider" | "model") => {
-    const value = all[`auxiliary.background_review.${key}`] ?? grouped[key] ?? nested[key];
-    return typeof value === "string" && value.trim() ? value.trim() : undefined;
-  };
-  return { provider: read("provider"), model: read("model") };
-}
+export { AUXILIARY_CONFIG_KEYS } from "./control/background-model";
 function completionRegistry(value: unknown): ModelRegistry {
   const r = value as Partial<ModelRegistry> | undefined;
   if (typeof r?.find !== "function" || typeof r.streamSimple !== "function") {
@@ -212,25 +200,7 @@ export class HostOrganismRuntime {
         const registry = completionRegistry(current.modelRegistry);
         const available = listCatalog(registry);
         if (available.length === 0) throw new Error("Organism has no authenticated model available. Check pi /model and /login.");
-        const cfg = config();
-        const aux = configuredAux(cfg);
-        // Background learning is independent of the active session model.
-        const defaultProvider = "github-copilot";
-        const defaultModel = "gpt-6-luna";
-        let ref: string | undefined;
-        if (aux.model?.includes("/")) {
-          if (aux.provider && !aux.model.startsWith(`${aux.provider}/`)) {
-            throw new Error("Organism auxiliary provider and qualified model disagree.");
-          }
-          ref = aux.model;
-        } else if (aux.model) {
-          const provider = aux.provider;
-          const matches = available.filter(m => m.id === aux.model && (!provider || m.provider === provider));
-          if (matches.length !== 1) throw new Error(`Organism auxiliary model '${aux.model}' is unavailable or ambiguous; configure its provider explicitly.`);
-          ref = `${matches[0].provider}/${matches[0].id}`;
-        } else {
-          ref = `${aux.provider ?? defaultProvider}/${defaultModel}`;
-        }
+        const ref = backgroundModel(configuredAux(config()), available);
         if (!available.some(m => `${m.provider}/${m.id}` === ref)) {
           throw new Error(`Organism model '${ref}' is not available in this authenticated session.`);
         }
@@ -238,7 +208,7 @@ export class HostOrganismRuntime {
         const requestSignal = signal ?? AbortSignal.timeout(30_000);
         return {
           complete: async (system, messages) => complete(selected, boundedPrompt(digestHistory(messages)),
-            { registry, system, thinkingLevel: "low", maxTokens: 4096, signal: requestSignal, onUsage: this.usage?.(current.sessionId)(purpose) },
+            { registry, system, thinkingLevel: BACKGROUND_THINKING, maxTokens: 4096, signal: requestSignal, onUsage: this.usage?.(current.sessionId)(purpose) },
           ),
         };
       },

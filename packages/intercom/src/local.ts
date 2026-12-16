@@ -56,6 +56,18 @@ function v0TextLimitError() {
 }
 
 const REMOTE_UNSUPPORTED_OPTIONS = ["cwd", "attachments", "replyTo", "supersedes", "retryOf", "messageId", "openProjectPaneIfMissing", "focus"] as const;
+function remoteToolOptions(params: Partial<Record<typeof REMOTE_UNSUPPORTED_OPTIONS[number], unknown>>) {
+  return Object.fromEntries(REMOTE_UNSUPPORTED_OPTIONS.filter(option => {
+    const value = params[option];
+    if (value === undefined) return false;
+    switch (option) {
+      case "cwd": case "replyTo": case "supersedes": case "retryOf": case "messageId":
+        return typeof value !== "string" || value.trim() !== "";
+      case "attachments": return !Array.isArray(value) || value.length > 0;
+      case "openProjectPaneIfMissing": case "focus": return value !== false;
+    }
+  }).map(option => [option, params[option]]));
+}
 function remoteOptionsRefusal(params: Partial<Record<typeof REMOTE_UNSUPPORTED_OPTIONS[number], unknown>>) {
   const unsupported = REMOTE_UNSUPPORTED_OPTIONS.filter(option => params[option] !== undefined);
   if (unsupported.length === 0) return undefined;
@@ -3210,7 +3222,7 @@ Usage:
                 if (!link && from.v0HomeEpoch === undefined) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
                 }
-                const unsupported = remoteOptionsRefusal(params);
+                const unsupported = remoteOptionsRefusal(remoteToolOptions(params));
                 if (unsupported) return unsupported;
                 if (!v0TextFits(message)) return v0TextLimitError();
                 if (confirmSend && !(await ctx.ui.confirm("Send message", `Send to "${plan.label}":\n\n${message}${attachmentText}`))) {
@@ -3408,7 +3420,7 @@ Usage:
                 if (!link && from.v0HomeEpoch === undefined) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
                 }
-                const unsupported = remoteOptionsRefusal(params);
+                const unsupported = remoteOptionsRefusal(remoteToolOptions(params));
                 if (unsupported) return unsupported;
                 if (!v0TextFits(message)) return v0TextLimitError();
                 if (config.confirmSend && ctx.hasUI && !(await ctx.ui.confirm("Send message", `Send to "${plan.label}":\n\n${message}`))) {
@@ -3589,8 +3601,7 @@ Usage:
 
           try {
             const target = replyTracker.resolveReplyTarget({ to, replyTo });
-            if (v0 && target.from.remote && (cwd !== undefined || attachments !== undefined || params.supersedes !== undefined ||
-                params.retryOf !== undefined || params.messageId !== undefined || openProjectPaneIfMissing !== undefined || focus !== undefined)) {
+            if (v0 && target.from.remote && remoteOptionsRefusal(remoteToolOptions({ ...params, replyTo: undefined }))) {
               return { content: [{ type: "text", text: "Remote intercom replies support text only; cwd, attachments, retry, and pane options are unavailable." }],
                 details: { error: true, code: "unsupported" } };
             }
@@ -3646,7 +3657,11 @@ Usage:
             } else await resolveSessionTarget(connectedClient, target.from.id);
             let result: Awaited<ReturnType<IntercomClient["send"]>>;
             try {
-              result = await connectedClient.send(target.from.id, { text: message, attachments, replyTo: target.message.id });
+              result = await connectedClient.send(target.from.id, {
+                text: message,
+                ...(replySource && attachments?.length === 0 ? {} : { attachments }),
+                replyTo: target.message.id,
+              });
             } catch (error) {
               if (!replySource) throw error;
               return {

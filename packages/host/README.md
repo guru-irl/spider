@@ -51,7 +51,7 @@ router once per dispatch, then hands control to those packages.
 | `slash.ts` | Registers the thin slash commands. Each one forwards to `dispatch` and emits a `spider.command` transcript message. `/learn` is different. It forwards to `skill` `op:"distill"` and sends the full distilled prompt as a real queued turn through `sendUserMessage` or `sendMessage`, never as only a display card. |
 | `control.ts` | Reads and writes scoped config (defaults first, then global, then local), reports where each effective value comes from, and runs the `doctor` health check. |
 | `control/stats-cmd.ts` | `collectStats` builds the token-savings and row-count summary for `control stats`. |
-| `control/models-cmd.ts` | `setModelDefault` and `listCatalog` implement `control models`. |
+| `control/models-cmd.ts` | `assignedModels` lists effective assignments. `setModelDefault` validates edits against the available catalog. |
 | `control/config-cmd.ts` | `applyConfigEdit` and `applyConfigUnset` check config keys and write them to the selected global or local layer for `control config set/unset`. |
 | `routing/index.ts` | Registers the `tool_call` and `tool_result` handlers and the edit and write tool overrides. Records intent, removes secrets, scans for prompt injection, and indexes large output automatically. |
 | `routing/safety.ts` | Removes secrets from tool content and scans it for prompt injection. |

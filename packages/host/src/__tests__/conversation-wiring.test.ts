@@ -126,7 +126,7 @@ it("supplies the conversation producer to move activation", async () => {
     ports.lock = async () => async () => {};
     vi.spyOn(admission, "createAdmissionPorts").mockReturnValue(ports);
     const activate = vi.spyOn(moveActivation, "createMoveActivation").mockResolvedValue(null);
-    const producer = { pause: vi.fn(async () => {}), resume: vi.fn() };
+    const producer = { pause: vi.fn(async () => {}), resume: vi.fn(), catchUp: vi.fn() };
     vi.spyOn(conversationRuntime, "registerConversations").mockReturnValue(producer);
     spiderExtension(withPiEvents({ registerTool() {}, on() {} }), hostUnitPorts);
 

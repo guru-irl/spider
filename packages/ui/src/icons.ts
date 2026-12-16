@@ -75,6 +75,7 @@ export type IconRole = keyof typeof ICONS;
 const TOOL_CARD_NERD_ICONS: ReadonlyMap<string, string> = new Map([
   ["exec_file", "\uF1C9"], // file-code
   ["batch", "\uEEA8"], // layer-group
+  ["context", "\u{F04C5}"], // gauge
   ["run", ICONS.agent.nerd.trimEnd()], // robot outline, the same glyph as subagent rows
   ["search", "\uF002"], ["recall", "\uF002"], // search
   ["remember", "\uF02E"], // bookmark
@@ -99,7 +100,9 @@ export const CARD_TITLE_ICON_WIDTH = 2;
 
 /** One glyph plus one pad cell, even for ASCII and text icons. */
 export function cardTitleIcon(style: IconStyle | undefined, tool: string): string {
-  const glyph = tool === "exec" ? icon(style, "spider").trimEnd() : tool === "command" ? "/"
+  const glyph = tool === "context" && style !== "nerd" ? "◔"
+    : tool === "exec" ? icon(style, "spider").trimEnd() : tool === "upload" ? icon(style, "arrowUp").trimEnd()
+    : tool === "download" ? icon(style, "arrowDown").trimEnd() : tool === "command" ? "/"
     : tool === "ask" ? icon(style, "decision").trimEnd()
     : (style === "nerd" ? TOOL_CARD_NERD_ICONS.get(tool) : undefined) ?? ICONS.active.text;
   return `${glyph} `;

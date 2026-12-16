@@ -788,12 +788,12 @@ describe("renderSubagentDone transcript renderer (ctrl+o)", () => {
   ])("shows a %s completion status, subject, and model on one row", (status, glyph, chain) => {
     const details = { name: "build", agent: "worker", model: "github-copilot/gpt-6.2-sol", thinking: "high", status, output: "Package built successfully.", chain };
     const rows = renderSubagentDone({ details }, {}, theme).render(100).map(line => stripTerminalSequences(line).trimEnd());
-    expect(rows).toContain(" ◆  run");
+    expect(rows).toContain(chain ? " ◆  run · step 3 of 3" : " ◆  run");
     expect(rows).not.toContain(" ◆  run · build · worker");
-    expect(rows).toContainEqual(expect.stringMatching(new RegExp(`^ ${glyph}  build · worker +gpt-6\\.2-sol · high$`, "u")));
+    expect(rows).toContainEqual(expect.stringMatching(new RegExp(`^ ${chain ? " 3" : glyph}  build · worker +gpt-6\\.2-sol · high$`, "u")));
     expect(rows).not.toContain(`    ${glyph}`);
-    expect(rows).toContain(" ↑  Package built successfully.");
-    if (chain) expect(rows).toContain("    chain complete");
+    expect(rows).toContain(chain ? "     ↑  Package built successfully." : " ↑  Package built successfully.");
+    if (chain) expect(rows).toContain("     chain complete");
   });
   it("shows a completion title, status, and two hanging output lines", () => {
     const msg = { details: { name: "tia-2", agent: "worker", model: "github-copilot/gpt-6.2-sol", thinking: "high", status: "failed", tokenCount: 13616326, costText: "0.0 credits", output: "line one\nline two\nline three" } };

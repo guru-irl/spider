@@ -5,7 +5,7 @@
 // `context.args` are the call params; `result.details` is the structured payload.
 import { basename, isAbsolute, posix } from "node:path";
 import { mixColors, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { parseFrontmatter, type Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, terminalOutput, type Component, type IconStyle } from "@spider/ui";
 import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderTodoChecklist, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type TodoChecklistDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
@@ -90,6 +90,86 @@ function textComponent(result: any, expanded = false, cleanOutput = false): Comp
 function plainBody(text: string, expanded = false): Component {
   // The tool title already identifies the surface; drop only its duplicate heading.
   return textComponent({ content: [{ type: "text", text: text.replace(/^## [^\n]*\n?/, "") }] }, expanded);
+}
+
+function skillViewBody(details: any, expanded: boolean, content: any): Component {
+  const saved = details == null && Array.isArray(content)
+    ? content.filter((block: any) => block?.type === "text" && typeof block.text === "string").map((block: any) => block.text).join("\n") : "";
+  let value = details?.row ?? details;
+  if (saved) {
+    try {
+      const parsed = JSON.parse(saved);
+      if (parsed === null) return plainBody("Skill not found.", expanded);
+      value = parsed?.row ?? parsed;
+    } catch { /* Older text panels are not JSON. */ }
+  }
+  const rows = (Array.isArray(value) ? value : value ? [value] : [])
+    .filter((row): row is SkillRow => row && typeof row.name === "string");
+  const savedPanel = !rows.length && saved.trim() && saved.trim() !== "Skill not found." ? saved : "";
+  if (!rows.length && !savedPanel) return plainBody("Skill not found.", expanded);
+
+  let description = "";
+  try {
+    const body = rows[0]?.candidateBody ?? savedPanel.match(/(?:^|\n)(---\r?\n[\s\S]*)/u)?.[1];
+    if (typeof body === "string") {
+      const value = parseFrontmatter<Record<string, unknown>>(body).frontmatter.description;
+      if (typeof value === "string") description = terminalOutput(value, false).replace(/\s+/gu, " ").trim();
+    }
+  } catch { /* Older or malformed skill files may not have valid frontmatter. */ }
+  description ||= "No description available.";
+
+  return {
+    render(width) {
+      const indent = " ".repeat(Math.min(CARD_TEXT_COLUMN, Math.max(0, width - 1)));
+      if (!expanded) {
+        const available = Math.max(1, width - indent.length);
+        const wrapped = wrapTextWithAnsi(description, available);
+        const shown = wrapped.slice(0, 3);
+        if (wrapped.length > shown.length) shown[shown.length - 1] = truncateToWidth(shown[shown.length - 1], Math.max(0, available - 1), "") + "…";
+        return ["", ...shown.map(line => indent + line)];
+      }
+      const lines: string[] = [""];
+      const available = Math.max(1, width - indent.length);
+      const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+      const appendText = (text: string) => {
+        for (const line of terminalOutput(text, false).split("\n")) {
+          if (!line) { lines.push(""); continue; }
+          let part = "";
+          for (const token of line.match(/\s+|\S+/gu) ?? []) {
+            // Prefer a word boundary, but keep every space on one of the rows.
+            if (/\S/u.test(token) && part && visibleWidth(part + token) > available && visibleWidth(token) <= available) {
+              lines.push(indent + part); part = "";
+            }
+            for (const { segment } of segments.segment(token)) {
+              if (part && visibleWidth(part + segment) > available) { lines.push(indent + part); part = ""; }
+              // A grapheme wider than the pane cannot be displayed intact.
+              part += visibleWidth(segment) > available ? "…" : segment;
+            }
+          }
+          if (part) lines.push(indent + part);
+        }
+      };
+      if (savedPanel) {
+        const start = savedPanel.search(/(?:^|\n)---\r?\n/u);
+        const header = start < 0 ? savedPanel : savedPanel.slice(0, start);
+        const body = start < 0 ? "" : savedPanel.slice(start);
+        const text = header.replace(/\b(active|stale|archived), \1\b/gu, "$1") + body;
+        appendText(text);
+      }
+      for (const [index, row] of rows.entries()) {
+        if (index) lines.push("");
+        const metadata = renderSkillView({ ...row, candidateBody: undefined }).split("\n").slice(1)
+          .map(line => terminalOutput(line.replace(/\b(active|stale|archived), \1\b/u, "$1"), false));
+        for (const line of metadata) appendText(line);
+        if (typeof row.candidateBody === "string" && row.candidateBody.length) {
+          lines.push("");
+          appendText(row.candidateBody);
+        }
+      }
+      return lines;
+    },
+    invalidate() {},
+  };
 }
 
 interface RunLike { override?: boolean; fallback?: boolean; token_count?: number; cost?: number; usageCosts?: RunUsageCosts; costText?: string; compactionCount?: number; id?: string; name?: string; agent?: string; model?: string | null; thinking?: string | null; status?: string; task?: string; result?: string | null }
@@ -888,6 +968,7 @@ function renderSpiderResultBody(
       const op = String(context?.args?.op ?? "list");
       if (op === "list") return plainBody(renderSkillList(Array.isArray(details) ? details : []), expanded);
       if (op === "distill") return plainBody(renderDistill(String(details?.prompt ?? "")), expanded);
+      if (op === "view") return skillViewBody(details, expanded, result?.content);
       const text = renderSkillView((details?.row ?? details ?? undefined) as SkillRow | undefined);
       return plainBody(text.split("\n").filter(line => line.trim()).join("\n"), expanded);
     }
@@ -1057,6 +1138,8 @@ export function renderSpiderCall(args: any, theme: any, context: any, barColor?:
     } else if (isExecAction(action) && typeof args?.on === "string") {
       // The command goes below the title; remote calls also name their destination.
       suffix += subjectLine(`on ${args.on}`);
+    } else if (action === "skill" && args?.op === "view" && typeof args?.name === "string" && args.name) {
+      suffix += subjectLine(terminalOutput(args.name, false).replace(/\s+/gu, " ").trim());
     } else if ((action === "ask" || action === "status") && ["post", "update", "withdraw", "list", "set", "view", "pr"].includes(args?.op)) {
       suffix += subjectLine(args.op);
     } else if (args?.sub || args?.command) {

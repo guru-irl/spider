@@ -34,6 +34,8 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
   let source: ReturnType<typeof createHerdrDataSource> | undefined;
   let release!: () => void, seen!: () => void, collected!: () => void;
   const evidenceGate = new Promise<void>(r => { release = r; }), evidenceSeen = new Promise<void>(r => { seen = r; }), toolCollected = new Promise<void>(r => { collected = r; });
+  let collecting!: () => void;
+  const collectionStarted = new Promise<void>(resolve => { collecting = resolve; });
   let executing: ReturnType<typeof runExec> | undefined;
   let receiptVisible = !delayedReceipt, intervalExpired = false, collectionIntervals = 0;
   const receiptReads: { durationMs: number; nativeFinished: boolean }[] = [];
@@ -41,7 +43,7 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
   try {
     if (callLatencyMs) {
       const preload = join(h.root, 'latency.mjs');
-      await writeFile(preload, `if (process.argv[1]?.endsWith('/fake-hc.mjs')) { const until = Date.now() + ${callLatencyMs}; while (Date.now() < until) {} }`);
+      await writeFile(preload, `import { setTimeout as delay } from 'node:timers/promises';\nif (process.argv[1]?.endsWith('/fake-hc.mjs')) await delay(${callLatencyMs});`);
       h.localEnv.NODE_OPTIONS = h.remoteEnv.NODE_OPTIONS = `--import=${preload}`;
     }
     await h.start(); vi.stubEnv('SPIDER_GLOBAL_ROOT', h.directories.global); vi.stubEnv('HC_TERMINAL_ID', '');
@@ -67,7 +69,7 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
         return { ...launch, program: { ...launch.program, argv: [process.execPath, '-e', 'const child=require("node:child_process").spawn(process.execPath,process.argv.slice(1),{stdio:"inherit"}); child.on("exit",()=>{process.exitCode=0});', runtimePath, join(job.remoteDirectory, 'request.json')] } };
       },
       collect: async job => {
-        if (slowObservable) await evidenceGate;
+        if (slowObservable) { collecting(); await evidenceGate; }
         const readStartedAt = Date.now(), nativeFinished = 'originalFinish' in job && job.originalFinish !== null;
         const logs = await output!.outputCollector.collect(job);
         if (slowObservable && logs.complete) receiptReads.push({ durationMs: Date.now() - readStartedAt, nativeFinished });
@@ -91,16 +93,19 @@ async function prove(mode: 'fake' | 'hc', kind: 'conflict' | 'delayed-receipt' |
     executing = runExec({ language: 'shell', code: (slowObservable ? `while [ ! -f '${exitFile}' ]; do sleep 0.1; done; ` : 'sleep 0.2; ') + 'printf "conflict-output\\n"; exit 23', on: target.on }, { cwd: h.root, remote, owner: h.owner! });
     const store = createJobStore(journalRoot, h.owner!.sessionId);
     if (slowObservable) {
-      await expect.poll(async () => (await store.read()).jobs[0]?.phase.kind, { timeout: 5000 }).toBe('running');
-      await expect.poll(() => collectionIntervals, { timeout: 5000 }).toBeGreaterThanOrEqual(2);
+      // CLI startup can outlast the old setup poll. The monitor persists running
+      // before entering the collector, which is held until we observe the renewal.
+      const premature = executing.then(() => { throw new Error('Execution settled before the live command was allowed to exit'); });
+      await Promise.race([collectionStarted, premature]);
+      expect((await store.read()).jobs[0]?.phase.kind).toBe('running');
+      await Promise.race([expect.poll(() => collectionIntervals, { timeout: 5000 }).toBeGreaterThanOrEqual(2), premature]);
       expect(intervalExpired).toBe(true);
-      let settled = false; void executing.then(() => { settled = true; });
-      expect(settled).toBe(false);
       const job = (await store.read()).jobs[0];
       if (job.phase.kind !== 'running') throw new Error('Healthy command stopped being observable');
       expect(await h.hc.get(job.phase.address)).toMatchObject({ state: 'live' });
-      restoreDeadline(); release(); await toolCollected;
-      await expect.poll(async () => (await store.read()).jobs[0]?.output?.complete, { timeout: 10000 }).toBe(false);
+      restoreDeadline(); release();
+      await Promise.race([toolCollected, premature]);
+      await Promise.race([expect.poll(async () => (await store.read()).jobs[0]?.output?.complete, { timeout: 10000 }).toBe(false), premature]);
       await writeFile(exitFile, 'exit');
       const action = await executing;
       expect(action.details).toMatchObject({ outcome: 'exited', exitCode: 23, stdout: 'conflict-output\n' });
